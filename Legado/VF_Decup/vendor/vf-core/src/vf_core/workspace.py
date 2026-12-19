@@ -1,0 +1,1704 @@
+"""Project workspace helpers: search cache, dashboard and cache cleanup."""
+
+from __future__ import annotations
+
+import html
+import json
+import os
+import shutil
+import subprocess
+import threading
+import time
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+from uuid import uuid4
+
+from .contracts import JobState, read_json_model, write_json_atomic
+
+
+def write_text_atomic(
+    path: Path,
+    content: str,
+    *,
+    encoding: str = "utf-8",
+) -> Path:
+    """Write text atomically via a UUID temp file + ``os.replace``."""
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temporary = target.with_name(
+        f".{target.name}.{uuid4().hex}.tmp"
+    )
+    delays = (0.02, 0.05, 0.10, 0.20, 0.40)
+    try:
+        temporary.write_text(content, encoding=encoding)
+        for attempt in range(len(delays) + 1):
+            try:
+                os.replace(temporary, target)
+                break
+            except PermissionError:
+                if attempt >= len(delays):
+                    raise
+                time.sleep(delays[attempt])
+    finally:
+        temporary.unlink(missing_ok=True)
+    return target
+
+
+_write_text_atomic = write_text_atomic
+
+
+def resolve_shared_cache_dir(
+    output_dir: Path,
+    shared_cache_dir: str | Path | None = None,
+) -> Path:
+    """Explicit arg > ``VF_STUDIO_CACHE_DIR`` > ``output/cache``."""
+    if shared_cache_dir:
+        return Path(shared_cache_dir).expanduser()
+    env_value = os.environ.get("VF_STUDIO_CACHE_DIR", "").strip()
+    if env_value:
+        return Path(env_value).expanduser()
+    return Path(output_dir) / "cache"
+
+
+def resolve_project_root(
+    source: Path | str | JobState,
+) -> Path:
+    """Project root for a job file, project path or ``JobState``.
+
+    Walks up from ``source`` to the parent of any ``_dados/``
+    ancestor (layout-v2 paths such as ``_dados/state/<job>.json``
+    or ``_dados/legendas/<stem>.ass``); legacy root-level files
+    resolve to their own parent directory, and a directory resolves
+    to itself.
+    """
+    if isinstance(source, JobState):
+        return Path(source.project_dir).expanduser().resolve()
+    path = Path(source).expanduser().resolve()
+    if path.is_dir() or path.suffix == "":
+        for ancestor in (path, *path.parents):
+            if ancestor.name == "_dados":
+                return ancestor.parent
+        return path
+    for ancestor in path.parents:
+        if ancestor.name == "_dados":
+            return ancestor.parent
+    return path.parent
+
+
+def uses_dados_layout(
+    output_dir: Path | str,
+    job: JobState | dict[str, Any] | None = None,
+) -> bool:
+    """True when the project uses the clean ``_dados/`` layout.
+
+    A ``layout_version >= 2`` job always qualifies; otherwise the
+    presence of ``_dados/`` under the resolved project root (or
+    directly under ``output_dir``) decides. Layout-v1 projects
+    without ``_dados/`` keep root-level behavior.
+    """
+    if job is not None:
+        version: Any = None
+        if isinstance(job, dict):
+            version = job.get("layout_version")
+        else:
+            version = getattr(job, "layout_version", None)
+        if isinstance(version, (int, float)) and version >= 2:
+            return True
+    root = Path(output_dir).expanduser()
+    if (root / "_dados").is_dir():
+        return True
+    return (resolve_project_root(root) / "_dados").is_dir()
+
+
+def copy_kdenlive_with_sidecar(src: Path, dst: Path) -> None:
+    """Copy a ``.kdenlive`` project together with its ``.ass`` sidecar."""
+    source = Path(src).expanduser()
+    dest = Path(dst).expanduser()
+    if source.resolve() == dest.resolve():
+        return
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(source, dest)
+    sidecar = source.with_name(f"{source.name}.ass")
+    if sidecar.is_file():
+        dest_sidecar = dest.with_name(f"{dest.name}.ass")
+        if sidecar.resolve() != dest_sidecar.resolve():
+            shutil.copyfile(sidecar, dest_sidecar)
+
+
+def catalog_search_dirs(bases: Sequence[Path]) -> list[Path]:
+    """Search dirs for catalogs, pre- and post-``organize-output``.
+
+    For each base: the base itself, its project root, then the
+    ``_dados/`` subdirs where tidy archives catalogs — deduped,
+    order preserved.
+    """
+    result: list[Path] = []
+    seen: set[str] = set()
+    for base in bases:
+        base_path = Path(base).expanduser()
+        root = resolve_project_root(base_path)
+        for candidate in (
+            base_path,
+            root,
+            root / "_dados" / "state",
+            root / "_dados" / "revisao",
+            root / "_dados" / "intermediarios",
+        ):
+            key = str(candidate.resolve())
+            if key in seen:
+                continue
+            seen.add(key)
+            result.append(candidate)
+    return result
+
+
+_JOB_PATH_FIELDS = (
+    "source_video",
+    "base_video",
+    "base_timeline_path",
+    "edited_transcript_path",
+    "source_transcript_path",
+    "audio_envelope_path",
+    "scene_map_path",
+    "cut_aligned_words_path",
+    "kdenlive_path",
+)
+
+
+def _absolutize_job_paths(job: JobState, job_path: Path) -> JobState:
+    """Resolve every path field of ``job`` against the project bases."""
+    bases = [resolve_project_root(job_path), job_path.parent]
+
+    def _abs(raw: str) -> str:
+        if not raw:
+            return ""
+        candidate = Path(raw).expanduser()
+        if candidate.is_absolute():
+            return str(candidate.resolve())
+        for base in bases:
+            if (base / candidate).exists():
+                return str((base / candidate).resolve())
+        return str((bases[0] / candidate).resolve())
+
+    updates: dict[str, Any] = {}
+    for field in _JOB_PATH_FIELDS:
+        raw_value = str(getattr(job, field) or "")
+        resolved_value = _abs(raw_value)
+        if resolved_value != raw_value:
+            updates[field] = resolved_value
+    manifests = {
+        key: _abs(value) for key, value in (job.manifests or {}).items()
+    }
+    if manifests != (job.manifests or {}):
+        updates["manifests"] = manifests
+    if not updates:
+        return job
+    return job.model_copy(update=updates)
+
+
+def resolve_or_copy_job_state(
+    job_path: Path,
+    output_dir: Path,
+) -> Path:
+    """Return the job state for ``output_dir`` without root copies.
+
+    When the job already belongs to ``output_dir`` it is returned
+    in place (never copied to a second ``job_state.json`` at the
+    root). Otherwise it is copied into the `_dados/` state dir
+    (layout-v2 projects) or the output root (legacy), with every
+    path field absolutized against the source project.
+    """
+    source_path = Path(job_path).expanduser().resolve()
+    output = Path(output_dir).expanduser().resolve()
+    if resolve_project_root(source_path) == output:
+        return source_path
+    job = read_json_model(source_path, JobState)
+    updated = _absolutize_job_paths(job, source_path)
+    if uses_dados_layout(output, job):
+        dest_dir = ensure_project_layout(output).state_dir
+    else:
+        output.mkdir(parents=True, exist_ok=True)
+        dest_dir = output
+    dest = dest_dir / source_path.name
+    if dest.resolve() == source_path:
+        return source_path
+    write_json_atomic(dest, updated)
+    return dest.resolve()
+
+
+def _strip_final_suffix_local(stem: str) -> str:
+    result = str(stem)
+    while result.endswith("_final"):
+        result = result[: -len("_final")]
+    return result
+
+
+def resolve_target_kdenlive_path(
+    output_dir: Path,
+    job: JobState,
+    *,
+    project_name: str = "",
+    stage: str = "",
+) -> tuple[Path, Path | None]:
+    """Return ``(final_path, stage_path)`` for a cumulative compile.
+
+    Preserves an existing ``job.kdenlive_path`` basename (e.g.
+    ``short_01.kdenlive``) inside ``output_dir`` when no explicit
+    ``project_name`` is given; otherwise derives the canonical
+    ``<stem>_final.kdenlive`` name. The stage snapshot goes to
+    ``_dados/intermediarios/stages/`` for `_dados/` projects
+    (or ``stages/`` legacy); without ``stage`` it equals final.
+    """
+    output = Path(output_dir).expanduser().resolve()
+    if project_name:
+        clean_name = str(project_name).removesuffix(".kdenlive")
+        return output / f"{clean_name}.kdenlive", None
+    elif job.kdenlive_path:
+        final_path = output / Path(job.kdenlive_path).name
+        stem = _strip_final_suffix_local(final_path.name.removesuffix(".kdenlive"))
+    elif str(job.job_id or "").startswith("short_"):
+        stem = str(job.job_id)
+        final_path = output / f"{stem}.kdenlive"
+    elif Path(job.project_dir).name.startswith("short_"):
+        stem = Path(job.project_dir).name
+        final_path = output / f"{stem}.kdenlive"
+    else:
+        stem_source = (
+            Path(job.source_video).stem
+            or Path(job.project_dir).name
+            or "video"
+        )
+        stem = _strip_final_suffix_local(stem_source)
+        final_path = output / f"{stem}_final.kdenlive"
+    if not stage:
+        return final_path, final_path
+    if (output / "_dados").is_dir():
+        stage_path = (
+            output
+            / "_dados"
+            / "intermediarios"
+            / "stages"
+            / f"{stem}_{stage}.kdenlive"
+        )
+    else:
+        stage_path = output / "stages" / f"{stem}_{stage}.kdenlive"
+    return final_path, stage_path
+
+
+class SearchCache:
+    """Tiny JSON cache with per-entry TTL (default 24 h)."""
+
+    def __init__(
+        self,
+        cache_dir: Path,
+        *,
+        ttl_sec: float = 86400.0,
+        filename: str = "search_cache.json",
+    ) -> None:
+        self.cache_dir = Path(cache_dir)
+        self.cache_path = self.cache_dir / filename
+        self.ttl_sec = float(ttl_sec)
+        self._snapshot_key: tuple[int, int] | None = None
+        self._snapshot: dict[str, Any] = {}
+        self._lock = threading.Lock()
+
+    def _load(self) -> dict[str, Any]:
+        with self._lock:
+            return self._load_locked()
+
+    def _load_locked(
+        self, *, force_reload: bool = False
+    ) -> dict[str, Any]:
+        try:
+            stat = self.cache_path.stat()
+        except OSError:
+            self._snapshot = {}
+            self._snapshot_key = None
+            return {}
+        snapshot_key = (stat.st_mtime_ns, stat.st_size)
+        if not force_reload and snapshot_key == self._snapshot_key:
+            return self._snapshot
+        try:
+            payload = json.loads(
+                self.cache_path.read_text(encoding="utf-8-sig")
+            )
+        except (OSError, ValueError, json.JSONDecodeError):
+            payload = {}
+        if not isinstance(payload, dict):
+            payload = {}
+        self._snapshot = payload
+        self._snapshot_key = snapshot_key
+        return payload
+
+    def get(
+        self,
+        namespace: str,
+        key: str,
+    ) -> list[dict[str, Any]] | None:
+        with self._lock:
+            return self._get_locked(namespace, key)
+
+    def _get_locked(
+        self,
+        namespace: str,
+        key: str,
+    ) -> list[dict[str, Any]] | None:
+        entries = self._load_locked().get("entries")
+        if not isinstance(entries, dict):
+            return None
+        entry = entries.get(f"{namespace}:{key}")
+        if not isinstance(entry, dict):
+            return None
+        try:
+            saved_at = float(entry.get("saved_at", 0.0))
+        except (TypeError, ValueError):
+            return None
+        if time.time() - saved_at > self.ttl_sec:
+            return None
+        items = entry.get("items")
+        if not isinstance(items, list):
+            return None
+        return [item for item in items if isinstance(item, dict)]
+
+    def set(
+        self,
+        namespace: str,
+        key: str,
+        items: list[dict[str, Any]],
+    ) -> None:
+        with self._lock:
+            self._set_locked(namespace, key, items)
+
+    def _set_locked(
+        self,
+        namespace: str,
+        key: str,
+        items: list[dict[str, Any]],
+    ) -> None:
+        # Always re-read from disk so entries written by another
+        # instance/process sharing this cache file are preserved.
+        payload = self._load_locked(force_reload=True)
+        entries = payload.get("entries")
+        if not isinstance(entries, dict):
+            entries = {}
+        now = time.time()
+        pruned: dict[str, Any] = {}
+        for entry_key, entry in entries.items():
+            if not isinstance(entry, dict):
+                continue
+            try:
+                saved_at = float(entry.get("saved_at", 0.0))
+            except (TypeError, ValueError):
+                continue
+            if now - saved_at <= self.ttl_sec:
+                pruned[entry_key] = entry
+        pruned[f"{namespace}:{key}"] = {
+            "saved_at": now,
+            "items": list(items),
+        }
+        payload["entries"] = pruned
+        _write_text_atomic(
+            self.cache_path,
+            json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+        )
+        try:
+            stat = self.cache_path.stat()
+            self._snapshot_key = (stat.st_mtime_ns, stat.st_size)
+            self._snapshot = payload
+        except OSError:
+            self._snapshot_key = None
+            self._snapshot = {}
+
+
+def _relative_link(output_dir: Path, path: Path) -> str:
+    base = Path(output_dir).expanduser().resolve()
+    target = Path(path).expanduser().resolve()
+    try:
+        return target.relative_to(base).as_posix()
+    except ValueError:
+        return os.path.relpath(target, base).replace(os.sep, "/")
+
+
+def _chapter_title(text: str) -> str:
+    """Chapter title cut at a word boundary (<= 60 chars).
+
+    Never ends mid-word or on a dangling connector/preposition.
+    """
+    normalized = " ".join(str(text or "").split())
+    if len(normalized) <= 60:
+        return normalized.rstrip(",;:") or "Capítulo"
+    cut = normalized[:60]
+    boundary = cut.rfind(" ")
+    if boundary > 0:
+        cut = cut[:boundary]
+    cut = cut.rstrip(",;:")
+    dangling = {
+        "de", "da", "do", "e", "em", "para", "com", "que",
+        "a", "o", "os", "as", "um", "uma", "no", "na",
+    }
+    while cut:
+        last = cut.rsplit(" ", 1)[-1].casefold().strip(",;:.")
+        if last not in dangling or " " not in cut:
+            break
+        cut = cut.rsplit(" ", 1)[0].rstrip(",;:")
+    return cut or "Capítulo"
+
+
+def _youtube_chapters(
+    job_state_path: Path | None,
+    output: Path,
+) -> tuple[list[tuple[str, str]], float]:
+    """(timestamp, title) chapters spaced from the edited transcript."""
+    transcript_path: Path | None = None
+    duration = 0.0
+    if job_state_path is not None:
+        try:
+            job_payload = json.loads(
+                Path(job_state_path).read_text(encoding="utf-8-sig")
+            )
+        except (OSError, ValueError):
+            job_payload = {}
+        raw = (
+            str(job_payload.get("edited_transcript_path") or "")
+            if isinstance(job_payload, dict)
+            else ""
+        )
+        if raw:
+            candidate = Path(raw).expanduser()
+            if not candidate.is_absolute():
+                candidate = Path(job_state_path).parent / candidate
+            if candidate.is_file():
+                transcript_path = candidate
+    if transcript_path is not None:
+        try:
+            transcript = json.loads(
+                transcript_path.read_text(encoding="utf-8-sig")
+            )
+        except (OSError, ValueError):
+            transcript = {}
+        if isinstance(transcript, dict):
+            try:
+                duration = float(transcript.get("edited_duration_sec") or 0.0)
+            except (TypeError, ValueError):
+                duration = 0.0
+            sentences = transcript.get("sentences")
+            if isinstance(sentences, list) and duration > 0:
+                chapters: list[tuple[str, str]] = [
+                    ("00:00", "Início")
+                ]
+                last_chapter_at = 0.0
+                spacing = max(60.0, duration / 8.0)
+                for sentence in sentences:
+                    if not isinstance(sentence, dict):
+                        continue
+                    try:
+                        start = float(sentence.get("edited_start_sec") or 0.0)
+                    except (TypeError, ValueError):
+                        continue
+                    if start - last_chapter_at < spacing or start <= 0:
+                        continue
+                    text = str(sentence.get("text") or "").strip()
+                    title = _chapter_title(text)
+                    chapters.append((f"{int(start // 60):02d}:{int(start % 60):02d}", title))
+                    last_chapter_at = start
+                return chapters, duration
+    return [("00:00", "Início")], duration
+
+
+def build_youtube_upload_md(
+    output_dir: Path,
+    *,
+    job_state_path: Path | None = None,
+) -> Path:
+    """Write ``YOUTUBE_UPLOAD.md`` (chapters + credits + summary)."""
+    output = Path(output_dir).expanduser()
+    output.mkdir(parents=True, exist_ok=True)
+    chapters, duration = _youtube_chapters(job_state_path, output)
+    lines = ["# Upload — YouTube", ""]
+    lines.append("## Capítulos")
+    lines.append("")
+    for stamp, title in chapters:
+        lines.append(f"- {stamp} {title}")
+    lines.append("")
+    credits_candidates = [
+        output / "CREDITS.md",
+        output / "_dados" / "relatorios" / "CREDITS.md",
+    ]
+    credits_path = next(
+        (c for c in credits_candidates if c.is_file()),
+        credits_candidates[0],
+    )
+    if credits_path.is_file():
+        credits = credits_path.read_text(
+            encoding="utf-8-sig", errors="replace"
+        ).strip()
+        lines.append("## Créditos")
+        lines.append("")
+        lines.append(credits)
+        lines.append("")
+    lines.append("## Resumo técnico")
+    lines.append("")
+    lines.append(f"- Duração editada: {duration:.1f} s" if duration else "- Duração editada: —")
+    lines.append(f"- Projeto: `{output.name}`")
+    lines.append("- Formato: Kdenlive (.kdenlive) — render via melt quando solicitado")
+    job_payload: dict[str, Any] = {}
+    if job_state_path is not None:
+        try:
+            _raw = json.loads(
+                Path(job_state_path).read_text(encoding="utf-8-sig")
+            )
+            if isinstance(_raw, dict):
+                job_payload = _raw
+        except (OSError, ValueError):
+            job_payload = {}
+    if uses_dados_layout(output, job_payload):
+        target = (
+            ensure_project_layout(output).relatorios_dir
+            / "YOUTUBE_UPLOAD.md"
+        )
+    else:
+        target = output / "YOUTUBE_UPLOAD.md"
+    write_text_atomic(target, "\n".join(lines) + "\n")
+    return target
+
+def build_project_dashboard_html(
+    output_dir: Path,
+    *,
+    job_state_path: Path | None = None,
+) -> Path:
+    """Write an offline ``dashboard.html`` linking the project artifacts."""
+    output = Path(output_dir).expanduser()
+    output.mkdir(parents=True, exist_ok=True)
+    job_info: dict[str, Any] = {}
+    if job_state_path is not None:
+        try:
+            payload = json.loads(
+                Path(job_state_path).read_text(encoding="utf-8-sig")
+            )
+            if isinstance(payload, dict):
+                job_info = payload
+        except (OSError, ValueError, json.JSONDecodeError):
+            job_info = {}
+    if uses_dados_layout(output, job_info):
+        target = (
+            ensure_project_layout(output).relatorios_dir
+            / "dashboard.html"
+        )
+    else:
+        target = output / "dashboard.html"
+
+    def links_for(patterns: list[str]) -> list[Path]:
+        found: list[Path] = []
+        for pattern in patterns:
+            found.extend(sorted(output.glob(pattern)))
+        seen: set[str] = set()
+        unique: list[Path] = []
+        for path in found:
+            if path.is_file() and str(path) not in seen:
+                seen.add(str(path))
+                unique.append(path)
+        return unique
+
+    finals = links_for(["*_final.kdenlive"])
+    kdenlives = links_for(["*.kdenlive"])
+    ordered_kdenlives = finals + [
+        path for path in kdenlives if path not in finals
+    ]
+    qa_sheets = links_for(
+        [
+            "qa_contact_sheet.png",
+            "*/qa_contact_sheet.png",
+            "_dados/relatorios/qa_contact_sheet.png",
+            "*/_dados/relatorios/qa_contact_sheet.png",
+        ]
+    )
+    thumb_sheets = links_for(
+        [
+            "thumbnails/thumbnails_sheet.png",
+            "_dados/relatorios/thumbnails/thumbnails_sheet.png",
+        ]
+    )
+    qa_sheets = qa_sheets + [
+        path for path in thumb_sheets if path not in qa_sheets
+    ]
+    reviews = links_for(
+        ["review*.html", "_dados/revisao/review*.html"]
+    )
+    shorts_dirs = sorted(
+        path
+        for path in output.iterdir()
+        if path.is_dir() and path.name.startswith("short_")
+    ) if output.is_dir() else []
+
+    def link_list(paths: list[Path]) -> str:
+        if not paths:
+            return "<li>—</li>"
+        items = []
+        for path in paths:
+            href = html.escape(
+                _relative_link(target.parent, path), quote=True
+            )
+            items.append(
+                f'<li><a href="{href}">'
+                f"{html.escape(path.name)}</a></li>"
+            )
+        return "\n".join(items)
+
+    def shorts_list() -> str:
+        if not shorts_dirs:
+            return "<li>—</li>"
+        items = []
+        for directory in shorts_dirs:
+            clips = sorted(directory.glob("*.kdenlive"))
+            sheets = sorted(
+                directory.glob("_dados/relatorios/qa_contact_sheet.png")
+            )
+            sheets += sorted(directory.glob("qa_contact_sheet.png"))
+            label = html.escape(directory.name)
+            if clips:
+                href = html.escape(
+                    _relative_link(target.parent, clips[0]), quote=True
+                )
+                label = f'<a href="{href}">{label}</a>'
+            suffix_parts: list[str] = []
+            upload_md = next(
+                (
+                    candidate
+                    for candidate in (
+                        directory
+                        / "_dados"
+                        / "relatorios"
+                        / "SHORTS_UPLOAD.md",
+                        directory / "SHORTS_UPLOAD.md",
+                    )
+                    if candidate.is_file()
+                ),
+                directory / "SHORTS_UPLOAD.md",
+            )
+            if upload_md.is_file():
+                upload_href = html.escape(
+                    _relative_link(target.parent, upload_md), quote=True
+                )
+                suffix_parts.append(
+                    f'<a href="{upload_href}">SHORTS_UPLOAD.md</a>'
+                )
+            if sheets:
+                sheet_href = html.escape(
+                    _relative_link(target.parent, sheets[0]), quote=True
+                )
+                suffix_parts.append(
+                    f'<a href="{sheet_href}">qa_contact_sheet.png</a>'
+                )
+            suffix = (
+                " — " + " — ".join(suffix_parts) if suffix_parts else ""
+            )
+            items.append(f"<li>{label}{suffix}</li>")
+        return "\n".join(items)
+
+    def _first_existing(candidates: list[Path]) -> Path:
+        return next(
+            (c for c in candidates if c.is_file()), candidates[0]
+        )
+
+    optional_files = [
+        (
+            "CREDITS.md",
+            _first_existing(
+                [
+                    output / "CREDITS.md",
+                    output / "_dados" / "relatorios" / "CREDITS.md",
+                ]
+            ),
+        ),
+        (
+            "YOUTUBE_UPLOAD.md",
+            _first_existing(
+                [
+                    output
+                    / "_dados"
+                    / "relatorios"
+                    / "YOUTUBE_UPLOAD.md",
+                    output / "YOUTUBE_UPLOAD.md",
+                ]
+            ),
+        ),
+        (
+            "final_validation_report.json",
+            _first_existing(
+                [
+                    output / "final_validation_report.json",
+                    output
+                    / "_dados"
+                    / "relatorios"
+                    / "final_validation_report.json",
+                ]
+            ),
+        ),
+        (
+            "motion_apply_result.json",
+            output / "motion_apply_result.json",
+        ),
+    ]
+    optional_items = []
+    for label, path in optional_files:
+        if path.is_file():
+            href = html.escape(_relative_link(target.parent, path), quote=True)
+            optional_items.append(
+                f'<li><a href="{href}">{html.escape(label)}</a></li>'
+            )
+        else:
+            optional_items.append(f"<li>{html.escape(label)} —</li>")
+
+    source_video = html.escape(str(job_info.get("source_video") or "—"))
+    stages = html.escape(
+        ", ".join(
+            str(item) for item in job_info.get("completed_stages") or []
+        )
+        or "—"
+    )
+    document = f"""<!doctype html>
+<html lang="pt-BR"><head><meta charset="utf-8">
+<title>VF Studio — Dashboard</title>
+<style>
+body {{ font-family: sans-serif; background: #0f172a; color: #f8fafc; margin: 2rem; }}
+a {{ color: #38bdf8; }}
+section {{ margin-bottom: 1.5rem; }}
+</style></head><body>
+<h1>VF Studio — Dashboard do projeto</h1>
+<p>Fonte: {source_video}<br>Etapas concluídas: {stages}</p>
+<section><h2>Projeto final (.kdenlive)</h2><ul>
+{link_list(ordered_kdenlives)}
+</ul></section>
+<section><h2>Validação e motion</h2><ul>
+{chr(10).join(optional_items)}
+</ul></section>
+<section><h2>Revisão</h2><ul>
+{link_list(reviews)}
+</ul></section>
+<section><h2>QA visual</h2><ul>
+{link_list(qa_sheets)}
+</ul></section>
+<section><h2>Shorts</h2><ul>
+{shorts_list()}
+</ul></section>
+</body></html>
+"""
+    return _write_text_atomic(target, document)
+
+
+
+_REFERENCE_KEYS = {
+    "path",
+    "local_path",
+    "kdenlive_path",
+    "edited_transcript_path",
+    "base_timeline_path",
+    "source_video",
+    "base_video",
+    "dialogue_wav_path",
+    "cut_aligned_words_path",
+    "source_transcript_path",
+    "audio_envelope_path",
+    "scene_map_path",
+}
+
+
+def _collect_refs_from_node(
+    node: Any,
+    base: Path,
+    paths: set[str],
+    names: set[str],
+) -> None:
+    if isinstance(node, dict):
+        for key, value in node.items():
+            if key in _REFERENCE_KEYS and isinstance(value, str) and value:
+                resolved = Path(value.replace("\\", "/")).expanduser()
+                if not resolved.is_absolute():
+                    resolved = base / resolved
+                try:
+                    resolved_key = str(resolved.resolve())
+                except OSError:
+                    resolved_key = str(resolved)
+                paths.add(os.path.normcase(resolved_key))
+                names.add(
+                    os.path.normcase(
+                        Path(value.replace("\\", "/")).name
+                    )
+                )
+            _collect_refs_from_node(value, base, paths, names)
+    elif isinstance(node, list):
+        for item in node:
+            _collect_refs_from_node(item, base, paths, names)
+
+
+def collect_referenced_media_paths(
+    output_dir: Path,
+) -> tuple[set[str], set[str]]:
+    """Collect every media path referenced anywhere under a project.
+
+    Recursively walks ``output_dir`` (including derived subfolders
+    such as ``short_*``) reading manifests, job states, base
+    timelines and ``<property name="resource">`` entries of every
+    ``.kdenlive``. Corrupt auxiliary files are skipped safely.
+    Returns ``(resolved_paths, basenames)`` norm-cased.
+    """
+    output = Path(output_dir).expanduser()
+    paths: set[str] = set()
+    names: set[str] = set()
+    if not output.is_dir():
+        return paths, names
+    import re as _re
+
+    for candidate in sorted(output.rglob("*")):
+        if not candidate.is_file():
+            continue
+        suffix = candidate.suffix.casefold()
+        try:
+            if suffix == ".json":
+                payload = json.loads(
+                    candidate.read_text(encoding="utf-8-sig")
+                )
+                _collect_refs_from_node(
+                    payload, candidate.parent, paths, names
+                )
+            elif suffix == ".kdenlive":
+                text = candidate.read_text(
+                    encoding="utf-8-sig", errors="ignore"
+                )
+                for raw in _re.findall(
+                    r'<property name="resource">([^<]+)</property>',
+                    text,
+                ):
+                    _collect_refs_from_node(
+                        {"path": raw.strip()},
+                        candidate.parent,
+                        paths,
+                        names,
+                    )
+        except (OSError, ValueError, json.JSONDecodeError):
+            continue
+    return paths, names
+
+
+def clean_project_cache(
+    output_dir: Path,
+    *,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Remove unreferenced pool downloads and loose ``.tmp`` files."""
+    output = Path(output_dir).expanduser()
+    manifests_dirs = [
+        candidate
+        for candidate in (
+            output / "_dados" / "manifests",
+            output / "manifests",
+        )
+        if candidate.is_dir()
+    ]
+    if not manifests_dirs:
+        raise FileNotFoundError("manifests_not_found")
+    referenced_paths: set[str] = set()
+    referenced_names: set[str] = set()
+    manifest_paths = [
+        path
+        for manifests_dir in manifests_dirs
+        for path in sorted(manifests_dir.glob("*.json"))
+    ]
+    for manifest_path in manifest_paths:
+        try:
+            payload = json.loads(
+                manifest_path.read_text(encoding="utf-8-sig")
+            )
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            raise ValueError("invalid_manifest_json") from exc
+        if not isinstance(payload, dict):
+            raise ValueError("invalid_manifest_json")
+
+        def add_reference(
+            raw: object, _manifest_path: Path = manifest_path
+        ) -> None:
+            if not isinstance(raw, str) or not raw:
+                return
+            resolved = Path(raw).expanduser()
+            if not resolved.is_absolute():
+                bases = [
+                    output,
+                    resolve_project_root(_manifest_path),
+                    _manifest_path.parent,
+                ]
+                resolved = next(
+                    (
+                        base / resolved
+                        for base in bases
+                        if (base / resolved).exists()
+                    ),
+                    output / resolved,
+                )
+            referenced_paths.add(
+                os.path.normcase(str(resolved.resolve()))
+            )
+            referenced_names.add(
+                os.path.normcase(Path(raw).name)
+            )
+
+        assets = payload.get("assets")
+        if isinstance(assets, list):
+            for asset in assets:
+                if isinstance(asset, dict):
+                    add_reference(asset.get("path"))
+        meta = payload.get("meta")
+        if isinstance(meta, dict):
+            add_reference(meta.get("dialogue_wav_path"))
+        add_reference(payload.get("kdenlive_path"))
+    _extra_paths, _extra_names = collect_referenced_media_paths(
+        output
+    )
+    referenced_paths |= _extra_paths
+    referenced_names |= _extra_names
+
+    preserved_names = {
+        "broll_catalog.json",
+        "audio_catalog.json",
+        "search_cache.json",
+    }
+    candidates: list[Path] = []
+    for pool_dir in (
+        output / "broll_pool",
+        output / "audio_pool",
+        output / "_dados" / "assets" / "broll",
+        output / "_dados" / "assets" / "audio",
+    ):
+        if pool_dir.is_dir():
+            candidates.extend(
+                path for path in pool_dir.iterdir() if path.is_file()
+            )
+    if output.is_dir():
+        candidates.extend(output.glob("*.tmp"))
+        candidates.extend(output.glob(".*.tmp*"))
+        for subdir_name in (
+            "assets",
+            "cache",
+            "_dados/assets",
+            "_dados/cache",
+            "_dados/intermediarios",
+        ):
+            subdir = output / subdir_name
+            if subdir.is_dir():
+                candidates.extend(
+                    path
+                    for path in subdir.rglob("*.tmp")
+                    if path.is_file()
+                )
+                candidates.extend(
+                    path
+                    for path in subdir.rglob(".*.tmp*")
+                    if path.is_file()
+                )
+    removed: list[str] = []
+    kept = 0
+    kept_referenced_count = 0
+    freed_bytes = 0
+    remaining_bytes = 0
+
+    def _size(path: Path) -> int:
+        try:
+            return int(path.stat().st_size)
+        except OSError:
+            return 0
+
+    for candidate in sorted(set(candidates)):
+        if candidate.name in preserved_names:
+            kept += 1
+            remaining_bytes += _size(candidate)
+            continue
+        if (
+            os.path.normcase(str(candidate.resolve()))
+            in referenced_paths
+        ):
+            kept += 1
+            kept_referenced_count += 1
+            remaining_bytes += _size(candidate)
+            continue
+        if os.path.normcase(candidate.name) in referenced_names:
+            kept += 1
+            kept_referenced_count += 1
+            remaining_bytes += _size(candidate)
+            continue
+        try:
+            relative = candidate.relative_to(output).as_posix()
+        except ValueError:
+            relative = candidate.name
+        removed.append(relative)
+        freed_bytes += _size(candidate)
+        if not dry_run:
+            candidate.unlink()
+    return {
+        "ok": True,
+        "dry_run": bool(dry_run),
+        "removed": removed,
+        "removed_count": len(removed),
+        "kept_count": kept,
+        "kept_referenced_count": kept_referenced_count,
+        "freed_bytes": int(freed_bytes),
+        "remaining_bytes": int(remaining_bytes),
+        "retention_reason": "retained_referenced_or_processed_assets",
+        "pool_vs_assets_note": (
+            "originais nao referenciados no pool sao removidos; "
+            "copias processadas em assets/ sao mantidas"
+        ),
+    }
+
+
+_REFRESH_ORDER = ("audio", "captions")
+_REFRESH_CLI = {"audio": "vf-audio", "captions": "vf-captions"}
+
+
+def _refresh_command(
+    stage: str, job_path: Path
+) -> list[str] | None:
+    """Resolve the sibling replay command without importing it."""
+    command_name = _REFRESH_CLI[stage]
+    executable = shutil.which(command_name)
+    if executable:
+        return [executable, "replay", str(job_path)]
+    sibling_dir = (
+        Path(__file__).resolve().parents[2].parent / command_name
+    )
+    if (sibling_dir / "pyproject.toml").is_file() and shutil.which(
+        "uv"
+    ):
+        return [
+            "uv",
+            "run",
+            "--project",
+            str(sibling_dir),
+            command_name,
+            "replay",
+            str(job_path),
+        ]
+    return None
+
+
+def _replay_spec_for(
+    job: JobState, job_path: Path, stage: str
+) -> Any:
+    """Read ``meta["replay_spec"]`` from a stage manifest, if any."""
+    raw = (job.manifests or {}).get(stage)
+    if not raw:
+        return None
+    manifest_path = Path(raw).expanduser()
+    if not manifest_path.is_absolute():
+        manifest_path = job_path.parent / manifest_path
+    try:
+        payload = json.loads(
+            manifest_path.read_text(encoding="utf-8-sig")
+        )
+    except (OSError, ValueError, json.JSONDecodeError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    meta = payload.get("meta")
+    if not isinstance(meta, dict):
+        return None
+    spec = meta.get("replay_spec")
+    return spec if spec else None
+
+
+def refresh_downstream_stages(
+    job_state_path: Path | str,
+    *,
+    stages: Sequence[str] | None = None,
+    runner: Callable[[list[str]], Any] | None = None,
+) -> dict[str, Any]:
+    """Replay stale downstream stages via sibling CLIs (decoupled).
+
+    Reads ``JobState.stale_stages`` (or an explicit ``stages`` list),
+    replays ``audio`` then ``captions`` through their ``replay``
+    subcommands when the stage manifest carries a
+    ``meta["replay_spec"]``, clears refreshed stages from
+    ``stale_stages`` and reports the rest as ``skipped``. Never
+    imports sibling packages; ``runner`` is injectable for tests.
+    """
+    job_path = Path(job_state_path).expanduser().resolve()
+    try:
+        job = read_json_model(job_path, JobState)
+    except Exception:  # noqa: BLE001 - reported, never raised
+        return {
+            "ok": False,
+            "refreshed": [],
+            "skipped": [
+                {
+                    "stage": stage,
+                    "reason": "job_state_unavailable",
+                }
+                for stage in _REFRESH_ORDER
+            ],
+            "remaining_stale": [],
+        }
+    stale = list(job.stale_stages or [])
+    wanted = list(stale if stages is None else stages)
+    triggers = {"broll", "motion"}
+    skipped: list[dict[str, str]] = [
+        {"stage": stage, "reason": "unknown_stage"}
+        for stage in wanted
+        if stage not in _REFRESH_ORDER and stage not in triggers
+    ]
+    ordered = [stage for stage in _REFRESH_ORDER if stage in wanted]
+    if not ordered and any(stage in triggers for stage in wanted):
+        # A broll/motion change refreshes whatever downstream
+        # stages are currently marked stale.
+        ordered = [stage for stage in _REFRESH_ORDER if stage in stale]
+    if not ordered and not skipped:
+        return {
+            "ok": True,
+            "refreshed": [],
+            "skipped": [],
+            "remaining_stale": list(stale),
+        }
+    run = runner if runner is not None else subprocess.run
+    refreshed: list[str] = []
+    for stage in ordered:
+        if _replay_spec_for(job, job_path, stage) is None:
+            skipped.append(
+                {"stage": stage, "reason": "replay_spec_missing"}
+            )
+            continue
+        command = _refresh_command(stage, job_path)
+        if command is None:
+            skipped.append(
+                {"stage": stage, "reason": "cli_unavailable"}
+            )
+            continue
+        try:
+            result = run(command)
+        except Exception as exc:  # noqa: BLE001 - reported per stage
+            skipped.append(
+                {
+                    "stage": stage,
+                    "reason": f"runner_failed:{type(exc).__name__}",
+                }
+            )
+            continue
+        returncode = (
+            result
+            if isinstance(result, int)
+            else getattr(result, "returncode", 0)
+        )
+        if returncode:
+            skipped.append(
+                {
+                    "stage": stage,
+                    "reason": f"runner_exit_{returncode}",
+                }
+            )
+            continue
+        refreshed.append(stage)
+    remaining = [stage for stage in stale if stage not in refreshed]
+    if refreshed:
+        write_json_atomic(
+            job_path,
+            job.model_copy(update={"stale_stages": remaining}),
+        )
+    return {
+        "ok": True,
+        "refreshed": refreshed,
+        "skipped": skipped,
+        "remaining_stale": remaining,
+    }
+
+
+
+
+@dataclass(frozen=True)
+class ProjectLayout:
+    """Clean-folder layout: finals at root, everything else in ``_dados/``."""
+
+    root: Path
+    dados_dir: Path
+    state_dir: Path
+    manifests_dir: Path
+    broll_dir: Path
+    motion_dir: Path
+    audio_dir: Path
+    legendas_dir: Path
+    revisao_dir: Path
+    relatorios_dir: Path
+    intermediarios_dir: Path
+
+    def as_dict(self) -> dict[str, str]:
+        return {
+            "root": str(self.root),
+            "dados": str(self.dados_dir),
+            "state": str(self.state_dir),
+            "manifests": str(self.manifests_dir),
+            "assets_broll": str(self.broll_dir),
+            "assets_motion": str(self.motion_dir),
+            "assets_audio": str(self.audio_dir),
+            "legendas": str(self.legendas_dir),
+            "revisao": str(self.revisao_dir),
+            "relatorios": str(self.relatorios_dir),
+            "intermediarios": str(self.intermediarios_dir),
+        }
+
+
+def ensure_project_layout(output_dir: Path | str) -> ProjectLayout:
+    """Create the ``_dados/`` tree under ``output_dir`` (idempotent)."""
+    root = Path(output_dir).expanduser().resolve()
+    dados = root / "_dados"
+    layout = ProjectLayout(
+        root=root,
+        dados_dir=dados,
+        state_dir=dados / "state",
+        manifests_dir=dados / "manifests",
+        broll_dir=dados / "assets" / "broll",
+        motion_dir=dados / "assets" / "motion",
+        audio_dir=dados / "assets" / "audio",
+        legendas_dir=dados / "legendas",
+        revisao_dir=dados / "revisao",
+        relatorios_dir=dados / "relatorios",
+        intermediarios_dir=dados / "intermediarios",
+    )
+    for directory in (
+        layout.state_dir,
+        layout.manifests_dir,
+        layout.broll_dir,
+        layout.motion_dir,
+        layout.audio_dir,
+        layout.legendas_dir,
+        layout.revisao_dir,
+        layout.relatorios_dir,
+        layout.intermediarios_dir,
+    ):
+        directory.mkdir(parents=True, exist_ok=True)
+    return layout
+
+
+def find_project_file(
+    output_dir: Path | str, category: str, filename: str
+) -> Path:
+    """Locate ``filename`` in ``_dados/<category>/`` (legacy root fallback)."""
+    root = Path(output_dir).expanduser()
+    clean_category = str(category).strip().strip("/")
+    dados_candidate = root / "_dados" / clean_category / filename
+    if dados_candidate.is_file():
+        return dados_candidate
+    legacy_candidate = root / filename
+    if legacy_candidate.is_file():
+        return legacy_candidate
+    return dados_candidate
+
+
+def _tidy_target_dir(layout: ProjectLayout, path: Path) -> Path:
+    suffix = path.suffix.lower()
+    if path.name.endswith("_catalog.json"):
+        return layout.state_dir
+    if suffix in {".ass", ".srt"} or path.name == "caption_plan.json":
+        return layout.legendas_dir
+    if suffix in {".html", ".htm", ".png", ".jpg", ".jpeg", ".webp"}:
+        return layout.revisao_dir
+    if suffix in {".md", ".txt"}:
+        return layout.relatorios_dir
+    if suffix == ".json":
+        return layout.state_dir
+    return layout.intermediarios_dir
+
+
+def _unique_destination(target: Path) -> Path:
+    if not target.exists():
+        return target
+    counter = 1
+    candidate = target.with_name(f"{target.stem}_{counter}{target.suffix}")
+    while candidate.exists():
+        counter += 1
+        candidate = target.with_name(
+            f"{target.stem}_{counter}{target.suffix}"
+        )
+    return candidate
+
+
+def _job_state_score(payload: dict[str, Any]) -> int:
+    return len(payload.get("completed_stages") or []) + len(
+        payload.get("manifests") or {}
+    )
+
+
+def _merge_job_state_into(dest: Path, incoming: Path) -> None:
+    """Merge a root job state into the `_dados/state` one (no `_1`).
+
+    The more advanced job (completed stages + manifests, then
+    newest mtime) wins wholesale; completed/manifests are unioned
+    and missing path fields are filled from the loser.
+    """
+    try:
+        dest_payload = json.loads(
+            dest.read_text(encoding="utf-8-sig")
+        )
+        incoming_payload = json.loads(
+            incoming.read_text(encoding="utf-8-sig")
+        )
+    except (OSError, ValueError, json.JSONDecodeError):
+        _shutil_move = shutil.move
+        _shutil_move(
+            str(incoming),
+            str(_unique_destination(dest)),
+        )
+        return
+    if not isinstance(dest_payload, dict) or not isinstance(
+        incoming_payload, dict
+    ):
+        shutil.move(str(incoming), str(_unique_destination(dest)))
+        return
+    dest_score = _job_state_score(dest_payload)
+    incoming_score = _job_state_score(incoming_payload)
+    if incoming_score > dest_score or (
+        incoming_score == dest_score
+        and incoming.stat().st_mtime >= dest.stat().st_mtime
+    ):
+        winner, loser = incoming_payload, dest_payload
+    else:
+        winner, loser = dest_payload, incoming_payload
+    merged = dict(winner)
+    completed = list(
+        dict.fromkeys(
+            [
+                *(winner.get("completed_stages") or []),
+                *(loser.get("completed_stages") or []),
+            ]
+        )
+    )
+    merged["completed_stages"] = completed
+    merged["manifests"] = {
+        **(loser.get("manifests") or {}),
+        **(winner.get("manifests") or {}),
+    }
+    stale = [
+        stage
+        for stage in dict.fromkeys(
+            [
+                *(winner.get("stale_stages") or []),
+                *(loser.get("stale_stages") or []),
+            ]
+        )
+        if stage not in completed
+    ]
+    merged["stale_stages"] = stale
+    for field in _JOB_PATH_FIELDS + ("project_dir", "channel_profile"):
+        if not merged.get(field) and loser.get(field):
+            merged[field] = loser[field]
+    write_json_atomic(dest, merged)
+    incoming.unlink(missing_ok=True)
+
+
+_WORKSPACE_MARKERS = {
+    "opencode.json",
+    "AGENTS.md",
+    "MCP_GUIDES",
+    ".opencode",
+}
+_PROTECTED_ROOT_NAMES = {
+    "opencode.json",
+    "opencode.json.bak",
+    "AGENTS.md",
+    "LEIA-ME.txt",
+    ".env",
+    ".gitignore",
+}
+_PROTECTED_ROOT_NAMES_FOLDED = {
+    name.casefold() for name in _PROTECTED_ROOT_NAMES
+}
+
+
+def _root_job_state_files(root: Path) -> list[Path]:
+    found: dict[str, Path] = {}
+    for base in (root, root / "_dados" / "state"):
+        if not base.is_dir():
+            continue
+        for candidate in sorted(base.iterdir()):
+            if not candidate.is_file():
+                continue
+            name = candidate.name
+            if name == "job_state.json" or name.endswith("_job_state.json"):
+                found[str(candidate.resolve())] = candidate
+    return [found[key] for key in sorted(found)]
+
+
+def _protected_source_video_names(root: Path) -> set[str]:
+    names: set[str] = set()
+    for job_path in _root_job_state_files(root):
+        try:
+            payload = json.loads(
+                job_path.read_text(encoding="utf-8-sig")
+            )
+        except (OSError, ValueError, json.JSONDecodeError):
+            continue
+        if not isinstance(payload, dict):
+            continue
+        raw = payload.get("source_video")
+        if not isinstance(raw, str) or not raw.strip():
+            continue
+        name = Path(raw.replace("\\", "/")).expanduser().name
+        if name:
+            names.add(name.casefold())
+    return names
+
+
+def _is_protected_root_name(
+    name: str,
+    protected_source_names: set[str],
+) -> bool:
+    folded = name.casefold()
+    return (
+        folded in _PROTECTED_ROOT_NAMES_FOLDED
+        or folded in protected_source_names
+        or (folded.startswith("vf_") and folded.endswith("_guide.md"))
+        or folded.endswith(".kdenlive.ass")
+    )
+
+
+def _validate_tidy_target(root: Path, *, force: bool) -> None:
+    if force:
+        return
+    if root.is_dir() and any(
+        (root / marker).exists() for marker in _WORKSPACE_MARKERS
+    ):
+        raise ValueError(
+            "unsafe_organize_target_workspace: directory looks like an "
+            "OpenCode workspace root, pass the project output "
+            "subdirectory instead"
+        )
+    has_project = root.is_dir() and (
+        (root / "_dados").is_dir()
+        or any(root.glob("*.kdenlive"))
+        or bool(_root_job_state_files(root))
+    )
+    if not has_project:
+        raise ValueError(
+            "unsafe_organize_target_not_project: directory has no "
+            "vf-studio project outputs"
+        )
+
+
+def _tidy_keep_set(
+    root: Path,
+    final_kdenlive: Path | str | None,
+    final_mp4: Path | str | None,
+) -> set[Path]:
+    keep: set[Path] = set()
+    kdenlive_files = sorted(root.glob("*.kdenlive"))
+    if final_kdenlive is not None:
+        keep.add(Path(final_kdenlive).expanduser().resolve())
+    elif kdenlive_files:
+        finals = [
+            path
+            for path in kdenlive_files
+            if path.name.endswith("final.kdenlive")
+        ]
+        chosen = (
+            finals[0]
+            if finals
+            else max(kdenlive_files, key=lambda p: p.stat().st_mtime)
+        )
+        keep.add(chosen.resolve())
+    if final_mp4 is not None:
+        keep.add(Path(final_mp4).expanduser().resolve())
+    else:
+        for candidate in sorted(root.glob("*final.mp4")):
+            keep.add(candidate.resolve())
+    for kept_path in list(keep):
+        if kept_path.suffix.lower() == ".kdenlive":
+            sidecar = kept_path.with_name(f"{kept_path.name}.ass")
+            if sidecar.is_file():
+                keep.add(sidecar.resolve())
+    return keep
+
+
+def _dry_run_tidy(
+    root: Path,
+    keep: set[Path],
+    protected_source_names: set[str],
+) -> dict[str, Any]:
+    would_move: list[str] = []
+    kept_root: list[str] = []
+    protected_skipped: list[str] = []
+    for candidate in sorted(root.iterdir(), key=lambda p: p.name):
+        if candidate.name == "_dados" or candidate.name.startswith("short_"):
+            kept_root.append(candidate.name)
+            continue
+        if candidate.is_file() and _is_protected_root_name(
+            candidate.name, protected_source_names
+        ):
+            protected_skipped.append(candidate.name)
+            kept_root.append(candidate.name)
+            continue
+        if candidate.is_dir():
+            if candidate.name == "manifests":
+                for child in sorted(candidate.iterdir(), key=lambda p: p.name):
+                    would_move.append(child.name)
+            elif candidate.name == "assets":
+                for child in sorted(candidate.iterdir(), key=lambda p: p.name):
+                    if child.is_dir():
+                        for grandchild in sorted(
+                            child.iterdir(), key=lambda p: p.name
+                        ):
+                            would_move.append(grandchild.name)
+            elif candidate.name == "stages":
+                would_move.append("stages/")
+            else:
+                kept_root.append(candidate.name)
+            continue
+        if not candidate.is_file():
+            continue
+        if candidate.resolve() in keep:
+            kept_root.append(candidate.name)
+            continue
+        would_move.append(candidate.name)
+    return {
+        "ok": True,
+        "dry_run": True,
+        "would_move": sorted(would_move),
+        "kept_root": sorted(kept_root),
+        "protected_skipped": sorted(protected_skipped),
+    }
+
+
+def tidy_project_output(
+    output_dir: Path | str,
+    *,
+    final_kdenlive: Path | str | None = None,
+    final_mp4: Path | str | None = None,
+    dry_run: bool = False,
+    force: bool = False,
+) -> dict[str, Any]:
+    """Move loose non-final files at the project root into ``_dados/``.
+
+    Refuses OpenCode workspace roots and non-project directories unless
+    ``force=True``. Protected metadata, guide files, native subtitle
+    sidecars and job ``source_video`` files never leave the root.
+    """
+    import shutil as _shutil
+
+    root = Path(output_dir).expanduser().resolve()
+    _validate_tidy_target(root, force=force)
+    keep = _tidy_keep_set(root, final_kdenlive, final_mp4)
+    protected_source_names = _protected_source_video_names(root)
+    if dry_run:
+        return _dry_run_tidy(root, keep, protected_source_names)
+    layout = ensure_project_layout(root)
+    moved: list[str] = []
+    protected_skipped: list[str] = []
+    for candidate in sorted(root.iterdir(), key=lambda p: p.name):
+        if candidate.name == "_dados" or candidate.name.startswith("short_"):
+            continue
+        if candidate.is_file() and _is_protected_root_name(
+            candidate.name, protected_source_names
+        ):
+            protected_skipped.append(candidate.name)
+            continue
+        if candidate.is_dir():
+            if candidate.name == "manifests":
+                for child in sorted(candidate.iterdir(), key=lambda p: p.name):
+                    target = _unique_destination(
+                        layout.manifests_dir / child.name
+                    )
+                    _shutil.move(str(child), str(target))
+                    moved.append(child.name)
+                candidate.rmdir()
+            elif candidate.name == "assets":
+                for child in sorted(candidate.iterdir(), key=lambda p: p.name):
+                    if child.is_dir():
+                        dest_dir = layout.dados_dir / "assets" / child.name
+                        dest_dir.mkdir(parents=True, exist_ok=True)
+                        for grandchild in sorted(
+                            child.iterdir(), key=lambda p: p.name
+                        ):
+                            target = _unique_destination(
+                                dest_dir / grandchild.name
+                            )
+                            _shutil.move(str(grandchild), str(target))
+                            moved.append(grandchild.name)
+                        child.rmdir()
+                candidate.rmdir()
+            elif candidate.name == "stages":
+                target = _unique_destination(
+                    layout.intermediarios_dir / "stages"
+                )
+                _shutil.move(str(candidate), str(target))
+                moved.append("stages/")
+            continue
+        if not candidate.is_file():
+            continue
+        if candidate.resolve() in keep:
+            continue
+        if candidate.suffix == ".json" and (
+            candidate.name == "job_state.json"
+            or candidate.name.endswith("_job_state.json")
+        ):
+            dest = layout.state_dir / candidate.name
+            if dest.is_file() and dest.resolve() != candidate.resolve():
+                _merge_job_state_into(dest, candidate)
+                moved.append(candidate.name)
+                continue
+        target_dir = _tidy_target_dir(layout, candidate)
+        target = _unique_destination(target_dir / candidate.name)
+        _shutil.move(str(candidate), str(target))
+        moved.append(candidate.name)
+    return {
+        "ok": True,
+        "output_dir": str(root),
+        "dry_run": False,
+        "kept": sorted(path.name for path in keep if path.is_file()),
+        "kept_root": sorted(p.name for p in root.iterdir()),
+        "protected_skipped": sorted(protected_skipped),
+        "moved": moved,
+        "layout": layout.as_dict(),
+    }
+
+
+def record_stage_metric(
+    output_dir: Path | str,
+    stage: str,
+    elapsed_sec: float,
+    meta: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Accumulate a stage timing in ``_dados/state/run_metrics.json``."""
+    layout = ensure_project_layout(output_dir)
+    path = layout.state_dir / "run_metrics.json"
+    metrics: dict[str, Any] = {}
+    if path.is_file():
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8-sig"))
+            if isinstance(payload, dict):
+                metrics = payload
+        except (OSError, ValueError, json.JSONDecodeError):
+            metrics = {}
+    stages = metrics.get("stages")
+    if not isinstance(stages, dict):
+        stages = {}
+    entry = stages.get(stage)
+    if not isinstance(entry, dict):
+        entry = {}
+    total = float(entry.get("elapsed_sec") or 0.0) + float(elapsed_sec)
+    count = int(entry.get("count") or 0) + 1
+    entry = {
+        "elapsed_sec": round(total, 3),
+        "count": count,
+        "last_meta": dict(meta or {}),
+    }
+    stages[stage] = entry
+    runs = metrics.get("runs")
+    if not isinstance(runs, list):
+        runs = []
+    runs.append(
+        {
+            "stage": stage,
+            "elapsed_sec": round(float(elapsed_sec), 3),
+            "meta": dict(meta or {}),
+        }
+    )
+    metrics = {"stages": stages, "runs": runs}
+    write_text_atomic(
+        path, json.dumps(metrics, ensure_ascii=False, indent=2) + "\n"
+    )
+    return metrics

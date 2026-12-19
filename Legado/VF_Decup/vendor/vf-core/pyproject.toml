@@ -1,0 +1,46 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "vf-core"
+version = "1.20.0"
+description = "Shared media, transcript and review primitives for VF tools"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "numpy>=1.26",
+    "pillow>=10",
+    "pydantic>=2.8",
+]
+
+[project.optional-dependencies]
+asr = ["faster-whisper>=1.1"]
+vision = ["opencv-python-headless>=4.10,<5"]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3",
+    "ruff>=0.8",
+]
+
+[project.scripts]
+vf-core = "vf_core.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/vf_core"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["vf_core"]

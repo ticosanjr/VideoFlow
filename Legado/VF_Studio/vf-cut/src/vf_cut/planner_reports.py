@@ -1,0 +1,915 @@
+"""Markdown/CSV report rendering and artifact writers for cut planning."""
+
+from __future__ import annotations
+
+import csv
+from collections.abc import Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import numpy as np
+from vf_core.contracts import (
+    AudioEnvelope,
+    EditedSentence,
+    EditedTranscript,
+    EditedWord,
+    write_json_atomic,
+)
+from vf_core.transcript import sanitize_transcript_text
+from vf_core.workspace import write_text_atomic
+
+from .acoustic import estimate_noise_floor_db
+from .models import (
+    SAMPLE_RATE,
+    AtomicClip,
+    CutMode,
+    CutPlan,
+    RiskyCut,
+    frame_to_sample,
+)
+from .planner_gates import _clip_text_tokens
+
+RISKY_CUT_MARGIN_DB = 20.0
+RISKY_CUT_ABSOLUTE_FLOOR_DB = -28.0
+RISKY_CUT_MARGIN_CAP_DB = 65.0
+
+
+@dataclass(frozen=True)
+class JoinDecision:
+    index: int
+    boundary_sample: int
+    requested: CutMode
+    applied: CutMode
+    delta_samples: int
+    reason: str
+
+
+@dataclass
+class PlanBuild:
+    plan: CutPlan
+    decisions: list[JoinDecision]
+    clips: list[AtomicClip] = field(default_factory=list)
+    auto_retake_ids: list[int] = field(default_factory=list)
+
+
+def _clamp_seconds(value: float, upper: float) -> float:
+    return max(0.0, min(value, upper))
+
+
+def build_edited_transcript(
+    plan: CutPlan,
+    clips: Sequence[AtomicClip],
+    *,
+    language: str = "pt",
+    edited_video: str = "",
+    aligned_clip_ids: Sequence[int] | None = None,
+    glossary: Sequence[str] | None = None,
+    text_corrections: dict[str, str] | None = None,
+) -> EditedTranscript:
+    aligned_ids = (
+        set(plan.aligned_clip_ids)
+        if aligned_clip_ids is None
+        else set(aligned_clip_ids)
+    )
+    dropped = set(plan.dropped_clip_ids)
+    kept = [
+        clip
+        for clip in clips
+        if clip.clip_id not in dropped and clip.kind == "speech"
+    ]
+    duration = plan.edited_duration_sec
+    sentences: list[EditedSentence] = []
+    last_word_end = 0.0
+    last_sentence_end = 0.0
+    sentence_id = 0
+    for segment in sorted(
+        plan.segments,
+        key=lambda item: item.timeline_in_frame,
+    ):
+        segment_source_in = segment.audio_source_in_sample
+        segment_source_out = segment.audio_source_out_sample
+        offset_samples = (
+            segment.audio_timeline_in_sample
+            - segment.audio_source_in_sample
+        )
+        for clip in sorted(kept, key=lambda item: item.start_sample):
+            clipped_clip_start = max(
+                clip.start_sample,
+                segment_source_in,
+            )
+            clipped_clip_end = min(
+                clip.end_sample,
+                segment_source_out,
+            )
+            if clipped_clip_end <= clipped_clip_start:
+                continue
+            words: list[EditedWord] = []
+            for word in clip.words:
+                clipped_start = max(
+                    word.start_sample,
+                    segment_source_in,
+                )
+                clipped_end = min(
+                    word.end_sample,
+                    segment_source_out,
+                )
+                if clipped_end <= clipped_start:
+                    continue
+                edited_start = _clamp_seconds(
+                    (clipped_start + offset_samples) / SAMPLE_RATE,
+                    duration,
+                )
+                edited_end = _clamp_seconds(
+                    (clipped_end + offset_samples) / SAMPLE_RATE,
+                    duration,
+                )
+                edited_end = max(edited_start, edited_end)
+                if edited_start < last_word_end:
+                    edited_start = last_word_end
+                    edited_end = max(edited_start, edited_end)
+                words.append(
+                    EditedWord(
+                        word=word.text,
+                        edited_start_sec=round(edited_start, 6),
+                        edited_end_sec=round(edited_end, 6),
+                        source_start_sec=round(
+                            clipped_start / SAMPLE_RATE,
+                            6,
+                        ),
+                        source_end_sec=round(
+                            clipped_end / SAMPLE_RATE,
+                            6,
+                        ),
+                        clip_id=str(clip.clip_id),
+                        prob=(
+                            word.probability
+                            if word.probability is not None
+                            else 1.0
+                        ),
+                        timing_source=(
+                            "ctc"
+                            if clip.clip_id in aligned_ids
+                            else "whisper"
+                        ),
+                    )
+                )
+                last_word_end = edited_end
+            if not words and (clip.words or not clip.text.strip()):
+                continue
+            sentence_start = _clamp_seconds(
+                (clipped_clip_start + offset_samples) / SAMPLE_RATE,
+                duration,
+            )
+            sentence_end = _clamp_seconds(
+                (clipped_clip_end + offset_samples) / SAMPLE_RATE,
+                duration,
+            )
+            sentence_end = max(sentence_start, sentence_end)
+            if sentence_start < last_sentence_end:
+                sentence_start = last_sentence_end
+                sentence_end = max(sentence_start, sentence_end)
+            text = (
+                " ".join(word.word for word in words)
+                if words
+                else clip.text.strip()
+            )
+            sentences.append(
+                EditedSentence(
+                    id=sentence_id,
+                    clip_id=str(clip.clip_id),
+                    edited_start_sec=round(sentence_start, 6),
+                    edited_end_sec=round(sentence_end, 6),
+                    source_start_sec=round(
+                        clipped_clip_start / SAMPLE_RATE,
+                        6,
+                    ),
+                    source_end_sec=round(
+                        clipped_clip_end / SAMPLE_RATE,
+                        6,
+                    ),
+                    text=text,
+                    words=words,
+                )
+            )
+            sentence_id += 1
+            last_sentence_end = sentence_end
+    transcript = EditedTranscript(
+        origin="vf_cut",
+        language=language,
+        source_video=str(Path(plan.source_path).resolve()),
+        edited_video=edited_video,
+        fps_num=plan.media.fps_num,
+        fps_den=plan.media.fps_den,
+        width=plan.media.width,
+        height=plan.media.height,
+        edited_duration_sec=duration,
+        sentences=sentences,
+    )
+    return sanitize_transcript_text(
+        transcript,
+        glossary=tuple(glossary or ()),
+        replacements=text_corrections or None,
+    )
+
+
+def build_source_transcript(
+    plan: CutPlan,
+    clips: Sequence[AtomicClip],
+    *,
+    language: str = "pt",
+) -> EditedTranscript:
+    """Pre-decupagem transcript: every speech clip in source time."""
+    sentences: list[EditedSentence] = []
+    for clip in sorted(
+        (c for c in clips if c.kind == "speech"),
+        key=lambda item: item.start_sample,
+    ):
+        words = [
+            EditedWord(
+                word=word.text,
+                edited_start_sec=round(
+                    word.start_sample / SAMPLE_RATE, 6
+                ),
+                edited_end_sec=round(
+                    word.end_sample / SAMPLE_RATE, 6
+                ),
+                source_start_sec=round(
+                    word.start_sample / SAMPLE_RATE, 6
+                ),
+                source_end_sec=round(
+                    word.end_sample / SAMPLE_RATE, 6
+                ),
+                clip_id=str(clip.clip_id),
+                prob=(
+                    word.probability
+                    if word.probability is not None
+                    else 1.0
+                ),
+            )
+            for word in clip.words
+        ]
+        sentences.append(
+            EditedSentence(
+                id=len(sentences),
+                clip_id=str(clip.clip_id),
+                edited_start_sec=round(
+                    clip.start_sample / SAMPLE_RATE, 6
+                ),
+                edited_end_sec=round(
+                    clip.end_sample / SAMPLE_RATE, 6
+                ),
+                source_start_sec=round(
+                    clip.start_sample / SAMPLE_RATE, 6
+                ),
+                source_end_sec=round(
+                    clip.end_sample / SAMPLE_RATE, 6
+                ),
+                text=(
+                    " ".join(word.word for word in words)
+                    if words
+                    else clip.text.strip()
+                ),
+                words=words,
+            )
+        )
+    return EditedTranscript(
+        origin="vf_cut",
+        language=language,
+        source_video=str(Path(plan.source_path).resolve()),
+        fps_num=plan.media.fps_num,
+        fps_den=plan.media.fps_den,
+        width=plan.media.width,
+        height=plan.media.height,
+        edited_duration_sec=float(plan.media.duration_sec),
+        sentences=sentences,
+    )
+
+
+def build_edited_audio_envelope(
+    plan: CutPlan,
+    rms_db_10ms: np.ndarray,
+) -> AudioEnvelope:
+    """Map 10 ms RMS bins exactly over the kept plan segments."""
+    rms = np.asarray(rms_db_10ms, dtype=np.float64).ravel()
+    samples_per_bin = max(1, SAMPLE_RATE // 100)
+    bins: list[float] = []
+    for segment in sorted(
+        plan.segments, key=lambda item: item.timeline_in_frame
+    ):
+        start_bin = int(segment.audio_source_in_sample) // samples_per_bin
+        end_bin = int(
+            -(-int(segment.audio_source_out_sample) // samples_per_bin)
+        )
+        start_bin = max(0, min(start_bin, len(rms)))
+        end_bin = max(start_bin, min(end_bin, len(rms)))
+        bins.extend(
+            round(float(value), 3) for value in rms[start_bin:end_bin]
+        )
+    noise_floor = (
+        estimate_noise_floor_db(np.asarray(bins, dtype=np.float64))
+        if bins
+        else -55.0
+    )
+    return AudioEnvelope(
+        sample_rate=16000,
+        hop_ms=10,
+        noise_floor_db=round(float(noise_floor), 3),
+        rms_db_10ms=bins,
+    )
+
+
+def write_edited_transcript(
+    work_dir: Path,
+    plan: CutPlan,
+    clips: Sequence[AtomicClip],
+    *,
+    language: str = "pt",
+    edited_video: str = "",
+    glossary: Sequence[str] | None = None,
+) -> Path:
+    transcript = build_edited_transcript(
+        plan,
+        clips,
+        language=language,
+        edited_video=edited_video,
+        glossary=glossary,
+    )
+    return write_json_atomic(
+        Path(work_dir) / "edited_transcript.json",
+        transcript,
+    )
+
+
+def _nearest_clip(
+    clips: Sequence[AtomicClip],
+    sample: int,
+) -> AtomicClip | None:
+    if not clips:
+        return None
+    return min(
+        clips,
+        key=lambda clip: min(
+            abs(sample - clip.start_sample),
+            abs(sample - clip.end_sample),
+        ),
+    )
+
+
+def _clip_edge_word(clip: AtomicClip, edge: str) -> str:
+    tokens = _clip_text_tokens(clip.text)
+    if not tokens:
+        return ""
+    return tokens[0] if edge == "start" else tokens[-1]
+
+
+def audit_risky_cuts(
+    plan: CutPlan,
+    rms_db_10ms: np.ndarray | None,
+    *,
+    noise_floor_db: float | None = None,
+    margin_db: float = RISKY_CUT_MARGIN_DB,
+    clips: Sequence[AtomicClip] | None = None,
+) -> list[RiskyCut]:
+    """List cut edges whose source energy is above the noise floor margin.
+
+    This is a read-only audit: it never mutates segments, removed segments or
+    the edited duration.
+    """
+    if rms_db_10ms is None:
+        return []
+    rms = np.asarray(rms_db_10ms, dtype=np.float64)
+    if rms.ndim != 1 or rms.size == 0:
+        return []
+
+    floor = (
+        estimate_noise_floor_db(rms)
+        if noise_floor_db is None
+        else float(noise_floor_db)
+    )
+    threshold = max(floor + margin_db, RISKY_CUT_ABSOLUTE_FLOOR_DB)
+    fps_num = plan.media.fps_num
+    fps_den = plan.media.fps_den
+    sample_rate = plan.media.sample_rate
+    bin_samples = max(1, sample_rate // 100)
+    total_frames = plan.media.total_frames
+
+    risky: list[RiskyCut] = []
+    for segment in plan.segments:
+        edges = (
+            ("start", segment.source_in_frame, segment.timeline_in_frame),
+            ("end", segment.source_out_frame, segment.timeline_out_frame),
+        )
+        for edge, source_frame, timeline_frame in edges:
+            if source_frame <= 0 or source_frame >= total_frames:
+                continue
+            source_sample = frame_to_sample(
+                source_frame, fps_num, fps_den, sample_rate
+            )
+            index = source_sample // bin_samples
+            if index >= rms.size:
+                continue
+            edge_db = float(rms[index])
+            if not np.isfinite(edge_db) or edge_db <= threshold:
+                continue
+            edit_sample = frame_to_sample(
+                timeline_frame, fps_num, fps_den, SAMPLE_RATE
+            )
+            matched = _nearest_clip(clips, source_sample) if clips else None
+            if matched is not None:
+                clip_id = f"C{matched.clip_id}"
+                nearby_word = _clip_edge_word(matched, edge)
+            else:
+                clip_id = segment.clip_id
+                nearby_word = ""
+            risky.append(
+                RiskyCut(
+                    clip_id=clip_id,
+                    edge=edge,
+                    edit_sec=edit_sample / SAMPLE_RATE,
+                    source_sec=source_sample / sample_rate,
+                    edge_db=edge_db,
+                    margin_above_floor_db=min(
+                        edge_db - floor,
+                        RISKY_CUT_MARGIN_CAP_DB,
+                    ),
+                    nearby_word=nearby_word,
+                )
+            )
+    return risky
+
+
+def _format_seconds(sample: int) -> str:
+    return f"{sample / SAMPLE_RATE:.3f}"
+
+
+def _render_audit(build: PlanBuild) -> str:
+    plan = build.plan
+    stats = plan.stats
+    lines = [
+        "# Cut Audit",
+        "",
+        f"**Source:** `{plan.source_path}`",
+        f"**Source duration:** {plan.media.duration_sec:.3f} s",
+        f"**Edited duration:** {plan.edited_duration_sec:.3f} s",
+        f"**Profile:** `{plan.aggressiveness}`",
+        f"**Cut mode:** `{plan.cut_mode}`",
+        f"**Cut offset:** {plan.cut_offset_ms} ms",
+        f"**Handle check:** {plan.handle_check}",
+        "",
+        "## Summary",
+        "",
+        "| Metric | Value |",
+        "| --- | --- |",
+        f"| segment_count | {stats.segment_count} |",
+        f"| removed_count | {stats.removed_count} |",
+        f"| applied_offsets_count | {stats.applied_offsets_count} |",
+        f"| skipped_offsets_count | {stats.skipped_offsets_count} |",
+        f"| clamped_offsets_count | {stats.clamped_offsets_count} |",
+        f"| rms_protected_edges | {stats.rms_protected_edges} |",
+        f"| auto_dropped_hallucinations | {stats.auto_dropped_hallucinations} |",
+        f"| auto_dropped_retakes | {stats.auto_dropped_retakes} |",
+        f"| confirmed_keep_clip_ids | {plan.confirmed_keep_clip_ids} |",
+        f"| confirm_drop_clip_ids | {plan.confirm_drop_clip_ids} |",
+        f"| confirm_verify_clip_ids | {plan.confirm_verify_clip_ids} |",
+        f"| aligned_clip_ids | {plan.aligned_clip_ids} |",
+        f"| aligner_error | {plan.aligner_error} |",
+        "",
+        "## Zero-repetition gate",
+        "",
+        f"**repetition_gate_passed:** {plan.repetition_gate_passed}",
+        f"**offset_status:** {plan.offset_status}",
+        "",
+    ]
+
+    if plan.residual_repetitions:
+        lines.extend(
+            [
+                "## Residual repetitions",
+                "",
+                "| Kind | Clips | Snippet | Similarity |",
+                "| --- | --- | --- | --- |",
+            ]
+        )
+        for residual in plan.residual_repetitions:
+            lines.append(
+                f"| {residual.kind} | {residual.sentence_ids} "
+                f"| {residual.snippet} | {residual.similarity:.3f} |"
+            )
+        lines.append("")
+    else:
+        lines.extend(["No residual repetitions.", ""])
+
+    if build.decisions:
+        lines.extend(
+            [
+                "## Joins",
+                "",
+                "| # | Boundary (s) | Requested | Applied | Delta (ms) | Reason |",
+                "| --- | --- | --- | --- | --- | --- |",
+            ]
+        )
+        for decision in build.decisions:
+            lines.append(
+                f"| {decision.index} | {_format_seconds(decision.boundary_sample)} "
+                f"| {decision.requested} | {decision.applied} "
+                f"| {decision.delta_samples / 48:.0f} | {decision.reason} |"
+            )
+    else:
+        lines.extend(["## Joins", "", "No internal joins."])
+
+    gaps = sorted(
+        (
+            removed
+            for removed in plan.removed_segments
+            if (
+                removed.source_out_sample - removed.source_in_sample
+            )
+            / SAMPLE_RATE
+            > 10.0
+        ),
+        key=lambda item: (
+            item.source_out_sample - item.source_in_sample
+        ),
+        reverse=True,
+    )[:10]
+    if gaps:
+        lines.extend(
+            [
+                "",
+                "## Maiores Gaps Removidos (> 10 s)",
+                "",
+                "| In (s) | Out (s) | Duration (s) | Reason |",
+                "| --- | --- | --- | --- |",
+            ]
+        )
+        for removed in gaps:
+            duration = (
+                removed.source_out_sample - removed.source_in_sample
+            ) / SAMPLE_RATE
+            lines.append(
+                f"| {_format_seconds(removed.source_in_sample)} "
+                f"| {_format_seconds(removed.source_out_sample)} "
+                f"| {duration:.3f} | {removed.reason} |"
+            )
+
+    lines.extend(
+        [
+            "",
+            "## Removed segments",
+            "",
+        ]
+    )
+    if plan.removed_segments:
+        lines.extend(
+            [
+                "| In (s) | Out (s) | Reason |",
+                "| --- | --- | --- |",
+            ]
+        )
+        for removed in plan.removed_segments:
+            lines.append(
+                f"| {_format_seconds(removed.source_in_sample)} "
+                f"| {_format_seconds(removed.source_out_sample)} "
+                f"| {removed.reason} |"
+            )
+    else:
+        lines.append("No removed segments.")
+
+    lines.append("")
+    return "\n".join(lines)
+
+
+def _mmss_d(seconds: float) -> str:
+    tenths = max(0, int(round(seconds * 10.0)))
+    minutes, remaining_tenths = divmod(tenths, 600)
+    return f"{minutes:02d}:{remaining_tenths / 10.0:04.1f}"
+
+
+def _manifest_glossary(work_dir: Path) -> list[str]:
+    import json as _json
+
+    manifest_path = Path(work_dir) / "manifest.json"
+    if not manifest_path.is_file():
+        return []
+    try:
+        payload = _json.loads(
+            manifest_path.read_text(encoding="utf-8-sig")
+        )
+    except (OSError, ValueError):
+        return []
+    raw = payload.get("glossary") if isinstance(payload, dict) else None
+    if not isinstance(raw, list):
+        return []
+    return [str(item) for item in raw if isinstance(item, str) and item]
+
+
+def _write_outputs(
+    work_dir: Path,
+    build: PlanBuild,
+    *,
+    language: str = "pt",
+) -> tuple[Path, Path]:
+    plan_path = work_dir / "cut_plan.json"
+    audit_path = work_dir / "cut_audit.md"
+    write_text_atomic(
+        plan_path,
+        build.plan.model_dump_json(indent=2) + "\n",
+    )
+    write_text_atomic(audit_path, _render_audit(build))
+    write_edited_transcript(
+        work_dir,
+        build.plan,
+        build.clips,
+        language=language,
+        glossary=_manifest_glossary(work_dir),
+    )
+    return plan_path, audit_path
+
+
+def _clip_text_in_range(
+    clip: AtomicClip,
+    start_sample: int,
+    end_sample: int,
+) -> str:
+    if not clip.words:
+        return clip.text
+    return " ".join(
+        word.text
+        for word in clip.words
+        if word.end_sample > start_sample
+        and word.start_sample < end_sample
+    )
+
+
+def _write_clip_review_artifacts(
+    work_dir: Path,
+    plan: CutPlan,
+    clips: Sequence[AtomicClip],
+    *,
+    auto_retake_ids: Sequence[int] = (),
+) -> None:
+    fps_num = plan.media.fps_num
+    fps_den = plan.media.fps_den
+    kept = {
+        clip.clip_id: clip
+        for clip in clips
+        if clip.clip_id not in set(plan.dropped_clip_ids)
+    }
+    lines = [
+        "# Review Script",
+        "",
+        "## Sumário",
+        "",
+        f"- edited_duration: {plan.edited_duration_sec:.3f} s",
+        f"- segment_count: {len(plan.segments)}",
+        f"- kept_clips: {len(kept)}",
+        f"- dropped_clips: {len(plan.dropped_clip_ids)}",
+        f"- risky_cuts: {len(plan.risky_cuts)}",
+        f"- review_flags: {len(plan.review_flags)}",
+        f"- confirmed_keep_clip_ids: {plan.confirmed_keep_clip_ids}",
+        f"- confirm_drop_clip_ids: {plan.confirm_drop_clip_ids}",
+        f"- confirm_verify_clip_ids: {plan.confirm_verify_clip_ids}",
+        f"- aligned_clip_ids: {plan.aligned_clip_ids}",
+        f"- aligner_error: {plan.aligner_error}",
+        "",
+    ]
+    lines.extend(["## Silêncios Longos Removidos (>= 30 s)", ""])
+    if plan.long_silent_gaps:
+        for gap in plan.long_silent_gaps:
+            visual = gap.visual_kind
+            if gap.visual_motion_score is not None:
+                visual = f"{visual} ({gap.visual_motion_score:.3f})"
+            lines.append(
+                f"- SRC {_mmss_d(gap.source_start_sec)}–"
+                f"{_mmss_d(gap.source_end_sec)} "
+                f"({gap.duration_sec:.1f} s; edit "
+                f"{_mmss_d(gap.edit_sec)}): {gap.reason}; "
+                f"visual={visual}"
+            )
+    else:
+        lines.append("Nenhum silêncio longo removido.")
+    lines.append("")
+    if plan.destructive_drop_warnings:
+        lines.extend(["## Cortes Destrutivos a Confirmar", ""])
+        for warning in plan.destructive_drop_warnings:
+            lines.append(
+                f"- C{warning.clip_id} "
+                f"({warning.unique_content_words} palavras de conteúdo; "
+                f"cobertura {warning.coverage_ratio:.0%}): "
+                f"{warning.text}"
+            )
+        lines.append("")
+    if plan.broken_continuity_warnings:
+        lines.extend(["## Continuidade Suspeita", ""])
+        for warning in plan.broken_continuity_warnings:
+            lines.append(
+                f"- C{warning.clip_id} após "
+                f"C{warning.previous_kept_clip_id}: "
+                f"descartados {warning.dropped_between_ids}; "
+                f"começa com “{warning.starts_with}”"
+            )
+        lines.append("")
+    for segment in plan.segments:
+        source_in = frame_to_sample(
+            segment.source_in_frame, fps_num, fps_den
+        )
+        source_out = frame_to_sample(
+            segment.source_out_frame, fps_num, fps_den
+        )
+        timeline_in = frame_to_sample(
+            segment.timeline_in_frame, fps_num, fps_den
+        )
+        timeline_out = frame_to_sample(
+            segment.timeline_out_frame, fps_num, fps_den
+        )
+        members = [
+            clip
+            for clip in sorted(kept.values(), key=lambda item: item.start_sample)
+            if clip.end_sample > source_in
+            and clip.start_sample < source_out
+        ]
+        if not members:
+            lines.append(
+                f"- **[EDIT {_mmss_d(timeline_in / SAMPLE_RATE)}–"
+                f"{_mmss_d(timeline_out / SAMPLE_RATE)} | "
+                f"SRC {_mmss_d(source_in / SAMPLE_RATE)}–"
+                f"{_mmss_d(source_out / SAMPLE_RATE)}]** "
+                f"`{segment.clip_id}`: [sem texto]"
+            )
+            continue
+        for clip in members:
+            text = _clip_text_in_range(clip, source_in, source_out)
+            lines.append(
+                f"- **[EDIT {_mmss_d(timeline_in / SAMPLE_RATE)}–"
+                f"{_mmss_d(timeline_out / SAMPLE_RATE)} | "
+                f"SRC {_mmss_d(clip.start_sample / SAMPLE_RATE)}–"
+                f"{_mmss_d(clip.end_sample / SAMPLE_RATE)}]** "
+                f"C{clip.clip_id}: {text or '[sem texto]'}"
+            )
+    lines.extend(["", "## Trechos Sem Fala Mantidos", ""])
+    non_speech = [
+        clip for clip in kept.values()
+        if clip.kind == "non_speech_audio"
+    ]
+    if non_speech:
+        for clip in non_speech:
+            lines.append(
+                f"- C{clip.clip_id} SRC "
+                f"{_mmss_d(clip.start_sample / SAMPLE_RATE)}–"
+                f"{_mmss_d(clip.end_sample / SAMPLE_RATE)}: "
+                f"{clip.text or '[música/ruído mantido]'}"
+            )
+    else:
+        lines.append("Nenhum trecho sem fala mantido.")
+    lines.extend(["", "## Gagueiras Internas (Revisar no Recut)", ""])
+    stutters = [
+        clip for clip in kept.values()
+        if "INTERNAL_STUTTER" in clip.flags
+    ]
+    if stutters:
+        for clip in stutters:
+            lines.append(
+                f"- C{clip.clip_id}: {clip.text} "
+                "(não cortado automaticamente)"
+            )
+    else:
+        lines.append("Nenhuma gagueira interna mantida.")
+    lines.extend(["", "## Blocos Sem Texto (Conferir)", ""])
+    empty_asr = [
+        clip for clip in kept.values()
+        if "EMPTY_ASR_CHECK" in clip.flags
+    ]
+    if empty_asr:
+        for clip in empty_asr:
+            lines.append(
+                f"- C{clip.clip_id} SRC "
+                f"{_mmss_d(clip.start_sample / SAMPLE_RATE)}–"
+                f"{_mmss_d(clip.end_sample / SAMPLE_RATE)}: "
+                "[sem texto] (ASR não retornou; bloco mantido)"
+            )
+    else:
+        lines.append("Nenhum bloco sem texto.")
+    lines.extend(["", "## Reinícios Internos (Revisar no Recut)", ""])
+    restarts = [
+        clip for clip in kept.values()
+        if "INTERNAL_RESTART" in clip.flags
+    ]
+    if restarts:
+        for clip in restarts:
+            lines.append(
+                f"- C{clip.clip_id}: {clip.text} "
+                "(recomeço interno; não cortado automaticamente)"
+            )
+    else:
+        lines.append("Nenhum reinício interno.")
+    lines.extend(["", "## Cortes Arriscados", ""])
+    if plan.risky_cuts:
+        for risky in plan.risky_cuts:
+            word = risky.nearby_word or "[sem palavra próxima]"
+            lines.append(
+                f"- {risky.clip_id} {risky.edge} "
+                f"SRC {_mmss_d(risky.source_sec)}: "
+                f"{risky.edge_db:.1f} dBFS ({word})"
+            )
+    else:
+        lines.append("Nenhum corte arriscado.")
+    lines.append("")
+    write_text_atomic(
+        work_dir / "review_script.md",
+        "\n".join(lines),
+    )
+
+    ordered = sorted(clips, key=lambda item: item.start_sample)
+    next_by_id: dict[int, AtomicClip | None] = {}
+    for index, clip in enumerate(ordered):
+        next_by_id[clip.clip_id] = next(
+            (
+                item
+                for item in ordered[index + 1 :]
+                if item.clip_id not in set(plan.dropped_clip_ids)
+            ),
+            None,
+        )
+    diff_lines = [
+        "# Clipes Descartados",
+        "",
+        "| Clipe | SRC | Motivo | Texto descartado | Próximo clipe mantido |",
+        "| --- | --- | --- | --- | --- |",
+    ]
+    for clip in ordered:
+        if clip.clip_id not in set(plan.dropped_clip_ids):
+            continue
+        next_clip = next_by_id.get(clip.clip_id)
+        next_text = (
+            f"C{next_clip.clip_id}: {next_clip.text or '[sem texto]'}"
+            if next_clip is not None
+            else "[fim]"
+        )
+        labels: list[str] = []
+        if clip.clip_id in set(auto_retake_ids):
+            labels.append("AUTO_RETAKE")
+        if "HALLUCINATION" in clip.flags:
+            labels.append("HALLUCINATION")
+        reason = " + ".join(labels) if labels else "descartado manualmente"
+        diff_lines.append(
+            f"| C{clip.clip_id} | "
+            f"{_mmss_d(clip.start_sample / SAMPLE_RATE)}–"
+            f"{_mmss_d(clip.end_sample / SAMPLE_RATE)} | "
+            f"{reason} | {clip.text or '[sem texto]'} | "
+            f"{next_text} |"
+        )
+    write_text_atomic(
+        work_dir / "dropped_clips_diff.md",
+        "\n".join(diff_lines) + "\n",
+    )
+
+
+def _write_clip_csv(work_dir: Path, plan: CutPlan) -> None:
+    with (work_dir / "cut_plan.csv").open(
+        "w", encoding="utf-8", newline=""
+    ) as handle:
+        writer = csv.DictWriter(
+            handle,
+            fieldnames=[
+                "clip_id",
+                "source_in_s",
+                "source_out_s",
+                "timeline_in_s",
+                "timeline_out_s",
+                "duration_s",
+                "applied_join_in",
+            ],
+        )
+        writer.writeheader()
+        for segment in plan.segments:
+            source_in = frame_to_sample(
+                segment.source_in_frame,
+                plan.media.fps_num,
+                plan.media.fps_den,
+            )
+            source_out = frame_to_sample(
+                segment.source_out_frame,
+                plan.media.fps_num,
+                plan.media.fps_den,
+            )
+            timeline_in = frame_to_sample(
+                segment.timeline_in_frame,
+                plan.media.fps_num,
+                plan.media.fps_den,
+            )
+            timeline_out = frame_to_sample(
+                segment.timeline_out_frame,
+                plan.media.fps_num,
+                plan.media.fps_den,
+            )
+            writer.writerow(
+                {
+                    "clip_id": segment.clip_id,
+                    "source_in_s": f"{source_in / SAMPLE_RATE:.3f}",
+                    "source_out_s": f"{source_out / SAMPLE_RATE:.3f}",
+                    "timeline_in_s": f"{timeline_in / SAMPLE_RATE:.3f}",
+                    "timeline_out_s": f"{timeline_out / SAMPLE_RATE:.3f}",
+                    "duration_s": f"{(source_out - source_in) / SAMPLE_RATE:.3f}",
+                    "applied_join_in": segment.applied_join_in,
+                }
+            )

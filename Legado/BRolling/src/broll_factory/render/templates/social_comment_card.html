@@ -1,0 +1,159 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<title>Social Comment Card</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { width: 100%; height: 100%; overflow: hidden; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    display: grid; place-items: center;
+    background: radial-gradient(1200px 800px at 30% 20%, #2b3a4a 0%, #0b1220 60%, #05080f 100%);
+  }
+  body.alpha { background: transparent; }
+  #stage { display: grid; place-items: center; width: 100%; height: 100%; }
+  #card {
+    width: min(1020px, 90vw);
+    max-height: 94vh;
+    padding: 44px 48px;
+    border-radius: 24px;
+    background: #15202b;
+    color: #e7e9ea;
+    box-shadow: 0 30px 80px rgba(0,0,0,0.55), 0 4px 18px rgba(0,0,0,0.35);
+    transform-origin: center center;
+    will-change: transform, opacity;
+  }
+  .social-header { display: flex; align-items: center; gap: 18px; }
+  .social-avatar {
+    width: 76px; height: 76px; border-radius: 50%; flex: none;
+    display: grid; place-items: center; color: #fff; font-weight: 700; font-size: 32px;
+    background: var(--accent, #1d9bf0);
+  }
+  .social-author { font-size: 30px; font-weight: 700; }
+  .social-meta { font-size: 23px; color: #8b98a5; margin-top: 2px; }
+  .social-platform { margin-left: auto; font-size: 18px; font-weight: 700; letter-spacing: 0.12em; text-transform: uppercase; color: var(--accent, #1d9bf0); white-space: nowrap; }
+  .social-created { font-size: 20px; color: #8b98a5; white-space: nowrap; margin-left: 20px; }
+  .social-text { margin-top: 28px; font-size: 40px; line-height: 1.42; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .social-text mark {
+    color: inherit;
+    border-radius: 8px;
+    padding: 0 4px;
+    background: linear-gradient(90deg, rgba(29,155,240,0.0) 0%, rgba(29,155,240,0.45) 100%);
+    background-size: 0% 100%;
+    background-repeat: no-repeat;
+  }
+  .social-reply { margin-top: 28px; margin-left: 44px; padding: 20px 24px; border-left: 4px solid var(--accent, #1d9bf0); border-radius: 0 14px 14px 0; background: rgba(255,255,255,0.06); }
+  .social-reply-author { font-size: 23px; font-weight: 700; }
+  .social-reply-text { margin-top: 6px; font-size: 25px; line-height: 1.4; color: #d6dde6; }
+  .social-stats { display: flex; gap: 34px; margin-top: 28px; font-size: 22px; color: #8b98a5; }
+  @media (max-aspect-ratio: 3/4) {
+    #card { width: 94vw; padding: 34px 28px; }
+    .social-text { font-size: 30px; }
+    .social-avatar { width: 60px; height: 60px; font-size: 25px; }
+  }
+</style>
+</head>
+<body>
+<div id="stage"></div>
+<script src="_common.js"></script>
+<script>
+(function () {
+  "use strict";
+  var state = null;
+  var cardEl = null;
+  var markEl = null;
+  var styleObj = null;
+  var Common = window.__BrollCommon;
+  var el = Common.el;
+  var waitForImages = Common.waitForImages;
+
+  var PLATFORMS = {
+    youtube: { label: "YouTube", color: "#e62117" },
+    reddit: { label: "Reddit", color: "#ff4500" },
+    linkedin: { label: "LinkedIn", color: "#0a66c2" },
+    github: { label: "GitHub", color: "#333333" },
+    callout: { label: "Nota", color: "#f59e0b" },
+    definition: { label: "Definição", color: "#2563eb" }
+  };
+
+  window.__initTemplate = async function (payload) {
+    state = payload || {};
+    markEl = null;
+    styleObj = (state.style && typeof state.style === "object") ? state.style : null;
+    document.body.className = (state.alpha === true || (styleObj && styleObj.alpha === true)) ? "alpha" : "";
+    var platform = PLATFORMS[state.platform] ? state.platform : "youtube";
+    var platformInfo = PLATFORMS[platform];
+
+    var stage = document.getElementById("stage");
+    stage.replaceChildren();
+    var alphaOn = state.alpha === true || (styleObj && styleObj.alpha === true);
+    if (styleObj && styleObj.wallpaper && !alphaOn) {
+      Common.applyWallpaper(stage, styleObj.wallpaper);
+    }
+    cardEl = el("div", null);
+    cardEl.id = "card";
+
+    var header = el("div", "social-header");
+    var authorName = typeof state.author_name === "string" ? state.author_name : "?";
+    var avatar = el("div", "social-avatar", authorName.trim().charAt(0).toUpperCase() || "?");
+    avatar.style.background = platformInfo.color;
+    header.appendChild(avatar);
+    var authorBox = el("div", null);
+    authorBox.appendChild(el("div", "social-author", authorName));
+    if (typeof state.author_meta === "string" && state.author_meta) {
+      authorBox.appendChild(el("div", "social-meta", state.author_meta));
+    }
+    header.appendChild(authorBox);
+    if (typeof state.created_at === "string" && state.created_at) {
+      header.appendChild(el("span", "social-created", state.created_at));
+    }
+    header.appendChild(el("span", "social-platform", platformInfo.label));
+    cardEl.appendChild(header);
+
+    var textBox = el("div", "social-text");
+    markEl = Common.appendHighlighted(
+      textBox,
+      typeof state.text === "string" ? state.text : "",
+      typeof state.highlight_phrase === "string" ? state.highlight_phrase : null
+    );
+    cardEl.appendChild(textBox);
+
+    if (typeof state.reply_text === "string" && state.reply_text) {
+      var reply = el("div", "social-reply");
+      if (typeof state.reply_author === "string" && state.reply_author) {
+        reply.appendChild(el("div", "social-reply-author", state.reply_author));
+      }
+      reply.appendChild(el("div", "social-reply-text", state.reply_text));
+      cardEl.appendChild(reply);
+    }
+
+    var stats = el("div", "social-stats");
+    if (typeof state.likes === "number") {
+      stats.appendChild(el("span", null, "♥ " + state.likes));
+    }
+    if (typeof state.replies_count === "number") {
+      stats.appendChild(el("span", null, "Respostas: " + state.replies_count));
+    }
+    if (stats.childNodes.length > 0) { cardEl.appendChild(stats); }
+
+    stage.appendChild(cardEl);
+    if (styleObj) { Common.applyCardStyle(cardEl, styleObj, state); }
+    if (document.fonts && document.fonts.ready) { await document.fonts.ready; }
+    await waitForImages(cardEl);
+    window.__renderFrame(0, 2);
+    return true;
+  };
+
+  window.__renderFrame = function (frameIndex, totalFrames) {
+    if (!cardEl) { return true; }
+    if (styleObj) {
+      return Common.applyCardMotionV2(cardEl, markEl, styleObj, frameIndex, totalFrames);
+    }
+    return Common.applyCardMotion(cardEl, markEl, "zoom_in", frameIndex, totalFrames);
+  };
+
+})();
+</script>
+</body>
+</html>

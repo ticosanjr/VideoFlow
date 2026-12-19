@@ -1,0 +1,53 @@
+{
+  "input": {
+    "maxFileSize": 1048576
+  },
+  "output": {
+    "filePath": "repomix-broll-factory-v0.14.0.md",
+    "style": "markdown"
+  },
+  "include": [
+    "src/**/*",
+    "pyproject.toml",
+    "README.md",
+    "broll-factory.bat",
+    ".env.example",
+    ".gitignore"
+  ],
+  "ignore": {
+    "useGitignore": true,
+    "useDotIgnore": true,
+    "customPatterns": [
+      ".venv",
+      "data",
+      "dist",
+      "*.mp4",
+      "*.webm",
+      "*.db",
+      "*.mov",
+      "*.wav",
+      "*.mp3",
+      "*.ogg",
+      "*.flac",
+      "*.fcpxml",
+      "*.jsonl",
+      "*.log",
+      "*.zip",
+      "data/**",
+      ".venv/**",
+      "dist/**",
+      "__pycache__",
+      "*.pyc",
+      ".pytest_cache",
+      ".mypy_cache",
+      ".ruff_cache",
+      "repomix-*.md",
+      "repomix-*.xml",
+      "repomix-output*",
+      ".git"
+    ]
+  },
+  "security": {
+    "enableSecurityCheck": true
+  }
+}

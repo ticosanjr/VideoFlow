@@ -1,0 +1,27 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Runtime / testes locais
+.vf_decup_test/
+vf_decup/work/
+vf_decup/out/
+vf_decup/render/
+vf_decup/exports/
+TesteRapido/
+
+# Segredos / editores
+.env
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

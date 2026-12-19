@@ -1,0 +1,208 @@
+{
+  "schema_version": 1,
+  "packages": [
+    {
+      "name": "vf-core",
+      "path": "vf-core",
+      "extras": [
+        "asr",
+        "vision"
+      ],
+      "health_entry": "vf-core"
+    },
+    {
+      "name": "vf-cut",
+      "path": "vf-cut",
+      "extras": [
+        "align"
+      ],
+      "health_entry": "vf-cut"
+    },
+    {
+      "name": "vf-captions",
+      "path": "vf-captions",
+      "extras": [
+        "asr",
+        "align"
+      ],
+      "health_entry": "vf-captions"
+    },
+    {
+      "name": "vf-broll",
+      "path": "vf-broll",
+      "extras": [],
+      "health_entry": "vf-broll"
+    },
+    {
+      "name": "vf-audio",
+      "path": "vf-audio",
+      "extras": [],
+      "health_entry": "vf-audio"
+    },
+    {
+      "name": "vf-shorts",
+      "path": "vf-shorts",
+      "extras": [],
+      "health_entry": "vf-shorts"
+    },
+    {
+      "name": "vf-motion",
+      "path": "vf-motion",
+      "extras": [
+        "matte"
+      ],
+      "health_entry": "vf-motion"
+    }
+  ],
+  "mcps": [
+    {
+      "name": "vf-cut",
+      "project": "vf-cut",
+      "extras": [
+        "align"
+      ],
+      "entry": "vf-cut-mcp",
+      "guide": "vf-cut/AGENTS.md"
+    },
+    {
+      "name": "vf-captions",
+      "project": "vf-captions",
+      "extras": [
+        "asr",
+        "align"
+      ],
+      "entry": "vf-captions-mcp",
+      "guide": "vf-captions/AGENTS.md"
+    },
+    {
+      "name": "vf-broll",
+      "project": "vf-broll",
+      "extras": [],
+      "entry": "vf-broll-mcp",
+      "guide": "vf-broll/AGENTS.md"
+    },
+    {
+      "name": "vf-audio",
+      "project": "vf-audio",
+      "extras": [],
+      "entry": "vf-audio-mcp",
+      "guide": "vf-audio/AGENTS.md"
+    },
+    {
+      "name": "vf-shorts",
+      "project": "vf-shorts",
+      "extras": [],
+      "entry": "vf-shorts-mcp",
+      "guide": "vf-shorts/AGENTS.md"
+    },
+    {
+      "name": "vf-motion",
+      "project": "vf-motion",
+      "extras": [
+        "matte"
+      ],
+      "entry": "vf-motion-mcp",
+      "guide": "vf-motion/AGENTS.md"
+    }
+  ],
+  "profiles": {
+    "all": [
+      "vf-cut",
+      "vf-captions",
+      "vf-broll",
+      "vf-audio",
+      "vf-shorts",
+      "vf-motion"
+    ],
+    "youtube": [
+      "vf-cut",
+      "vf-captions",
+      "vf-broll",
+      "vf-audio",
+      "vf-motion"
+    ],
+    "shorts": [
+      "vf-cut",
+      "vf-captions",
+      "vf-broll",
+      "vf-audio",
+      "vf-shorts"
+    ],
+    "minimal": [
+      "vf-cut",
+      "vf-captions"
+    ]
+  },
+  "recipes": [
+    {
+      "name": "teste-completo",
+      "source": "recipes/teste_completo.md",
+      "description": "Executa teste completo de todos os MCPs instalados sobre o video na pasta raiz"
+    },
+    {
+      "name": "decupar",
+      "source": "recipes/decupar.md",
+      "description": "Decupa o video da pasta raiz em modo 2b sem gerar MP4"
+    },
+    {
+      "name": "youtube",
+      "source": "recipes/youtube.md",
+      "description": "Monta o video longo completo em um unico kdenlive cumulativo"
+    },
+    {
+      "name": "shorts",
+      "source": "recipes/shorts.md",
+      "description": "Cria 3 Shorts 9:16 distintos a partir do video longo"
+    },
+    {
+      "name": "paula-simples",
+      "source": "recipes/paula_simples.md",
+      "description": "Video longo limpo so com voz, camera hibrida e legendas smart contidas"
+    },
+    {
+      "name": "paula-full",
+      "source": "recipes/paula_full.md",
+      "description": "Video longo completo com B-roll denso, camera hibrida e legendas frequentes"
+    },
+    {
+      "name": "dark-channel",
+      "source": "recipes/dark_channel.md",
+      "description": "Video faceless com B-roll cobrindo 100% e hide_v1, aceita audio puro"
+    },
+    {
+      "name": "tech-demo",
+      "source": "recipes/tech_demo.md",
+      "description": "Demo tecnica com graficos de codigo e camera semantica"
+    },
+    {
+      "name": "news-rapido",
+      "source": "recipes/news_rapido.md",
+      "description": "Video de noticias agil com camera hibrida e legendas frequentes"
+    },
+    {
+      "name": "aula-limpa",
+      "source": "recipes/aula_limpa.md",
+      "description": "Aula direta so com voz tratada e capitulos para publicar"
+    },
+    {
+      "name": "short-viral",
+      "source": "recipes/short_viral.md",
+      "description": "Short viral de apresentador com camera ativa e B-rolls rapidos"
+    },
+    {
+      "name": "short-demo",
+      "source": "recipes/short_demo.md",
+      "description": "Short tecnico com tela embaixo e cards de codigo"
+    },
+    {
+      "name": "short-split-broll",
+      "source": "recipes/short_split_broll.md",
+      "description": "Short dividido com B-roll rotativo na metade inferior"
+    },
+    {
+      "name": "short-dark",
+      "source": "recipes/short_dark.md",
+      "description": "Short faceless com B-roll cobrindo 100% do video"
+    }
+  ]
+}

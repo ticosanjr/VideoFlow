@@ -1,0 +1,664 @@
+"""Read-only acoustic audit and surgical micro-verify for vf_decup v6.0."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import time
+import unicodedata
+from collections.abc import Callable, Sequence
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+from vf_core.workspace import write_text_atomic
+
+from . import asr
+from .acoustic import (
+    BIN_SAMPLES_16K,
+    compute_rms_and_hf_10ms,
+    estimate_hf_noise_floor_db,
+    estimate_noise_floor_db,
+)
+from .models import (
+    SAMPLE_RATE,
+    CutPlan,
+    VerifySummary,
+    WordGraph,
+)
+
+detect_cuda_available = asr.detect_cuda_available
+
+VERIFY_SAMPLE_RATE = 16000
+SCALE_48K = SAMPLE_RATE // VERIFY_SAMPLE_RATE
+SEAM_WINDOW_HALF_SEC = 1.5
+SEAM_WINDOW_SEC = 3.0
+FULL_VERIFY_CHUNK_SEC = 25.0
+DEAD_RMS_MARGIN_DB = 4.5
+DEAD_HF_MARGIN_DB = 9.0
+SEAM_RISKY_TOLERANCE_SEC = 0.35
+_WORD_RE = re.compile(r"[a-z0-9]+")
+_STUTTER_STOPWORDS = frozenset(
+    {"que", "muito", "bem", "mais", "ja", "devagar", "pouco", "nao", "sem", "nem", "nunca"}
+)
+
+
+def _fold(text: str) -> str:
+    normalized = unicodedata.normalize("NFKD", str(text).casefold())
+    return "".join(
+        character
+        for character in normalized
+        if not unicodedata.combining(character)
+    )
+
+
+def _tokens(text: str) -> list[str]:
+    return _WORD_RE.findall(_fold(text))
+
+
+def compute_plan_signature(plan: CutPlan) -> str:
+    """Return a deterministic SHA-256 of plan version and cut segments."""
+    payload = {
+        "version": plan.version,
+        "segments": [
+            {
+                "source_in_frame": segment.source_in_frame,
+                "source_out_frame": segment.source_out_frame,
+                "audio_source_in_sample": segment.audio_source_in_sample,
+                "audio_source_out_sample": segment.audio_source_out_sample,
+                "fade_in_samples": segment.fade_in_samples,
+                "fade_out_samples": segment.fade_out_samples,
+                "force_fade_in": segment.force_fade_in,
+                "force_fade_out": segment.force_fade_out,
+            }
+            for segment in plan.segments
+        ],
+    }
+    encoded = json.dumps(
+        payload,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _sample_16k(sample_48k: int, audio_size: int) -> int:
+    converted = int(round(sample_48k * VERIFY_SAMPLE_RATE / SAMPLE_RATE))
+    return max(0, min(converted, audio_size))
+
+
+def _apply_linear_fades(
+    chunk: np.ndarray,
+    *,
+    fade_in_samples: int,
+    fade_out_samples: int,
+) -> np.ndarray:
+    result = np.asarray(chunk, dtype=np.float32).copy()
+    size = result.size
+    if size <= 0:
+        return result
+    fade_in = min(
+        max(0, int(round(fade_in_samples * VERIFY_SAMPLE_RATE / SAMPLE_RATE))),
+        size,
+    )
+    fade_out = min(
+        max(0, int(round(fade_out_samples * VERIFY_SAMPLE_RATE / SAMPLE_RATE))),
+        size - fade_in if size > fade_in else size,
+    )
+    if fade_in > 0:
+        ramp = np.linspace(0.0, 1.0, fade_in, dtype=np.float32)
+        result[:fade_in] *= ramp
+    if fade_out > 0:
+        ramp = np.linspace(1.0, 0.0, fade_out, dtype=np.float32)
+        result[size - fade_out :] *= ramp
+    return result
+
+
+def render_edited_audio_16k(
+    plan: CutPlan,
+    audio_16k: np.ndarray,
+) -> tuple[np.ndarray, list[dict[str, object]]]:
+    """Concatenate edited audio applying linear fades and returning seams."""
+    audio = np.asarray(audio_16k, dtype=np.float32)
+    if audio.ndim != 1:
+        raise ValueError("audio_16k must be one-dimensional")
+    parts: list[np.ndarray] = []
+    segment_specs: list[tuple[Any, int]] = []
+    for segment in plan.segments:
+        start = _sample_16k(segment.audio_source_in_sample, audio.size)
+        end = _sample_16k(segment.audio_source_out_sample, audio.size)
+        if end <= start:
+            continue
+        chunk = _apply_linear_fades(
+            audio[start:end],
+            fade_in_samples=segment.fade_in_samples,
+            fade_out_samples=segment.fade_out_samples,
+        )
+        parts.append(chunk)
+        segment_specs.append((segment, chunk.size))
+    if not parts:
+        return np.empty(0, dtype=np.float32), []
+
+    rendered = np.ascontiguousarray(np.concatenate(parts), dtype=np.float32)
+    seams: list[dict[str, object]] = []
+    cumulative = 0
+    previous_clip_id = ""
+    previous_segment = None
+    for index, (segment, size) in enumerate(segment_specs):
+        if index > 0 and previous_segment is not None:
+            seam_edit_sec = cumulative / VERIFY_SAMPLE_RATE
+            risky = bool(
+                previous_segment.force_fade_out
+                or segment.force_fade_in
+                or any(
+                    abs(item.edit_sec - seam_edit_sec) <= SEAM_RISKY_TOLERANCE_SEC
+                    or item.clip_id in {previous_clip_id, segment.clip_id}
+                    for item in plan.risky_cuts
+                )
+            )
+            seams.append(
+                {
+                    "seam_edit_sec": round(seam_edit_sec, 6),
+                    "left_clip_id": previous_clip_id,
+                    "right_clip_id": segment.clip_id,
+                    "risky": risky,
+                }
+            )
+        cumulative += size
+        previous_clip_id = segment.clip_id
+        previous_segment = segment
+    return rendered, seams
+
+
+def detect_dead_silences(
+    edited_audio_16k: np.ndarray,
+    *,
+    noise_floor_db: float,
+    hf_floor_db: float,
+    max_allowed_silence_ms: int,
+) -> list[dict[str, object]]:
+    """Scan 100% of edited audio for continuous dead silences in both bands."""
+    audio = np.asarray(edited_audio_16k, dtype=np.float32)
+    if audio.ndim != 1 or audio.size < BIN_SAMPLES_16K:
+        return []
+    rms, hf_rms = compute_rms_and_hf_10ms(audio)
+    size = min(rms.size, hf_rms.size)
+    if size == 0:
+        return []
+    rms = rms[:size]
+    hf_rms = hf_rms[:size]
+    silent = (rms <= float(noise_floor_db) + DEAD_RMS_MARGIN_DB) & (
+        hf_rms <= float(hf_floor_db) + DEAD_HF_MARGIN_DB
+    )
+    min_bins = max(1, int(round(max_allowed_silence_ms / 10.0)))
+    dead: list[dict[str, object]] = []
+    start: int | None = None
+    for index, value in enumerate(silent):
+        if value and start is None:
+            start = index
+        elif not value and start is not None:
+            if index - start >= min_bins:
+                start_sec = start * 0.01
+                duration_sec = (index - start) * 0.01
+                dead.append(
+                    {
+                        "edit_sec": round(start_sec, 3),
+                        "start_sec": round(start_sec, 3),
+                        "end_sec": round(index * 0.01, 3),
+                        "duration_sec": round(duration_sec, 3),
+                    }
+                )
+            start = None
+    if start is not None and size - start >= min_bins:
+        start_sec = start * 0.01
+        duration_sec = (size - start) * 0.01
+        dead.append(
+            {
+                "edit_sec": round(start_sec, 3),
+                "start_sec": round(start_sec, 3),
+                "end_sec": round(size * 0.01, 3),
+                "duration_sec": round(duration_sec, 3),
+            }
+        )
+    return dead
+
+
+def _risky_seams(
+    plan: CutPlan,
+    graph: WordGraph,
+    seams: Sequence[dict[str, object]],
+) -> set[int]:
+    risky_indices: set[int] = set()
+    segments_by_clip = {segment.clip_id: segment for segment in plan.segments}
+    dropped_clip_ids = set(plan.dropped_clip_ids)
+    dropped_word_ids = set(plan.dropped_word_ids)
+    retake_clip_ids = {
+        clip.clip_id
+        for clip in graph.clips
+        if "RETAKE_CANDIDATE" in clip.flags
+    }
+    retake_words = {
+        word.word_id
+        for word in graph.words
+        if "RETAKE_CANDIDATE" in word.flags
+    }
+    trim_clip_ids = {trim.clip_id for trim in plan.applied_trims}
+    trim_words = [
+        word
+        for word in graph.words
+        if (
+            word.dropped
+            and (
+                word.drop_reason in {"trim", "range"}
+                or word.clip_id in trim_clip_ids
+            )
+        )
+        or word.word_id in dropped_word_ids
+    ]
+    for index, seam in enumerate(seams):
+        seam_sec = float(seam["seam_edit_sec"])
+        left = segments_by_clip.get(str(seam["left_clip_id"]))
+        right = segments_by_clip.get(str(seam["right_clip_id"]))
+        risky = False
+        if left is not None and right is not None:
+            if left.force_fade_out or right.force_fade_in:
+                risky = True
+        for item in plan.risky_cuts:
+            if (
+                abs(item.edit_sec - seam_sec) <= SEAM_RISKY_TOLERANCE_SEC
+                or item.clip_id in {seam["left_clip_id"], seam["right_clip_id"]}
+            ):
+                risky = True
+                break
+        if not risky and plan.applied_trims and not trim_words:
+            risky = True
+        if not risky and left is not None and right is not None:
+            gap_start = left.audio_source_out_sample
+            gap_end = right.audio_source_in_sample
+            low = min(gap_start, gap_end) - 4800
+            high = max(gap_start, gap_end) + 4800
+            if any(
+                word.acoustic_end_sample > low
+                and word.acoustic_start_sample < high
+                for word in trim_words
+            ):
+                risky = True
+            if not risky:
+                for clip in graph.clips:
+                    if clip.clip_id not in retake_clip_ids:
+                        continue
+                    clip_dropped = clip.clip_id in dropped_clip_ids or any(
+                        word.clip_id == clip.clip_id
+                        and word.word_id in retake_words
+                        and word.dropped
+                        for word in graph.words
+                    )
+                    if not clip_dropped:
+                        continue
+                    if (
+                        clip.end_sample > min(gap_start, gap_end) - 48000
+                        and clip.start_sample < max(gap_start, gap_end) + 48000
+                    ):
+                        risky = True
+                        break
+            if not risky:
+                low_gap = min(gap_start, gap_end) - 48000
+                high_gap = max(gap_start, gap_end) + 48000
+                for word in graph.words:
+                    if word.word_id not in retake_words or not word.dropped:
+                        continue
+                    if (
+                        word.acoustic_end_sample > low_gap
+                        and word.acoustic_start_sample < high_gap
+                    ):
+                        risky = True
+                        break
+        if risky:
+            risky_indices.add(index)
+    return risky_indices
+
+
+def _select_windows(
+    plan: CutPlan,
+    graph: WordGraph,
+    rendered: np.ndarray,
+    seams: Sequence[dict[str, object]],
+    *,
+    full_verify: bool,
+) -> list[tuple[int, int]]:
+    total = int(rendered.size)
+    if total <= 0:
+        return []
+    if full_verify:
+        chunk = max(1, int(round(FULL_VERIFY_CHUNK_SEC * VERIFY_SAMPLE_RATE)))
+        return [
+            (start, min(total, start + chunk))
+            for start in range(0, total, chunk)
+            if min(total, start + chunk) > start
+        ]
+    risky_indices = _risky_seams(plan, graph, seams)
+    if not risky_indices:
+        return []
+    half = int(round(SEAM_WINDOW_HALF_SEC * VERIFY_SAMPLE_RATE))
+    intervals: list[tuple[int, int]] = []
+    for index in sorted(risky_indices):
+        seam_sec = float(seams[index]["seam_edit_sec"])
+        center = int(round(seam_sec * VERIFY_SAMPLE_RATE))
+        start = max(0, center - half)
+        end = min(total, center + half)
+        if end <= start:
+            continue
+        if intervals and start < intervals[-1][1]:
+            intervals[-1] = (intervals[-1][0], max(intervals[-1][1], end))
+        else:
+            intervals.append((start, end))
+    return intervals
+
+
+def _value(obj: object, name: str, default: object = None) -> object:
+    if isinstance(obj, dict):
+        return obj.get(name, default)
+    return getattr(obj, name, default)
+
+
+def _transcribe_windows(
+    windows: Sequence[tuple[int, int]],
+    rendered: np.ndarray,
+    *,
+    plan: CutPlan,
+    language: str,
+    model_size: str,
+    hotwords: str | None,
+    model_factory: Callable[..., Any] | None,
+) -> tuple[list[dict[str, object]], list[str]]:
+    del plan
+    if not windows:
+        return [], []
+    requested_device = "cuda" if detect_cuda_available() else "cpu"
+    compute_type = "float16" if requested_device == "cuda" else "int8"
+    model = asr._transcription_model(
+        model_size,
+        device=requested_device,
+        compute_type=compute_type,
+        model_factory=model_factory,
+    )
+    heard: list[dict[str, object]] = []
+    texts: list[str] = []
+    for start, end in windows:
+        window_audio = rendered[start:end]
+        if window_audio.size == 0:
+            continue
+        candidates: dict[str, object] = {
+            "language": language or None,
+            "word_timestamps": True,
+            "condition_on_previous_text": False,
+        }
+        if hotwords:
+            candidates["hotwords"] = hotwords
+        kwargs = asr._supported_transcribe_kwargs(model.transcribe, candidates)
+        segments, _info = model.transcribe(window_audio, **kwargs)
+        window_offset_sec = start / VERIFY_SAMPLE_RATE
+        for segment in segments:
+            text = str(_value(segment, "text", "") or "").strip()
+            if text:
+                texts.append(text)
+            seg_start = float(_value(segment, "start", 0.0) or 0.0)
+            for raw_word in _value(segment, "words", None) or []:
+                word = str(_value(raw_word, "word", "") or "").strip()
+                if not word:
+                    continue
+                word_start = float(
+                    _value(raw_word, "start", seg_start) or seg_start
+                )
+                word_end = float(
+                    _value(raw_word, "end", word_start) or word_start
+                )
+                heard.append(
+                    {
+                        "word": word,
+                        "start_sec": round(window_offset_sec + word_start, 3),
+                        "end_sec": round(window_offset_sec + word_end, 3),
+                    }
+                )
+            if not (_value(segment, "words", None) or []):
+                for token in _tokens(text):
+                    heard.append(
+                        {
+                            "word": token,
+                            "start_sec": round(window_offset_sec + seg_start, 3),
+                            "end_sec": round(window_offset_sec + seg_start, 3),
+                        }
+                    )
+    return heard, texts
+
+
+def _heard_repetitions(
+    heard: Sequence[dict[str, object]],
+    plan: CutPlan,
+) -> list[dict[str, object]]:
+    items: list[dict[str, object]] = []
+    tokens = [_tokens(str(item.get("word", ""))) for item in heard]
+    flat_tokens = [token[0] if token else "" for token in tokens]
+    confirmed = set(plan.confirm_verify_clip_ids)
+    for index in range(1, len(heard)):
+        token = flat_tokens[index]
+        if not token or token != flat_tokens[index - 1]:
+            continue
+        if token in _STUTTER_STOPWORDS:
+            continue
+        edit_sec = float(heard[index].get("start_sec", 0.0) or 0.0)
+        phrase = f"{heard[index - 1]['word']} {heard[index]['word']}"
+        items.append(
+            {
+                "kind": "consecutive_word",
+                "words": phrase,
+                "snippet": phrase,
+                "edit_sec": round(edit_sec, 3),
+                "clip_ids": [],
+                "status": "confirmed" if confirmed else "pending",
+                "autocorrection": False,
+                "suggested_action": {"inspect_edit_sec": round(edit_sec, 3)},
+            }
+        )
+    for ngram_size in (2, 3):
+        for position in range(0, len(flat_tokens) - 2 * ngram_size + 1):
+            left = flat_tokens[position : position + ngram_size]
+            right = flat_tokens[
+                position + ngram_size : position + 2 * ngram_size
+            ]
+            if any(not token for token in [*left, *right]):
+                continue
+            if left != right:
+                continue
+            if not any(token not in _STUTTER_STOPWORDS for token in left):
+                continue
+            right_start = float(
+                heard[position + ngram_size].get("start_sec", 0.0) or 0.0
+            )
+            phrase = " ".join(
+                str(heard[index].get("word", ""))
+                for index in range(
+                    position + ngram_size,
+                    position + 2 * ngram_size,
+                )
+            )
+            content = [token for token in left if token not in _STUTTER_STOPWORDS]
+            autocorrection = bool(
+                len(content) >= 2
+                and content[0][:5] == content[-1][:5]
+            )
+            items.append(
+                {
+                    "kind": "ngram_repeat",
+                    "words": phrase,
+                    "snippet": phrase,
+                    "edit_sec": round(right_start, 3),
+                    "clip_ids": [],
+                    "status": "confirmed" if confirmed else "pending",
+                    "autocorrection": autocorrection,
+                    "suggested_action": {"inspect_edit_sec": round(right_start, 3)},
+                }
+            )
+    return items
+
+
+def _cache_summary(work: Path, signature: str) -> VerifySummary | None:
+    report_path = work / "verify_report.json"
+    if not report_path.is_file():
+        return None
+    try:
+        summary = VerifySummary.model_validate_json(
+            report_path.read_text(encoding="utf-8-sig")
+        )
+    except (OSError, ValueError):
+        return None
+    if summary.plan_signature != signature:
+        return None
+    return summary
+
+
+def _continuous_script(texts: Sequence[str]) -> str:
+    joined = " ".join(text.strip() for text in texts if text.strip())
+    if not joined:
+        return "Nenhuma fala ouvida no áudio editado."
+    sentences = re.split(r"(?<=[.!?])\s+", joined)
+    paragraphs: list[str] = []
+    for index in range(0, len(sentences), 3):
+        paragraphs.append(" ".join(sentences[index : index + 3]).strip())
+    return "\n\n".join(paragraph for paragraph in paragraphs if paragraph)
+
+
+def run_read_only_verify(
+    plan: CutPlan,
+    graph: WordGraph,
+    audio_16k: np.ndarray,
+    work_dir: Path,
+    *,
+    language: str = "pt",
+    model_size: str = "large-v3",
+    hotwords: str | None = None,
+    force_verify: bool = False,
+    full_verify: bool = False,
+    model_factory: Callable[..., Any] | None = None,
+) -> VerifySummary:
+    """Audit the edited audio with deterministic silence checks and surgical ASR."""
+    started = time.perf_counter()
+    work = Path(work_dir)
+    work.mkdir(parents=True, exist_ok=True)
+    audio = np.asarray(audio_16k, dtype=np.float32)
+    if audio.ndim != 1:
+        raise ValueError("audio_16k must be one-dimensional")
+    signature = compute_plan_signature(plan)
+
+    if not force_verify:
+        cached = _cache_summary(work, signature)
+        if cached is not None:
+            asr.unload_asr_models()
+            return cached
+
+    dead: list[dict[str, object]] = []
+    heard: list[dict[str, object]] = []
+    texts: list[str] = []
+    try:
+        rendered, seams = render_edited_audio_16k(plan, audio)
+        max_allowed_ms = max(plan.spacing.sentence_gap_ms + 350, 750)
+        noise_floor_db = (
+            graph.noise_floor_db
+            if np.isfinite(graph.noise_floor_db)
+            else estimate_noise_floor_db(np.empty(0, dtype=np.float64))
+        )
+        hf_floor_db = (
+            graph.hf_noise_floor_db
+            if np.isfinite(graph.hf_noise_floor_db)
+            else estimate_hf_noise_floor_db(np.empty(0, dtype=np.float64))
+        )
+        dead = detect_dead_silences(
+            rendered,
+            noise_floor_db=noise_floor_db,
+            hf_floor_db=hf_floor_db,
+            max_allowed_silence_ms=max_allowed_ms,
+        )
+        windows = _select_windows(
+            plan,
+            graph,
+            rendered,
+            seams,
+            full_verify=full_verify,
+        )
+        heard, texts = _transcribe_windows(
+            windows,
+            rendered,
+            plan=plan,
+            language=language,
+            model_size=model_size,
+            hotwords=hotwords,
+            model_factory=model_factory,
+        )
+    finally:
+        asr.unload_asr_models()
+    repetitions = _heard_repetitions(heard, plan)
+    elapsed = time.perf_counter() - started
+
+    report_path = work / "verify_report.json"
+    script_path = work / "verify_script.md"
+    summary = VerifySummary(
+        dead_silences_count=len(dead),
+        dead_silences=dead,
+        heard_repetitions_count=len(repetitions),
+        heard_repetitions=repetitions,
+        elapsed_sec=round(elapsed, 3),
+        verify_script_path=str(script_path),
+        verify_report_path=str(report_path),
+        plan_signature=signature,
+        incremental_chunks_reused=0,
+        incremental_chunks_transcribed=len(windows),
+    )
+    write_text_atomic(
+        report_path,
+        json.dumps(summary.model_dump(mode="json"), ensure_ascii=False, indent=2) + "\n",
+    )
+
+    lines = [
+        "# Verify Script",
+        "",
+        "## Problemas Ouvidos no Áudio Editado",
+        "",
+    ]
+    if dead:
+        for item in dead:
+            lines.append(
+                f"- Silêncio morto em EDIT {float(item['edit_sec']):.2f} s "
+                f"({float(item['duration_sec']):.2f} s)"
+            )
+    else:
+        lines.append(f"- Nenhum silêncio morto >= {max_allowed_ms} ms.")
+    if repetitions:
+        for item in repetitions:
+            lines.append(
+                f"- {item['kind']}: \"{item['words']}\" em "
+                f"EDIT {float(item['edit_sec']):.2f} s"
+            )
+    else:
+        lines.append("- Nenhuma repetição ouvida.")
+    lines.extend(["", "## Emendas para Conferência", ""])
+    if seams:
+        for index, seam in enumerate(seams, start=1):
+            lines.append(
+                f"J{index} [EDIT {float(seam['seam_edit_sec']):07.2f}] "
+                f"{seam['left_clip_id']} || {seam['right_clip_id']}"
+            )
+    else:
+        lines.append("Nenhuma emenda interna.")
+    lines.extend(
+        [
+            "",
+            "## Roteiro Contínuo Ouvido (Passada 2 da LLM)",
+            "",
+            _continuous_script(texts),
+            "",
+        ]
+    )
+    write_text_atomic(script_path, "\n".join(lines))
+    return summary

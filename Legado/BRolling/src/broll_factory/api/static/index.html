@@ -1,0 +1,1424 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<!-- broll-factory WebUI v0.14.0 (design studio, 7 áreas, ícones SVG offline) -->
+<!-- Histórico de versões da UI: v0.11, v0.12, v0.13.0, v0.13.1, v0.13.2, v0.13.3, v0.14.0 -->
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>broll-factory — Biblioteca de B-rolls & SFX</title>
+<link rel="icon" type="image/svg+xml" href="/static/favicon.svg">
+<link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+<div class="layout">
+  <aside class="sidebar">
+    <div class="brand">
+      <img src="/static/favicon.svg" class="brand-icon" alt="">
+      <span class="brand-word">broll-factory</span>
+      <span class="brand-version">v0.14.0</span>
+    </div>
+    <div class="status-line">
+      <span id="api-status-dot" data-tooltip="Saúde da conexão com a API local (atualizado pela UI)"></span>
+      <span>Jobs ativos:</span><span class="badge-count" id="badge-jobs-count">0</span>
+    </div>
+    <button type="button" id="cmd-palette-btn" class="secondary cmd-palette-btn" data-tooltip="Paleta de comandos: navegue e crie cards sem o mouse">
+      <svg class="ui-icon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"></circle><path d="M20 20l-4.2-4.2"></path></svg>
+      Busca rápida (Ctrl+K)
+    </button>
+    <nav id="tabs" aria-label="Navegação principal">
+      <button type="button" class="tab-btn active" data-tab="inbox" data-tooltip="Curadoria: aprove, rejeite e edite tags dos itens recém-ingressados">
+        <svg class="ui-icon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h16"></path><path d="M6 7v12a1 1 0 0 0 1 1h10a1 1 0 0 0 1-1V7"></path><path d="M9 7V5a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"></path><path d="M9 12l2 2 4-4"></path></svg>
+        <span class="tab-label">Curadoria</span>
+        <span class="badge-count" id="badge-inbox-count">0</span>
+      </button>
+      <button type="button" class="tab-btn" data-tab="gallery" data-tooltip="Collection: recursos aprovados com busca livre, sublinks de Labels/Sublabels e abas por tipo">
+        <svg class="ui-icon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="7" height="7" rx="1"></rect><rect x="14" y="4" width="7" height="7" rx="1"></rect><rect x="3" y="14" width="7" height="7" rx="1"></rect><rect x="14" y="14" width="7" height="7" rx="1"></rect></svg>
+        <span class="tab-label">Collection</span>
+      </button>
+      <div id="sidebar-collection-labels" class="sidebar-sublinks" aria-label="Sublinks de Labels e Sublabels"></div>
+      <button type="button" class="tab-btn" data-tab="ingest" data-tooltip="Criação &amp; Ingestão: ingira URLs em lote, envie arquivos locais ou crie cards">
+        <svg class="ui-icon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12"></path><path d="M7 10l5 5 5-5"></path><path d="M4 20h16"></path></svg>
+        <span class="tab-label">Criação &amp; Ingestão</span>
+      </button>
+      <button type="button" class="tab-btn" data-tab="entities" data-tooltip="Entidades &amp; YouTube: descubra vídeos com thumbnail/embed e fatie entidades em B-rolls">
+        <svg class="ui-icon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"></circle><path d="M10 8.5l6 3.5-6 3.5z"></path></svg>
+        <span class="tab-label">Entidades &amp; YouTube</span>
+      </button>
+      <button type="button" class="tab-btn" data-tab="script" data-tooltip="Roteiro &amp; Sugestões: sugestões multi-asset para Kdenlive e saída MCP/API">
+        <svg class="ui-icon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3h9l3 3v15H6z"></path><path d="M9 9h6"></path><path d="M9 13h6"></path><path d="M9 17h4"></path></svg>
+        <span class="tab-label">Roteiro &amp; Sugestões</span>
+      </button>
+      <button type="button" class="tab-btn" data-tab="preferences" data-tooltip="Preferências &amp; Taxonomia: Tags por tipo, Labels/Sublabels e biblioteca de Wallpapers">
+        <svg class="ui-icon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"></circle><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.9l.1.1-2.8 2.8-.1-.1a1.7 1.7 0 0 0-1.9-.3 1.7 1.7 0 0 0-1 1.6V21h-4v-.2a1.7 1.7 0 0 0-1-1.6 1.7 1.7 0 0 0-1.9.3l-.1.1L4.2 17l.1-.1a1.7 1.7 0 0 0 .3-1.9 1.7 1.7 0 0 0-1.6-1H3v-4h.2a1.7 1.7 0 0 0 1.6-1 1.7 1.7 0 0 0-.3-1.9L4.4 7l2.8-2.8.1.1a1.7 1.7 0 0 0 1.9.3 1.7 1.7 0 0 0 1-1.6V3h4v.2a1.7 1.7 0 0 0 1 1.6 1.7 1.7 0 0 0 1.9-.3l.1-.1L19.8 7l-.1.1a1.7 1.7 0 0 0-.3 1.9 1.7 1.7 0 0 0 1.6 1h.2v4H21a1.7 1.7 0 0 0-1.6 1z"></path></svg>
+        <span class="tab-label">Preferências &amp; Taxonomia</span>
+      </button>
+      <button type="button" class="tab-btn" data-tab="system" data-tooltip="Diagnóstico &amp; Logs: saúde do ambiente, manutenção do banco, MCP, segurança e logs">
+        <svg class="ui-icon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h4l2.5 6 3-12 2.5 6h4"></path></svg>
+        <span class="tab-label">Diagnóstico &amp; Logs</span>
+      </button>
+    </nav>
+    <div class="hint" data-tooltip="Atalhos de teclado da Curadoria">
+      <kbd>A</kbd> Aprovar<br>
+      <kbd>D</kbd> Rejeitar<br>
+      <kbd>Shift+D</kbd> Rejeitar e apagar<br>
+      <kbd>J</kbd>/<kbd>K</kbd> Próximo/anterior<br>
+      <kbd>T</kbd> Editar tags<br>
+      <kbd>Space</kbd> Tocar/pausar<br>
+      <kbd>?</kbd> Ajuda
+    </div>
+  </aside>
+
+  <main>
+    <section id="tab-inbox" class="tab-panel active">
+      <div class="page-header">
+        <div class="page-header-title">
+          <h2 data-tooltip="Área de Curadoria: revise os assets recém-ingressados e decida o que entra na Collection">Curadoria</h2>
+          <button type="button" class="help-tip" data-help="Curadoria: aqui ficam os itens pendentes (inbox). Use A para aprovar, D para rejeitar, Shift+D para rejeitar e apagar os arquivos, J/K para navegar e T para editar tags. Itens aprovados seguem para a Collection." aria-label="Ajuda">?</button>
+        </div>
+        <p>Revise o que acabou de entrar em cards grandes de largura total: aprove ou rejeite com <kbd>A</kbd>/<kbd>D</kbd>, navegue com <kbd>J</kbd>/<kbd>K</kbd> e arraste cards para Labels/Sublabels na sidebar.</p>
+      </div>
+      <div class="inbox-toolbar surface">
+        <div class="row" role="group" aria-label="Tipo de mídia da Curadoria">
+          <button type="button" class="mode-btn" data-media-type="video" data-tooltip="Fila de vídeos recém-ingressados"><span data-icon="video" data-icon-size="16"></span>Vídeos</button>
+          <button type="button" class="mode-btn secondary" data-media-type="image" data-tooltip="Imagens recém-enviadas aguardando curadoria"><span data-icon="image" data-icon-size="16"></span>Imagens</button>
+          <button type="button" class="mode-btn secondary" data-media-type="sfx" data-tooltip="Efeitos sonoros curtos (one-shots) na Curadoria"><span data-icon="sfx" data-icon-size="16"></span>Efeitos Sonoros (SFX)</button>
+          <button type="button" class="mode-btn secondary" data-media-type="music" data-tooltip="Músicas de fundo (BGM) na Curadoria"><span data-icon="music" data-icon-size="16"></span>Músicas (BGM)</button>
+        </div>
+        <div class="row icon-toolbar" data-endpoint="/api/assets/batch-status">
+          <label class="check"><input type="checkbox" id="select-all-assets" class="batch-select-all" data-tooltip="Seleciona todos os cards visíveis na fila da Curadoria"> Selecionar todos</label>
+          <span id="inbox-selected-count" class="muted">0 selecionado(s)</span>
+          <button type="button" id="batch-approve-btn" data-endpoint="/api/assets/batch-status" data-tooltip="Aprova em lote todos os itens marcados"><span data-icon="approve" data-icon-size="16"></span>Aprovar Selecionados</button>
+          <button type="button" id="batch-reject-btn" class="danger secondary" data-endpoint="/api/assets/batch-status" data-tooltip="Rejeita em lote os itens marcados (sem apagar os arquivos)"><span data-icon="reject" data-icon-size="16"></span>Rejeitar Selecionados</button>
+          <button type="button" id="batch-delete-btn" class="danger secondary" data-tooltip="Rejeita e apaga mídia e thumbnail dos itens marcados (pede confirmação)"><span data-icon="trash" data-icon-size="16"></span>Rejeitar e Apagar Selecionados</button>
+          <button type="button" class="help-tip" data-help="Curadoria: cards em largura total e ícones por classe. Arraste um card para uma Label/Sublabel na sidebar ou para outro card da mesma classe para copiar tags. Use A/D, J/K e ? para ajuda." aria-label="Ajuda">?</button>
+        </div>
+      </div>
+      <div id="queue-label" class="muted">Fila da Curadoria</div>
+      <div class="spacer"></div>
+      <div id="queue"></div>
+    </section>
+
+    <section id="tab-gallery" class="tab-panel">
+      <div class="page-header">
+        <div class="page-header-title">
+          <h2 data-tooltip="Collection: somente assets aprovados, com busca livre, abas por classe e Labels/Sublabels">Collection</h2>
+          <button type="button" class="help-tip" data-help="Collection: reúne apenas assets aprovados. Use a busca livre, troque entre as 5 abas de classe (Vídeos, Imagens, Efeitos, Músicas e Templates &amp; Overlays HTML) e organize por Labels e Sublabels hierárquicas pelos sublinks da sidebar. Administração de tags e labels fica em Preferências &amp; Taxonomia." aria-label="Ajuda">?</button>
+        </div>
+        <p>Somente recursos aprovados para produção: busque livremente no topo, separe por tipo de recurso e organize com Labels (pastas) e Sublabels.</p>
+      </div>
+      <div class="surface collection-search-hero">
+        <div class="row">
+          <label class="field-label collection-search-field" for="gallery-q">Busca livre na Collection
+            <input type="search" id="gallery-q" placeholder="Digite para buscar por título, descrição ou tags..." data-tooltip="Busca livre com atualização automática enquanto você digita (debounce de 220ms)">
+          </label>
+          <button type="button" id="gallery-filter-btn" class="secondary" data-tooltip="Busca textual imediata nos campos título, descrição e tags">Buscar textual</button>
+          <button type="button" id="gallery-semantic-btn" class="secondary" data-tooltip="Busca semântica (SigLIP) pela query ao lado">Busca Semântica</button>
+          <button type="button" id="gallery-clear-btn" class="secondary" data-tooltip="Limpa todos os filtros e recarrega a Collection">Limpar filtros</button>
+        </div>
+        <p class="muted collection-hero-hint">A Collection mostra exclusivamente itens <strong>approved</strong>; os pendentes ficam na Curadoria.</p>
+      </div>
+      <div class="surface">
+        <div class="gallery-type-tabs" role="tablist" aria-label="Tipo de recurso na Collection">
+          <button type="button" class="gallery-type-tab active" data-gallery-type="" data-tooltip="Mostra todos os recursos aprovados"><span data-icon="collection" data-icon-size="16"></span>Todos</button>
+          <button type="button" class="gallery-type-tab" data-gallery-type="video" data-tooltip="Vídeos aprovados"><span data-icon="video" data-icon-size="16"></span>Vídeos</button>
+          <button type="button" class="gallery-type-tab" data-gallery-type="image" data-tooltip="Imagens aprovadas (recursos estáticos e fontes de B-roll)"><span data-icon="image" data-icon-size="16"></span>Imagens</button>
+          <button type="button" class="gallery-type-tab" data-gallery-type="sfx" data-tooltip="Efeitos sonoros aprovados"><span data-icon="sfx" data-icon-size="16"></span>Efeitos (SFX)</button>
+          <button type="button" class="gallery-type-tab" data-gallery-type="music" data-tooltip="Músicas de fundo aprovadas"><span data-icon="music" data-icon-size="16"></span>Músicas (BGM)</button>
+          <button type="button" class="gallery-type-tab" data-gallery-type="template" data-tooltip="Templates &amp; Overlays HTML aprovados com preview inline"><span data-icon="template" data-icon-size="16"></span>Templates &amp; Overlays HTML</button>
+        </div>
+        <div class="row label-bar-row">
+          <span class="muted">Labels (Pastas):</span>
+          <div id="gallery-labels-bar" class="label-bar" aria-label="Filtro por Labels (Pastas)"></div>
+          <button type="button" id="gallery-new-label-btn" class="secondary" data-tooltip="Abre o formulário em Preferências para criar uma nova Label ou Sublabel">+ Nova Label / Sublabel</button>
+        </div>
+        <div id="gallery-label-tree" class="label-tree" aria-label="Árvore hierárquica de Labels e Sublabels"></div>
+        <div class="row compact-controls">
+          <label class="field-label" for="gallery-media-type">Tipo (sincronizado)
+            <select id="gallery-media-type" data-tooltip="Filtra por tipo de recurso: vídeo, imagem, SFX ou música">
+              <option value="">Todos os tipos</option>
+              <option value="video">Vídeos</option>
+              <option value="image">Imagens</option>
+              <option value="sfx">SFX</option>
+              <option value="music">Músicas (BGM)</option>
+              <option value="template">Templates &amp; Overlays HTML</option>
+            </select>
+          </label>
+          <label class="field-label" for="gallery-orientation">Orientação
+            <select id="gallery-orientation" data-tooltip="Paisagem (width ≥ height) ou retrato (height > width)">
+              <option value="any">orientation: any</option>
+              <option value="landscape">landscape</option>
+              <option value="portrait">portrait</option>
+            </select>
+          </label>
+          <label class="field-label" for="gallery-tag">Tag(s) com autocomplete
+            <input type="text" id="gallery-tag" list="gallery-tag-suggestions" placeholder="tag (ex.: ent:sam-altman)" data-tooltip="Autocomplete filtrado pelo tipo de recurso selecionado; use vírgula para exigir várias tags">
+          </label>
+          <datalist id="gallery-tag-suggestions"></datalist>
+          <label class="field-label" for="gallery-sort">Ordenação
+            <select id="gallery-sort" data-tooltip="Ordem dos resultados da Collection">
+              <option value="newest" selected>Mais novos aprovados (newest)</option>
+              <option value="oldest">Mais antigos (oldest)</option>
+              <option value="least_used">Menos usados (least_used)</option>
+              <option value="most_used">Mais usados (most_used)</option>
+              <option value="duration_desc">Maior duração (duration_desc)</option>
+              <option value="duration_asc">Menor duração (duration_asc)</option>
+              <option value="bpm_asc">Menor BPM (bpm_asc)</option>
+              <option value="bpm_desc">Maior BPM (bpm_desc)</option>
+            </select>
+          </label>
+        </div>
+        <div class="row">
+          <label class="check"><input type="checkbox" id="gallery-select-page" data-tooltip="Ajuste o campo gallery-select-page"> Selecionar página</label>
+          <span id="gallery-selected-count" class="muted">0 selecionado(s)</span>
+          <input type="text" id="gallery-batch-tags" placeholder="tags em lote (separadas por vírgula)" data-tooltip="Tags aplicadas/removidas em lote nos itens selecionados">
+          <button type="button" id="gallery-batch-approve-btn" data-tooltip="Aprova os itens selecionados">Aprovar</button>
+          <button type="button" id="gallery-batch-reject-btn" class="danger secondary" data-tooltip="Rejeita os itens selecionados">Rejeitar</button>
+          <button type="button" id="gallery-apply-tags-btn" class="secondary" data-tooltip="Adiciona as tags do campo aos itens selecionados">Adicionar tags</button>
+          <button type="button" id="gallery-remove-tags-btn" class="secondary" data-tooltip="Remove as tags do campo dos itens selecionados">Remover tags</button>
+        </div>
+      </div>
+      <div id="gallery-results"></div>
+      <div id="gallery-grid"></div>
+      <div class="spacer"></div>
+      <div class="row">
+        <button type="button" id="gallery-prev" class="secondary" data-tooltip="Executa a ação: Anterior">Anterior</button>
+        <span id="gallery-page-info" class="muted"></span>
+        <button type="button" id="gallery-next" class="secondary" data-tooltip="Executa a ação: Próxima">Próxima</button>
+      </div>
+    </section>
+
+    <section id="tab-ingest" class="tab-panel">
+      <div class="page-header">
+        <div class="page-header-title">
+          <h2 data-tooltip="Criação &amp; Ingestão: URLs em lote, upload local, Estúdio de Cards e Templates HTML">Criação &amp; Ingestão</h2>
+          <button type="button" class="help-tip" data-help="Criação &amp; Ingestão: alimente a biblioteca por URLs em lote (com receitas e jobs), upload local (vídeos, imagens, SFX, músicas), Estúdio de Cards visuais e Templates HTML gerenciados." aria-label="Ajuda">?</button>
+        </div>
+        <p>Três caminhos para alimentar a biblioteca: URLs em lote, arquivos locais (arraste e solte) ou cards criados no Estúdio.</p>
+      </div>
+      <nav class="subtabs" aria-label="Sub-abas de ingestão">
+        <button type="button" class="subtab-btn active" data-subtab="urls" data-tooltip="Ingere várias URLs em uma fila com progresso"><span data-icon="link" data-icon-size="16"></span>URLs em Lote</button>
+        <button type="button" class="subtab-btn" data-subtab="upload" data-tooltip="Envia arquivos locais por upload ou arraste e solte"><span data-icon="upload" data-icon-size="16"></span>Upload Local</button>
+        <button type="button" class="subtab-btn" data-subtab="studio" data-tooltip="Cria cards de Tweet, Manchete ou Citação com preview"><span data-icon="sparkles" data-icon-size="16"></span>Estúdio de Cards</button>
+        <button type="button" class="subtab-btn" data-subtab="templates" data-tooltip="Gerencia templates HTML como assets, com preview Lorem Ipsum e geração de B-roll animado"><span data-icon="frame" data-icon-size="16"></span>Templates HTML</button>
+      </nav>
+
+      <div id="subtab-urls" class="subtab-panel active">
+        <div class="surface">
+          <h3 data-tooltip="Ajuda sobre Ingestão em lote (jobs)">Ingestão em lote (jobs)</h3>
+          <p class="muted">Uma URL por linha. Tweets viram cards (ou baixam o vídeo nativo), YouTube/Facebook são baixados e fatiados, sites viram captura 3D.</p>
+          <div class="surface recipe-bar-surface" aria-label="Receitas 1-clique">
+            <div class="row">
+              <strong>Receitas 1-Clique</strong>
+              <span class="muted">Clique para aplicar uma configuração pronta aos controles e usar como receita padrão do lote.</span>
+            </div>
+            <div id="ingest-recipe-bar" class="recipe-bar" aria-live="polite"></div>
+            <div class="row">
+              <input type="text" id="ingest-recipe-name" placeholder="Nome da nova receita" data-tooltip="Nome exibido para a receita salva">
+              <input type="text" id="ingest-recipe-slug" placeholder="slug-da-receita" data-tooltip="Identificador único em minúsculas com hífens">
+              <button type="button" id="ingest-save-recipe-btn" class="secondary" data-tooltip="Salva as configurações atuais dos controles como receita customizada">Salvar configurações como receita</button>
+            </div>
+          </div>
+          <label class="field-label" for="ingest-urls">URLs (uma por linha)
+            <textarea id="ingest-urls" placeholder="Cole URLs (uma por linha): x.com/..., youtube.com/..., sites" data-tooltip="Campo: Cole URLs (uma por linha): x.com/..., youtube.com/..., sites"></textarea>
+          </label>
+          <div class="spacer"></div>
+          <div class="row">
+            <input type="text" id="ingest-tags" placeholder="tags extras: ent:exemplo, tema:tech" data-tooltip="Tags aplicadas a tudo que for ingerido neste lote">
+            <label class="field-label" for="ingest-fit-mode">Ajuste de vídeo
+              <select id="ingest-fit-mode" data-tooltip="blur_bg preenche as laterais com fundo desfocado (sem barras pretas); cover corta; pad mantém barras pretas">
+                <option value="auto">fit_mode: auto</option>
+                <option value="cover">cover</option>
+                <option value="blur_bg">blur_bg</option>
+                <option value="pad">pad</option>
+              </select>
+            </label>
+            <label class="check"><input type="checkbox" id="ingest-alpha" data-tooltip="Ajuste o campo ingest-alpha"> Fundo transparente (alpha)</label>
+            <label class="check"><input type="checkbox" id="ingest-ken-burns" data-tooltip="Converte imagens de sites em clipes com movimento de câmera"> Ken Burns em imagens</label>
+          </div>
+          <div class="row">
+            <span class="muted">Labels (Pastas) do lote:</span>
+            <div id="ingest-labels-picker" class="label-picker-wrap"></div>
+          </div>
+          <details class="surface accordion advanced-accordion" aria-label="Ajustes avançados de Sites e Vídeos" open>
+            <summary data-tooltip="Ajustes avançados de câmera, scroll, zoom, viewport, wallpaper e efeitos"><span data-icon="filter" data-icon-size="16"></span>Ajustes avançados de Sites &amp; Vídeos</summary>
+            <div class="advanced-section-body">
+            <h4 style="margin-top:0" data-tooltip="Ajuda sobre Opções de Sites &amp; Vídeos">Opções de Sites &amp; Vídeos</h4>
+            <div class="row">
+              <span class="badge web-session-badge" id="web-session-badge" data-tooltip="Status da sessão web salva (perfil/CDP/storage_state) usada em sites com login ou Cloudflare">sessão web: verificando…</span>
+            </div>
+            <div class="row">
+              <label class="field-label" for="ingest-site-duration">Duração do site (s)
+                <input type="number" id="ingest-site-duration" value="8" min="1" max="60" step="0.5" data-tooltip="Quanto tempo dura cada B-roll gerado a partir de uma página">
+              </label>
+              <label class="field-label" for="ingest-site-camera">Câmera do site
+                <select id="ingest-site-camera" data-tooltip="Órbita suave é o padrão elegante; full_turn gira e volta; spin_360 dá a volta completa; flat é plano 2D; static fica parado">
+                  <option value="gentle_orbit" selected>Órbita suave 3D — padrão elegante</option>
+                  <option value="auto_rotate">Rotação automática elegante</option>
+                  <option value="cinematic_push">Empurrão cinematográfico</option>
+                  <option value="drift_left">Deriva à esquerda</option>
+                  <option value="drift_right">Deriva à direita</option>
+                  <option value="showcase_reveal">Revelação showcase</option>
+                  <option value="full_turn">Giro completo 3D</option>
+                  <option value="spin_360">Giro 360°</option>
+                  <option value="tilt_left">Inclinação esquerda</option>
+                  <option value="tilt_right">Inclinação direita</option>
+                  <option value="zoom_in">Zoom in</option>
+                  <option value="zoom_out">Zoom out</option>
+                  <option value="static">Parado (3D fixo)</option>
+                  <option value="flat">Parado (Plano 2D)</option>
+                </select>
+              </label>
+              <label class="field-label" for="ingest-site-scroll">Scroll da página
+                <select id="ingest-site-scroll" data-tooltip="Desce suavemente é o padrão; desce e sobe percorre a página e volta; none mantém a página parada">
+                  <option value="down" selected>Desce suavemente — padrão</option>
+                  <option value="down_up">Desce e sobe</option>
+                  <option value="up_down">Sobe e desce</option>
+                  <option value="up">Só para cima</option>
+                  <option value="none">Sem scroll (parado)</option>
+                </select>
+              </label>
+              <label class="field-label" for="ingest-site-window-fit">Janela do site
+                <select id="ingest-site-window-fit" data-tooltip="Preenchimento total cobre o quadro; adaptativa abraça a página; tela quase cheia ocupa quase tudo">
+                  <option value="fill" selected>Preenchimento total (fill) — padrão</option>
+                  <!-- legado v0.9: value="adaptive" selected -->
+                  <option value="adaptive">Adaptativa ao tamanho da página</option>
+                  <option value="wide">Ampla</option>
+                  <option value="fullscreen">Tela quase cheia</option>
+                  <option value="compact">Compacta</option>
+                </select>
+              </label>
+              <label class="field-label" for="ingest-page-zoom">Preenchimento interno (page_zoom)
+                <input type="number" id="ingest-page-zoom" value="1.08" min="0.85" max="1.6" step="0.01" data-tooltip="Escala/crop interno da página dentro da janela (0.85 a 1.60; 1.08 corta margens brancas laterais)">
+              </label>
+              <label class="field-label" for="ingest-window-distance">Distância da janela
+                <select id="ingest-window-distance" data-tooltip="close: janela preenche quase todo o quadro; medium: intermediária; far: janela distante com bastante wallpaper ao redor">
+                  <option value="close" selected>Próxima (close) — padrão</option>
+                  <option value="medium">Média (medium)</option>
+                  <option value="far">Distante (far)</option>
+                </select>
+              </label>
+              <label class="field-label" for="ingest-site-dedup-mode">Links de sites (dedup)
+                <select id="ingest-site-dedup-mode" data-tooltip="Define o que gera um B-roll próprio: cada passagem (#:~:text=) é o padrão; static_anchors_only separa âncoras só no modo estático; per_page gera 1 por página única ignorando âncoras">
+                  <option value="per_anchor" selected>1 B-roll por passagem (#:~:text=)</option>
+                  <option value="static_anchors_only">1 por página se animado; por passagem se estático</option>
+                  <option value="per_page">1 B-roll por página única (ignora âncoras)</option>
+                </select>
+              </label>
+            </div>
+            <div class="row compact-controls">
+              <label class="field-label" for="ingest-scroll-easing">Curva do scroll
+                <select id="ingest-scroll-easing" data-tooltip="Slow-fast-slow é o padrão cinematográfico; linear mantém velocidade constante">
+                  <option value="linear">Linear</option>
+                  <option value="slow_fast_slow" selected>Devagar-rápido-devagar — padrão</option>
+                  <option value="ease_in_out_cubic">Suave cúbico</option>
+                  <option value="ease_in_out_quint">Suave quíntico</option>
+                  <option value="ease_in_out_sine">Seno suave</option>
+                  <option value="ease_in_cubic">Entrada cúbica</option>
+                  <option value="ease_out_cubic">Saída cúbica</option>
+                  <option value="ease_out_expo">Saída exponencial</option>
+                  <option value="ease_out_back">Saída com retorno</option>
+                  <option value="spring_soft">Mola suave</option>
+                </select>
+              </label>
+              <label class="field-label" for="ingest-camera-easing">Curva da câmera
+                <select id="ingest-camera-easing" data-tooltip="Easing aplicado ao movimento 3D da câmera">
+                  <option value="linear">Linear</option>
+                  <option value="slow_fast_slow">Devagar-rápido-devagar</option>
+                  <option value="ease_in_out_cubic" selected>Suave cúbico — padrão</option>
+                  <option value="ease_in_out_quint">Suave quíntico</option>
+                  <option value="ease_in_out_sine">Seno suave</option>
+                  <option value="ease_in_cubic">Entrada cúbica</option>
+                  <option value="ease_out_cubic">Saída cúbica</option>
+                  <option value="ease_out_expo">Saída exponencial</option>
+                  <option value="ease_out_back">Saída com retorno</option>
+                  <option value="spring_soft">Mola suave</option>
+                </select>
+              </label>
+              <label class="field-label" for="ingest-zoom-easing">Curva do zoom
+                <select id="ingest-zoom-easing" data-tooltip="Easing aplicado ao zoom inicial → final do site">
+                  <option value="linear">Linear</option>
+                  <option value="slow_fast_slow">Devagar-rápido-devagar</option>
+                  <option value="ease_in_out_cubic">Suave cúbico</option>
+                  <option value="ease_in_out_quint">Suave quíntico</option>
+                  <option value="ease_in_out_sine" selected>Seno suave — padrão</option>
+                  <option value="ease_in_cubic">Entrada cúbica</option>
+                  <option value="ease_out_cubic">Saída cúbica</option>
+                  <option value="ease_out_expo">Saída exponencial</option>
+                  <option value="ease_out_back">Saída com retorno</option>
+                  <option value="spring_soft">Mola suave</option>
+                </select>
+              </label>
+              <label class="field-label" for="ingest-zoom-start">Zoom inicial
+                <input type="number" id="ingest-zoom-start" value="1.0" min="0.8" max="1.6" step="0.01" data-tooltip="Escala inicial (0.8 a 1.6; 1.0 é tamanho normal)">
+              </label>
+              <label class="field-label" for="ingest-zoom-end">Zoom final
+                <input type="number" id="ingest-zoom-end" value="1.06" min="0.8" max="1.6" step="0.01" data-tooltip="Escala final (0.8 a 1.6; valores menores que o inicial fazem zoom-out)">
+              </label>
+            </div>
+            <div class="row compact-controls">
+              <label class="field-label" for="ingest-viewport-mode">Visão
+                <select id="ingest-viewport-mode" data-tooltip="Desktop 1920x1080, mobile 430x932 (2x) ou tablet 1024x1366 na captura">
+                  <option value="desktop" selected>Desktop</option>
+                  <option value="mobile">Mobile</option>
+                  <option value="tablet">Tablet</option>
+                </select>
+              </label>
+              <label class="field-label" for="ingest-site-aspect">Formato do site
+                <select id="ingest-site-aspect" data-tooltip="Proporção de saída do B-roll de site">
+                  <option value="landscape_16_9" selected>16:9 Paisagem</option>
+                  <option value="portrait_9_16">9:16 Vertical</option>
+                  <option value="square_1_1">1:1 Quadrado</option>
+                </select>
+              </label>
+              <label class="check"><input type="checkbox" id="ingest-show-chrome" checked data-tooltip="Exibe a barra de endereço estilizada no topo da janela do site"> Mostrar barra do navegador</label>
+            </div>
+            <div class="row wallpaper-controls">
+              <label class="field-label" for="ingest-wallpaper-mode">Wallpaper
+                <select id="ingest-wallpaper-mode" data-tooltip="Fundo atrás do site/card: preset, gradiente, cor sólida, imagem ou transparente (alpha)">
+                  <option value="preset" selected>Preset</option>
+                  <option value="gradient">Gradiente</option>
+                  <option value="solid">Cor sólida</option>
+                  <option value="image">Imagem</option>
+                  <option value="transparent">Transparente (alpha)</option>
+                </select>
+              </label>
+              <label class="field-label" for="ingest-wallpaper-preset">Preset de wallpaper
+                <select id="ingest-wallpaper-preset" data-tooltip="10 presets de fundo prontos e offline">
+                  <option value="studio_dark" selected>Studio Dark</option>
+                  <option value="midnight_mesh">Midnight Mesh</option>
+                  <option value="ocean_deep">Ocean Deep</option>
+                  <option value="sunset_warm">Sunset Warm</option>
+                  <option value="emerald_dark">Emerald Dark</option>
+                  <option value="slate_grid">Slate Grid</option>
+                  <option value="paper_clean">Paper Clean</option>
+                  <option value="cyber_purple">Cyber Purple</option>
+                  <option value="minimal_black">Minimal Black</option>
+                  <option value="minimal_white">Minimal White</option>
+                </select>
+              </label>
+              <label class="field-label" for="ingest-wallpaper-image">Imagem de wallpaper
+                <select id="ingest-wallpaper-image" data-tooltip="Imagens enviadas para a biblioteca de wallpapers">
+                  <option value="">(nenhuma imagem)</option>
+                </select>
+              </label>
+              <label class="field-label" for="ingest-wallpaper-color-a">Cor A
+                <input type="color" id="ingest-wallpaper-color-a" value="#0b1220" data-tooltip="Ajuste o campo ingest-wallpaper-color-a">
+              </label>
+              <label class="field-label" for="ingest-wallpaper-color-b">Cor B
+                <input type="color" id="ingest-wallpaper-color-b" value="#1e293b" data-tooltip="Ajuste o campo ingest-wallpaper-color-b">
+              </label>
+              <label class="field-label" for="ingest-wallpaper-file">Enviar imagem
+                <input type="file" id="ingest-wallpaper-file" accept="image/png,image/jpeg,image/webp" data-tooltip="Ajuste o campo ingest-wallpaper-file">
+              </label>
+              <button type="button" id="ingest-wallpaper-upload-btn" class="secondary" data-tooltip="Salva a imagem escolhida na biblioteca de wallpapers">Enviar wallpaper</button>
+              <button type="button" id="ingest-wallpaper-remove-btn" class="danger secondary" data-tooltip="Remove a imagem de wallpaper selecionada">Remover wallpaper</button>
+            </div>
+            <div class="row">
+              <label class="check"><input type="checkbox" id="ingest-site-animated" checked data-tooltip="Desmarque para gerar o site totalmente parado"> Animação</label>
+              <label class="check"><input type="checkbox" id="ingest-site-3d" checked data-tooltip="Desmarque para renderizar a janela em plano 2D"> 3D</label>
+              <label class="check"><input type="checkbox" id="ingest-site-highlight" checked data-tooltip="Destaca visualmente o trecho do fragmento #:~:text= na captura"> Destaque da passagem</label>
+              <label class="check"><input type="checkbox" id="ingest-slice-long" data-tooltip="Fatia vídeos longos em vários B-rolls em vez de normalizar um clipe só"> Fatiar vídeos longos</label>
+              <label class="field-label" for="ingest-clips-per-video">Clipes por vídeo
+                <input type="number" id="ingest-clips-per-video" value="5" min="1" max="40" data-tooltip="Quantidade máxima de clipes gerados por vídeo longo">
+              </label>
+              <label class="field-label" for="ingest-look-effect">Cor do vídeo
+                <select id="ingest-look-effect" data-tooltip="Look de cor aplicado na normalização (passada única)">
+                  <option value="none">look: none</option>
+                  <option value="cinematic_warm">cinematic_warm</option>
+                  <option value="cinematic_cool">cinematic_cool</option>
+                  <option value="noir_bw">noir_bw</option>
+                  <option value="high_contrast">high_contrast</option>
+                  <option value="vignette">vignette</option>
+                  <option value="tech_cyan">tech_cyan</option>
+                </select>
+              </label>
+              <label class="field-label" for="ingest-transition-effect">Transição
+                <select id="ingest-transition-effect" data-tooltip="Fade de entrada/saída aplicado na normalização">
+                  <option value="none">transition: none</option>
+                  <option value="fade_in">fade_in</option>
+                  <option value="fade_out">fade_out</option>
+                  <option value="fade_in_out">fade_in_out</option>
+                </select>
+              </label>
+            </div>
+            </div>
+          </details>
+          <div class="row">
+            <button type="button" id="ingest-group-btn" class="secondary" data-tooltip="Analisa os links por tipo, prevê criação/reúso/duplicados e permite escolher a receita individual de cada link sem baixar nada"><span data-icon="search" data-icon-size="16"></span>Analisar &amp; Pré-visualizar Links</button>
+          </div>
+          <p class="muted">Regra de páginas: por passagem (#:~:text=) é o padrão (cada trecho distinto gera 1 B-roll e links repetidos com a mesma âncora são reutilizados); por página única ignora âncoras e gera 1 B-roll por página.</p>
+          <div id="ingest-groups" aria-live="polite"></div>
+          <button type="button" id="ingest-btn" data-endpoint="/api/jobs/ingest" data-tooltip="Enfileira a ingestão em segundo plano e mostra o progresso"><span data-icon="play" data-icon-size="16"></span>Ingerir em lote</button>
+          <div id="job-progress-wrap" style="display:none">
+            <div id="job-progress-bar"></div>
+          </div>
+          <div id="job-progress-label"></div>
+          <div id="job-progress-meta" class="progress-meta muted"></div>
+          <div class="row">
+            <button type="button" id="job-cancel-btn" class="danger secondary" style="display:none" data-tooltip="Cancela o job em andamento (cooperativo, entre itens/páginas)">Parar</button>
+          </div>
+          <div id="ingest-report" class="muted"></div>
+        </div>
+      </div>
+
+      <div id="subtab-upload" class="subtab-panel">
+        <div class="surface">
+          <h3 data-tooltip="Ajuda sobre Upload Local">Upload Local</h3>
+          <div id="upload-dropzone" class="dropzone" data-tooltip="Arraste arquivos para cá ou clique para escolher">
+            <span data-icon="upload" data-icon-size="26"></span><br>
+            Arraste arquivos aqui ou clique para selecionar
+          </div>
+          <input type="file" id="upload-file" multiple data-tooltip="Ajuste o campo upload-file">
+          <div id="upload-file-info" class="muted"></div>
+          <div class="spacer"></div>
+          <div class="row">
+            <input type="text" id="upload-tags" placeholder="tags do upload (vírgula)" data-tooltip="Tags aplicadas ao arquivo enviado">
+            <input type="number" id="upload-music-bpm" placeholder="BPM (música, opcional)" step="0.1" data-tooltip="Deixe vazio para estimar o BPM automaticamente">
+            <label class="check"><input type="checkbox" id="upload-auto-approve" data-tooltip="Envia o asset já aprovado (pula o inbox)"> Aprovar automaticamente</label>
+          </div>
+          <div class="row">
+            <label class="field-label" for="upload-fit-mode">Ajuste do vídeo/imagem
+              <select id="upload-fit-mode" data-tooltip="blur_bg: laterais com fundo desfocado; cover: corta; pad: barras pretas">
+                <option value="auto">fit_mode: auto</option>
+                <option value="cover">cover</option>
+                <option value="blur_bg">blur_bg</option>
+                <option value="pad">pad</option>
+              </select>
+            </label>
+            <label class="field-label" for="upload-motion">Movimento (imagem)
+              <select id="upload-motion" data-tooltip="Movimento de câmera aplicado quando a imagem vira vídeo">
+                <option value="zoom_in">motion: zoom_in</option>
+                <option value="zoom_out">zoom_out</option>
+                <option value="pan_left">pan_left</option>
+                <option value="pan_right">pan_right</option>
+                <option value="diagonal_kb">diagonal_kb</option>
+                <option value="zoom_in_slow">zoom_in_slow</option>
+                <option value="zoom_out_slow">zoom_out_slow</option>
+                <option value="diagonal_tl_br">diagonal_tl_br</option>
+                <option value="diagonal_br_tl">diagonal_br_tl</option>
+                <option value="pan_up">pan_up</option>
+                <option value="pan_down">pan_down</option>
+                <option value="static">static</option>
+              </select>
+            </label>
+            <label class="field-label" for="upload-look-effect">Cor do vídeo
+              <select id="upload-look-effect" data-tooltip="Look de cor aplicado na normalização (passada única)">
+                <option value="none">look: none</option>
+                <option value="cinematic_warm">cinematic_warm</option>
+                <option value="cinematic_cool">cinematic_cool</option>
+                <option value="noir_bw">noir_bw</option>
+                <option value="high_contrast">high_contrast</option>
+                <option value="vignette">vignette</option>
+                <option value="tech_cyan">tech_cyan</option>
+              </select>
+            </label>
+            <label class="field-label" for="upload-transition-effect">Transição
+              <select id="upload-transition-effect" data-tooltip="Fade de entrada/saída aplicado na normalização do upload">
+                <option value="none">transition: none</option>
+                <option value="fade_in">fade_in</option>
+                <option value="fade_out">fade_out</option>
+                <option value="fade_in_out">fade_in_out</option>
+              </select>
+            </label>
+          </div>
+          <div class="row">
+            <input type="text" id="upload-image-labels" placeholder="labels da imagem (vírgula)" data-tooltip="Labels (pastas) aplicadas à imagem enviada">
+            <input type="text" id="upload-image-source-url" placeholder="source_url da imagem (opcional)" data-tooltip="URL de origem preservada no asset de imagem">
+            <label class="check"><input type="checkbox" id="upload-image-generate-broll" data-tooltip="Gera também um B-roll de vídeo vinculado à imagem"> Gerar B-roll da imagem</label>
+          </div>
+          <div class="row">
+            <button type="button" id="upload-media-btn" data-endpoint="/api/upload/media" data-tooltip="Envia vídeo ou imagem (imagem vira clipe com movimento)">Enviar vídeo/imagem</button>
+            <button type="button" id="upload-image-btn" class="secondary" data-endpoint="/api/upload/image" data-tooltip="Envia a imagem como recurso de imagem, preservando o arquivo original (opcionalmente gera B-roll)">Upload de Imagem</button>
+            <button type="button" id="upload-sfx-btn" class="secondary" data-endpoint="/api/upload/sfx" data-tooltip="Executa a ação: Enviar SFX">Enviar SFX</button>
+            <button type="button" id="upload-music-btn" class="secondary" data-endpoint="/api/upload/music" data-tooltip="Executa a ação: Enviar música">Enviar música</button>
+          </div>
+          <div id="upload-report" class="muted"></div>
+        </div>
+        <div class="surface">
+          <h3 data-tooltip="Ajuda sobre Importar Pasta Local ou URL de Áudio">Importar Pasta Local ou URL de Áudio</h3>
+          <div class="row">
+            <label class="field-label" for="audio-import-kind">Tipo de áudio
+              <select id="audio-import-kind" data-tooltip="Destino dos arquivos: SFX (efeitos curtos) ou Música (BGM)">
+                <option value="sfx">SFX</option>
+                <option value="music">Música</option>
+              </select>
+            </label>
+            <input type="text" id="audio-folder-path" placeholder="pasta local (ex.: C:\audios)" data-tooltip="Pasta no computador onde esta UI está rodando">
+            <button type="button" id="audio-folder-btn" class="secondary" data-tooltip="Executa a ação: Importar pasta">Importar pasta</button>
+          </div>
+          <div class="row">
+            <input type="text" id="audio-url-input" placeholder="URL de áudio (http/https)" data-tooltip="Baixa o áudio desta URL com yt-dlp">
+            <button type="button" id="audio-url-btn" class="secondary" data-tooltip="Executa a ação: Importar URL de áudio">Importar URL de áudio</button>
+          </div>
+          <div id="audio-import-report" class="muted"></div>
+        </div>
+        <div class="surface">
+          <h3 data-tooltip="Ajuda sobre Starter Packs">Starter Packs</h3>
+          <p class="muted">Efeitos e músicas sintetizados localmente, sem download — ótimos para testar a biblioteca.</p>
+          <div class="row">
+            <button type="button" id="seed-sfx-btn" class="secondary" data-tooltip="Gera 8 efeitos sonoros procedurais e os marca como aprovados">Gerar Pack SFX Inicial (8 efeitos)</button>
+            <button type="button" id="seed-music-btn" class="secondary" data-tooltip="Gera 4 trilhas de fundo procedurais loops e aprovadas">Gerar Pack Músicas Inicial (4 beds)</button>
+          </div>
+        </div>
+      </div>
+
+      <div id="subtab-studio" class="subtab-panel">
+        <div class="two-col">
+          <div class="surface">
+            <h3 data-tooltip="Ajuda sobre Criar Manual (Tweet / Headline)">Criar Manual (Tweet / Headline)</h3>
+            <label class="field-label" for="studio-mode">Tipo de card
+              <select id="studio-mode" data-tooltip="Escolha o template: Tweet, Manchete (Headline) ou Citação (Quote)">
+                <option value="tweet">Tweet</option>
+                <option value="headline">Manchete (Headline)</option>
+                <option value="quote">Citação (Quote)</option>
+              </select>
+            </label>
+            <div class="row">
+              <label class="field-label" for="studio-theme">Tema
+                <select id="studio-theme" data-tooltip="Aparência do card: escuro ou claro">
+                  <option value="dark">dark</option>
+                  <option value="light">light</option>
+                </select>
+              </label>
+              <label class="field-label" for="studio-camera">Câmera
+                <select id="studio-camera" data-tooltip="Preset de movimento de câmera do clipe gerado">
+                  <option value="zoom_in">zoom_in</option>
+                  <option value="zoom_out">zoom_out</option>
+                  <option value="pan_left">pan_left</option>
+                  <option value="pan_right">pan_right</option>
+                  <option value="center">center</option>
+                </select>
+              </label>
+              <label class="field-label" for="studio-duration">Duração (s)
+                <input type="number" id="studio-duration" value="5" step="0.5" min="0.5" data-tooltip="Duração do clipe gerado em segundos">
+              </label>
+            </div>
+            <div id="studio-fields-tweet">
+              <label class="field-label" for="manual-author">Autor do tweet
+                <input type="text" id="manual-author" placeholder="Autor do tweet" data-tooltip="Campo: Autor do tweet">
+              </label>
+              <label class="field-label" for="manual-handle">Handle
+                <input type="text" id="manual-handle" placeholder="@handle" data-tooltip="Campo: @handle">
+              </label>
+              <label class="field-label" for="manual-text">Texto do tweet
+                <textarea id="manual-text" placeholder="Texto do tweet" data-tooltip="Campo: Texto do tweet"></textarea>
+              </label>
+              <label class="check"><input type="checkbox" id="manual-verified" checked data-tooltip="Ajuste o campo manual-verified"> Verificado</label>
+            </div>
+            <div id="studio-fields-headline">
+              <label class="field-label" for="headline-source">Fonte da manchete
+                <input type="text" id="headline-source" placeholder="Fonte da manchete" data-tooltip="Campo: Fonte da manchete">
+              </label>
+              <label class="field-label" for="headline-title">Manchete
+                <input type="text" id="headline-title" placeholder="Manchete" data-tooltip="Campo: Manchete">
+              </label>
+              <label class="field-label" for="headline-subtitle">Subtítulo
+                <input type="text" id="headline-subtitle" placeholder="Subtítulo" data-tooltip="Campo: Subtítulo">
+              </label>
+            </div>
+            <div id="studio-fields-quote">
+              <label class="field-label" for="quote-text">Citação
+                <textarea id="quote-text" placeholder="Texto da citação" data-tooltip="Campo: Texto da citação"></textarea>
+              </label>
+              <label class="field-label" for="quote-author">Autor da citação
+                <input type="text" id="quote-author" placeholder="Autor" data-tooltip="Campo: Autor">
+              </label>
+              <label class="field-label" for="quote-context">Contexto
+                <input type="text" id="quote-context" placeholder="Contexto (opcional)" data-tooltip="Campo: Contexto (opcional)">
+              </label>
+              <label class="field-label" for="quote-source">Fonte
+                <input type="text" id="quote-source" placeholder="Fonte (opcional)" data-tooltip="Campo: Fonte (opcional)">
+              </label>
+            </div>
+            <div class="spacer"></div>
+            <label class="field-label" for="manual-highlight">Trecho em destaque
+              <input type="text" id="manual-highlight" placeholder="Trecho em destaque (highlight)" data-tooltip="Campo: Trecho em destaque (highlight)">
+            </label>
+            <label class="field-label" for="manual-tags">Tags
+              <input type="text" id="manual-tags" placeholder="tags: ent:exemplo, tema:tech" data-tooltip="Campo: tags: ent:exemplo, tema:tech">
+            </label>
+            <label class="check"><input type="checkbox" id="manual-alpha" data-tooltip="Ajuste o campo manual-alpha"> Alpha (fundo transparente)</label>
+            <div class="row">
+              <button type="button" id="manual-preview-btn" data-endpoint="/api/preview/tweet" data-tooltip="Gera um PNG rápido do card atual, sem renderizar o vídeo">Preview PNG</button>
+              <button type="button" id="manual-generate-btn" data-endpoint="/api/ingest/manual-tweet" data-tooltip="Executa a ação: Gerar B-roll (tweet)">Gerar B-roll (tweet)</button>
+              <button type="button" id="headline-generate-btn" class="secondary" data-endpoint="/api/ingest/headline" data-tooltip="Executa a ação: Gerar B-roll (headline)">Gerar B-roll (headline)</button>
+              <button type="button" id="quote-generate-btn" class="secondary" data-endpoint="/api/ingest/quote" data-tooltip="Executa a ação: Gerar B-roll (citação)">Gerar B-roll (citação)</button>
+            </div>
+            <div id="manual-report" class="muted"></div>
+          </div>
+          <div class="surface studio-preview">
+            <h3 data-tooltip="Ajuda sobre Preview">Preview</h3>
+            <p class="muted">O PNG aparece aqui antes de você gerar o vídeo.</p>
+            <img id="manual-preview-img" alt="Preview do tweet" style="display:none;width:100%;border-radius:12px">
+          </div>
+        </div>
+        <div class="surface studio-visual">
+          <h3 data-tooltip="Ajuda sobre Estúdio Visual de Cards">Estúdio Visual de Cards</h3>
+          <p class="muted">13 tipos de card com estilo, curvas, zoom, wallpaper e proporção — preview rápido com scrubber e geração direto para a Collection.</p>
+          <div id="studio-card-types" class="card-type-grid"></div>
+          <div id="studio-news-fetch" class="surface" style="display:none">
+            <div class="row">
+              <label class="field-label" for="studio-news-url">URL da notícia
+                <input type="text" id="studio-news-url" placeholder="https://..." data-tooltip="Campo: https://...">
+              </label>
+              <button type="button" id="studio-extract-news-btn" class="secondary" data-endpoint="/api/cards/extract-news-meta" data-tooltip="Extrai veículo, título, data, resumo e imagem OG da URL sem baixar a matéria completa">Puxar dados da URL</button>
+            </div>
+            <div id="studio-news-status" class="muted"></div>
+          </div>
+          <div class="two-col">
+            <div>
+              <div id="studio-dynamic-fields"></div>
+              <details class="accordion" open>
+                <summary data-tooltip="Ajuda sobre Preset &amp; Tema">Preset &amp; Tema</summary>
+                <div class="row">
+                  <label class="field-label" for="studio-preset">Preset de estilo
+                    <select id="studio-preset" data-tooltip="Presets built-in e os seus estilos salvos"></select>
+                  </label>
+                  <label class="field-label" for="studio-preset-name">Nome do preset
+                    <input type="text" id="studio-preset-name" placeholder="meu-estilo" data-tooltip="Campo: meu-estilo">
+                  </label>
+                  <button type="button" id="studio-save-preset-btn" class="secondary" data-tooltip="Executa a ação: Salvar estilo atual">Salvar estilo atual</button>
+                  <button type="button" id="studio-delete-preset-btn" class="secondary" data-tooltip="Executa a ação: Excluir preset">Excluir preset</button>
+                </div>
+                <div class="row">
+                  <label class="field-label" for="studio-style-theme">Tema
+                    <select id="studio-style-theme" data-tooltip="Ajuste o campo studio-style-theme">
+                      <option value="dark">dark</option>
+                      <option value="light">light</option>
+                      <option value="midnight">midnight</option>
+                      <option value="slate">slate</option>
+                      <option value="paper">paper</option>
+                      <option value="neon">neon</option>
+                      <option value="glass">glass</option>
+                    </select>
+                  </label>
+                  <span class="field-label">Cor de destaque
+                    <span id="studio-accent-swatches" class="color-swatches"></span>
+                    <input type="color" id="studio-accent-color" value="#1d9bf0" data-tooltip="Ajuste o campo studio-accent-color">
+                  </span>
+                </div>
+                <div class="row">
+                  <label class="field-label" for="studio-bg-style">Fundo
+                    <select id="studio-bg-style" data-tooltip="Ajuste o campo studio-bg-style">
+                      <option value="radial">radial</option>
+                      <option value="mesh">mesh</option>
+                      <option value="grid">grid</option>
+                      <option value="dots">dots</option>
+                      <option value="solid">solid</option>
+                      <option value="transparent">transparent</option>
+                    </select>
+                  </label>
+                  <label class="field-label" for="studio-font-family">Fonte
+                    <select id="studio-font-family" data-tooltip="Ajuste o campo studio-font-family">
+                      <option value="sans">sans</option>
+                      <option value="serif">serif</option>
+                      <option value="mono">mono</option>
+                      <option value="editorial">editorial</option>
+                    </select>
+                  </label>
+                  <label class="field-label" for="studio-corner-radius">Borda
+                    <select id="studio-corner-radius" data-tooltip="Ajuste o campo studio-corner-radius">
+                      <option value="sharp">sharp</option>
+                      <option value="rounded" selected>rounded</option>
+                      <option value="pill">pill</option>
+                    </select>
+                  </label>
+                  <label class="field-label" for="studio-shadow-intensity">Sombra
+                    <select id="studio-shadow-intensity" data-tooltip="Ajuste o campo studio-shadow-intensity">
+                      <option value="none">none</option>
+                      <option value="soft">soft</option>
+                      <option value="deep" selected>deep</option>
+                      <option value="glow">glow</option>
+                    </select>
+                  </label>
+                </div>
+                <div class="row">
+                  <label class="check"><input type="checkbox" id="studio-border-glow" data-tooltip="Ajuste o campo studio-border-glow"> Brilho na borda</label>
+                  <label class="field-label" for="studio-badge-label">Kicker/Badge
+                    <input type="text" id="studio-badge-label" placeholder="ex.: NOVO" maxlength="48" data-tooltip="Campo: ex.: NOVO">
+                  </label>
+                  <label class="field-label" for="studio-watermark-text">Marca d'água
+                    <input type="text" id="studio-watermark-text" placeholder="ex.: broll-factory" maxlength="48" data-tooltip="Campo: ex.: broll-factory">
+                  </label>
+                </div>
+                <div class="row compact-controls">
+                  <label class="field-label" for="studio-wallpaper-mode">Wallpaper
+                    <select id="studio-wallpaper-mode" data-tooltip="Fundo do card: preset, gradiente, cor sólida, imagem ou transparente">
+                      <option value="preset" selected>Preset</option>
+                      <option value="gradient">Gradiente</option>
+                      <option value="solid">Cor sólida</option>
+                      <option value="image">Imagem</option>
+                      <option value="transparent">Transparente (alpha)</option>
+                    </select>
+                  </label>
+                  <label class="field-label" for="studio-wallpaper-preset">Preset de wallpaper
+                    <select id="studio-wallpaper-preset" data-tooltip="Ajuste o campo studio-wallpaper-preset">
+                      <option value="studio_dark" selected>Studio Dark</option>
+                      <option value="midnight_mesh">Midnight Mesh</option>
+                      <option value="ocean_deep">Ocean Deep</option>
+                      <option value="sunset_warm">Sunset Warm</option>
+                      <option value="emerald_dark">Emerald Dark</option>
+                      <option value="slate_grid">Slate Grid</option>
+                      <option value="paper_clean">Paper Clean</option>
+                      <option value="cyber_purple">Cyber Purple</option>
+                      <option value="minimal_black">Minimal Black</option>
+                      <option value="minimal_white">Minimal White</option>
+                    </select>
+                  </label>
+                  <label class="field-label" for="studio-wallpaper-image">Imagem de wallpaper
+                    <select id="studio-wallpaper-image" data-tooltip="Ajuste o campo studio-wallpaper-image">
+                      <option value="">(nenhuma imagem)</option>
+                    </select>
+                  </label>
+                  <label class="field-label" for="studio-wallpaper-color-a">Cor A
+                    <input type="color" id="studio-wallpaper-color-a" value="#0b1220" data-tooltip="Ajuste o campo studio-wallpaper-color-a">
+                  </label>
+                  <label class="field-label" for="studio-wallpaper-color-b">Cor B
+                    <input type="color" id="studio-wallpaper-color-b" value="#1e293b" data-tooltip="Ajuste o campo studio-wallpaper-color-b">
+                  </label>
+                  <label class="field-label" for="studio-wallpaper-file">Enviar imagem
+                    <input type="file" id="studio-wallpaper-file" accept="image/png,image/jpeg,image/webp" data-tooltip="Ajuste o campo studio-wallpaper-file">
+                  </label>
+                  <button type="button" id="studio-wallpaper-upload-btn" class="secondary" data-tooltip="Salva a imagem escolhida na biblioteca de wallpapers">Enviar wallpaper</button>
+                </div>
+              </details>
+              <details class="accordion" open>
+                <summary data-tooltip="Ajuda sobre Efeitos &amp; Animação">Efeitos &amp; Animação</summary>
+                <div class="row">
+                  <label class="field-label" for="studio-entry-effect">Entrada
+                    <select id="studio-entry-effect" data-tooltip="Ajuste o campo studio-entry-effect">
+                      <option value="pop_back">pop_back</option>
+                      <option value="slide_up">slide_up</option>
+                      <option value="slide_left">slide_left</option>
+                      <option value="slide_right">slide_right</option>
+                      <option value="fade_scale">fade_scale</option>
+                      <option value="flip_in">flip_in</option>
+                      <option value="blur_reveal">blur_reveal</option>
+                      <option value="typewriter">typewriter</option>
+                      <option value="none">none</option>
+                    </select>
+                  </label>
+                  <label class="field-label" for="studio-motion-effect">Movimento
+                    <select id="studio-motion-effect" data-tooltip="Ajuste o campo studio-motion-effect">
+                      <option value="gentle_float">gentle_float</option>
+                      <option value="zoom_in">zoom_in</option>
+                      <option value="zoom_out">zoom_out</option>
+                      <option value="pan_left">pan_left</option>
+                      <option value="pan_right">pan_right</option>
+                      <option value="tilt_3d">tilt_3d</option>
+                      <option value="breathe">breathe</option>
+                      <option value="ken_burns_subtle">ken_burns_subtle</option>
+                      <option value="static">static</option>
+                      <option value="center">center</option>
+                    </select>
+                  </label>
+                  <label class="field-label" for="studio-exit-effect">Saída
+                    <select id="studio-exit-effect" data-tooltip="Ajuste o campo studio-exit-effect">
+                      <option value="none">none</option>
+                      <option value="fade_out">fade_out</option>
+                      <option value="slide_down">slide_down</option>
+                      <option value="zoom_out">zoom_out</option>
+                    </select>
+                  </label>
+                  <label class="field-label" for="studio-highlight-style">Estilo de destaque
+                    <select id="studio-highlight-style" data-tooltip="Ajuste o campo studio-highlight-style">
+                      <option value="marker">marker</option>
+                      <option value="underline">underline</option>
+                      <option value="box">box</option>
+                      <option value="glow">glow</option>
+                    </select>
+                  </label>
+                </div>
+                <div class="row compact-controls">
+                  <label class="field-label" for="studio-entry-easing">Curva de entrada
+                    <select id="studio-entry-easing" data-tooltip="Curva usada na animação de entrada do card">
+                      <option value="linear">Linear</option>
+                      <option value="slow_fast_slow">Devagar-rápido-devagar</option>
+                      <option value="ease_in_out_cubic">Suave cúbico</option>
+                      <option value="ease_in_out_quint">Suave quíntico</option>
+                      <option value="ease_in_out_sine">Seno suave</option>
+                      <option value="ease_in_cubic">Entrada cúbica</option>
+                      <option value="ease_out_cubic">Saída cúbica</option>
+                      <option value="ease_out_expo">Saída exponencial</option>
+                      <option value="ease_out_back" selected>Saída com retorno — padrão</option>
+                      <option value="spring_soft">Mola suave</option>
+                    </select>
+                  </label>
+                  <label class="field-label" for="studio-motion-easing">Curva de movimento
+                    <select id="studio-motion-easing" data-tooltip="Curva usada no movimento contínuo do card">
+                      <option value="linear">Linear</option>
+                      <option value="slow_fast_slow">Devagar-rápido-devagar</option>
+                      <option value="ease_in_out_cubic">Suave cúbico</option>
+                      <option value="ease_in_out_quint">Suave quíntico</option>
+                      <option value="ease_in_out_sine" selected>Seno suave — padrão</option>
+                      <option value="ease_in_cubic">Entrada cúbica</option>
+                      <option value="ease_out_cubic">Saída cúbica</option>
+                      <option value="ease_out_expo">Saída exponencial</option>
+                      <option value="ease_out_back">Saída com retorno</option>
+                      <option value="spring_soft">Mola suave</option>
+                    </select>
+                  </label>
+                  <label class="field-label" for="studio-exit-easing">Curva de saída
+                    <select id="studio-exit-easing" data-tooltip="Curva usada na animação de saída do card">
+                      <option value="linear">Linear</option>
+                      <option value="slow_fast_slow">Devagar-rápido-devagar</option>
+                      <option value="ease_in_out_cubic">Suave cúbico</option>
+                      <option value="ease_in_out_quint">Suave quíntico</option>
+                      <option value="ease_in_out_sine">Seno suave</option>
+                      <option value="ease_in_cubic" selected>Entrada cúbica — padrão</option>
+                      <option value="ease_out_cubic">Saída cúbica</option>
+                      <option value="ease_out_expo">Saída exponencial</option>
+                      <option value="ease_out_back">Saída com retorno</option>
+                      <option value="spring_soft">Mola suave</option>
+                    </select>
+                  </label>
+                  <label class="field-label" for="studio-motion-intensity">Intensidade do movimento
+                    <input type="number" id="studio-motion-intensity" value="1.0" min="0" max="2" step="0.05" data-tooltip="0 = sem movimento, 1 = padrão, 2 = intenso">
+                  </label>
+                </div>
+              </details>
+              <details class="accordion" open>
+                <summary data-tooltip="Ajuda sobre Formato &amp; Exportação">Formato &amp; Exportação</summary>
+                <div class="row">
+                  <label class="field-label" for="studio-aspect">Proporção
+                    <select id="studio-aspect" data-tooltip="Ajuste o campo studio-aspect">
+                      <option value="landscape_16_9">16:9 YouTube</option>
+                      <option value="portrait_9_16">9:16 Shorts/Reels</option>
+                      <option value="square_1_1">1:1 Feed</option>
+                    </select>
+                  </label>
+                  <label class="field-label" for="studio-gen-duration">Duração (s)
+                    <input type="number" id="studio-gen-duration" value="5" step="0.5" min="0.5" data-tooltip="Ajuste o campo studio-gen-duration">
+                  </label>
+                  <label class="field-label" for="studio-gen-fps">FPS
+                    <input type="number" id="studio-gen-fps" value="30" min="1" max="120" data-tooltip="Ajuste o campo studio-gen-fps">
+                  </label>
+                  <label class="check"><input type="checkbox" id="studio-gen-alpha" data-tooltip="Ajuste o campo studio-gen-alpha"> Fundo transparente (Alpha)</label>
+                  <label class="field-label" for="studio-gen-tags">Tags extras
+                    <input type="text" id="studio-gen-tags" placeholder="tema:tech, ent:exemplo" data-tooltip="Campo: tema:tech, ent:exemplo">
+                  </label>
+                  <label class="check"><input type="checkbox" id="studio-auto-approve" data-tooltip="Ajuste o campo studio-auto-approve"> Aprovar automaticamente</label>
+                </div>
+              </details>
+              <div class="row">
+                <button type="button" id="studio-load-example-btn" class="secondary" data-tooltip="Executa a ação: Carregar Exemplo">Carregar Exemplo</button>
+                <button type="button" id="studio-generate-btn" data-tooltip="Executa a ação: Gerar B-roll">Gerar B-roll</button>
+              </div>
+              <div id="studio-report" class="muted"></div>
+            </div>
+            <div class="surface studio-preview-panel">
+              <h3 data-tooltip="Ajuda sobre Preview">Preview</h3>
+              <div id="studio-preview-stage" class="preview-stage">
+                <img id="studio-preview-img" alt="Preview do card selecionado" style="display:none;width:100%">
+              </div>
+              <label class="field-label" for="studio-sample-t"><span id="studio-sample-t-label">Quadro do preview: 50%</span>
+                <input type="range" id="studio-sample-t" min="0" max="100" value="50" step="1" data-tooltip="Ajuste o campo studio-sample-t">
+              </label>
+              <button type="button" id="studio-preview-btn" data-tooltip="Executa a ação: Preview PNG">Preview PNG</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div id="subtab-templates" class="subtab-panel">
+        <div class="surface">
+          <h3 data-tooltip="Ajuda sobre Templates HTML como Assets">Templates HTML como Assets</h3>
+          <p class="muted">Crie templates HTML livres (com <code>{{chaves}}</code> ou <code>[data-slot]</code>) ou completos (<code>__initTemplate</code>/<code>__renderFrame</code>), veja o preview "Lorem Ipsum" e gere B-rolls animados preservando a URL de origem.</p>
+          <div class="two-col">
+            <div>
+              <label class="field-label" for="tpl-name">Nome do template
+                <input type="text" id="tpl-name" placeholder="Ex.: Card editorial animado" data-tooltip="Campo: Ex.: Card editorial animado">
+              </label>
+              <label class="field-label" for="tpl-description">Descrição
+                <input type="text" id="tpl-description" placeholder="Descrição curta do template" data-tooltip="Campo: Descrição curta do template">
+              </label>
+              <label class="field-label" for="tpl-html">HTML do template
+                <textarea id="tpl-html" style="min-height:160px" placeholder="&lt;div&gt;&lt;h1 data-slot=&quot;title&quot;&gt;&lt;/h1&gt;&lt;/div&gt;" data-tooltip="Campo: &lt;div&gt;&lt;h1 data-slot=&quot;title&quot;&gt;&lt;/h1&gt;&lt;/div&gt;"></textarea>
+              </label>
+              <div class="row">
+                <label class="field-label" for="tpl-file">Carregar arquivo .html
+                  <input type="file" id="tpl-file" accept=".html,.htm,text/html" data-tooltip="Ajuste o campo tpl-file">
+                </label>
+                <label class="field-label" for="tpl-duration">Duração padrão (s)
+                  <input type="number" id="tpl-duration" value="5" min="0.5" max="60" step="0.5" data-tooltip="Ajuste o campo tpl-duration">
+                </label>
+              </div>
+              <div class="row">
+                <div class="field-label">Tags do template
+                  <div id="tpl-tags"></div>
+                </div>
+              </div>
+              <div class="row">
+                <div class="field-label">Labels (Pastas) do template
+                  <div id="tpl-labels" class="label-picker-wrap"></div>
+                </div>
+              </div>
+              <div class="row">
+                <button type="button" id="tpl-save-btn" data-tooltip="Executa a ação: Criar Template">Criar Template</button>
+                <button type="button" id="tpl-clear-btn" class="secondary" data-tooltip="Executa a ação: Limpar formulário">Limpar formulário</button>
+              </div>
+              <div id="tpl-status" class="muted"></div>
+              <div id="tpl-form-error" class="field-error" role="alert"></div>
+            </div>
+            <div>
+              <h4 style="margin-top:0" data-tooltip="Ajuda sobre Preview (Lorem Ipsum)">Preview (Lorem Ipsum)</h4>
+              <div class="tpl-preview-stage">
+                <img id="tpl-preview-img" alt="Preview do template HTML" style="display:none">
+              </div>
+              <label class="field-label" for="tpl-payload">Payload JSON (opcional)
+                <textarea id="tpl-payload" placeholder='{"title": "Olá mundo"}' data-tooltip="Ajuste o campo tpl-payload"></textarea>
+              </label>
+              <label class="field-label" for="tpl-style">Style JSON (opcional)
+                <textarea id="tpl-style" placeholder='{"theme": "dark", "wallpaper": {"mode": "gradient"}}' data-tooltip="Ajuste o campo tpl-style"></textarea>
+              </label>
+              <div class="row compact-controls">
+                <label class="field-label" for="tpl-aspect">Proporção
+                  <select id="tpl-aspect" data-tooltip="Ajuste o campo tpl-aspect">
+                    <option value="landscape_16_9" selected>16:9 Paisagem</option>
+                    <option value="portrait_9_16">9:16 Vertical</option>
+                    <option value="square_1_1">1:1 Quadrado</option>
+                  </select>
+                </label>
+                <label class="field-label" for="tpl-render-duration">Duração do render (s)
+                  <input type="number" id="tpl-render-duration" value="1.0" min="0.2" step="0.5" data-tooltip="Ajuste o campo tpl-render-duration">
+                </label>
+                <label class="field-label" for="tpl-render-fps">FPS
+                  <input type="number" id="tpl-render-fps" value="24" min="1" max="120" data-tooltip="Ajuste o campo tpl-render-fps">
+                </label>
+              </div>
+              <label class="field-label" for="tpl-source-url">URL de origem (source_url)
+                <input type="text" id="tpl-source-url" placeholder="https://... (opcional, preservada no asset gerado)" data-tooltip="Campo: https://... (opcional, preservada no asset gerado)">
+              </label>
+              <div class="row">
+                <button type="button" id="tpl-preview-btn" class="secondary" data-tooltip="Gera um PNG rápido com dados Lorem Ipsum padrão">Preview (Lorem Ipsum)</button>
+                <button type="button" id="tpl-render-btn" data-tooltip="Renderiza o template como vídeo animado e cria o asset no inbox">Gerar B-roll Animado</button>
+              </div>
+              <div id="tpl-render-status" class="muted"></div>
+            </div>
+          </div>
+          <h4 data-tooltip="Ajuda sobre Templates cadastrados">Templates cadastrados</h4>
+          <div id="tpl-list" class="template-grid"></div>
+        </div>
+      </div>
+    </section>
+
+    <section id="tab-entities" class="tab-panel">
+      <div class="page-header">
+        <div class="page-header-title">
+          <h2 data-tooltip="Entidades &amp; YouTube: descubra vídeos e fatie trechos para a biblioteca de uma entidade">Entidades &amp; YouTube</h2>
+          <button type="button" class="help-tip" data-help="Entidades &amp; YouTube: busque vídeos por tema, veja thumbnail e preview embed sob demanda e fatie o vídeo escolhido em clipes tagueados para uma entidade (ex.: ent:sam-altman)." aria-label="Ajuda">?</button>
+        </div>
+        <p>Descubra entrevistas no YouTube e fatie os melhores trechos direto para a biblioteca da entidade.</p>
+      </div>
+      <div class="two-col">
+        <div class="surface">
+          <h3 data-tooltip="Ajuda sobre 1. Descobrir entrevistas no YouTube">1. Descobrir entrevistas no YouTube</h3>
+          <label class="field-label" for="discover-query">Busca no YouTube
+            <input type="text" id="discover-query" placeholder="Buscar vídeos no YouTube" data-tooltip="Campo: Buscar vídeos no YouTube">
+          </label>
+          <div class="row">
+            <label class="field-label" for="discover-max-results">Resultados
+              <input type="number" id="discover-max-results" value="5" min="1" max="25" data-tooltip="Ajuste o campo discover-max-results">
+            </label>
+            <label class="field-label" for="discover-min-sec">Duração mín. (s)
+              <input type="number" id="discover-min-sec" value="120" min="0" data-tooltip="Ajuste o campo discover-min-sec">
+            </label>
+            <label class="field-label" for="discover-max-sec">Duração máx. (s)
+              <input type="number" id="discover-max-sec" value="7200" min="0" data-tooltip="Ajuste o campo discover-max-sec">
+            </label>
+          </div>
+          <button type="button" id="discover-btn" data-tooltip="Busca vídeos do YouTube sem baixar nada"><span data-icon="search" data-icon-size="16"></span>Descobrir vídeos</button>
+          <div id="discover-results"></div>
+        </div>
+        <div class="surface">
+          <h3 data-tooltip="Ajuda sobre 2. Fatiar vídeo para biblioteca de entidade">2. Fatiar vídeo para biblioteca de entidade</h3>
+          <p class="muted">O vídeo é cortado em cenas limpas, normalizado e tagueado como <span id="slice-entity-preview">ent:…</span>.</p>
+          <label class="field-label" for="slice-url">URL ou caminho local
+            <input type="text" id="slice-url" placeholder="url_or_path (URL ou caminho local)" data-tooltip="Campo: url_or_path (URL ou caminho local)">
+          </label>
+          <div class="row">
+            <label class="field-label" for="slice-entity">Entidade (slug)
+              <input type="text" id="slice-entity" placeholder="entity_slug" data-tooltip="Minúsculas, números e hífens (ex.: sam-altman)">
+            </label>
+            <label class="field-label" for="slice-max-clips">Máx. clipes
+              <input type="number" id="slice-max-clips" value="30" min="1" data-tooltip="Ajuste o campo slice-max-clips">
+            </label>
+            <label class="field-label" for="slice-fit-mode">Ajuste
+              <select id="slice-fit-mode" data-tooltip="blur_bg evita barras pretas em vídeos verticais">
+                <option value="auto">fit_mode: auto</option>
+                <option value="cover">cover</option>
+                <option value="blur_bg">blur_bg</option>
+                <option value="pad">pad</option>
+              </select>
+            </label>
+            <label class="check"><input type="checkbox" id="slice-approve" data-tooltip="Ajuste o campo slice-approve"> Aprovar clipes</label>
+          </div>
+          <button type="button" id="slice-submit-btn" data-endpoint="/api/jobs/slice-entity" data-tooltip="Fatia o vídeo em segundo plano e mostra o progresso"><span data-icon="layers" data-icon-size="16"></span>Fatiar Entidade</button>
+          <div id="slice-progress-wrap" class="progress-wrap" style="display:none">
+            <div id="slice-progress-bar" class="progress-bar"></div>
+          </div>
+          <div id="slice-progress-label"></div>
+        </div>
+      </div>
+    </section>
+
+    <section id="tab-script" class="tab-panel">
+      <div class="page-header">
+        <div class="page-header-title">
+          <h2 data-tooltip="Roteiro &amp; Sugestões: planejamento multi-asset para Kdenlive com saída JSON MCP/API">Roteiro &amp; Sugestões (Kdenlive)</h2>
+          <button type="button" class="help-tip" data-help="Roteiro &amp; Sugestões: cole um roteiro em texto livre ou SRT, gere sugestões separadas por classe (Vídeos, Imagens, SFX, Músicas) e copie caminhos para Kdenlive ou JSON para MCP/API." aria-label="Ajuda">?</button>
+        </div>
+        <p>Cole o roteiro (texto livre ou SRT), gere sugestões multi-asset separadas por classe e leve para o Kdenlive ou para o fluxo MCP/API.</p>
+      </div>
+      <div id="script-explainer" class="surface script-explainer" role="note" data-tooltip="Resumo de uso do Roteiro &amp; Sugestões no Kdenlive e via MCP/API">
+        <strong>Como usar no Kdenlive e via MCP/API:</strong> cole o roteiro em texto livre (uma cena por linha) ou SRT, clique em <strong>Planejar B-rolls</strong> para descobrir múltiplos candidatos aprovados de vídeo, imagem, SFX e música por trecho, copie o caminho de cada sugestão para a timeline do <strong>Kdenlive</strong> e use <strong>Copiar JSON (MCP/API)</strong> ou <strong>Baixar JSON</strong> para integrar com agentes MCP e automações locais.
+      </div>
+      <div class="two-col">
+        <div class="surface">
+          <h3 data-tooltip="Entrada do roteiro e parâmetros de sugestão">Roteiro (texto livre ou .srt)</h3>
+          <label class="field-label" for="script-srt">Texto do roteiro ou SRT
+            <textarea id="script-srt" placeholder="Cole o roteiro (texto livre ou .srt) aqui" data-tooltip="Cole um roteiro em texto livre (uma cena por linha) ou o conteúdo completo de um arquivo .srt" style="min-height:180px"></textarea>
+          </label>
+          <div class="spacer"></div>
+          <input type="file" id="script-file" accept=".srt,.txt" data-tooltip="Carrega um arquivo .srt ou .txt para o campo de roteiro">
+          <div class="spacer"></div>
+          <div class="row">
+            <label class="field-label" for="script-min-score">Score mínimo
+              <input type="number" id="script-min-score" value="0.22" step="0.01" placeholder="min_score" data-tooltip="Limiar de similaridade (0 a 1); 0.22 é o padrão equilibrado — abaixo disso viram gaps">
+            </label>
+            <label class="field-label" for="script-min-window">Janela mín. (s)
+              <input type="number" id="script-min-window" value="2" step="0.5" min="0.5" data-tooltip="Duração mínima da janela combinada de cues">
+            </label>
+            <label class="field-label" for="script-max-window">Janela máx. (s)
+              <input type="number" id="script-max-window" value="8" step="0.5" min="1" data-tooltip="Duração máxima da janela combinada de cues">
+            </label>
+            <label class="check"><input type="checkbox" id="script-include-sfx" checked data-tooltip="Inclui sugestões de efeitos sonoros por trecho"> Incluir SFX</label>
+            <label class="check"><input type="checkbox" id="script-include-music" data-tooltip="Inclui sugestões de trilha de fundo"> Incluir Música</label>
+            <input type="text" id="script-music-query" placeholder="music_query (ex.: tech)" data-tooltip="Busca a trilha de fundo por esse termo">
+          </div>
+          <div class="row">
+            <label class="field-label" for="script-project-name">Projeto
+              <input type="text" id="script-project-name" placeholder="nome do projeto" data-tooltip="Nome exibido no plano e na saída MCP/API">
+            </label>
+            <label class="field-label" for="script-fps">FPS
+              <input type="number" id="script-fps" value="30" min="1" data-tooltip="Taxa de quadros usada na timeline do editor">
+            </label>
+          </div>
+          <div class="row">
+            <button type="button" id="script-match-btn" data-tooltip="Casa cada janela do roteiro com o melhor B-roll (e sugere SFX/Música)">Planejar B-rolls</button>
+            <button type="button" id="script-export-btn" class="secondary" data-tooltip="Copia o plano atual em JSON para Kdenlive/MCP/API">Copiar JSON (Kdenlive/MCP)</button>
+          </div>
+        </div>
+        <div class="surface">
+          <h3 data-tooltip="Resumo do plano e grupos separados por classe de mídia">Plano e Sugestões</h3>
+          <div id="script-summary" class="muted"></div>
+          <label class="field-label" for="script-coverage-bar">Cobertura de B-roll</label>
+          <div id="script-coverage-bar" class="coverage-bar"><div id="script-coverage-fill"></div></div>
+          <div id="script-coverage-label" class="muted">Nenhum plano ainda.</div>
+          <nav class="subtabs" aria-label="Resultados do plano">
+            <button type="button" class="subtab-btn script-subtab-btn active" data-script-tab="matched" data-tooltip="Executa a ação: Vídeos">Vídeos</button>
+            <button type="button" class="subtab-btn script-subtab-btn" data-script-tab="gaps" data-tooltip="Executa a ação: Imagens">Imagens</button>
+            <button type="button" class="subtab-btn script-subtab-btn" data-script-tab="sfx" data-tooltip="Executa a ação: SFX">SFX</button>
+            <button type="button" class="subtab-btn script-subtab-btn" data-script-tab="music" data-tooltip="Executa a ação: Músicas">Músicas</button>
+          </nav>
+          <div id="script-panel-matched"><div id="script-matched-list"></div></div>
+          <div id="script-panel-gaps" class="subtab-panel"><div id="script-gaps-list"></div></div>
+          <div id="script-panel-sfx" class="subtab-panel"><div id="script-sfx-list"></div></div>
+          <div id="script-panel-music" class="subtab-panel"><div id="script-music-list"></div></div>
+        </div>
+      </div>
+    </section>
+
+    <section id="tab-preferences" class="tab-panel">
+      <div class="page-header">
+        <div class="page-header-title">
+          <h2 data-tooltip="Preferências &amp; Taxonomia: Tags por tipo, Labels/Sublabels e biblioteca de Wallpapers">Preferências &amp; Taxonomia</h2>
+          <button type="button" class="help-tip" data-help="Preferências &amp; Taxonomia: gerencie tags por tipo de mídia, crie/edite Labels e Sublabels hierárquicas e administre a biblioteca de Wallpapers offline." aria-label="Ajuda">?</button>
+        </div>
+        <p>Administre a taxonomia do estúdio (Tags por tipo e Labels/Sublabels) e a biblioteca de Wallpapers.</p>
+      </div>
+      <details id="collection-manage-panel" class="surface manage-panel" open>
+        <summary data-tooltip="Gerenciar Labels/Sublabels e Tags por tipo de mídia">Gerenciar Tags &amp; Labels por tipo</summary>
+        <div class="two-col manage-columns">
+          <div class="manage-block">
+            <h4 data-tooltip="Árvore de Labels e Sublabels hierárquicas">Labels (Pastas) e Sublabels</h4>
+            <div id="labels-manager-list" class="manage-list"></div>
+            <div id="labels-create-form" class="manage-form">
+              <label class="field-label" for="label-create-name">Nome da Label ou Sublabel
+                <input type="text" id="label-create-name" placeholder="Ex.: Canal Paula" data-tooltip="Nome exibido na árvore de Labels">
+              </label>
+              <label class="field-label" for="label-create-parent">Label pai (opcional)
+                <select id="label-create-parent" data-tooltip="Selecione uma Label existente para criar uma Sublabel hierárquica">
+                  <option value="">Nenhuma (Label raiz)</option>
+                </select>
+              </label>
+              <label class="field-label" for="label-create-color">Cor
+                <input type="color" id="label-create-color" value="#4f8cff" data-tooltip="Cor de destaque da Label ou Sublabel">
+              </label>
+              <label class="field-label" for="label-create-slug">Slug (opcional)
+                <input type="text" id="label-create-slug" placeholder="canal-paula" data-tooltip="Identificador único em minúsculas com hífens">
+              </label>
+              <label class="field-label" for="label-create-description">Descrição
+                <input type="text" id="label-create-description" placeholder="Descrição curta (opcional)" data-tooltip="Descrição opcional exibida como ajuda da Label">
+              </label>
+              <button type="button" id="label-create-save" data-tooltip="Cria a Label ou Sublabel com os dados preenchidos">Criar Label / Sublabel</button>
+            </div>
+          </div>
+          <div class="manage-block">
+            <h4 data-tooltip="Cada tipo de mídia possui sua própria lista de tags">Tags por tipo de recurso</h4>
+            <label class="field-label" for="tags-manage-media-type">Tipo
+              <select id="tags-manage-media-type" data-tooltip="Gerencia somente as tags do tipo de recurso selecionado">
+                <option value="video">Vídeos</option>
+                <option value="image">Imagens</option>
+                <option value="sfx">Efeitos (SFX)</option>
+                <option value="music">Músicas (BGM)</option>
+              </select>
+            </label>
+            <div id="tags-manage-list" class="manage-list"></div>
+          </div>
+        </div>
+      </details>
+      <div class="surface" id="preferences-wallpapers" data-tooltip="Biblioteca offline de Wallpapers prontos e imagens enviadas">
+        <h3 data-tooltip="Wallpapers são fundos reutilizados em sites, cards e composições">Biblioteca de Wallpapers</h3>
+        <p class="muted">Presets offline e imagens enviadas ficam disponíveis para sites, cards e pós-composição alpha.</p>
+        <div id="wallpaper-library-grid" class="wallpaper-grid" aria-label="Biblioteca de Wallpapers"></div>
+        <div class="row">
+          <label class="field-label" for="preferences-wallpaper-file">Enviar imagem de wallpaper
+            <input type="file" id="preferences-wallpaper-file" accept="image/png,image/jpeg,image/webp" data-tooltip="Selecione uma imagem PNG, JPEG ou WebP para salvar na biblioteca">
+          </label>
+          <button type="button" id="preferences-wallpaper-upload-btn" class="secondary" data-tooltip="Envia a imagem escolhida para a biblioteca de Wallpapers">Enviar wallpaper</button>
+        </div>
+      </div>
+    </section>
+
+    <section id="tab-system" class="tab-panel">
+      <div class="page-header">
+        <div class="page-header-title">
+          <h2 data-tooltip="Diagnóstico &amp; Logs: saúde do ambiente, estatísticas, manutenção, MCP e logs estruturados">Diagnóstico &amp; Logs</h2>
+          <button type="button" class="help-tip" data-help="Diagnóstico &amp; Logs: acompanhe saúde do ambiente, estatísticas e uso de disco, execute manutenção segura do banco, configure integração MCP/token e exporte logs estruturados com segredos redigidos." aria-label="Ajuda">?</button>
+        </div>
+        <p>Saúde do ambiente, estatísticas da biblioteca, manutenção segura do banco, integração MCP e logs.</p>
+      </div>
+      <div id="stats-cards" class="stat-grid"></div>
+      <div class="surface">
+        <h3 data-tooltip="Ajuda sobre Uso de disco">Uso de disco</h3>
+        <div id="disk-usage"></div>
+      </div>
+      <div class="surface">
+        <h3 data-tooltip="Ajuda sobre Manutenção do Banco">Manutenção do Banco</h3>
+        <p class="muted">Reindexar recalcula dHash/embeddings; GC audita órfãos (disco sem registro e registros sem arquivo); backup gera uma cópia consistente do SQLite.</p>
+        <div class="row">
+          <button type="button" id="maintenance-reindex-btn" data-tooltip="Preenche dHash faltantes e (re)indexa embeddings dos assets">Reindexar Embeddings &amp; dHash</button>
+          <button type="button" id="maintenance-gc-dry-btn" class="secondary" data-tooltip="Apenas lista órfãos, sem apagar nada">Auditar Órfãos (Dry-Run)</button>
+          <button type="button" id="maintenance-gc-apply-btn" class="danger secondary" data-tooltip="Apaga órfãos de disco/banco e resíduos temporários (pede confirmação)">Limpar Órfãos</button>
+          <button type="button" id="maintenance-backup-btn" class="secondary" data-tooltip="Cria uma cópia consistente do SQLite em backups/">Criar Backup SQLite</button>
+        </div>
+        <pre id="maintenance-output" class="code-box" aria-live="polite">Nenhuma manutenção executada ainda.</pre>
+      </div>
+      <div class="surface">
+        <h3 data-tooltip="Ajuda sobre Doctor">Doctor</h3>
+        <div id="doctor-list"></div>
+      </div>
+      <div class="surface">
+        <h3 data-tooltip="Ajuda sobre Integração MCP &amp; Segurança LAN">Integração MCP &amp; Segurança LAN</h3>
+        <p class="muted">Cole no seu cliente MCP (Cursor, Claude, etc.). O token abaixo protege a API quando exposta na rede local/Docker.</p>
+        <div class="row">
+          <span class="badge web-session-badge" id="web-session-badge-system" data-tooltip="Status da sessão web salva (perfil/CDP/storage_state) usada em sites com login ou Cloudflare">sessão web: verificando…</span>
+        </div>
+        <pre id="mcp-config-code" class="code-box">Carregando configuração MCP…</pre>
+        <div class="row">
+          <button type="button" id="mcp-config-copy-btn" class="secondary" data-tooltip="Copia o JSON de configuração MCP para a área de transferência">Copiar JSON MCP</button>
+        </div>
+        <label class="field-label" for="api-token-input">API Token (LAN/Docker)
+          <input type="text" id="api-token-input" placeholder="API_TOKEN (opcional)" data-tooltip="Se definido no servidor, toda chamada precisa deste token (X-API-Key)">
+        </label>
+        <div class="row">
+          <button type="button" id="api-token-save" data-tooltip="Executa a ação: Salvar token">Salvar token</button>
+          <button type="button" id="system-refresh" class="secondary" data-tooltip="Executa a ação: Atualizar diagnóstico">Atualizar diagnóstico</button>
+        </div>
+        <div class="muted">O token é salvo no navegador (localStorage) e enviado como X-API-Key nas chamadas e como ?token= nas URLs de mídia.</div>
+      </div>
+      <div class="surface">
+        <h3 data-tooltip="Ajuda sobre Logs &amp; Debug (Exportar)">Logs &amp; Debug (Exportar)</h3>
+        <p class="muted">Logs estruturados JSONL com segredos redigidos. Exporte para depuração ou baixe o pacote completo (logs + stats + jobs + doctor).</p>
+        <div class="row">
+          <label class="field-label" for="logs-level">Nível
+            <select id="logs-level" data-tooltip="Filtra por nível de severidade">
+              <option value="">Todos</option>
+              <option value="DEBUG">DEBUG</option>
+              <option value="INFO">INFO</option>
+              <option value="WARNING">WARNING</option>
+              <option value="ERROR">ERROR</option>
+            </select>
+          </label>
+          <input type="text" id="logs-job-id" placeholder="job_id (opcional)" data-tooltip="Filtra logs de um job específico">
+          <input type="text" id="logs-q" placeholder="buscar nos logs" data-tooltip="Busca textual em evento, mensagem, URLs e detalhes">
+          <button type="button" id="logs-refresh" class="secondary" data-tooltip="Executa a ação: Atualizar logs">Atualizar logs</button>
+        </div>
+        <div class="row">
+          <button type="button" id="logs-export-jsonl" class="secondary" data-tooltip="Executa a ação: Exportar JSONL">Exportar JSONL</button>
+          <button type="button" id="logs-export-txt" class="secondary" data-tooltip="Executa a ação: Exportar TXT">Exportar TXT</button>
+          <button type="button" id="logs-export-zip" data-tooltip="Executa a ação: Exportar Pacote Debug (.zip)">Exportar Pacote Debug (.zip)</button>
+          <button type="button" id="logs-clear" class="danger secondary" data-tooltip="Executa a ação: Limpar logs">Limpar logs</button>
+        </div>
+        <div id="logs-viewer" class="log-viewer" aria-live="polite"></div>
+      </div>
+    </section>
+  </main>
+</div>
+
+<aside id="asset-drawer" aria-label="Detalhes do asset">
+  <div class="row" style="justify-content:space-between">
+    <h3 style="margin:0" data-tooltip="Ajuda sobre Detalhes / Edição">Detalhes / Edição</h3>
+    <button type="button" id="drawer-close-btn" class="secondary" data-tooltip="Fecha o painel (Esc também fecha)">×</button>
+  </div>
+  <div id="drawer-media"></div>
+  <div id="drawer-broll-section" hidden>
+    <button type="button" id="drawer-generate-broll-btn" class="secondary" data-tooltip="Gera um vídeo B-roll vinculado à imagem, mantendo a imagem original intacta">Gerar B-roll (Vídeo)</button>
+    <div id="drawer-broll-status" class="muted"></div>
+  </div>
+  <div id="drawer-meta" class="muted"></div>
+  <div id="drawer-wallpaper-section" class="drawer-wallpaper-section" hidden>
+    <h4 data-tooltip="Ajuda sobre Aplicar Wallpaper (criar versão opaca MP4)">Aplicar Wallpaper (criar versão opaca MP4)</h4>
+    <p class="muted">Gera um novo MP4 com o wallpaper escolhido atrás do vídeo alpha, mantendo o master original intacto.</p>
+    <label class="field-label" for="drawer-wallpaper-mode">Wallpaper
+      <select id="drawer-wallpaper-mode" data-tooltip="Ajuste o campo drawer-wallpaper-mode">
+        <option value="preset" selected>Preset</option>
+        <option value="gradient">Gradiente</option>
+        <option value="solid">Cor sólida</option>
+        <option value="image">Imagem</option>
+      </select>
+    </label>
+    <label class="field-label" for="drawer-wallpaper-preset">Preset de wallpaper
+      <select id="drawer-wallpaper-preset" data-tooltip="Ajuste o campo drawer-wallpaper-preset">
+        <option value="studio_dark" selected>Studio Dark</option>
+        <option value="midnight_mesh">Midnight Mesh</option>
+        <option value="ocean_deep">Ocean Deep</option>
+        <option value="sunset_warm">Sunset Warm</option>
+        <option value="emerald_dark">Emerald Dark</option>
+        <option value="slate_grid">Slate Grid</option>
+        <option value="paper_clean">Paper Clean</option>
+        <option value="cyber_purple">Cyber Purple</option>
+        <option value="minimal_black">Minimal Black</option>
+        <option value="minimal_white">Minimal White</option>
+      </select>
+    </label>
+    <label class="field-label" for="drawer-wallpaper-image">Imagem de wallpaper
+      <select id="drawer-wallpaper-image" data-tooltip="Ajuste o campo drawer-wallpaper-image">
+        <option value="">(nenhuma imagem)</option>
+      </select>
+    </label>
+    <div class="row">
+      <label class="field-label" for="drawer-wallpaper-color-a">Cor A
+        <input type="color" id="drawer-wallpaper-color-a" value="#0b1220" data-tooltip="Ajuste o campo drawer-wallpaper-color-a">
+      </label>
+      <label class="field-label" for="drawer-wallpaper-color-b">Cor B
+        <input type="color" id="drawer-wallpaper-color-b" value="#1e293b" data-tooltip="Ajuste o campo drawer-wallpaper-color-b">
+      </label>
+    </div>
+    <button type="button" id="drawer-apply-wallpaper-btn" data-tooltip="Compõe o vídeo alpha sobre o wallpaper e cria um novo asset MP4">Aplicar Wallpaper</button>
+    <div id="drawer-wallpaper-status" class="muted"></div>
+  </div>
+  <label class="field-label" for="drawer-title">Título
+    <input type="text" id="drawer-title" data-tooltip="Ajuste o campo drawer-title">
+  </label>
+  <label class="field-label" for="drawer-description">Descrição
+    <input type="text" id="drawer-description" data-tooltip="Ajuste o campo drawer-description">
+  </label>
+  <label class="field-label" for="drawer-creator">Creator
+    <input type="text" id="drawer-creator" placeholder="@handle ou nome" data-tooltip="Campo: @handle ou nome">
+  </label>
+  <label class="field-label" for="drawer-license">Licença
+    <input type="text" id="drawer-license" placeholder="local_curated, cc-by..." data-tooltip="Campo: local_curated, cc-by...">
+  </label>
+  <label class="field-label" for="drawer-license-version">Versão da licença
+    <input type="text" id="drawer-license-version" data-tooltip="Ajuste o campo drawer-license-version">
+  </label>
+  <label class="check"><input type="checkbox" id="drawer-attribution" data-tooltip="Ajuste o campo drawer-attribution"> Requer atribuição</label>
+  <div id="drawer-audio-fields">
+    <label class="field-label" for="drawer-bpm">BPM
+      <input type="number" id="drawer-bpm" step="0.1" data-tooltip="Ajuste o campo drawer-bpm">
+    </label>
+    <label class="field-label" for="drawer-key">Tom musical
+      <input type="text" id="drawer-key" placeholder="ex.: Am" data-tooltip="Campo: ex.: Am">
+    </label>
+    <label class="field-label" for="drawer-peak">Peak offset (s)
+      <input type="number" id="drawer-peak" step="0.01" min="0" data-tooltip="Ajuste o campo drawer-peak">
+    </label>
+  </div>
+  <div id="drawer-labels-section">
+    <h4 data-tooltip="Ajuda sobre Labels (Pastas)">Labels (Pastas)</h4>
+    <div id="drawer-labels-picker" class="label-picker-wrap"></div>
+  </div>
+  <div id="drawer-tags-chips" class="chips"></div>
+  <div class="row">
+    <input type="text" id="drawer-tags-input" placeholder="nova tag (prefixo:slug)" data-tooltip="Formato prefixo:slug; Enter ou Adicionar salva na hora">
+    <button type="button" id="drawer-tags-add-btn" class="secondary" data-tooltip="Executa a ação: Adicionar tag">Adicionar tag</button>
+  </div>
+  <div id="drawer-tags-error" class="field-error" role="alert"></div>
+  <label class="field-label" for="drawer-status-select">Status
+    <select id="drawer-status-select" data-tooltip="Ajuste o campo drawer-status-select">
+      <option value="inbox">inbox</option>
+      <option value="approved">approved</option>
+      <option value="rejected">rejected</option>
+    </select>
+  </label>
+  <div class="row">
+    <button type="button" id="drawer-save-btn" data-tooltip="Salva metadados e troca o status">Salvar alterações</button>
+    <button type="button" id="drawer-copy-btn" class="secondary" data-tooltip="Executa a ação: Copiar caminho">Copiar caminho</button>
+    <button type="button" id="drawer-download-btn" class="secondary" data-tooltip="Executa a ação: Baixar">Baixar</button>
+    <button type="button" id="drawer-delete-btn" class="danger" data-tooltip="Executa a ação: Excluir permanentemente">Excluir permanentemente</button>
+  </div>
+</aside>
+
+<div id="video-preview-modal" role="dialog" aria-modal="true" aria-labelledby="video-preview-title" hidden>
+  <div class="modal-box video-preview-box">
+    <div class="row" style="justify-content:space-between;align-items:center">
+      <h3 id="video-preview-title" style="margin:0" data-tooltip="Ajuda sobre Preview do vídeo">Preview do vídeo</h3>
+      <button type="button" id="video-preview-close-btn" class="secondary" aria-label="Fechar preview" data-tooltip="Executa a ação: ×">×</button>
+    </div>
+    <video id="video-preview-player" controls muted loop playsinline preload="metadata"></video>
+    <div id="video-preview-meta" class="muted"></div>
+    <div id="video-preview-tags" class="chips"></div>
+    <div class="row" style="margin-top:10px">
+      <button type="button" id="video-preview-approve-btn" data-tooltip="Executa a ação: Aprovar">Aprovar</button>
+      <button type="button" id="video-preview-reject-btn" class="danger secondary" data-tooltip="Executa a ação: Rejeitar">Rejeitar</button>
+      <button type="button" id="video-preview-delete-btn" class="danger secondary" data-tooltip="Executa a ação: Rejeitar e apagar">Rejeitar e apagar</button>
+      <button type="button" id="video-preview-close-btn2" class="secondary" data-tooltip="Executa a ação: Fechar (Esc)">Fechar (Esc)</button>
+    </div>
+  </div>
+</div>
+
+<div id="confirm-modal" role="dialog" aria-modal="true" aria-labelledby="confirm-title" hidden>
+  <div class="modal-box">
+    <h3 id="confirm-title" data-tooltip="Ajuda sobre Confirmar">Confirmar</h3>
+    <p id="confirm-message"></p>
+    <div class="row" style="justify-content:flex-end">
+      <button type="button" id="confirm-no-btn" class="secondary" data-tooltip="Executa a ação: Cancelar">Cancelar</button>
+      <button type="button" id="confirm-yes-btn" class="danger" data-tooltip="Executa a ação: Confirmar">Confirmar</button>
+    </div>
+  </div>
+</div>
+
+<div id="jobs-dock" aria-live="polite"></div>
+<div id="toast-stack"></div>
+
+<div id="help-box" hidden>
+  <strong>Atalhos:</strong> <kbd>A</kbd> aprovar · <kbd>D</kbd> rejeitar · <kbd>Shift+D</kbd> rejeitar e apagar ·
+  <kbd>J</kbd>/<kbd>K</kbd> próximo/anterior · <kbd>T</kbd> editar tags · <kbd>Space</kbd> tocar/pausar · <kbd>Esc</kbd> fechar painel · <kbd>?</kbd> ajuda
+</div>
+<div id="toast" role="status"></div>
+<div id="cmd-palette" class="cmd-palette" style="display:none" role="dialog" aria-label="Paleta de comandos">
+  <div class="cmd-palette-box">
+    <input type="text" id="cmd-palette-input" placeholder="Digite um comando... (Esc fecha)" autocomplete="off" data-tooltip="Campo: Digite um comando... (Esc fecha)">
+    <div id="cmd-palette-results"></div>
+  </div>
+</div>
+<script src="/static/icons.js"></script>
+<script src="/static/ui_helpers.js"></script>
+<script src="/static/curation_ui.js"></script>
+<script src="/static/card_studio.js"></script>
+<script src="/static/html_templates.js"></script>
+<script src="/static/app.js"></script>
+</body>
+</html>

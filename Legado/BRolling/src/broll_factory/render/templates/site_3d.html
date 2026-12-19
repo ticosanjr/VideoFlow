@@ -1,0 +1,412 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<title>Site 3D</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { width: 100%; height: 100%; overflow: hidden; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    background: radial-gradient(1200px 800px at 30% 15%, #24344d 0%, #0b1220 60%, #05080f 100%);
+    display: grid; place-items: center;
+  }
+  body.alpha { background: transparent; }
+  #scene {
+    width: 100%; height: 100%;
+    display: grid; place-items: center;
+    perspective: 1200px;
+  }
+  #window {
+    width: min(1520px, 88vw);
+    height: min(920px, 86vh);
+    border-radius: 20px;
+    box-shadow: 0 40px 100px rgba(0,0,0,0.6), 0 6px 22px rgba(0,0,0,0.4);
+    transform: rotateY(var(--tilt-y, -12deg)) rotateX(var(--tilt-x, 6deg));
+    transform-style: preserve-3d;
+    position: relative;
+  }
+  .card-front {
+    position: absolute; inset: 0;
+    display: flex; flex-direction: column;
+    background: #0d1117;
+    border-radius: 20px;
+    overflow: hidden;
+    backface-visibility: hidden;
+  }
+  .card-back {
+    position: absolute; inset: 0;
+    transform: rotateY(180deg);
+    backface-visibility: hidden;
+    display: grid; place-items: center;
+    border-radius: 20px;
+    background: radial-gradient(800px 500px at 30% 20%, #2b4a73 0%, #101a2c 70%);
+    color: #e8edf7;
+    font-size: 34px; font-weight: 700; letter-spacing: .02em;
+    padding: 24px; text-align: center;
+  }
+  #back-label { max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+  .chrome {
+    height: 40px; flex: none;
+    display: flex; align-items: center; gap: 16px;
+    padding: 0 20px;
+    background: #161b22;
+    border-bottom: 1px solid rgba(255,255,255,0.08);
+  }
+  .dots { display: flex; gap: 9px; }
+  .dot { width: 14px; height: 14px; border-radius: 50%; }
+  .dot.r { background: #ff5f57; } .dot.y { background: #febc2e; } .dot.g { background: #28c840; }
+  #url-label {
+    flex: 1; text-align: center;
+    font-size: 19px; color: #c9d1d9;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  #page-title { width: 120px; font-size: 16px; color: #8b98a5; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #viewport { position: relative; flex: 1; overflow: hidden; background: #fff; }
+  #shot { position: absolute; left: 0; top: 0; width: 100%; display: block; will-change: transform; }
+  #shot.fill-shot { width: 100%; min-height: 100%; object-fit: cover; object-position: top center; }
+  #shine {
+    position: absolute; inset: -20% -40%;
+    pointer-events: none;
+    background: linear-gradient(105deg, transparent 42%, rgba(255,255,255,0.16) 50%, transparent 58%);
+    transform: translateX(-60%);
+    will-change: transform;
+  }
+</style>
+</head>
+<body>
+<div id="scene">
+  <div id="window">
+    <div class="card-front">
+      <div class="chrome">
+        <div class="dots"><span class="dot r"></span><span class="dot y"></span><span class="dot g"></span></div>
+        <div id="url-label"></div>
+        <div id="page-title"></div>
+      </div>
+      <div id="viewport">
+        <img id="shot" alt="">
+        <div id="shine"></div>
+      </div>
+    </div>
+    <div class="card-back"><div id="back-label"></div></div>
+  </div>
+</div>
+<script src="_common.js"></script>
+<script>
+(function () {
+  "use strict";
+  var state = null;
+  var shotEl = null;
+  var viewportEl = null;
+  var shineEl = null;
+  var windowEl = null;
+  var cameraPreset = "gentle_orbit";
+  var scrollMode = "down";
+  var windowFit = "fill";
+  var viewportMode = "desktop";
+  var aspectPreset = "landscape_16_9";
+  var showChrome = true;
+  var pageZoom = 1.08;
+  var windowDistance = "close";
+  var windowScale = null;
+  var animated = true;
+  var enable3d = true;
+  var enableScroll = true;
+  var Common = window.__BrollCommon;
+  var clamp01 = Common.clamp01;
+  var easeInOut = Common.easeInOut;
+  var waitForImages = Common.waitForImages;
+
+
+  function finiteNumber(value, fallback) {
+    var parsed = parseFloat(value);
+    return isFinite(parsed) ? parsed : fallback;
+  }
+
+  function applyWindowFit() {
+    if (!windowEl) { return; }
+    var chromeEl = document.querySelector(".chrome");
+    var chromeH = windowFit === "fullscreen" || !showChrome ? 34 : 40;
+    if (chromeEl) {
+      chromeEl.style.height = chromeH + "px";
+      chromeEl.style.display = showChrome ? "" : "none";
+    }
+    var winRadius = "";
+    windowEl.style.aspectRatio = "";
+    if (shotEl) {
+      shotEl.classList.toggle("fill-shot", windowFit === "fill");
+    }
+    if (windowFit === "wide") {
+      windowEl.style.width = "min(1780px, 95vw)";
+      windowEl.style.height = "min(990px, 92vh)";
+    } else if (windowFit === "fullscreen") {
+      windowEl.style.width = "98.5vw";
+      windowEl.style.height = "97vh";
+      winRadius = "10px";
+    } else if (windowFit === "compact") {
+      windowEl.style.width = "min(1520px, 88vw)";
+      windowEl.style.height = "min(920px, 86vh)";
+    } else if (windowFit === "fill") {
+      if (enable3d && viewportMode !== "mobile") {
+        var distancePresets = {
+          close: { factor: 1.0, width: 96, height: 94 },
+          medium: { factor: 0.86, width: 86, height: 84 },
+          far: { factor: 0.74, width: 76, height: 74 }
+        };
+        var distanceSpec = distancePresets[windowDistance] || distancePresets.close;
+        var factor = windowScale !== null ? windowScale : distanceSpec.factor;
+        var widthVw = windowScale !== null
+          ? 96 * factor
+          : distanceSpec.width;
+        var heightVh = windowScale !== null
+          ? 94 * factor
+          : distanceSpec.height;
+        windowEl.style.width = widthVw.toFixed(2) + "vw";
+        windowEl.style.height = heightVh.toFixed(2) + "vh";
+        winRadius = (!showChrome && !enable3d) ? "0" : "10px";
+      } else {
+        windowEl.style.width = "100vw";
+        windowEl.style.height = "100vh";
+        winRadius = showChrome ? "10px" : "0";
+      }
+    } else {
+      var imgW = (shotEl && shotEl.naturalWidth) || 1920;
+      var imgH = (shotEl && shotEl.naturalHeight) || 1080;
+      windowEl.style.width = "95vw";
+      windowEl.style.height = "92vh";
+      var windowW = windowEl.clientWidth || Math.round(window.innerWidth * 0.95);
+      var fittedH = windowW * (imgH / Math.max(1, imgW)) + chromeH;
+      if (fittedH < window.innerHeight * 0.92) {
+        windowEl.style.height = Math.max(480, Math.round(fittedH)) + "px";
+      } else {
+        windowEl.style.height = "92vh";
+      }
+    }
+    if (viewportMode === "mobile") {
+      if (aspectPreset === "portrait_9_16") {
+        windowEl.style.width = "100vw";
+        windowEl.style.height = "100vh";
+        windowEl.style.borderRadius = showChrome ? "10px" : "0";
+        windowEl.style.aspectRatio = "";
+      } else {
+        var mobileHeight = Math.round(window.innerHeight * 0.94);
+        windowEl.style.height = mobileHeight + "px";
+        windowEl.style.width = Math.round(mobileHeight * 9 / 19.5) + "px";
+        windowEl.style.borderRadius = "36px";
+        windowEl.style.aspectRatio = "9 / 19.5";
+      }
+    } else {
+      windowEl.style.borderRadius = winRadius;
+    }
+    var childRadius = windowEl.style.borderRadius || "20px";
+    var frontEl = windowEl.querySelector(".card-front");
+    var backEl = windowEl.querySelector(".card-back");
+    if (frontEl) { frontEl.style.borderRadius = childRadius; }
+    if (backEl) { backEl.style.borderRadius = childRadius; }
+  }
+
+
+
+  window.__initTemplate = async function (payload) {
+    state = payload || {};
+    var presets = [
+      "gentle_orbit", "cinematic_push", "drift_left", "drift_right",
+      "showcase_reveal", "auto_rotate", "static", "flat", "tilt_left",
+      "tilt_right", "zoom_in", "zoom_out", "full_turn", "spin_360"
+    ];
+    cameraPreset = Common.resolveCameraPreset(state.camera_preset, presets, "gentle_orbit");
+    if (cameraPreset === "auto_rotate") { cameraPreset = "gentle_orbit"; }
+    var scrollModes = ["none", "down", "up", "down_up", "up_down"];
+    scrollMode = Common.resolveCameraPreset(state.scroll_mode, scrollModes, "down");
+    var fits = ["fill", "adaptive", "wide", "compact", "fullscreen"];
+    windowFit = Common.resolveCameraPreset(state.window_fit, fits, "fill");
+    viewportMode = Common.resolveCameraPreset(
+      state.viewport_mode, ["desktop", "mobile", "tablet"], "desktop"
+    );
+    aspectPreset = Common.resolveCameraPreset(
+      state.aspect_preset,
+      ["landscape_16_9", "portrait_9_16", "square_1_1"],
+      "landscape_16_9"
+    );
+    showChrome = state.show_chrome !== false;
+    windowDistance = Common.resolveCameraPreset(
+      state.window_distance, ["close", "medium", "far"], "close"
+    );
+    var rawWindowScale = Number(state.window_scale);
+    windowScale = (
+      state.window_scale !== null
+      && state.window_scale !== undefined
+      && isFinite(rawWindowScale)
+    ) ? Math.max(0.55, Math.min(1.15, rawWindowScale)) : null;
+    pageZoom = Math.max(
+      0.85, Math.min(1.60, finiteNumber(state.page_zoom, 1.08))
+    );
+    animated = state.animated !== false;
+    enable3d = state.enable_3d !== false;
+    enableScroll = state.enable_scroll !== false;
+    document.body.className = state.alpha === true ? "alpha" : "";
+    windowEl = document.getElementById("window");
+    viewportEl = document.getElementById("viewport");
+    shotEl = document.getElementById("shot");
+    shineEl = document.getElementById("shine");
+    if (shotEl) {
+      shotEl.style.width = (pageZoom * 100).toFixed(2) + "%";
+      shotEl.style.left = (-((pageZoom - 1) * 50)).toFixed(2) + "%";
+    }
+    if (
+      state.wallpaper
+      && state.alpha !== true
+      && state.wallpaper.mode !== "transparent"
+    ) {
+      Common.applyWallpaper(document.getElementById("scene"), state.wallpaper);
+    }
+
+    var tiltX = finiteNumber(state.tilt_x_deg, 6.0);
+    var tiltY = finiteNumber(state.tilt_y_deg, -12.0);
+    windowEl.style.setProperty("--tilt-x", tiltX + "deg");
+    windowEl.style.setProperty("--tilt-y", tiltY + "deg");
+
+    var label = typeof state.url_label === "string" && state.url_label
+      ? state.url_label
+      : (typeof state.title === "string" ? state.title : "");
+    document.getElementById("url-label").textContent = label;
+    var backLabelEl = document.getElementById("back-label");
+    if (backLabelEl) { backLabelEl.textContent = label; }
+    document.getElementById("page-title").textContent =
+      typeof state.title === "string" ? state.title : "";
+
+    var uri = typeof state.screenshot_data_uri === "string" ? state.screenshot_data_uri : "";
+    shotEl.src = uri;
+    if (document.fonts && document.fonts.ready) { await document.fonts.ready; }
+    await waitForImages(windowEl);
+    applyWindowFit();
+    window.__renderFrame(0, 2);
+    return true;
+  };
+
+  window.__renderFrame = function (frameIndex, totalFrames) {
+    if (!state || !shotEl || !viewportEl) { return true; }
+    var t = clamp01(Number(frameIndex) / Math.max(1, Number(totalFrames) - 1));
+    var startPct = clamp01(finiteNumber(state.scroll_start_pct, 0.0));
+    var endPct = clamp01(finiteNumber(state.scroll_end_pct, 0.65));
+    var scrollEasing = typeof state.scroll_easing === "string"
+      ? state.scroll_easing
+      : "slow_fast_slow";
+    var cameraEasing = typeof state.camera_easing === "string"
+      ? state.camera_easing
+      : "ease_in_out_cubic";
+    var zoomEasing = typeof state.zoom_easing === "string"
+      ? state.zoom_easing
+      : "ease_in_out_sine";
+    var scrollEased = Common.applyEasing(scrollEasing, t);
+    var camEased = Common.applyEasing(cameraEasing, t);
+    var zoomEased = Common.applyEasing(zoomEasing, t);
+    var zoomStart = finiteNumber(state.zoom_start, 1.0);
+    var zoomEnd = finiteNumber(state.zoom_end, 1.06);
+    var zoomFactor = animated
+      ? zoomStart + (zoomEnd - zoomStart) * zoomEased
+      : zoomStart;
+    var pct;
+    if (!animated || !enableScroll || scrollMode === "none") {
+      pct = startPct;
+    } else if (scrollMode === "up") {
+      pct = endPct - (endPct - startPct) * scrollEased;
+    } else if (scrollMode === "down_up") {
+      pct = t <= 0.5
+        ? startPct + (endPct - startPct) * Common.applyEasing(scrollEasing, t * 2)
+        : endPct - (endPct - startPct) * Common.applyEasing(scrollEasing, (t - 0.5) * 2);
+    } else if (scrollMode === "up_down") {
+      pct = t <= 0.5
+        ? endPct - (endPct - startPct) * Common.applyEasing(scrollEasing, t * 2)
+        : startPct + (endPct - startPct) * Common.applyEasing(scrollEasing, (t - 0.5) * 2);
+    } else {
+      pct = startPct + (endPct - startPct) * scrollEased;
+    }
+    var imageHeight = shotEl.offsetHeight || 0;
+    var viewportHeight = viewportEl.clientHeight || 0;
+    var scrollable = Math.max(0, imageHeight - viewportHeight);
+    var offset = scrollable * pct;
+    shotEl.style.transform = "translateY(" + (-offset).toFixed(2) + "px)";
+    var baseTiltY = finiteNumber(state.tilt_y_deg, -12.0);
+    var baseTiltX = finiteNumber(state.tilt_x_deg, 6.0);
+    var tiltX = baseTiltX;
+    var tiltY = baseTiltY;
+    var scale = 1.0;
+    var translateX = 0;
+    var translateY = 0;
+    var opacity = 1.0;
+    if (!enable3d || cameraPreset === "flat") {
+      tiltX = 0;
+      tiltY = 0;
+      if (!animated || cameraPreset === "flat" || cameraPreset === "static") {
+        scale = 1.0;
+      } else if (cameraPreset === "zoom_in") {
+        scale = 1.0 + 0.06 * camEased;
+      } else if (cameraPreset === "zoom_out") {
+        scale = 1.06 - 0.06 * camEased;
+      }
+    } else if (!animated || cameraPreset === "static") {
+      tiltX = baseTiltX;
+      tiltY = baseTiltY;
+      scale = 1.0;
+    } else if (cameraPreset === "gentle_orbit") {
+      tiltY = Math.sin(camEased * Math.PI) * -5.0 + Math.cos(camEased * Math.PI) * 3.0;
+      tiltX = 2.5 + Math.sin(camEased * Math.PI * 2) * 1.2;
+      scale = 1.00 + 0.03 * camEased;
+    } else if (cameraPreset === "cinematic_push") {
+      tiltY = baseTiltY * (1 - 0.55 * camEased);
+      tiltX = baseTiltX * (1 - 0.5 * camEased);
+      scale = 0.99 + 0.07 * camEased;
+    } else if (cameraPreset === "drift_left") {
+      tiltY = -6.0 + 3.0 * camEased;
+      tiltX = 2.5;
+      translateX = 14 - 28 * camEased;
+      scale = 1.02;
+    } else if (cameraPreset === "drift_right") {
+      tiltY = 6.0 - 3.0 * camEased;
+      tiltX = 2.5;
+      translateX = -14 + 28 * camEased;
+      scale = 1.02;
+    } else if (cameraPreset === "showcase_reveal") {
+      var intro = easeInOut(clamp01(t / 0.18));
+      opacity = 0.35 + 0.65 * intro;
+      translateY = (1 - intro) * 28;
+      scale = 0.98 + 0.03 * camEased;
+      tiltY = -5.0 + 3.0 * camEased;
+      tiltX = baseTiltX;
+    } else if (cameraPreset === "tilt_left") {
+      tiltY = baseTiltY - 6 + 12 * camEased;
+    } else if (cameraPreset === "tilt_right") {
+      tiltY = baseTiltY + 6 - 12 * camEased;
+    } else if (cameraPreset === "zoom_in") {
+      scale = 1.0 + 0.06 * camEased;
+    } else if (cameraPreset === "zoom_out") {
+      scale = 1.06 - 0.06 * camEased;
+    } else if (cameraPreset === "full_turn") {
+      tiltY = Math.sin(camEased * Math.PI * 2) * 14.0;
+      tiltX = baseTiltX + Math.cos(camEased * Math.PI * 2) * 2.5;
+      scale = 0.97 + 0.04 * Math.sin(camEased * Math.PI);
+    } else if (cameraPreset === "spin_360") {
+      tiltY = baseTiltY + 360.0 * camEased;
+      tiltX = baseTiltX * Math.cos(camEased * Math.PI * 2);
+      scale = 1.0;
+    }
+    scale = scale * zoomFactor;
+    if (windowEl) {
+      windowEl.style.transform =
+        "rotateY(" + tiltY.toFixed(3) + "deg) rotateX(" + tiltX.toFixed(3) + "deg)" +
+        " translateX(" + translateX.toFixed(2) + "px)" +
+        " translateY(" + translateY.toFixed(2) + "px)" +
+        " scale(" + scale.toFixed(5) + ")";
+      windowEl.style.opacity = String(opacity);
+    }
+    if (shineEl) {
+      var shineX = animated ? -60 + 120 * camEased : -60;
+      shineEl.style.transform = "translateX(" + shineX.toFixed(2) + "%)";
+    }
+    return true;
+  };
+})();
+</script>
+</body>
+</html>

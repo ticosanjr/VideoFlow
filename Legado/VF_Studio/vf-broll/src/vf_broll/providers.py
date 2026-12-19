@@ -1,0 +1,2798 @@
+"""Free B-roll provider cascade with keyless fallbacks and safe downloads."""
+
+from __future__ import annotations
+
+import hashlib
+import html
+import json
+import os
+import re
+import shutil
+import threading
+import time
+import unicodedata
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any, Literal
+from urllib.parse import quote
+from uuid import uuid4
+
+import httpx
+from PIL import Image, UnidentifiedImageError
+from vf_core.approved_media import (
+    ApprovedSourceMode,
+    list_approved_media,
+)
+from vf_core.env import load_workspace_env
+from vf_core.ffmpeg import CoreMediaError, probe_media
+from vf_core.transcript import fold_text as _fold
+from vf_core.video_cache import (
+    is_shared_cache_disabled,
+    resolve_shared_media_pool,
+)
+from vf_core.workspace import SearchCache, resolve_shared_cache_dir
+
+from .models import BrollCandidate
+from .slot_selector import _GENERIC_BANNED_FOLDED, _scene_for_folded
+
+USER_AGENT = (
+    "VFStudio/2.0 (https://github.com/ticosanjr/vf-studio; "
+    "contact@bernardes.ai) httpx"
+)
+_DEFAULT_MAX_VIDEO_BYTES = 40 * 1024 * 1024
+MAX_VIDEO_BYTES = _DEFAULT_MAX_VIDEO_BYTES
+MAX_DOWNLOAD_BYTES = _DEFAULT_MAX_VIDEO_BYTES
+MAX_VIDEO_DURATION_SEC = 180.0
+
+
+def _max_video_bytes_limit() -> int:
+    if MAX_DOWNLOAD_BYTES != _DEFAULT_MAX_VIDEO_BYTES:
+        return int(MAX_DOWNLOAD_BYTES)
+    return int(MAX_VIDEO_BYTES)
+_UNSAFE_CONTENT_TERMS = (
+    "shooting",
+    "gunman",
+    "murder",
+    "homicide",
+    "assassination",
+    "massacre",
+    "terrorist",
+    "dead body",
+    "corpse",
+    "gore",
+    "bloodshed",
+    "cctv crime",
+    "nsfw",
+    "porn",
+    "xxx",
+    "nude",
+    "naked",
+    "prostitution",
+    "red light district",
+    "strip club",
+    "execution",
+    "suicide",
+)
+ARCHIVE_MAX_VIDEO_BYTES = MAX_VIDEO_BYTES
+HTTP_TIMEOUT_SEC = 20.0
+MIN_LONG_SIDE = 640
+MIN_VIDEO_LONG_SIDE = 960
+_SPACE_QUERY_TERMS = (
+    "space",
+    "nasa",
+    "orbit",
+    "satellite",
+    "mars",
+    "moon",
+    "planet",
+    "galaxy",
+    "rocket",
+    "astronaut",
+    "earth",
+    "solar",
+    "cosmos",
+    "iss",
+    "telescope",
+)
+SearchKind = Literal["any", "video", "image"]
+Orientation = Literal["landscape", "portrait", "any"]
+
+VIDEO_EXTENSIONS = {".mp4", ".webm", ".mov", ".m4v"}
+IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp"}
+_OPENVERSE_LICENSES = ("cc0", "pdm", "by", "by-sa")
+_WIKIMEDIA_API = "https://commons.wikimedia.org/w/api.php"
+RETRY_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
+RETRY_DELAYS = (0.4, 1.2)
+_RATE_LIMIT_THRESHOLD = 3
+_MAX_BATCH_WARNINGS = 25
+
+
+class _RateLimitBreaker:
+    """Per-batch circuit breaker: opens after 3 HTTP 429 per provider."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._counts: dict[str, int] = {}
+        self._open: set[str] = set()
+
+    def is_open(self, provider: str) -> bool:
+        with self._lock:
+            return provider in self._open
+
+    def record_rate_limit(self, provider: str) -> bool:
+        """Count one 429 failure; True only on the transition to open."""
+        with self._lock:
+            if provider in self._open:
+                return False
+            self._counts[provider] = self._counts.get(provider, 0) + 1
+            if self._counts[provider] >= _RATE_LIMIT_THRESHOLD:
+                self._open.add(provider)
+                return True
+            return False
+
+
+def _is_rate_limit_error(exc: BaseException) -> bool:
+    response = getattr(exc, "response", None)
+    return bool(
+        isinstance(exc, httpx.HTTPStatusError)
+        and response is not None
+        and response.status_code == 429
+    )
+
+
+def _cap_batch_warnings(warnings: Sequence[str]) -> list[str]:
+    """Deduplicate (order-preserving) and cap batch warnings at 25."""
+    unique = list(dict.fromkeys(warnings))
+    if len(unique) <= _MAX_BATCH_WARNINGS:
+        return unique
+    return unique[: _MAX_BATCH_WARNINGS - 1] + [
+        "warnings_truncated_count"
+    ]
+
+
+def providers_status() -> dict[str, Any]:
+    """Report optional API keys and the always-available keyless providers."""
+    load_workspace_env()
+    return {
+        "pexels": {
+            "configured": bool(os.environ.get("PEXELS_API_KEY")),
+            "requires_key": True,
+        },
+        "pixabay": {
+            "configured": bool(os.environ.get("PIXABAY_API_KEY")),
+            "requires_key": True,
+        },
+        "openverse": {
+            "configured": True,
+            "requires_key": False,
+        },
+        "wikimedia": {
+            "configured": True,
+            "requires_key": False,
+        },
+        "archive": {
+            "configured": True,
+            "requires_key": False,
+        },
+        "nasa": {
+            "configured": True,
+            "requires_key": False,
+        },
+        "unsplash": {
+            "configured": bool(os.environ.get("UNSPLASH_ACCESS_KEY")),
+            "requires_key": True,
+        },
+        "coverr": {
+            "configured": bool(os.environ.get("COVERR_API_KEY")),
+            "requires_key": True,
+        },
+    }
+
+
+def _build_client(
+    transport: httpx.BaseTransport | None = None,
+) -> httpx.Client:
+    return httpx.Client(
+        headers={
+            "User-Agent": USER_AGENT,
+            "Api-User-Agent": USER_AGENT,
+        },
+        timeout=HTTP_TIMEOUT_SEC,
+        follow_redirects=True,
+        transport=transport,
+    )
+
+
+def _request_with_retry(
+    client: httpx.Client,
+    url: str,
+    *,
+    params: dict[str, Any] | None = None,
+    headers: dict[str, str] | None = None,
+    retry_delays: Sequence[float] | None = None,
+    timeout: float | None = None,
+) -> httpx.Response:
+    delays = list(RETRY_DELAYS if retry_delays is None else retry_delays)
+    while True:
+        try:
+            request_kwargs: dict[str, Any] = {
+                "params": params,
+                "headers": headers,
+            }
+            if timeout is not None:
+                request_kwargs["timeout"] = timeout
+            response = client.get(url, **request_kwargs)
+        except httpx.TimeoutException:
+            if not delays:
+                raise
+            time.sleep(delays.pop(0))
+            continue
+        if response.status_code in RETRY_STATUS_CODES and delays:
+            time.sleep(delays.pop(0))
+            continue
+        return response
+
+
+def _get_json(
+    client: httpx.Client,
+    url: str,
+    *,
+    params: dict[str, Any] | None = None,
+    headers: dict[str, str] | None = None,
+    retry_delays: Sequence[float] | None = None,
+) -> Any:
+    response = _request_with_retry(
+        client,
+        url,
+        params=params,
+        headers=headers,
+        retry_delays=retry_delays,
+    )
+    response.raise_for_status()
+    return response.json()
+
+
+def _orientation_matches(
+    width: int,
+    height: int,
+    orientation: Orientation,
+) -> bool:
+    if orientation == "any" or width <= 0 or height <= 0:
+        return True
+    if orientation == "landscape":
+        return width >= height
+    return height > width
+
+
+def _safe_stem(value: str) -> str:
+    stem = re.sub(r"[^a-zA-Z0-9_-]+", "-", value).strip("-_")
+    return (stem or "broll")[:60]
+
+
+def _clean_source_url(value: object) -> str:
+    """Drop truncated/malformed source URLs instead of propagating them."""
+    text = str(value or "").strip()
+    if not text or "..." in text:
+        return ""
+    if any(character.isspace() for character in text):
+        return ""
+    if not text.startswith(("http://", "https://")):
+        return ""
+    return text
+
+
+def _fold_tokens(text: str) -> list[str]:
+    folded = unicodedata.normalize("NFKD", text.casefold())
+    folded = "".join(
+        character
+        for character in folded
+        if not unicodedata.combining(character)
+    )
+    return [
+        token
+        for token in re.findall(r"[a-z0-9]+", folded)
+        if len(token) >= 3
+    ]
+
+
+_NEGATIVE_MISMATCH_TERMS: dict[str, tuple[str, ...]] = {
+    "developer": (
+        "axe",
+        "woodworking",
+        "carpenter",
+        "carpentry",
+        "saw",
+        "lumber",
+        "timber",
+        "furniture",
+        "welding",
+        "farming",
+        "tractor",
+        "cooking",
+    ),
+    "programmer": (
+        "axe",
+        "woodworking",
+        "carpenter",
+        "carpentry",
+        "saw",
+        "lumber",
+        "timber",
+        "furniture",
+        "welding",
+        "farming",
+        "tractor",
+        "cooking",
+    ),
+    "programming": (
+        "axe",
+        "woodworking",
+        "carpenter",
+        "carpentry",
+        "saw",
+        "lumber",
+        "timber",
+        "furniture",
+        "welding",
+        "farming",
+        "tractor",
+        "cooking",
+    ),
+    "coding": (
+        "axe",
+        "woodworking",
+        "carpenter",
+        "carpentry",
+        "saw",
+        "lumber",
+        "timber",
+        "furniture",
+        "welding",
+        "farming",
+        "tractor",
+        "cooking",
+    ),
+    "code": (
+        "axe",
+        "woodworking",
+        "carpenter",
+        "carpentry",
+        "saw",
+        "lumber",
+        "timber",
+        "furniture",
+        "welding",
+        "farming",
+        "tractor",
+        "cooking",
+    ),
+    "typing": (
+        "axe",
+        "woodworking",
+        "carpenter",
+        "carpentry",
+        "saw",
+        "lumber",
+        "timber",
+        "furniture",
+        "welding",
+        "farming",
+        "tractor",
+        "cooking",
+    ),
+    "laptop": (
+        "axe",
+        "woodworking",
+        "carpenter",
+        "carpentry",
+        "saw",
+        "lumber",
+        "timber",
+        "furniture",
+        "welding",
+        "farming",
+        "tractor",
+        "cooking",
+    ),
+    "software": (
+        "axe",
+        "woodworking",
+        "carpenter",
+        "carpentry",
+        "saw",
+        "lumber",
+        "timber",
+        "furniture",
+        "welding",
+        "farming",
+        "tractor",
+        "cooking",
+    ),
+    "computer": (
+        "axe",
+        "woodworking",
+        "carpenter",
+        "carpentry",
+        "saw",
+        "lumber",
+        "timber",
+        "furniture",
+        "welding",
+        "farming",
+        "tractor",
+        "cooking",
+    ),
+    "monitor": (
+        "axe",
+        "woodworking",
+        "carpenter",
+        "carpentry",
+        "saw",
+        "lumber",
+        "timber",
+        "furniture",
+        "welding",
+        "farming",
+        "tractor",
+        "cooking",
+    ),
+    "keyboard": (
+        "axe",
+        "woodworking",
+        "carpenter",
+        "carpentry",
+        "saw",
+        "lumber",
+        "timber",
+        "furniture",
+        "welding",
+        "farming",
+        "tractor",
+        "cooking",
+    ),
+    "interface": (
+        "axe",
+        "woodworking",
+        "carpenter",
+        "carpentry",
+        "saw",
+        "lumber",
+        "timber",
+        "furniture",
+        "welding",
+        "farming",
+        "tractor",
+        "cooking",
+    ),
+    "workspace": (
+        "axe",
+        "woodworking",
+        "carpenter",
+        "carpentry",
+        "saw",
+        "lumber",
+        "timber",
+        "furniture",
+        "welding",
+        "farming",
+        "tractor",
+        "cooking",
+    ),
+    "website": (
+        "axe",
+        "woodworking",
+        "carpenter",
+        "carpentry",
+        "saw",
+        "lumber",
+        "timber",
+        "furniture",
+        "welding",
+        "farming",
+        "tractor",
+        "cooking",
+    ),
+    "browser": (
+        "axe",
+        "woodworking",
+        "carpenter",
+        "carpentry",
+        "saw",
+        "lumber",
+        "timber",
+        "furniture",
+        "welding",
+        "farming",
+        "tractor",
+        "cooking",
+    ),
+    "data": (
+        "axe",
+        "woodworking",
+        "carpenter",
+        "carpentry",
+        "saw",
+        "lumber",
+        "timber",
+        "furniture",
+        "welding",
+        "farming",
+        "tractor",
+        "cooking",
+    ),
+}
+
+
+def _negative_mismatch_hits(query: str, title: str) -> list[str]:
+    """Title terms that contradict the query domain (negative filter)."""
+    query_tokens = set(_fold_tokens(query))
+    if not query_tokens:
+        return []
+    negative: set[str] = set()
+    for domain, terms in _NEGATIVE_MISMATCH_TERMS.items():
+        if domain in query_tokens:
+            negative.update(_fold_tokens(" ".join(terms)))
+    if not negative:
+        return []
+    title_tokens = set(_fold_tokens(title))
+    return sorted(negative & title_tokens)
+
+
+def _relevance_score(query: str, title: str) -> float:
+    query_tokens = set(_fold_tokens(query))
+    if not query_tokens:
+        return 0.0
+    if _negative_mismatch_hits(query, title):
+        return 0.0
+    title_tokens = set(_fold_tokens(title))
+    matched = len(query_tokens & title_tokens)
+    return matched / len(query_tokens)
+
+
+def _resolution_bonus(width: int) -> float:
+    """Deterministic image-resolution ranking bonus (tie-break)."""
+    if width >= 1920:
+        return 3.0
+    if width >= 1600:
+        return 0.0
+    return -1.5
+
+
+def _license_version_from_text(raw: object) -> str:
+    match = re.search(r"(\d+\.\d+)", str(raw or ""))
+    return match.group(1) if match else ""
+
+
+def _split_license_version(label: str) -> tuple[str, str]:
+    match = re.match(r"^(.*?)\s+(\d+\.\d+(?:\.\d+)?)$", label.strip())
+    if match:
+        return match.group(1).strip(), match.group(2)
+    return label.strip(), ""
+
+
+def _clean_creator(raw: object) -> str:
+    if isinstance(raw, (list, tuple)):
+        raw = ", ".join(str(item) for item in raw if str(item).strip())
+    text = re.sub(r"<[^>]+>", " ", str(raw or ""))
+    text = " ".join(html.unescape(text).split())
+    return text or "Unknown"
+
+
+def _pexels_candidates(
+    client: httpx.Client,
+    query: str,
+    kind: Literal["video", "image"],
+    orientation: Orientation,
+    limit: int,
+) -> list[BrollCandidate]:
+    key = os.environ.get("PEXELS_API_KEY", "")
+    if not key:
+        return []
+    headers = {"Authorization": key}
+    params: dict[str, Any] = {"query": query, "per_page": max(1, limit)}
+    if orientation != "any":
+        params["orientation"] = orientation
+    if kind == "video":
+        payload = _get_json(
+            client,
+            "https://api.pexels.com/videos/search",
+            params=params,
+            headers=headers,
+        )
+        candidates: list[BrollCandidate] = []
+        for item in (payload.get("videos") or [])[:limit]:
+            files = [
+                entry
+                for entry in item.get("video_files") or []
+                if entry.get("link")
+            ]
+            if not files:
+                continue
+            chosen = max(
+                files,
+                key=lambda entry: (
+                    entry.get("width") or 0,
+                    entry.get("height") or 0,
+                ),
+            )
+            user = item.get("user") or {}
+            candidates.append(
+                BrollCandidate(
+                    candidate_id=f"pexels-video-{item.get('id')}",
+                    kind="video",
+                    provider="pexels",
+                    title=f"Pexels video {item.get('id')}",
+                    creator=str(user.get("name") or "") if isinstance(user, dict) else "",
+                    license="Pexels License",
+                    source_url=_clean_source_url(item.get("url")),
+                    download_url=str(chosen["link"]),
+                    width=int(chosen.get("width") or 0),
+                    height=int(chosen.get("height") or 0),
+                    duration_sec=float(item.get("duration") or 0.0),
+                    query=query,
+                )
+            )
+        return candidates
+    payload = _get_json(
+        client,
+        "https://api.pexels.com/v1/search",
+        params=params,
+        headers=headers,
+    )
+    candidates = []
+    for item in (payload.get("photos") or [])[:limit]:
+        source = item.get("src") or {}
+        url = (
+            source.get("original")
+            or source.get("large2x")
+            or source.get("large")
+        )
+        if not url:
+            continue
+        candidates.append(
+            BrollCandidate(
+                candidate_id=f"pexels-image-{item.get('id')}",
+                kind="image",
+                provider="pexels",
+                title=str(item.get("alt") or f"Pexels photo {item.get('id')}"),
+                creator=str(item.get("photographer") or ""),
+                license="Pexels License",
+                source_url=_clean_source_url(item.get("url")),
+                download_url=str(url),
+                width=int(item.get("width") or 0),
+                height=int(item.get("height") or 0),
+                query=query,
+            )
+        )
+    return candidates
+
+
+def _pixabay_stream_size(entry: dict[str, Any]) -> int:
+    raw = entry.get("size")
+    try:
+        return int(raw) if raw not in (None, "") else 0
+    except (TypeError, ValueError):
+        return 0
+
+
+def _pixabay_stream_fits(entry: dict[str, Any]) -> bool:
+    if not entry.get("url"):
+        return False
+    size = _pixabay_stream_size(entry)
+    return size <= _max_video_bytes_limit()
+
+
+def _pixabay_medium_dims_ok(entry: dict[str, Any]) -> bool:
+    try:
+        width = int(entry.get("width") or 0)
+        height = int(entry.get("height") or 0)
+    except (TypeError, ValueError):
+        return False
+    return width >= 1280 and height >= 720
+
+
+def _pixabay_video_stream(
+    videos: Any,
+) -> dict[str, Any] | None:
+    if not isinstance(videos, dict):
+        return None
+    large = videos.get("large")
+    medium = videos.get("medium")
+    large = large if isinstance(large, dict) else {}
+    medium = medium if isinstance(medium, dict) else {}
+    if large.get("url"):
+        if _pixabay_stream_fits(large):
+            return large
+        if medium.get("url") and _pixabay_medium_dims_ok(medium):
+            return medium
+    for name in ("large", "medium", "small", "tiny"):
+        entry = videos.get(name)
+        if not isinstance(entry, dict) or not entry.get("url"):
+            continue
+        if name == "large" and not _pixabay_stream_fits(entry):
+            continue
+        if name == "medium" and not _pixabay_medium_dims_ok(entry):
+            continue
+        if _pixabay_stream_fits(entry):
+            return entry
+    for name in ("medium", "large"):
+        entry = videos.get(name)
+        if isinstance(entry, dict) and entry.get("url"):
+            return entry
+    return None
+
+
+def _pixabay_candidates(
+    client: httpx.Client,
+    query: str,
+    kind: Literal["video", "image"],
+    orientation: Orientation,
+    limit: int,
+    *,
+    allow_ai_generated: bool = False,
+) -> list[BrollCandidate]:
+    key = os.environ.get("PIXABAY_API_KEY", "")
+    if not key:
+        return []
+    per_page = max(1, min(limit, 200))
+    if kind == "video":
+        payload = _get_json(
+            client,
+            "https://pixabay.com/api/videos/",
+            params={
+                "key": key,
+                "q": query,
+                "per_page": per_page,
+                "safesearch": "true",
+            },
+        )
+        candidates: list[BrollCandidate] = []
+        for item in (payload.get("hits") or [])[:limit]:
+            if not allow_ai_generated and _is_ai_generated_item(
+                item,
+                str(item.get("tags") or ""),
+                item.get("tags"),
+            ):
+                continue
+            chosen = _pixabay_video_stream(item.get("videos"))
+            if chosen is None:
+                continue
+            candidates.append(
+                BrollCandidate(
+                    candidate_id=f"pixabay-video-{item.get('id')}",
+                    kind="video",
+                    provider="pixabay",
+                    title=str(item.get("tags") or f"Pixabay video {item.get('id')}"),
+                    creator=str(item.get("user") or ""),
+                    license="Pixabay License",
+                    source_url=_clean_source_url(item.get("pageURL")),
+                    download_url=str(chosen["url"]),
+                    width=int(chosen.get("width") or 0),
+                    height=int(chosen.get("height") or 0),
+                    duration_sec=float(item.get("duration") or 0.0),
+                    query=query,
+                )
+            )
+        return candidates
+    params: dict[str, Any] = {
+        "key": key,
+        "q": query,
+        "image_type": "photo",
+        "per_page": per_page,
+        "safesearch": "true",
+    }
+    if orientation == "landscape":
+        params["orientation"] = "horizontal"
+    elif orientation == "portrait":
+        params["orientation"] = "vertical"
+    payload = _get_json(
+        client,
+        "https://pixabay.com/api/",
+        params=params,
+    )
+    candidates = []
+    for item in (payload.get("hits") or [])[:limit]:
+        if not allow_ai_generated and _is_ai_generated_item(
+            item,
+            str(item.get("tags") or ""),
+            item.get("tags"),
+        ):
+            continue
+        url = (
+            item.get("fullHDURL")
+            or item.get("imageURL")
+            or item.get("largeImageURL")
+        )
+        if not url:
+            continue
+        candidates.append(
+            BrollCandidate(
+                candidate_id=f"pixabay-image-{item.get('id')}",
+                kind="image",
+                provider="pixabay",
+                title=str(item.get("tags") or f"Pixabay image {item.get('id')}"),
+                creator=str(item.get("user") or ""),
+                license="Pixabay License",
+                source_url=_clean_source_url(item.get("pageURL")),
+                download_url=str(url),
+                width=int(item.get("imageWidth") or 0),
+                height=int(item.get("imageHeight") or 0),
+                query=query,
+            )
+        )
+    return candidates
+
+
+def _openverse_candidates(
+    client: httpx.Client,
+    query: str,
+    limit: int,
+) -> list[BrollCandidate]:
+    payload = _get_json(
+        client,
+        "https://api.openverse.org/v1/images/",
+        params={
+            "q": query,
+            "license": ",".join(_OPENVERSE_LICENSES),
+            "page_size": max(1, limit),
+        },
+    )
+    candidates: list[BrollCandidate] = []
+    for item in (payload.get("results") or [])[:limit]:
+        license_name = str(item.get("license") or "").lower()
+        url = item.get("url")
+        if license_name not in _OPENVERSE_LICENSES or not url:
+            continue
+        candidates.append(
+            BrollCandidate(
+                candidate_id=f"openverse-{item.get('id')}",
+                kind="image",
+                provider="openverse",
+                title=str(item.get("title") or query),
+                creator=_clean_creator(item.get("creator")),
+                license=license_name.upper(),
+                license_version=str(
+                    item.get("license_version")
+                    or _license_version_from_text(item.get("license"))
+                    or ""
+                ),
+                source_url=_clean_source_url(
+                    item.get("foreign_landing_url")
+                ),
+                download_url=str(url),
+                width=int(item.get("width") or 0),
+                height=int(item.get("height") or 0),
+                query=query,
+            )
+        )
+    return candidates
+
+
+def _wikimedia_candidates(
+    client: httpx.Client,
+    query: str,
+    kind: Literal["video", "image"],
+    limit: int,
+) -> list[BrollCandidate]:
+    filetype = "video" if kind == "video" else "bitmap"
+    params = {
+        "action": "query",
+        "format": "json",
+        "generator": "search",
+        "gsrnamespace": 6,
+        "gsrsearch": f"{query} filetype:{filetype}",
+        "gsrlimit": max(1, limit),
+        "prop": "imageinfo",
+        "iiprop": "url|size|mime|extmetadata",
+        "iilimit": 1,
+    }
+    info_key = "imageinfo"
+    mime_prefix = "video/" if kind == "video" else "image/"
+    payload = _get_json(client, _WIKIMEDIA_API, params=params)
+    pages = (payload.get("query") or {}).get("pages") or {}
+    candidates: list[BrollCandidate] = []
+    for page in pages.values():
+        infos = page.get(info_key) or []
+        if not infos:
+            continue
+        info = infos[0]
+        mime = str(info.get("mime") or "")
+        url = info.get("url")
+        if not mime.startswith(mime_prefix) or not url:
+            continue
+        metadata = info.get("extmetadata") or {}
+        license_label, license_version = _split_license_version(
+            str(
+                (metadata.get("LicenseShortName") or {}).get("value")
+                or "Wikimedia Commons"
+            )
+        )
+        candidates.append(
+            BrollCandidate(
+                candidate_id=f"wikimedia-{page.get('pageid')}",
+                kind=kind,
+                provider="wikimedia",
+                title=str(page.get("title") or query),
+                creator=_clean_creator(
+                    (metadata.get("Artist") or {}).get("value")
+                    or (metadata.get("Credit") or {}).get("value")
+                    or (metadata.get("Attribution") or {}).get("value")
+                ),
+                license=license_label,
+                license_version=license_version,
+                source_url=_clean_source_url(info.get("descriptionurl")),
+                download_url=str(url),
+                width=int(info.get("width") or 0),
+                height=int(info.get("height") or 0),
+                duration_sec=float(info.get("duration") or 0.0),
+                query=query,
+            )
+        )
+    return candidates
+
+
+def _parse_ia_duration(raw: object) -> float:
+    if isinstance(raw, bool) or raw is None:
+        return 0.0
+    if isinstance(raw, (int, float)):
+        return float(raw)
+    text = str(raw).strip()
+    if not text:
+        return 0.0
+    if ":" in text:
+        total = 0.0
+        for part in text.split(":"):
+            try:
+                total = total * 60.0 + float(part)
+            except ValueError:
+                return 0.0
+        return total
+    try:
+        return float(text)
+    except ValueError:
+        return 0.0
+
+
+def _archive_license_label(raw: object) -> str | None:
+    text = " ".join(str(raw or "").upper().split())
+    if not text:
+        return None
+    if "NC" in text or "ND" in text:
+        return None
+    if (
+        "PUBLICDOMAIN" in text
+        or "PUBLIC DOMAIN" in text
+        or "/ZERO/" in text
+        or "CC0" in text
+    ):
+        return "CC0"
+    if "CC-BY-SA" in text or "CC BY-SA" in text or text == "BY-SA":
+        return "CC-BY-SA"
+    if "CC-BY" in text or "CC BY" in text or text == "BY":
+        return "CC-BY"
+    return None
+
+
+def _archive_video_candidates(
+    client: httpx.Client,
+    query: str,
+    limit: int,
+) -> list[BrollCandidate]:
+    payload = _get_json(
+        client,
+        "https://archive.org/advancedsearch.php",
+        params={
+            "q": f"{query} AND mediatype:video",
+            "fl[]": ["identifier", "title", "license", "duration"],
+            "rows": max(1, limit),
+            "page": "1",
+            "output": "json",
+        },
+    )
+    docs = ((payload.get("response") or {}).get("docs") or [])[:limit]
+    candidates: list[BrollCandidate] = []
+    for doc in docs:
+        identifier = str(doc.get("identifier") or "")
+        if not identifier:
+            continue
+        metadata_payload = _get_json(
+            client,
+            f"https://archive.org/metadata/{quote(identifier, safe='')}",
+        )
+        metadata = metadata_payload.get("metadata") or {}
+        license_label = _archive_license_label(
+            metadata.get("license") or doc.get("license")
+        )
+        if license_label is None:
+            continue
+        files = metadata_payload.get("files") or []
+
+        def _mp4_size(entry: dict[str, Any]) -> int:
+            try:
+                return int(entry.get("size") or 0)
+            except (TypeError, ValueError):
+                return 0
+
+        mp4_files = [
+            entry
+            for entry in files
+            if str(entry.get("name") or "")
+            .lower()
+            .endswith(".mp4")
+            and _mp4_size(entry) <= ARCHIVE_MAX_VIDEO_BYTES
+        ]
+        if not mp4_files:
+            continue
+        chosen = max(mp4_files, key=_mp4_size)
+        filename = str(chosen.get("name") or "")
+        if not filename:
+            continue
+        candidates.append(
+            BrollCandidate(
+                candidate_id=f"archive-{identifier}",
+                kind="video",
+                provider="archive",
+                title=str(
+                    metadata.get("title") or doc.get("title") or query
+                ),
+                creator=_clean_creator(
+                    metadata.get("creator") or doc.get("creator")
+                ),
+                license=license_label,
+                license_version=_license_version_from_text(
+                    metadata.get("license") or doc.get("license")
+                ),
+                source_url=(
+                    "https://archive.org/details/"
+                    f"{quote(identifier, safe='')}"
+                ),
+                download_url=(
+                    "https://archive.org/download/"
+                    f"{quote(identifier, safe='')}/{quote(filename, safe='')}"
+                ),
+                duration_sec=_parse_ia_duration(
+                    metadata.get("duration") or doc.get("duration")
+                ),
+                query=query,
+            )
+        )
+    return candidates
+
+
+def _nasa_video_candidates(
+    client: httpx.Client,
+    query: str,
+    limit: int,
+) -> list[BrollCandidate]:
+    payload = _get_json(
+        client,
+        "https://images-api.nasa.gov/search",
+        params={
+            "q": query,
+            "media_type": "video",
+            "page_size": max(1, limit),
+        },
+    )
+    items = ((payload.get("collection") or {}).get("items") or [])[:limit]
+    candidates: list[BrollCandidate] = []
+    for item in items:
+        data_list = item.get("data") or []
+        if not data_list:
+            continue
+        data = data_list[0]
+        if str(data.get("media_type") or "video") != "video":
+            continue
+        nasa_id = str(data.get("nasa_id") or "")
+        collection_url = str(item.get("href") or "")
+        download_url = ""
+        if collection_url.lower().endswith(".mp4"):
+            download_url = collection_url
+        elif collection_url:
+            listing = _get_json(client, collection_url)
+            urls = (
+                [entry for entry in listing if isinstance(entry, str)]
+                if isinstance(listing, list)
+                else []
+            )
+            mp4_urls = [
+                url for url in urls if url.lower().endswith(".mp4")
+            ]
+            preferred = [
+                url for url in mp4_urls if "orig" in url.lower()
+            ]
+            chosen_pool = preferred or mp4_urls
+            if chosen_pool:
+                download_url = chosen_pool[0]
+        if not download_url:
+            continue
+        candidates.append(
+            BrollCandidate(
+                candidate_id=f"nasa-{nasa_id or len(candidates)}",
+                kind="video",
+                provider="nasa",
+                title=str(data.get("title") or query),
+                creator=str(data.get("creator") or ""),
+                license="Public Domain",
+                source_url=(
+                    f"https://images.nasa.gov/details/{quote(nasa_id, safe='')}"
+                    if nasa_id
+                    else collection_url
+                ),
+                download_url=download_url,
+                duration_sec=0.0,
+                query=query,
+            )
+        )
+    return candidates
+
+
+def _local_candidates(
+    query: str,
+    kind: Literal["video", "image"],
+    orientation: Orientation,
+    limit: int,
+    local_media_dir: Path | str | None,
+    warnings_out: list[str] | None = None,
+) -> list[BrollCandidate]:
+    if not local_media_dir:
+        return []
+    root = Path(local_media_dir).expanduser()
+    if not root.is_dir():
+        return []
+    extensions = VIDEO_EXTENSIONS if kind == "video" else IMAGE_EXTENSIONS
+    candidates: list[BrollCandidate] = []
+    for path in sorted(root.iterdir()):
+        if len(candidates) >= limit:
+            break
+        if not path.is_file() or path.suffix.lower() not in extensions:
+            continue
+        rotation = 0
+        try:
+            if kind == "video":
+                probe = probe_media(path)
+                if not probe.has_video or probe.duration_sec <= 0:
+                    continue
+                width, height = _display_dims(probe)
+                rotation = int(getattr(probe, "rotation", 0) or 0)
+                duration = probe.duration_sec
+            else:
+                with Image.open(path) as image:
+                    image.load()
+                    width, height = image.size
+                duration = 0.0
+        except (CoreMediaError, OSError, UnidentifiedImageError):
+            continue
+        if max(width, height) < MIN_LONG_SIDE:
+            continue
+        if not _orientation_matches(width, height, orientation):
+            if (
+                kind == "video"
+                and rotation in (90, 270)
+                and warnings_out is not None
+            ):
+                _warning = (
+                    "broll_video_rotated_orientation_mismatch:"
+                    + _safe_stem(f"local-{path.stem}")
+                )
+                if _warning not in warnings_out:
+                    warnings_out.append(_warning)
+            continue
+        candidates.append(
+            BrollCandidate(
+                candidate_id=_safe_stem(f"local-{path.stem}"),
+                kind=kind,
+                provider="local",
+                title=path.stem,
+                license="local",
+                source_url=str(path),
+                download_url=str(path),
+                local_path=str(path.resolve()),
+                width=width,
+                height=height,
+                duration_sec=duration,
+                query=query,
+            )
+        )
+    return candidates
+
+
+def _validate_image_file(
+    path: Path,
+    min_long_side: int,
+) -> tuple[int, int]:
+    try:
+        with Image.open(path) as image:
+            image.load()
+            width, height = image.size
+    except (UnidentifiedImageError, OSError) as exc:
+        raise ValueError("invalid_image_asset") from exc
+    if max(width, height) < min_long_side:
+        raise ValueError("asset_below_min_resolution")
+    return width, height
+
+
+def _display_dims(probe: Any) -> tuple[int, int]:
+    """Physical display dimensions (post-rotation metadata)."""
+    return (
+        int(getattr(probe, "display_width", 0) or probe.width),
+        int(getattr(probe, "display_height", 0) or probe.height),
+    )
+
+
+def _validate_video_file(
+    path: Path,
+    min_long_side: int,
+    orientation: Orientation = "any",
+) -> tuple[int, int, float]:
+    try:
+        probe = probe_media(path)
+    except CoreMediaError as exc:
+        raise ValueError("invalid_video_asset") from exc
+    if not probe.has_video or probe.duration_sec <= 0:
+        raise ValueError("invalid_video_asset")
+    width, height = _display_dims(probe)
+    if max(width, height) < max(
+        min_long_side, MIN_VIDEO_LONG_SIDE
+    ):
+        raise ValueError("asset_below_min_resolution")
+    if (
+        int(getattr(probe, "rotation", 0) or 0) in (90, 270)
+        and not _orientation_matches(width, height, orientation)
+    ):
+        raise ValueError("broll_video_rotated_orientation_mismatch")
+    return width, height, probe.duration_sec
+
+
+def _video_suffix(url: str) -> str:
+    suffix = Path(url.split("?", 1)[0]).suffix.lower()
+    return suffix if suffix in VIDEO_EXTENSIONS else ".mp4"
+
+
+def _candidate_filename(candidate: BrollCandidate) -> str:
+    stem = _safe_stem(candidate.candidate_id)
+    if candidate.kind == "image":
+        return f"{stem}.png"
+    return f"{stem}{_video_suffix(candidate.download_url)}"
+
+
+def _download_with_limit(
+    client: httpx.Client,
+    url: str,
+    dest_tmp: Path,
+    *,
+    is_video: bool,
+) -> int:
+    max_video_bytes = _max_video_bytes_limit()
+    if is_video:
+        try:
+            head = client.head(url, timeout=60.0)
+        except httpx.HTTPError:
+            head = None
+        if head is not None and head.status_code < 400:
+            length_header = head.headers.get("content-length")
+            if length_header is not None:
+                try:
+                    declared = int(length_header)
+                except ValueError:
+                    declared = 0
+                if declared > max_video_bytes:
+                    raise ValueError("broll_video_too_large")
+    total = 0
+    with client.stream("GET", url, timeout=60.0) as response:
+        response.raise_for_status()
+        with dest_tmp.open("wb") as handle:
+            for chunk in response.iter_bytes():
+                if not chunk:
+                    continue
+                total += len(chunk)
+                if is_video and total > max_video_bytes:
+                    raise ValueError("broll_video_too_large")
+                handle.write(chunk)
+    return total
+
+
+def _shared_downloads_dir(
+    output_dir: Path,
+    shared_cache_dir: str | Path | None,
+) -> Path | None:
+    """Shared downloads dir when a shared cache is active."""
+    if shared_cache_dir is None and not os.environ.get(
+        "VF_STUDIO_CACHE_DIR", ""
+    ).strip():
+        if is_shared_cache_disabled():
+            return None
+        return resolve_shared_media_pool("broll")
+    return (
+        resolve_shared_cache_dir(output_dir, shared_cache_dir)
+        / "downloads"
+    )
+
+
+def _cached_download_file(
+    downloads_dir: Path | None,
+    filename: str,
+) -> Path | None:
+    if downloads_dir is None:
+        return None
+    candidate = downloads_dir / filename
+    try:
+        if candidate.is_file() and candidate.stat().st_size > 0:
+            return candidate
+    except OSError:
+        return None
+    return None
+
+
+def _store_in_download_cache(
+    downloads_dir: Path | None,
+    filename: str,
+    prepared: Path,
+) -> None:
+    if downloads_dir is None:
+        return
+    downloads_dir.mkdir(parents=True, exist_ok=True)
+    dest = downloads_dir / filename
+    temporary = downloads_dir / f".{filename}.{uuid4().hex}.tmp"
+    try:
+        shutil.copyfile(prepared, temporary)
+        os.replace(temporary, dest)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _validated_candidate(
+    candidate: BrollCandidate,
+    destination_dir: Path,
+    client: httpx.Client,
+    *,
+    min_long_side: int,
+    orientation: Orientation,
+    downloads_dir: Path | None = None,
+) -> BrollCandidate:
+    if candidate.provider == "local":
+        local = Path(candidate.local_path or candidate.download_url)
+        if not local.is_file():
+            raise FileNotFoundError("broll_asset_missing")
+        if candidate.kind == "image":
+            width, height = _validate_image_file(local, min_long_side)
+            duration = candidate.duration_sec
+        else:
+            width, height, duration = _validate_video_file(
+                local,
+                min_long_side,
+                orientation,
+            )
+        if not _orientation_matches(width, height, orientation):
+            raise ValueError("asset_orientation_mismatch")
+        return candidate.model_copy(
+            update={
+                "local_path": str(local.resolve()),
+                "width": width,
+                "height": height,
+                "duration_sec": duration,
+            }
+        )
+    if not candidate.download_url:
+        raise ValueError("missing_download_url")
+    destination_dir.mkdir(parents=True, exist_ok=True)
+    destination = destination_dir / _candidate_filename(candidate)
+    temporary = destination.with_name(
+        f"{destination.name}.tmp.{uuid4().hex}"
+    )
+    try:
+        cached = _cached_download_file(
+            downloads_dir, destination.name
+        )
+        if cached is not None:
+            shutil.copyfile(cached, temporary)
+        else:
+            _download_with_limit(
+                client,
+                candidate.download_url,
+                temporary,
+                is_video=candidate.kind == "video",
+            )
+        if candidate.kind == "image":
+            width, height = _validate_image_file(
+                temporary,
+                min_long_side,
+            )
+            if not _orientation_matches(width, height, orientation):
+                raise ValueError("asset_orientation_mismatch")
+            converted = destination.with_name(
+                f"{destination.stem}.tmp.{uuid4().hex}.png"
+            )
+            try:
+                with Image.open(temporary) as image:
+                    image.convert("RGB").save(
+                        converted,
+                        format="PNG",
+                    )
+                converted.replace(destination)
+            finally:
+                converted.unlink(missing_ok=True)
+            duration = candidate.duration_sec
+        else:
+            width, height, duration = _validate_video_file(
+                temporary,
+                min_long_side,
+                orientation,
+            )
+            if duration > MAX_VIDEO_DURATION_SEC:
+                raise ValueError("broll_video_too_long")
+            if not _orientation_matches(width, height, orientation):
+                raise ValueError("asset_orientation_mismatch")
+            temporary.replace(destination)
+        validated = candidate.model_copy(
+            update={
+                "local_path": str(destination.resolve()),
+                "width": width,
+                "height": height,
+                "duration_sec": duration,
+            }
+        )
+        _store_in_download_cache(
+            downloads_dir, destination.name, destination
+        )
+        return validated
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def download_candidate(
+    candidate: BrollCandidate,
+    destination_dir: Path,
+    *,
+    transport: httpx.BaseTransport | None = None,
+    min_long_side: int = MIN_LONG_SIDE,
+    orientation: Orientation = "any",
+    shared_cache_dir: str | Path | None = None,
+) -> BrollCandidate:
+    """Download and validate one candidate into ``destination_dir``."""
+    dest_dir = Path(destination_dir)
+    with _build_client(transport) as client:
+        return _validated_candidate(
+            candidate,
+            dest_dir,
+            client,
+            min_long_side=min_long_side,
+            orientation=orientation,
+            downloads_dir=_shared_downloads_dir(
+                dest_dir, shared_cache_dir
+            ),
+        )
+
+
+def _is_space_query(query: str) -> bool:
+    folded = unicodedata.normalize("NFKD", (query or "").casefold())
+    folded = "".join(
+        character
+        for character in folded
+        if not unicodedata.combining(character)
+    )
+    return any(
+        re.search(rf"\b{re.escape(term)}\b", folded)
+        for term in _SPACE_QUERY_TERMS
+    )
+
+
+def _unsplash_candidates(
+    client: httpx.Client,
+    query: str,
+    limit: int,
+) -> list[BrollCandidate]:
+    key = os.environ.get("UNSPLASH_ACCESS_KEY", "")
+    if not key:
+        return []
+    payload = _get_json(
+        client,
+        "https://api.unsplash.com/search/photos",
+        params={"query": query, "per_page": max(1, limit)},
+        headers={
+            "Authorization": f"Client-ID {key}",
+            "Accept-Version": "v1",
+        },
+    )
+    candidates: list[BrollCandidate] = []
+    for item in (payload.get("results") or [])[:limit]:
+        if not isinstance(item, dict):
+            continue
+        urls = item.get("urls") or {}
+        download_url = (
+            urls.get("raw") or urls.get("full") or urls.get("regular")
+        )
+        if not download_url:
+            continue
+        links = item.get("links") or {}
+        user = item.get("user") or {}
+        candidates.append(
+            BrollCandidate(
+                candidate_id=f"unsplash-{item.get('id')}",
+                kind="image",
+                provider="unsplash",
+                title=str(
+                    item.get("alt_description")
+                    or item.get("description")
+                    or f"Unsplash photo {item.get('id')}"
+                ),
+                creator=_clean_creator(
+                    user.get("name") if isinstance(user, dict) else ""
+                ),
+                license="Unsplash",
+                attribution_required=True,
+                source_url=_clean_source_url(links.get("html")),
+                download_url=str(download_url),
+                download_location=str(
+                    links.get("download_location") or ""
+                ),
+                width=int(item.get("width") or 0),
+                height=int(item.get("height") or 0),
+                query=query,
+            )
+        )
+    return candidates
+
+
+def _coverr_candidates(
+    client: httpx.Client,
+    query: str,
+    limit: int,
+    *,
+    allow_ai_generated: bool = False,
+) -> tuple[list[BrollCandidate], int]:
+    key = os.environ.get("COVERR_API_KEY", "")
+    if not key:
+        return [], 0
+    payload = _get_json(
+        client,
+        "https://coverr.co/api/videos",
+        params={"query": query, "page_size": max(1, limit)},
+        headers={"Authorization": f"Bearer {key}"},
+    )
+    if isinstance(payload, list):
+        items = payload
+    elif isinstance(payload, dict):
+        items = (
+            payload.get("videos")
+            or payload.get("results")
+            or payload.get("hits")
+            or []
+        )
+    else:
+        items = []
+    candidates: list[BrollCandidate] = []
+    filtered_ai = 0
+    for item in list(items)[: max(1, limit) + 50]:
+        if not isinstance(item, dict):
+            continue
+        is_ai = item.get("is_ai") is True or (
+            item.get("ai_generated") is True
+        )
+        if is_ai and not allow_ai_generated:
+            filtered_ai += 1
+            continue
+        download_url = ""
+        for field in (
+            "download_url",
+            "video_url",
+            "mp4_url",
+            "file_url",
+            "url",
+        ):
+            value = item.get(field)
+            if isinstance(value, str) and value.startswith(
+                ("http://", "https://")
+            ):
+                download_url = value
+                break
+        if not download_url:
+            continue
+        creator_raw = (
+            item.get("creator")
+            or item.get("author")
+            or (item.get("user") or {}).get("name")
+            if isinstance(item.get("user"), dict)
+            else item.get("creator") or item.get("author")
+        )
+        candidates.append(
+            BrollCandidate(
+                candidate_id=f"coverr-{item.get('id')}",
+                kind="video",
+                provider="coverr",
+                title=str(
+                    item.get("title")
+                    or item.get("name")
+                    or f"Coverr video {item.get('id')}"
+                ),
+                creator=_clean_creator(creator_raw or "Coverr"),
+                license="Coverr",
+                attribution_required=True,
+                source_url=_clean_source_url(
+                    item.get("page_url") or item.get("url")
+                ),
+                download_url=download_url,
+                width=int(item.get("width") or 0),
+                height=int(item.get("height") or 0),
+                duration_sec=_parse_ia_duration(item.get("duration")),
+                query=query,
+            )
+        )
+        if len(candidates) >= limit:
+            break
+    return candidates, filtered_ai
+
+
+def _provider_order(
+    kind: Literal["video", "image"],
+    providers: Sequence[str] | None,
+    query: str = "",
+) -> list[str]:
+    if kind == "image":
+        image_allowed = {
+            "unsplash",
+            "pexels",
+            "pixabay",
+            "openverse",
+            "wikimedia",
+            "local",
+        }
+        image_base = [
+            "unsplash",
+            "pexels",
+            "pixabay",
+            "openverse",
+            "wikimedia",
+            "local",
+        ]
+        priority = [
+            name
+            for name, env_name in (
+                ("unsplash", "UNSPLASH_ACCESS_KEY"),
+                ("pexels", "PEXELS_API_KEY"),
+                ("pixabay", "PIXABAY_API_KEY"),
+            )
+            if os.environ.get(env_name)
+        ]
+        default = [
+            *priority,
+            *(
+                name
+                for name in image_base
+                if name not in priority
+            ),
+        ]
+        if providers is None:
+            return default
+        return [
+            name for name in providers if name in image_allowed
+        ]
+    default = ["pexels", "pixabay"]
+    default.extend(
+        ["coverr", "wikimedia", "archive", "nasa", "local"]
+    )
+    if providers is None:
+        # Explicit allowlist always wins; without one, NASA only
+        # serves space-themed queries.
+        if not _is_space_query(query):
+            default = [name for name in default if name != "nasa"]
+        return default
+    allowed = set(default)
+    return [name for name in providers if name in allowed]
+
+
+
+def _is_unsafe_content(candidate: BrollCandidate) -> bool:
+    """True when title/creator/URLs match unsafe-content terms."""
+    folded = unicodedata.normalize(
+        "NFKD",
+        " ".join(
+            str(field or "")
+            for field in (
+                candidate.title,
+                candidate.creator,
+                candidate.source_url,
+                candidate.download_url,
+            )
+        ).casefold(),
+    )
+    folded = "".join(
+        character
+        for character in folded
+        if not unicodedata.combining(character)
+    )
+    return any(
+        re.search(rf"\b{re.escape(term)}\b", folded)
+        for term in _UNSAFE_CONTENT_TERMS
+    )
+
+
+def _mark_used(
+    used_ids: set[str] | None,
+    used_lock: threading.Lock | None,
+    candidate_id: str,
+) -> None:
+    if used_ids is None:
+        return
+    if used_lock is not None:
+        with used_lock:
+            used_ids.add(candidate_id)
+    else:
+        used_ids.add(candidate_id)
+
+
+def _claim_used(
+    used_ids: set[str] | None,
+    used_lock: threading.Lock | None,
+    candidate_id: str,
+) -> bool:
+    """Atomically claim ``candidate_id``; True when newly claimed."""
+    if used_ids is None:
+        return True
+    if used_lock is not None:
+        with used_lock:
+            if candidate_id in used_ids:
+                return False
+            used_ids.add(candidate_id)
+            return True
+    if candidate_id in used_ids:
+        return False
+    used_ids.add(candidate_id)
+    return True
+
+
+def _approved_candidates(
+    query: str,
+    kind: SearchKind,
+    orientation: Orientation,
+    *,
+    approved_dir: str | Path | None,
+    search_from: Path,
+    warnings_out: list[str] | None = None,
+) -> list[BrollCandidate]:
+    """Ranked approved-folder candidates (provider="approved")."""
+    media_filter = kind if kind in {"video", "image"} else "all"
+    files = list_approved_media(
+        "broll",
+        explicit_dir=approved_dir,
+        search_from=search_from,
+        media_filter=media_filter,  # type: ignore[arg-type]
+    )
+    candidates: list[BrollCandidate] = []
+    for path in files:
+        suffix = path.suffix.lower()
+        is_video = suffix in VIDEO_EXTENSIONS
+        rotation = 0
+        try:
+            if is_video:
+                probe = probe_media(path)
+                if not probe.has_video or probe.duration_sec <= 0:
+                    continue
+                if probe.duration_sec > MAX_VIDEO_DURATION_SEC:
+                    continue
+                width, height = _display_dims(probe)
+                rotation = int(getattr(probe, "rotation", 0) or 0)
+                duration = float(probe.duration_sec)
+                cand_kind: Literal["video", "image"] = "video"
+            else:
+                with Image.open(path) as image:
+                    image.load()
+                    width, height = image.size
+                duration = 0.0
+                cand_kind = "image"
+        except (CoreMediaError, OSError, UnidentifiedImageError):
+            continue
+        if max(width, height) < MIN_LONG_SIDE:
+            continue
+        if not _orientation_matches(width, height, orientation):
+            if (
+                is_video
+                and rotation in (90, 270)
+                and warnings_out is not None
+            ):
+                _warning = (
+                    "broll_video_rotated_orientation_mismatch:"
+                    + _safe_stem(f"approved-{path.stem}")
+                )
+                if _warning not in warnings_out:
+                    warnings_out.append(_warning)
+            continue
+        suffix_hash = hashlib.sha1(
+            str(path.resolve()).encode("utf-8")
+        ).hexdigest()[:6]
+        scoring_text = f"{path.parent.name} {path.stem}"
+        candidates.append(
+            BrollCandidate(
+                candidate_id=_safe_stem(
+                    f"approved-{path.stem}-{suffix_hash}"
+                ),
+                kind=cand_kind,
+                provider="approved",
+                title=path.stem,
+                creator="Unknown",
+                license="local_curated",
+                source_url=str(path.resolve()),
+                download_url=str(path.resolve()),
+                local_path=str(path.resolve()),
+                width=int(width),
+                height=int(height),
+                duration_sec=duration,
+                query=query,
+                relevance_score=_relevance_score(query, scoring_text),
+            )
+        )
+    candidates.sort(
+        key=lambda item: (-item.relevance_score, item.local_path)
+    )
+    return candidates
+
+
+def _persist_catalog(
+    output_dir: Path,
+    candidates: Sequence[BrollCandidate],
+    extra_queries: dict[str, list[str]] | None = None,
+) -> None:
+    catalog_path = Path(output_dir) / "broll_catalog.json"
+    catalog: dict[str, Any] = {}
+    if catalog_path.is_file():
+        try:
+            existing = json.loads(
+                catalog_path.read_text(encoding="utf-8-sig")
+            )
+        except (OSError, ValueError):
+            existing = None
+        if isinstance(existing, dict):
+            catalog = existing
+    for candidate in candidates:
+        if not candidate.local_path:
+            continue
+        _existing = catalog.get(candidate.candidate_id)
+        _queries: list[str] = []
+        if isinstance(_existing, dict):
+            _prev = _existing.get("queries")
+            if isinstance(_prev, list):
+                _queries = [str(q) for q in _prev]
+            elif _existing.get("query"):
+                _queries = [str(_existing["query"])]
+        if candidate.query and candidate.query not in _queries:
+            _queries.append(candidate.query)
+        for _extra_q in (extra_queries or {}).get(
+            candidate.candidate_id, []
+        ):
+            if _extra_q and _extra_q not in _queries:
+                _queries.append(_extra_q)
+        catalog[candidate.candidate_id] = {
+            "queries": _queries,
+            "queries_matched": list(_queries),
+            "candidate_id": candidate.candidate_id,
+            "local_path": candidate.local_path,
+            "kind": candidate.kind,
+            "title": candidate.title,
+            "creator": candidate.creator,
+            "license": candidate.license,
+            "license_version": candidate.license_version,
+            "source_url": candidate.source_url,
+            "width": candidate.width,
+            "height": candidate.height,
+                "duration_sec": candidate.duration_sec,
+                "attribution_required": (
+                    candidate.attribution_required
+                ),
+                "download_location": candidate.download_location,
+            "provider": candidate.provider,
+            "query": candidate.query,
+            }
+    for _cid, _qs in (extra_queries or {}).items():
+        _entry = catalog.get(_cid)
+        if not isinstance(_entry, dict):
+            continue
+        _merged = [str(q) for q in (_entry.get("queries") or [])]
+        for _q in _qs:
+            if _q and _q not in _merged:
+                _merged.append(_q)
+        _entry["queries"] = _merged
+        _entry["queries_matched"] = list(_merged)
+    if not catalog:
+        return
+    catalog_path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = catalog_path.with_name(
+        f".{catalog_path.name}.tmp.{uuid4().hex}"
+    )
+    try:
+        temporary.write_text(
+            json.dumps(catalog, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        temporary.replace(catalog_path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+_AI_GENERATED_MARKERS = (
+    "ai generated",
+    "ai-generated",
+    "midjourney",
+    "dall-e",
+    "dalle",
+    "stable diffusion",
+    "sora",
+    "generative ai",
+    "generated by ai",
+    "ai art",
+)
+
+
+def is_ai_generated_candidate(candidate: BrollCandidate) -> bool:
+    """True for unambiguously AI-generated media (never approved).
+
+    Approved local media is always trusted; detection requires
+    explicit phrases/markers, never the bare token ``ai``.
+    """
+    if candidate.provider == "approved":
+        return False
+    haystack = " ".join(
+        [
+            candidate.title or "",
+            candidate.creator or "",
+            candidate.query or "",
+            candidate.source_url or "",
+        ]
+    ).casefold()
+    haystack = haystack.replace("_", " ").replace("-", " ")
+    return any(marker in haystack for marker in _AI_GENERATED_MARKERS)
+
+
+_AI_GENERATED_BOOL_KEYS = (
+    "is_ai",
+    "ai_generated",
+    "isAiGenerated",
+    "aiGenerated",
+)
+_AI_GENERATED_TEXT_RE = re.compile(
+    r"\bai[\s_-]?generated\b|midjourney|stable\s+diffusion|"
+    r"dall-?e|generative\s+ai",
+    re.IGNORECASE,
+)
+
+
+def _is_ai_generated_item(
+    raw_payload: dict[str, Any] | None,
+    title: str,
+    tags: str | list[str] | None = None,
+) -> bool:
+    """Structural AI-generated check on raw provider payloads.
+
+    True when boolean AI flags are set, ``content_type == "ai"``,
+    or title/tags text carries explicit AI-generation markers.
+    """
+    payload = raw_payload if isinstance(raw_payload, dict) else {}
+    for key in _AI_GENERATED_BOOL_KEYS:
+        if payload.get(key) is True:
+            return True
+    if str(payload.get("content_type") or "").casefold() == "ai":
+        return True
+    if isinstance(tags, list):
+        tags_text = " ".join(str(tag) for tag in tags)
+    else:
+        tags_text = str(tags or "")
+    haystack = " ".join(
+        [
+            str(title or ""),
+            tags_text,
+            str(payload.get("tags") or ""),
+            str(payload.get("title") or ""),
+            str(payload.get("alt_description") or ""),
+        ]
+    )
+    return bool(_AI_GENERATED_TEXT_RE.search(haystack))
+
+
+_GENERIC_SCENE_FALLBACKS: dict[str, str] = {
+    "person": "portrait person natural light",
+    "people": "crowd walking city street",
+    "man": "man working laptop office",
+    "woman": "woman smiling portrait sunlight",
+    "human": "human hands working tools",
+    "thing": "everyday objects wooden table",
+    "tech": "technology circuit board macro",
+    "technology": "technology circuit board macro",
+    "ai": "robotic arm laboratory closeup",
+    "data": "data center server room",
+    "work": "person working laptop office",
+    "business": "business meeting office glass",
+    "money": "coins wallet wooden table",
+    "world": "earth globe space view",
+    "time": "hourglass time passing sand",
+    "life": "daily life morning routine",
+    "video": "cinema camera filming scene",
+    "image": "photography camera lens studio",
+    "system": "computer system screens monitoring",
+    "pessoa": "portrait person natural light",
+    "pessoas": "crowd walking city street",
+    "tecnologia": "technology circuit board macro",
+    "trabalho": "person working laptop office",
+    "dinheiro": "coins wallet wooden table",
+    "mundo": "earth globe space view",
+    "tempo": "hourglass time passing sand",
+}
+
+
+def _sanitize_visual_query(
+    query: str, *, context_text: str = ""
+) -> tuple[str, bool]:
+    """Expand single generic terms into concrete visual scenes.
+
+    Returns ``(query, expanded)``; only 1-token queries in the
+    banned set are rewritten (context keywords win, then the
+    per-term fallback scene).
+    """
+    tokens = _fold_tokens(query)
+    if len(tokens) != 1 or tokens[0] not in _GENERIC_BANNED_FOLDED:
+        return query, False
+    scene = _scene_for_folded(f"{query} {context_text}")
+    if scene is None:
+        scene = _GENERIC_SCENE_FALLBACKS.get(tokens[0])
+    if scene is None:
+        return query, False
+    return scene, True
+
+
+def search_broll(
+    query: str,
+    output_dir: Path,
+    *,
+    kind: SearchKind = "any",
+    orientation: Orientation = "landscape",
+    limit: int = 5,
+    local_media_dir: Path | str | None = None,
+    providers: Sequence[str] | None = None,
+    transport: httpx.BaseTransport | None = None,
+    min_long_side: int = MIN_LONG_SIDE,
+    allow_ai_generated: bool = False,
+    use_cache: bool = True,
+    client: httpx.Client | None = None,
+    persist_catalog: bool = True,
+    shared_cache_dir: str | Path | None = None,
+    rate_limit_state: _RateLimitBreaker | None = None,
+    source_mode: ApprovedSourceMode = "auto",
+    approved_dir: str | Path | None = None,
+    _used_ids: set[str] | None = None,
+    _used_lock: threading.Lock | None = None,
+    context_text: str = "",
+    min_relevance_score: float = 0.18,
+    exclude_candidate_ids: Sequence[str] | None = None,
+) -> tuple[list[BrollCandidate], list[str]]:
+    """Cascade free providers, download valid media and return warnings."""
+    load_workspace_env()
+    query = query.strip()
+    if not query:
+        raise ValueError("missing_broll_query")
+    query, _generic_expanded = _sanitize_visual_query(
+        query, context_text=context_text
+    )
+    if kind not in {"any", "video", "image"}:
+        raise ValueError("invalid_kind")
+    if orientation not in {"landscape", "portrait", "any"}:
+        raise ValueError("invalid_orientation")
+    if limit <= 0:
+        return [], []
+    kinds: list[Literal["video", "image"]] = (
+        ["video", "image"] if kind == "any" else [kind]
+    )
+    output = Path(output_dir)
+    excluded_ids = set(exclude_candidate_ids or [])
+    excluded_queries: dict[str, list[str]] = {}
+    _warned_excluded: set[str] = set()
+    results: list[BrollCandidate] = []
+    warnings: list[str] = []
+    if _generic_expanded:
+        warnings.append("broll_generic_query_expanded")
+    if source_mode != "online_only":
+        for _cand in _approved_candidates(
+            query,
+            kind,
+            orientation,
+            approved_dir=approved_dir,
+            search_from=output,
+            warnings_out=warnings,
+        ):
+            if len(results) >= limit:
+                break
+            if _negative_mismatch_hits(query, _cand.title):
+                if "broll_negative_mismatch_filtered" not in warnings:
+                    warnings.append("broll_negative_mismatch_filtered")
+                continue
+            if _cand.candidate_id in excluded_ids:
+                continue
+            if not _claim_used(
+                _used_ids,
+                _used_lock,
+                f"{_cand.candidate_id}|{_cand.local_path}",
+            ):
+                continue
+            results.append(_cand)
+    if source_mode == "approved_only":
+        if not results:
+            warnings.append("approved_broll_dir_empty")
+        if persist_catalog and results:
+            _persist_catalog(output, results, excluded_queries)
+        return results[:limit], warnings
+    if len(results) >= limit:
+        if persist_catalog:
+            _persist_catalog(output, results[:limit], excluded_queries)
+        return results[:limit], warnings
+    cache = (
+        SearchCache(
+            resolve_shared_cache_dir(output, shared_cache_dir),
+            ttl_sec=86400.0,
+        )
+        if use_cache
+        else None
+    )
+    cache_namespace = "broll"
+    cache_key = "|".join(
+        [
+            kind,
+            orientation,
+            ",".join(providers or []),
+            f"ai={allow_ai_generated}",
+            f"min={min_long_side}",
+            f"limit={limit}",
+            f"excl={','.join(sorted(excluded_ids))}",
+            f"mode={source_mode}",
+            query,
+        ]
+    )
+    if cache is not None:
+        cached_items = cache.get(cache_namespace, cache_key)
+        if cached_items is not None:
+            restored: list[BrollCandidate] = []
+            cache_valid = True
+            for raw_item in cached_items:
+                try:
+                    restored_candidate = BrollCandidate.model_validate(
+                        raw_item
+                    )
+                except Exception:  # noqa: BLE001 - stale cache refetches
+                    cache_valid = False
+                    break
+                if not restored_candidate.local_path or not Path(
+                    restored_candidate.local_path
+                ).is_file():
+                    cache_valid = False
+                    break
+                if restored_candidate.candidate_id in excluded_ids:
+                    continue
+                _claim_key = (
+                    f"{restored_candidate.candidate_id}|"
+                    f"{restored_candidate.download_url or restored_candidate.local_path}"
+                )
+                if not _claim_used(
+                    _used_ids, _used_lock, _claim_key
+                ):
+                    continue
+                restored.append(restored_candidate)
+            if cache_valid and restored:
+                if persist_catalog:
+                    _persist_catalog(output, restored[:limit])
+                return restored[:limit], []
+
+    def collect(
+        effective_query: str,
+        current_kind: Literal["video", "image"],
+        client: httpx.Client,
+    ) -> None:
+        order = _provider_order(
+            current_kind, providers, query=effective_query
+        )
+        for provider in order:
+            if len(results) >= limit:
+                break
+            if provider == "local" and not local_media_dir:
+                continue
+            if rate_limit_state is not None and rate_limit_state.is_open(
+                provider
+            ):
+                continue
+            remaining = limit - len(results)
+            fetch_limit = min(50, max(remaining * 6, 12))
+            try:
+                if provider == "local":
+                    candidates = _local_candidates(
+                        effective_query,
+                        current_kind,
+                        orientation,
+                        remaining,
+                        local_media_dir,
+                        warnings_out=warnings,
+                    )
+                elif provider == "pexels":
+                    candidates = _pexels_candidates(
+                        client,
+                        effective_query,
+                        current_kind,
+                        orientation,
+                        fetch_limit,
+                    )
+                elif provider == "pixabay":
+                    candidates = _pixabay_candidates(
+                        client,
+                        effective_query,
+                        current_kind,
+                        orientation,
+                        fetch_limit,
+                        allow_ai_generated=allow_ai_generated,
+                    )
+                elif provider == "openverse":
+                    candidates = _openverse_candidates(
+                        client,
+                        effective_query,
+                        fetch_limit,
+                    )
+                elif provider == "archive":
+                    candidates = _archive_video_candidates(
+                        client,
+                        effective_query,
+                        fetch_limit,
+                    )
+                elif provider == "unsplash":
+                    candidates = _unsplash_candidates(
+                        client,
+                        effective_query,
+                        fetch_limit,
+                    )
+                elif provider == "coverr":
+                    (
+                        candidates,
+                        filtered_ai,
+                    ) = _coverr_candidates(
+                        client,
+                        effective_query,
+                        fetch_limit,
+                        allow_ai_generated=allow_ai_generated,
+                    )
+                    if filtered_ai:
+                        warnings.append("coverr_filtered_ai_videos")
+                elif provider == "nasa":
+                    candidates = _nasa_video_candidates(
+                        client,
+                        effective_query,
+                        fetch_limit,
+                    )
+                else:
+                    candidates = _wikimedia_candidates(
+                        client,
+                        effective_query,
+                        current_kind,
+                        fetch_limit,
+                    )
+            except (
+                httpx.HTTPError,
+                AttributeError,
+                KeyError,
+                TypeError,
+                ValueError,
+            ) as exc:
+                warnings.append(
+                    f"{provider}: {type(exc).__name__}: {exc}"
+                )
+                if rate_limit_state is not None and _is_rate_limit_error(
+                    exc
+                ):
+                    if rate_limit_state.record_rate_limit(provider):
+                        warnings.append(
+                            f"{provider}_rate_limited_circuit_open"
+                        )
+                continue
+            mismatched = [
+                candidate
+                for candidate in candidates
+                if _negative_mismatch_hits(
+                    effective_query, candidate.title
+                )
+            ]
+            if mismatched:
+                candidates = [
+                    candidate
+                    for candidate in candidates
+                    if not _negative_mismatch_hits(
+                        effective_query, candidate.title
+                    )
+                ]
+                if "broll_negative_mismatch_filtered" not in warnings:
+                    warnings.append("broll_negative_mismatch_filtered")
+            if current_kind == "video":
+                kept_videos: list[BrollCandidate] = []
+                for candidate in candidates:
+                    if candidate.duration_sec > MAX_VIDEO_DURATION_SEC:
+                        warnings.append(
+                            f"{provider}: broll_video_too_long "
+                            f"dropped {candidate.candidate_id}"
+                        )
+                        continue
+                    kept_videos.append(candidate)
+                candidates = kept_videos
+            if provider != "local":
+                candidates = [
+                    candidate.model_copy(
+                        update={
+                            "relevance_score": _relevance_score(
+                                effective_query,
+                                candidate.title,
+                            )
+                        }
+                    )
+                    for candidate in candidates
+                ]
+                relevant = [
+                    candidate
+                    for candidate in candidates
+                    if candidate.relevance_score > 0
+                ]
+                if relevant:
+                    for dropped in candidates:
+                        if dropped.relevance_score <= 0:
+                            warnings.append(
+                                f"{provider}: low_relevance_match "
+                                f"dropped {dropped.candidate_id}"
+                            )
+                    candidates = sorted(
+                        relevant,
+                        key=lambda item: -item.relevance_score,
+                    )
+                _specific_tokens = [
+                    token
+                    for token in _fold_tokens(effective_query)
+                    if token not in _GENERIC_BANNED_FOLDED
+                ]
+                if len(_specific_tokens) >= 2 and min_relevance_score > 0:
+                    def _passes_relevance(
+                        candidate: BrollCandidate,
+                        _tokens: tuple[str, ...] = tuple(
+                            _specific_tokens
+                        ),
+                        _min: float = float(min_relevance_score),
+                    ) -> bool:
+                        if candidate.relevance_score >= _min:
+                            return True
+                        folded_title = _fold(candidate.title or "")
+                        return any(
+                            token in folded_title
+                            for token in _tokens
+                        )
+
+                    kept = [
+                        candidate
+                        for candidate in candidates
+                        if _passes_relevance(candidate)
+                    ]
+                    if len(kept) < len(candidates):
+                        warnings.append("broll_low_relevance_filtered")
+                    candidates = kept
+                if current_kind == "image":
+                    candidates = sorted(
+                        candidates,
+                        key=lambda item: -(
+                            item.relevance_score
+                            + _resolution_bonus(item.width)
+                        ),
+                    )
+            for candidate in candidates:
+                if len(results) >= limit:
+                    break
+                if candidate.candidate_id in excluded_ids:
+                    excluded_queries.setdefault(
+                        candidate.candidate_id, []
+                    ).append(effective_query)
+                    if candidate.candidate_id not in _warned_excluded:
+                        _warned_excluded.add(candidate.candidate_id)
+                        warnings.append(
+                            "broll_duplicate_candidate_excluded: "
+                            + candidate.candidate_id
+                        )
+                    continue
+                if (
+                    not allow_ai_generated
+                    and provider != "local"
+                    and is_ai_generated_candidate(candidate)
+                ):
+                    warnings.append(
+                        f"{provider}: ai_generated_dropped "
+                        f"{candidate.candidate_id}"
+                    )
+                    continue
+                if provider != "local" and _is_unsafe_content(candidate):
+                    warnings.append(
+                        f"{provider}: unsafe_content_dropped "
+                        f"{candidate.candidate_id}"
+                    )
+                    continue
+                _claim_key = (
+                    f"{candidate.candidate_id}|"
+                    f"{candidate.download_url or candidate.local_path}"
+                )
+                if not _claim_used(
+                    _used_ids, _used_lock, _claim_key
+                ):
+                    excluded_queries.setdefault(
+                        candidate.candidate_id, []
+                    ).append(effective_query)
+                    if candidate.candidate_id not in _warned_excluded:
+                        _warned_excluded.add(candidate.candidate_id)
+                        warnings.append(
+                            "broll_duplicate_candidate_excluded: "
+                            + candidate.candidate_id
+                        )
+                    continue
+                try:
+                    validated = _validated_candidate(
+                        candidate,
+                        output / "broll_pool",
+                        client,
+                        min_long_side=min_long_side,
+                        orientation=orientation,
+                        downloads_dir=_shared_downloads_dir(
+                            output, shared_cache_dir
+                        ),
+                    )
+                except (
+                    httpx.HTTPError,
+                    OSError,
+                    ValueError,
+                ) as exc:
+                    if (
+                        isinstance(exc, ValueError)
+                        and "broll_video_too_large" in str(exc)
+                    ):
+                        warnings.append(
+                            "broll_video_too_large_skipped:"
+                            f"{candidate.candidate_id}"
+                        )
+                    else:
+                        warnings.append(
+                            f"{provider}: "
+                            f"{type(exc).__name__}: {exc}"
+                        )
+                    continue
+                results.append(validated)
+                if (
+                    validated.kind == "image"
+                    and max(validated.width, validated.height) < 1600
+                ):
+                    _warning = (
+                        "broll_image_below_hd_resolution:"
+                        f"{validated.candidate_id}:"
+                        f"{validated.width}x{validated.height}"
+                    )
+                    if _warning not in warnings:
+                        warnings.append(_warning)
+                _mark_used(
+                    _used_ids,
+                    _used_lock,
+                    f"{validated.candidate_id}|"
+                    f"{validated.download_url or validated.local_path}",
+                )
+                if (
+                    validated.provider == "unsplash"
+                    and validated.download_location
+                ):
+                    try:
+                        client.get(
+                            validated.download_location,
+                            timeout=5.0,
+                        )
+                    except httpx.HTTPError:
+                        warnings.append(
+                            "unsplash: download_location_ping_failed"
+                        )
+
+    from contextlib import nullcontext
+
+    client_ctx = (
+        nullcontext(client) if client is not None else _build_client(transport)
+    )
+    with client_ctx as client:
+        for current_kind in kinds:
+            collect(query, current_kind, client)
+        if kind == "video" and not results:
+            tokens = [
+                token
+                for token in re.findall(r"[A-Za-zÀ-ÿ0-9]+", query)
+                if len(token) >= 2 or token.isdigit()
+            ]
+            if len(tokens) > 1:
+                before = len(results)
+                collect(tokens[0], "video", client)
+                for index in range(before, len(results)):
+                    results[index] = results[index].model_copy(
+                        update={"query": query}
+                    )
+    if cache is not None and results:
+        cache.set(
+            cache_namespace,
+            cache_key,
+            [
+                candidate.model_dump(mode="json")
+                for candidate in results
+            ],
+        )
+    if persist_catalog:
+        _persist_catalog(output, results, excluded_queries)
+    return results, warnings
+
+
+def _candidates_html(
+    output: Path,
+    results_by_query: list[dict[str, Any]],
+) -> Path:
+    """Write an offline top-3-per-query candidate curation page."""
+    import html as _html
+
+    sections: list[str] = []
+    for entry in results_by_query:
+        items = list(entry.get("items") or [])[:3]
+        if not items:
+            continue
+        query = _html.escape(str(entry.get("query") or ""))
+        cards: list[str] = []
+        for item in items:
+            local = str(getattr(item, "local_path", "") or "")
+            local_path = Path(local).expanduser() if local else None
+            preview = ""
+            if local_path is not None and local_path.is_file():
+                try:
+                    uri = local_path.resolve().as_uri()
+                except (OSError, ValueError):
+                    uri = ""
+                if uri:
+                    if getattr(item, "kind", "") == "video":
+                        preview = (
+                            f'<video controls muted preload="metadata" '
+                            f'src="{_html.escape(uri, quote=True)}">'
+                            f"</video>"
+                        )
+                    else:
+                        preview = (
+                            f'<img loading="lazy" '
+                            f'src="{_html.escape(uri, quote=True)}" '
+                            f'alt="">'
+                        )
+            width = int(getattr(item, "width", 0) or 0)
+            height = int(getattr(item, "height", 0) or 0)
+            resolution = (
+                f"{width}x{height}" if width and height else "-"
+            )
+            duration = float(getattr(item, "duration_sec", 0.0) or 0.0)
+            duration_label = (
+                f"{duration:.1f}s" if duration > 0 else "-"
+            )
+            candidate_id = str(
+                getattr(item, "candidate_id", "") or ""
+            )
+            title_html = _html.escape(
+                str(getattr(item, "title", "") or "")
+            )
+            provider_html = _html.escape(
+                str(getattr(item, "provider", "") or "")
+            )
+            license_html = _html.escape(
+                str(getattr(item, "license", "") or "")
+            )
+            cards.append(
+                "<article>"
+                + preview
+                + f"<h3>{title_html}</h3>"
+                + "<dl>"
+                + f"<dt>Provedor</dt><dd>{provider_html}</dd>"
+                + f"<dt>Resolução</dt><dd>{resolution}</dd>"
+                + f"<dt>Duração</dt><dd>{duration_label}</dd>"
+                + f"<dt>Licença</dt><dd>{license_html}</dd>"
+                + "</dl>"
+                + '<code data-candidate-id="'
+                + _html.escape(candidate_id, quote=True)
+                + '">'
+                + _html.escape(candidate_id)
+                + "</code>"
+                + '<button type="button" '
+                + 'onclick="navigator.clipboard.writeText('
+                + "this.previousElementSibling.dataset.candidateId)"
+                + '">Copiar candidate_id</button>'
+                + "</article>"
+            )
+        sections.append(
+            f"<section><h2>Query: {query}</h2><div>"
+            + "".join(cards)
+            + "</div></section>"
+        )
+    document = (
+        '<!DOCTYPE html><html lang="pt-BR"><head>'
+        '<meta charset="utf-8">'
+        "<title>B-roll candidates</title>"
+        "<style>body{font-family:sans-serif;margin:2rem}"
+        "div{display:flex;gap:1rem;flex-wrap:wrap}"
+        "article{max-width:320px;border:1px solid #ccc;"
+        "border-radius:8px;padding:1rem}"
+        "img,video{max-width:100%;height:auto}</style>"
+        "</head><body><h1>Top candidatos por query</h1>"
+        + "".join(sections)
+        + "</body></html>"
+    )
+    target = (
+        output / "_dados" / "revisao" / "broll_candidates.html"
+        if (output / "_dados").is_dir()
+        else output / "broll_candidates.html"
+    )
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temporary = target.with_name(f".{target.name}.{uuid4().hex}.tmp")
+    try:
+        temporary.write_text(document, encoding="utf-8")
+        temporary.replace(target)
+    finally:
+        temporary.unlink(missing_ok=True)
+    return target
+
+
+def search_broll_batch(
+    queries: Sequence[dict[str, Any] | str],
+    output_dir: Path,
+    *,
+    kind: SearchKind = "any",
+    orientation: Orientation = "landscape",
+    limit: int = 2,
+    local_media_dir: Path | str | None = None,
+    providers: Sequence[str] | None = None,
+    transport: httpx.BaseTransport | None = None,
+    allow_ai_generated: bool = False,
+    use_cache: bool = True,
+    client: httpx.Client | None = None,
+    shared_cache_dir: str | Path | None = None,
+    source_mode: ApprovedSourceMode = "auto",
+    approved_dir: str | Path | None = None,
+    context_text: str = "",
+    min_relevance_score: float = 0.18,
+    exclude_candidate_ids: Sequence[str] | None = None,
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Run N searches sharing one HTTP client and one catalog write.
+
+    Identical queries (normalized query/kind/orientation/limit) are
+    deduplicated to a single execution within the batch; unique
+    queries run with at most 2 concurrent workers. The catalog is
+    persisted exactly once at the end. Output order and count match
+    the input list exactly, duplicates included.
+    """
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    from contextlib import nullcontext
+
+    output = Path(output_dir)
+    parsed: list[dict[str, Any]] = []
+    for entry in queries:
+        if isinstance(entry, dict):
+            parsed.append(
+                {
+                    "query": str(entry.get("query") or ""),
+                    "kind": entry.get("kind") or kind,
+                    "limit": int(entry.get("limit") or limit),
+                    "orientation": entry.get("orientation") or orientation,
+                    "context_text": str(
+                        entry.get("context_text") or context_text
+                    ),
+                }
+            )
+        else:
+            parsed.append(
+                {
+                    "query": str(entry),
+                    "kind": kind,
+                    "limit": limit,
+                    "orientation": orientation,
+                    "context_text": context_text,
+                }
+            )
+
+    def dedup_key(item: dict[str, Any]) -> tuple[str, str, str, int]:
+        normalized_query = " ".join(item["query"].casefold().split())
+        return (
+            normalized_query,
+            str(item["kind"]),
+            str(item["orientation"]),
+            int(item["limit"]),
+        )
+
+    unique: dict[tuple[str, str, str, int], dict[str, Any]] = {}
+    for item in parsed:
+        unique.setdefault(dedup_key(item), item)
+
+    def run_one(item: dict[str, Any]) -> tuple[list[BrollCandidate], list[str]]:
+        if not item["query"].strip():
+            return [], ["missing_broll_query"]
+        try:
+            return search_broll(
+                item["query"],
+                output,
+                kind=item["kind"],
+                orientation=item["orientation"],
+                limit=item["limit"],
+                local_media_dir=local_media_dir,
+                providers=providers,
+                allow_ai_generated=allow_ai_generated,
+                use_cache=use_cache,
+                client=shared_client,
+                persist_catalog=False,
+                shared_cache_dir=shared_cache_dir,
+                rate_limit_state=breaker,
+                source_mode=source_mode,
+                approved_dir=approved_dir,
+                _used_ids=used_ids,
+                _used_lock=used_lock,
+                context_text=str(item.get("context_text") or ""),
+                min_relevance_score=min_relevance_score,
+                exclude_candidate_ids=exclude_candidate_ids,
+            )
+        except ValueError as exc:
+            return [], [str(exc)]
+
+    results_by_key: dict[tuple[str, str, str, int], tuple[list[BrollCandidate], list[str]]] = {}
+    breaker = _RateLimitBreaker()
+    used_ids: set[str] = set()
+    used_lock = threading.Lock()
+    client_ctx = (
+        nullcontext(client)
+        if client is not None
+        else _build_client(transport)
+    )
+    with client_ctx as shared_client:
+        if len(unique) <= 1:
+            for key, item in unique.items():
+                results_by_key[key] = run_one(item)
+        else:
+            with ThreadPoolExecutor(
+                max_workers=min(2, len(unique))
+            ) as executor:
+                futures = {
+                    executor.submit(run_one, item): key
+                    for key, item in unique.items()
+                }
+                for fut in as_completed(futures):
+                    results_by_key[futures[fut]] = fut.result()
+    all_candidates = [
+        candidate
+        for item in unique.values()
+        for candidate in results_by_key[dedup_key(item)][0]
+    ]
+    if all_candidates:
+        _persist_catalog(output, all_candidates)
+    results_by_query: list[dict[str, Any]] = []
+    all_warnings: list[str] = []
+    for item in parsed:
+        items, warnings = results_by_key[dedup_key(item)]
+        results_by_query.append(
+            {
+                "query": item["query"],
+                "kind": item["kind"],
+                "items": items,
+                "warnings": warnings,
+            }
+        )
+        all_warnings.extend(warnings)
+    if all_candidates:
+        _candidates_html(output, results_by_query)
+    capped = _cap_batch_warnings(all_warnings)
+    if len(set(all_warnings)) > 25:
+        log_path = output / "cache" / "broll_warnings.json"
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = log_path.with_name(
+            f".{log_path.name}.{uuid4().hex}.tmp"
+        )
+        try:
+            temporary.write_text(
+                json.dumps(
+                    list(dict.fromkeys(all_warnings)),
+                    ensure_ascii=False,
+                    indent=2,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            temporary.replace(log_path)
+        finally:
+            temporary.unlink(missing_ok=True)
+    return results_by_query, capped

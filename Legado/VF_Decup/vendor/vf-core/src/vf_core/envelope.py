@@ -1,0 +1,1483 @@
+"""Cumulative Kdenlive envelope compiler for staged assets."""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+
+from .contracts import (
+    AssetEntry,
+    JobState,
+    KdenliveGuide,
+    StageManifest,
+    read_json_model,
+    write_json_atomic,
+)
+from .ffmpeg import CoreMediaError, probe_media
+from .kdenlive import (
+    KdenliveAsset,
+    KdenliveClipItem,
+    KdenliveCornersSpec,
+    KdenliveCropSpec,
+    KdenliveProfile,
+    KdenliveProjectSpec,
+    KdenliveTrackSpec,
+    KdenliveTransformKeyframe,
+    KdenliveVolumeKeyframe,
+    compile_kdenlive_project,
+)
+from .timeline_occupancy import subtract_windows
+
+
+class BaseTimeline(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    schema_version: Literal[1] = 1
+    source_video: str = Field(min_length=1)
+    edited_duration_sec: float = Field(ge=0.0)
+    profile: KdenliveProfile
+    assets: list[KdenliveAsset] = Field(default_factory=list)
+    tracks: list[KdenliveTrackSpec] = Field(default_factory=list)
+
+
+def base_timeline_from_video(video_path: Path) -> BaseTimeline:
+    """Build a two-track timeline preserving the whole source video."""
+    video = Path(video_path).expanduser().resolve()
+    probe = probe_media(video)
+    if not probe.has_video or probe.total_frames <= 0:
+        raise CoreMediaError(
+            f"invalid video for base timeline: {video}",
+            code="invalid_video",
+        )
+    duration_frames = probe.total_frames
+    profile = KdenliveProfile(
+        width=probe.width,
+        height=probe.height,
+        fps_num=probe.fps_num,
+        fps_den=probe.fps_den,
+    )
+    asset = KdenliveAsset(
+        asset_id="source",
+        path=str(video),
+        kind="video",
+        duration_frames=duration_frames,
+        width=probe.width,
+        height=probe.height,
+        fps_num=probe.fps_num,
+        fps_den=probe.fps_den,
+        sample_rate=probe.sample_rate,
+        channels=probe.channels or 2,
+        video_index=max(0, probe.video_stream_index),
+        audio_index=max(0, probe.audio_stream_index),
+        bit_rate=probe.bit_rate,
+        file_size=probe.file_size,
+    )
+    clip = KdenliveClipItem(
+        asset_id="source",
+        timeline_in_frame=0,
+        source_in_frame=0,
+        duration_frames=duration_frames,
+        av_group_key="source",
+    )
+    audio_clips = [clip] if probe.has_audio else []
+    return BaseTimeline(
+        source_video=str(video),
+        edited_duration_sec=(
+            duration_frames * probe.fps_den / probe.fps_num
+        ),
+        profile=profile,
+        assets=[asset],
+        tracks=[
+            KdenliveTrackSpec(
+                name="A1",
+                kind="audio",
+                clips=audio_clips,
+            ),
+            KdenliveTrackSpec(
+                name="V1",
+                kind="video",
+                clips=[clip],
+            ),
+        ],
+    )
+
+
+def upsert_stage_manifest(
+    job_state_path: Path,
+    manifest: StageManifest,
+    manifest_path: Path,
+    *,
+    kdenlive_path: Path | None = None,
+) -> JobState:
+    """Write a stage manifest and merge it into an existing JobState."""
+    job_path = Path(job_state_path)
+    manifest_file = Path(manifest_path)
+    write_json_atomic(manifest_file, manifest)
+    job = read_json_model(job_path, JobState)
+    completed = list(job.completed_stages)
+    if manifest.stage not in completed:
+        completed.append(manifest.stage)
+    manifests = dict(job.manifests)
+    manifests[manifest.stage] = str(manifest_file.resolve())
+    update: dict[str, Any] = {
+        "completed_stages": completed,
+        "manifests": manifests,
+    }
+    if kdenlive_path is not None:
+        update["kdenlive_path"] = str(Path(kdenlive_path).resolve())
+    updated = job.model_copy(update=update)
+    write_json_atomic(job_path, updated)
+    return updated
+
+
+def _resolve_from_job(job_path: Path, raw: str) -> Path:
+    path = Path(raw).expanduser()
+    return path if path.is_absolute() else job_path.parent / path
+
+
+def _load_base_timeline(job: JobState, job_path: Path) -> BaseTimeline:
+    if job.base_timeline_path:
+        return read_json_model(
+            _resolve_from_job(job_path, job.base_timeline_path),
+            BaseTimeline,
+        )
+    source = job.base_video or job.source_video
+    return base_timeline_from_video(
+        _resolve_from_job(job_path, source)
+    )
+
+
+def _frame_at(seconds: float, profile: KdenliveProfile) -> int:
+    return max(
+        0,
+        int(round(seconds * profile.fps_num / profile.fps_den)),
+    )
+
+
+def strip_final_suffix(stem: str) -> str:
+    """Remove repeated trailing ``_final`` suffixes from a stem."""
+    result = str(stem)
+    while result.endswith("_final"):
+        result = result[: -len("_final")]
+    return result
+
+
+def canonical_final_kdenlive_path(output_dir: Path, stem: str) -> Path:
+    """Single cumulative project path: ``<output_dir>/<stem>_final.kdenlive``."""
+    return Path(output_dir) / f"{strip_final_suffix(stem)}_final.kdenlive"
+
+
+def stage_kdenlive_path(output_dir: Path, stem: str, stage: str) -> Path:
+    """Per-stage snapshot path (``_dados/intermediarios/stages/`` when
+    the `_dados/` layout exists, else ``<output_dir>/stages/``)."""
+    if (Path(output_dir) / "_dados").is_dir():
+        return (
+            Path(output_dir)
+            / "_dados"
+            / "intermediarios"
+            / "stages"
+            / f"{stem}_{stage}.kdenlive"
+        )
+    return Path(output_dir) / "stages" / f"{stem}_{stage}.kdenlive"
+
+
+def _first_video_track(base: BaseTimeline) -> KdenliveTrackSpec | None:
+    for track in base.tracks:
+        if track.name == "V1" and track.kind == "video":
+            return track
+    for track in base.tracks:
+        if track.kind == "video":
+            return track
+    return None
+
+
+def map_edited_window_to_source(
+    base: BaseTimeline,
+    start_sec: float,
+    end_sec: float,
+) -> list[dict[str, float]]:
+    """Map an edited-timeline window to real source segments on ``V1``.
+
+    Walks the clips of the first video track intersecting
+    ``[start_sec, end_sec)`` (frame-accurate via the base profile fps)
+    and returns contiguous segments with edited/source bounds, so mode
+    ``2b`` consumers (shorts face tracking, motion text-behind) sample
+    the *source* video exactly where the edited timeline shows it.
+    Returns ``[]`` when nothing intersects (no video track / outside).
+    """
+    if start_sec < 0:
+        raise ValueError("start_sec must be >= 0")
+    if end_sec <= start_sec:
+        raise ValueError("end_sec must be > start_sec")
+    track = _first_video_track(base)
+    if track is None:
+        return []
+    fps = base.profile.fps_num / base.profile.fps_den
+    window_start = _frame_at(start_sec, base.profile)
+    window_end = _frame_at(end_sec, base.profile)
+    segments: list[dict[str, float]] = []
+    ordered = sorted(track.clips, key=lambda clip: clip.timeline_in_frame)
+    for clip in ordered:
+        clip_start = clip.timeline_in_frame
+        clip_end = clip_start + clip.duration_frames
+        start = max(clip_start, window_start)
+        end = min(clip_end, window_end)
+        if end <= start:
+            continue
+        duration_sec = (end - start) / fps
+        source_start_sec = (
+            clip.source_in_frame + (start - clip_start)
+        ) / fps
+        segments.append(
+            {
+                "edited_start_sec": start / fps,
+                "edited_end_sec": end / fps,
+                "source_start_sec": source_start_sec,
+                "source_end_sec": source_start_sec + duration_sec,
+                "duration_sec": duration_sec,
+            }
+        )
+    return segments
+
+
+def _unique_id(raw: str, used: set[str]) -> str:
+    candidate = raw
+    index = 2
+    while candidate in used:
+        candidate = f"{raw}_{index}"
+        index += 1
+    used.add(candidate)
+    return candidate
+
+
+def _entry_frames(
+    entry: AssetEntry,
+    profile: KdenliveProfile,
+) -> tuple[int, int]:
+    start = _frame_at(entry.start_sec, profile)
+    end = _frame_at(entry.end_sec, profile)
+    return start, max(1, end - start)
+
+
+def _meta_int(meta: dict[str, Any], key: str, default: int = 0) -> int:
+    try:
+        return int(meta.get(key, default) or default)
+    except (TypeError, ValueError):
+        return default
+
+
+def _meta_float(
+    meta: dict[str, Any],
+    key: str,
+    default: float = 0.0,
+) -> float:
+    raw = meta.get(key, default)
+    if isinstance(raw, bool):
+        return default
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return default
+    return value if math.isfinite(value) else default
+
+
+def _crop_spec(raw: Any) -> KdenliveCropSpec | None:
+    if raw is None:
+        return None
+    if isinstance(raw, KdenliveCropSpec):
+        return raw
+    return KdenliveCropSpec.model_validate(raw)
+
+
+def _corners_spec(raw: Any) -> KdenliveCornersSpec | None:
+    if raw is None:
+        return None
+    if isinstance(raw, KdenliveCornersSpec):
+        return raw
+    return KdenliveCornersSpec.model_validate(raw)
+
+
+def _bin_key(kind: str, raw_path: str) -> tuple[str, str]:
+    resolved = Path(raw_path).expanduser().resolve().as_posix()
+    return (kind, resolved)
+
+
+def _transform_keyframes(
+    meta: dict[str, Any],
+) -> list[KdenliveTransformKeyframe]:
+    raw = meta.get("transform_keyframes") or []
+    if not isinstance(raw, list):
+        return []
+    return [
+        KdenliveTransformKeyframe.model_validate(item)
+        for item in raw
+    ]
+
+
+def _volume_keyframes(
+    meta: dict[str, Any],
+) -> list[KdenliveVolumeKeyframe]:
+    raw = meta.get("volume_keyframes") or []
+    if not isinstance(raw, list):
+        return []
+    return [
+        KdenliveVolumeKeyframe.model_validate(item)
+        for item in raw
+    ]
+
+
+def _asset_from_entry(
+    entry: AssetEntry,
+    *,
+    asset_id: str,
+    kind: Literal["video", "audio", "image"],
+    duration_frames: int,
+    profile: KdenliveProfile,
+) -> KdenliveAsset:
+    meta = entry.meta
+    if kind == "audio":
+        video_index = -1
+        audio_index = _meta_int(meta, "audio_index", 0)
+    elif kind == "image":
+        video_index = 0
+        audio_index = -1
+    else:
+        video_index = _meta_int(meta, "video_index", 0)
+        audio_index = _meta_int(meta, "audio_index", 1)
+    return KdenliveAsset(
+        asset_id=asset_id,
+        path=entry.path,
+        kind=kind,
+        duration_frames=max(1, duration_frames),
+        width=_meta_int(meta, "width", 0),
+        height=_meta_int(meta, "height", 0),
+        fps_num=max(1, _meta_int(meta, "fps_num", profile.fps_num)),
+        fps_den=max(1, _meta_int(meta, "fps_den", profile.fps_den)),
+        sample_rate=max(1, _meta_int(meta, "sample_rate", 48000)),
+        channels=max(0, _meta_int(meta, "channels", 2)),
+        video_index=video_index,
+        audio_index=audio_index,
+        bit_rate=_meta_int(meta, "bit_rate", 0),
+        file_size=_meta_int(meta, "file_size", 0),
+    )
+
+
+def _clip_from_entry(
+    entry: AssetEntry,
+    *,
+    asset_id: str,
+    kind: Literal["video", "audio", "image"],
+    profile: KdenliveProfile,
+) -> KdenliveClipItem:
+    timeline_in, duration = _entry_frames(entry, profile)
+    meta = entry.meta
+    source_in = max(0, _meta_int(meta, "source_in_frame", 0))
+    asset_duration = _meta_int(meta, "asset_duration_frames", 0)
+    if asset_duration > 0 and kind in {"audio", "video"}:
+        excess = source_in + duration - asset_duration
+        if 0 < excess <= 2:
+            duration = max(1, asset_duration - source_in)
+    if asset_duration > 0:
+        source_in = min(
+            source_in, max(0, asset_duration - duration)
+        )
+    av_group_key = str(meta.get("av_group_key") or entry.asset_id)
+    if kind == "audio":
+        return KdenliveClipItem(
+            asset_id=asset_id,
+            timeline_in_frame=timeline_in,
+            source_in_frame=source_in,
+            duration_frames=duration,
+            av_group_key=av_group_key,
+            fade_in_frames=max(0, _meta_int(meta, "fade_in_frames", 0)),
+            fade_out_frames=max(0, _meta_int(meta, "fade_out_frames", 0)),
+            volume_keyframes=_volume_keyframes(meta),
+            gain_db=max(
+                -60.0,
+                min(24.0, _meta_float(meta, "gain_db", 0.0)),
+            ),
+        )
+    crop_spec = _crop_spec(meta.get("crop"))
+    # Legitimate split-screen / screen-speaker clips combine an
+    # avfilter.crop with an oversized cover transform; never
+    # discard transform keyframes based on width alone.
+    transform_keyframes = _transform_keyframes(meta)
+    return KdenliveClipItem(
+        asset_id=asset_id,
+        timeline_in_frame=timeline_in,
+        source_in_frame=source_in,
+        duration_frames=duration,
+        av_group_key=av_group_key,
+        video_fade_in_frames=max(
+            0,
+            _meta_int(
+                meta,
+                "video_fade_in_frames",
+                _meta_int(meta, "fade_in_frames", 0),
+            ),
+        ),
+        video_fade_out_frames=max(
+            0,
+            _meta_int(
+                meta,
+                "video_fade_out_frames",
+                _meta_int(meta, "fade_out_frames", 0),
+            ),
+        ),
+        transform_keyframes=transform_keyframes,
+        crop=crop_spec,
+        corners=_corners_spec(meta.get("corners")),
+    )
+
+
+def _next_track_number(existing: set[str], prefix: str) -> int:
+    numbers = [
+        int(name[len(prefix):])
+        for name in existing
+        if name.startswith(prefix)
+        and name[len(prefix):].isdigit()
+    ]
+    return max(numbers, default=1) + 1
+
+
+def _overlaps(
+    intervals: list[tuple[int, int]],
+    start: int,
+    end: int,
+) -> bool:
+    return any(start < other_end and end > other_start for other_start, other_end in intervals)
+
+
+def _allocate_tracks(
+    entries: list[tuple[str, AssetEntry]],
+    *,
+    kind: Literal["audio", "video", "image"],
+    prefix: str,
+    profile: KdenliveProfile,
+    used_asset_ids: set[str],
+    existing_names: set[str],
+    assets_out: list[KdenliveAsset],
+    bin_asset_ids: dict[tuple[str, str], str] | None = None,
+    preferred_first_name: str | None = None,
+    reserved_names: set[str] | None = None,
+) -> list[KdenliveTrackSpec]:
+    if bin_asset_ids is None:
+        bin_asset_ids = {}
+    buckets: list[tuple[KdenliveTrackSpec, list[tuple[int, int]]]] = []
+    for stage, entry in sorted(
+        entries,
+        key=lambda item: (item[1].z_hint, item[1].start_sec, item[0]),
+    ):
+        entry_kind = _asset_kind(entry) or kind
+        bin_key = _bin_key(entry_kind, entry.path)
+        known_asset_id = bin_asset_ids.get(bin_key)
+        if known_asset_id is not None:
+            asset_id = known_asset_id
+            reused_asset = True
+        else:
+            asset_id = _unique_id(
+                f"{stage}_{entry.asset_id}",
+                used_asset_ids,
+            )
+            bin_asset_ids[bin_key] = asset_id
+            reused_asset = False
+        start, duration = _entry_frames(entry, profile)
+        end = start + duration
+        source_in = max(0, _meta_int(entry.meta, "source_in_frame", 0))
+        asset_frames = max(
+            source_in + duration,
+            _meta_int(entry.meta, "asset_duration_frames", 0),
+        )
+        clip = _clip_from_entry(
+            entry,
+            asset_id=asset_id,
+            kind=entry_kind,
+            profile=profile,
+        )
+        target: KdenliveTrackSpec | None = None
+        for track, intervals in buckets:
+            if not _overlaps(intervals, start, end):
+                target = track
+                intervals.append((start, end))
+                break
+        if target is None:
+            if (
+                not buckets
+                and preferred_first_name is not None
+                and preferred_first_name not in existing_names
+            ):
+                name = preferred_first_name
+            else:
+                number = _next_track_number(existing_names, prefix)
+                name = f"{prefix}{number}"
+                while reserved_names and name in reserved_names:
+                    number += 1
+                    name = f"{prefix}{number}"
+            existing_names.add(name)
+            target = KdenliveTrackSpec(
+                name=name,
+                kind="audio" if kind == "audio" else "video",
+                clips=[],
+            )
+            buckets.append((target, [(start, end)]))
+        target.clips.append(clip)
+        if not reused_asset:
+            assets_out.append(
+                _asset_from_entry(
+                    entry,
+                    asset_id=asset_id,
+                    kind=entry_kind,
+                    duration_frames=asset_frames,
+                    profile=profile,
+                )
+            )
+    return [track for track, _ in buckets]
+
+
+def _asset_kind(entry: AssetEntry) -> Literal["video", "audio", "image"] | None:
+    if entry.kind == "video":
+        return "video"
+    if entry.kind == "image":
+        return "image"
+    if entry.kind in {"audio", "music", "sfx"}:
+        return "audio"
+    return None
+
+
+def _apply_dialogue_wav(
+    tracks: list[KdenliveTrackSpec],
+    assets: list[KdenliveAsset],
+    *,
+    wav_path: Path,
+    profile: KdenliveProfile,
+    used_asset_ids: set[str],
+    existing_names: set[str],
+    bin_asset_ids: dict[tuple[str, str], str],
+) -> None:
+    if not wav_path.is_file():
+        raise FileNotFoundError("dialogue_wav_missing")
+    total_frames = max(
+        (
+            clip.timeline_in_frame + clip.duration_frames
+            for track in tracks
+            for clip in track.clips
+        ),
+        default=0,
+    )
+    if total_frames <= 0:
+        total_frames = max(
+            1,
+            int(round(profile.fps_num / profile.fps_den)),
+        )
+    sample_rate = 48000
+    channels = 2
+    asset_frames = total_frames
+    try:
+        probe = probe_media(wav_path)
+    except CoreMediaError:
+        probe = None
+    if probe is not None and probe.has_audio:
+        sample_rate = max(1, probe.sample_rate or 48000)
+        channels = max(0, probe.channels or 2)
+        probed_frames = int(
+            round(probe.duration_sec * profile.fps_num / profile.fps_den)
+        )
+        asset_frames = max(asset_frames, probed_frames)
+    bin_key = _bin_key("audio", str(wav_path))
+    asset_id = bin_asset_ids.get(bin_key)
+    if asset_id is None:
+        asset_id = _unique_id("audio_dialogue_wav", used_asset_ids)
+        bin_asset_ids[bin_key] = asset_id
+        assets.append(
+            KdenliveAsset(
+                asset_id=asset_id,
+                path=str(wav_path.resolve()),
+                kind="audio",
+                duration_frames=max(1, asset_frames),
+                fps_num=profile.fps_num,
+                fps_den=profile.fps_den,
+                sample_rate=sample_rate,
+                channels=channels,
+                video_index=-1,
+                audio_index=0,
+            )
+        )
+    dialogue_clip = KdenliveClipItem(
+        asset_id=asset_id,
+        timeline_in_frame=0,
+        source_in_frame=0,
+        duration_frames=max(1, total_frames),
+        av_group_key="",
+    )
+    for index, track in enumerate(tracks):
+        if track.kind == "audio":
+            tracks[index] = track.model_copy(
+                update={"clips": [dialogue_clip], "gain_db": 0.0}
+            )
+            return
+    existing_names.add("A1")
+    tracks.insert(
+        0,
+        KdenliveTrackSpec(
+            name="A1",
+            kind="audio",
+            clips=[dialogue_clip],
+        ),
+    )
+
+
+def _validated_keyframe(
+    raw: dict[str, Any],
+) -> KdenliveTransformKeyframe | None:
+    try:
+        return KdenliveTransformKeyframe.model_validate(raw)
+    except ValidationError:
+        return None
+
+
+def _fx_segment_keyframes(
+    fx_start_frame: int,
+    keyframes: list[dict[str, Any]],
+    seg_start: int,
+    seg_end: int,
+) -> list[KdenliveTransformKeyframe]:
+    prevailing: dict[str, Any] | None = None
+    inside: list[tuple[int, dict[str, Any]]] = []
+    for raw in keyframes:
+        try:
+            offset = int(raw.get("frame_offset", 0))
+        except (TypeError, ValueError):
+            continue
+        global_frame = fx_start_frame + offset
+        if global_frame <= seg_start:
+            prevailing = raw
+        elif global_frame < seg_end:
+            inside.append((global_frame, raw))
+    remapped: list[KdenliveTransformKeyframe] = []
+    if prevailing is not None:
+        candidate = _validated_keyframe(
+            {**prevailing, "frame_offset": 0}
+        )
+        if candidate is not None:
+            remapped.append(candidate)
+    for global_frame, raw in inside:
+        candidate = _validated_keyframe(
+            {**raw, "frame_offset": global_frame - seg_start}
+        )
+        if candidate is not None:
+            remapped.append(candidate)
+    return remapped
+
+
+def _remap_original_keyframes(
+    clip: KdenliveClipItem,
+    seg_start: int,
+    seg_end: int,
+) -> list[KdenliveTransformKeyframe]:
+    clip_start = clip.timeline_in_frame
+    prevailing: KdenliveTransformKeyframe | None = None
+    inside: list[tuple[int, KdenliveTransformKeyframe]] = []
+    for keyframe in clip.transform_keyframes:
+        global_frame = clip_start + int(keyframe.frame_offset)
+        if global_frame <= seg_start:
+            prevailing = keyframe
+        elif global_frame < seg_end:
+            inside.append((global_frame, keyframe))
+    remapped: list[KdenliveTransformKeyframe] = []
+    if prevailing is not None:
+        remapped.append(
+            prevailing.model_copy(update={"frame_offset": 0})
+        )
+    for global_frame, keyframe in inside:
+        remapped.append(
+            keyframe.model_copy(
+                update={"frame_offset": global_frame - seg_start}
+            )
+        )
+    return remapped
+
+
+def _base_rect_at(
+    base_keyframes: list[KdenliveTransformKeyframe],
+    frame_offset: int,
+) -> tuple[float, float, float, float]:
+    """Interpolated base rect ``(x, y, width, height)`` at an offset."""
+    prevailing: KdenliveTransformKeyframe | None = None
+    following: KdenliveTransformKeyframe | None = None
+    for keyframe in base_keyframes:
+        if keyframe.frame_offset <= frame_offset:
+            prevailing = keyframe
+        else:
+            following = keyframe
+            break
+    if prevailing is None:
+        first = base_keyframes[0]
+        return (
+            float(first.x),
+            float(first.y),
+            float(first.width),
+            float(first.height),
+        )
+    if following is None or following.frame_offset <= prevailing.frame_offset:
+        return (
+            float(prevailing.x),
+            float(prevailing.y),
+            float(prevailing.width),
+            float(prevailing.height),
+        )
+    span = float(following.frame_offset - prevailing.frame_offset)
+    fraction = (float(frame_offset) - float(prevailing.frame_offset)) / span
+    fraction = min(1.0, max(0.0, fraction))
+    return (
+        float(prevailing.x)
+        + (float(following.x) - float(prevailing.x)) * fraction,
+        float(prevailing.y)
+        + (float(following.y) - float(prevailing.y)) * fraction,
+        float(prevailing.width)
+        + (float(following.width) - float(prevailing.width)) * fraction,
+        float(prevailing.height)
+        + (float(following.height) - float(prevailing.height)) * fraction,
+    )
+
+
+def _compose_fx_keyframe(
+    fx_keyframe: KdenliveTransformKeyframe,
+    base_rect: tuple[float, float, float, float],
+    profile: KdenliveProfile,
+) -> KdenliveTransformKeyframe:
+    """Compose a camera-fx rect over a clip's base cover transform.
+
+    ``scale = fx.width / W`` expands the base rect around the
+    canvas center, then the fx translation is added -- a 1.14x
+    zoom over a 3413x1920 cover stays 3891x2189 centered on the
+    presenter instead of collapsing to canvas size.
+    """
+    base_x, base_y, base_w, base_h = base_rect
+    canvas_w = float(profile.width)
+    canvas_h = float(profile.height)
+    scale = float(fx_keyframe.width) / canvas_w
+    new_w = max(1, int(round(base_w * scale)))
+    new_h = max(1, int(round(base_h * scale)))
+    new_x = int(
+        round(
+            canvas_w / 2.0
+            + (base_x - canvas_w / 2.0) * scale
+            + (
+                float(fx_keyframe.x)
+                - (canvas_w - float(fx_keyframe.width)) / 2.0
+            )
+        )
+    )
+    new_y = int(
+        round(
+            canvas_h / 2.0
+            + (base_y - canvas_h / 2.0) * scale
+            + (
+                float(fx_keyframe.y)
+                - (canvas_h - float(fx_keyframe.height)) / 2.0
+            )
+        )
+    )
+    return fx_keyframe.model_copy(
+        update={"x": new_x, "y": new_y, "width": new_w, "height": new_h}
+    )
+
+
+def _apply_v1_camera_fx(
+    v1_track: KdenliveTrackSpec,
+    fx_items: Sequence[Any],
+    profile: KdenliveProfile,
+    *,
+    clear_group_key: bool = True,
+) -> KdenliveTrackSpec:
+    """Split ``V1`` clips at camera-fx boundaries and attach keyframes.
+
+    Items look like ``{"start_sec", "end_sec", "effect", "keyframes"}``
+    with keyframe ``frame_offset`` relative to the fx window start.
+    Overlapping items after the first are ignored. Total frames and
+    ``source_in_frame`` continuity are preserved exactly.
+    """
+    accepted: list[tuple[int, int, list[dict[str, Any]]]] = []
+    for raw in fx_items:
+        if not isinstance(raw, dict):
+            continue
+        try:
+            start_sec = float(raw["start_sec"])
+            end_sec = float(raw["end_sec"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        fx_start = _frame_at(start_sec, profile)
+        fx_end = _frame_at(end_sec, profile)
+        if fx_end <= fx_start:
+            continue
+        if any(
+            fx_start < acc_end and fx_end > acc_start
+            for acc_start, acc_end, _kfs in accepted
+        ):
+            continue
+        raw_keyframes = raw.get("keyframes")
+        keyframes = (
+            [item for item in raw_keyframes if isinstance(item, dict)]
+            if isinstance(raw_keyframes, list)
+            else []
+        )
+        accepted.append((fx_start, fx_end, keyframes))
+    if not accepted:
+        return v1_track
+    accepted.sort(key=lambda item: item[0])
+
+    fps_value = profile.fps_num / max(1, profile.fps_den)
+    min_sliver_frames = max(12, int(round(0.20 * fps_value)))
+    new_clips: list[KdenliveClipItem] = []
+    ordered = sorted(
+        v1_track.clips, key=lambda clip: clip.timeline_in_frame
+    )
+    for clip in ordered:
+        clip_start = clip.timeline_in_frame
+        clip_end = clip_start + clip.duration_frames
+        # Snap fx edges that would leave < min_sliver orphan frames
+        # on either side of this clip into the clip edges.
+        clip_windows: list[tuple[int, int, int, list[dict[str, Any]]]] = []
+        for fx_start, fx_end, kfs in accepted:
+            if fx_end <= clip_start or fx_start >= clip_end:
+                continue
+            adj_start = fx_start
+            adj_end = fx_end
+            if fx_start - clip_start < min_sliver_frames:
+                adj_start = clip_start
+            if clip_end - fx_end < min_sliver_frames:
+                adj_end = clip_end
+            clip_windows.append((adj_start, adj_end, fx_start, kfs))
+        boundaries = {clip_start, clip_end}
+        for adj_start, adj_end, _orig, _kfs in clip_windows:
+            for boundary in (adj_start, adj_end):
+                if clip_start < boundary < clip_end:
+                    boundaries.add(boundary)
+        ordered_bounds = sorted(boundaries)
+        for seg_start, seg_end in zip(
+            ordered_bounds, ordered_bounds[1:], strict=False
+        ):
+            if seg_end <= seg_start:
+                continue
+            fx = next(
+                (
+                    item
+                    for item in clip_windows
+                    if item[0] <= seg_start and seg_end <= item[1]
+                ),
+                None,
+            )
+            update: dict[str, Any] = {
+                "timeline_in_frame": seg_start,
+                "source_in_frame": (
+                    clip.source_in_frame + (seg_start - clip_start)
+                ),
+                "duration_frames": seg_end - seg_start,
+            }
+            if clear_group_key:
+                update["av_group_key"] = ""
+            if fx is not None and fx[3]:
+                fx_keyframes = _fx_segment_keyframes(
+                    fx[2], fx[3], seg_start, seg_end
+                )
+                if fx_keyframes and clip.transform_keyframes:
+                    base_keyframes = _remap_original_keyframes(
+                        clip, seg_start, seg_end
+                    )
+                    if base_keyframes:
+                        fx_keyframes = [
+                            _compose_fx_keyframe(
+                                fx_keyframe,
+                                _base_rect_at(
+                                    base_keyframes,
+                                    fx_keyframe.frame_offset,
+                                ),
+                                profile,
+                            )
+                            for fx_keyframe in fx_keyframes
+                        ]
+                update["transform_keyframes"] = fx_keyframes
+            elif clip.transform_keyframes:
+                update["transform_keyframes"] = (
+                    _remap_original_keyframes(clip, seg_start, seg_end)
+                )
+            new_clips.append(clip.model_copy(update=update))
+    return v1_track.model_copy(update={"clips": new_clips})
+
+
+def _video_z_band(z_hint: int) -> str:
+    """Logical video band for a ``z_hint`` (see envelope contract)."""
+    if z_hint <= 0:
+        return "source"
+    if z_hint <= 14:
+        return "V2"
+    if z_hint <= 25:
+        return "V3"
+    return "V4"
+
+
+def _broll_guide_comment(provider: str, query: str) -> str:
+    """B-roll guide text <= 60 chars, word-boundary, quotes closed."""
+    if not query:
+        return f"B-roll [{provider}]"
+    prefix = f'B-roll [{provider}] "'
+    budget = max(1, 60 - len(prefix) - 1)
+    text = query.strip()
+    if len(text) > budget:
+        cut = text[:budget]
+        if " " in cut:
+            cut = cut.rsplit(" ", 1)[0]
+        text = cut.rstrip()
+    return f'{prefix}{text}"'
+
+
+def _envelope_guides(
+    video_entries: Sequence[tuple[str, AssetEntry]],
+    camera_fx_items: Sequence[Any],
+    profile: KdenliveProfile,
+    *,
+    max_guides: int = 80,
+) -> list[KdenliveGuide]:
+    """Native guides from manifests, capped prioritizing motion."""
+    typed: list[tuple[int, int, str]] = []
+    typed.append((0, 0, "00:00 Início"))
+    for stage, entry in video_entries:
+        if not entry.approved:
+            continue
+        pos = _frame_at(float(entry.start_sec), profile)
+        if stage == "broll":
+            meta = entry.meta or {}
+            provider = str(
+                meta.get("provider") or entry.provider or "local"
+            )
+            query = str(
+                meta.get("query")
+                or meta.get("search_query")
+                or meta.get("anchor_word")
+                or ""
+            ).strip()
+            comment = _broll_guide_comment(provider, query)
+            typed.append((pos, 1, comment))
+        elif stage == "motion":
+            typed.append((pos, 2, f"Motion {entry.asset_id}"))
+    for raw in camera_fx_items:
+        if not isinstance(raw, dict):
+            continue
+        try:
+            start_sec = float(raw.get("start_sec") or 0.0)
+        except (TypeError, ValueError):
+            continue
+        effect = str(raw.get("effect") or "fx")
+        typed.append(
+            (_frame_at(start_sec, profile), 3, f"camera_fx {effect}")
+        )
+    priority = {0: 0, 2: 1, 3: 2, 1: 3}
+    ordered = sorted(typed, key=lambda item: (priority[item[1]], item[0]))
+    kept = ordered[:max_guides]
+    guides = [
+        KdenliveGuide(pos=pos, comment=comment, type=guide_type)
+        for pos, guide_type, comment in kept
+    ]
+    return sorted(guides, key=lambda guide: guide.pos)
+
+def _subtract_v2_windows(
+    camera_fx_items: list[dict[str, Any]],
+    v2_windows_sec: Sequence[tuple[float, float]],
+    profile: KdenliveProfile,
+) -> list[dict[str, Any]]:
+    """Split camera-fx items around V2 (B-roll) windows (frame-exact).
+
+    Keyframe offsets are rebased per surviving sub-window so no
+    `camera_fx` ever lands under B-roll regardless of stage order.
+    """
+    fps = profile.fps_num / max(1, profile.fps_den)
+    windows = [
+        (_frame_at(start, profile), _frame_at(end, profile))
+        for start, end in v2_windows_sec
+    ]
+    result: list[dict[str, Any]] = []
+    for item in camera_fx_items:
+        try:
+            start_frame = _frame_at(float(item["start_sec"]), profile)
+            end_frame = _frame_at(float(item["end_sec"]), profile)
+        except (KeyError, TypeError, ValueError):
+            continue
+        if end_frame <= start_frame:
+            continue
+        segments = [(start_frame, end_frame)]
+        for win_start, win_end in windows:
+            remaining: list[tuple[int, int]] = []
+            for seg_start, seg_end in segments:
+                if win_end <= seg_start or win_start >= seg_end:
+                    remaining.append((seg_start, seg_end))
+                    continue
+                if win_start > seg_start:
+                    remaining.append((seg_start, win_start))
+                if win_end < seg_end:
+                    remaining.append((win_end, seg_end))
+            segments = remaining
+            if not segments:
+                break
+        raw_keyframes = item.get("keyframes")
+        keyframes = (
+            [kf for kf in raw_keyframes if isinstance(kf, dict)]
+            if isinstance(raw_keyframes, list)
+            else []
+        )
+        for seg_start, seg_end in segments:
+            if seg_end <= seg_start:
+                continue
+            rebased: list[dict[str, Any]] = []
+            prevailing: dict[str, Any] | None = None
+            for raw in keyframes:
+                try:
+                    offset = int(raw.get("frame_offset", 0))
+                except (TypeError, ValueError):
+                    continue
+                global_frame = start_frame + offset
+                if global_frame <= seg_start:
+                    prevailing = {
+                        **raw,
+                        "frame_offset": 0,
+                    }
+                elif global_frame < seg_end:
+                    rebased.append(
+                        {
+                            **raw,
+                            "frame_offset": global_frame - seg_start,
+                        }
+                    )
+            if prevailing is not None:
+                rebased.insert(0, prevailing)
+            result.append(
+                {
+                    **item,
+                    "start_sec": seg_start / fps,
+                    "end_sec": seg_end / fps,
+                    "keyframes": rebased,
+                }
+            )
+    return result
+
+
+def _close_hide_v1_gaps(
+    video_entries: list[tuple[str, AssetEntry]],
+    *,
+    hide_v1: bool,
+    profile: KdenliveProfile,
+) -> list[tuple[str, AssetEntry]]:
+    """Close ``<= 0.25 s`` gaps between consecutive V2 B-rolls.
+
+    With ``hide_v1`` there is no presenter underneath, so any
+    gap renders as a black flash; extending the previous clip
+    (bounded by its available source) and shifting the next
+    clip earlier keeps V2 frame-contiguous (zero ``<blank>``).
+    """
+    if not hide_v1:
+        return video_entries
+    fps = profile.fps_num / max(1, profile.fps_den)
+    result = list(video_entries)
+    v2_ordered = sorted(
+        (
+            (index, entry)
+            for index, (_stage, entry) in enumerate(result)
+            if _video_z_band(entry.z_hint) == "V2"
+        ),
+        key=lambda item: (item[1].start_sec, item[0]),
+    )
+    for (prev_index, _prev), (curr_index, _curr) in zip(
+        v2_ordered, v2_ordered[1:], strict=False
+    ):
+        prev_stage, prev = result[prev_index]
+        curr_stage, curr = result[curr_index]
+        gap = curr.start_sec - prev.end_sec
+        if gap <= 0 or gap > 0.25:
+            continue
+        prev_meta = dict(prev.meta or {})
+        asset_duration = _meta_int(prev_meta, "asset_duration_frames", 0)
+        source_in = _meta_int(prev_meta, "source_in_frame", 0)
+        if asset_duration > 0:
+            available_end = prev.start_sec + max(
+                0, asset_duration - source_in
+            ) / fps
+            new_end = min(curr.start_sec, available_end)
+        else:
+            new_end = curr.start_sec
+        if new_end > prev.end_sec:
+            prev = prev.model_copy(
+                update={
+                    "end_sec": round(float(new_end), 6),
+                    "duration_sec": round(
+                        float(new_end) - float(prev.start_sec), 6
+                    ),
+                }
+            )
+            result[prev_index] = (prev_stage, prev)
+        remaining = curr.start_sec - new_end
+        if remaining > 0:
+            curr_meta = dict(curr.meta or {})
+            curr_source_in = _meta_int(
+                curr_meta, "source_in_frame", 0
+            )
+            shift_frames = int(round(remaining * fps))
+            if curr_source_in >= shift_frames:
+                curr_meta["source_in_frame"] = (
+                    curr_source_in - shift_frames
+                )
+                curr = curr.model_copy(
+                    update={
+                        "start_sec": round(float(new_end), 6),
+                        "duration_sec": round(
+                            float(curr.end_sec) - float(new_end), 6
+                        ),
+                        "meta": curr_meta,
+                    }
+                )
+                result[curr_index] = (curr_stage, curr)
+    return result
+
+
+def _strip_glued_v2_fades(
+    video_entries: list[tuple[str, AssetEntry]],
+    *,
+    hide_v1: bool = False,
+) -> list[tuple[str, AssetEntry]]:
+    """Drop black fades at glued B-roll seams on ``V2``.
+
+    Consecutive V2 entries whose gap is ``<= 0.10 s`` (or entries
+    with ``meta["transition"] == "cut"``) must not fade to/from
+    black at the seam — otherwise back-to-back B-rolls flash
+    black. Outer fades (first entry in, last entry out) and fades
+    across real V1-visible gaps are preserved.
+    """
+    strip_in: set[int] = set()
+    strip_out: set[int] = set()
+    v2_ordered = sorted(
+        (
+            (index, entry)
+            for index, (_stage, entry) in enumerate(video_entries)
+            if _video_z_band(entry.z_hint) == "V2"
+        ),
+        key=lambda item: (item[1].start_sec, item[0]),
+    )
+    for (prev_index, prev), (curr_index, curr) in zip(
+        v2_ordered, v2_ordered[1:], strict=False
+    ):
+        seam_limit = 0.25 if hide_v1 else 0.10
+        if abs(curr.start_sec - prev.end_sec) <= seam_limit:
+            strip_out.add(prev_index)
+            strip_in.add(curr_index)
+    result: list[tuple[str, AssetEntry]] = []
+    for index, (stage, entry) in enumerate(video_entries):
+        is_cut = str((entry.meta or {}).get("transition") or "") == "cut"
+        if not (
+            is_cut
+            or index in strip_in
+            or index in strip_out
+        ):
+            result.append((stage, entry))
+            continue
+        meta = dict(entry.meta or {})
+        if is_cut or index in strip_in:
+            meta["video_fade_in_frames"] = 0
+            meta["fade_in_frames"] = 0
+        if is_cut or index in strip_out:
+            meta["video_fade_out_frames"] = 0
+            meta["fade_out_frames"] = 0
+        result.append(
+            (stage, entry.model_copy(update={"meta": meta}))
+        )
+    return result
+
+
+def compile_envelope_kdenlive(
+    job_state_path: Path,
+    output_kdenlive_path: Path,
+    *,
+    sequence_name: str = "Sequence 1",
+    use_relative_inside_root: bool = False,
+) -> Path:
+    """Compile a cumulative Kdenlive project from a JobState envelope."""
+    job_path = Path(job_state_path)
+    job = read_json_model(job_path, JobState)
+    base = _load_base_timeline(job, job_path)
+    assets = [asset.model_copy(deep=True) for asset in base.assets]
+    tracks = [track.model_copy(deep=True) for track in base.tracks]
+    if job.hide_v1:
+        tracks = [
+            track.model_copy(update={"clips": []})
+            if track.name == "V1" and track.kind == "video"
+            else track
+            for track in tracks
+        ]
+    used_asset_ids = {asset.asset_id for asset in assets}
+    existing_names = {track.name for track in tracks}
+    bin_asset_ids: dict[tuple[str, str], str] = {
+        _bin_key(asset.kind, asset.path): asset.asset_id
+        for asset in assets
+    }
+    subtitle_ass_path = ""
+    video_entries: list[tuple[str, AssetEntry]] = []
+    music_entries: list[tuple[str, AssetEntry]] = []
+    sfx_entries: list[tuple[str, AssetEntry]] = []
+    dialogue_gain_db: float | None = None
+    dialogue_wav_raw: str = ""
+    camera_fx_items: list[dict[str, Any]] = []
+
+    for stage, raw_manifest in job.manifests.items():
+        manifest_path = _resolve_from_job(job_path, raw_manifest)
+        if not manifest_path.is_file():
+            raise FileNotFoundError("manifest_missing")
+        manifest = read_json_model(manifest_path, StageManifest)
+        raw_camera_fx = manifest.meta.get("v1_camera_fx")
+        if isinstance(raw_camera_fx, list):
+            camera_fx_items.extend(
+                item for item in raw_camera_fx if isinstance(item, dict)
+            )
+        stage = manifest.stage
+        approved = [
+            asset for asset in manifest.assets if asset.approved
+        ]
+        if stage == "captions":
+            subtitle = next(
+                (
+                    asset
+                    for asset in approved
+                    if asset.kind == "subtitle"
+                    and asset.path.lower().endswith(".ass")
+                ),
+                None,
+            )
+            if subtitle is not None:
+                subtitle_ass_path = str(
+                    Path(subtitle.path).expanduser().resolve()
+                )
+        elif stage in {"broll", "motion"}:
+            for entry in approved:
+                if _asset_kind(entry) in {"video", "image"}:
+                    video_entries.append((stage, entry))
+        elif stage == "audio":
+            raw_dialogue_wav = manifest.meta.get("dialogue_wav_path")
+            if isinstance(raw_dialogue_wav, str) and raw_dialogue_wav:
+                dialogue_wav_raw = raw_dialogue_wav
+            raw_gain = manifest.meta.get("dialogue_gain_db")
+            if not isinstance(raw_gain, bool):
+                try:
+                    gain_value = float(raw_gain)  # type: ignore[arg-type]
+                except (TypeError, ValueError):
+                    gain_value = 0.0
+                if math.isfinite(gain_value) and abs(gain_value) >= 0.05:
+                    dialogue_gain_db = max(
+                        -12.0,
+                        min(18.0, gain_value),
+                    )
+            for entry in approved:
+                if entry.kind == "music":
+                    music_entries.append((stage, entry))
+                elif entry.kind in {"sfx", "audio"}:
+                    sfx_entries.append((stage, entry))
+
+    if dialogue_gain_db is not None:
+        for index, track in enumerate(tracks):
+            if track.kind == "audio":
+                tracks[index] = track.model_copy(
+                    update={"gain_db": dialogue_gain_db}
+                )
+                break
+
+    if dialogue_wav_raw:
+        _apply_dialogue_wav(
+            tracks,
+            assets,
+            wav_path=_resolve_from_job(job_path, dialogue_wav_raw),
+            profile=base.profile,
+            used_asset_ids=used_asset_ids,
+            existing_names=existing_names,
+            bin_asset_ids=bin_asset_ids,
+        )
+
+    assets_out: list[KdenliveAsset] = []
+    music_tracks = _allocate_tracks(
+        music_entries,
+        kind="audio",
+        prefix="A",
+        profile=base.profile,
+        used_asset_ids=used_asset_ids,
+        existing_names=existing_names,
+        assets_out=assets_out,
+        bin_asset_ids=bin_asset_ids,
+    )
+    tracks.extend(music_tracks)
+    assets.extend(assets_out)
+    assets_out = []
+    if sfx_entries and not music_entries and "A2" not in existing_names:
+        existing_names.add("A2")
+    sfx_tracks = _allocate_tracks(
+        sfx_entries,
+        kind="audio",
+        prefix="A",
+        profile=base.profile,
+        used_asset_ids=used_asset_ids,
+        existing_names=existing_names,
+        assets_out=assets_out,
+        bin_asset_ids=bin_asset_ids,
+    )
+    tracks.extend(sfx_tracks)
+    assets.extend(assets_out)
+    assets_out = []
+    video_entries = sorted(
+        video_entries,
+        key=lambda item: (item[1].z_hint, item[1].start_sec, item[0]),
+    )
+    # Anticollision V2 x V3: B-roll clips overlapping motion
+    # windows (unless allow_broll_overlap) are trimmed to the
+    # longest free segment of >= 2.0 s, or suppressed entirely.
+    _v3_windows = sorted(
+        (float(entry.start_sec), float(entry.end_sec))
+        for _stage, entry in video_entries
+        if _video_z_band(entry.z_hint) == "V3"
+        and not (entry.meta or {}).get("allow_broll_overlap")
+    )
+    if _v3_windows:
+        _filtered: list[tuple[str, AssetEntry]] = []
+        for _stage_name, _entry in video_entries:
+            if _video_z_band(_entry.z_hint) != "V2":
+                _filtered.append((_stage_name, _entry))
+                continue
+            _segments = subtract_windows(
+                [(float(_entry.start_sec), float(_entry.end_sec))],
+                _v3_windows,
+            )
+            if not any(
+                _entry.start_sec < _we and _entry.end_sec > _ws
+                for _ws, _we in _v3_windows
+            ):
+                _filtered.append((_stage_name, _entry))
+                continue
+            _segments = [
+                seg for seg in _segments if seg[1] - seg[0] >= 2.0
+            ]
+            if not _segments:
+                continue
+            _seg_start, _seg_end = max(
+                _segments, key=lambda seg: seg[1] - seg[0]
+            )
+            if (
+                _seg_start == float(_entry.start_sec)
+                and _seg_end == float(_entry.end_sec)
+            ):
+                _filtered.append((_stage_name, _entry))
+                continue
+            _meta = dict(_entry.meta or {})
+            _meta["source_in_frame"] = int(
+                _meta.get("source_in_frame") or 0
+            ) + _frame_at(
+                _seg_start - float(_entry.start_sec), base.profile
+            )
+            _filtered.append(
+                (
+                    _stage_name,
+                    _entry.model_copy(
+                        update={
+                            "start_sec": _seg_start,
+                            "end_sec": _seg_end,
+                            "duration_sec": _seg_end - _seg_start,
+                            "meta": _meta,
+                        }
+                    ),
+                )
+            )
+        video_entries = _filtered
+    video_entries = _close_hide_v1_gaps(
+        video_entries, hide_v1=job.hide_v1, profile=base.profile
+    )
+    video_entries = _strip_glued_v2_fades(
+        video_entries, hide_v1=job.hide_v1
+    )
+    # Logical bands: z 1..14 (B-roll) -> V2, 15..25 (graphics /
+    # perspective / web_scroll / sign) -> V3, 26+ (presenter matte)
+    # -> V4. Bands never share a bucket track; V4 is only allocated
+    # when a >=26 entry exists. Overflow inside a band skips the
+    # reserved names of the other bands.
+    band_groups: dict[str, list[tuple[str, AssetEntry]]] = {
+        "V2": [],
+        "V3": [],
+        "V4": [],
+        "source": [],
+    }
+    for item in video_entries:
+        band_groups[_video_z_band(item[1].z_hint)].append(item)
+    reserved_video_names = {"V2", "V3", "V4"}
+    for band in ("V2", "V3", "V4", "source"):
+        band_entries = band_groups[band]
+        if not band_entries:
+            continue
+        band_reserved = reserved_video_names - {band}
+        band_tracks = _allocate_tracks(
+            band_entries,
+            kind="video",
+            prefix="V",
+            profile=base.profile,
+            used_asset_ids=used_asset_ids,
+            existing_names=existing_names,
+            assets_out=assets_out,
+            bin_asset_ids=bin_asset_ids,
+            preferred_first_name=band if band != "source" else None,
+            reserved_names=band_reserved,
+        )
+        tracks.extend(band_tracks)
+    assets.extend(assets_out)
+
+    if camera_fx_items:
+        v2_windows = [
+            (float(entry.start_sec), float(entry.end_sec))
+            for _stage_name, entry in video_entries
+            if _video_z_band(entry.z_hint) == "V2"
+        ]
+        if v2_windows:
+            camera_fx_items = _subtract_v2_windows(
+                camera_fx_items, v2_windows, base.profile
+            )
+    if camera_fx_items:
+        v1_index = next(
+            (
+                index
+                for index, track in enumerate(tracks)
+                if track.name == "V1" and track.kind == "video"
+            ),
+            next(
+                (
+                    index
+                    for index, track in enumerate(tracks)
+                    if track.kind == "video"
+                ),
+                None,
+            ),
+        )
+        if v1_index is not None:
+            tracks[v1_index] = _apply_v1_camera_fx(
+                tracks[v1_index],
+                camera_fx_items,
+                base.profile,
+                clear_group_key=not dialogue_wav_raw,
+            )
+
+    spec = KdenliveProjectSpec(
+        profile=base.profile,
+        assets=assets,
+        tracks=tracks,
+        subtitle_ass_path=subtitle_ass_path,
+        sequence_name=sequence_name,
+        guides=_envelope_guides(
+            video_entries, camera_fx_items, base.profile
+        ),
+    )
+    return compile_kdenlive_project(
+        spec,
+        Path(output_kdenlive_path),
+        use_relative_inside_root=use_relative_inside_root,
+    )

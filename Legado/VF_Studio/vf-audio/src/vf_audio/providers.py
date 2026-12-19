@@ -1,0 +1,2131 @@
+"""Free music/SFX provider cascade with keyless fallbacks and WAV prep."""
+
+from __future__ import annotations
+
+import hashlib
+import html
+import json
+import os
+import re
+import shutil
+import time
+import unicodedata
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any
+from urllib.parse import quote
+from uuid import uuid4
+
+import httpx
+import numpy as np
+from vf_core.approved_media import (
+    ApprovedSourceMode,
+    list_approved_media,
+)
+from vf_core.audio import normalize_loudness_2pass, read_wav_mono_float32
+from vf_core.env import load_workspace_env
+from vf_core.ffmpeg import (
+    CoreMediaError,
+    MediaProbe,
+    find_ffmpeg,
+    probe_media,
+    run_ffmpeg_safe,
+)
+from vf_core.progress import compute_task_timeout
+from vf_core.video_cache import (
+    is_shared_cache_disabled,
+    resolve_shared_media_pool,
+)
+from vf_core.workspace import SearchCache, resolve_shared_cache_dir
+
+from .cues import SFX_TAXONOMY
+from .models import AudioCandidate, AudioKind, AudioProvider
+
+USER_AGENT = (
+    "VFStudio/2.0 (https://github.com/ticosanjr/vf-studio; "
+    "contact@bernardes.ai) httpx"
+)
+HTTP_TIMEOUT_SEC = 20.0
+MAX_SFX_DURATION_SEC = 45.0
+SFX_MAX_SOURCE_DURATION_SEC = 3.5
+SFX_TRIM_FALLBACK_MAX_SEC = 12.0
+_SFX_REJECT_TERMS = (
+    "laser",
+    "alien",
+    "horror",
+    "scream",
+    "monster",
+    "siren",
+    "alarm",
+    "explosion",
+    "gun",
+    "laugh",
+    "voice",
+    "speech",
+    "pack",
+    "collection",
+    "compilation",
+    "loop",
+    "ambience",
+    "music",
+    "song",
+    "melody",
+)
+SFX_TRIM_MAX_SEC = 2.5
+MIN_MUSIC_DURATION_SEC = 10.0
+RETRY_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
+RETRY_DELAYS = (0.4, 1.2)
+_VOCAL_BLOCKLIST = frozenset(
+    {
+        "vocal",
+        "vocals",
+        "vocalist",
+        "lyrics",
+        "lyric",
+        "singing",
+        "singer",
+        "choir",
+        "rap",
+        "spoken",
+        "voice",
+        "acapella",
+    }
+)
+_SFX_WEATHER_BLOCKLIST = ("wind", "snow", "rain", "storm", "sonification")
+_WHOOSH_SYNONYMS = {
+    "whoosh": ("swoosh", "swish"),
+    "swoosh": ("whoosh", "swish"),
+    "swish": ("whoosh", "swoosh"),
+}
+_SFX_SPEECH_BLOCKLIST = (
+    "lingua libre",
+    "ll-q",
+    "pronunciation",
+    "pronounced",
+    "spoken",
+    "speech",
+    "voice",
+    "vocal",
+    "saying",
+    "en-us-",
+    "en-uk-",
+    "fr-",
+    "pt-",
+    "es-",
+    "de-",
+)
+AUDIO_EXTENSIONS = {".mp3", ".ogg", ".wav", ".flac", ".m4a"}
+OPENVERSE_AUDIO_API = "https://api.openverse.org/v1/audio/"
+WIKIMEDIA_API = "https://commons.wikimedia.org/w/api.php"
+
+
+def providers_status() -> dict[str, Any]:
+    """Report optional API keys and keyless/local provider availability."""
+    load_workspace_env()
+    return {
+        "freesound": {
+            "configured": bool(os.environ.get("FREESOUND_API_KEY")),
+            "requires_key": True,
+        },
+        "jamendo": {
+            "configured": bool(os.environ.get("JAMENDO_CLIENT_ID")),
+            "requires_key": True,
+        },
+        "openverse": {
+            "configured": True,
+            "requires_key": False,
+        },
+        "wikimedia": {
+            "configured": True,
+            "requires_key": False,
+        },
+        "local": {
+            "configured": True,
+            "requires_key": False,
+        },
+        "archive": {
+            "configured": True,
+            "requires_key": False,
+        },
+        "coverr": {
+            "configured": bool(os.environ.get("COVERR_API_KEY")),
+            "requires_key": True,
+        },
+    }
+
+
+def _classify_license(
+    raw: object,
+    *,
+    allow_attribution: bool,
+) -> tuple[str, bool, bool] | None:
+    text = " ".join(str(raw or "").upper().split())
+    if not text:
+        return None
+    if text == "LOCAL_CURATED":
+        return ("local_curated", True, False)
+    if (
+        "/ZERO/" in text
+        or "PUBLICDOMAIN" in text
+        or "PUBLIC DOMAIN" in text
+    ):
+        label = "Public Domain" if "PUBLIC DOMAIN" in text else "CC0"
+        return (label, True, False)
+    if "NC" in text or "ND" in text:
+        return None
+    slug_match = re.search(r"/LICENSES/([A-Z0-9-]+)", text)
+    if slug_match:
+        slug = slug_match.group(1)
+        if slug in {"BY", "BY-SA"}:
+            if allow_attribution:
+                return (f"CC-{slug}", True, True)
+            return None
+    if (
+        text in {"CC0", "PDM"}
+        or text.startswith("PUBLIC DOMAIN")
+        or "CC0" in text
+        or "CREATIVE COMMONS 0" in text
+        or "CREATIVE COMMONS ZERO" in text
+        or "CC PDM" in text
+    ):
+        label = "Public Domain" if "PUBLIC DOMAIN" in text else "CC0"
+        return (label, True, False)
+    if (
+        "CC-BY-SA" in text
+        or "CC BY-SA" in text
+        or text == "BY-SA"
+    ):
+        if allow_attribution:
+            return ("CC-BY-SA", True, True)
+        return None
+    if (
+        "CC-BY" in text
+        or "CC BY" in text
+        or text == "BY"
+    ):
+        if allow_attribution:
+            return ("CC-BY", True, True)
+        return None
+    return None
+
+
+def _duration_acceptable(kind: AudioKind, duration_sec: float) -> bool:
+    if kind == "music":
+        return duration_sec >= MIN_MUSIC_DURATION_SEC
+    if duration_sec <= 0:
+        return True
+    return duration_sec <= MAX_SFX_DURATION_SEC
+
+
+def _is_speech_blocked(
+    *fields: str,
+) -> bool:
+    folded = " ".join(str(field or "") for field in fields).casefold()
+    if not folded.strip():
+        return False
+    return any(term in folded for term in _SFX_SPEECH_BLOCKLIST)
+
+
+def _is_rejected_sfx(*fields: str) -> bool:
+    folded = " ".join(str(field or "") for field in fields).casefold()
+    if not folded.strip():
+        return False
+    return any(term in folded for term in _SFX_REJECT_TERMS)
+
+
+def _online_candidate(
+    *,
+    candidate_id: str,
+    kind: AudioKind,
+    provider: AudioProvider,
+    title: str,
+    raw_license: object,
+    source_url: str,
+    download_url: str,
+    duration_sec: float,
+    sample_rate: int,
+    channels: int,
+    query: str,
+    allow_attribution: bool,
+    creator: str = "",
+    license_version: str = "",
+) -> AudioCandidate | None:
+    classified = _classify_license(
+        raw_license,
+        allow_attribution=allow_attribution,
+    )
+    if classified is None:
+        return None
+    if not _duration_acceptable(kind, duration_sec):
+        return None
+    if kind == "sfx" and _is_speech_blocked(
+        title,
+        source_url,
+        download_url,
+        creator,
+    ):
+        return None
+    license_label, license_safe, attribution = classified
+    return AudioCandidate(
+        candidate_id=candidate_id,
+        kind=kind,
+        provider=provider,
+        title=title,
+        creator=creator,
+        license=license_label,
+        license_version=license_version,
+        license_safe=license_safe,
+        attribution_required=attribution,
+        source_url=_clean_source_url(source_url),
+        download_url=download_url,
+        duration_sec=max(0.0, duration_sec),
+        sample_rate=max(0, sample_rate),
+        channels=max(0, channels),
+        query=query,
+    )
+
+
+def _build_client(
+    transport: httpx.BaseTransport | None = None,
+) -> httpx.Client:
+    return httpx.Client(
+        headers={
+            "User-Agent": USER_AGENT,
+            "Api-User-Agent": USER_AGENT,
+        },
+        timeout=HTTP_TIMEOUT_SEC,
+        follow_redirects=True,
+        transport=transport,
+    )
+
+
+def _request_with_retry(
+    client: httpx.Client,
+    url: str,
+    *,
+    params: dict[str, Any] | None = None,
+    headers: dict[str, str] | None = None,
+    retry_delays: Sequence[float] | None = None,
+    timeout: float | None = None,
+) -> httpx.Response:
+    delays = list(RETRY_DELAYS if retry_delays is None else retry_delays)
+    while True:
+        try:
+            request_kwargs: dict[str, Any] = {
+                "params": params,
+                "headers": headers,
+            }
+            if timeout is not None:
+                request_kwargs["timeout"] = timeout
+            response = client.get(url, **request_kwargs)
+        except httpx.TimeoutException:
+            if not delays:
+                raise
+            time.sleep(delays.pop(0))
+            continue
+        if response.status_code in RETRY_STATUS_CODES and delays:
+            time.sleep(delays.pop(0))
+            continue
+        return response
+
+
+def _get_json(
+    client: httpx.Client,
+    url: str,
+    *,
+    params: dict[str, Any] | None = None,
+    headers: dict[str, str] | None = None,
+    retry_delays: Sequence[float] | None = None,
+) -> Any:
+    response = _request_with_retry(
+        client,
+        url,
+        params=params,
+        headers=headers,
+        retry_delays=retry_delays,
+    )
+    response.raise_for_status()
+    return response.json()
+
+
+def _clean_source_url(value: object) -> str:
+    text = str(value or "").strip()
+    if not text or "..." in text:
+        return ""
+    if any(character.isspace() for character in text):
+        return ""
+    if not text.startswith(("http://", "https://")):
+        return ""
+    return text
+
+
+def _license_version_from_text(raw: object) -> str:
+    match = re.search(r"(\d+\.\d+)", str(raw or ""))
+    return match.group(1) if match else ""
+
+
+def _clean_creator(raw: object) -> str:
+    if isinstance(raw, (list, tuple)):
+        raw = ", ".join(str(item) for item in raw if str(item).strip())
+    text = re.sub(r"<[^>]+>", " ", str(raw or ""))
+    text = " ".join(html.unescape(text).split())
+    return text or "Unknown"
+
+
+def _is_vocal_title(title: str) -> bool:
+    folded = unicodedata.normalize("NFKD", title.casefold())
+    folded = "".join(
+        character
+        for character in folded
+        if not unicodedata.combining(character)
+    )
+    tokens = set(re.findall(r"[a-z0-9]+", folded))
+    if tokens & _VOCAL_BLOCKLIST:
+        return True
+    return any(
+        phrase in folded
+        for phrase in ("hip hop vocal", "feat.", "ft.", "feat ", "ft ")
+    )
+
+
+def _safe_stem(value: str) -> str:
+    stem = re.sub(r"[^a-zA-Z0-9_-]+", "-", value).strip("-_")
+    return (stem or "audio")[:60]
+
+
+def _freesound_candidates(
+    client: httpx.Client,
+    query: str,
+    kind: AudioKind,
+    limit: int,
+    *,
+    allow_attribution: bool,
+) -> list[AudioCandidate]:
+    key = os.environ.get("FREESOUND_API_KEY", "")
+    if not key:
+        return []
+    payload = _get_json(
+        client,
+        "https://freesound.org/apiv2/search/text/",
+        params={
+            "query": query,
+            "token": key,
+            "page_size": max(1, limit),
+            "fields": "id,name,duration,license,previews,url,username",
+        },
+    )
+    candidates: list[AudioCandidate] = []
+    for item in (payload.get("results") or [])[:limit]:
+        previews = item.get("previews") or {}
+        download_url = previews.get("preview-hq-mp3")
+        if not download_url:
+            continue
+        candidate = _online_candidate(
+            candidate_id=f"freesound-{item.get('id')}",
+            kind=kind,
+            provider="freesound",
+            title=str(item.get("name") or query),
+            raw_license=item.get("license"),
+            source_url=str(item.get("url") or ""),
+            download_url=str(download_url),
+            duration_sec=float(item.get("duration") or 0.0),
+            sample_rate=0,
+            channels=0,
+            query=query,
+            allow_attribution=allow_attribution,
+            creator=_clean_creator(item.get("username")),
+            license_version=_license_version_from_text(
+                item.get("license")
+            ),
+        )
+        if candidate is not None:
+            candidates.append(candidate)
+    return candidates
+
+
+def _jamendo_candidates(
+    client: httpx.Client,
+    query: str,
+    kind: AudioKind,
+    limit: int,
+    *,
+    allow_attribution: bool,
+) -> list[AudioCandidate]:
+    client_id = os.environ.get("JAMENDO_CLIENT_ID", "")
+    if not client_id:
+        return []
+    payload = _get_json(
+        client,
+        "https://api.jamendo.com/v3.0/tracks/",
+        params={
+            "client_id": client_id,
+            "format": "json",
+            "limit": max(1, limit),
+            "search": query,
+            "audioformat": "mp32",
+        },
+    )
+    candidates: list[AudioCandidate] = []
+    for item in (payload.get("results") or [])[:limit]:
+        allowed = item.get("audiodownload_allowed")
+        if allowed in {True, "true", "1"} and item.get("audiodownload"):
+            download_url = str(item["audiodownload"])
+        else:
+            download_url = str(item.get("audio") or "")
+        if not download_url:
+            continue
+        raw_license = (
+            item.get("license")
+            or item.get("license_ccurl")
+            or item.get("license_cc_url")
+            or ""
+        )
+        candidate = _online_candidate(
+            candidate_id=f"jamendo-{item.get('id')}",
+            kind=kind,
+            provider="jamendo",
+            title=str(item.get("name") or query),
+            raw_license=raw_license,
+            source_url=str(item.get("shareurl") or item.get("url") or ""),
+            download_url=download_url,
+            duration_sec=float(item.get("duration") or 0.0),
+            sample_rate=0,
+            channels=0,
+            query=query,
+            allow_attribution=allow_attribution,
+            creator=_clean_creator(
+                item.get("artist_displayname")
+                or item.get("artist_name")
+            ),
+            license_version=_license_version_from_text(raw_license),
+        )
+        if candidate is not None:
+            candidates.append(candidate)
+    return candidates
+
+
+def _openverse_candidates(
+    client: httpx.Client,
+    query: str,
+    kind: AudioKind,
+    limit: int,
+    *,
+    allow_attribution: bool,
+) -> list[AudioCandidate]:
+    payload = _get_json(
+        client,
+        OPENVERSE_AUDIO_API,
+        params={"q": query, "page_size": max(1, limit)},
+    )
+    candidates: list[AudioCandidate] = []
+    for item in (payload.get("results") or [])[:limit]:
+        download_url = item.get("url")
+        if not download_url:
+            continue
+        candidate = _online_candidate(
+            candidate_id=f"openverse-{item.get('id')}",
+            kind=kind,
+            provider="openverse",
+            title=str(item.get("title") or query),
+            raw_license=item.get("license"),
+            source_url=str(item.get("foreign_landing_url") or ""),
+            download_url=str(download_url),
+            duration_sec=float(item.get("duration") or 0.0),
+            sample_rate=int(item.get("sample_rate") or 0),
+            channels=int(item.get("channels") or 0),
+            query=query,
+            allow_attribution=allow_attribution,
+            creator=_clean_creator(item.get("creator")),
+            license_version=str(
+                item.get("license_version")
+                or _license_version_from_text(item.get("license"))
+                or ""
+            ),
+        )
+        if candidate is not None:
+            candidates.append(candidate)
+    return candidates
+
+
+def _wikimedia_candidates(
+    client: httpx.Client,
+    query: str,
+    kind: AudioKind,
+    limit: int,
+    *,
+    allow_attribution: bool,
+) -> list[AudioCandidate]:
+    payload = _get_json(
+        client,
+        WIKIMEDIA_API,
+        params={
+            "action": "query",
+            "format": "json",
+            "generator": "search",
+            "gsrnamespace": 6,
+            "gsrsearch": f"{query} filetype:audio",
+            "gsrlimit": max(1, limit),
+            "prop": "imageinfo",
+            "iiprop": "url|size|mime|extmetadata",
+            "iilimit": 1,
+        },
+    )
+    pages = (payload.get("query") or {}).get("pages") or {}
+    candidates: list[AudioCandidate] = []
+    for page in pages.values():
+        infos = page.get("imageinfo") or []
+        if not infos:
+            continue
+        info = infos[0]
+        mime = str(info.get("mime") or "")
+        download_url = info.get("url")
+        if not mime.startswith("audio/") or not download_url:
+            continue
+        metadata = info.get("extmetadata") or {}
+        raw_license = (
+            metadata.get("LicenseShortName") or {}
+        ).get("value")
+        candidate = _online_candidate(
+            candidate_id=f"wikimedia-{page.get('pageid')}",
+            kind=kind,
+            provider="wikimedia",
+            title=str(page.get("title") or query),
+            raw_license=raw_license,
+            source_url=str(info.get("descriptionurl") or ""),
+            download_url=str(download_url),
+            duration_sec=float(info.get("duration") or 0.0),
+            sample_rate=0,
+            channels=0,
+            query=query,
+            allow_attribution=allow_attribution,
+            creator=_clean_creator(
+                (metadata.get("Artist") or {}).get("value")
+                or (metadata.get("Credit") or {}).get("value")
+            ),
+            license_version=_license_version_from_text(raw_license),
+        )
+        if candidate is not None:
+            candidates.append(candidate)
+    return candidates
+
+
+def _parse_ia_duration(raw: object) -> float:
+    if isinstance(raw, bool) or raw is None:
+        return 0.0
+    if isinstance(raw, (int, float)):
+        return float(raw)
+    text = str(raw).strip()
+    if not text:
+        return 0.0
+    if ":" in text:
+        total = 0.0
+        for part in text.split(":"):
+            try:
+                total = total * 60.0 + float(part)
+            except ValueError:
+                return 0.0
+        return total
+    try:
+        return float(text)
+    except ValueError:
+        return 0.0
+
+
+def _archive_candidates(
+    client: httpx.Client,
+    query: str,
+    kind: AudioKind,
+    limit: int,
+    *,
+    allow_attribution: bool,
+) -> list[AudioCandidate]:
+    payload = _get_json(
+        client,
+        "https://archive.org/advancedsearch.php",
+        params={
+            "q": f"{query} AND mediatype:audio",
+            "fl[]": ["identifier", "title", "license", "duration"],
+            "rows": max(1, limit),
+            "page": "1",
+            "output": "json",
+        },
+    )
+    docs = ((payload.get("response") or {}).get("docs") or [])[:limit]
+    candidates: list[AudioCandidate] = []
+    for doc in docs:
+        identifier = str(doc.get("identifier") or "")
+        if not identifier:
+            continue
+        metadata_payload = _get_json(
+            client,
+            f"https://archive.org/metadata/{quote(identifier, safe='')}",
+        )
+        metadata = metadata_payload.get("metadata") or {}
+        files = metadata_payload.get("files") or []
+        audio_files = [
+            entry
+            for entry in files
+            if str(entry.get("name") or "")
+            .lower()
+            .rsplit(".", 1)[-1]
+            in {"mp3", "ogg", "wav", "flac", "m4a"}
+        ]
+        if not audio_files:
+            continue
+
+        def _size(entry: dict[str, Any]) -> int:
+            try:
+                return int(entry.get("size") or 0)
+            except (TypeError, ValueError):
+                return 0
+
+        mp3_files = [
+            entry
+            for entry in audio_files
+            if str(entry.get("name") or "").lower().endswith(".mp3")
+        ]
+        pool = mp3_files or audio_files
+        chosen = max(pool, key=_size)
+        filename = str(chosen.get("name") or "")
+        if not filename:
+            continue
+        download_url = (
+            "https://archive.org/download/"
+            f"{quote(identifier, safe='')}/{quote(filename, safe='')}"
+        )
+        raw_license = (
+            metadata.get("license") or doc.get("license") or ""
+        )
+        duration_sec = _parse_ia_duration(
+            metadata.get("duration") or doc.get("duration")
+        )
+        candidate = _online_candidate(
+            candidate_id=f"archive-{identifier}",
+            kind=kind,
+            provider="archive",
+            title=str(
+                metadata.get("title") or doc.get("title") or query
+            ),
+            raw_license=raw_license,
+            creator=_clean_creator(
+                metadata.get("creator") or doc.get("creator")
+            ),
+            license_version=_license_version_from_text(raw_license),
+            source_url=(
+                f"https://archive.org/details/{quote(identifier, safe='')}"
+            ),
+            download_url=download_url,
+            duration_sec=duration_sec,
+            sample_rate=0,
+            channels=0,
+            query=query,
+            allow_attribution=allow_attribution,
+        )
+        if candidate is not None:
+            candidates.append(candidate)
+    return candidates
+
+
+def _local_candidates(
+    query: str,
+    kind: AudioKind,
+    limit: int,
+    local_audio_dir: Path | str | None,
+) -> list[AudioCandidate]:
+    if not local_audio_dir:
+        return []
+    root = Path(local_audio_dir).expanduser()
+    if not root.is_dir():
+        return []
+    collected: list[AudioCandidate] = []
+    for path in sorted(root.rglob("*")):
+        if not path.is_file() or path.suffix.lower() not in AUDIO_EXTENSIONS:
+            continue
+        parent_name = path.parent.name.casefold()
+        if parent_name in {"music", "sfx"} and parent_name != kind:
+            continue
+        try:
+            probe = probe_media(path)
+        except CoreMediaError:
+            continue
+        if not probe.has_audio or probe.duration_sec <= 0:
+            continue
+        if not _duration_acceptable(kind, probe.duration_sec):
+            continue
+        if kind == "sfx" and _is_speech_blocked(
+            path.name,
+            str(path),
+        ):
+            continue
+        collected.append(
+            AudioCandidate(
+                candidate_id=_safe_stem(f"local-{path.stem}"),
+                kind=kind,
+                provider="local",
+                title=path.stem,
+                license="local_curated",
+                license_safe=True,
+                attribution_required=False,
+                source_url=str(path.resolve()),
+                download_url=str(path.resolve()),
+                local_path=str(path.resolve()),
+                duration_sec=probe.duration_sec,
+                sample_rate=probe.sample_rate,
+                channels=probe.channels,
+                query=query,
+            )
+        )
+    tokens = [
+        token.casefold()
+        for token in re.findall(r"[A-Za-zÀ-ÿ0-9]+", query)
+        if len(token) >= 2 or token.isdigit()
+    ]
+    matching = [
+        candidate
+        for candidate in collected
+        if any(
+            token in Path(candidate.local_path).stem.casefold()
+            for token in tokens
+        )
+    ]
+    pool = matching if matching else collected
+    return pool[:limit]
+
+
+def _convert_to_wav(
+    source: Path,
+    dest: Path,
+    *,
+    timeout: float = 180.0,
+) -> None:
+    ffmpeg = find_ffmpeg()
+    run_ffmpeg_safe(
+        [
+            ffmpeg,
+            "-y",
+            "-i",
+            str(source),
+            "-vn",
+            "-ac",
+            "2",
+            "-ar",
+            "48000",
+            "-c:a",
+            "pcm_s16le",
+            str(dest),
+        ],
+        timeout=float(timeout),
+        stage="vf_audio_prepare_wav",
+    )
+
+
+def _first_burst_onset_sec(
+    audio: np.ndarray,
+    sample_rate: int,
+) -> float | None:
+    """First 10 ms frame ≥ noise floor (10th pct) + 12 dB, in seconds."""
+    if audio.size == 0 or sample_rate <= 0:
+        return None
+    frame = max(1, int(round(sample_rate * 0.010)))
+    usable = (audio.size // frame) * frame
+    if usable <= 0:
+        return None
+    frames = audio[:usable].astype(np.float64).reshape(-1, frame)
+    rms = np.sqrt(np.mean(frames * frames, axis=1))
+    db = np.maximum(20.0 * np.log10(np.maximum(rms, 1e-9)), -80.0)
+    floor_db = float(np.percentile(db, 10))
+    hits = np.flatnonzero(db >= floor_db + 12.0)
+    if hits.size == 0:
+        return None
+    return float(hits[0]) * frame / float(sample_rate)
+
+
+def _trim_sfx_burst(
+    source_wav: Path,
+    dest_wav: Path,
+    *,
+    trim_sfx_max_sec: float = SFX_TRIM_MAX_SEC,
+    timeout: float = 120.0,
+) -> None:
+    """Cut the first burst ([onset−0,05, onset+trim]) with 0,08 s fade-out."""
+    audio, sample_rate = read_wav_mono_float32(source_wav)
+    onset = _first_burst_onset_sec(audio, sample_rate)
+    if onset is None:
+        raise ValueError("sfx_pure_silence")
+    start_sec = max(0.0, onset - 0.05)
+    end_sec = onset + float(trim_sfx_max_sec)
+    duration_sec = max(0.05, end_sec - start_sec)
+    fade_start = max(0.0, duration_sec - 0.08)
+    ffmpeg = find_ffmpeg()
+    run_ffmpeg_safe(
+        [
+            ffmpeg,
+            "-y",
+            "-ss",
+            f"{start_sec:.6f}",
+            "-i",
+            str(source_wav),
+            "-t",
+            f"{duration_sec:.6f}",
+            "-vn",
+            "-af",
+            f"afade=t=out:st={fade_start:.6f}:d=0.080000",
+            "-ac",
+            "2",
+            "-ar",
+            "48000",
+            "-c:a",
+            "pcm_s16le",
+            str(dest_wav),
+        ],
+        timeout=float(timeout),
+        stage="vf_audio_sfx_trim",
+    )
+
+
+def prepare_audio_wav(
+    source_path: Path,
+    dest_wav_path: Path,
+    *,
+    target_lufs: float | None = None,
+    kind: AudioKind | None = None,
+    trim_sfx_max_sec: float = SFX_TRIM_MAX_SEC,
+    timeout_sec: float | None = None,
+) -> tuple[Path, MediaProbe]:
+    """Convert valid audio to atomic PCM16 48 kHz stereo WAV.
+
+    Long SFX (15–45 s) with ``kind="sfx"`` are trimmed to the first
+    RMS burst (≤ ``trim_sfx_max_sec``); pure-silence SFX are rejected.
+    """
+    source = Path(source_path).expanduser()
+    if not source.is_file():
+        raise FileNotFoundError("audio_asset_missing")
+    dest = Path(dest_wav_path).expanduser()
+    if dest.suffix.lower() != ".wav":
+        dest = dest.with_suffix(".wav")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if timeout_sec is None:
+        try:
+            source_duration = float(probe_media(source).duration_sec)
+        except CoreMediaError:
+            source_duration = 60.0
+        timeout_sec = compute_task_timeout(
+            source_duration,
+            base_sec=120.0,
+            per_unit_sec=1.0,
+            max_sec=600.0,
+        )
+    temporary = dest.with_name(
+        f"{dest.stem}.tmp.{uuid4().hex}.wav"
+    )
+    try:
+        if target_lufs is not None:
+            intermediate = dest.with_name(
+                f"{dest.stem}.norm.{uuid4().hex}.wav"
+            )
+            try:
+                normalize_loudness_2pass(
+                    source,
+                    intermediate,
+                    target_lufs=float(target_lufs),
+                    true_peak_dbtp=-1.5,
+                    sample_rate=48000,
+                )
+                _convert_to_wav(
+                    intermediate,
+                    temporary,
+                    timeout=float(timeout_sec),
+                )
+            finally:
+                intermediate.unlink(missing_ok=True)
+        else:
+            _convert_to_wav(
+                source,
+                temporary,
+                timeout=float(timeout_sec),
+            )
+        probe = probe_media(temporary)
+        if not probe.has_audio or probe.duration_sec <= 0:
+            raise ValueError("invalid_audio_asset")
+        if (
+            kind == "sfx"
+            and 15.0 < probe.duration_sec <= MAX_SFX_DURATION_SEC
+        ):
+            trimmed = dest.with_name(
+                f"{dest.stem}.trim.{uuid4().hex}.wav"
+            )
+            try:
+                _trim_sfx_burst(
+                    temporary,
+                    trimmed,
+                    trim_sfx_max_sec=float(trim_sfx_max_sec),
+                    timeout=float(timeout_sec),
+                )
+                trimmed.replace(temporary)
+            finally:
+                trimmed.unlink(missing_ok=True)
+        temporary.replace(dest)
+        return dest.resolve(), probe_media(dest)
+    except CoreMediaError as exc:
+        raise ValueError("invalid_audio_asset") from exc
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _audio_suffix(url: str) -> str:
+    suffix = Path(url.split("?", 1)[0]).suffix.lower()
+    return suffix if suffix in AUDIO_EXTENSIONS else ".mp3"
+
+
+def _shared_downloads_dir(
+    output_dir: Path,
+    shared_cache_dir: str | Path | None,
+) -> Path | None:
+    """Shared downloads dir when a shared cache is active."""
+    if shared_cache_dir is None and not os.environ.get(
+        "VF_STUDIO_CACHE_DIR", ""
+    ).strip():
+        if is_shared_cache_disabled():
+            return None
+        return resolve_shared_media_pool("audio")
+    return (
+        resolve_shared_cache_dir(output_dir, shared_cache_dir)
+        / "downloads"
+    )
+
+
+def _cached_download(
+    downloads_dir: Path | None,
+    safe_id: str,
+) -> Path | None:
+    """First non-empty cached download for ``safe_id``, if any."""
+    if downloads_dir is None or not downloads_dir.is_dir():
+        return None
+    for candidate in sorted(downloads_dir.glob(f"{safe_id}.*")):
+        try:
+            if candidate.is_file() and candidate.stat().st_size > 0:
+                return candidate
+        except OSError:
+            continue
+    return None
+
+
+def _store_in_download_cache(
+    downloads_dir: Path | None,
+    safe_id: str,
+    prepared_wav: Path,
+) -> None:
+    if downloads_dir is None:
+        return
+    downloads_dir.mkdir(parents=True, exist_ok=True)
+    dest = downloads_dir / f"{safe_id}.wav"
+    temporary = downloads_dir / f".{safe_id}.{uuid4().hex}.tmp"
+    try:
+        shutil.copyfile(prepared_wav, temporary)
+        os.replace(temporary, dest)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+def _download_prepared(
+    candidate: AudioCandidate,
+    output_dir: Path,
+    client: httpx.Client,
+    *,
+    downloads_dir: Path | None = None,
+) -> AudioCandidate:
+    pool_dir = Path(output_dir) / "audio_pool"
+    pool_dir.mkdir(parents=True, exist_ok=True)
+    stem = _safe_stem(candidate.candidate_id)
+    dest = pool_dir / f"{stem}.wav"
+    cached = _cached_download(downloads_dir, stem)
+    if cached is not None:
+        try:
+            shutil.copyfile(cached, dest)
+            probe = probe_media(dest)
+        except (OSError, CoreMediaError):
+            dest.unlink(missing_ok=True)
+        else:
+            if (
+                candidate.kind == "sfx"
+                and probe.duration_sec > MAX_SFX_DURATION_SEC
+            ):
+                dest.unlink(missing_ok=True)
+            elif (
+                candidate.kind == "music"
+                and probe.duration_sec < MIN_MUSIC_DURATION_SEC
+            ):
+                dest.unlink(missing_ok=True)
+            else:
+                return candidate.model_copy(
+                    update={
+                        "local_path": str(dest.resolve()),
+                        "duration_sec": probe.duration_sec,
+                        "sample_rate": probe.sample_rate,
+                        "channels": probe.channels,
+                    }
+                )
+    raw_temp = pool_dir / (
+        f".{stem}.tmp.{uuid4().hex}{_audio_suffix(candidate.download_url)}"
+    )
+    download_timeout = compute_task_timeout(
+        1,
+        base_sec=30.0,
+        per_unit_sec=30.0,
+        max_sec=120.0,
+    )
+    try:
+        response = _request_with_retry(
+            client,
+            candidate.download_url,
+            timeout=download_timeout,
+        )
+        response.raise_for_status()
+        raw_temp.write_bytes(response.content)
+        _prepared, probe = prepare_audio_wav(
+            raw_temp,
+            dest,
+            kind=candidate.kind,
+        )
+        if (
+            candidate.kind == "music"
+            and probe.duration_sec < MIN_MUSIC_DURATION_SEC
+        ):
+            raise ValueError("asset_below_min_duration")
+        if (
+            candidate.kind == "sfx"
+            and probe.duration_sec > MAX_SFX_DURATION_SEC
+        ):
+            raise ValueError("asset_above_max_duration")
+        validated = candidate.model_copy(
+            update={
+                "local_path": str(dest.resolve()),
+                "duration_sec": probe.duration_sec,
+                "sample_rate": probe.sample_rate,
+                "channels": probe.channels,
+            }
+        )
+        _store_in_download_cache(downloads_dir, stem, dest)
+        return validated
+    except Exception:
+        dest.unlink(missing_ok=True)
+        raise
+    finally:
+        raw_temp.unlink(missing_ok=True)
+
+
+_VOCAL_TERMS = _VOCAL_BLOCKLIST
+
+
+_COVERR_MUSIC_UNAVAILABLE = False
+
+
+def _set_coverr_music_unavailable() -> None:
+    global _COVERR_MUSIC_UNAVAILABLE
+    _COVERR_MUSIC_UNAVAILABLE = True
+
+
+def _coverr_music_candidates(
+    client: httpx.Client,
+    query: str,
+    limit: int,
+    *,
+    allow_attribution: bool,
+    allow_vocals: bool = False,
+) -> list[AudioCandidate]:
+    key = os.environ.get("COVERR_API_KEY", "")
+    if not key:
+        return []
+    payload = _get_json(
+        client,
+        "https://coverr.co/api/music",
+        params={"query": query, "page_size": max(1, limit)},
+        headers={"Authorization": f"Bearer {key}"},
+    )
+    if isinstance(payload, list):
+        items = payload
+    elif isinstance(payload, dict):
+        items = (
+            payload.get("music")
+            or payload.get("tracks")
+            or payload.get("results")
+            or payload.get("hits")
+            or []
+        )
+    else:
+        items = []
+    candidates: list[AudioCandidate] = []
+    for item in list(items)[:limit]:
+        if not isinstance(item, dict):
+            continue
+        title = str(item.get("title") or item.get("name") or query)
+        tags = item.get("tags") or []
+        tag_text = (
+            " ".join(str(tag) for tag in tags)
+            if isinstance(tags, list)
+            else str(tags)
+        )
+        description = str(item.get("description") or "")
+        if not allow_vocals and _is_vocal_title(
+            f"{title} {tag_text} {description}"
+        ):
+            continue
+        download_url = ""
+        for field in (
+            "download_url",
+            "audio_url",
+            "mp3_url",
+            "file_url",
+            "url",
+        ):
+            value = item.get(field)
+            if isinstance(value, str) and value.startswith(
+                ("http://", "https://")
+            ):
+                download_url = value
+                break
+        if not download_url:
+            continue
+        creator_raw = (
+            item.get("creator")
+            or item.get("author")
+            or (item.get("user") or {}).get("name")
+            if isinstance(item.get("user"), dict)
+            else item.get("creator") or item.get("author")
+        )
+        raw_license = item.get("license") or "CC0"
+        candidate = _online_candidate(
+            candidate_id=f"coverr-{item.get('id')}",
+            kind="music",
+            provider="coverr",
+            title=title,
+            raw_license=raw_license,
+            source_url=str(
+                item.get("page_url") or item.get("url") or ""
+            ),
+            download_url=download_url,
+            duration_sec=_parse_ia_duration(item.get("duration")),
+            sample_rate=0,
+            channels=0,
+            query=query,
+            allow_attribution=allow_attribution,
+            creator=_clean_creator(creator_raw or "Coverr"),
+            license_version=_license_version_from_text(raw_license),
+        )
+        if candidate is None:
+            continue
+        candidates.append(
+            candidate.model_copy(
+                update={
+                    "license": "Coverr",
+                    "attribution_required": True,
+                }
+            )
+        )
+    return candidates
+
+
+def _search_coverr_music(
+    client: httpx.Client,
+    query: str,
+    limit: int,
+    *,
+    allow_attribution: bool,
+    allow_vocals: bool = False,
+) -> list[AudioCandidate]:
+    try:
+        return _coverr_music_candidates(
+            client,
+            query,
+            limit,
+            allow_attribution=allow_attribution,
+            allow_vocals=allow_vocals,
+        )
+    except httpx.HTTPStatusError as exc:
+        status = (
+            exc.response.status_code
+            if exc.response is not None
+            else 0
+        )
+        if status in {404, 410}:
+            _set_coverr_music_unavailable()
+        raise
+
+
+def _provider_order(
+    kind: AudioKind,
+    providers: Sequence[str] | None,
+    *,
+    prefer_local: bool,
+) -> list[str]:
+    if kind == "sfx":
+        default = [
+            "local",
+            "freesound",
+            "openverse",
+            "wikimedia",
+            "archive",
+        ]
+        if not prefer_local:
+            default = [
+                "freesound",
+                "openverse",
+                "wikimedia",
+                "archive",
+                "local",
+            ]
+    else:
+        default = [
+            "freesound",
+            "jamendo",
+            "coverr",
+            "openverse",
+            "wikimedia",
+            "archive",
+            "local",
+        ]
+        if prefer_local:
+            default = ["local", *default]
+    if providers is None:
+        return default
+    ordered: list[str] = []
+    for name in providers:
+        if name in default and name not in ordered:
+            ordered.append(name)
+    return ordered
+
+
+def _persist_audio_catalog(
+    output_dir: Path,
+    candidates: Sequence[AudioCandidate],
+) -> None:
+    catalog_path = Path(output_dir) / "audio_catalog.json"
+    catalog: dict[str, Any] = {}
+    if catalog_path.is_file():
+        try:
+            existing = json.loads(
+                catalog_path.read_text(encoding="utf-8-sig")
+            )
+        except (OSError, ValueError):
+            existing = None
+        if isinstance(existing, dict):
+            catalog = existing
+    for candidate in candidates:
+        catalog[candidate.candidate_id] = {
+            "candidate_id": candidate.candidate_id,
+            "local_path": candidate.local_path,
+            "kind": candidate.kind,
+            "provider": candidate.provider,
+            "title": candidate.title,
+            "creator": candidate.creator,
+            "license": candidate.license,
+            "license_version": candidate.license_version,
+            "license_safe": candidate.license_safe,
+            "attribution_required": candidate.attribution_required,
+            "source_url": candidate.source_url,
+            "download_url": candidate.download_url,
+            "duration_sec": candidate.duration_sec,
+            "needs_peak_trim": bool(
+                candidate.kind == "sfx"
+                and candidate.duration_sec > SFX_MAX_SOURCE_DURATION_SEC
+            ),
+            "sample_rate": candidate.sample_rate,
+            "channels": candidate.channels,
+        }
+    if not catalog:
+        return
+    catalog_path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = catalog_path.with_name(
+        f".{catalog_path.name}.tmp.{uuid4().hex}"
+    )
+    try:
+        temporary.write_text(
+            json.dumps(catalog, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        temporary.replace(catalog_path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _norm(value: str) -> str:
+    return value.casefold()
+
+
+_AUDIO_POOL_DELETION_EXTENSIONS = frozenset(
+    {".wav", ".mp3", ".ogg", ".flac", ".m4a", ".opus"}
+)
+
+
+def cleanup_unused_audio_pool(output_dir: Path) -> dict[str, Any]:
+    """Delete unreferenced audio files from ``audio_pool/``.
+
+    Fails closed when ``manifests/audio.json`` is missing. Only audio
+    extensions are ever considered for deletion; JSON/HTML/TXT
+    metadata (``progress*.json``, catalogs, reports) is never touched.
+    """
+    output = Path(output_dir)
+    manifest_path = next(
+        (
+            candidate
+            for candidate in (
+                output / "_dados" / "manifests" / "audio.json",
+                output / "manifests" / "audio.json",
+            )
+            if candidate.is_file()
+        ),
+        output / "manifests" / "audio.json",
+    )
+    if not manifest_path.is_file():
+        raise FileNotFoundError("audio_manifest_missing")
+    payload = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
+    referenced_paths: set[str] = set()
+    referenced_names: set[str] = set()
+
+    def _add_reference(raw: object) -> None:
+        if not isinstance(raw, str) or not raw:
+            return
+        resolved = Path(raw).expanduser()
+        if not resolved.is_absolute():
+            resolved = output / resolved
+        referenced_paths.add(_norm(str(resolved.resolve())))
+        referenced_names.add(_norm(Path(raw).name))
+
+    assets = payload.get("assets") if isinstance(payload, dict) else None
+    if isinstance(assets, list):
+        for asset in assets:
+            if isinstance(asset, dict):
+                _add_reference(asset.get("path"))
+    from vf_core.workspace import collect_referenced_media_paths
+
+    _shared_paths, _shared_names = collect_referenced_media_paths(
+        output
+    )
+    referenced_paths |= {_norm(p) for p in _shared_paths}
+    referenced_names |= {_norm(n) for n in _shared_names}
+    meta = payload.get("meta") if isinstance(payload, dict) else None
+    if isinstance(meta, dict):
+        _add_reference(meta.get("dialogue_wav_path"))
+    pool_dir = output / "audio_pool"
+    removed: list[str] = []
+    _pool_dirs = [pool_dir, output / "_dados" / "assets" / "audio"]
+    for _pool in _pool_dirs:
+        if not _pool.is_dir():
+            continue
+        for candidate in sorted(_pool.iterdir()):
+            if not candidate.is_file():
+                continue
+            if (
+                candidate.suffix.casefold()
+                not in _AUDIO_POOL_DELETION_EXTENSIONS
+            ):
+                continue
+            if candidate.name == "audio_catalog.json":
+                continue
+            if _norm(str(candidate.resolve())) in referenced_paths:
+                continue
+            if _norm(candidate.name) in referenced_names:
+                continue
+            candidate.unlink()
+            removed.append(candidate.name)
+    return {
+        "ok": True,
+        "pool_dir": str(pool_dir.resolve()),
+        "removed": removed,
+        "removed_count": len(removed),
+        "retention_reason": (
+            "pool_originals_removed_processed_assets_kept"
+        ),
+    }
+
+
+def _approved_audio_candidates(
+    query: str,
+    kind: AudioKind,
+    limit: int,
+    *,
+    approved_dir: str | Path | None,
+    search_from: Path,
+) -> list[AudioCandidate]:
+    """Ranked candidates from the approved-media folder."""
+    files = list_approved_media(
+        kind,
+        explicit_dir=approved_dir,
+        search_from=search_from,
+    )
+    tokens = [
+        token.casefold()
+        for token in re.findall(r"[A-Za-zÀ-ÿ0-9]+", query)
+        if len(token) >= 2 or token.isdigit()
+    ]
+
+    def _score(path: Path) -> int:
+        haystack = f"{path.parent.name} {path.stem}".casefold()
+        return sum(1 for token in tokens if token in haystack)
+
+    ranked = sorted(files, key=lambda p: (-_score(p), str(p)))
+    candidates: list[AudioCandidate] = []
+    for path in ranked:
+        if len(candidates) >= limit:
+            break
+        try:
+            probe = probe_media(path)
+        except CoreMediaError:
+            continue
+        if not probe.has_audio or probe.duration_sec <= 0:
+            continue
+        if kind == "sfx" and _is_speech_blocked(
+            path.name, str(path)
+        ):
+            continue
+        suffix_hash = hashlib.sha1(
+            str(path.resolve()).encode("utf-8")
+        ).hexdigest()[:6]
+        candidates.append(
+            AudioCandidate(
+                candidate_id=_safe_stem(
+                    f"approved-{path.stem}-{suffix_hash}"
+                ),
+                kind=kind,
+                provider="approved",
+                title=path.stem,
+                creator="Unknown",
+                license="local_curated",
+                license_safe=True,
+                attribution_required=False,
+                source_url=str(path.resolve()),
+                download_url=str(path.resolve()),
+                local_path=str(path.resolve()),
+                duration_sec=probe.duration_sec,
+                sample_rate=probe.sample_rate,
+                channels=probe.channels,
+                query=query,
+            )
+        )
+    return candidates
+
+
+def search_audio(
+    query: str,
+    output_dir: Path,
+    *,
+    kind: AudioKind = "music",
+    limit: int = 5,
+    local_audio_dir: Path | str | None = None,
+    prefer_local: bool = True,
+    allow_attribution: bool = False,
+    providers: Sequence[str] | None = None,
+    transport: httpx.BaseTransport | None = None,
+    allow_vocals: bool = False,
+    use_cache: bool = True,
+    min_duration_sec: float | None = None,
+    max_duration_sec: float | None = None,
+    shared_cache_dir: str | Path | None = None,
+    source_mode: ApprovedSourceMode = "auto",
+    approved_dir: str | Path | None = None,
+    persist_catalog: bool = True,
+    client: httpx.Client | None = None,
+) -> tuple[list[AudioCandidate], list[str]]:
+    """Cascade free providers, download valid audio and return warnings."""
+    load_workspace_env()
+    query = query.strip()
+    if not query:
+        raise ValueError("missing_audio_query")
+    if kind not in {"music", "sfx"}:
+        raise ValueError("invalid_kind")
+    if limit <= 0:
+        return [], []
+    resolved_min_duration = (
+        float(min_duration_sec)
+        if min_duration_sec is not None
+        else (60.0 if kind == "music" else 0.0)
+    )
+    sfx_max_duration = (
+        float(max_duration_sec)
+        if max_duration_sec is not None
+        else SFX_MAX_SOURCE_DURATION_SEC
+    )
+    order = _provider_order(
+        kind,
+        providers,
+        prefer_local=prefer_local,
+    )
+    if (
+        kind == "music"
+        and providers is not None
+        and any(
+            name in order for name in ("freesound", "jamendo", "coverr")
+        )
+    ):
+        for _keyless in ("wikimedia", "archive"):
+            if _keyless not in order:
+                order.append(_keyless)
+    output = Path(output_dir)
+    results: list[AudioCandidate] = []
+    warnings: list[str] = []
+    if source_mode != "online_only":
+        _approved = _approved_audio_candidates(
+            query,
+            kind,
+            limit,
+            approved_dir=approved_dir,
+            search_from=output,
+        )
+        if _approved:
+            results = _approved[:limit]
+            if persist_catalog:
+                _persist_audio_catalog(output, results)
+            return results, warnings
+        if source_mode == "approved_only":
+            warnings.append("approved_audio_dir_empty")
+            return [], warnings
+    if kind == "sfx" and providers and "coverr" in providers:
+        warnings.append("coverr_supports_music_only")
+    cache = (
+        SearchCache(
+            resolve_shared_cache_dir(output, shared_cache_dir),
+            ttl_sec=86400.0,
+        )
+        if use_cache
+        else None
+    )
+    sfx_long_filtered = {"value": False}
+    deferred_sfx: list[tuple[str, AudioCandidate, str]] = []
+    cache_key = "|".join(
+        [
+            kind,
+            ",".join(providers or []),
+            f"attr={allow_attribution}",
+            f"vocals={allow_vocals}",
+            f"prefer={prefer_local}",
+            f"limit={limit}",
+            f"local={local_audio_dir}",
+            f"mindur={resolved_min_duration}",
+            f"maxdur={sfx_max_duration if kind == 'sfx' else '' }",
+            f"mode={source_mode}",
+            query,
+        ]
+    )
+    if cache is not None:
+        cached_items = cache.get("audio", cache_key)
+        if cached_items is not None:
+            restored: list[AudioCandidate] = []
+            cache_valid = True
+            for raw_item in cached_items:
+                try:
+                    restored_candidate = (
+                        AudioCandidate.model_validate(raw_item)
+                    )
+                except Exception:  # noqa: BLE001 - stale cache refetches
+                    cache_valid = False
+                    break
+                if not restored_candidate.local_path or not Path(
+                    restored_candidate.local_path
+                ).is_file():
+                    cache_valid = False
+                    break
+                restored.append(restored_candidate)
+            if cache_valid and restored:
+                if persist_catalog:
+                    _persist_audio_catalog(output, restored[:limit])
+                return restored[:limit], []
+
+    def collect(effective_query: str, client: httpx.Client) -> None:
+        provider_query = effective_query
+        if (
+            kind == "music"
+            and not allow_vocals
+            and "instrumental" not in effective_query.casefold()
+        ):
+            provider_query = f"{effective_query} instrumental"
+        for provider in order:
+            if len(results) >= limit:
+                break
+            remaining = limit - len(results)
+            try:
+                if provider == "local":
+                    candidates = _local_candidates(
+                        effective_query,
+                        kind,
+                        remaining,
+                        local_audio_dir,
+                    )
+                elif provider == "freesound":
+                    candidates = _freesound_candidates(
+                        client,
+                        provider_query,
+                        kind,
+                        remaining,
+                        allow_attribution=allow_attribution,
+                    )
+                elif provider == "coverr":
+                    if _COVERR_MUSIC_UNAVAILABLE:
+                        candidates = []
+                    else:
+                        try:
+                            candidates = _search_coverr_music(
+                                client,
+                                provider_query,
+                                remaining,
+                                allow_attribution=allow_attribution,
+                                allow_vocals=allow_vocals,
+                            )
+                        except httpx.HTTPStatusError as exc:
+                            status = (
+                                exc.response.status_code
+                                if exc.response is not None
+                                else 0
+                            )
+                            if status in {401, 403}:
+                                warnings.append("coverr_auth_error")
+                                candidates = []
+                            elif status in {404, 410}:
+                                _set_coverr_music_unavailable()
+                                warnings.append(
+                                    "coverr_music_endpoint_unavailable"
+                                )
+                                candidates = []
+                            else:
+                                raise
+                elif provider == "jamendo":
+                    candidates = _jamendo_candidates(
+                        client,
+                        provider_query,
+                        kind,
+                        remaining,
+                        allow_attribution=allow_attribution,
+                    )
+                elif provider == "openverse":
+                    candidates = _openverse_candidates(
+                        client,
+                        provider_query,
+                        kind,
+                        remaining,
+                        allow_attribution=allow_attribution,
+                    )
+                elif provider == "archive":
+                    candidates = _archive_candidates(
+                        client,
+                        provider_query,
+                        kind,
+                        remaining,
+                        allow_attribution=allow_attribution,
+                    )
+                else:
+                    candidates = _wikimedia_candidates(
+                        client,
+                        provider_query,
+                        kind,
+                        remaining,
+                        allow_attribution=allow_attribution,
+                    )
+            except (
+                httpx.HTTPError,
+                AttributeError,
+                KeyError,
+                TypeError,
+                ValueError,
+            ) as exc:
+                warnings.append(
+                    f"{provider}: {type(exc).__name__}: {exc}"
+                )
+                continue
+            for candidate in candidates:
+                if len(results) >= limit:
+                    break
+                if (
+                    kind == "music"
+                    and not allow_vocals
+                    and _is_vocal_title(candidate.title)
+                ):
+                    continue
+                if kind == "sfx" and _is_rejected_sfx(
+                    candidate.title,
+                    candidate.source_url,
+                    candidate.download_url,
+                    candidate.creator,
+                    candidate.local_path,
+                ):
+                    continue
+                if (
+                    kind == "sfx"
+                    and candidate.duration_sec > sfx_max_duration
+                    and candidate.duration_sec > 0
+                ):
+                    if (
+                        candidate.duration_sec
+                        <= SFX_TRIM_FALLBACK_MAX_SEC
+                    ):
+                        deferred_sfx.append(
+                            (provider, candidate, effective_query)
+                        )
+                    else:
+                        sfx_long_filtered["value"] = True
+                    continue
+                if kind == "sfx" and _is_speech_blocked(
+                    candidate.title,
+                    candidate.source_url,
+                    candidate.download_url,
+                    candidate.creator,
+                    candidate.local_path,
+                ):
+                    continue
+                if kind == "sfx" and any(
+                    family in effective_query.casefold()
+                    for family in _WHOOSH_SYNONYMS
+                ) and any(
+                    term in candidate.title.casefold()
+                    for term in _SFX_WEATHER_BLOCKLIST
+                ):
+                    continue
+                if provider == "local":
+                    results.append(candidate)
+                    continue
+                try:
+                    validated = _download_prepared(
+                        candidate,
+                        output,
+                        client,
+                        downloads_dir=_shared_downloads_dir(
+                            output, shared_cache_dir
+                        ),
+                    )
+                except (
+                    httpx.HTTPError,
+                    OSError,
+                    ValueError,
+                ) as exc:
+                    warnings.append(
+                        f"{provider}: {type(exc).__name__}: {exc}"
+                    )
+                    continue
+                if (
+                    kind == "sfx"
+                    and validated.duration_sec > sfx_max_duration
+                    and validated.duration_sec
+                    > SFX_TRIM_FALLBACK_MAX_SEC
+                ):
+                    sfx_long_filtered["value"] = True
+                    Path(validated.local_path).unlink(missing_ok=True)
+                    continue
+                if validated.query != effective_query:
+                    validated = validated.model_copy(
+                        update={"query": effective_query}
+                    )
+                results.append(validated)
+
+    from contextlib import nullcontext
+
+    client_ctx = (
+        nullcontext(client)
+        if client is not None
+        else _build_client(transport)
+    )
+    with client_ctx as active_client:
+        collect(query, active_client)
+        if kind == "sfx" and not results:
+            tokens = [
+                token
+                for token in re.findall(r"[A-Za-zÀ-ÿ0-9]+", query)
+                if len(token) >= 2 or token.isdigit()
+            ]
+            known = {
+                token
+                for token in tokens
+                if token.casefold()
+                in {"whoosh", "click", "pop", "bell", "chime"}
+            }
+            fallback_tokens = list(known) or tokens[:1]
+            family_token = next(
+                (
+                    token
+                    for token in tokens
+                    if token.casefold() in _WHOOSH_SYNONYMS
+                ),
+                None,
+            )
+            if family_token is not None:
+                for synonym in _WHOOSH_SYNONYMS[
+                    family_token.casefold()
+                ]:
+                    if synonym.casefold() not in {
+                        item.casefold() for item in fallback_tokens
+                    }:
+                        fallback_tokens.append(synonym)
+            for token in fallback_tokens:
+                if token.casefold() == query.casefold():
+                    continue
+                before = len(results)
+                collect(token, active_client)
+                for index in range(before, len(results)):
+                    results[index] = results[index].model_copy(
+                        update={"query": query}
+                    )
+                if results:
+                    break
+        if kind == "sfx" and not results:
+            folded_query = query.casefold()
+            matched: list[str] = []
+            for category, spec in SFX_TAXONOMY.items():
+                terms = [category, *spec["queries"]]
+                if any(
+                    term.casefold() in folded_query for term in terms
+                ):
+                    matched.append(category)
+            for category in matched:
+                for short_query in SFX_TAXONOMY[category]["queries"]:
+                    if short_query.casefold() == folded_query:
+                        continue
+                    before = len(results)
+                    collect(short_query, active_client)
+                    for index in range(before, len(results)):
+                        results[index] = results[index].model_copy(
+                            update={"query": query}
+                        )
+                    if results:
+                        break
+                if results:
+                    break
+    if kind == "sfx" and deferred_sfx and len(results) < limit:
+        _trim_warned = False
+        for _provider, _cand, _eff_query in deferred_sfx:
+            if len(results) >= limit:
+                break
+            if _provider == "local":
+                results.append(_cand)
+                if not _trim_warned:
+                    warnings.append(
+                        "sfx_long_candidate_will_trim_to_peak"
+                    )
+                    _trim_warned = True
+                continue
+            try:
+                with _build_client(transport) as _client:
+                    _validated = _download_prepared(
+                        _cand,
+                        output,
+                        _client,
+                        downloads_dir=_shared_downloads_dir(
+                            output, shared_cache_dir
+                        ),
+                    )
+            except (
+                httpx.HTTPError,
+                OSError,
+                ValueError,
+            ) as _exc:
+                warnings.append(
+                    f"{_provider}: {type(_exc).__name__}: {_exc}"
+                )
+                continue
+            if _validated.duration_sec > SFX_TRIM_FALLBACK_MAX_SEC:
+                Path(_validated.local_path).unlink(missing_ok=True)
+                continue
+            if _validated.query != _eff_query:
+                _validated = _validated.model_copy(
+                    update={"query": _eff_query}
+                )
+            results.append(_validated)
+            if not _trim_warned:
+                warnings.append("sfx_long_candidate_will_trim_to_peak")
+                _trim_warned = True
+    if kind == "music" and results and resolved_min_duration > 0:
+        long_tracks = [
+            c
+            for c in results
+            if c.duration_sec >= resolved_min_duration
+        ]
+        if long_tracks:
+            results = long_tracks
+        else:
+            results = sorted(
+                results, key=lambda c: -c.duration_sec
+            )
+            warnings.append("music_short_track_fallback")
+    if cache is not None and results:
+        cache.set(
+            "audio",
+            cache_key,
+            [
+                candidate.model_dump(mode="json")
+                for candidate in results
+            ],
+        )
+    if kind == "sfx" and not results and sfx_long_filtered["value"]:
+        warnings.append("sfx_candidates_exceeded_max_duration")
+    if not results:
+        warnings.append(f"audio_search_no_results: {query}")
+    if persist_catalog:
+        _persist_audio_catalog(output, results)
+    return results, warnings
+
+def search_audio_batch(
+    queries: Sequence[dict[str, Any] | str],
+    output_dir: Path,
+    *,
+    kind: AudioKind = "music",
+    limit: int = 2,
+    local_audio_dir: Path | str | None = None,
+    prefer_local: bool = True,
+    allow_attribution: bool = False,
+    providers: Sequence[str] | None = None,
+    transport: httpx.BaseTransport | None = None,
+    allow_vocals: bool = False,
+    use_cache: bool = True,
+    min_duration_sec: float | None = None,
+    max_duration_sec: float | None = None,
+    shared_cache_dir: str | Path | None = None,
+    source_mode: ApprovedSourceMode = "auto",
+    approved_dir: str | Path | None = None,
+    max_workers: int = 4,
+    client: httpx.Client | None = None,
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Run music/SFX searches in parallel and persist one catalog.
+
+    ``queries`` accepts strings or dicts with ``query`` (or ``category``)
+    and optional ``kind``, ``limit``, ``providers``, ``local_audio_dir``,
+    ``allow_attribution``, ``allow_vocals``, ``min_duration_sec`` and
+    ``max_duration_sec``.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import nullcontext
+
+    output = Path(output_dir)
+    parsed: list[dict[str, Any]] = []
+    for entry in queries:
+        if isinstance(entry, dict):
+            raw_query = (
+                entry.get("query")
+                or entry.get("category")
+                or ""
+            )
+            entry_kind = entry.get("kind") or kind
+            if (
+                "kind" not in entry
+                and "category" in entry
+                and entry.get("category")
+            ):
+                entry_kind = "sfx"
+            parsed.append(
+                {
+                    "query": str(raw_query),
+                    "kind": entry_kind,
+                    "limit": int(entry.get("limit") or limit),
+                    "local_audio_dir": entry.get(
+                        "local_audio_dir", local_audio_dir
+                    ),
+                    "prefer_local": bool(
+                        entry.get("prefer_local", prefer_local)
+                    ),
+                    "allow_attribution": bool(
+                        entry.get("allow_attribution", allow_attribution)
+                    ),
+                    "providers": entry.get("providers", providers),
+                    "allow_vocals": bool(
+                        entry.get("allow_vocals", allow_vocals)
+                    ),
+                    "use_cache": bool(
+                        entry.get("use_cache", use_cache)
+                    ),
+                    "min_duration_sec": entry.get(
+                        "min_duration_sec", min_duration_sec
+                    ),
+                    "max_duration_sec": entry.get(
+                        "max_duration_sec", max_duration_sec
+                    ),
+                }
+            )
+        else:
+            parsed.append(
+                {
+                    "query": str(entry),
+                    "kind": kind,
+                    "limit": int(limit),
+                    "local_audio_dir": local_audio_dir,
+                    "prefer_local": bool(prefer_local),
+                    "allow_attribution": bool(allow_attribution),
+                    "providers": providers,
+                    "allow_vocals": bool(allow_vocals),
+                    "use_cache": bool(use_cache),
+                    "min_duration_sec": min_duration_sec,
+                    "max_duration_sec": max_duration_sec,
+                }
+            )
+    if not parsed:
+        return [], []
+
+    def _run_one(
+        item: dict[str, Any],
+        shared_client: httpx.Client | None,
+    ) -> tuple[list[AudioCandidate], list[str]]:
+        query = str(item["query"])
+        if not query.strip():
+            return [], ["missing_audio_query"]
+        try:
+            return search_audio(
+                query,
+                output,
+                kind=item["kind"],
+                limit=int(item["limit"]),
+                local_audio_dir=item["local_audio_dir"],
+                prefer_local=bool(item["prefer_local"]),
+                allow_attribution=bool(item["allow_attribution"]),
+                providers=item["providers"],
+                transport=transport,
+                allow_vocals=bool(item["allow_vocals"]),
+                use_cache=bool(item["use_cache"]),
+                min_duration_sec=item["min_duration_sec"],
+                max_duration_sec=item["max_duration_sec"],
+                shared_cache_dir=shared_cache_dir,
+                source_mode=source_mode,
+                approved_dir=approved_dir,
+                persist_catalog=False,
+                client=shared_client,
+            )
+        except ValueError as exc:
+            return [], [str(exc)]
+
+    workers = max(1, min(int(max_workers), len(parsed)))
+    results_models: list[tuple[list[AudioCandidate], list[str]]] = [
+        ([], []) for _ in parsed
+    ]
+    client_ctx = (
+        nullcontext(client)
+        if client is not None
+        else _build_client(transport)
+    )
+    with client_ctx as shared_client:
+        if workers <= 1:
+            for index, item in enumerate(parsed):
+                results_models[index] = _run_one(item, shared_client)
+        else:
+            with ThreadPoolExecutor(max_workers=workers) as executor:
+                futures = {
+                    executor.submit(
+                        _run_one, item, shared_client
+                    ): index
+                    for index, item in enumerate(parsed)
+                }
+                for future, index in futures.items():
+                    results_models[index] = future.result()
+    all_candidates: list[AudioCandidate] = []
+    for items, _warnings in results_models:
+        all_candidates.extend(items)
+    if all_candidates:
+        _persist_audio_catalog(output, all_candidates)
+    results_by_query: list[dict[str, Any]] = []
+    all_warnings: list[str] = []
+    for item, (items, item_warnings) in zip(
+        parsed, results_models, strict=True
+    ):
+        results_by_query.append(
+            {
+                "query": item["query"],
+                "kind": item["kind"],
+                "items": items,
+                "candidates": items,
+                "warnings": item_warnings,
+            }
+        )
+        all_warnings.extend(item_warnings)
+    return results_by_query, all_warnings
+

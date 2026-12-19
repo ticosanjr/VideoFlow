@@ -1,0 +1,32 @@
+{
+  "$schema": "https://repomix.com/schema/repomix-config.json",
+  "input": {
+    "maxFileSize": 1048576
+  },
+  "output": {
+    "filePath": "releases/repomix-vf-studio-v3.7.0-src-core-cut.md",
+    "style": "markdown",
+    "compress": false,
+    "headerText": "# vf-studio — repomix src core+cut (codigo-fonte completo, sem testes)"
+  },
+  "include": [
+    "vf-core/src/**/*.py",
+    "vf-cut/src/**/*.py",
+    "tools/*.py",
+    "mcp_registry.json",
+    "vf-cut/AGENTS.md"
+  ],
+  "ignore": {
+    "useDefaultPatterns": true,
+    "useGitignore": true,
+    "customPatterns": [
+      "**/tests/**",
+      "releases/**",
+      "TesteRapido/**",
+      ".venv/**"
+    ]
+  },
+  "security": {
+    "enableSecurityCheck": true
+  }
+}
