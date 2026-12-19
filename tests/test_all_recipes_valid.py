@@ -1,0 +1,111 @@
+"""Phase 2 tests: canonical recipes carry valid structured RecipeSpec blocks."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from vf_core import RecipeSpec, load_recipe_spec
+
+ROOT = Path(__file__).resolve().parents[1]
+RECIPES_DIR = ROOT / "recipes"
+
+
+def _load_recipes() -> dict[str, RecipeSpec]:
+    paths = sorted(RECIPES_DIR.glob("*.md"))
+    assert paths, "recipes/ must contain Markdown recipes"
+    loaded: dict[str, RecipeSpec] = {}
+    for path in paths:
+        text = path.read_text(encoding="utf-8")
+        assert text.startswith("<!-- recipe_spec:json"), path.name
+        loaded[path.name] = load_recipe_spec(path)
+    return loaded
+
+
+def test_all_recipes_parse_with_unique_slugs_and_editorial_body() -> None:
+    recipes = _load_recipes()
+    assert len(recipes) == 14
+    slugs = [spec.slug for spec in recipes.values()]
+    assert len(slugs) == len(set(slugs))
+    for filename, spec in recipes.items():
+        assert spec.schema_version == 1
+        assert spec.slug == Path(filename).stem
+        assert spec.editorial_instructions_md.strip(), filename
+        body_lines = spec.editorial_instructions_md.splitlines()
+        assert len(body_lines) <= 60, filename
+        assert len(spec.allowed_camera_fx) == len(set(spec.allowed_camera_fx))
+        if not spec.mograph_enabled:
+            assert spec.allowed_mograph_templates == []
+        if not spec.camera_fx_enabled:
+            assert spec.allowed_camera_fx == []
+        if not spec.broll_enabled:
+            assert spec.broll_coverage_target == (0.0, 0.0)
+
+
+def test_short_recipes_use_portrait_aggressive_and_short_formats() -> None:
+    recipes = _load_recipes()
+    short_files = [
+        name
+        for name in recipes
+        if name.startswith("short") or name == "shorts.md"
+    ]
+    assert short_files
+    for filename in short_files:
+        spec = recipes[filename]
+        assert spec.aspect_preset == "portrait_9_16", filename
+        assert spec.decup_profile == "aggressive", filename
+        assert spec.broll_duration_sec == (1.5, 4.0), filename
+        assert spec.mograph_duration_sec == (1.8, 3.5), filename
+
+
+def test_recipe_style_invariants_match_plan() -> None:
+    recipes = _load_recipes()
+
+    for filename in ("paula_simples.md", "aula_limpa.md"):
+        spec = recipes[filename]
+        assert spec.broll_enabled is False, filename
+        assert spec.camera_fx_enabled is True, filename
+        assert {"zoom_in", "zoom_out", "punch_in"} <= set(spec.allowed_camera_fx)
+        assert spec.captions_mode == "smart", filename
+
+    for filename in ("paula_full.md", "youtube.md"):
+        spec = recipes[filename]
+        assert spec.broll_enabled is True, filename
+        assert spec.mograph_enabled is True, filename
+        assert spec.allow_site_3d is True, filename
+        assert spec.sfx_enabled is True, filename
+        assert spec.music_enabled is True, filename
+        assert spec.aspect_preset == "landscape_16_9", filename
+        assert spec.decup_profile == "conservative", filename
+
+    for filename in ("dark_channel.md", "short_dark.md"):
+        spec = recipes[filename]
+        assert spec.hide_v1 is True, filename
+        assert spec.broll_coverage_target == (0.90, 1.0), filename
+        assert spec.allow_pip_narrator is False, filename
+
+    completo = recipes["teste_completo.md"]
+    assert completo.broll_enabled is True
+    assert completo.mograph_enabled is True
+    assert completo.allow_site_3d is True
+    assert completo.sfx_enabled is True
+    assert completo.music_enabled is True
+    assert completo.allow_pip_narrator is True
+    assert completo.captions_mode != "off"
+    assert set(completo.allowed_camera_fx) == {
+        "zoom_in",
+        "zoom_out",
+        "pan_left",
+        "pan_right",
+        "punch_in",
+        "drift_pan",
+        "drop_in",
+        "drop_out",
+    }
+
+    decupar = recipes["decupar.md"]
+    assert decupar.broll_enabled is False
+    assert decupar.mograph_enabled is False
+    assert decupar.camera_fx_enabled is False
+    assert decupar.sfx_enabled is False
+    assert decupar.music_enabled is False
+    assert decupar.captions_mode == "off"

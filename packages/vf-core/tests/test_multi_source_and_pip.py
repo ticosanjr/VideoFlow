@@ -1,0 +1,362 @@
+"""Phase 6 tests: multi-source timeline, narrator swap and narrator PiP."""
+
+from __future__ import annotations
+
+import wave
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+import pytest
+
+from vf_core.contracts import (
+    AssetEntry,
+    JobState,
+    MediaInputSpec,
+    StageManifest,
+    safe_area_for,
+    write_json_atomic,
+)
+from vf_core.envelope import compile_envelope_kdenlive
+from vf_core.ffmpeg import find_ffmpeg, run_ffmpeg_safe
+from vf_core.kdenlive import (
+    KdenliveCropSpec,
+    KdenliveProfile,
+    KdenliveTransformKeyframe,
+    validate_kdenlive_file,
+)
+from vf_core.multi_source import (
+    build_multi_source_timeline,
+    build_narrator_pip_entry,
+    build_narrator_pip_track,
+)
+
+
+def _make_video(
+    path: Path,
+    *,
+    size: str = "1280x720",
+    seconds: float = 2.0,
+    audio: bool = True,
+) -> Path:
+    ffmpeg = find_ffmpeg()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    command = [
+        ffmpeg,
+        "-y",
+        "-f",
+        "lavfi",
+        "-i",
+        f"testsrc2=size={size}:rate=30:duration={seconds}",
+    ]
+    if audio:
+        command += [
+            "-f",
+            "lavfi",
+            "-i",
+            f"sine=frequency=440:sample_rate=48000:duration={seconds}",
+            "-shortest",
+        ]
+    command += [
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-pix_fmt",
+        "yuv420p",
+    ]
+    if audio:
+        command += ["-c:a", "aac", "-b:a", "96k", "-ar", "48000", "-ac", "2"]
+    command.append(str(path))
+    run_ffmpeg_safe(command, timeout=120.0, stage="phase6_test_video")
+    return path
+
+
+def _make_wav(path: Path, *, seconds: float = 2.0) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    sample_rate = 48000
+    frames = int(seconds * sample_rate)
+    with wave.open(str(path), "wb") as handle:
+        handle.setnchannels(1)
+        handle.setsampwidth(2)
+        handle.setframerate(sample_rate)
+        handle.writeframes(b"\x10\x00" * frames)
+    return path
+
+
+def _profile(width: int = 1280, height: int = 720) -> KdenliveProfile:
+    return KdenliveProfile(
+        width=width,
+        height=height,
+        fps_num=30,
+        fps_den=1,
+    )
+
+
+def _playlist_for_resource(root: ET.Element, needle: str) -> str:
+    producers = {element.get("id") or "": element for element in root if element.get("id")}
+    for playlist in root.findall("playlist"):
+        playlist_id = playlist.get("id") or ""
+        if playlist_id == "main_bin":
+            continue
+        for entry in playlist.findall("entry"):
+            producer = producers.get(entry.get("producer") or "")
+            if producer is None:
+                continue
+            prop = producer.find("property[@name='resource']")
+            if prop is not None and needle in (prop.text or ""):
+                return playlist_id
+    raise AssertionError(f"resource not found: {needle}")
+
+
+def _playlist_index(playlist_id: str) -> int:
+    return int(playlist_id.removeprefix("playlist"))
+
+
+def test_single_video_multi_source_timeline(tmp_path: Path) -> None:
+    video = _make_video(tmp_path / "a_roll.mp4", seconds=2.0)
+    timeline = build_multi_source_timeline(
+        [MediaInputSpec(path=str(video), role="a_roll")],
+        _profile(),
+    )
+    assert timeline.multi_source is True
+    assert timeline.multi_source_mode == "single_video"
+    assert timeline.safe_area == safe_area_for("landscape_16_9")
+    assert timeline.aspect_preset == "landscape_16_9"
+    assert timeline.input_roles == ["a_roll"]
+    tracks = {track.name: track for track in timeline.tracks}
+    assert set(tracks) == {"A1", "V1"}
+    assert tracks["A1"].clips
+    assert tracks["V1"].clips
+    assert tracks["A1"].clips[0].av_group_key == tracks["V1"].clips[0].av_group_key
+    assert [asset.path for asset in timeline.assets] == [str(video.resolve())]
+    assert 1.8 <= timeline.edited_duration_sec <= 2.1
+
+
+def test_multi_source_narrator_swap_and_auxiliary_tracks(tmp_path: Path) -> None:
+    a_roll = _make_video(tmp_path / "a_roll.mp4", seconds=2.0)
+    b_roll = _make_video(tmp_path / "b_roll.mp4", seconds=1.5)
+    screen = _make_video(tmp_path / "screen.mp4", seconds=2.0)
+    narrator = _make_wav(tmp_path / "narrator.wav", seconds=2.0)
+    inputs = [
+        MediaInputSpec(path=str(a_roll), role="a_roll", label="host"),
+        MediaInputSpec(
+            path=str(b_roll),
+            role="b_roll_source",
+            start_sec=0.2,
+            end_sec=1.4,
+            label="broll",
+        ),
+        MediaInputSpec(path=str(screen), role="screen", label="screen"),
+        MediaInputSpec(path=str(narrator), role="audio_narrator"),
+    ]
+    timeline = build_multi_source_timeline(inputs, _profile())
+    assert timeline.multi_source_mode == "multi_source_single_project"
+    assert timeline.input_roles == ["a_roll", "b_roll_source", "screen", "audio_narrator"]
+    tracks = {track.name: track for track in timeline.tracks}
+    assert {"A1", "V1", "V2", "V3"}.issubset(tracks)
+    assets = {asset.asset_id: asset for asset in timeline.assets}
+    a1_clip = tracks["A1"].clips[0]
+    assert assets[a1_clip.asset_id].path == str(narrator.resolve())
+    v1_clip = tracks["V1"].clips[0]
+    assert assets[v1_clip.asset_id].path == str(a_roll.resolve())
+    # The screen input lands on V2 and b_roll_source on the next deterministic track.
+    v2_asset = assets[tracks["V2"].clips[0].asset_id]
+    assert v2_asset.path == str(screen.resolve())
+    v3_clip = tracks["V3"].clips[0]
+    v3_asset = assets[v3_clip.asset_id]
+    assert v3_asset.path == str(b_roll.resolve())
+    # b_roll_source is sliced to its MediaInputSpec window without re-encoding.
+    assert v3_clip.source_in_frame == 6
+    assert v3_clip.duration_frames == 36
+
+
+def test_multi_source_missing_primary_audio_fails_closed(tmp_path: Path) -> None:
+    silent = _make_video(tmp_path / "silent.mp4", seconds=1.5, audio=False)
+    with pytest.raises(ValueError, match="missing_primary_audio_source"):
+        build_multi_source_timeline(
+            [MediaInputSpec(path=str(silent), role="a_roll")],
+            _profile(),
+        )
+    other = _make_video(tmp_path / "other.mp4", seconds=1.0)
+    with pytest.raises(ValueError, match="missing_primary_audio_source"):
+        build_multi_source_timeline(
+            [
+                MediaInputSpec(path=str(other), role="b_roll_source"),
+                MediaInputSpec(path=str(other), role="screen"),
+            ],
+            _profile(),
+        )
+
+
+def test_narrator_pip_entry_and_track(tmp_path: Path) -> None:
+    source = _make_video(tmp_path / "presenter.mp4", size="1280x720", seconds=2.0)
+    profile = _profile(1080, 1920)
+    entry = build_narrator_pip_entry(
+        source,
+        0.5,
+        1.5,
+        (0.42, 0.38, 0.20, 0.28),
+        "top_right",
+        profile,
+    )
+    assert entry.stage == "broll"
+    assert entry.z_hint == 15
+    assert entry.start_sec == pytest.approx(0.5)
+    assert entry.end_sec == pytest.approx(1.5)
+    assert entry.meta["narrator_pip"] is True
+    assert entry.meta["pip_corner"] == "top_right"
+    assert entry.meta["allow_broll_overlap"] is True
+    crop = KdenliveCropSpec.model_validate(entry.meta["crop"])
+    assert crop.left + crop.right < 1280
+    assert crop.top + crop.bottom < 720
+    keyframes = [
+        KdenliveTransformKeyframe.model_validate(item) for item in entry.meta["transform_keyframes"]
+    ]
+    rect = keyframes[0]
+    safe = safe_area_for("portrait_9_16")
+    assert rect.x >= safe.left_px
+    assert rect.y >= safe.top_px
+    assert rect.x + rect.width <= 1080 - safe.right_px
+    assert rect.y + rect.height <= 1920 - safe.bottom_px
+    assert rect.width < 1080 and rect.height < 1920
+
+    track = build_narrator_pip_track(
+        source,
+        0.5,
+        1.5,
+        (0.42, 0.38, 0.20, 0.28),
+        "top_right",
+        profile,
+    )
+    assert track.name == "V3"
+    assert track.kind == "video"
+    assert track.clips
+    assert track.clips[0].timeline_in_frame == 15
+    assert track.clips[0].crop is not None
+    assert track.clips[0].transform_keyframes
+
+
+def test_compile_multi_source_envelope_canonical_tracks_and_safe_area(
+    tmp_path: Path,
+) -> None:
+    a_roll = _make_video(tmp_path / "a_roll.mp4", size="1080x1920", seconds=2.0)
+    picture = _make_video(tmp_path / "picture.mp4", seconds=1.0)
+    manifest_dir = tmp_path / "manifests"
+    manifest_dir.mkdir()
+    pip_entry = build_narrator_pip_entry(
+        a_roll,
+        0.4,
+        1.4,
+        {"cx": 0.5, "cy": 0.35, "bw": 0.22, "bh": 0.30},
+        "bottom_right",
+        _profile(1080, 1920),
+    )
+    broll_manifest = StageManifest(
+        stage="broll",
+        base_video=str(a_roll),
+        assets=[
+            AssetEntry(
+                asset_id="broll_pic",
+                stage="broll",
+                kind="video",
+                path=str(picture),
+                start_sec=0.4,
+                end_sec=1.4,
+                duration_sec=1.0,
+                z_hint=10,
+            ),
+            pip_entry,
+        ],
+        created_at_utc="2026-12-19T00:00:00Z",
+    )
+    broll_path = manifest_dir / "broll.json"
+    write_json_atomic(broll_path, broll_manifest)
+    motion_asset = tmp_path / "motion.webm"
+    motion_asset.write_bytes(b"motion")
+    motion_manifest = StageManifest(
+        stage="motion",
+        base_video=str(a_roll),
+        assets=[
+            AssetEntry(
+                asset_id="motion_card",
+                stage="motion",
+                kind="video",
+                path=str(motion_asset),
+                start_sec=0.2,
+                end_sec=1.2,
+                duration_sec=1.0,
+                z_hint=20,
+                meta={"template": "news_card"},
+            )
+        ],
+        created_at_utc="2026-12-19T00:00:00Z",
+    )
+    motion_path = manifest_dir / "motion.json"
+    write_json_atomic(motion_path, motion_manifest)
+    sfx_file = tmp_path / "sfx.wav"
+    music_file = tmp_path / "music.wav"
+    sfx_file.write_bytes(b"sfx")
+    music_file.write_bytes(b"music")
+    audio_manifest = StageManifest(
+        stage="audio",
+        base_video=str(a_roll),
+        assets=[
+            AssetEntry(
+                asset_id="music_bed",
+                stage="audio",
+                kind="music",
+                path=str(music_file),
+                start_sec=0.0,
+                end_sec=1.0,
+                duration_sec=1.0,
+                meta={"asset_duration_frames": 60},
+            ),
+            AssetEntry(
+                asset_id="sfx_hit",
+                stage="audio",
+                kind="sfx",
+                path=str(sfx_file),
+                start_sec=0.5,
+                end_sec=1.0,
+                duration_sec=0.5,
+                meta={"asset_duration_frames": 30},
+            ),
+        ],
+        created_at_utc="2026-12-19T00:00:00Z",
+    )
+    audio_path = manifest_dir / "audio.json"
+    write_json_atomic(audio_path, audio_manifest)
+    job = JobState(
+        job_id="multi-source-job",
+        project_dir=str(tmp_path),
+        source_video=str(a_roll),
+        aspect_preset="portrait_9_16",
+        inputs=[MediaInputSpec(path=str(a_roll), role="a_roll")],
+        manifests={
+            "broll": str(broll_path),
+            "motion": str(motion_path),
+            "audio": str(audio_path),
+        },
+        completed_stages=["cut", "broll", "motion", "audio"],
+    )
+    job_path = tmp_path / "job_state.json"
+    write_json_atomic(job_path, job)
+    output = tmp_path / "multi.kdenlive"
+    compile_envelope_kdenlive(job_path, output)
+    report = validate_kdenlive_file(output)
+    assert report["ok"] is True
+    root = ET.parse(output).getroot()
+    # Canonical audio order: A1 (voice), A2 (SFX), A3 (music).
+    sfx_playlist = _playlist_for_resource(root, "sfx.wav")
+    music_playlist = _playlist_for_resource(root, "music.wav")
+    assert _playlist_index(sfx_playlist) < _playlist_index(music_playlist)
+    # Canonical video order: V2 b-roll < V3 PiP < V4 MoGraph.
+    broll_playlist = _playlist_for_resource(root, "picture.mp4")
+    pip_playlist = _playlist_for_resource(root, "a_roll.mp4")
+    motion_playlist = _playlist_for_resource(root, "motion.webm")
+    assert _playlist_index(broll_playlist) < _playlist_index(motion_playlist)
+    # Safe area is preserved as a deterministic guide comment.
+    guides_prop = root.find(".//property[@name='kdenlive:sequenceproperties.guides']")
+    assert guides_prop is not None
+    assert "safe_area portrait_9_16" in (guides_prop.text or "")
+    assert pip_playlist

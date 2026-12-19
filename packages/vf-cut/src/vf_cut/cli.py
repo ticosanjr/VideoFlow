@@ -1,0 +1,714 @@
+"""Thin command-line entrypoint for vf-cut."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import time
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Any
+
+from pydantic import ValidationError
+from vf_core.contracts import (
+    DecupEngine,
+    EditedTranscript,
+    JobState,
+    MediaInputSpec,
+    read_json_model,
+    write_json_atomic,
+)
+from vf_core.decup_protocol import (
+    DECUP_PROFILE_PRESETS,
+    DecupRequest,
+    DecupResult,
+)
+from vf_core.env import configure_clean_cli
+from vf_core.kdenlive import validate_kdenlive_file
+
+# Suppress third-party import-time warnings (FastMCP/authlib below)
+# before they can reach stderr; main() re-applies the same setup.
+configure_clean_cli()
+
+from . import __version__  # noqa: E402
+from .mcp_server import (  # noqa: E402
+    ExportTarget,
+    _analyze_impl,
+    _bridge_export_artifacts,
+    _export_impl,
+    _health_impl,
+    _load_plan,
+    _locate_phrase_impl,
+    _plan_impl,
+    _reuse_or_status_impl,
+    _transcript_impl,
+)
+
+_ENGINE: DecupEngine = "vf_cut"
+
+
+def _json(value: object) -> str:
+    return json.dumps(value, ensure_ascii=False, indent=2)
+
+
+def _parse_json(value: str, label: str) -> Any:
+    text = value
+    if value.startswith("@"):
+        path = Path(value[1:])
+        try:
+            text = path.read_text(encoding="utf-8-sig")
+        except FileNotFoundError as exc:
+            raise FileNotFoundError(
+                f"file_not_found: {path}"
+            ) from exc
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"{label} must be valid JSON: {exc}") from exc
+
+
+def _parse_json_items(value: str, label: str) -> list[Any]:
+    parsed = _parse_json(value, label)
+    if isinstance(parsed, list):
+        return parsed
+    return [parsed]
+
+
+def _parse_output_names(values: list[str]) -> dict[str, str]:
+    names: dict[str, str] = {}
+    for value in values:
+        target, separator, name = value.partition("=")
+        if not separator or not target or not name:
+            raise ValueError("--output-name must use TARGET=NAME")
+        names[target] = name
+    return names
+
+
+def _failed_protocol_result(error_code: str) -> DecupResult:
+    return DecupResult(
+        ok=False,
+        engine=_ENGINE,
+        status="failed",
+        job_state_path="",
+        base_timeline_path="",
+        edited_transcript_path="",
+        aligned_words_path="",
+        audio_envelope_path="",
+        kdenlive_path="",
+        metrics={},
+        error_code=error_code,
+    )
+
+
+def _as_int(value: object) -> int:
+    if isinstance(value, bool):
+        return int(value)
+    if isinstance(value, (int, float)):
+        return int(value)
+    return 0
+
+
+def _as_float(value: object) -> float:
+    if isinstance(value, bool):
+        return float(value)
+    if isinstance(value, (int, float)):
+        return float(value)
+    return 0.0
+
+
+def _aligned_words_path(work: Path) -> str:
+    candidate = work / "aligned_words.json"
+    return str(candidate.resolve()) if candidate.is_file() else ""
+
+
+def _kdenlive_path_from_source(source: Mapping[str, object]) -> str:
+    direct = str(source.get("kdenlive_final_path") or "")
+    if direct:
+        return direct
+    outputs = source.get("outputs")
+    if isinstance(outputs, list):
+        for item in outputs:
+            if not isinstance(item, dict) or item.get("target") != "kdenlive":
+                continue
+            path = str(item.get("final_path") or item.get("path") or "")
+            if path:
+                return path
+    return ""
+
+
+def _paths_from_source(source: Mapping[str, object], work: Path) -> dict[str, str]:
+    edited = str(source.get("edited_transcript_path") or "")
+    if not edited:
+        candidate = work / "edited_transcript.json"
+        if candidate.is_file():
+            edited = str(candidate.resolve())
+    return {
+        "job_state_path": str(source.get("job_state_path") or ""),
+        "base_timeline_path": str(source.get("base_timeline_path") or ""),
+        "edited_transcript_path": edited,
+        "aligned_words_path": _aligned_words_path(work),
+        "audio_envelope_path": str(source.get("audio_envelope_path") or ""),
+        "kdenlive_path": _kdenlive_path_from_source(source),
+    }
+
+
+def _review_bridge(work: Path, output_arg: str) -> dict[str, object]:
+    output = Path(output_arg).expanduser().resolve() if output_arg.strip() else work / "exports"
+    try:
+        plan = _load_plan(work)
+        return _bridge_export_artifacts(work, output, plan, [])
+    except (OSError, ValueError):
+        return {}
+
+
+def _fallback_review_job_state(work: Path, request: DecupRequest) -> str:
+    output = (
+        Path(request.output_dir).expanduser().resolve()
+        if request.output_dir.strip()
+        else work / "exports"
+    )
+    output.mkdir(parents=True, exist_ok=True)
+    video_abs = str(Path(request.video_path).expanduser().resolve())
+    edited = work / "edited_transcript.json"
+    aligned = work / "aligned_words.json"
+    job = JobState(
+        job_id=work.name or "job",
+        project_dir=str(output),
+        source_video=video_abs,
+        edited_transcript_path=str(edited.resolve()) if edited.is_file() else "",
+        cut_aligned_words_path=str(aligned.resolve()) if aligned.is_file() else "",
+        decup_engine=_ENGINE,
+        aspect_preset=request.aspect_preset,
+        inputs=[MediaInputSpec(path=video_abs, role="a_roll")],
+    )
+    job_path = work / "job_state.json"
+    write_json_atomic(job_path, job)
+    return str(job_path.resolve())
+
+
+def _annotate_job_state(
+    job_state_path: str,
+    work: Path,
+    request: DecupRequest,
+) -> None:
+    if not job_state_path:
+        return
+    target = Path(job_state_path)
+    if not target.is_file():
+        return
+    job = read_json_model(target, JobState)
+    video_abs = str(Path(request.video_path).expanduser().resolve())
+    inputs = job.inputs or [MediaInputSpec(path=video_abs, role="a_roll")]
+    updated = job.model_copy(
+        update={
+            "decup_engine": _ENGINE,
+            "aspect_preset": request.aspect_preset,
+            "inputs": inputs,
+        }
+    )
+    write_json_atomic(target, updated)
+    work_job = work / "job_state.json"
+    if work_job.is_file() and work_job.resolve() != target.resolve():
+        write_json_atomic(work_job, updated)
+
+
+def _kdenlive_valid(path: str) -> int:
+    if not path:
+        return 0
+    target = Path(path)
+    if not target.is_file():
+        return 0
+    try:
+        payload = validate_kdenlive_file(target)
+    except (OSError, ValueError):
+        return 0
+    return 1 if payload.get("ok") is True else 0
+
+
+def _build_protocol_metrics(
+    plan_payload: Mapping[str, object],
+    edited_transcript_path: str,
+    kdenlive_path: str,
+    elapsed_sec: float,
+) -> dict[str, float | int]:
+    kept_words = 0
+    if edited_transcript_path:
+        try:
+            text = Path(edited_transcript_path).read_text(encoding="utf-8-sig")
+            transcript = EditedTranscript.model_validate_json(text)
+            kept_words = sum(len(sentence.words) for sentence in transcript.sentences)
+        except (OSError, ValidationError, ValueError):
+            kept_words = 0
+    return {
+        "edited_duration_sec": round(
+            _as_float(plan_payload.get("edited_duration_sec")), 6
+        ),
+        "segment_count": _as_int(plan_payload.get("segment_count")),
+        "kept_word_count": kept_words,
+        "kdenlive_valid": _kdenlive_valid(kdenlive_path),
+        "elapsed_sec": round(elapsed_sec, 3),
+    }
+
+
+def _export_error_code(export: Mapping[str, object]) -> str:
+    direct = export.get("error_code")
+    if isinstance(direct, str) and direct:
+        return direct
+    outputs = export.get("outputs")
+    if isinstance(outputs, list):
+        for item in outputs:
+            if not isinstance(item, dict) or item.get("ok") is True:
+                continue
+            code = item.get("error_code")
+            if isinstance(code, str) and code:
+                return code
+    return "export_failed"
+
+
+def _run_protocol(request: DecupRequest) -> DecupResult:
+    video = Path(request.video_path).expanduser()
+    if not video.is_file():
+        return _failed_protocol_result("file_not_found")
+    started = time.perf_counter()
+    preset = DECUP_PROFILE_PRESETS[request.profile]
+    analyze = _analyze_impl(
+        str(video),
+        request.work_dir,
+        glossary=list(request.glossary),
+    )
+    if analyze.get("ok") is not True:
+        return _failed_protocol_result(
+            str(analyze.get("error_code") or "analysis_failed")
+        )
+    work = Path(str(analyze.get("work_dir") or request.work_dir)).resolve()
+    plan = _plan_impl(
+        work_dir=str(work),
+        aggressiveness=preset["aggressiveness"],
+        cut_mode=preset["cut_mode"],
+        cut_offset_ms=120,
+        handle_check=True,
+        max_pause_ms=None,
+        min_silence_ms=None,
+        pad_before_ms=None,
+        pad_after_ms=None,
+        auto_drop_hallucinations=True,
+        auto_drop_retakes=False,
+        dry_run=False,
+        require_full_read=False,
+        auto_apply_safe_actions=request.auto_approve_clean,
+        verify_audio=True,
+    )
+    if plan.get("ok") is not True:
+        return _failed_protocol_result(
+            str(plan.get("error_code") or "planner_error")
+        )
+    can_export = (
+        plan.get("export_blocked") is False
+        and plan.get("verify_passed") is True
+    )
+    if not can_export:
+        paths = _paths_from_source(_review_bridge(work, request.output_dir), work)
+        if not paths["job_state_path"]:
+            paths["job_state_path"] = _fallback_review_job_state(work, request)
+        _annotate_job_state(paths["job_state_path"], work, request)
+        metrics = _build_protocol_metrics(
+            plan,
+            paths["edited_transcript_path"],
+            "",
+            time.perf_counter() - started,
+        )
+        return DecupResult(
+            ok=True,
+            engine=_ENGINE,
+            status="needs_review",
+            **paths,
+            metrics=metrics,
+            error_code="",
+        )
+    export = _export_impl(
+        str(work),
+        request.output_dir,
+        list(request.targets),
+        False,
+        require_verify=True,
+    )
+    paths = _paths_from_source(export, work)
+    if paths["job_state_path"]:
+        _annotate_job_state(paths["job_state_path"], work, request)
+    metrics = _build_protocol_metrics(
+        plan,
+        paths["edited_transcript_path"],
+        paths["kdenlive_path"],
+        time.perf_counter() - started,
+    )
+    if export.get("ok") is not True:
+        return DecupResult(
+            ok=False,
+            engine=_ENGINE,
+            status="failed",
+            **paths,
+            metrics=metrics,
+            error_code=_export_error_code(export),
+        )
+    return DecupResult(
+        ok=True,
+        engine=_ENGINE,
+        status="completed",
+        **paths,
+        metrics=metrics,
+        error_code="",
+    )
+
+
+def _protocol_run_cli(request_path: str) -> tuple[dict[str, Any], int]:
+    try:
+        text = Path(request_path).read_text(encoding="utf-8-sig")
+    except OSError as exc:
+        print(f"{type(exc).__name__}: {exc}", file=sys.stderr)
+        return _failed_protocol_result("request_not_found").model_dump(mode="json"), 1
+    try:
+        request = DecupRequest.model_validate_json(text)
+    except ValidationError as exc:
+        print(f"ValidationError: {exc}", file=sys.stderr)
+        return _failed_protocol_result("invalid_request").model_dump(mode="json"), 1
+    if request.engine != _ENGINE:
+        return _failed_protocol_result("engine_mismatch").model_dump(mode="json"), 1
+    try:
+        result = _run_protocol(request)
+    except FileNotFoundError as exc:
+        print(f"FileNotFoundError: {exc}", file=sys.stderr)
+        return _failed_protocol_result("file_not_found").model_dump(mode="json"), 1
+    except Exception as exc:  # noqa: BLE001 - structured CLI failure
+        print(f"{type(exc).__name__}: {exc}", file=sys.stderr)
+        return _failed_protocol_result("cli_error").model_dump(mode="json"), 1
+    return result.model_dump(mode="json"), 0 if result.ok else 1
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="vf-cut")
+    parser.add_argument("--version", action="version", version=__version__)
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    health = subparsers.add_parser("health")
+    health.add_argument("--work-dir", default="")
+    health.add_argument(
+        "--probe-aligner",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+    )
+
+    transcript = subparsers.add_parser("transcript")
+    transcript.add_argument("work_dir")
+    transcript.add_argument("--offset", type=int, default=0)
+    transcript.add_argument("--limit", type=int, default=40)
+    transcript.add_argument("--include-words", action="store_true")
+    transcript.add_argument("--overlap", type=int, default=None)
+
+    analyze = subparsers.add_parser("analyze")
+    analyze.add_argument("video_path")
+    analyze.add_argument("work_dir")
+    analyze.add_argument("--language", default="pt")
+    analyze.add_argument("--model-size", default="large-v3")
+    analyze.add_argument("--force", action="store_true")
+    analyze.add_argument("--initial-prompt", default="")
+    analyze.add_argument("--glossary", action="append", default=[])
+    analyze.add_argument("--channel-profile", default="")
+    analyze.add_argument("--topic", default="")
+    analyze.add_argument(
+        "--asr-backend",
+        choices=["faster_whisper", "crisper_whisper"],
+        default="faster_whisper",
+    )
+    analyze.add_argument("--min-silence-ms", type=int, default=220)
+    analyze.add_argument("--silence-threshold-db", type=float, default=None)
+    analyze.add_argument("--sample-only", action="store_true")
+
+    plan = subparsers.add_parser("plan")
+    plan.add_argument("work_dir")
+    plan.add_argument(
+        "--discard-range",
+        action="append",
+        default=[],
+        help="JSON object with start_sec/end_sec or samples.",
+    )
+    plan.add_argument(
+        "--aggressiveness",
+        choices=["relaxed", "balanced", "tight"],
+        default="tight",
+    )
+    plan.add_argument(
+        "--cut-mode",
+        choices=["hard", "j_cut", "l_cut"],
+        default="hard",
+    )
+    plan.add_argument("--cut-offset-ms", type=int, default=120)
+    plan.add_argument("--no-handle-check", action="store_true")
+    plan.add_argument("--max-pause-ms", type=int)
+    plan.add_argument("--min-silence-ms", type=int)
+    plan.add_argument("--pad-before-ms", type=int)
+    plan.add_argument("--pad-after-ms", type=int)
+    plan.add_argument("--no-auto-drop-hallucinations", action="store_true")
+    plan.add_argument("--auto-drop-retakes", action="store_true")
+    plan.add_argument("--discard-clip-id", action="append", type=int, default=[])
+    plan.add_argument("--confirm-keep-clip-id", action="append", type=int, default=[])
+    plan.add_argument(
+        "--update-mode",
+        choices=["replace", "merge"],
+        default="replace",
+    )
+    plan.add_argument("--add-discard-clip-id", action="append", type=int, default=[])
+    plan.add_argument("--remove-discard-clip-id", action="append", type=int, default=[])
+    plan.add_argument("--add-confirm-keep-clip-id", action="append", type=int, default=[])
+    plan.add_argument("--confirm-drop-clip-id", action="append", type=int, default=[])
+    plan.add_argument("--add-confirm-drop-clip-id", action="append", type=int, default=[])
+    plan.add_argument("--confirm-verify-clip-id", action="append", type=int, default=[])
+    plan.add_argument("--add-confirm-verify-clip-id", action="append", type=int, default=[])
+    plan.add_argument("--no-inspect-long-gaps", action="store_true")
+    plan.add_argument("--verify-audio", action="store_true")
+    plan.add_argument("--auto-apply-safe-actions", action="store_true")
+    plan.add_argument("--force-verify", action="store_true")
+    plan.add_argument("--dry-run", action="store_true")
+    plan.add_argument(
+        "--trim-clips",
+        action="append",
+        default=[],
+        help="ClipTrim JSON object/list or @caminho.json (PT-BR safe).",
+    )
+    plan.add_argument(
+        "--add-trim-clips",
+        action="append",
+        default=[],
+        help="ClipTrim JSON object/list or @caminho.json (PT-BR safe).",
+    )
+    plan.add_argument(
+        "--remove-trim-clip-id",
+        action="append",
+        type=int,
+        default=[],
+    )
+    plan.add_argument(
+        "--discard-ranges",
+        action="append",
+        default=[],
+        help="DiscardRange JSON object/list or @caminho.json.",
+    )
+    plan.add_argument(
+        "--require-full-read",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+    )
+
+    export = subparsers.add_parser("export")
+    export.add_argument("work_dir")
+    export.add_argument("--output-dir", default="")
+    export.add_argument(
+        "--target",
+        action="append",
+        choices=[
+            "kdenlive",
+            "preview",
+            "final",
+        ],
+        default=None,
+    )
+    export.add_argument("--dry-run", action="store_true")
+    export.add_argument("--preview-height", type=int, default=480)
+    export.add_argument("--preview-fps", type=int, default=30)
+    export.add_argument("--preview-preset", default="p1")
+    export.add_argument("--preview-cq", type=int, default=28)
+    export.add_argument("--normalize-preview-audio", action="store_true")
+    export.add_argument("--no-cleanup-temp", action="store_true")
+    export.add_argument("--output-name", action="append", default=[])
+    export.add_argument("--filename-prefix", default="")
+    export.add_argument("--no-auto-suffix", action="store_true")
+    export.add_argument("--cleanup-analysis-wav", action="store_true")
+    export.add_argument("--channel-profile", default="")
+    export.add_argument("--text-corrections", default="")
+    export.add_argument("--intermediate", action="store_true")
+
+    reuse = subparsers.add_parser("reuse-or-status")
+    reuse.add_argument("video_path")
+    reuse.add_argument("--output-dir", default="")
+    reuse.add_argument("--channel-profile", default="")
+    reuse.add_argument(
+        "--aggressiveness",
+        choices=["relaxed", "balanced", "tight", ""],
+        default="",
+    )
+    reuse.add_argument(
+        "--cut-mode",
+        choices=["hard", "j_cut", "l_cut", ""],
+        default="",
+    )
+
+    locate = subparsers.add_parser("locate-phrase")
+    locate.add_argument("work_dir")
+    locate.add_argument("query")
+    locate.add_argument("--near-sec", type=float, default=None)
+    locate.add_argument("--max-matches", type=int, default=5)
+
+    protocol = subparsers.add_parser("protocol-run")
+    protocol.add_argument("--request-json", required=True)
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    configure_clean_cli()
+    args = _build_parser().parse_args(argv)
+    if args.command == "protocol-run":
+        payload, exit_code = _protocol_run_cli(args.request_json)
+        print(_json(payload))
+        return exit_code
+    try:
+        if args.command == "health":
+            payload = _health_impl(
+                args.work_dir,
+                probe_aligner=args.probe_aligner,
+            )
+        elif args.command == "transcript":
+            payload = _transcript_impl(
+                args.work_dir,
+                args.offset,
+                args.limit,
+                include_words=args.include_words,
+                overlap=args.overlap,
+            )
+        elif args.command == "analyze":
+            payload = _analyze_impl(
+                args.video_path,
+                args.work_dir,
+                args.language,
+                args.model_size,
+                args.force,
+                initial_prompt=args.initial_prompt,
+                glossary=args.glossary,
+                topic=args.topic,
+                asr_backend=args.asr_backend,
+                min_silence_ms=args.min_silence_ms,
+                silence_threshold_db=args.silence_threshold_db,
+                sample_only=args.sample_only,
+                channel_profile=args.channel_profile,
+            )
+        elif args.command == "reuse-or-status":
+            payload = _reuse_or_status_impl(
+                args.video_path,
+                args.output_dir,
+                channel_profile=args.channel_profile,
+                aggressiveness=args.aggressiveness,
+                cut_mode=args.cut_mode,
+            )
+        elif args.command == "locate-phrase":
+            payload = _locate_phrase_impl(
+                args.work_dir,
+                args.query,
+                near_sec=args.near_sec,
+                max_matches=args.max_matches,
+            )
+        elif args.command == "plan":
+            payload = _plan_impl(
+                args.work_dir,
+                args.aggressiveness,
+                args.cut_mode,
+                args.cut_offset_ms,
+                not args.no_handle_check,
+                args.max_pause_ms,
+                args.min_silence_ms,
+                args.pad_before_ms,
+                args.pad_after_ms,
+                not args.no_auto_drop_hallucinations,
+                args.auto_drop_retakes,
+                args.dry_run,
+                discard_ranges=[
+                    item
+                    for value in [
+                        *args.discard_range,
+                        *args.discard_ranges,
+                    ]
+                    for item in _parse_json_items(value, "--discard-ranges")
+                ],
+                discard_clip_ids=args.discard_clip_id,
+                confirm_keep_clip_ids=args.confirm_keep_clip_id,
+                update_mode=args.update_mode,
+                add_discard_clip_ids=args.add_discard_clip_id,
+                remove_discard_clip_ids=args.remove_discard_clip_id,
+                add_confirm_keep_clip_ids=args.add_confirm_keep_clip_id,
+                confirm_drop_clip_ids=args.confirm_drop_clip_id,
+                add_confirm_drop_clip_ids=args.add_confirm_drop_clip_id,
+                confirm_verify_clip_ids=args.confirm_verify_clip_id,
+                add_confirm_verify_clip_ids=args.add_confirm_verify_clip_id,
+                inspect_long_gaps=not args.no_inspect_long_gaps,
+                require_full_read=args.require_full_read,
+                trim_clips=(
+                    [
+                        item
+                        for value in args.trim_clips
+                        for item in _parse_json_items(value, "--trim-clips")
+                    ]
+                    if args.trim_clips
+                    else None
+                ),
+                add_trim_clips=[
+                    item
+                    for value in args.add_trim_clips
+                    for item in _parse_json_items(
+                        value, "--add-trim-clips"
+                    )
+                ],
+                remove_trim_clip_ids=args.remove_trim_clip_id,
+                verify_audio=args.verify_audio,
+                auto_apply_safe_actions=args.auto_apply_safe_actions,
+                force_verify=args.force_verify,
+            )
+        else:
+            targets: list[ExportTarget] | None = (
+                list(args.target) if args.target else None
+            )
+            payload = _export_impl(
+                args.work_dir,
+                args.output_dir,
+                targets,
+                args.dry_run,
+                preview_height=args.preview_height,
+                preview_fps=args.preview_fps,
+                preview_preset=args.preview_preset,
+                preview_cq=args.preview_cq,
+                normalize_preview_audio=args.normalize_preview_audio,
+                cleanup_temp=not args.no_cleanup_temp,
+                output_names=_parse_output_names(args.output_name),
+                filename_prefix=args.filename_prefix,
+                auto_suffix_if_locked=not args.no_auto_suffix,
+                cleanup_analysis_wav=args.cleanup_analysis_wav,
+                channel_profile=args.channel_profile,
+                text_corrections=(
+                    json.loads(args.text_corrections)
+                    if args.text_corrections
+                    else None
+                ),
+                intermediate=args.intermediate,
+            )
+    except Exception as exc:
+        if isinstance(exc, FileNotFoundError):
+            error_code = (
+                "source_missing"
+                if args.command == "reuse-or-status"
+                else "file_not_found"
+            )
+        else:
+            error_code = "cli_error"
+        print(
+            _json(
+                {
+                    "ok": False,
+                    "error_code": error_code,
+                    "error": f"{type(exc).__name__}: {exc}",
+                }
+            )
+        )
+        return 1
+    print(_json(payload))
+    return 0 if payload.get("ok") is True else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,61 @@
+{
+  "$schema": "https://repomix.com/schema/repomix-config.json",
+  "input": {
+    "maxFileSize": 1048576
+  },
+  "output": {
+    "filePath": "releases/repomix-videoflow-v0.3.0-src-core-decup.md",
+    "style": "markdown",
+    "compress": false,
+    "headerText": "# VideoFlow Studio — repomix core + decup engines + orchestrator (sem Legado/)",
+    "instructionFilePath": ""
+  },
+  "include": [
+    "packages/vf-core/src/**/*.py",
+    "packages/vf-cut/src/**/*.py",
+    "packages/vf-decup/src/**/*.py",
+    "packages/vf-orchestrator/src/**/*.py",
+    "packages/vf-core/AGENTS.md",
+    "packages/vf-cut/AGENTS.md",
+    "packages/vf-decup/AGENTS.md",
+    "packages/vf-orchestrator/AGENTS.md",
+    "packages/vf-core/README.md",
+    "packages/vf-cut/README.md",
+    "packages/vf-decup/README.md",
+    "packages/vf-orchestrator/README.md",
+    "packages/vf-core/pyproject.toml",
+    "packages/vf-cut/pyproject.toml",
+    "packages/vf-decup/pyproject.toml",
+    "packages/vf-orchestrator/pyproject.toml",
+    "docs/DECUP_ENGINES.md",
+    "ARCHITECTURE.md",
+    "mcp_registry.json",
+    "packages/vf-planner/src/**/*.py",
+    "packages/vf-planner/AGENTS.md"
+  ],
+  "ignore": {
+    "useDefaultPatterns": true,
+    "useGitignore": true,
+    "customPatterns": [
+      "Legado/**",
+      "TesteRapido/**",
+      "releases/**",
+      ".venv/**",
+      ".git/**",
+      "data/**",
+      "**/__pycache__/**",
+      "**/tests/**",
+      "**/.pytest_cache/**",
+      "**/.ruff_cache/**",
+      "**/*.pyc",
+      "repomix-legado.md",
+      "PLANO_*.md",
+      "uv.lock",
+      ".env",
+      "**/.env"
+    ]
+  },
+  "security": {
+    "enableSecurityCheck": true
+  }
+}

@@ -1,0 +1,316 @@
+{
+  "schema_version": 2,
+  "workspace_version": "0.3.0",
+  "packages": [
+    {
+      "name": "vf-core",
+      "path": "packages/vf-core",
+      "extras": [
+        "asr",
+        "vision"
+      ],
+      "health_entry": "vf-core",
+      "health_args": [
+        "health"
+      ]
+    },
+    {
+      "name": "vf-cut",
+      "path": "packages/vf-cut",
+      "extras": [
+        "align"
+      ],
+      "health_entry": "vf-cut",
+      "health_args": [
+        "health"
+      ]
+    },
+    {
+      "name": "vf-decup",
+      "path": "packages/vf-decup",
+      "extras": [
+        "align"
+      ],
+      "health_entry": "vf-decup",
+      "health_args": [
+        "health"
+      ]
+    },
+    {
+      "name": "vf-vault",
+      "path": "packages/vf-vault",
+      "extras": [
+        "ai"
+      ],
+      "health_entry": "vf-vault",
+      "health_args": [
+        "doctor",
+        "--json"
+      ]
+    },
+    {
+      "name": "vf-planner",
+      "path": "packages/vf-planner",
+      "extras": [],
+      "health_entry": "vf-planner",
+      "health_args": [
+        "health"
+      ]
+    },
+    {
+      "name": "vf-mograph",
+      "path": "packages/vf-mograph",
+      "extras": [
+        "matte"
+      ],
+      "health_entry": "vf-mograph",
+      "health_args": [
+        "health"
+      ]
+    },
+    {
+      "name": "vf-broll",
+      "path": "packages/vf-broll",
+      "extras": [],
+      "health_entry": "vf-broll",
+      "health_args": [
+        "health"
+      ]
+    },
+    {
+      "name": "vf-audio",
+      "path": "packages/vf-audio",
+      "extras": [],
+      "health_entry": "vf-audio",
+      "health_args": [
+        "health"
+      ]
+    },
+    {
+      "name": "vf-captions",
+      "path": "packages/vf-captions",
+      "extras": [
+        "asr",
+        "align"
+      ],
+      "health_entry": "vf-captions",
+      "health_args": [
+        "health"
+      ]
+    },
+    {
+      "name": "vf-shorts",
+      "path": "packages/vf-shorts",
+      "extras": [],
+      "health_entry": "vf-shorts",
+      "health_args": [
+        "health"
+      ]
+    },
+    {
+      "name": "vf-orchestrator",
+      "path": "packages/vf-orchestrator",
+      "extras": [],
+      "health_entry": "vf-studio",
+      "health_args": [
+        "health"
+      ]
+    }
+  ],
+  "mcps": [
+    {
+      "name": "vf-cut",
+      "project": "packages/vf-cut",
+      "extras": [
+        "align"
+      ],
+      "entry": "vf-cut-mcp",
+      "guide": "packages/vf-cut/AGENTS.md"
+    },
+    {
+      "name": "vf-decup",
+      "project": "packages/vf-decup",
+      "extras": [
+        "align"
+      ],
+      "entry": "vf-decup-mcp",
+      "guide": "packages/vf-decup/AGENTS.md"
+    },
+    {
+      "name": "vf-vault",
+      "project": "packages/vf-vault",
+      "extras": [
+        "ai"
+      ],
+      "entry": "vf-vault-mcp",
+      "guide": "packages/vf-vault/README.md"
+    },
+    {
+      "name": "vf-planner",
+      "project": "packages/vf-planner",
+      "extras": [],
+      "entry": "vf-planner-mcp",
+      "guide": "packages/vf-planner/AGENTS.md"
+    },
+    {
+      "name": "vf-mograph",
+      "project": "packages/vf-mograph",
+      "extras": [
+        "matte"
+      ],
+      "entry": "vf-mograph-mcp",
+      "guide": "packages/vf-mograph/AGENTS.md"
+    },
+    {
+      "name": "vf-broll",
+      "project": "packages/vf-broll",
+      "extras": [],
+      "entry": "vf-broll-mcp",
+      "guide": "packages/vf-broll/AGENTS.md"
+    },
+    {
+      "name": "vf-audio",
+      "project": "packages/vf-audio",
+      "extras": [],
+      "entry": "vf-audio-mcp",
+      "guide": "packages/vf-audio/AGENTS.md"
+    },
+    {
+      "name": "vf-captions",
+      "project": "packages/vf-captions",
+      "extras": [
+        "asr",
+        "align"
+      ],
+      "entry": "vf-captions-mcp",
+      "guide": "packages/vf-captions/AGENTS.md"
+    },
+    {
+      "name": "vf-shorts",
+      "project": "packages/vf-shorts",
+      "extras": [],
+      "entry": "vf-shorts-mcp",
+      "guide": "packages/vf-shorts/AGENTS.md"
+    },
+    {
+      "name": "vf-orchestrator",
+      "project": "packages/vf-orchestrator",
+      "extras": [],
+      "entry": "vf-studio-mcp",
+      "guide": "packages/vf-orchestrator/AGENTS.md"
+    }
+  ],
+  "profiles": {
+    "all": [
+      "vf-cut",
+      "vf-decup",
+      "vf-vault",
+      "vf-mograph",
+      "vf-broll",
+      "vf-audio",
+      "vf-captions",
+      "vf-shorts",
+      "vf-orchestrator",
+      "vf-planner"
+    ],
+    "youtube": [
+      "vf-orchestrator",
+      "vf-cut",
+      "vf-captions",
+      "vf-broll",
+      "vf-audio",
+      "vf-mograph",
+      "vf-planner"
+    ],
+    "shorts": [
+      "vf-orchestrator",
+      "vf-cut",
+      "vf-captions",
+      "vf-broll",
+      "vf-audio",
+      "vf-shorts",
+      "vf-planner"
+    ],
+    "vault": [
+      "vf-vault",
+      "vf-broll",
+      "vf-audio"
+    ],
+    "minimal": [
+      "vf-cut",
+      "vf-captions"
+    ]
+  },
+  "recipes": [
+    {
+      "name": "teste-completo",
+      "source": "recipes/teste_completo.md",
+      "description": "Executa teste completo de todos os MCPs instalados sobre o video na pasta raiz"
+    },
+    {
+      "name": "decupar",
+      "source": "recipes/decupar.md",
+      "description": "Decupa o video da pasta raiz em modo 2b sem gerar MP4"
+    },
+    {
+      "name": "youtube",
+      "source": "recipes/youtube.md",
+      "description": "Monta o video longo completo em um unico kdenlive cumulativo"
+    },
+    {
+      "name": "shorts",
+      "source": "recipes/shorts.md",
+      "description": "Cria 3 Shorts 9:16 distintos a partir do video longo"
+    },
+    {
+      "name": "paula-simples",
+      "source": "recipes/paula_simples.md",
+      "description": "Video longo limpo so com voz, camera hibrida e legendas smart contidas"
+    },
+    {
+      "name": "paula-full",
+      "source": "recipes/paula_full.md",
+      "description": "Video longo completo com B-roll denso, camera hibrida e legendas frequentes"
+    },
+    {
+      "name": "dark-channel",
+      "source": "recipes/dark_channel.md",
+      "description": "Video faceless com B-roll cobrindo 100% e hide_v1, aceita audio puro"
+    },
+    {
+      "name": "tech-demo",
+      "source": "recipes/tech_demo.md",
+      "description": "Demo tecnica com graficos de codigo e camera semantica"
+    },
+    {
+      "name": "news-rapido",
+      "source": "recipes/news_rapido.md",
+      "description": "Video de noticias agil com camera hibrida e legendas frequentes"
+    },
+    {
+      "name": "aula-limpa",
+      "source": "recipes/aula_limpa.md",
+      "description": "Aula direta so com voz tratada e capitulos para publicar"
+    },
+    {
+      "name": "short-viral",
+      "source": "recipes/short_viral.md",
+      "description": "Short viral de apresentador com camera ativa e B-rolls rapidos"
+    },
+    {
+      "name": "short-demo",
+      "source": "recipes/short_demo.md",
+      "description": "Short tecnico com tela embaixo e cards de codigo"
+    },
+    {
+      "name": "short-split-broll",
+      "source": "recipes/short_split_broll.md",
+      "description": "Short dividido com B-roll rotativo na metade inferior"
+    },
+    {
+      "name": "short-dark",
+      "source": "recipes/short_dark.md",
+      "description": "Short faceless com B-roll cobrindo 100% do video"
+    }
+  ]
+}

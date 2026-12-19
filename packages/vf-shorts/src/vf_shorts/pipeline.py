@@ -1,0 +1,3002 @@
+"""9:16 Shorts pipeline: slicing, face-tracked cover and split-screen."""
+
+from __future__ import annotations
+
+import json
+import re
+import statistics
+import time
+from datetime import UTC, datetime
+from math import ceil, gcd
+from pathlib import Path
+from typing import Any, Literal
+from uuid import uuid4
+
+from PIL import Image, ImageEnhance, ImageFilter, ImageOps, UnidentifiedImageError
+from pydantic import ValidationError
+from vf_core.contracts import (
+    AssetEntry,
+    AudioEnvelope,
+    EditedTranscript,
+    EditedWord,
+    JobState,
+    StageManifest,
+    read_json_model,
+    safe_area_for,
+    write_json_atomic,
+)
+from vf_core.env import configure_clean_cli
+from vf_core.envelope import (
+    BaseTimeline,
+    base_timeline_from_video,
+    compile_envelope_kdenlive,
+    map_edited_window_to_source,
+)
+from vf_core.ffmpeg import (
+    CoreMediaError,
+    find_ffmpeg,
+    probe_media,
+    run_ffmpeg_safe,
+)
+from vf_core.kdenlive import (
+    KdenliveAsset,
+    KdenliveClipItem,
+    KdenliveCropSpec,
+    KdenliveProfile,
+    KdenliveTrackSpec,
+    KdenliveTransformKeyframe,
+)
+from vf_core.mcp_common import resolve_job_profile
+from vf_core.melt import MeltRenderResult, render_kdenlive_mp4
+from vf_core.qa_sheet import generate_qa_contact_sheet
+from vf_core.scene_map import SceneMap, load_scene_map
+from vf_core.transcript import resolve_transcript
+from vf_core.video_cache import (
+    clone_cached_base_job,
+    compute_video_fingerprint,
+)
+from vf_core.workspace import (
+    ensure_project_layout,
+    find_project_file,
+    record_stage_metric,
+)
+
+from .face_tracker import (
+    compute_safe_face_crop,
+    track_speaker_from_segments_detailed,
+)
+from .models import (
+    FaceTrackPoint,
+    ShortCreateResult,
+    ShortLayout,
+    ShortSourceMode,
+)
+
+_IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp"}
+_VIDEO_EXTENSIONS = {".mp4", ".mkv", ".webm", ".mov", ".m4v"}
+
+
+def _resolve_path(base: Path, raw: str) -> Path:
+    path = Path(raw).expanduser()
+    return path if path.is_absolute() else base / path
+
+
+def _load_transcript(
+    job: JobState,
+    job_path: Path,
+    transcript_path: Path | None,
+) -> EditedTranscript:
+    raw = str(transcript_path) if transcript_path is not None else job.edited_transcript_path
+    if not raw:
+        raise FileNotFoundError("transcript_not_found")
+    path = _resolve_path(job_path.parent, raw)
+    if not path.is_file():
+        raise FileNotFoundError("transcript_not_found")
+    try:
+        return read_json_model(path, EditedTranscript)
+    except (ValidationError, ValueError) as exc:
+        raise ValueError("invalid_transcript_schema") from exc
+
+
+def _load_base_timeline(job: JobState, job_path: Path) -> BaseTimeline:
+    if job.base_timeline_path:
+        return read_json_model(
+            _resolve_path(job_path.parent, job.base_timeline_path),
+            BaseTimeline,
+        )
+    source = _resolve_path(
+        job_path.parent,
+        job.base_video or job.source_video,
+    )
+    return base_timeline_from_video(source)
+
+
+def _discover_job_broll_media(
+    job_path: Path,
+    job: JobState,
+    *,
+    max_items: int = 8,
+) -> list[str]:
+    """Discover applied B-roll media from the job's ``broll.json``.
+
+    Reads only ``StageManifest`` (never imports ``vf_broll``). Priority:
+    ``manifest.meta["applied_video_paths"]`` first, then approved assets
+    (video before image), keeping only paths that exist on disk.
+    """
+    if max_items <= 0:
+        return []
+    raw_manifest = (job.manifests or {}).get("broll")
+    if not raw_manifest:
+        return []
+    job_file = Path(job_path).expanduser()
+    project_dir = Path(job.project_dir).expanduser()
+    manifest_candidates = [
+        _resolve_path(job_file.resolve().parent, str(raw_manifest)),
+        _resolve_path(project_dir, str(raw_manifest))
+        if project_dir.is_absolute()
+        else project_dir / str(raw_manifest),
+        _resolve_path(job_file.parent, str(raw_manifest)),
+    ]
+    manifest_path = next(
+        (item for item in manifest_candidates if item.is_file()),
+        manifest_candidates[0],
+    )
+    if not manifest_path.is_file():
+        return []
+    try:
+        manifest = read_json_model(manifest_path, StageManifest)
+    except (OSError, ValueError):
+        return []
+    if manifest.stage != "broll":
+        return []
+    discovered: list[str] = []
+
+    def _add(raw_path: object) -> None:
+        if len(discovered) >= max_items:
+            return
+        if not isinstance(raw_path, str) or not raw_path.strip():
+            return
+        candidate = Path(raw_path).expanduser()
+        if not candidate.is_absolute():
+            options = [
+                manifest_path.parent / candidate,
+                project_dir / candidate,
+                job_file.parent / candidate,
+            ]
+            existing = next(
+                (item for item in options if item.is_file()),
+                None,
+            )
+            if existing is None:
+                return
+            candidate = existing
+        if not candidate.is_file():
+            return
+        resolved = str(candidate.resolve())
+        if resolved not in discovered:
+            discovered.append(resolved)
+
+    meta = manifest.meta or {}
+    applied = meta.get("applied_video_paths")
+    if isinstance(applied, list):
+        for raw_path in applied:
+            _add(raw_path)
+    approved = [asset for asset in manifest.assets if asset.approved]
+    for kind in ("video", "image"):
+        for asset in approved:
+            if asset.kind != kind:
+                continue
+            if asset.asset_id.endswith("_bg"):
+                continue
+            _add(asset.path)
+    return discovered[:max_items]
+
+
+def _frame_at(seconds: float, profile: KdenliveProfile) -> int:
+    return max(
+        0,
+        int(round(seconds * profile.fps_num / profile.fps_den)),
+    )
+
+
+def slice_base_timeline(
+    base: BaseTimeline,
+    start_sec: float,
+    end_sec: float,
+    *,
+    target_width: int = 1080,
+    target_height: int = 1920,
+) -> BaseTimeline:
+    """Slice every track to [start, end), reindexed from frame 0."""
+    if end_sec <= start_sec:
+        raise ValueError("invalid_short_bounds")
+    profile = base.profile
+    start_frame = _frame_at(start_sec, profile)
+    end_frame = _frame_at(end_sec, profile)
+    if end_frame <= start_frame:
+        raise ValueError("invalid_short_bounds")
+    sliced_tracks: list[KdenliveTrackSpec] = []
+    for track in base.tracks:
+        clips: list[KdenliveClipItem] = []
+        for clip in track.clips:
+            overlap_start = max(clip.timeline_in_frame, start_frame)
+            overlap_end = min(
+                clip.timeline_in_frame + clip.duration_frames,
+                end_frame,
+            )
+            if overlap_end <= overlap_start:
+                continue
+            clips.append(
+                clip.model_copy(
+                    update={
+                        "timeline_in_frame": overlap_start - start_frame,
+                        "source_in_frame": (
+                            clip.source_in_frame + (overlap_start - clip.timeline_in_frame)
+                        ),
+                        "duration_frames": overlap_end - overlap_start,
+                    }
+                )
+            )
+        sliced_tracks.append(track.model_copy(update={"clips": clips}))
+    target_profile = profile.model_copy(
+        update={
+            "width": int(target_width),
+            "height": int(target_height),
+        }
+    )
+    return BaseTimeline(
+        source_video=base.source_video,
+        edited_duration_sec=((end_frame - start_frame) * profile.fps_den / profile.fps_num),
+        profile=target_profile,
+        assets=[asset.model_copy(deep=True) for asset in base.assets],
+        tracks=sliced_tracks,
+        aspect_preset="portrait_9_16",
+        safe_area=safe_area_for("portrait_9_16"),
+        input_roles=list(base.input_roles),
+        multi_source=base.multi_source,
+        multi_source_mode=base.multi_source_mode,
+    )
+
+
+def slice_edited_transcript(
+    transcript: EditedTranscript,
+    start_sec: float,
+    end_sec: float,
+    *,
+    target_width: int = 1080,
+    target_height: int = 1920,
+) -> EditedTranscript:
+    """Shift edited times by -start, preserving source times."""
+    if end_sec <= start_sec:
+        raise ValueError("invalid_short_bounds")
+    fps_num = transcript.fps_num
+    fps_den = transcript.fps_den
+    start_frame = int(round(start_sec * fps_num / fps_den))
+    end_frame = int(round(end_sec * fps_num / fps_den))
+    if end_frame <= start_frame:
+        raise ValueError("invalid_short_bounds")
+    start_exact = start_frame * fps_den / fps_num
+    duration = (end_frame - start_frame) * fps_den / fps_num
+    sentences = []
+    for sentence in transcript.sentences:
+        words_out: list[EditedWord] = []
+        if sentence.words:
+            for word in sentence.words:
+                if word.edited_end_sec <= start_exact or word.edited_start_sec >= end_sec:
+                    continue
+                edited_start = max(0.0, word.edited_start_sec - start_exact)
+                edited_end = min(duration, word.edited_end_sec - start_exact)
+                if edited_end < edited_start:
+                    edited_end = edited_start
+                words_out.append(
+                    word.model_copy(
+                        update={
+                            "edited_start_sec": round(edited_start, 6),
+                            "edited_end_sec": round(edited_end, 6),
+                        }
+                    )
+                )
+            if not words_out:
+                continue
+            sent_start = words_out[0].edited_start_sec
+            sent_end = words_out[-1].edited_end_sec
+        else:
+            text = sentence.text.strip()
+            if not text:
+                continue
+            win_start = max(sentence.edited_start_sec, start_exact)
+            win_end = min(sentence.edited_end_sec, end_sec)
+            if win_end <= win_start:
+                continue
+            tokens = text.split()
+            share = (win_end - win_start) / len(tokens)
+            words_out = [
+                EditedWord(
+                    word=token,
+                    edited_start_sec=round(win_start - start_exact + index * share, 6),
+                    edited_end_sec=round(
+                        win_start - start_exact + (index + 1) * share,
+                        6,
+                    ),
+                    source_start_sec=round(win_start + index * share, 6),
+                    source_end_sec=round(win_start + (index + 1) * share, 6),
+                )
+                for index, token in enumerate(tokens)
+            ]
+            sent_start = words_out[0].edited_start_sec
+            sent_end = words_out[-1].edited_end_sec
+        sentences.append(
+            sentence.model_copy(
+                update={
+                    "edited_start_sec": sent_start,
+                    "edited_end_sec": sent_end,
+                    "words": words_out,
+                }
+            )
+        )
+    return transcript.model_copy(
+        update={
+            "width": int(target_width),
+            "height": int(target_height),
+            "edited_duration_sec": duration,
+            "sentences": sentences,
+        }
+    )
+
+
+def _static_rect(
+    x: int,
+    y: int,
+    width: int,
+    height: int,
+) -> dict[str, Any]:
+    return {
+        "frame_offset": 0,
+        "x": int(x),
+        "y": int(y),
+        "width": int(width),
+        "height": int(height),
+        "opacity": 1.0,
+        "rotation": 0.0,
+    }
+
+
+def _cover_area_rect(
+    *,
+    source_width: int,
+    source_height: int,
+    area_width: int,
+    area_height: int,
+    origin_x: int = 0,
+    origin_y: int = 0,
+    center_x_frac: float = 0.5,
+    center_y_frac: float = 0.5,
+) -> dict[str, Any]:
+    """Full-frame cover rect inside an area, for use with ``avfilter.crop``.
+
+    ``qtblend`` scales/positions the *uncropped* producer frame into
+    this rect; the crop then cuts the source region, so together they
+    fill the area exactly (cover) with no black bars.
+    """
+    if source_width <= 0 or source_height <= 0:
+        return _static_rect(origin_x, origin_y, area_width, area_height)
+    scale = max(
+        area_width / source_width,
+        area_height / source_height,
+    )
+    rect_w = int(round(source_width * scale))
+    rect_h = int(round(source_height * scale))
+    desired_x = int(round(origin_x + area_width / 2.0 - center_x_frac * rect_w))
+    desired_y = int(round(origin_y + area_height / 2.0 - center_y_frac * rect_h))
+    x = max(
+        origin_x + area_width - rect_w,
+        min(origin_x, desired_x),
+    )
+    y = max(
+        origin_y + area_height - rect_h,
+        min(origin_y, desired_y),
+    )
+    return _static_rect(int(x), int(y), rect_w, rect_h)
+
+
+def _zoom_cover_rect(
+    rect: dict[str, Any],
+    *,
+    zoom: float,
+    center_x_frac: float,
+    center_y_frac: float,
+    area_width: int,
+    area_height: int,
+) -> dict[str, Any]:
+    """Scale a cover rect by ``zoom`` keeping the face point fixed."""
+    base_w = int(rect["width"])
+    base_h = int(rect["height"])
+    new_w = max(1, int(round(base_w * float(zoom))))
+    new_h = max(1, int(round(base_h * float(zoom))))
+    face_x = float(rect["x"]) + float(center_x_frac) * base_w
+    face_y = float(rect["y"]) + float(center_y_frac) * base_h
+    new_x = int(round(face_x - float(center_x_frac) * new_w))
+    new_y = int(round(face_y - float(center_y_frac) * new_h))
+    new_x = max(int(area_width) - new_w, min(0, new_x))
+    new_y = max(int(area_height) - new_h, min(0, new_y))
+    return {
+        **rect,
+        "x": new_x,
+        "y": new_y,
+        "width": new_w,
+        "height": new_h,
+    }
+
+
+def _closeup_face_rect(
+    *,
+    source_width: int,
+    source_height: int,
+    area_width: int,
+    area_height: int,
+    cx: float,
+    cy: float,
+    bw: float,
+    bh: float,
+) -> dict[str, Any]:
+    """Close-up qtblend rect filling the upper half with the face.
+
+    No ``avfilter.crop`` on V1: the rect scales the uncropped
+    producer around the face box; V2 covers the bottom half at
+    full opacity so MLT never letterboxes the cropped producer.
+    """
+    if source_width <= 0 or source_height <= 0:
+        return _static_rect(0, 0, area_width, area_height)
+    eff_bw = float(bw) if float(bw) > 0 else 0.11
+    eff_bh = float(bh) if float(bh) > 0 else 0.16
+    face_w_px = max(eff_bw, 0.08) * float(source_width)
+    face_h_px = max(eff_bh, 0.12) * float(source_height)
+    base_cover = max(
+        float(area_width) / float(source_width),
+        float(area_height) / float(source_height),
+    )
+    target_scale = min(
+        float(area_width) / (face_w_px * 1.75),
+        float(area_height) / (face_h_px * 1.55),
+    )
+    # Keep the qtblend rect within 4x the canvas width: the vf-core
+    # framing validator flags wider rects as a double crop.
+    scale_cap = min(
+        base_cover * 3.80,
+        4.0 * float(area_width) / float(source_width),
+    )
+    scale = max(
+        base_cover * 1.35,
+        min(target_scale, scale_cap),
+    )
+    rect_w = int(round(float(source_width) * scale))
+    rect_h = int(round(float(source_height) * scale))
+    desired_x = int(round(float(area_width) * 0.50 - float(cx) * rect_w))
+    desired_y = int(round(float(area_height) * 0.48 - float(cy) * rect_h))
+    x = max(int(area_width) - rect_w, min(0, desired_x))
+    y = max(int(area_height) - rect_h, min(0, desired_y))
+    return _static_rect(x, y, rect_w, rect_h)
+
+
+def _segment_face_box(
+    points: list[FaceTrackPoint],
+    *,
+    clip_start: float,
+    clip_end: float,
+) -> tuple[float, float, float, float]:
+    """Median ``(cx, cy, bw, bh)`` of face points inside a clip window."""
+    segment_points = [
+        point for point in points if clip_start <= point.time_sec < clip_end
+    ] or points
+    if not segment_points:
+        return 0.5, 0.5, 0.0, 0.0
+    return (
+        float(statistics.median(point.cx for point in segment_points)),
+        float(statistics.median(point.cy for point in segment_points)),
+        float(statistics.median(point.bw for point in segment_points)),
+        float(statistics.median(point.bh for point in segment_points)),
+    )
+
+
+def _compute_screen_only_crop(
+    *,
+    source_width: int,
+    source_height: int,
+    target_width: int,
+    bottom_h: int,
+    cx: float,
+    cy: float,
+    bw: float,
+    bh: float,
+) -> tuple[int, int, int, int]:
+    """Return an exact-aspect screen crop (w, h, x, y), facecam-free.
+
+    The crop matches ``target_width / bottom_h`` (9:8) with even
+    dimensions, excludes the presenter's facecam band/quadrant
+    horizontally, caps the width at 56% of the source and centers
+    vertically (moving away from the face when the presenter is
+    centered).
+    """
+    sw = max(2, int(source_width))
+    sh = max(2, int(source_height))
+    tw = max(1, int(target_width))
+    bh_px = max(1, int(bottom_h))
+    divisor = gcd(tw, bh_px)
+    ratio_w = tw // divisor
+    ratio_h = bh_px // divisor
+    step_w = ratio_w * 2
+    step_h = ratio_h * 2
+    max_w = max(2, int(sw * 0.56))
+    margin_x = 0.22 if float(bw) <= 0 else max(float(bw) * 1.85, 0.18)
+    face_bh = float(bh) if float(bh) > 0 else 0.16
+    centered = 0.45 < float(cx) < 0.55
+    left_floor = 0
+    if float(cx) >= 0.55:
+        avail_w = max(
+            int(sw * 0.42),
+            int((float(cx) - margin_x) * sw),
+        )
+        crop_x = 0
+    elif float(cx) <= 0.45:
+        left_floor = min(
+            int(sw * 0.58),
+            int((float(cx) + margin_x) * sw),
+        )
+        avail_w = max(int(sw * 0.42), sw - left_floor)
+        crop_x = -1
+    else:
+        avail_w = max_w
+        crop_x = 0
+    width_limit = min(max_w, avail_w, sw)
+    k_max = min(
+        width_limit // step_w,
+        sh // step_h,
+    )
+    if k_max >= 1:
+        crop_w = k_max * step_w
+        crop_h = k_max * step_h
+    else:
+        fallback_w = max(2, min(width_limit, sw) - min(width_limit, sw) % 2)
+        crop_w = fallback_w
+        crop_h = max(2, min(sh, int(round(crop_w * bh_px / tw))))
+        crop_h -= crop_h % 2
+        crop_h = max(2, crop_h)
+    if crop_x < 0:
+        crop_x = max(left_floor, sw - crop_w)
+    crop_x = max(0, min(crop_x, max(0, sw - crop_w)))
+    if centered:
+        face_top_px = int(round(max(0.0, float(cy) - face_bh / 2.0) * sh))
+        face_bottom_px = int(round(min(1.0, float(cy) + face_bh / 2.0) * sh))
+        if sh - face_bottom_px >= crop_h:
+            crop_y = face_bottom_px
+        elif face_top_px >= crop_h:
+            crop_y = face_top_px - crop_h
+        else:
+            crop_y = max(0, (sh - crop_h) // 2)
+    else:
+        crop_y = max(0, (sh - crop_h) // 2)
+    crop_y = max(0, min(crop_y, max(0, sh - crop_h)))
+    return crop_w, crop_h, crop_x, crop_y
+
+
+def _prepare_screen_split_clip(
+    source_video: Path,
+    dest_mkv: Path,
+    *,
+    source_in_sec: float,
+    duration_sec: float,
+    crop_rect: tuple[int, int, int, int],
+    target_width: int,
+    bottom_h: int,
+    fps: float,
+) -> Path:
+    """Extract a 1080x960 screen-only clip cropped away from the facecam."""
+    dest_mkv.parent.mkdir(parents=True, exist_ok=True)
+    temporary = dest_mkv.with_name(f"{dest_mkv.stem}.tmp.{uuid4().hex}{dest_mkv.suffix}")
+    crop_w, crop_h, crop_x, crop_y = crop_rect
+    prepare_sec = max(0.0, float(duration_sec)) + 0.12
+    graph = (
+        f"crop={int(crop_w)}:{int(crop_h)}:{int(crop_x)}:{int(crop_y)},"
+        f"scale={int(target_width)}:{int(bottom_h)}:flags=lanczos,"
+        f"fps={float(fps):.6f},format=yuv420p"
+    )
+    args: list[str] = [
+        find_ffmpeg(),
+        "-y",
+        "-ss",
+        f"{max(0.0, float(source_in_sec)):.6f}",
+        "-i",
+        str(source_video),
+        "-vf",
+        graph,
+        "-an",
+        "-t",
+        f"{prepare_sec:.6f}",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-crf",
+        "18",
+        "-pix_fmt",
+        "yuv420p",
+        "-metadata:s:v:0",
+        "rotate=0",
+        str(temporary),
+    ]
+    try:
+        run_ffmpeg_safe(
+            args,
+            timeout=360.0,
+            stage="short_screen_split_clip",
+        )
+        temporary.replace(dest_mkv)
+    except CoreMediaError as exc:
+        raise ValueError("invalid_screen_split_clip") from exc
+    finally:
+        temporary.unlink(missing_ok=True)
+    return dest_mkv.resolve()
+
+
+def _even_ceil(value: float) -> int:
+    number = max(2, int(ceil(float(value))))
+    return number if number % 2 == 0 else number + 1
+
+
+def _prepare_bottom_cover_clip(
+    source_media: Path,
+    dest_mkv: Path,
+    *,
+    target_width: int,
+    target_height: int,
+    duration_sec: float,
+    fps: float,
+    motion_index: int,
+    source_in_sec: float = 0.0,
+) -> Path:
+    """Prepare a cover + Ken Burns bottom clip at exact target geometry."""
+    width = int(target_width)
+    height = int(target_height)
+    if width % 2:
+        width += 1
+    if height % 2:
+        height += 1
+    frame_rate = max(1.0, float(fps))
+    prepare_sec = max(0.1, float(duration_sec)) + 0.15
+    suffix = source_media.suffix.casefold()
+    motion = ("zoom_in", "zoom_out", "pan_left", "pan_right")[int(motion_index) % 4]
+    total_frames = 1
+    source_in = 0.0
+    if suffix in _IMAGE_EXTENSIONS:
+        try:
+            with Image.open(source_media) as image:
+                image.load()
+                oriented = ImageOps.exif_transpose(image)
+                source_width, source_height = oriented.size
+        except (UnidentifiedImageError, OSError) as exc:
+            raise ValueError("invalid_bottom_media") from exc
+        motion_duration = prepare_sec
+        total_frames = max(1, int(ceil(prepare_sec * frame_rate)))
+        scale_factor = 1.14
+    elif suffix in _VIDEO_EXTENSIONS:
+        try:
+            probe = probe_media(source_media)
+        except CoreMediaError as exc:
+            raise ValueError("invalid_bottom_media") from exc
+        if not probe.has_video or float(probe.duration_sec) < 0.2:
+            raise ValueError("invalid_bottom_media")
+        source_width = int(probe.width)
+        source_height = int(probe.height)
+        if abs(int(getattr(probe, "rotation", 0) or 0)) % 180 == 90:
+            source_width, source_height = source_height, source_width
+        source_in = max(0.0, float(source_in_sec))
+        available_duration = float(probe.duration_sec) - source_in
+        if source_in > 0.0 and available_duration <= 0.0:
+            raise ValueError("invalid_bottom_media")
+        motion_duration = min(prepare_sec, max(0.1, available_duration))
+        scale_factor = 1.10
+    else:
+        raise ValueError("invalid_bottom_media")
+
+    pre_w = _even_ceil(width * scale_factor)
+    pre_h = _even_ceil(height * scale_factor)
+    target_aspect = width / height
+    source_aspect = source_width / max(1, source_height)
+    if source_aspect < target_aspect and motion in {"pan_left", "pan_right"}:
+        motion = "pan_up" if motion == "pan_left" else "pan_down"
+    scale_prefix = f"scale={pre_w}:{pre_h}:force_original_aspect_ratio=increase"
+    if motion in {"zoom_in", "zoom_out"}:
+        motion_denom = max(1, int(round(motion_duration * frame_rate)) - 1)
+        if motion == "zoom_in":
+            zoom_expr = f"1+0.10*on/{motion_denom}"
+        else:
+            zoom_expr = f"max(1.0,1.10-0.10*on/{motion_denom})"
+        graph = (
+            f"{scale_prefix},crop={pre_w}:{pre_h},"
+            f"zoompan=z='{zoom_expr}':"
+            "x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
+            f"d=1:s={width}x{height}:fps={frame_rate:.6f},"
+            "format=yuv420p"
+        )
+    else:
+        duration_expr = f"{max(0.1, float(motion_duration)):.6f}"
+        if motion == "pan_left":
+            pan_x = f"(in_w-out_w)*(1-t/{duration_expr})"
+            pan_y = "(in_h-out_h)/2"
+        elif motion == "pan_right":
+            pan_x = f"(in_w-out_w)*t/{duration_expr}"
+            pan_y = "(in_h-out_h)/2"
+        elif motion == "pan_up":
+            pan_x = "(in_w-out_w)/2"
+            pan_y = f"(in_h-out_h)*(1-t/{duration_expr})"
+        else:
+            pan_x = "(in_w-out_w)/2"
+            pan_y = f"(in_h-out_h)*t/{duration_expr}"
+        graph = (
+            f"{scale_prefix},"
+            f"crop={width}:{height}:x='{pan_x}':y='{pan_y}',"
+            f"fps={frame_rate:.6f},format=yuv420p"
+        )
+
+    dest_mkv.parent.mkdir(parents=True, exist_ok=True)
+    temporary = dest_mkv.with_name(f"{dest_mkv.stem}.tmp.{uuid4().hex}{dest_mkv.suffix}")
+    args: list[str] = [find_ffmpeg(), "-y"]
+    if suffix in _IMAGE_EXTENSIONS:
+        args += [
+            "-loop",
+            "1",
+            "-framerate",
+            f"{frame_rate:.6f}",
+            "-t",
+            f"{prepare_sec:.6f}",
+            "-i",
+            str(source_media),
+            "-vf",
+            graph,
+            "-frames:v",
+            str(total_frames),
+        ]
+    else:
+        if source_in > 0.0:
+            args += ["-ss", f"{source_in:.6f}"]
+        args += [
+            "-i",
+            str(source_media),
+            "-vf",
+            graph,
+            "-t",
+            f"{prepare_sec:.6f}",
+        ]
+    args += [
+        "-an",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-crf",
+        "18",
+        "-metadata:s:v:0",
+        "rotate=0",
+        "-pix_fmt",
+        "yuv420p",
+        str(temporary),
+    ]
+    try:
+        run_ffmpeg_safe(
+            args,
+            timeout=360.0,
+            stage="short_bottom_cover_clip",
+        )
+        temporary.replace(dest_mkv)
+    except CoreMediaError as exc:
+        raise ValueError("invalid_bottom_media") from exc
+    finally:
+        temporary.unlink(missing_ok=True)
+    return dest_mkv.resolve()
+
+
+def _is_corner_face(
+    segment_points: list[Any],
+    cx: float,
+    bw: float,
+) -> bool:
+    if any(bool(getattr(point, "in_corner", False)) for point in segment_points):
+        return True
+    return bw < 0.16 and (cx < 0.20 or cx > 0.80)
+
+
+def _keyframes_for_clip(
+    global_keyframes: list[dict[str, Any]],
+    clip: KdenliveClipItem,
+) -> list[dict[str, Any]]:
+    if not global_keyframes:
+        return []
+    clip_end = clip.timeline_in_frame + clip.duration_frames
+    prevailing = global_keyframes[0]
+    for keyframe in global_keyframes:
+        if int(keyframe["frame_offset"]) <= clip.timeline_in_frame:
+            prevailing = keyframe
+    points: list[dict[str, Any]] = [
+        {
+            **prevailing,
+            "frame_offset": 0,
+        }
+    ]
+    for keyframe in global_keyframes:
+        offset = int(keyframe["frame_offset"])
+        if clip.timeline_in_frame < offset < clip_end:
+            points.append(
+                {
+                    **keyframe,
+                    "frame_offset": offset - clip.timeline_in_frame,
+                }
+            )
+    return points
+
+
+def _cover_crop_spec(
+    *,
+    source_width: int,
+    source_height: int,
+    aspect: float,
+    center_x_frac: float = 0.5,
+    center_y_frac: float = 0.5,
+) -> KdenliveCropSpec:
+    if source_width <= 0 or source_height <= 0 or aspect <= 0:
+        return KdenliveCropSpec()
+    source_aspect = source_width / source_height
+    if source_aspect > aspect:
+        crop_w = max(1, int(round(source_height * aspect)))
+        crop_h = source_height
+    else:
+        crop_w = source_width
+        crop_h = max(1, int(round(source_width / aspect)))
+    center_x = center_x_frac * source_width
+    center_y = center_y_frac * source_height
+    left = max(
+        0,
+        min(
+            source_width - crop_w,
+            int(round(center_x - crop_w / 2.0)),
+        ),
+    )
+    top = max(
+        0,
+        min(
+            source_height - crop_h,
+            int(round(center_y - crop_h / 2.0)),
+        ),
+    )
+    return KdenliveCropSpec(
+        left=left,
+        right=source_width - left - crop_w,
+        top=top,
+        bottom=source_height - top - crop_h,
+    )
+
+
+def _median_point_values(
+    points: list[FaceTrackPoint],
+) -> tuple[float, float, float, float, bool]:
+    """(cx, cy, bw, bh, in_corner) medians; in_corner if any point is."""
+    if not points:
+        return 0.5, 0.5, 0.0, 0.0, False
+    return (
+        float(statistics.median(point.cx for point in points)),
+        float(statistics.median(point.cy for point in points)),
+        float(statistics.median(point.bw for point in points)),
+        float(statistics.median(point.bh for point in points)),
+        any(point.in_corner for point in points),
+    )
+
+
+def _safe_face_crop_spec(
+    points: list[FaceTrackPoint],
+    *,
+    source_width: int,
+    source_height: int,
+    target_width: int,
+    target_height: int,
+    tight_head: bool = False,
+    force: bool = False,
+) -> KdenliveCropSpec | None:
+    """Safe face crop from median point (None when no size known)."""
+    if not points and not force:
+        return None
+    cx, cy, bw, bh, _corner = _median_point_values(points)
+    if not force and bw <= 0 and bh <= 0:
+        return None
+    crop_w, crop_h, crop_x, crop_y = compute_safe_face_crop(
+        int(source_width),
+        int(source_height),
+        int(target_width),
+        int(target_height),
+        cx=cx,
+        cy=cy,
+        bw=bw,
+        bh=bh,
+        tight_head=tight_head,
+    )
+    return KdenliveCropSpec(
+        left=int(crop_x),
+        top=int(crop_y),
+        right=int(source_width) - int(crop_x) - int(crop_w),
+        bottom=int(source_height) - int(crop_y) - int(crop_h),
+    )
+
+
+def _exact_aspect_crop_spec(
+    *,
+    source_width: int,
+    source_height: int,
+    cx_frac: float,
+    aspect_w: int,
+    aspect_h: int,
+) -> KdenliveCropSpec:
+    """Single exact cover crop (full source height), centered at cx."""
+    crop_w = int(round(source_height * aspect_w / max(1, aspect_h)))
+    if crop_w % 2:
+        crop_w += 1
+    crop_w = max(2, min(int(source_width), crop_w))
+    cx = min(1.0, max(0.0, float(cx_frac)))
+    left = int(round(cx * source_width - crop_w / 2.0))
+    left = max(0, min(int(source_width) - crop_w, left))
+    return KdenliveCropSpec(
+        left=left,
+        right=int(source_width) - left - crop_w,
+        top=0,
+        bottom=0,
+    )
+
+
+def _slice_audio_envelope(
+    original_job: JobState | None,
+    original_job_dir: Path | None,
+    start_sec: float,
+    end_sec: float,
+    state_dir: Path,
+) -> str:
+    """Slice the parent job's AudioEnvelope to the Short window."""
+    if original_job is None or original_job_dir is None:
+        return ""
+    candidates: list[Path] = []
+    if original_job.audio_envelope_path:
+        candidates.append(_resolve_path(original_job_dir, original_job.audio_envelope_path))
+    candidates.append(find_project_file(original_job_dir, "state", "edited_audio_envelope.json"))
+    candidates.append(original_job_dir / "edited_audio_envelope.json")
+    source_path = next(
+        (candidate for candidate in candidates if candidate.is_file()),
+        None,
+    )
+    if source_path is None:
+        return ""
+    try:
+        envelope = read_json_model(source_path, AudioEnvelope)
+    except Exception:  # noqa: BLE001 - envelope is optional media
+        return ""
+    hop_ms = int(envelope.hop_ms or 10)
+    start_bin = int(round(float(start_sec) * 1000.0 / hop_ms))
+    end_bin = int(round(float(end_sec) * 1000.0 / hop_ms))
+    sliced = envelope.model_copy(update={"rms_db_10ms": envelope.rms_db_10ms[start_bin:end_bin]})
+    dest = state_dir / "edited_audio_envelope.json"
+    write_json_atomic(dest, sliced)
+    return str(dest.resolve())
+
+
+_ALIGNED_SAMPLE_RATE = 48000
+
+
+def _propagate_aligned_words(
+    original_job: JobState | None,
+    original_job_dir: Path | None,
+    short_dir: Path,
+    start_sec: float,
+    end_sec: float,
+) -> str:
+    """Copy vf-cut aligned_words entries overlapping the Short window.
+
+    Discovery mirrors vf-captions: the original job's
+    ``cut_aligned_words_path``, then ``aligned_words.json`` under the
+    project/job dirs (and their ``work/`` subdirs). Entry timestamps
+    are source-clock samples, preserved verbatim so the Short's
+    captions stage can reuse CTC timings (source times are kept by
+    the sliced transcript).
+    """
+    if original_job is None or original_job_dir is None:
+        return ""
+    candidates: list[Path] = []
+    if original_job.cut_aligned_words_path:
+        candidates.append(_resolve_path(original_job_dir, original_job.cut_aligned_words_path))
+    project_dir = _resolve_path(original_job_dir, original_job.project_dir)
+    for base in (project_dir, original_job_dir, original_job_dir.parent):
+        candidates.extend(
+            [
+                base / "aligned_words.json",
+                base / "work" / "aligned_words.json",
+            ]
+        )
+    source_path = next(
+        (candidate for candidate in candidates if candidate.is_file()),
+        None,
+    )
+    if source_path is None:
+        return ""
+    try:
+        payload = json.loads(source_path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return ""
+    if not isinstance(payload, dict):
+        return ""
+
+    def _keep(item: object) -> bool:
+        if not isinstance(item, dict):
+            return False
+        start_sample = item.get("start_sample")
+        end_sample = item.get("end_sample")
+        if (
+            isinstance(start_sample, bool)
+            or isinstance(end_sample, bool)
+            or not isinstance(start_sample, (int, float))
+            or not isinstance(end_sample, (int, float))
+        ):
+            return False
+        item_start = float(start_sample) / _ALIGNED_SAMPLE_RATE
+        item_end = float(end_sample) / _ALIGNED_SAMPLE_RATE
+        return item_end > float(start_sec) - 1.0 and (item_start < float(end_sec) + 1.0)
+
+    def _with_relative_times(item: object) -> object:
+        if not isinstance(item, dict):
+            return item
+        start_sample = item.get("start_sample")
+        end_sample = item.get("end_sample")
+        if (
+            isinstance(start_sample, bool)
+            or isinstance(end_sample, bool)
+            or not isinstance(start_sample, (int, float))
+            or not isinstance(end_sample, (int, float))
+        ):
+            return item
+        return {
+            **item,
+            "edited_start_sec": round(
+                max(
+                    0.0,
+                    float(start_sample) / _ALIGNED_SAMPLE_RATE - float(start_sec),
+                ),
+                6,
+            ),
+            "edited_end_sec": round(
+                max(
+                    0.0,
+                    float(end_sample) / _ALIGNED_SAMPLE_RATE - float(start_sec),
+                ),
+                6,
+            ),
+        }
+
+    def _filter_value(value: object) -> Any:
+        if isinstance(value, dict) and isinstance(value.get("entries"), list):
+            kept = [_with_relative_times(item) for item in value["entries"] if _keep(item)]
+            return {**value, "entries": kept}
+        if isinstance(value, list):
+            return [_with_relative_times(item) for item in value if _keep(item)]
+        return value
+
+    entries = payload.get("entries")
+    if isinstance(entries, dict):
+        filtered_entries = {str(key): _filter_value(value) for key, value in entries.items()}
+        out_payload: dict[str, Any] = {
+            **payload,
+            "entries": filtered_entries,
+        }
+        has_items = any(
+            (isinstance(value, list) and bool(value))
+            or (isinstance(value, dict) and bool(value.get("entries")))
+            for value in filtered_entries.values()
+        )
+    else:
+        filtered_entries = {
+            str(key): _filter_value(value) for key, value in payload.items() if key != "version"
+        }
+        out_payload = filtered_entries
+        if isinstance(payload.get("version"), str):
+            out_payload = {
+                "version": payload["version"],
+                **filtered_entries,
+            }
+        has_items = any(
+            isinstance(value, list) and bool(value) for value in filtered_entries.values()
+        )
+    if not has_items:
+        return ""
+    dest = short_dir / "aligned_words.json"
+    write_json_atomic(dest, out_payload)
+    return str(dest.resolve())
+
+
+def _prepare_bottom_image_blurbg(
+    source: Path,
+    dest: Path,
+    *,
+    width: int,
+    height: int,
+) -> Path:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    temporary = dest.with_name(f"{dest.stem}.tmp.{uuid4().hex}.png")
+    try:
+        with Image.open(source) as image:
+            image.load()
+            rgb = ImageOps.exif_transpose(image).convert("RGB")
+            target_size = (int(width), int(height))
+            background = ImageOps.fit(rgb, target_size, method=Image.LANCZOS)
+            background = background.filter(ImageFilter.GaussianBlur(radius=24))
+            background = ImageEnhance.Brightness(background).enhance(0.65)
+            foreground = ImageOps.contain(rgb, target_size, method=Image.LANCZOS)
+            canvas = background.copy()
+            canvas.paste(
+                foreground,
+                (
+                    (target_size[0] - foreground.width) // 2,
+                    (target_size[1] - foreground.height) // 2,
+                ),
+            )
+            canvas.save(temporary, format="PNG")
+        temporary.replace(dest)
+    except (UnidentifiedImageError, OSError) as exc:
+        raise ValueError("invalid_bottom_media") from exc
+    finally:
+        temporary.unlink(missing_ok=True)
+    return dest.resolve()
+
+
+def _prepare_bottom_video_blurbg(
+    source: Path,
+    dest: Path,
+    *,
+    width: int,
+    height: int,
+    start_sec: float,
+    duration_sec: float,
+    probe: Any,
+) -> Path:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    temporary = dest.with_name(f"{dest.stem}.tmp.{uuid4().hex}{dest.suffix}")
+    graph = (
+        "[0:v]split=2[a][b];"
+        f"[a]scale={int(width)}:{int(height)}:"
+        "force_original_aspect_ratio=increase,"
+        f"crop={int(width)}:{int(height)},gblur=sigma=20,"
+        "eq=brightness=-0.3[bg];"
+        f"[b]scale={int(width)}:{int(height)}:"
+        "force_original_aspect_ratio=decrease[fg];"
+        "[bg][fg]overlay=(W-w)/2:(H-h)/2,format=yuv420p[v]"
+    )
+    args: list[str] = [find_ffmpeg(), "-y"]
+    if float(probe.duration_sec) < float(start_sec) + float(duration_sec):
+        args += ["-stream_loop", "-1"]
+    args += [
+        "-ss",
+        f"{max(0.0, float(start_sec)):.6f}",
+        "-t",
+        f"{float(duration_sec):.6f}",
+        "-i",
+        str(source),
+        "-filter_complex",
+        graph,
+        "-map",
+        "[v]",
+        "-an",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-crf",
+        "18",
+        "-pix_fmt",
+        "yuv420p",
+        str(temporary),
+    ]
+    try:
+        run_ffmpeg_safe(
+            args,
+            timeout=360.0,
+            stage="shorts_bottom_blur_bg",
+        )
+        temporary.replace(dest)
+    except CoreMediaError as exc:
+        raise ValueError("invalid_bottom_media") from exc
+    finally:
+        temporary.unlink(missing_ok=True)
+    return dest.resolve()
+
+
+def _sanitize_name(raw: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9_-]+", "-", raw).strip("-_")
+    return cleaned or "short_01"
+
+
+def _points_from_scene_map(
+    scene_map: SceneMap,
+    *,
+    start_sec: float,
+    end_sec: float,
+) -> tuple[list[FaceTrackPoint], list[dict[str, Any]]]:
+    """Face points reusing scene-map measurements (no OpenCV pass)."""
+    points: list[FaceTrackPoint] = []
+    tracking: list[dict[str, Any]] = []
+    for index, segment in enumerate(scene_map.segments):
+        overlap_start = max(float(segment.start_sec), float(start_sec))
+        overlap_end = min(float(segment.end_sec), float(end_sec))
+        if overlap_end <= overlap_start:
+            continue
+        midpoint = (overlap_start + overlap_end) / 2.0
+        tracking.append(
+            {
+                "segment_index": index,
+                "start_sec": round(overlap_start - float(start_sec), 6),
+                "end_sec": round(overlap_end - float(start_sec), 6),
+                "tracking_method": "scene_map",
+                "reason": "scene_map_reuse",
+                "frames_decoded": 1 if segment.has_face else 0,
+                "mean_luma": 0.0,
+            }
+        )
+        if not segment.has_face:
+            continue
+        points.append(
+            FaceTrackPoint(
+                time_sec=round(midpoint - float(start_sec), 6),
+                cx=float(segment.cx),
+                cy=float(segment.cy),
+                bw=float(segment.bw),
+                bh=float(segment.bh),
+                in_corner=bool(segment.in_corner),
+                detected=True,
+            )
+        )
+    return points, tracking
+
+
+def _write_shorts_upload_md(
+    short_dir: Path,
+    *,
+    short_name: str,
+    layout: str,
+    start_sec: float,
+    end_sec: float,
+    duration_sec: float,
+    transcript: EditedTranscript,
+) -> Path:
+    """Write publication-ready upload notes for one Short."""
+    sentences = [
+        " ".join(sentence.text.split())
+        for sentence in transcript.sentences
+        if sentence.text.strip()
+    ]
+    title = (sentences[0][:80] if sentences else short_name).strip()
+    description = " ".join(sentences)[:300].strip()
+    words: dict[str, int] = {}
+    for sentence in transcript.sentences:
+        for word in sentence.words:
+            token = word.word.strip(".,;:!?").casefold()
+            if len(token) >= 4 and token.isalpha():
+                words[token] = words.get(token, 0) + 1
+    hashtags = ["#shorts"]
+    for token, _count in sorted(words.items(), key=lambda item: (-item[1], item[0]))[:4]:
+        tag = "#" + token
+        if tag not in hashtags:
+            hashtags.append(tag)
+    body = (
+        f"# {title or short_name}\n\n"
+        + f"{description}\n\n"
+        + f"- Layout: {layout}\n"
+        + f"- Janela editada: {float(start_sec):.1f}s–{float(end_sec):.1f}s\n"
+        + f"- Duração: {float(duration_sec):.1f}s\n\n"
+        + " ".join(hashtags)
+        + "\n"
+    )
+    target = short_dir / "SHORTS_UPLOAD.md"
+    target.write_text(body, encoding="utf-8")
+    return target
+
+
+def _rotating_bottom_clips(
+    paths: list[Path],
+    *,
+    clean_name: str,
+    output: Path,
+    profile: Any,
+    top_h: int,
+    bottom_h: int,
+    target_width: int,
+    short_frames: int,
+    window_sec: float | None,
+    fit_mode: str,
+    bottom_media_start_sec: float,
+    warnings_out: list[str] | None = None,
+) -> tuple[list[Any], list[KdenliveClipItem], list[Path]]:
+    """Rotate bottom media items every ``window_sec`` (cover/blur).
+
+    ``window_sec=None`` picks a proportional window
+    (``min(6, max(4, duration / len(paths)))``). Each path is
+    prepared at most once and reused across loops; paths never
+    shown are returned as ``unused_paths``.
+    """
+    fps = profile.fps_num / max(1, profile.fps_den)
+    if window_sec is None:
+        duration_sec = short_frames / max(1.0, fps)
+        window_sec = min(
+            6.0,
+            max(4.0, duration_sec / max(1, len(paths))),
+        )
+    window_frames = max(1, int(round(float(window_sec) * fps)))
+    prepared: dict[Path, dict[str, Any]] = {}
+    rect = _static_rect(0, int(top_h), int(target_width), int(bottom_h))
+    clips: list[KdenliveClipItem] = []
+    cursor = 0
+    window_index = 0
+    while cursor < short_frames:
+        take_window = min(window_frames, short_frames - cursor)
+        path_idx = window_index % len(paths)
+        path = paths[path_idx]
+        if path not in prepared:
+            prepared[path] = _prepare_rotating_asset(
+                path,
+                index=path_idx,
+                clean_name=clean_name,
+                output=output,
+                profile=profile,
+                target_width=int(target_width),
+                bottom_h=int(bottom_h),
+                fit_mode=fit_mode,
+                short_frames=short_frames,
+                duration_sec=window_frames / max(1e-6, fps),
+                warnings_out=warnings_out,
+            )
+        entry = prepared[path]
+        asset_id = entry["asset_id"]
+        if entry["kind"] == "image":
+            clips.append(
+                KdenliveClipItem(
+                    asset_id=asset_id,
+                    timeline_in_frame=cursor,
+                    source_in_frame=0,
+                    duration_frames=take_window,
+                    av_group_key=f"{clean_name}_bottom",
+                    crop=entry.get("crop"),
+                    transform_keyframes=[
+                        KdenliveTransformKeyframe.model_validate(dict(entry.get("rect") or rect))
+                    ],
+                )
+            )
+        else:
+            usable = entry["usable_frames"]
+            source_in = entry["source_in_frame"]
+            remaining = take_window
+            position = cursor
+            while remaining > 0:
+                take = min(usable, remaining)
+                clips.append(
+                    KdenliveClipItem(
+                        asset_id=asset_id,
+                        timeline_in_frame=position,
+                        source_in_frame=source_in,
+                        duration_frames=take,
+                        av_group_key=f"{clean_name}_bottom",
+                        crop=entry.get("crop"),
+                        transform_keyframes=[
+                            KdenliveTransformKeyframe.model_validate(
+                                dict(entry.get("rect") or rect)
+                            )
+                        ],
+                    )
+                )
+                position += take
+                remaining -= take
+        cursor += take_window
+        window_index += 1
+    final_assets = [item["asset"] for item in prepared.values()]
+    unused_paths = [path for path in paths if path not in prepared]
+    return final_assets, clips, unused_paths
+
+
+def _compute_fallback_pip(
+    scene_map: SceneMap | None,
+    *,
+    start_sec: float,
+    end_sec: float,
+    points: list[FaceTrackPoint],
+) -> tuple[float, float, float, float] | None:
+    """Median corner/screen facecam box used when a segment lacks a face."""
+    if scene_map is not None and end_sec > start_sec:
+        overlapping = [
+            segment
+            for segment in scene_map.segments
+            if min(end_sec, float(segment.end_sec)) > max(start_sec, float(segment.start_sec))
+        ]
+        candidates = [segment for segment in overlapping if segment.in_corner]
+        if not candidates:
+            candidates = [
+                segment
+                for segment in overlapping
+                if segment.is_screen_recording and segment.has_face
+            ]
+        if candidates:
+            return (
+                float(statistics.median(float(segment.cx) for segment in candidates)),
+                float(statistics.median(float(segment.cy) for segment in candidates)),
+                float(statistics.median(float(segment.bw) for segment in candidates)),
+                float(statistics.median(float(segment.bh) for segment in candidates)),
+            )
+    corner_points = [point for point in points if point.in_corner]
+    if corner_points:
+        return (
+            float(statistics.median(point.cx for point in corner_points)),
+            float(statistics.median(point.cy for point in corner_points)),
+            float(statistics.median(point.bw for point in corner_points)),
+            float(statistics.median(point.bh for point in corner_points)),
+        )
+    return None
+
+
+def _clip_scene_flags(
+    scene_map: SceneMap,
+    *,
+    start_sec: float,
+    end_sec: float,
+) -> tuple[bool, bool, bool]:
+    """Overlap-weighted (screen, face, corner) flags for one clip."""
+    duration = max(1e-6, float(end_sec) - float(start_sec))
+    screen = face = corner = 0.0
+    for segment in scene_map.segments:
+        overlap = max(
+            0.0,
+            min(end_sec, float(segment.end_sec)) - max(start_sec, float(segment.start_sec)),
+        )
+        if overlap <= 0:
+            continue
+        if segment.is_screen_recording:
+            screen += overlap
+        if segment.has_face:
+            face += overlap
+        if segment.in_corner:
+            corner += overlap
+    return (
+        screen / duration >= 0.35,
+        face / duration >= 0.5,
+        corner / duration >= 0.35,
+    )
+
+
+def _normalize_rotated_bottom(
+    source: Path,
+    dest: Path,
+    *,
+    target_width: int,
+    bottom_h: int,
+) -> Path:
+    """Re-encode a rotated bottom video upright, cover-cropped."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    width = int(target_width)
+    height = int(bottom_h)
+    graph = (
+        f"scale={width}:{height}:force_original_aspect_ratio=increase,"
+        f"crop={width}:{height},format=yuv420p"
+    )
+    run_ffmpeg_safe(
+        [
+            find_ffmpeg(),
+            "-y",
+            "-i",
+            str(source),
+            "-vf",
+            graph,
+            "-an",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-crf",
+            "18",
+            "-pix_fmt",
+            "yuv420p",
+            "-metadata:s:v:0",
+            "rotate=0",
+            str(dest),
+        ],
+        timeout=360.0,
+        stage="short_bottom_autorotate",
+    )
+    return dest.resolve()
+
+
+def _prepare_rotating_asset(
+    path: Path,
+    *,
+    index: int,
+    clean_name: str,
+    output: Path,
+    profile: Any,
+    target_width: int,
+    bottom_h: int,
+    fit_mode: str,
+    short_frames: int,
+    duration_sec: float,
+    warnings_out: list[str] | None = None,
+) -> dict[str, Any]:
+    """Prepare one rotating bottom item (cover MKV or blur proxy)."""
+    asset_id = f"{clean_name}_bottom{index}"
+    suffix = path.suffix.casefold()
+    broll_dir = output / clean_name / "_dados" / "assets" / "broll"
+    if fit_mode == "cover":
+        if suffix not in _IMAGE_EXTENSIONS and suffix not in _VIDEO_EXTENSIONS:
+            raise ValueError("invalid_bottom_media")
+        if suffix in _VIDEO_EXTENSIONS:
+            try:
+                probe = probe_media(path)
+            except CoreMediaError as exc:
+                raise ValueError("invalid_bottom_media") from exc
+            if not probe.has_video or float(probe.duration_sec) < 0.2:
+                raise ValueError("invalid_bottom_media")
+            if int(getattr(probe, "rotation", 0) or 0) % 360 != 0:
+                original_name = path.name
+                path = _normalize_rotated_bottom(
+                    path,
+                    broll_dir / f"{asset_id}_upright.mkv",
+                    target_width=int(target_width),
+                    bottom_h=int(bottom_h),
+                )
+                if warnings_out is not None:
+                    warnings_out.append(f"short_bottom_media_autorotated:{original_name}")
+        fps = profile.fps_num / max(1, profile.fps_den)
+        prepared = _prepare_bottom_cover_clip(
+            path,
+            broll_dir / f"{clean_name}_bottom{index}.mkv",
+            target_width=int(target_width),
+            target_height=int(bottom_h),
+            duration_sec=float(duration_sec),
+            fps=fps,
+            motion_index=int(index),
+        )
+        try:
+            prepared_probe = probe_media(prepared)
+        except CoreMediaError as exc:
+            raise ValueError("invalid_bottom_media") from exc
+        frames = int(
+            prepared_probe.total_frames
+            or max(
+                1,
+                int(round(float(prepared_probe.duration_sec) * fps)),
+            )
+        )
+        asset = KdenliveAsset(
+            asset_id=asset_id,
+            path=str(prepared),
+            kind="video",
+            duration_frames=max(1, frames),
+            width=int(target_width),
+            height=int(bottom_h),
+            fps_num=int(prepared_probe.fps_num or profile.fps_num),
+            fps_den=int(prepared_probe.fps_den or profile.fps_den),
+            sample_rate=48000,
+            channels=0,
+            video_index=max(0, int(prepared_probe.video_stream_index)),
+            audio_index=-1,
+        )
+        return {
+            "asset_id": asset_id,
+            "asset": asset,
+            "kind": "video",
+            "crop": None,
+            "rect": None,
+            "usable_frames": max(1, frames),
+            "source_in_frame": 0,
+        }
+    if fit_mode == "blur_bg" and suffix in _IMAGE_EXTENSIONS:
+        prepared = _prepare_bottom_image_blurbg(
+            path,
+            broll_dir / f"{clean_name}_bottom{index}.png",
+            width=int(target_width),
+            height=int(bottom_h),
+        )
+        asset = KdenliveAsset(
+            asset_id=asset_id,
+            path=str(prepared),
+            kind="image",
+            duration_frames=max(1, int(short_frames)),
+            width=int(target_width),
+            height=int(bottom_h),
+            fps_num=profile.fps_num,
+            fps_den=profile.fps_den,
+        )
+        return {
+            "asset_id": asset_id,
+            "asset": asset,
+            "kind": "image",
+            "crop": None,
+            "rect": None,
+        }
+    if suffix not in _VIDEO_EXTENSIONS:
+        raise ValueError("invalid_bottom_media")
+    try:
+        probe = probe_media(path)
+    except CoreMediaError as exc:
+        raise ValueError("invalid_bottom_media") from exc
+    if not probe.has_video or float(probe.duration_sec) < 0.2:
+        raise ValueError("invalid_bottom_media")
+    if int(getattr(probe, "rotation", 0) or 0) % 360 != 0:
+        original_name = path.name
+        path = _normalize_rotated_bottom(
+            path,
+            broll_dir / f"{asset_id}_upright.mkv",
+            target_width=int(target_width),
+            bottom_h=int(bottom_h),
+        )
+        if warnings_out is not None:
+            warnings_out.append(f"short_bottom_media_autorotated:{original_name}")
+        probe = probe_media(path)
+    prepared = _prepare_bottom_video_blurbg(
+        path,
+        broll_dir / f"{clean_name}_bottom{index}.mkv",
+        width=int(target_width),
+        height=int(bottom_h),
+        start_sec=0.0,
+        duration_sec=float(probe.duration_sec),
+        probe=probe,
+    )
+    try:
+        prepared_probe = probe_media(prepared)
+    except CoreMediaError as exc:
+        raise ValueError("invalid_bottom_media") from exc
+    fps = profile.fps_num / max(1, profile.fps_den)
+    frames = int(
+        prepared_probe.total_frames
+        or max(
+            1,
+            int(round(float(prepared_probe.duration_sec) * fps)),
+        )
+    )
+    asset = KdenliveAsset(
+        asset_id=asset_id,
+        path=str(prepared),
+        kind="video",
+        duration_frames=max(1, frames),
+        width=int(target_width),
+        height=int(bottom_h),
+        fps_num=int(prepared_probe.fps_num or profile.fps_num),
+        fps_den=int(prepared_probe.fps_den or profile.fps_den),
+        sample_rate=48000,
+        channels=0,
+        video_index=max(0, int(prepared_probe.video_stream_index)),
+        audio_index=-1,
+    )
+    return {
+        "asset_id": asset_id,
+        "asset": asset,
+        "kind": "video",
+        "crop": None,
+        "rect": None,
+        "usable_frames": max(1, frames),
+        "source_in_frame": 0,
+    }
+
+
+def _prepare_single_bottom_cover(
+    bottom_path: Path,
+    *,
+    clean_name: str,
+    output: Path,
+    profile: Any,
+    target_width: int,
+    top_h: int,
+    bottom_h: int,
+    short_duration: float,
+    short_frames: int,
+    fps: float,
+    warnings_out: list[str] | None = None,
+    source_in_sec: float = 0.0,
+) -> tuple[KdenliveAsset, list[KdenliveClipItem]]:
+    """Prepare one bottom media as cover+Ken Burns MKV placed in V2."""
+    suffix = bottom_path.suffix.casefold()
+    if suffix not in _IMAGE_EXTENSIONS and suffix not in _VIDEO_EXTENSIONS:
+        raise ValueError("invalid_bottom_media")
+    broll_dir = output / clean_name / "_dados" / "assets" / "broll"
+    prepared_path = bottom_path
+    if suffix in _VIDEO_EXTENSIONS:
+        try:
+            probe = probe_media(bottom_path)
+        except CoreMediaError as exc:
+            raise ValueError("invalid_bottom_media") from exc
+        if not probe.has_video:
+            raise ValueError("invalid_bottom_media")
+        if float(probe.duration_sec) < 0.2:
+            raise ValueError("short_bottom_media_too_short")
+        if int(getattr(probe, "rotation", 0) or 0) % 360 != 0:
+            original_name = bottom_path.name
+            prepared_path = _normalize_rotated_bottom(
+                bottom_path,
+                broll_dir / f"{clean_name}_bottom_upright.mkv",
+                target_width=int(target_width),
+                bottom_h=int(bottom_h),
+            )
+            if warnings_out is not None:
+                warnings_out.append(f"short_bottom_media_autorotated:{original_name}")
+            try:
+                probe = probe_media(prepared_path)
+            except CoreMediaError as exc:
+                raise ValueError("invalid_bottom_media") from exc
+            if not probe.has_video:
+                raise ValueError("invalid_bottom_media")
+    prepared = _prepare_bottom_cover_clip(
+        prepared_path,
+        broll_dir / f"{clean_name}_bottom.mkv",
+        target_width=int(target_width),
+        target_height=int(bottom_h),
+        duration_sec=float(short_duration),
+        fps=float(fps),
+        motion_index=0,
+        source_in_sec=(float(source_in_sec) if source_in_sec else 0.0),
+    )
+    try:
+        prepared_probe = probe_media(prepared)
+    except CoreMediaError as exc:
+        raise ValueError("invalid_bottom_media") from exc
+    frames = int(
+        prepared_probe.total_frames
+        or max(
+            1,
+            int(round(float(prepared_probe.duration_sec) * float(fps))),
+        )
+    )
+    usable = max(1, frames)
+    asset = KdenliveAsset(
+        asset_id=f"{clean_name}_bottom",
+        path=str(prepared),
+        kind="video",
+        duration_frames=usable,
+        width=int(target_width),
+        height=int(bottom_h),
+        fps_num=int(prepared_probe.fps_num or profile.fps_num),
+        fps_den=int(prepared_probe.fps_den or profile.fps_den),
+        sample_rate=48000,
+        channels=0,
+        video_index=max(0, int(prepared_probe.video_stream_index)),
+        audio_index=-1,
+    )
+    rect = _static_rect(0, int(top_h), int(target_width), int(bottom_h))
+    clips: list[KdenliveClipItem] = []
+    cursor = 0
+    while cursor < int(short_frames):
+        take = min(usable, int(short_frames) - cursor)
+        clips.append(
+            KdenliveClipItem(
+                asset_id=asset.asset_id,
+                timeline_in_frame=cursor,
+                source_in_frame=0,
+                duration_frames=take,
+                av_group_key=f"{clean_name}_bottom",
+                crop=None,
+                transform_keyframes=[KdenliveTransformKeyframe.model_validate(dict(rect))],
+            )
+        )
+        cursor += take
+    return asset, clips
+
+
+def create_short_project(
+    *,
+    output_dir: Path,
+    start_sec: float,
+    end_sec: float,
+    job_state_path: Path | None = None,
+    video_path: Path | None = None,
+    transcript_path: Path | None = None,
+    layout: ShortLayout = "full_face",
+    bottom_media_path: str = "",
+    bottom_media_paths: list[str] | None = None,
+    bottom_media_start_sec: float = 0.0,
+    bottom_fit_mode: Literal["cover", "blur_bg"] = "cover",
+    subtitle_ass_path: str = "",
+    track_face: bool = True,
+    speaker_x_hint: float | None = None,
+    generate_qa_sheet: bool = False,
+    qa_timeout_sec: float = 0.0,
+    split_ratio: float = 0.50,
+    max_loop_repeats: float | None = None,
+    short_name: str = "short_01",
+    target_width: int = 1080,
+    target_height: int = 1920,
+    source_mode: ShortSourceMode = "from_long_job",
+    pip_corner: str = "bottom_right",
+) -> ShortCreateResult:
+    """Create a 9:16 Short envelope project without generating MP4."""
+    _create_started = time.perf_counter()
+    configure_clean_cli()
+    if job_state_path is None and video_path is None:
+        raise ValueError("missing_short_input")
+    if end_sec <= start_sec or start_sec < 0:
+        raise ValueError("invalid_short_bounds")
+    if layout == "split_screen" and not (0.15 <= split_ratio <= 0.85):
+        raise ValueError("invalid_split_ratio")
+    if bottom_fit_mode not in {"cover", "blur_bg"}:
+        raise ValueError("invalid_bottom_fit_mode")
+    if speaker_x_hint is not None and not (0.0 <= float(speaker_x_hint) <= 1.0):
+        raise ValueError("invalid_speaker_x_hint")
+    if source_mode not in {"from_long_job", "standalone_vertical"}:
+        raise ValueError("invalid_source_mode")
+    if pip_corner not in {
+        "top_left",
+        "top_right",
+        "bottom_left",
+        "bottom_right",
+    }:
+        raise ValueError("invalid_pip_corner")
+    output = Path(output_dir)
+    _raw_bottoms = list(bottom_media_paths or [])
+    if not _raw_bottoms and bottom_media_path:
+        _raw_bottoms = [bottom_media_path]
+    subtitle_path: Path | None = None
+    if subtitle_ass_path:
+        subtitle_path = Path(subtitle_ass_path).expanduser()
+        if not subtitle_path.is_absolute():
+            subtitle_path = Path.cwd() / subtitle_path
+        if not subtitle_path.is_file():
+            raise FileNotFoundError("subtitle_not_found")
+        subtitle_path = subtitle_path.resolve()
+
+    if job_state_path is not None:
+        _candidate = Path(job_state_path).expanduser()
+        if _candidate.is_file() and _candidate.suffix.lower() not in {".json"}:
+            _cloned: dict[str, Any] = {}
+            try:
+                _cloned = clone_cached_base_job(
+                    _candidate.resolve(),
+                    output / "_shared_clone",
+                )
+            except Exception:  # noqa: BLE001 - cache is best-effort
+                _cloned = {}
+            if _cloned.get("hit") and _cloned.get("job_state_path"):
+                job_state_path = Path(str(_cloned["job_state_path"]))
+            elif _candidate.suffix.lower() in _VIDEO_EXTENSIONS:
+                video_path = str(_candidate)
+                job_state_path = None
+    transcript: EditedTranscript
+    base: BaseTimeline
+    source_video: Path
+    original_job: JobState | None = None
+    original_job_dir: Path | None = None
+    original_job_path: Path | None = None
+    if job_state_path is not None:
+        original_job_path = Path(job_state_path).expanduser()
+        original_job_dir = original_job_path.resolve().parent
+        original_job = read_json_model(original_job_path, JobState)
+        base = _load_base_timeline(original_job, original_job_path)
+        transcript = _load_transcript(
+            original_job,
+            original_job_path,
+            Path(transcript_path) if transcript_path else None,
+        )
+        source_video = _resolve_path(
+            original_job_path.parent,
+            original_job.source_video,
+        )
+    else:
+        video = Path(str(video_path)).expanduser().resolve()
+        base = base_timeline_from_video(video)
+        transcript, _resolved = resolve_transcript(
+            video,
+            transcript_path=(Path(transcript_path) if transcript_path else None),
+            work_dir=output / "work",
+        )
+        source_video = video
+    preserve_native_framing = source_mode == "standalone_vertical"
+    if preserve_native_framing:
+        if base.profile.height <= base.profile.width:
+            raise ValueError("standalone_vertical_requires_portrait_video")
+
+    if (
+        not _raw_bottoms
+        and layout in {"split_screen", "faceless_broll", "broll_with_face_pip"}
+        and original_job is not None
+        and original_job_path is not None
+    ):
+        _raw_bottoms = _discover_job_broll_media(original_job_path, original_job)
+    bottom_paths: list[Path] = []
+    for _raw in _raw_bottoms:
+        _candidate = Path(str(_raw)).expanduser()
+        if not _candidate.is_absolute():
+            _candidate = Path.cwd() / _candidate
+        if not _candidate.is_file():
+            raise FileNotFoundError("short_bottom_media_missing")
+        bottom_paths.append(_candidate.resolve())
+    if layout == "broll_with_face_pip" and not bottom_paths:
+        bottom_paths = [source_video.resolve()]
+    bottom_path: Path | None = bottom_paths[0] if bottom_paths else None
+    if layout == "faceless_broll" and not bottom_paths:
+        raise ValueError("faceless_broll_requires_media")
+
+    scene_map_obj: SceneMap | None = None
+    if original_job is not None:
+        _job_profile = resolve_job_profile(original_job)
+        if speaker_x_hint is None and _job_profile.speaker_x_hint is not None:
+            speaker_x_hint = float(_job_profile.speaker_x_hint)
+        scene_map_obj = load_scene_map(original_job)
+    edited_duration = float(base.edited_duration_sec)
+    if edited_duration <= 0:
+        edited_duration = float(transcript.edited_duration_sec)
+    if start_sec >= edited_duration:
+        raise ValueError("invalid_short_bounds")
+    end_sec = min(float(end_sec), edited_duration)
+    if end_sec <= start_sec:
+        raise ValueError("invalid_short_bounds")
+
+    original_profile = base.profile
+    source_asset = next(
+        (asset for asset in base.assets if asset.kind == "video"),
+        base.assets[0] if base.assets else None,
+    )
+    source_width = int(source_asset.width if source_asset else original_profile.width)
+    source_height = int(source_asset.height if source_asset else original_profile.height)
+    if source_width <= 0:
+        source_width = original_profile.width
+    if source_height <= 0:
+        source_height = original_profile.height
+
+    sliced_base = slice_base_timeline(
+        base,
+        float(start_sec),
+        float(end_sec),
+        target_width=int(target_width),
+        target_height=int(target_height),
+    )
+    sliced_transcript = slice_edited_transcript(
+        transcript,
+        float(start_sec),
+        float(end_sec),
+        target_width=int(target_width),
+        target_height=int(target_height),
+    )
+    short_duration = float(sliced_base.edited_duration_sec)
+    short_frames = max(
+        1,
+        _frame_at(short_duration, sliced_base.profile),
+    )
+
+    clean_name_early = _sanitize_name(short_name)
+    points: list[FaceTrackPoint] = []
+    tracking_method = "centered_fallback"
+    segment_tracking: list[dict[str, Any]] = []
+    short_warnings: list[str] = []
+    bottom_media_repeat_factor = 0.0
+    adapted_non_screen_segments_count = 0
+    pip_segments_count = 0
+    if layout in {"split_screen", "faceless_broll", "broll_with_face_pip"} and bottom_paths:
+        _unique_bottom_duration = 0.0
+        for _bottom in bottom_paths:
+            if _bottom.suffix.lower() in _VIDEO_EXTENSIONS:
+                try:
+                    _unique_bottom_duration += float(probe_media(_bottom).duration_sec)
+                except CoreMediaError:
+                    _unique_bottom_duration += 0.0
+        if _unique_bottom_duration > 0:
+            bottom_media_repeat_factor = round(
+                short_duration / max(0.1, _unique_bottom_duration), 2
+            )
+            if bottom_media_repeat_factor > 3.0:
+                if max_loop_repeats is not None and bottom_media_repeat_factor > float(
+                    max_loop_repeats
+                ):
+                    raise ValueError("short_bottom_media_loop_exceeded")
+                short_warnings.append("short_bottom_media_excessive_loop")
+    if speaker_x_hint is not None:
+        source_segments = map_edited_window_to_source(
+            base,
+            float(start_sec),
+            float(end_sec),
+        )
+        points, tracking_method, segment_tracking = track_speaker_from_segments_detailed(
+            source_video,
+            source_segments,
+            speaker_x_hint=float(speaker_x_hint),
+        )
+    elif track_face and layout != "faceless_broll":
+        scene_points: list[FaceTrackPoint] = []
+        scene_tracking: list[dict[str, Any]] = []
+        if scene_map_obj is not None:
+            scene_points, scene_tracking = _points_from_scene_map(
+                scene_map_obj,
+                start_sec=float(start_sec),
+                end_sec=float(end_sec),
+            )
+        if scene_points:
+            points = scene_points
+            tracking_method = "scene_map"
+            segment_tracking = scene_tracking
+        else:
+            source_segments = map_edited_window_to_source(
+                base,
+                float(start_sec),
+                float(end_sec),
+            )
+            points, tracking_method, segment_tracking = track_speaker_from_segments_detailed(
+                source_video,
+                source_segments,
+                progress_dir=output / clean_name_early / "work",
+            )
+    if tracking_method == "centered_fallback":
+        short_warnings.append("face_tracking_fallback_centered")
+    pip_face_box: tuple[float, float, float, float] = (
+        0.5,
+        0.35,
+        0.22,
+        0.30,
+    )
+    if layout == "broll_with_face_pip":
+        if points and tracking_method != "centered_fallback":
+            pip_face_box = _segment_face_box(
+                points,
+                clip_start=0.0,
+                clip_end=short_duration,
+            )
+        else:
+            short_warnings.append("face_not_detected_center_fallback")
+    if points:
+        speaker_cx_median = float(statistics.median(point.cx for point in points))
+    elif speaker_x_hint is not None:
+        speaker_cx_median = float(speaker_x_hint)
+    else:
+        speaker_cx_median = 0.5
+
+    video_tracks = [track for track in sliced_base.tracks if track.kind == "video"]
+    if layout == "faceless_broll":
+        _assets, _clips, _unused_bottoms = _rotating_bottom_clips(
+            bottom_paths,
+            clean_name=clean_name_early,
+            output=output,
+            profile=sliced_base.profile,
+            top_h=0,
+            bottom_h=int(target_height),
+            target_width=int(target_width),
+            short_frames=short_frames,
+            window_sec=None,
+            fit_mode=bottom_fit_mode,
+            bottom_media_start_sec=float(bottom_media_start_sec),
+        )
+        _tracks = []
+        for _track in sliced_base.tracks:
+            if _track.kind == "video" and _track.name == "V1":
+                _tracks.append(_track.model_copy(update={"clips": []}))
+            else:
+                _tracks.append(_track)
+        _tracks.append(KdenliveTrackSpec(name="V2", kind="video", clips=_clips))
+        if _unused_bottoms:
+            short_warnings.append(
+                "short_bottom_media_unused:" + ",".join(path.name for path in _unused_bottoms)
+            )
+        sliced_base = sliced_base.model_copy(
+            update={
+                "tracks": _tracks,
+                "assets": [*sliced_base.assets, *_assets],
+            }
+        )
+    elif layout == "broll_with_face_pip":
+        _source_video_track_early = next(
+            (track for track in sliced_base.tracks if track.kind == "video" and track.name == "V1"),
+            next(
+                (track for track in sliced_base.tracks if track.kind == "video"),
+                None,
+            ),
+        )
+        try:
+            _assets, _clips, _unused_bottoms = _rotating_bottom_clips(
+                bottom_paths,
+                clean_name=clean_name_early,
+                output=output,
+                profile=sliced_base.profile,
+                top_h=0,
+                bottom_h=int(target_height),
+                target_width=int(target_width),
+                short_frames=short_frames,
+                window_sec=None,
+                fit_mode=bottom_fit_mode,
+                bottom_media_start_sec=float(bottom_media_start_sec),
+                warnings_out=short_warnings,
+            )
+        except (CoreMediaError, ValueError):
+            _assets = []
+            _unused_bottoms = []
+            _full_rect = _static_rect(0, 0, int(target_width), int(target_height))
+            _clips = [
+                source_clip.model_copy(
+                    update={
+                        "av_group_key": f"{clean_name_early}_bottom",
+                        "crop": None,
+                        "transform_keyframes": [
+                            KdenliveTransformKeyframe.model_validate(dict(_full_rect))
+                        ],
+                    }
+                )
+                for source_clip in (
+                    _source_video_track_early.clips if _source_video_track_early is not None else []
+                )
+            ]
+            if not _clips:
+                raise
+        if _unused_bottoms:
+            short_warnings.append(
+                "short_bottom_media_unused:" + ",".join(path.name for path in _unused_bottoms)
+            )
+        safe_pip = safe_area_for("portrait_9_16")
+        pip_w = max(2, int(round(int(target_width) * 0.30)))
+        pip_h = max(
+            2,
+            int(round(pip_w * int(target_height) / max(1, int(target_width)))),
+        )
+        if pip_corner == "top_left":
+            pip_x, pip_y = safe_pip.left_px, safe_pip.top_px
+        elif pip_corner == "top_right":
+            pip_x = int(target_width) - safe_pip.right_px - pip_w
+            pip_y = safe_pip.top_px
+        elif pip_corner == "bottom_left":
+            pip_x = safe_pip.left_px
+            pip_y = int(target_height) - safe_pip.bottom_px - pip_h
+        else:
+            pip_x = int(target_width) - safe_pip.right_px - pip_w
+            pip_y = int(target_height) - safe_pip.bottom_px - pip_h
+        pip_rect = _static_rect(
+            max(0, min(int(target_width) - pip_w, pip_x)),
+            max(0, min(int(target_height) - pip_h, pip_y)),
+            pip_w,
+            pip_h,
+        )
+        source_video_track = _source_video_track_early
+        _fps_pip = sliced_base.profile.fps_num / max(1, sliced_base.profile.fps_den)
+        pip_assets: list[KdenliveAsset] = []
+        pip_clips: list[KdenliveClipItem] = []
+        source_clips = list(source_video_track.clips) if source_video_track is not None else []
+        for pip_index, source_clip in enumerate(source_clips, start=1):
+            if points and tracking_method != "centered_fallback":
+                _seg_cx, _seg_cy, _seg_bw, _seg_bh = _segment_face_box(
+                    points,
+                    clip_start=source_clip.timeline_in_frame / _fps_pip,
+                    clip_end=(source_clip.timeline_in_frame + source_clip.duration_frames)
+                    / _fps_pip,
+                )
+            else:
+                _seg_cx, _seg_cy, _seg_bw, _seg_bh = pip_face_box
+            pip_crop = compute_safe_face_crop(
+                source_width,
+                source_height,
+                pip_w,
+                pip_h,
+                cx=_seg_cx,
+                cy=_seg_cy,
+                bw=_seg_bw,
+                bh=_seg_bh,
+            )
+            asset_id = f"{clean_name_early}_facepip_{pip_index}"
+            dest = (
+                output
+                / clean_name_early
+                / "_dados"
+                / "assets"
+                / "broll"
+                / f"{clean_name_early}_facepip_{pip_index}.mkv"
+            )
+            try:
+                prepared_pip = _prepare_screen_split_clip(
+                    source_video,
+                    dest,
+                    source_in_sec=source_clip.source_in_frame / _fps_pip,
+                    duration_sec=source_clip.duration_frames / _fps_pip,
+                    crop_rect=pip_crop,
+                    target_width=pip_w,
+                    bottom_h=pip_h,
+                    fps=_fps_pip,
+                )
+                pip_probe = probe_media(prepared_pip)
+            except (CoreMediaError, ValueError):
+                # Dummy/fixture sources without decodable video still
+                # produce a valid project: reference the base asset with
+                # an explicit crop + qtblend PiP rect.
+                crop_w, crop_h, crop_x, crop_y = pip_crop
+                fallback_crop = KdenliveCropSpec(
+                    left=max(0, int(crop_x)),
+                    top=max(0, int(crop_y)),
+                    right=max(
+                        0,
+                        int(source_width) - int(crop_x) - int(crop_w),
+                    ),
+                    bottom=max(
+                        0,
+                        int(source_height) - int(crop_y) - int(crop_h),
+                    ),
+                )
+                pip_clips.append(
+                    KdenliveClipItem(
+                        asset_id=source_clip.asset_id,
+                        timeline_in_frame=source_clip.timeline_in_frame,
+                        source_in_frame=source_clip.source_in_frame,
+                        duration_frames=source_clip.duration_frames,
+                        av_group_key=f"{clean_name_early}_facepip",
+                        crop=fallback_crop,
+                        transform_keyframes=[
+                            KdenliveTransformKeyframe.model_validate(dict(pip_rect))
+                        ],
+                    )
+                )
+                continue
+            pip_frames = int(
+                pip_probe.total_frames
+                or max(
+                    1,
+                    int(round(float(pip_probe.duration_sec) * _fps_pip)),
+                )
+            )
+            pip_assets.append(
+                KdenliveAsset(
+                    asset_id=asset_id,
+                    path=str(prepared_pip),
+                    kind="video",
+                    duration_frames=max(1, pip_frames),
+                    width=pip_w,
+                    height=pip_h,
+                    fps_num=int(pip_probe.fps_num or sliced_base.profile.fps_num),
+                    fps_den=int(pip_probe.fps_den or sliced_base.profile.fps_den),
+                    sample_rate=48000,
+                    channels=0,
+                    video_index=max(0, int(pip_probe.video_stream_index)),
+                    audio_index=-1,
+                )
+            )
+            pip_clips.append(
+                KdenliveClipItem(
+                    asset_id=asset_id,
+                    timeline_in_frame=source_clip.timeline_in_frame,
+                    source_in_frame=0,
+                    duration_frames=source_clip.duration_frames,
+                    av_group_key=f"{clean_name_early}_facepip",
+                    crop=None,
+                    transform_keyframes=[KdenliveTransformKeyframe.model_validate(dict(pip_rect))],
+                )
+            )
+        pip_segments_count = len(pip_clips)
+        sliced_base = sliced_base.model_copy(
+            update={
+                "assets": [
+                    *sliced_base.assets,
+                    *_assets,
+                    *pip_assets,
+                ],
+                "tracks": [
+                    *sliced_base.tracks,
+                    KdenliveTrackSpec(
+                        name="V2",
+                        kind="video",
+                        clips=_clips,
+                    ),
+                    KdenliveTrackSpec(
+                        name="V3",
+                        kind="video",
+                        clips=pip_clips,
+                    ),
+                ],
+            }
+        )
+    elif layout == "full_face":
+        # Cover-fill qtblend per clip (no avfilter.crop): the
+        # uncropped producer is scaled to cover the whole
+        # 1080x1920 canvas (never letterboxed by MLT's crop
+        # normalizer) and camera_fx composes cleanly on top via
+        # the envelope's base-transform composition.
+        _fps_ff = sliced_base.profile.fps_num / max(1, sliced_base.profile.fps_den)
+        _corner_warned = False
+        new_tracks: list[KdenliveTrackSpec] = []
+        for track in sliced_base.tracks:
+            if track.kind != "video":
+                new_tracks.append(track)
+                continue
+            clips = []
+            for clip in track.clips:
+                _clip_start = clip.timeline_in_frame / _fps_ff
+                _clip_end = (clip.timeline_in_frame + clip.duration_frames) / _fps_ff
+                _seg_points = [
+                    pt for pt in points if _clip_start <= pt.time_sec < _clip_end
+                ] or points
+                if preserve_native_framing:
+                    _rect = _cover_area_rect(
+                        source_width=source_width,
+                        source_height=source_height,
+                        area_width=int(target_width),
+                        area_height=int(target_height),
+                        origin_x=0,
+                        origin_y=0,
+                        center_x_frac=0.5,
+                        center_y_frac=0.5,
+                    )
+                    clips.append(
+                        clip.model_copy(
+                            update={
+                                "crop": None,
+                                "transform_keyframes": [
+                                    KdenliveTransformKeyframe.model_validate(dict(_rect))
+                                ],
+                            }
+                        )
+                    )
+                    continue
+                _cx = (
+                    float(statistics.median(pt.cx for pt in _seg_points))
+                    if _seg_points
+                    else speaker_cx_median
+                )
+                _cy = float(statistics.median(pt.cy for pt in _seg_points)) if _seg_points else 0.5
+                _bw = float(statistics.median(pt.bw for pt in _seg_points)) if _seg_points else 0.0
+                _rect = _cover_area_rect(
+                    source_width=source_width,
+                    source_height=source_height,
+                    area_width=int(target_width),
+                    area_height=int(target_height),
+                    origin_x=0,
+                    origin_y=0,
+                    center_x_frac=_cx,
+                    center_y_frac=_cy,
+                )
+                if _is_corner_face(_seg_points, _cx, _bw):
+                    if not _corner_warned:
+                        short_warnings.append(
+                            "pip_corner_face_detected_consider_screen_speaker_split"
+                        )
+                        _corner_warned = True
+                    _rect = _zoom_cover_rect(
+                        _rect,
+                        zoom=1.45,
+                        center_x_frac=_cx,
+                        center_y_frac=_cy,
+                        area_width=int(target_width),
+                        area_height=int(target_height),
+                    )
+                clips.append(
+                    clip.model_copy(
+                        update={
+                            "crop": None,
+                            "transform_keyframes": [
+                                KdenliveTransformKeyframe.model_validate(dict(_rect))
+                            ],
+                        }
+                    )
+                )
+            new_tracks.append(track.model_copy(update={"clips": clips}))
+        sliced_base = sliced_base.model_copy(update={"tracks": new_tracks})
+    else:
+        is_speaker_split = layout == "screen_speaker_split"
+        if is_speaker_split:
+            top_h = int(target_height) // 2
+        else:
+            top_h = int(round(int(target_height) * float(split_ratio)))
+        if top_h % 2:
+            top_h -= 1
+        top_h = max(2, min(int(target_height) - 2, top_h))
+        bottom_h = int(target_height) - top_h
+        if points:
+            center_x = float(statistics.median(p.cx for p in points))
+            center_y = float(statistics.median(p.cy for p in points))
+        else:
+            center_x = 0.5
+            center_y = 0.5
+        presenter_crop: KdenliveCropSpec | None = None
+        if not is_speaker_split:
+            presenter_crop = _safe_face_crop_spec(
+                points,
+                source_width=source_width,
+                source_height=source_height,
+                target_width=int(target_width),
+                target_height=top_h,
+            ) or _cover_crop_spec(
+                source_width=source_width,
+                source_height=source_height,
+                aspect=int(target_width) / top_h,
+                center_x_frac=center_x,
+                center_y_frac=center_y,
+            )
+        # Cover rect (not a static rect): MLT's avfilter.crop does
+        # not propagate cropped geometry to a following qtblend, so
+        # the rect must frame the uncropped producer to cover the
+        # top area in every MLT build (Kdenlive included).
+        top_rect = _cover_area_rect(
+            source_width=source_width,
+            source_height=source_height,
+            area_width=int(target_width),
+            area_height=top_h,
+            origin_x=0,
+            origin_y=0,
+            center_x_frac=center_x,
+            center_y_frac=center_y,
+        )
+        if layout == "split_screen" and points:
+            _median_bw = float(statistics.median(point.bw for point in points))
+            if _is_corner_face(points, center_x, _median_bw):
+                short_warnings.append("pip_corner_face_detected_consider_screen_speaker_split")
+                top_rect = _zoom_cover_rect(
+                    top_rect,
+                    zoom=1.45,
+                    center_x_frac=center_x,
+                    center_y_frac=center_y,
+                    area_width=int(target_width),
+                    area_height=top_h,
+                )
+        bottom_rect = _static_rect(0, top_h, int(target_width), bottom_h)
+        new_tracks = []
+        _fps = sliced_base.profile.fps_num / sliced_base.profile.fps_den
+        _fallback_pip: tuple[float, float, float, float] | None = None
+        _seg_full_face: set[tuple[int, int]] = set()
+        if is_speaker_split:
+            _fallback_pip = _compute_fallback_pip(
+                scene_map_obj,
+                start_sec=float(start_sec),
+                end_sec=float(end_sec),
+                points=points,
+            )
+        if is_speaker_split and scene_map_obj is not None:
+            for _track in sliced_base.tracks:
+                if _track.kind != "video":
+                    continue
+                for _clip in _track.clips:
+                    _abs_start = float(start_sec) + (_clip.timeline_in_frame / _fps)
+                    _abs_end = _abs_start + (_clip.duration_frames / _fps)
+                    _key = (
+                        _clip.timeline_in_frame,
+                        _clip.duration_frames,
+                    )
+                    _clip_screen, _clip_face, _clip_corner = _clip_scene_flags(
+                        scene_map_obj,
+                        start_sec=_abs_start,
+                        end_sec=_abs_end,
+                    )
+                    if not _clip_screen and _clip_face and not _clip_corner:
+                        _seg_full_face.add(_key)
+            adapted_non_screen_segments_count = len(_seg_full_face)
+        for track in sliced_base.tracks:
+            if track.kind != "video":
+                new_tracks.append(track)
+                continue
+            clips = []
+            for clip in track.clips:
+                if is_speaker_split:
+                    _clip_start = clip.timeline_in_frame / _fps
+                    _clip_end = (clip.timeline_in_frame + clip.duration_frames) / _fps
+                    _seg_cx, _seg_cy, _seg_bw, _seg_bh = _segment_face_box(
+                        points,
+                        clip_start=_clip_start,
+                        clip_end=_clip_end,
+                    )
+                    _seg_key = (
+                        clip.timeline_in_frame,
+                        clip.duration_frames,
+                    )
+                    if _seg_key in _seg_full_face:
+                        # Genuine full-presenter camera segment:
+                        # cover the whole 9:16 frame.
+                        _seg_crop = None
+                        _seg_rect = _cover_area_rect(
+                            source_width=source_width,
+                            source_height=source_height,
+                            area_width=int(target_width),
+                            area_height=int(target_height),
+                            origin_x=0,
+                            origin_y=0,
+                            center_x_frac=_seg_cx,
+                            center_y_frac=_seg_cy,
+                        )
+                    else:
+                        # Screen/no-face segment: pure qtblend
+                        # close-up of the presenter face (no
+                        # avfilter.crop) using fallback PiP when
+                        # available; V2 covers the bottom half.
+                        if _fallback_pip is not None:
+                            _seg_cx, _seg_cy, _seg_bw, _seg_bh = _fallback_pip
+                        _seg_crop = None
+                        _seg_rect = _closeup_face_rect(
+                            source_width=source_width,
+                            source_height=source_height,
+                            area_width=int(target_width),
+                            area_height=top_h,
+                            cx=_seg_cx,
+                            cy=_seg_cy,
+                            bw=_seg_bw,
+                            bh=_seg_bh,
+                        )
+                else:
+                    _seg_crop = presenter_crop
+                    _seg_rect = top_rect
+                clips.append(
+                    clip.model_copy(
+                        update={
+                            "crop": _seg_crop,
+                            "transform_keyframes": [
+                                KdenliveTransformKeyframe.model_validate(dict(_seg_rect))
+                            ],
+                        }
+                    )
+                )
+            new_tracks.append(track.model_copy(update={"clips": clips}))
+        sliced_base = sliced_base.model_copy(update={"tracks": new_tracks})
+
+        clean_name = _sanitize_name(short_name)
+        if layout == "split_screen" and len(bottom_paths) >= 2:
+            _assets2, _clips2, _unused2 = _rotating_bottom_clips(
+                bottom_paths,
+                clean_name=clean_name,
+                output=output,
+                profile=sliced_base.profile,
+                top_h=top_h,
+                bottom_h=bottom_h,
+                target_width=int(target_width),
+                short_frames=short_frames,
+                window_sec=None,
+                fit_mode=bottom_fit_mode,
+                bottom_media_start_sec=float(bottom_media_start_sec),
+                warnings_out=short_warnings,
+            )
+            if _unused2:
+                short_warnings.append(
+                    "short_bottom_media_unused:" + ",".join(path.name for path in _unused2)
+                )
+            sliced_base = sliced_base.model_copy(
+                update={
+                    "assets": [*sliced_base.assets, *_assets2],
+                    "tracks": [
+                        *sliced_base.tracks,
+                        KdenliveTrackSpec(name="V2", kind="video", clips=_clips2),
+                    ],
+                }
+            )
+        elif bottom_path is not None:
+            if bottom_fit_mode == "cover":
+                bottom_asset, bottom_clips = _prepare_single_bottom_cover(
+                    bottom_path,
+                    clean_name=clean_name,
+                    output=output,
+                    profile=sliced_base.profile,
+                    target_width=int(target_width),
+                    top_h=top_h,
+                    bottom_h=bottom_h,
+                    short_duration=short_duration,
+                    short_frames=short_frames,
+                    fps=_fps,
+                    warnings_out=short_warnings,
+                )
+            elif bottom_path.suffix.lower() in _IMAGE_EXTENSIONS:
+                prepared_bottom = _prepare_bottom_image_blurbg(
+                    bottom_path,
+                    output
+                    / clean_name
+                    / "_dados"
+                    / "assets"
+                    / "broll"
+                    / f"{clean_name}_bottom.png",
+                    width=int(target_width),
+                    height=bottom_h,
+                )
+                bottom_asset = KdenliveAsset(
+                    asset_id=f"{clean_name}_bottom",
+                    path=str(prepared_bottom),
+                    kind="image",
+                    duration_frames=short_frames,
+                    width=int(target_width),
+                    height=bottom_h,
+                    fps_num=sliced_base.profile.fps_num,
+                    fps_den=sliced_base.profile.fps_den,
+                )
+                bottom_clips = [
+                    KdenliveClipItem(
+                        asset_id=bottom_asset.asset_id,
+                        timeline_in_frame=0,
+                        source_in_frame=0,
+                        duration_frames=short_frames,
+                        av_group_key=f"{clean_name}_bottom",
+                        transform_keyframes=[
+                            KdenliveTransformKeyframe.model_validate(dict(bottom_rect))
+                        ],
+                    )
+                ]
+            elif bottom_path.suffix.lower() in _VIDEO_EXTENSIONS:
+                try:
+                    probe = probe_media(bottom_path)
+                except CoreMediaError as exc:
+                    raise ValueError("invalid_bottom_media") from exc
+                if not probe.has_video:
+                    raise ValueError("invalid_bottom_media")
+                if float(probe.duration_sec) < 0.2:
+                    raise ValueError("short_bottom_media_too_short")
+                if int(getattr(probe, "rotation", 0) or 0) % 360 != 0:
+                    original_name = bottom_path.name
+                    bottom_path = _normalize_rotated_bottom(
+                        bottom_path,
+                        output
+                        / clean_name
+                        / "_dados"
+                        / "assets"
+                        / "broll"
+                        / f"{clean_name}_bottom_upright.mkv",
+                        target_width=int(target_width),
+                        bottom_h=bottom_h,
+                    )
+                    short_warnings.append(f"short_bottom_media_autorotated:{original_name}")
+                    try:
+                        probe = probe_media(bottom_path)
+                    except CoreMediaError as exc:
+                        raise ValueError("invalid_bottom_media") from exc
+                    if not probe.has_video:
+                        raise ValueError("invalid_bottom_media")
+                prepared_bottom_video = _prepare_bottom_video_blurbg(
+                    bottom_path,
+                    output
+                    / clean_name
+                    / "_dados"
+                    / "assets"
+                    / "broll"
+                    / f"{clean_name}_bottom_blur.mkv",
+                    width=int(target_width),
+                    height=bottom_h,
+                    start_sec=float(bottom_media_start_sec),
+                    duration_sec=short_duration,
+                    probe=probe,
+                )
+                try:
+                    prepared_probe = probe_media(prepared_bottom_video)
+                except CoreMediaError as exc:
+                    raise ValueError("invalid_bottom_media") from exc
+                bottom_asset = KdenliveAsset(
+                    asset_id=f"{clean_name}_bottom",
+                    path=str(prepared_bottom_video),
+                    kind="video",
+                    duration_frames=short_frames,
+                    width=int(target_width),
+                    height=bottom_h,
+                    fps_num=prepared_probe.fps_num or sliced_base.profile.fps_num,
+                    fps_den=prepared_probe.fps_den or sliced_base.profile.fps_den,
+                    sample_rate=48000,
+                    channels=0,
+                    video_index=max(0, prepared_probe.video_stream_index),
+                    audio_index=-1,
+                )
+                bottom_clips = [
+                    KdenliveClipItem(
+                        asset_id=bottom_asset.asset_id,
+                        timeline_in_frame=0,
+                        source_in_frame=0,
+                        duration_frames=short_frames,
+                        av_group_key=f"{clean_name}_bottom",
+                        transform_keyframes=[
+                            KdenliveTransformKeyframe.model_validate(dict(bottom_rect))
+                        ],
+                    )
+                ]
+            else:
+                raise ValueError("invalid_bottom_media")
+            sliced_base = sliced_base.model_copy(
+                update={
+                    "assets": [
+                        *sliced_base.assets,
+                        bottom_asset,
+                    ],
+                    "tracks": [
+                        *sliced_base.tracks,
+                        KdenliveTrackSpec(
+                            name="V2",
+                            kind="video",
+                            clips=bottom_clips,
+                        ),
+                    ],
+                }
+            )
+        else:
+            first_clip = (
+                video_tracks[0].clips[0] if (video_tracks and video_tracks[0].clips) else None
+            )
+            new_bottom_assets: list[KdenliveAsset] = []
+            if is_speaker_split and video_tracks and video_tracks[0].clips:
+                # Screen segments in V2 are pre-cut 1080x960 MKVs
+                # cropped away from the facecam (no avfilter.crop,
+                # zero presenter leak) placed with a static rect in
+                # the bottom half. Full-presenter segments keep
+                # full_face in V1 and stay out of V2.
+                _mirror_clips = list(video_tracks[0].clips)
+                if scene_map_obj is not None:
+                    _mirror_clips = [
+                        seg_clip
+                        for seg_clip in _mirror_clips
+                        if (
+                            seg_clip.timeline_in_frame,
+                            seg_clip.duration_frames,
+                        )
+                        not in _seg_full_face
+                    ]
+                    if not _mirror_clips:
+                        short_warnings.append(
+                            "screen_speaker_split_no_screen_segments_used_full_face"
+                        )
+                    elif _seg_full_face:
+                        short_warnings.append("screen_speaker_split_adapted_non_screen_segments")
+                pip_segments_count = len(_mirror_clips)
+                _screen_rect = KdenliveTransformKeyframe.model_validate(
+                    dict(_static_rect(0, top_h, int(target_width), bottom_h))
+                )
+                bottom_clips: list[KdenliveClipItem] = []
+                for _screen_index, seg_clip in enumerate(_mirror_clips, start=1):
+                    _seg_cx, _seg_cy, _seg_bw, _seg_bh = _segment_face_box(
+                        points,
+                        clip_start=(seg_clip.timeline_in_frame / _fps),
+                        clip_end=(seg_clip.timeline_in_frame + seg_clip.duration_frames) / _fps,
+                    )
+                    if _fallback_pip is not None:
+                        _seg_cx, _seg_cy, _seg_bw, _seg_bh = _fallback_pip
+                    _crop_rect = _compute_screen_only_crop(
+                        source_width=source_width,
+                        source_height=source_height,
+                        target_width=int(target_width),
+                        bottom_h=bottom_h,
+                        cx=_seg_cx,
+                        cy=_seg_cy,
+                        bw=_seg_bw,
+                        bh=_seg_bh,
+                    )
+                    _screen_asset_id = f"{clean_name}_screen{_screen_index}"
+                    _screen_path = _prepare_screen_split_clip(
+                        source_video,
+                        output
+                        / clean_name
+                        / "_dados"
+                        / "assets"
+                        / "broll"
+                        / f"{clean_name}_screen_{_screen_index}.mkv",
+                        source_in_sec=(seg_clip.source_in_frame / _fps),
+                        duration_sec=(seg_clip.duration_frames / _fps),
+                        crop_rect=_crop_rect,
+                        target_width=int(target_width),
+                        bottom_h=bottom_h,
+                        fps=_fps,
+                    )
+                    try:
+                        _screen_probe = probe_media(_screen_path)
+                    except CoreMediaError as exc:
+                        raise ValueError("invalid_screen_split_clip") from exc
+                    _screen_frames = int(
+                        _screen_probe.total_frames
+                        or max(
+                            1,
+                            int(round(float(_screen_probe.duration_sec) * _fps)),
+                        )
+                    )
+                    new_bottom_assets.append(
+                        KdenliveAsset(
+                            asset_id=_screen_asset_id,
+                            path=str(_screen_path),
+                            kind="video",
+                            duration_frames=max(1, _screen_frames),
+                            width=int(_screen_probe.width),
+                            height=int(_screen_probe.height),
+                            fps_num=int(_screen_probe.fps_num or sliced_base.profile.fps_num),
+                            fps_den=int(_screen_probe.fps_den or sliced_base.profile.fps_den),
+                            sample_rate=48000,
+                            channels=0,
+                            video_index=max(
+                                0,
+                                int(_screen_probe.video_stream_index),
+                            ),
+                            audio_index=-1,
+                        )
+                    )
+                    bottom_clips.append(
+                        KdenliveClipItem(
+                            asset_id=_screen_asset_id,
+                            timeline_in_frame=(seg_clip.timeline_in_frame),
+                            source_in_frame=0,
+                            duration_frames=seg_clip.duration_frames,
+                            av_group_key=f"{clean_name}_bottom",
+                            crop=None,
+                            transform_keyframes=[_screen_rect],
+                        )
+                    )
+            else:
+                fallback_asset, bottom_clips = _prepare_single_bottom_cover(
+                    source_video,
+                    clean_name=clean_name,
+                    output=output,
+                    profile=sliced_base.profile,
+                    target_width=int(target_width),
+                    top_h=top_h,
+                    bottom_h=bottom_h,
+                    short_duration=short_duration,
+                    short_frames=short_frames,
+                    fps=_fps,
+                    warnings_out=short_warnings,
+                    source_in_sec=(
+                        first_clip.source_in_frame / _fps if first_clip else float(start_sec)
+                    ),
+                )
+                new_bottom_assets.append(fallback_asset)
+            sliced_base = sliced_base.model_copy(
+                update={
+                    "assets": [
+                        *sliced_base.assets,
+                        *new_bottom_assets,
+                    ],
+                    "tracks": [
+                        *sliced_base.tracks,
+                        KdenliveTrackSpec(
+                            name="V2",
+                            kind="video",
+                            clips=bottom_clips,
+                        ),
+                    ],
+                }
+            )
+
+    clean_name = _sanitize_name(short_name)
+    short_dir = output / clean_name
+    short_dir.mkdir(parents=True, exist_ok=True)
+    layout_dados = ensure_project_layout(short_dir)
+    base_path = layout_dados.state_dir / f"{clean_name}_base_timeline.json"
+    transcript_out = layout_dados.state_dir / f"{clean_name}_edited_transcript.json"
+    job_path_out = layout_dados.state_dir / f"{clean_name}_job_state.json"
+    kdenlive_path = short_dir / f"{clean_name}.kdenlive"
+    write_json_atomic(base_path, sliced_base)
+    write_json_atomic(transcript_out, sliced_transcript)
+
+    manifests: dict[str, str] = {}
+    completed = ["shorts"]
+    if subtitle_path is not None:
+        captions_manifest = StageManifest(
+            stage="captions",
+            base_video=base.source_video,
+            assets=[
+                AssetEntry(
+                    asset_id="short_ass",
+                    stage="captions",
+                    kind="subtitle",
+                    path=str(subtitle_path),
+                    start_sec=0.0,
+                    end_sec=short_duration,
+                    duration_sec=short_duration,
+                    z_hint=40,
+                    provider="vf-shorts",
+                )
+            ],
+            kdenlive_path=str(kdenlive_path.resolve()),
+            created_at_utc=datetime.now(UTC).isoformat(),
+        )
+        captions_path = layout_dados.manifests_dir / "captions.json"
+        write_json_atomic(captions_path, captions_manifest)
+        manifests["captions"] = str(captions_path.resolve())
+        completed.append("captions")
+
+    aligned_words_path = _propagate_aligned_words(
+        original_job,
+        original_job_dir,
+        layout_dados.state_dir,
+        float(start_sec),
+        float(end_sec),
+    )
+    envelope_path = _slice_audio_envelope(
+        original_job,
+        original_job_dir,
+        float(start_sec),
+        float(end_sec),
+        layout_dados.state_dir,
+    )
+    try:
+        _video_fingerprint = compute_video_fingerprint(source_video)
+    except Exception:  # noqa: BLE001 - fingerprint is best-effort
+        _video_fingerprint = ""
+    job = JobState(
+        job_id=clean_name,
+        project_dir=str(short_dir.resolve()),
+        source_video=str(source_video.resolve()),
+        base_video="",
+        base_timeline_path=str(base_path.resolve()),
+        edited_transcript_path=str(transcript_out.resolve()),
+        cut_aligned_words_path=aligned_words_path,
+        kdenlive_path=str(kdenlive_path.resolve()),
+        channel_profile=(
+            str(original_job.channel_profile or "") if original_job is not None else ""
+        ),
+        hide_v1=layout == "faceless_broll"
+        or bool(original_job is not None and original_job.hide_v1),
+        audio_envelope_path=envelope_path,
+        aspect_preset="portrait_9_16",
+        safe_area=safe_area_for("portrait_9_16"),
+        layout_version=2,
+        video_fingerprint=_video_fingerprint,
+        completed_stages=completed,
+        manifests=manifests,
+    )
+    write_json_atomic(job_path_out, job)
+    upload_md_path = _write_shorts_upload_md(
+        layout_dados.relatorios_dir,
+        short_name=clean_name,
+        layout=layout,
+        start_sec=float(start_sec),
+        end_sec=float(end_sec),
+        duration_sec=short_duration,
+        transcript=sliced_transcript,
+    )
+    compile_envelope_kdenlive(job_path_out, kdenlive_path)
+    qa_sheet_path_str = ""
+    if generate_qa_sheet:
+        qa_timestamps: list[float] | None = [
+            fraction * short_duration for fraction in (0.08, 0.24, 0.42, 0.58, 0.76, 0.92)
+        ]
+        qa_payload = generate_qa_contact_sheet(
+            kdenlive_path,
+            short_dir,
+            timestamps_sec=qa_timestamps,
+            timeout_sec=float(qa_timeout_sec),
+            job_state_path=job_path_out,
+            min_frames=6,
+        )
+        if qa_payload.get("ok"):
+            qa_sheet_path_str = str(qa_payload.get("qa_sheet_path") or "")
+        else:
+            short_warnings.append(
+                "qa_sheet_failed: " + str(qa_payload.get("error_code") or "unknown")
+            )
+    try:
+        record_stage_metric(
+            short_dir,
+            "shorts",
+            time.perf_counter() - _create_started,
+            {"layout": layout, "short_name": clean_name},
+        )
+    except Exception as exc:  # noqa: BLE001 - reported in warnings
+        short_warnings.append(f"run_metrics_failed: {type(exc).__name__}")
+    return ShortCreateResult(
+        short_name=clean_name,
+        output_dir=str(short_dir.resolve()),
+        kdenlive_path=str(kdenlive_path.resolve()),
+        job_state_path=str(job_path_out.resolve()),
+        base_timeline_path=str(base_path.resolve()),
+        edited_transcript_path=str(transcript_out.resolve()),
+        layout=layout,
+        source_mode=source_mode,
+        safe_area=safe_area_for("portrait_9_16").model_dump(mode="json"),
+        start_sec=float(start_sec),
+        end_sec=float(end_sec),
+        duration_sec=short_duration,
+        width=int(target_width),
+        height=int(target_height),
+        face_points=len(points),
+        subtitle_ass_path=(str(subtitle_path) if subtitle_path is not None else ""),
+        tracking_method=tracking_method,
+        speaker_cx_median=speaker_cx_median,
+        qa_sheet_path=qa_sheet_path_str,
+        upload_md_path=str(upload_md_path.resolve()),
+        segment_tracking=segment_tracking,
+        recommended_caption_size="grande",
+        recommended_caption_position="lower_third",
+        bottom_media_repeat_factor=bottom_media_repeat_factor,
+        adapted_non_screen_segments_count=(adapted_non_screen_segments_count),
+        pip_segments_count=pip_segments_count,
+        warnings=short_warnings,
+    )
+
+
+def render_short_kdenlive(
+    kdenlive_path: Path,
+    output_mp4_path: Path | None = None,
+    *,
+    mode: Literal["preview", "final"] = "final",
+    use_nvenc: bool = True,
+    auto_suffix_if_locked: bool = True,
+) -> MeltRenderResult:
+    """Render a Short .kdenlive to MP4 explicitly through melt."""
+    project = Path(kdenlive_path)
+    output = Path(output_mp4_path) if output_mp4_path is not None else project.with_suffix(".mp4")
+    return render_kdenlive_mp4(
+        project,
+        output,
+        mode=mode,
+        use_nvenc=use_nvenc,
+        auto_suffix_if_locked=auto_suffix_if_locked,
+    )

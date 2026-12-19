@@ -1,0 +1,1398 @@
+"""Kdenlive-first audio pipeline: dialogue gain, ducking and SFX."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import threading
+import time
+from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any, Literal
+
+from pydantic import ValidationError
+from vf_core.contracts import (
+    AspectPreset,
+    AssetEntry,
+    AssetTimingMeta,
+    EditedTranscript,
+    JobState,
+    ReviewItem,
+    StageManifest,
+    load_audio_envelope,
+    read_json_model,
+    validate_source_url,
+    write_json_atomic,
+)
+from vf_core.env import configure_clean_cli
+from vf_core.envelope import (
+    BaseTimeline,
+    base_timeline_from_video,
+    compile_envelope_kdenlive,
+    upsert_stage_manifest,
+)
+from vf_core.ffmpeg import find_ffmpeg, probe_media, run_ffmpeg_safe
+from vf_core.kdenlive import KdenliveProfile
+from vf_core.mcp_common import resolve_job_profile
+from vf_core.melt import MeltRenderResult, render_kdenlive_mp4
+from vf_core.review import build_review_html
+from vf_core.transcript import resolve_transcript
+from vf_core.workspace import (
+    catalog_search_dirs,
+    copy_kdenlive_with_sidecar,
+    ensure_project_layout,
+    record_stage_metric,
+    resolve_or_copy_job_state,
+    resolve_target_kdenlive_path,
+    uses_dados_layout,
+)
+
+from . import vault_adapter
+from .cues import suggest_audio_cues
+from .dialogue import build_normalized_dialogue_wav, measure_dialogue_gain_db
+from .ducking import (
+    analyze_sfx_envelope,
+    build_ducking_keyframes,
+    build_looped_music_segments,
+    build_playlist_music_segments,
+    build_speech_intervals,
+)
+from .models import (
+    AudioApplyResult,
+    DialogueNormMode,
+    DuckingMode,
+    MusicPlacement,
+    SfxPlacement,
+    VoicePolishPreset,
+)
+from .providers import prepare_audio_wav
+
+
+def _clean_source_url(value: str) -> str:
+    try:
+        return validate_source_url(value)
+    except ValueError:
+        return ""
+
+
+def _resolve_path(base: Path, raw: str) -> Path:
+    path = Path(raw).expanduser()
+    return path if path.is_absolute() else base / path
+
+
+def _frames(seconds: float, profile: KdenliveProfile) -> int:
+    return max(
+        0,
+        int(round(seconds * profile.fps_num / profile.fps_den)),
+    )
+
+
+def _asset_frames(duration_sec: float, profile: KdenliveProfile) -> int:
+    return max(1, _frames(duration_sec, profile))
+
+
+def _unique_id(raw: str, used: set[str]) -> str:
+    candidate = raw
+    index = 2
+    while candidate in used:
+        candidate = f"{raw}_{index}"
+        index += 1
+    used.add(candidate)
+    return candidate
+
+
+def _segment_id(asset_id: str, index: int, total: int) -> str:
+    if total == 1:
+        return asset_id
+    return f"{asset_id}_s{index + 1}"[:64]
+
+
+def _prepare_job_copy(job_path: Path, output_dir: Path) -> Path:
+    return resolve_or_copy_job_state(job_path, output_dir)
+
+
+def _load_transcript(
+    job: JobState,
+    job_path: Path,
+    transcript_path: Path | None,
+) -> EditedTranscript:
+    raw = str(transcript_path) if transcript_path is not None else job.edited_transcript_path
+    if not raw:
+        raise FileNotFoundError("transcript_not_found")
+    path = _resolve_path(job_path.parent, raw)
+    if not path.is_file():
+        raise FileNotFoundError("transcript_not_found")
+    try:
+        return read_json_model(path, EditedTranscript)
+    except (ValidationError, ValueError) as exc:
+        raise ValueError("invalid_transcript_schema") from exc
+
+
+def _load_base_timeline(job: JobState, job_path: Path) -> BaseTimeline:
+    if job.base_timeline_path:
+        return read_json_model(
+            _resolve_path(job_path.parent, job.base_timeline_path),
+            BaseTimeline,
+        )
+    source = _resolve_path(
+        job_path.parent,
+        job.base_video or job.source_video,
+    )
+    return base_timeline_from_video(source)
+
+
+def _standalone_job(
+    output_dir: Path,
+    video_path: Path,
+    transcript_path: Path | None,
+) -> tuple[JobState, Path, EditedTranscript]:
+    base = base_timeline_from_video(video_path)
+    base_path = output_dir / "base_timeline.json"
+    write_json_atomic(base_path, base)
+    transcript, resolved = resolve_transcript(
+        video_path,
+        transcript_path=transcript_path,
+        work_dir=output_dir / "work",
+    )
+    job = JobState(
+        job_id=output_dir.name or "audio",
+        project_dir=str(output_dir),
+        source_video=str(video_path.expanduser().resolve()),
+        base_video="",
+        base_timeline_path=str(base_path.resolve()),
+        edited_transcript_path=str(resolved),
+        completed_stages=[],
+        manifests={},
+    )
+    job_path = output_dir / "job_state.json"
+    write_json_atomic(job_path, job)
+    return job, job_path, transcript
+
+
+def _resolve_local(placement_path: str, output: Path) -> Path:
+    local = Path(placement_path).expanduser()
+    if not local.is_absolute():
+        local = output / local
+    if not local.is_file():
+        raise FileNotFoundError("audio_asset_missing")
+    return local.resolve()
+
+
+def _prepare_music_file(
+    local: Path,
+    dest: Path,
+    target_lufs: float,
+) -> tuple[Path, Any]:
+    # The bed is normalized to the dialogue target; placement gains
+    # live exclusively in the volume keyframes (absolute dB), so the
+    # XML envelope reads base_gain_db/duck_gain_db directly.
+    try:
+        return prepare_audio_wav(
+            local,
+            dest,
+            target_lufs=float(target_lufs),
+        )
+    except ValueError:
+        return prepare_audio_wav(local, dest)
+
+
+def _load_audio_catalogs(
+    bases: list[Path],
+) -> dict[str, dict[str, Any]]:
+    merged: dict[str, dict[str, Any]] = {}
+    for base in catalog_search_dirs(bases):
+        catalog_path = Path(base) / "audio_catalog.json"
+        if not catalog_path.is_file():
+            continue
+        try:
+            payload = json.loads(catalog_path.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(payload, dict):
+            continue
+        for key, value in payload.items():
+            if isinstance(value, dict):
+                merged[str(key)] = value
+    return merged
+
+
+def _catalog_entry_for(
+    *,
+    candidate_id: str,
+    local_path: str,
+    catalog: dict[str, dict[str, Any]],
+    output: Path | None,
+) -> dict[str, Any] | None:
+    if candidate_id:
+        entry = catalog.get(candidate_id)
+        if entry is not None:
+            return entry
+        if local_path:
+            return None
+        raise ValueError("audio_candidate_not_found")
+    if local_path and output is not None:
+        try:
+            target = str(_resolve_local(local_path, output).resolve())
+        except (FileNotFoundError, OSError):
+            return None
+        for entry in catalog.values():
+            raw = str(entry.get("local_path") or "")
+            if not raw:
+                continue
+            candidate = Path(raw)
+            if not candidate.is_absolute():
+                candidate = output / candidate
+            if str(candidate.resolve()) == target:
+                return entry
+    return None
+
+
+def _catalog_credit_update(
+    placement: Any,
+    entry: dict[str, Any],
+) -> dict[str, Any]:
+    update: dict[str, Any] = {}
+    if not placement.local_path and entry.get("local_path"):
+        update["local_path"] = str(entry["local_path"])
+    if not placement.candidate_id and entry.get("candidate_id"):
+        update["candidate_id"] = str(entry["candidate_id"])
+    for field in ("creator", "license_version", "source_url"):
+        value = entry.get(field)
+        if value:
+            update[field] = str(value)
+        elif getattr(placement, field, ""):
+            update[field] = getattr(placement, field)
+    entry_license = str(entry.get("license") or "")
+    if entry_license and not (
+        entry_license == "local_curated"
+        and placement.license not in ("", "local_curated", "unknown")
+    ):
+        update["license"] = entry_license
+    elif placement.license:
+        update["license"] = placement.license
+    if entry.get("provider"):
+        update["provider"] = str(entry["provider"])
+    elif placement.provider:
+        update["provider"] = placement.provider
+    update["title"] = placement.title or str(entry.get("title") or "")
+    if entry.get("asset_id") not in (None, "", 0):
+        try:
+            update["vault_asset_id"] = int(entry["asset_id"])
+        except (TypeError, ValueError):
+            pass
+    if entry.get("peak_frame_ms") not in (None, "") and hasattr(placement, "peak_frame_ms"):
+        try:
+            update["peak_frame_ms"] = int(entry["peak_frame_ms"])
+        except (TypeError, ValueError):
+            pass
+    if entry.get("gain_jitter_db") not in (None, "") and hasattr(placement, "gain_jitter_db"):
+        try:
+            update["gain_jitter_db"] = max(-1.5, min(1.5, float(entry["gain_jitter_db"])))
+        except (TypeError, ValueError):
+            pass
+    return update
+
+
+def _resolve_music_candidate(
+    placement: MusicPlacement,
+    catalog: dict[str, dict[str, Any]],
+    output: Path | None = None,
+) -> MusicPlacement:
+    entry = _catalog_entry_for(
+        candidate_id=placement.candidate_id,
+        local_path=placement.local_path,
+        catalog=catalog,
+        output=output,
+    )
+    if entry is None:
+        return placement
+    return placement.model_copy(update=_catalog_credit_update(placement, entry))
+
+
+def _resolve_sfx_candidate(
+    placement: SfxPlacement,
+    catalog: dict[str, dict[str, Any]],
+    output: Path | None = None,
+) -> SfxPlacement:
+    entry = _catalog_entry_for(
+        candidate_id=placement.candidate_id,
+        local_path=placement.local_path,
+        catalog=catalog,
+        output=output,
+    )
+    if entry is None:
+        return placement
+    return placement.model_copy(update=_catalog_credit_update(placement, entry))
+
+
+def _derive_music_asset_id(
+    placement: MusicPlacement,
+    index: int,
+) -> MusicPlacement:
+    """Auto-fill empty music asset_id (candidate, stem, or music_XX)."""
+    if placement.asset_id:
+        return placement
+    raw = placement.candidate_id or (
+        Path(placement.local_path).stem if placement.local_path else ""
+    )
+    sanitized = re.sub(r"[^A-Za-z0-9_-]", "-", raw).strip("-_")[:64]
+    derived = sanitized or f"music_{index + 1:02d}"
+    return placement.model_copy(update={"asset_id": derived})
+
+
+def _aspect_preset_for_profile(profile: KdenliveProfile) -> AspectPreset:
+    if profile.height > profile.width:
+        return "portrait_9_16"
+    if profile.width == profile.height:
+        return "square_1_1"
+    return "landscape_16_9"
+
+
+def _deterministic_gain_jitter_db(asset_key: str, occurrence: int) -> float:
+    material = f"sfx|{asset_key}|{int(occurrence)}".encode()
+    digest = hashlib.sha256(material).digest()
+    unit = int.from_bytes(digest[:8], "big") / float((1 << 64) - 1)
+    return round(-1.5 + unit * 3.0, 4)
+
+
+def _vault_asset_id_for(placement: Any) -> int:
+    raw = getattr(placement, "vault_asset_id", 0)
+    try:
+        value = int(raw or 0)
+    except (TypeError, ValueError):
+        value = 0
+    if value > 0:
+        return value
+    candidate_id = str(getattr(placement, "candidate_id", "") or "")
+    if candidate_id.startswith("vault-"):
+        suffix = candidate_id[len("vault-") :]
+        if suffix.isdigit():
+            return int(suffix)
+    return 0
+
+
+def compute_sfx_aligned_start(
+    visual_start_sec: float,
+    visual_peak_frame_ms: int,
+    sfx_peak_frame_ms: int,
+) -> tuple[float, float]:
+    """Return ``(aligned_start_sec, source_in_adjust_sec)``.
+
+    Formula: ``visual_start + (visual_peak_ms - sfx_peak_ms) / 1000``;
+    negative starts clamp deterministically to ``0.0`` and the
+    overshoot becomes a ``source_in_sec`` trim into the SFX file.
+    """
+    raw = (
+        float(visual_start_sec) + (float(visual_peak_frame_ms) - float(sfx_peak_frame_ms)) / 1000.0
+    )
+    if raw < 0.0:
+        return 0.0, round(-raw, 6)
+    return raw, 0.0
+
+
+def _apply_audio_project_placeholder() -> None:
+    return None
+
+
+def apply_audio_project(
+    *,
+    output_dir: Path,
+    job_state_path: Path | None = None,
+    video_path: Path | None = None,
+    transcript_path: Path | None = None,
+    music: Sequence[MusicPlacement | dict[str, Any]] = (),
+    music_tracks: Sequence[MusicPlacement | dict[str, Any]] | None = None,
+    crossfade_sec: float = 2.0,
+    sfx: Sequence[SfxPlacement | dict[str, Any]] = (),
+    voice_polish: VoicePolishPreset | None = None,
+    ducking_mode: DuckingMode | None = None,
+    normalize_dialogue: bool = True,
+    dialogue_target_lufs: float = -16.0,
+    dialogue_mode: DialogueNormMode = "auto",
+    dialogue_gain_db_override: float | None = None,
+    generate_review_html: bool = True,
+    project_name: str = "",
+    vault_data_dir: str | Path | None = None,
+    vault_runner: object | None = None,
+    record_vault_use: bool = True,
+) -> AudioApplyResult:
+    """Apply dialogue gain, ducked music and SFX to a Kdenlive envelope."""
+    _apply_started = time.perf_counter()
+    configure_clean_cli()
+    if job_state_path is None and video_path is None:
+        raise ValueError("missing_audio_input")
+    parsed_music = [
+        item if isinstance(item, MusicPlacement) else MusicPlacement.model_validate(item)
+        for item in music
+    ]
+    if music_tracks is not None:
+        parsed_music = [
+            item if isinstance(item, MusicPlacement) else MusicPlacement.model_validate(item)
+            for item in music_tracks
+        ]
+    parsed_sfx = [
+        item if isinstance(item, SfxPlacement) else SfxPlacement.model_validate(item)
+        for item in sfx
+    ]
+    _pre_profile = resolve_job_profile(job_state_path) if job_state_path is not None else None
+    _voice_only = (
+        _pre_profile is not None and not _pre_profile.music_enabled and not _pre_profile.sfx_enabled
+    )
+    if (
+        not parsed_music
+        and not parsed_sfx
+        and not normalize_dialogue
+        and dialogue_gain_db_override is None
+        and dialogue_mode != "normalized_wav"
+        and not _voice_only
+    ):
+        raise ValueError("empty_audio_plan")
+    output = Path(output_dir)
+    for placement in [*parsed_music, *parsed_sfx]:
+        if not placement.local_path:
+            continue
+        _resolve_local(placement.local_path, output)
+    output.mkdir(parents=True, exist_ok=True)
+
+    transcript: EditedTranscript
+    original_job_dir: Path | None = None
+    if job_state_path is not None:
+        original_job_dir = Path(job_state_path).expanduser().parent
+        job_path = _prepare_job_copy(Path(job_state_path), output)
+        job = read_json_model(job_path, JobState)
+        transcript = _load_transcript(
+            job,
+            job_path,
+            Path(transcript_path) if transcript_path else None,
+        )
+    else:
+        video = Path(str(video_path)).expanduser().resolve()
+        job, job_path, transcript = _standalone_job(
+            output,
+            video,
+            Path(transcript_path) if transcript_path else None,
+        )
+    channel_profile = resolve_job_profile(job)
+    if voice_polish is None:
+        voice_polish = channel_profile.voice_polish
+    if ducking_mode is None:
+        ducking_mode = channel_profile.ducking_mode
+    _voice_only_profile = not channel_profile.music_enabled and not channel_profile.sfx_enabled
+    audio_envelope = load_audio_envelope(job)
+    catalog_bases = [output, job_path.parent]
+    if original_job_dir is not None:
+        catalog_bases.append(original_job_dir)
+    catalog = _load_audio_catalogs(catalog_bases)
+    parsed_music = [
+        _derive_music_asset_id(_resolve_music_candidate(placement, catalog, output), index)
+        for index, placement in enumerate(parsed_music)
+    ]
+    parsed_sfx = [_resolve_sfx_candidate(placement, catalog, output) for placement in parsed_sfx]
+    resolved_music = [
+        (placement, _resolve_local(placement.local_path, output)) for placement in parsed_music
+    ]
+    resolved_sfx = [
+        (placement, _resolve_local(placement.local_path, output)) for placement in parsed_sfx
+    ]
+    base = _load_base_timeline(job, job_path)
+    profile = base.profile
+    edited_duration = float(transcript.edited_duration_sec)
+    if edited_duration <= 0:
+        edited_duration = float(base.edited_duration_sec)
+
+    visual_events = _load_visual_events(job, job_path)
+    measured_lufs: float | None = None
+    true_peak_dbtp: float | None = None
+    if dialogue_gain_db_override is not None:
+        dialogue_gain_db = float(dialogue_gain_db_override)
+    elif normalize_dialogue:
+        info = measure_dialogue_gain_db(
+            base,
+            target_lufs=dialogue_target_lufs,
+        )
+        dialogue_gain_db = float(info.get("dialogue_gain_db") or 0.0)
+        raw_measured = info.get("measured_lufs")
+        measured_lufs = float(raw_measured) if raw_measured is not None else None
+        raw_peak = info.get("true_peak_dbtp")
+        true_peak_dbtp = float(raw_peak) if raw_peak is not None else None
+    else:
+        dialogue_gain_db = 0.0
+
+    use_normalized_wav = False
+    if dialogue_mode == "normalized_wav":
+        use_normalized_wav = True
+    elif (
+        dialogue_mode == "auto" and dialogue_gain_db_override is None and measured_lufs is not None
+    ):
+        projected = measured_lufs + dialogue_gain_db
+        if dialogue_target_lufs - projected > 1.5:
+            use_normalized_wav = True
+    if use_normalized_wav:
+        dialogue_mode_used = "normalized_wav"
+    elif normalize_dialogue or dialogue_gain_db_override is not None:
+        dialogue_mode_used = "track_gain"
+    else:
+        dialogue_mode_used = "off"
+
+    for placement in parsed_sfx:
+        if placement.at_sec >= edited_duration:
+            raise ValueError("sfx_out_of_bounds")
+    for placement in parsed_music:
+        if placement.start_sec >= edited_duration:
+            raise ValueError("music_out_of_bounds")
+
+    speech_intervals = build_speech_intervals(
+        transcript,
+        merge_pause_sec=(0.22 if ducking_mode == "tight_adaptive" else 0.40),
+        audio_envelope=audio_envelope,
+    )
+    breath_points_sec: list[float] = []
+    if ducking_mode == "tight_adaptive":
+        breath_points_sec = [0.0, max(0.0, edited_duration - 0.8)]
+        grid = 90.0
+        while grid < edited_duration:
+            breath_points_sec.append(grid)
+            grid += 90.0
+    _layout2_audio = int(getattr(job, "layout_version", 1) or 1) >= 2
+    _layout_audio = ensure_project_layout(output) if _layout2_audio else None
+    assets_dir = (
+        _layout_audio.audio_dir if _layout_audio is not None else output / "assets" / "audio"
+    )
+    assets_dir.mkdir(parents=True, exist_ok=True)
+
+    dialogue_wav_path_str = ""
+    if use_normalized_wav:
+        dialogue_dest = assets_dir / "dialogue_a1_norm.wav"
+        built = build_normalized_dialogue_wav(
+            base,
+            dialogue_dest,
+            target_lufs=dialogue_target_lufs,
+            true_peak_dbtp=-1.5,
+            voice_polish=voice_polish,
+        )
+        dialogue_wav_path_str = str(dialogue_dest.resolve())
+        raw_measured = built.get("measured_lufs")
+        if raw_measured is not None:
+            measured_lufs = float(raw_measured)
+        raw_peak = built.get("true_peak_dbtp")
+        if raw_peak is not None:
+            true_peak_dbtp = float(raw_peak)
+        dialogue_gain_db = 0.0
+
+    if use_normalized_wav:
+        effective_lufs = measured_lufs
+    elif measured_lufs is not None and normalize_dialogue and dialogue_gain_db_override is None:
+        effective_lufs = round(measured_lufs + dialogue_gain_db, 2)
+    else:
+        effective_lufs = None
+    if not normalize_dialogue or effective_lufs is None:
+        target_reached = True
+    else:
+        target_reached = abs(effective_lufs - dialogue_target_lufs) <= 1.5
+    warnings: list[str] = []
+    if not target_reached:
+        warnings.append("dialogue_lufs_target_not_reached")
+    _sfx_file_counts: dict[str, int] = {}
+    _sfx_file_labels: dict[str, str] = {}
+    for _placement, _local in resolved_sfx:
+        _key = os.path.normcase(str(_local.resolve()))
+        _sfx_file_counts[_key] = _sfx_file_counts.get(_key, 0) + 1
+        _sfx_file_labels.setdefault(_key, Path(_local).name)
+    for _key, _count in _sfx_file_counts.items():
+        if _count >= 3:
+            warnings.append(f"audio_sfx_repeated_same_file:{_sfx_file_labels[_key]}:{_count}x")
+
+    entries: list[AssetEntry] = []
+    review_items: list[ReviewItem] = []
+    used_ids: set[str] = set()
+
+    playlist_spans: dict[int, list[tuple[int, float, float, float, float]]] = {}
+    if music_tracks is not None and len(resolved_music) >= 2:
+        _durations = [
+            float(probe_media(local).duration_sec) for _placement, local in resolved_music
+        ]
+        _total_start = min(float(pl.start_sec) for pl, _loc in resolved_music)
+        _total_end = max(
+            float(pl.end_sec) if pl.end_sec != 0.0 else edited_duration
+            for pl, _loc in resolved_music
+        )
+        _total_end = min(_total_end, edited_duration)
+        for _seg in build_playlist_music_segments(
+            _durations,
+            _total_start,
+            _total_end,
+            crossfade_sec=float(crossfade_sec),
+            fps_num=profile.fps_num,
+            fps_den=profile.fps_den,
+        ):
+            playlist_spans.setdefault(_seg[0], []).append(_seg)
+
+    for music_index, (placement, local) in enumerate(resolved_music):
+        uid = _unique_id(placement.asset_id, used_ids)
+        prepared, probe = _prepare_music_file(
+            local,
+            assets_dir / f"{uid}.wav",
+            dialogue_target_lufs,
+        )
+        start_sec = float(placement.start_sec)
+        end_sec = float(placement.end_sec) if placement.end_sec != 0.0 else edited_duration
+        end_sec = min(end_sec, edited_duration)
+        if music_index in playlist_spans:
+            raw_segments = playlist_spans[music_index]
+            segments = [(seg[1], seg[2], seg[3], seg[4]) for seg in raw_segments]
+        else:
+            segments = build_looped_music_segments(
+                start_sec,
+                end_sec,
+                float(probe.duration_sec),
+                loop=placement.loop,
+                loop_fade_sec=0.40,
+                fps_num=profile.fps_num,
+                fps_den=profile.fps_den,
+            )
+        for index, segment in enumerate(segments):
+            seg_start, seg_end, seg_fade_in, seg_fade_out = segment
+            is_first = index == 0
+            is_last = index == len(segments) - 1
+            fade_in_sec = placement.fade_in_sec if is_first else seg_fade_in
+            fade_out_sec = placement.fade_out_sec if is_last else seg_fade_out
+            effective_base_gain = max(
+                -48.0,
+                min(
+                    0.0,
+                    float(placement.base_gain_db)
+                    + float(getattr(placement, "gain_jitter_db", 0.0)),
+                ),
+            )
+            keyframes = build_ducking_keyframes(
+                seg_start,
+                seg_end - seg_start,
+                speech_intervals,
+                fps_num=profile.fps_num,
+                fps_den=profile.fps_den,
+                base_gain_db=effective_base_gain,
+                duck_gain_db=float(placement.duck_gain_db),
+                ducking_mode=ducking_mode,
+                breath_points_sec=breath_points_sec,
+                audio_envelope=audio_envelope,
+            )
+            music_timing = AssetTimingMeta(
+                duration_ms=int(round((seg_end - seg_start) * 1000.0)),
+                peak_frame_ms=0,
+                aspect=_aspect_preset_for_profile(profile),
+                has_alpha=False,
+                content_hash="",
+            )
+            entries.append(
+                AssetEntry(
+                    asset_id=_segment_id(uid, index, len(segments)),
+                    stage="audio",
+                    kind="music",
+                    path=str(prepared),
+                    start_sec=seg_start,
+                    end_sec=seg_end,
+                    duration_sec=seg_end - seg_start,
+                    provider=placement.provider,
+                    creator=placement.creator,
+                    license=placement.license,
+                    license_version=placement.license_version,
+                    source_url=_clean_source_url(placement.source_url),
+                    approved=placement.approved,
+                    meta={
+                        "source_in_frame": 0,
+                        "asset_duration_frames": _asset_frames(
+                            float(probe.duration_sec),
+                            profile,
+                        ),
+                        "sample_rate": probe.sample_rate,
+                        "channels": probe.channels,
+                        "fade_in_frames": _frames(fade_in_sec, profile),
+                        "fade_out_frames": _frames(
+                            fade_out_sec,
+                            profile,
+                        ),
+                        "volume_keyframes": keyframes,
+                        "timing": music_timing.model_dump(mode="json"),
+                        "peak_frame_ms": 0,
+                    },
+                )
+            )
+        if not any(start < end_sec and end > start_sec for start, end in speech_intervals):
+            warnings.append("music_ducking_no_speech_intervals")
+        review_items.append(
+            ReviewItem(
+                asset_id=uid,
+                kind="audio",
+                local_path=str(prepared),
+                start_sec=start_sec,
+                end_sec=end_sec,
+                spoken_context="",
+                title=placement.title or uid,
+                note=(
+                    f"music base={effective_base_gain} "
+                    f"duck={placement.duck_gain_db} loop={placement.loop}"
+                ),
+                creator=placement.creator,
+                license=placement.license,
+                license_version=placement.license_version,
+                provider=placement.provider,
+                source_url=_clean_source_url(placement.source_url),
+            )
+        )
+
+    sfx_uids = [_unique_id(placement.asset_id, used_ids) for placement, _local in resolved_sfx]
+    sfx_jobs: dict[tuple[str, float], tuple[Path, Path]] = {}
+    sfx_keys: list[tuple[str, float]] = []
+    for (placement, local), uid in zip(resolved_sfx, sfx_uids, strict=True):
+        key = (
+            os.path.normcase(str(local.resolve())),
+            round(float(placement.max_duration_sec), 3),
+        )
+        sfx_keys.append(key)
+        if key not in sfx_jobs:
+            sfx_jobs[key] = (local, assets_dir / f"{uid}.wav")
+    sfx_cancel = threading.Event()
+
+    def _prepare_sfx_job(
+        item: tuple[tuple[str, float], tuple[Path, Path]],
+    ) -> tuple[Path, Any, float, float]:
+        if sfx_cancel.is_set():
+            raise RuntimeError("sfx_prepare_cancelled")
+        _key, (src_path, dest_path) = item
+        max_duration = float(_key[1])
+        prepared_path, _probe = prepare_audio_wav(src_path, dest_path, kind="sfx")
+        leading_silence, peak_offset = analyze_sfx_envelope(prepared_path)
+        trim_start = 0.0
+        if leading_silence > 0.02:
+            trim_start = max(0.0, leading_silence - 0.015)
+        source_duration = float(_probe.duration_sec)
+        if source_duration > max_duration:
+            # Long SFX fallback: extract the peak-centered window
+            # (peak - 0.35s .. +max_duration) with short fades.
+            peak_sec = trim_start + float(peak_offset)
+            win_start = max(0.0, peak_sec - 0.35)
+            win_end = min(source_duration, win_start + max_duration)
+            fade_out_start = max(win_start, win_end - 0.06)
+            trimmed = dest_path.with_name(dest_path.stem + ".trimmed.wav")
+            run_ffmpeg_safe(
+                [
+                    find_ffmpeg(),
+                    "-y",
+                    "-i",
+                    str(prepared_path),
+                    "-af",
+                    f"atrim=start={win_start:.6f}:end={win_end:.6f},"
+                    "asetpts=PTS-STARTPTS,"
+                    "afade=t=in:st=0:d=0.02,"
+                    f"afade=t=out:st={fade_out_start - win_start:.6f}:d=0.06",
+                    "-c:a",
+                    "pcm_s16le",
+                    str(trimmed),
+                ],
+                timeout=180.0,
+                stage="vf_audio_sfx_trim",
+            )
+            trimmed.replace(dest_path)
+            _lead2, peak2 = analyze_sfx_envelope(dest_path)
+            return (
+                prepared_path,
+                probe_media(dest_path),
+                round(float(win_start), 6),
+                round(float(peak2), 6),
+            )
+        if trim_start > 0.0:
+            trimmed = dest_path.with_name(dest_path.stem + ".trimmed.wav")
+            run_ffmpeg_safe(
+                [
+                    find_ffmpeg(),
+                    "-y",
+                    "-i",
+                    str(prepared_path),
+                    "-af",
+                    f"atrim=start={trim_start:.6f},asetpts=PTS-STARTPTS",
+                    "-c:a",
+                    "pcm_s16le",
+                    str(trimmed),
+                ],
+                timeout=180.0,
+                stage="vf_audio_sfx_trim",
+            )
+            trimmed.replace(dest_path)
+        return (
+            prepared_path,
+            probe_media(dest_path),
+            round(float(trim_start), 6),
+            round(float(peak_offset), 6),
+        )
+
+    sfx_prepared: dict[tuple[str, float], tuple[Path, Any, float, float]] = {}
+    if len(sfx_jobs) <= 1:
+        for item in sfx_jobs.items():
+            sfx_prepared[item[0]] = _prepare_sfx_job(item)
+    else:
+        sfx_errors: dict[tuple[str, float], BaseException] = {}
+        with ThreadPoolExecutor(max_workers=3) as executor:
+            futures = {
+                executor.submit(_prepare_sfx_job, item): item[0] for item in sfx_jobs.items()
+            }
+            for fut in as_completed(futures):
+                job_key = futures[fut]
+                if fut.cancelled():
+                    continue
+                try:
+                    sfx_prepared[job_key] = fut.result()
+                except RuntimeError as exc:
+                    if str(exc) == "sfx_prepare_cancelled":
+                        continue
+                    sfx_errors[job_key] = exc
+                    sfx_cancel.set()
+                    for pending in futures:
+                        pending.cancel()
+                except BaseException as exc:  # noqa: BLE001
+                    sfx_errors[job_key] = exc
+                    sfx_cancel.set()
+                    for pending in futures:
+                        pending.cancel()
+        if sfx_errors:
+            first_key = next(key for key in sfx_jobs if key in sfx_errors)
+            raise sfx_errors[first_key]
+    sfx_occurrence_by_key: dict[str, int] = {}
+    for (placement, _local), uid, sfx_key in zip(resolved_sfx, sfx_uids, sfx_keys, strict=True):
+        prepared, probe, leading_trimmed, peak_offset = sfx_prepared[sfx_key]
+        vault_asset_id = _vault_asset_id_for(placement)
+        effective_gain = float(placement.gain_db)
+        odd_key = (
+            f"vault-{vault_asset_id}"
+            if vault_asset_id > 0
+            else str(placement.candidate_id or _local)
+        )
+        occurrence = sfx_occurrence_by_key.get(odd_key, 0)
+        sfx_occurrence_by_key[odd_key] = occurrence + 1
+        explicit_gain = "gain_db" in getattr(placement, "model_fields_set", set())
+        if vault_asset_id > 0 or not explicit_gain:
+            jitter = float(placement.gain_jitter_db)
+            if abs(jitter) < 1e-9:
+                jitter = _deterministic_gain_jitter_db(
+                    f"asset:{vault_asset_id}" if vault_asset_id > 0 else odd_key,
+                    occurrence,
+                )
+            jitter = max(-1.5, min(1.5, jitter))
+            effective_gain = max(-48.0, min(6.0, effective_gain + jitter))
+        timeline_at = float(placement.at_sec)
+        source_in_total = float(placement.source_in_sec)
+        alignment_meta: dict[str, Any] = {}
+        event = _match_visual_event(placement, visual_events)
+        sfx_peak_sec = (
+            max(0.0, float(placement.peak_frame_ms) / 1000.0)
+            if placement.peak_frame_ms is not None
+            else max(0.0, float(peak_offset))
+        )
+        if event is not None:
+            timeline_at, source_adjust = compute_sfx_aligned_start(
+                float(event["start_sec"]),
+                int(event["peak_frame_ms"]),
+                int(round(sfx_peak_sec * 1000.0)),
+            )
+            source_in_total += source_adjust
+            alignment_meta = {
+                "visual_event_asset_id": str(event["asset_id"]),
+                "visual_event_stage": str(event["stage"]),
+                "visual_event_start_sec": round(float(event["start_sec"]), 6),
+                "visual_event_peak_frame_ms": int(event["peak_frame_ms"]),
+                "sfx_peak_frame_ms": int(round(sfx_peak_sec * 1000.0)),
+                "aligned_start_sec": round(float(timeline_at), 6),
+                "alignment_source_in_adjust_sec": round(float(source_adjust), 6),
+            }
+        elif placement.align_peak and placement.category in {
+            "whoosh",
+            "riser",
+            "hit",
+            "shutter",
+            "sub_drop",
+        }:
+            timeline_at = max(
+                0.0,
+                placement.at_sec - min(float(peak_offset), 0.60),
+            )
+        timeline_at = max(0.0, timeline_at)
+        max_source_in = max(0.0, float(probe.duration_sec) - 0.05)
+        source_in_total = max(0.0, min(source_in_total, max_source_in))
+        available = max(0.05, float(probe.duration_sec) - source_in_total)
+        room = max(0.05, edited_duration - timeline_at)
+        duration_sec = max(
+            0.05,
+            min(
+                placement.max_duration_sec,
+                available,
+                room,
+            ),
+        )
+        end_sec = timeline_at + duration_sec
+        source_in_frames = _frames(source_in_total, profile)
+        sfx_timing = AssetTimingMeta(
+            duration_ms=int(round(duration_sec * 1000.0)),
+            peak_frame_ms=int(round(peak_offset * 1000.0)),
+            aspect=_aspect_preset_for_profile(profile),
+            has_alpha=False,
+            content_hash="",
+        )
+        sfx_meta = {
+            "source_in_frame": source_in_frames,
+            "source_in_sec": round(source_in_total, 6),
+            "asset_duration_frames": _asset_frames(
+                float(probe.duration_sec),
+                profile,
+            ),
+            "sample_rate": probe.sample_rate,
+            "channels": probe.channels,
+            "gain_db": round(effective_gain, 4),
+            "leading_silence_trimmed_sec": leading_trimmed,
+            "peak_offset_sec": peak_offset,
+            "peak_frame_ms": sfx_timing.peak_frame_ms,
+            "timing": sfx_timing.model_dump(mode="json"),
+            "fade_in_frames": _frames(
+                placement.fade_in_sec,
+                profile,
+            ),
+            "fade_out_frames": _frames(
+                placement.fade_out_sec,
+                profile,
+            ),
+            **alignment_meta,
+        }
+        entries.append(
+            AssetEntry(
+                asset_id=uid,
+                stage="audio",
+                kind="sfx",
+                path=str(prepared),
+                start_sec=float(timeline_at),
+                end_sec=end_sec,
+                duration_sec=duration_sec,
+                provider=placement.provider,
+                creator=placement.creator,
+                license=placement.license,
+                license_version=placement.license_version,
+                source_url=_clean_source_url(placement.source_url),
+                approved=placement.approved,
+                meta=sfx_meta,
+            )
+        )
+        review_items.append(
+            ReviewItem(
+                asset_id=uid,
+                kind="audio",
+                local_path=str(prepared),
+                start_sec=float(timeline_at),
+                end_sec=end_sec,
+                spoken_context=placement.reason,
+                title=placement.title or uid,
+                note=f"sfx gain={round(effective_gain, 4)}",
+                creator=placement.creator,
+                license=placement.license,
+                license_version=placement.license_version,
+                provider=placement.provider,
+                source_url=_clean_source_url(placement.source_url),
+            )
+        )
+
+    kdenlive_path, stage_path = resolve_target_kdenlive_path(
+        output,
+        job,
+        project_name=project_name,
+        stage="audio",
+    )
+    if project_name:
+        stage_path = None
+    manifest = StageManifest(
+        stage="audio",
+        base_video=job.base_video or job.source_video,
+        assets=entries,
+        kdenlive_path=str(kdenlive_path.resolve()),
+        created_at_utc=datetime.now(UTC).isoformat(),
+        meta={
+            "dialogue_gain_db": dialogue_gain_db,
+            "measured_lufs": measured_lufs,
+            "true_peak_dbtp": true_peak_dbtp,
+            "effective_lufs": effective_lufs,
+            "target_reached": target_reached,
+            "target_lufs": dialogue_target_lufs,
+            "dialogue_mode": dialogue_mode_used,
+            "dialogue_wav_path": dialogue_wav_path_str,
+            "asset_timings": {
+                asset.asset_id: asset.meta["timing"]
+                for asset in entries
+                if isinstance(asset.meta.get("timing"), dict)
+            },
+            "replay_spec": {
+                "output_dir": str(output.resolve()),
+                "music": [item.model_dump(mode="json") for item in parsed_music],
+                "sfx": [item.model_dump(mode="json") for item in parsed_sfx],
+                "max_sfx": len(parsed_sfx),
+                "crossfade_sec": crossfade_sec,
+                "voice_polish": voice_polish,
+                "ducking_mode": ducking_mode,
+                "normalize_dialogue": normalize_dialogue,
+                "dialogue_target_lufs": dialogue_target_lufs,
+                "dialogue_mode": dialogue_mode,
+                "dialogue_gain_db_override": dialogue_gain_db_override,
+                "generate_review_html": generate_review_html,
+                "project_name": project_name,
+            },
+        },
+    )
+    manifest_path = (
+        _layout_audio.manifests_dir / "audio.json"
+        if _layout_audio is not None
+        else output / "manifests" / "audio.json"
+    )
+    upsert_stage_manifest(
+        job_path,
+        manifest,
+        manifest_path,
+        kdenlive_path=kdenlive_path,
+    )
+    compile_envelope_kdenlive(job_path, kdenlive_path)
+    if stage_path is not None:
+        stage_path.parent.mkdir(parents=True, exist_ok=True)
+        copy_kdenlive_with_sidecar(kdenlive_path, stage_path)
+    vault_asset_ids: list[int] = []
+    vault_media_types: dict[int, str] = {}
+    for placement in [*parsed_music, *parsed_sfx]:
+        vault_id = _vault_asset_id_for(placement)
+        if vault_id > 0:
+            vault_media_types.setdefault(
+                vault_id,
+                "music" if placement in parsed_music else "sfx",
+            )
+            if vault_id not in vault_asset_ids:
+                vault_asset_ids.append(vault_id)
+    if record_vault_use and vault_asset_ids:
+        try:
+            vault_adapter.record_use(
+                vault_asset_ids,
+                media_types=vault_media_types,
+                data_dir=vault_data_dir,
+                runner=vault_runner,  # type: ignore[arg-type]
+            )
+        except vault_adapter.VaultAdapterError as exc:
+            warnings.append(f"vault_record_use_failed: {exc.code}")
+
+    review_path: Path | None = None
+    if generate_review_html and review_items:
+        review_path = build_review_html(
+            output,
+            review_items,
+            output_name=(
+                "_dados/revisao/review_audio.html"
+                if uses_dados_layout(output, job)
+                else "review_audio.html"
+            ),
+            title="vf-audio — Revisão de Áudio",
+        )
+    approved_count = sum(1 for placement in parsed_music if placement.approved) + sum(
+        1 for placement in parsed_sfx if placement.approved
+    )
+    try:
+        record_stage_metric(
+            output,
+            "audio",
+            time.perf_counter() - _apply_started,
+            {
+                "music_count": len(parsed_music),
+                "sfx_count": len(parsed_sfx),
+            },
+        )
+    except Exception as exc:  # noqa: BLE001 - reported in warnings
+        warnings.append(f"run_metrics_failed: {type(exc).__name__}")
+    return AudioApplyResult(
+        output_dir=str(output.resolve()),
+        kdenlive_path=str(kdenlive_path.resolve()),
+        manifest_path=str(manifest_path.resolve()),
+        review_html_path=(str(review_path.resolve()) if review_path is not None else ""),
+        job_state_path=str(job_path.resolve()),
+        music_count=len(parsed_music),
+        sfx_count=len(parsed_sfx),
+        approved_count=approved_count,
+        dialogue_gain_db=dialogue_gain_db,
+        measured_lufs=measured_lufs,
+        true_peak_dbtp=true_peak_dbtp,
+        effective_lufs=effective_lufs,
+        target_reached=target_reached,
+        dialogue_mode_used=dialogue_mode_used,
+        dialogue_wav_path=dialogue_wav_path_str,
+        warnings=warnings,
+        voice_polish=voice_polish,
+        ducking_mode=ducking_mode,
+    )
+
+
+def _load_stage_manifest(job: JobState, job_path: Path, stage: str) -> StageManifest | None:
+    raw = (job.manifests or {}).get(stage)
+    if not raw:
+        return None
+    manifest_path = _resolve_path(job_path.parent, raw)
+    if not manifest_path.is_file():
+        return None
+    try:
+        return read_json_model(manifest_path, StageManifest)
+    except ValueError:
+        return None
+
+
+def _numeric_ms(value: Any) -> int | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        return max(0, int(round(float(value))))
+    except (TypeError, ValueError):
+        return None
+
+
+def _peak_from_mapping(mapping: Any) -> int | None:
+    if hasattr(mapping, "model_dump"):
+        mapping = mapping.model_dump(mode="json")
+    if not isinstance(mapping, dict):
+        return None
+    for key in ("peak_frame_ms", "event_peak_frame_ms"):
+        value = _numeric_ms(mapping.get(key))
+        if value is not None:
+            return value
+    for key in ("timing", "asset_timing", "timing_meta"):
+        inner = mapping.get(key)
+        if isinstance(inner, dict) or hasattr(inner, "model_dump"):
+            value = _peak_from_mapping(inner)
+            if value is not None:
+                return value
+    return None
+
+
+def _asset_peak_ms(asset: AssetEntry, stage: str) -> int | None:
+    meta = asset.meta if isinstance(asset.meta, dict) else {}
+    explicit = _peak_from_mapping(meta)
+    if explicit is not None:
+        return explicit
+    raw_path = str(asset.path or "").strip()
+    if raw_path:
+        sidecar = Path(raw_path).expanduser()
+        sidecar = sidecar.with_name(sidecar.name + ".manifest.json")
+        if sidecar.is_file():
+            try:
+                payload = json.loads(sidecar.read_text(encoding="utf-8-sig"))
+            except (OSError, ValueError):
+                payload = None
+            sidecar_peak = _peak_from_mapping(payload)
+            if sidecar_peak is not None:
+                return sidecar_peak
+    if stage == "motion":
+        ratio = meta.get("peak_frame_ratio")
+        try:
+            ratio_value = float(ratio) if ratio is not None else 0.16
+        except (TypeError, ValueError):
+            ratio_value = 0.16
+        ratio_value = max(0.0, min(1.0, ratio_value))
+        return int(round(float(asset.duration_sec) * ratio_value * 1000.0))
+    return None
+
+
+def _load_visual_events(
+    job: JobState,
+    job_path: Path,
+) -> list[dict[str, Any]]:
+    events: list[dict[str, Any]] = []
+    for stage in ("motion", "broll"):
+        manifest = _load_stage_manifest(job, job_path, stage)
+        if manifest is None:
+            continue
+        manifest_meta = manifest.meta if isinstance(manifest.meta, dict) else {}
+        for asset in manifest.assets:
+            if not asset.approved:
+                continue
+            if asset.kind not in {"video", "image", "card"}:
+                continue
+            peak_ms = _asset_peak_ms(asset, manifest.stage or stage)
+            if peak_ms is None:
+                for key in ("asset_timings", "timings", "asset_timing"):
+                    mapping = manifest_meta.get(key)
+                    if isinstance(mapping, dict):
+                        candidate = mapping.get(asset.asset_id)
+                        peak_ms = _peak_from_mapping(candidate)
+                        if peak_ms is not None:
+                            break
+            if peak_ms is None:
+                peak_ms = _peak_from_mapping(manifest_meta)
+            if peak_ms is None:
+                continue
+            events.append(
+                {
+                    "asset_id": asset.asset_id,
+                    "stage": manifest.stage or stage,
+                    "start_sec": float(asset.start_sec),
+                    "end_sec": float(asset.end_sec),
+                    "duration_sec": float(asset.duration_sec),
+                    "peak_frame_ms": int(peak_ms),
+                }
+            )
+    events.sort(
+        key=lambda item: (
+            float(item["start_sec"]),
+            0 if item["stage"] == "motion" else 1,
+            str(item["asset_id"]),
+        )
+    )
+    return events
+
+
+def _match_visual_event(
+    placement: SfxPlacement,
+    events: Sequence[dict[str, Any]],
+) -> dict[str, Any] | None:
+    if not events or not bool(getattr(placement, "sync_to_visual", True)):
+        return None
+    requested = str(getattr(placement, "event_asset_id", "") or "").strip()
+    if requested:
+        for event in events:
+            if str(event["asset_id"]) == requested:
+                return event
+        return None
+    at_sec = float(placement.at_sec)
+    best: dict[str, Any] | None = None
+    best_distance = float("inf")
+    for event in events:
+        start_sec = float(event["start_sec"])
+        peak_sec = float(event["peak_frame_ms"]) / 1000.0
+        distance = min(
+            abs(at_sec - start_sec),
+            abs(at_sec - (start_sec + peak_sec)),
+        )
+        tolerance = max(1.25, peak_sec + 0.35)
+        if distance > tolerance:
+            continue
+        rank = (
+            distance,
+            0 if event["stage"] == "motion" else 1,
+            str(event["asset_id"]),
+        )
+        best_rank = (
+            best_distance,
+            0 if best is not None and best["stage"] == "motion" else 1,
+            str(best["asset_id"]) if best is not None else "",
+        )
+        if best is None or rank < best_rank:
+            best = event
+            best_distance = distance
+    return best
+
+
+def _sfx_file_key(placement: SfxPlacement) -> str:
+    if placement.local_path:
+        return os.path.normcase(str(Path(placement.local_path).expanduser().resolve()))
+    return f"candidate:{placement.candidate_id}"
+
+
+def _remap_replay_sfx(
+    spec_sfx: Sequence[SfxPlacement],
+    fresh_cues: Sequence[Any],
+) -> list[SfxPlacement]:
+    """Remap replay SFX onto fresh cues, rotating files per category.
+
+    The same-category candidate whose file differs from the last
+    file used in that category is preferred, so the same sound is
+    never repeated consecutively when an alternative exists.
+    """
+    unused = list(spec_sfx)
+    remapped: list[SfxPlacement] = []
+    last_file_by_category: dict[str, str] = {}
+    for cue in fresh_cues:
+        same_category = [item for item in unused if item.category == cue.category]
+        candidates = same_category or unused
+        if not candidates:
+            break
+        last_file = last_file_by_category.get(cue.category)
+        pick = next(
+            (item for item in candidates if _sfx_file_key(item) != last_file),
+            candidates[0],
+        )
+        unused.remove(pick)
+        last_file_by_category[cue.category] = _sfx_file_key(pick)
+        remapped.append(
+            pick.model_copy(
+                update={
+                    "at_sec": cue.start_sec,
+                    "gain_db": cue.gain_db,
+                    "category": cue.category,
+                    "reason": cue.reason or pick.reason,
+                }
+            )
+        )
+    return remapped
+
+
+def replay_audio_project(
+    job_state_path: Path | str,
+) -> AudioApplyResult:
+    """Re-run audio apply from the stored ``replay_spec``.
+
+    SFX placements are remapped onto fresh ``suggest_audio_cues``
+    anchors computed from the *current* broll/motion manifests
+    (same downloaded files, same category preferred, ``max_sfx``
+    respected); music and voice parameters are replayed as-is.
+    Raises ``ValueError("audio_replay_spec_missing")`` fail-closed
+    when the audio manifest carries no spec.
+    """
+    job_path = Path(job_state_path).expanduser().resolve()
+    job = read_json_model(job_path, JobState)
+    manifest = _load_stage_manifest(job, job_path, "audio")
+    spec = (manifest.meta or {}).get("replay_spec") if manifest else None
+    if not isinstance(spec, dict) or not spec:
+        raise ValueError("audio_replay_spec_missing")
+    spec = dict(spec)
+    output_dir = Path(str(spec.pop("output_dir", job_path.parent)))
+    music_spec = spec.pop("music", [])
+    sfx_spec = spec.pop("sfx", [])
+    max_sfx = int(spec.pop("max_sfx", len(sfx_spec)) or 0)
+    spec_sfx = [SfxPlacement.model_validate(item) for item in sfx_spec]
+    replay_sfx: list[SfxPlacement] = spec_sfx
+    if spec_sfx:
+        transcript = _load_transcript(job, job_path, None)
+        cues = suggest_audio_cues(
+            transcript,
+            base_timeline=_load_base_timeline(job, job_path),
+            broll_manifest=_load_stage_manifest(job, job_path, "broll"),
+            motion_manifest=_load_stage_manifest(job, job_path, "motion"),
+            max_sfx=max_sfx if max_sfx > 0 else len(spec_sfx),
+        )
+        fresh = [cue for cue in cues if cue.kind == "sfx"]
+        if fresh:
+            replay_sfx = _remap_replay_sfx(spec_sfx, fresh)
+    return apply_audio_project(
+        output_dir=output_dir,
+        job_state_path=job_path,
+        music=music_spec,
+        sfx=replay_sfx,
+        **spec,
+    )
+
+
+def render_audio_kdenlive(
+    kdenlive_path: Path,
+    output_mp4_path: Path | None = None,
+    *,
+    mode: Literal["preview", "final"] = "final",
+    use_nvenc: bool = True,
+    auto_suffix_if_locked: bool = True,
+) -> MeltRenderResult:
+    """Render an audio .kdenlive to MP4 explicitly through melt."""
+    project = Path(kdenlive_path)
+    output = Path(output_mp4_path) if output_mp4_path is not None else project.with_suffix(".mp4")
+    return render_kdenlive_mp4(
+        project,
+        output,
+        mode=mode,
+        use_nvenc=use_nvenc,
+        auto_suffix_if_locked=auto_suffix_if_locked,
+    )

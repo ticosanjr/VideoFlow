@@ -1,0 +1,799 @@
+"""Fase 4 orchestrator tests: EditPlan translation, plan stage and reuse."""
+
+from __future__ import annotations
+
+import json
+import math
+import shutil
+import struct
+import wave
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from test_orchestrator_modes import FakeWorkerRunner as _BaseFakeWorkerRunner
+from vf_core.contracts import JobState, read_json_model, write_json_atomic
+from vf_core.edit_plan import EditPlan
+from vf_core.ffmpeg import find_ffmpeg, run_ffmpeg_safe
+from vf_orchestrator import cli as studio_cli
+from vf_orchestrator import mcp_server
+from vf_orchestrator.models import StudioRunReport, StudioRunSpec
+from vf_orchestrator.plan_translator import (
+    to_audio_payload,
+    to_broll_payload,
+    to_captions_payload,
+    to_mograph_payload,
+)
+from vf_orchestrator.runner import StudioRunner
+
+CATALOG: dict[str, Any] = {
+    "schema_version": 1,
+    "tags_by_type": {
+        "video": ["tech"],
+        "image": ["tech"],
+        "sfx": ["sfx:whoosh"],
+        "music": ["music:ambient"],
+    },
+    "labels": ["demo"],
+    "audio_ids": {
+        "video": ["101:Vault Clip"],
+        "image": ["102:Vault Image"],
+        "sfx": ["7:Whoosh", "9:Pop"],
+        "music": ["8:Ambient"],
+    },
+    "updated_at_utc": "2026-12-19T00:00:00+00:00",
+}
+
+
+def _make_plan_media(root: Path) -> dict[str, Path]:
+    ffmpeg = find_ffmpeg()
+    video = root / "plan_video.mp4"
+    run_ffmpeg_safe(
+        [
+            ffmpeg,
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=320x180:rate=30:duration=8.0",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000:duration=8.0",
+            "-t",
+            "8.0",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "128k",
+            "-ar",
+            "48000",
+            "-ac",
+            "2",
+            str(video),
+        ],
+        timeout=120.0,
+        stage="test_orchestrator_edit_plan_media",
+    )
+    broll = root / "broll_asset.mp4"
+    shutil.copyfile(video, broll)
+    music = root / "music.wav"
+    sfx = root / "sfx.wav"
+    for path, frequency in ((music, 220.0), (sfx, 880.0)):
+        with wave.open(str(path), "wb") as handle:
+            handle.setnchannels(1)
+            handle.setsampwidth(2)
+            handle.setframerate(16000)
+            frames = bytearray()
+            for index in range(16000):
+                value = int(
+                    8000 * math.sin(2 * math.pi * frequency * index / 16000)
+                )
+                frames.extend(struct.pack("<h", value))
+            handle.writeframes(bytes(frames))
+    return {"video": video, "broll": broll, "music": music, "sfx": sfx}
+
+
+@pytest.fixture(scope="module")
+def plan_media(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
+    root = tmp_path_factory.mktemp("vf_orchestrator_plan_media")
+    return _make_plan_media(root)
+
+
+def _copy_media(templates: dict[str, Path], tmp_path: Path) -> dict[str, Path]:
+    target = tmp_path / "media"
+    target.mkdir(parents=True, exist_ok=True)
+    video = target / "plan_video.mp4"
+    shutil.copyfile(templates["video"], video)
+    broll = target / "broll_asset.mp4"
+    shutil.copyfile(templates["broll"], broll)
+    music = target / "music.wav"
+    sfx = target / "sfx.wav"
+    shutil.copyfile(templates["music"], music)
+    shutil.copyfile(templates["sfx"], sfx)
+    return {"video": video, "broll": broll, "music": music, "sfx": sfx}
+
+
+RECIPE_SPEC: dict[str, Any] = {
+    "schema_version": 1,
+    "slug": "teste_plan",
+    "name": "Teste Plan",
+    "video_kind": "youtube_long",
+    "aspect_preset": "landscape_16_9",
+    "decup_profile": "balanced",
+    "broll_enabled": True,
+    "broll_duration_sec": [1.0, 4.0],
+    "broll_coverage_target": [0.1, 0.7],
+    "allow_pip_narrator": True,
+    "mograph_enabled": True,
+    "allowed_mograph_templates": ["lower_third", "site_3d"],
+    "mograph_duration_sec": [1.8, 4.0],
+    "allow_site_3d": True,
+    "camera_fx_enabled": True,
+    "allowed_camera_fx": ["zoom_in"],
+    "sfx_enabled": True,
+    "sfx_cooldown_uses": 3,
+    "sfx_min_gap_sec": 0.5,
+    "sfx_allowed_tags": ["sfx:whoosh"],
+    "music_enabled": True,
+    "music_allowed_tags": ["music:ambient"],
+    "captions_mode": "smart",
+    "editorial_instructions_md": "",
+}
+
+
+def _write_recipe(tmp_path: Path, *, spec: dict[str, Any] | None = None) -> Path:
+    payload = dict(spec or RECIPE_SPEC)
+    path = tmp_path / f"{payload['slug']}.md"
+    path.write_text(
+        "<!-- recipe_spec:json\n"
+        + json.dumps(payload, ensure_ascii=False, indent=2)
+        + "\n-->\n\n# Receita de teste\n",
+        encoding="utf-8",
+    )
+    return path
+
+
+def _plan_payload(*, slug: str = "teste_plan") -> dict[str, Any]:
+    return {
+        "schema_version": 1,
+        "recipe_slug": slug,
+        "aspect_preset": "landscape_16_9",
+        "edited_duration_sec": 8.0,
+        "brolls": [
+            {
+                "slot_id": "b1",
+                "start_sec": 0.2,
+                "end_sec": 2.4,
+                "source": "vault_id",
+                "vault_asset_id": 101,
+                "required_tags": ["tech"],
+                "query": "tech",
+                "motion": "zoom_in",
+                "pip_narrator": True,
+                "pip_corner": "top_right",
+                "reason": "ilustrar abertura",
+            }
+        ],
+        "mographs": [
+            {
+                "slot_id": "m1",
+                "start_sec": 2.0,
+                "end_sec": 4.5,
+                "template": "lower_third",
+                "params": {"name": "Ana"},
+                "dock": "bottom",
+                "alpha": True,
+                "sync_sfx_tag": "sfx:whoosh",
+                "reason": "identificar apresentadora",
+            },
+            {
+                "slot_id": "m2",
+                "start_sec": 5.0,
+                "end_sec": 7.0,
+                "template": "site_3d",
+                "params": {"url": "https://example.com", "title": "Demo"},
+                "reason": "mostrar site",
+            },
+        ],
+        "camera_fx": [
+            {
+                "slot_id": "fx1",
+                "start_sec": 0.1,
+                "end_sec": 1.8,
+                "effect": "zoom_in",
+                "intensity": 1.1,
+                "reason": "ênfase",
+            }
+        ],
+        "sfx": [
+            {
+                "slot_id": "s1",
+                "at_sec": 2.7,
+                "vault_asset_id": 7,
+                "required_tags": ["sfx:whoosh"],
+                "linked_slot_id": "m1",
+                "gain_db": -18.0,
+                "reason": "entrada do card",
+            }
+        ],
+        "music": [
+            {
+                "slot_id": "a1",
+                "start_sec": 0.0,
+                "end_sec": 7.9,
+                "vault_asset_id": 8,
+                "required_tags": ["music:ambient"],
+                "base_gain_db": -18.0,
+                "duck_gain_db": -28.0,
+                "loop": True,
+            }
+        ],
+        "captions": {
+            "enabled": True,
+            "mode": "smart",
+            "safe_area_enforced": True,
+        },
+    }
+
+
+class EditPlanWorkerRunner(_BaseFakeWorkerRunner):
+    """Mock worker runner that adds vf-planner and records plan payloads."""
+
+    def __init__(
+        self,
+        *,
+        plan_payload: dict[str, Any] | None = None,
+        plan_error: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(**kwargs)
+        self.plan_payload = plan_payload
+        self.plan_error = plan_error
+        self.planner_commands: list[list[str]] = []
+        self.planner_plan_calls: list[list[str]] = []
+        self.site3d_calls: list[list[str]] = []
+        self.broll_items_seen: list[list[dict[str, Any]]] = []
+        self.mograph_items_seen: list[list[dict[str, Any]]] = []
+        self.audio_music_seen: list[list[dict[str, Any]]] = []
+        self.audio_sfx_seen: list[list[dict[str, Any]]] = []
+        self.audio_apply_calls: list[list[str]] = []
+
+    def __call__(self, command: list[str], **kwargs: Any) -> dict[str, Any]:
+        binary = command[4] if len(command) > 4 else ""
+        args = command[5:] if len(command) > 5 else []
+        if binary == "vf-planner":
+            self.calls.append(list(command))
+            self.planner_commands.append(list(command))
+            subcommand = args[0] if args else ""
+            if subcommand == "plan":
+                self.planner_plan_calls.append(list(command))
+                if self.plan_error is not None:
+                    return dict(self.plan_error)
+                plan_payload = dict(self.plan_payload or {})
+                output = self._arg(args, "--output")
+                if output:
+                    write_json_atomic(Path(output), plan_payload)
+                return {
+                    "ok": True,
+                    "mode": "llm_api",
+                    "edit_plan": plan_payload,
+                    "edit_plan_path": output,
+                }
+            if subcommand == "build-brief":
+                output = self._arg(args, "--output")
+                brief = {
+                    "schema_version": 1,
+                    "recipe_slug": "teste_plan",
+                    "recipe_name": "Teste Plan",
+                    "recipe": RECIPE_SPEC,
+                    "edited_duration_sec": 8.0,
+                    "windows": [],
+                    "vault_empty": False,
+                    "vault_enum": CATALOG,
+                    "audio_ids": {"sfx": ["7:Whoosh"], "music": ["8:Ambient"]},
+                    "allowed_tags_by_type": CATALOG["tags_by_type"],
+                    "available_b_roll_sources": [],
+                }
+                if output:
+                    write_json_atomic(Path(output), brief)
+                return {"ok": True, "brief": brief, "brief_path": output}
+            return {"ok": True}
+        if binary == "vf-mograph" and args and args[0] == "render-site3d":
+            self.calls.append(list(command))
+            self.site3d_calls.append(list(command))
+            out = Path(self._arg(args, "--out"))
+            return {
+                "ok": True,
+                "path": str(out),
+                "has_alpha": True,
+                "template": "site_3d",
+            }
+        if binary == "vf-broll" and args and args[0] == "apply":
+            items_path = Path(self._arg(args, "--items"))
+            self.broll_items_seen.append(
+                json.loads(items_path.read_text(encoding="utf-8"))
+            )
+        if binary == "vf-mograph" and args and args[0] == "apply":
+            items_path = Path(self._arg(args, "--items"))
+            self.mograph_items_seen.append(
+                json.loads(items_path.read_text(encoding="utf-8"))
+            )
+        if binary == "vf-audio" and args and args[0] == "apply":
+            self.audio_apply_calls.append(list(command))
+            music_path = self._arg(args, "--music")
+            sfx_path = self._arg(args, "--sfx")
+            if music_path:
+                self.audio_music_seen.append(
+                    json.loads(Path(music_path).read_text(encoding="utf-8"))
+                )
+            if sfx_path:
+                self.audio_sfx_seen.append(
+                    json.loads(Path(sfx_path).read_text(encoding="utf-8"))
+                )
+        return super().__call__(command, **kwargs)
+
+    def _handle_vault(self, args: list[str]) -> dict[str, Any]:
+        if args and args[0] == "catalog-enum":
+            return CATALOG
+        return super()._handle_vault(args)
+
+
+def _make_runner(
+    media: dict[str, Path],
+    *,
+    plan_payload: dict[str, Any] | None = None,
+    plan_error: dict[str, Any] | None = None,
+) -> tuple[StudioRunner, EditPlanWorkerRunner]:
+    fake = EditPlanWorkerRunner(
+        plan_payload=plan_payload,
+        plan_error=plan_error,
+        broll_asset=media["broll"],
+        music_asset=media["music"],
+        sfx_asset=media["sfx"],
+    )
+    return StudioRunner(worker_runner=fake, timeout_sec=30.0), fake
+
+
+def _job_path(output_dir: Path) -> Path:
+    candidates = sorted((output_dir / "_dados" / "state").glob("*_job_state.json"))
+    assert candidates, "job state file not found"
+    return candidates[0]
+
+
+def test_plan_translator_payloads_preserve_intents() -> None:
+    plan = EditPlan.model_validate(_plan_payload())
+
+    broll = to_broll_payload(plan)
+    assert broll["count"] == 1
+    placement = broll["placements"][0]
+    assert placement["slot_id"] == "b1"
+    assert placement["vault_asset_id"] == 101
+    assert placement["motion"] == "zoom_in"
+    assert placement["pip_narrator"] is True
+    assert placement["pip_corner"] == "top_right"
+    assert placement["required_tags"] == ["tech"]
+    assert broll["items"] == broll["placements"]
+
+    mograph = to_mograph_payload(plan)
+    assert [item["slot_id"] for item in mograph["lower_third"]] == ["m1"]
+    assert [item["slot_id"] for item in mograph["site_3d"]] == ["m2"]
+    assert mograph["site_3d"][0]["template"] == "site_3d"
+    assert len(mograph["camera_fx"]) == 1
+    camera_item = mograph["camera_fx"][0]
+    assert camera_item["kind"] == "camera_fx"
+    assert camera_item["effect"] == "zoom_in"
+    assert camera_item["intensity"] == 1.1
+    assert len(mograph["items"]) == 3
+
+    audio = to_audio_payload(plan)
+    assert audio["source_mode"] == "vault_only"
+    assert audio["music"][0]["vault_asset_id"] == 8
+    assert audio["music"][0]["duck_gain_db"] == -28.0
+    sfx = audio["sfx"][0]
+    assert sfx["linked_slot_id"] == "m1"
+    assert sfx["linked_asset_id"] == "m1"
+    assert sfx["vault_asset_id"] == 7
+    assert sfx["category"] == "whoosh"
+
+    captions = to_captions_payload(plan)
+    assert captions == {
+        "enabled": True,
+        "mode": "smart",
+        "aspect_preset": "landscape_16_9",
+        "safe_area_enforced": True,
+    }
+
+
+def test_llm_plan_stage_runs_between_decup_and_media_workers(
+    plan_media: dict[str, Path],
+    tmp_path: Path,
+) -> None:
+    media = _copy_media(plan_media, tmp_path)
+    recipe_path = _write_recipe(tmp_path)
+    payload = _plan_payload()
+    studio, fake = _make_runner(media, plan_payload=payload)
+    out = tmp_path / "plan_out"
+    spec = StudioRunSpec(
+        mode="single",
+        inputs=[str(media["video"])],
+        output_dir=str(out),
+        channel_profile="default",
+        recipe_slug=str(recipe_path),
+        planner_mode="llm_api",
+        decup_engine="vf_cut",
+        decup_profile="balanced",
+    )
+    report = studio.run(spec)
+    assert report.ok is True, report.errors
+    assert report.stages_completed == [
+        "decup",
+        "plan",
+        "broll",
+        "mograph",
+        "audio",
+        "captions",
+        "finalize",
+    ]
+    assert report.artifacts["plan"]["source"] == "llm_api"
+    assert (out / "_dados" / "state" / "edit_plan.json").is_file()
+    assert (out / "_dados" / "state" / "planner_brief.json").is_file()
+    assert len(fake.planner_plan_calls) == 1
+    planner_cmd = fake.planner_plan_calls[0]
+    assert "--mode" in planner_cmd
+    assert planner_cmd[planner_cmd.index("--mode") + 1] == "llm_api"
+    assert recipe_path.name in planner_cmd[planner_cmd.index("--recipe") + 1]
+
+    broll_items = fake.broll_items_seen[0]
+    assert broll_items[0]["pip_narrator"] is True
+    assert broll_items[0]["pip_corner"] == "top_right"
+    assert broll_items[0]["vault_asset_id"] == 101
+    search_cmd = fake.calls_for("vf-broll", "search")[0]
+    assert search_cmd[search_cmd.index("--source-mode") + 1] == "vault_only"
+    assert "--asset-id" in search_cmd
+
+    motion_items = fake.mograph_items_seen[0]
+    kinds = [item["kind"] for item in motion_items]
+    assert kinds.count("graphic") == 2
+    assert kinds.count("camera_fx") == 1
+    render_template = fake.calls_for("vf-mograph", "render-template")
+    assert render_template
+    assert render_template[0][render_template[0].index("--template") + 1] == (
+        "lower_third"
+    )
+    assert len(fake.site3d_calls) == 1
+
+    audio_searches = fake.calls_for("vf-audio", "search")
+    assert audio_searches
+    for command in audio_searches:
+        assert command[command.index("--source-mode") + 1] == "vault_only"
+    sfx_items = fake.audio_sfx_seen[0]
+    assert sfx_items[0]["linked_slot_id"] == "m1"
+    assert sfx_items[0]["event_asset_id"] == "m1"
+    music_items = fake.audio_music_seen[0]
+    assert music_items[0]["vault_asset_id"] == 8
+    captions_cmd = fake.calls_for("vf-captions", "generate")[0]
+    assert captions_cmd[captions_cmd.index("--mode") + 1] == "smart"
+    # Ordered flow: plan worker is invoked before broll/mograph workers.
+    ordered_binaries = [cmd[4] for cmd in fake.calls]
+    plan_index = ordered_binaries.index("vf-planner")
+    broll_apply_index = next(
+        index
+        for index, cmd in enumerate(fake.calls)
+        if cmd[4] == "vf-broll" and "apply" in cmd
+    )
+    assert plan_index < broll_apply_index
+
+
+def test_reuse_plan_skips_planner_and_invalidates_stale_duration(
+    plan_media: dict[str, Path],
+    tmp_path: Path,
+) -> None:
+    media = _copy_media(plan_media, tmp_path)
+    recipe_path = _write_recipe(tmp_path)
+    studio, fake = _make_runner(media, plan_payload=_plan_payload())
+    out = tmp_path / "reuse_out"
+    spec = StudioRunSpec(
+        mode="single",
+        inputs=[str(media["video"])],
+        output_dir=str(out),
+        channel_profile="default",
+        recipe_slug=str(recipe_path),
+        planner_mode="llm_api",
+        reuse_plan=True,
+        stages=["decup", "plan"],
+    )
+    first = studio.run(spec)
+    assert first.ok is True, first.errors
+    assert len(fake.planner_plan_calls) == 1
+    assert first.artifacts["plan"]["source"] == "llm_api"
+    plan_path = out / "_dados" / "state" / "edit_plan.json"
+    assert plan_path.is_file()
+
+    job_path = _job_path(out)
+    job = read_json_model(job_path, JobState)
+    write_json_atomic(
+        job_path,
+        job.model_copy(
+            update={
+                "completed_stages": [
+                    stage for stage in job.completed_stages if stage != "plan"
+                ]
+            }
+        ),
+    )
+    second = studio.run(spec)
+    assert second.ok is True, second.errors
+    assert len(fake.planner_plan_calls) == 1
+    assert second.artifacts["plan"]["source"] == "reused"
+    assert second.artifacts["plan"]["reused"] is True
+
+    stale = json.loads(plan_path.read_text(encoding="utf-8"))
+    stale["edited_duration_sec"] = 99.0
+    write_json_atomic(plan_path, stale)
+    job = read_json_model(job_path, JobState)
+    write_json_atomic(
+        job_path,
+        job.model_copy(
+            update={
+                "completed_stages": [
+                    stage for stage in job.completed_stages if stage != "plan"
+                ]
+            }
+        ),
+    )
+    third = studio.run(spec)
+    assert third.ok is True, third.errors
+    assert len(fake.planner_plan_calls) == 2
+    assert third.artifacts["plan"]["source"] == "llm_api"
+
+
+def test_explicit_plan_runs_without_planner_and_invalid_aborts_before_media(
+    plan_media: dict[str, Path],
+    tmp_path: Path,
+) -> None:
+    media = _copy_media(plan_media, tmp_path)
+    recipe_path = _write_recipe(tmp_path)
+    explicit = tmp_path / "explicit_edit_plan.json"
+    write_json_atomic(explicit, _plan_payload())
+
+    studio, fake = _make_runner(media)
+    out = tmp_path / "explicit_out"
+    spec = StudioRunSpec(
+        mode="single",
+        inputs=[str(media["video"])],
+        output_dir=str(out),
+        channel_profile="default",
+        recipe_slug=str(recipe_path),
+        planner_mode="explicit_plan",
+        edit_plan_path=str(explicit),
+        stages=["decup", "plan", "broll", "mograph", "audio", "captions"],
+    )
+    report = studio.run(spec)
+    assert report.ok is True, report.errors
+    assert fake.planner_commands == []
+    assert report.artifacts["plan"]["source"] == "explicit_plan"
+    assert (out / "_dados" / "state" / "edit_plan.json").is_file()
+    assert len(fake.broll_items_seen) == 1
+    assert len(fake.mograph_items_seen) == 1
+
+    invalid_payload = _plan_payload()
+    invalid_payload["brolls"].append(
+        {
+            "slot_id": "b2",
+            "start_sec": 1.0,
+            "end_sec": 2.0,
+            "source": "vault_id",
+            "vault_asset_id": 101,
+            "required_tags": ["tech"],
+        }
+    )
+    invalid_path = tmp_path / "invalid_edit_plan.json"
+    write_json_atomic(invalid_path, invalid_payload)
+    invalid_studio, invalid_fake = _make_runner(media)
+    invalid_out = tmp_path / "invalid_out"
+    invalid_spec = StudioRunSpec(
+        mode="single",
+        inputs=[str(media["video"])],
+        output_dir=str(invalid_out),
+        channel_profile="default",
+        recipe_slug=str(recipe_path),
+        planner_mode="explicit_plan",
+        edit_plan_path=str(invalid_path),
+        stages=[
+            "decup",
+            "plan",
+            "broll",
+            "mograph",
+            "audio",
+            "captions",
+            "finalize",
+        ],
+    )
+    failed = invalid_studio.run(invalid_spec)
+    assert failed.ok is False
+    assert failed.stages_failed == ["plan"]
+    assert failed.errors[0]["stage"] == "plan"
+    assert failed.errors[0]["code"] == "edit_plan_validation_failed"
+    violation_codes = {
+        item["code"] for item in failed.errors[0]["details"]["violations"]
+    }
+    assert "track_overlap_v2" in violation_codes
+    assert not invalid_fake.calls_for("vf-broll", "search")
+    assert not invalid_fake.calls_for("vf-broll", "apply")
+    assert not invalid_fake.calls_for("vf-mograph", "render-template")
+    assert not invalid_fake.calls_for("vf-mograph", "apply")
+    assert not invalid_fake.calls_for("vf-audio", "apply")
+    assert not invalid_fake.calls_for("vf-captions", "generate")
+
+    broken_path = tmp_path / "broken_edit_plan.json"
+    broken_path.write_text("{not-json", encoding="utf-8")
+    broken_spec = invalid_spec.model_copy(
+        update={"edit_plan_path": str(broken_path)}
+    )
+    broken_out = tmp_path / "broken_out"
+    broken_spec = broken_spec.model_copy(update={"output_dir": str(broken_out)})
+    broken_studio, broken_fake = _make_runner(media)
+    broken = broken_studio.run(broken_spec)
+    assert broken.ok is False
+    assert broken.errors[0]["stage"] == "plan"
+    assert broken.errors[0]["code"] == "invalid_edit_plan_json"
+    assert not broken_fake.calls_for("vf-broll", "apply")
+
+
+def test_disabled_recipe_stages_are_marked_skipped(
+    plan_media: dict[str, Path],
+    tmp_path: Path,
+) -> None:
+    media = _copy_media(plan_media, tmp_path)
+    disabled_recipe = {
+        **RECIPE_SPEC,
+        "slug": "decupar_plan",
+        "name": "Decupar Plan",
+        "broll_enabled": False,
+        "broll_coverage_target": [0.0, 0.0],
+        "allow_pip_narrator": False,
+        "mograph_enabled": False,
+        "allowed_mograph_templates": [],
+        "allow_site_3d": False,
+        "camera_fx_enabled": False,
+        "allowed_camera_fx": [],
+        "sfx_enabled": False,
+        "sfx_allowed_tags": [],
+        "music_enabled": False,
+        "music_allowed_tags": [],
+        "captions_mode": "off",
+    }
+    recipe_path = _write_recipe(tmp_path, spec=disabled_recipe)
+    empty_plan = {
+        "schema_version": 1,
+        "recipe_slug": "decupar_plan",
+        "aspect_preset": "landscape_16_9",
+        "edited_duration_sec": 8.0,
+        "brolls": [],
+        "mographs": [],
+        "camera_fx": [],
+        "sfx": [],
+        "music": [],
+        "captions": {
+            "enabled": False,
+            "mode": "off",
+            "safe_area_enforced": True,
+        },
+    }
+    plan_path = tmp_path / "empty_plan.json"
+    write_json_atomic(plan_path, empty_plan)
+    studio, fake = _make_runner(media)
+    out = tmp_path / "disabled_out"
+    spec = StudioRunSpec(
+        mode="single",
+        inputs=[str(media["video"])],
+        output_dir=str(out),
+        channel_profile="default",
+        recipe_slug=str(recipe_path),
+        planner_mode="explicit_plan",
+        edit_plan_path=str(plan_path),
+        stages=["decup", "plan", "broll", "mograph", "audio", "captions"],
+    )
+    report = studio.run(spec)
+    assert report.ok is True, report.errors
+    assert {"broll", "mograph", "audio", "captions"} <= set(
+        report.stages_skipped
+    )
+    job = read_json_model(_job_path(out), JobState)
+    assert {"broll", "mograph", "audio", "captions"} <= set(
+        job.skipped_stages
+    )
+    assert not fake.calls_for("vf-broll", "search")
+    assert not fake.calls_for("vf-mograph", "render-template")
+    assert not fake.calls_for("vf-mograph", "apply")
+    assert not fake.calls_for("vf-audio", "apply")
+    assert not fake.calls_for("vf-captions", "generate")
+
+
+def test_cli_plan_flags_plan_only_and_mcp_parameters(
+    plan_media: dict[str, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    parser = studio_cli.build_parser()
+    args = parser.parse_args(
+        [
+            "run",
+            "video.mp4",
+            "--output-dir",
+            str(tmp_path / "out"),
+            "--recipe",
+            "teste_completo",
+            "--edit-plan",
+            "plan.json",
+            "--planner-mode",
+            "explicit_plan",
+            "--no-reuse-plan",
+        ]
+    )
+    spec = studio_cli._spec_from_args(args, mode="single")
+    assert spec.recipe_slug == "teste_completo"
+    assert spec.edit_plan_path == "plan.json"
+    assert spec.planner_mode == "explicit_plan"
+    assert spec.reuse_plan is False
+
+    captured: dict[str, Any] = {}
+
+    def fake_run_studio(
+        spec: StudioRunSpec,
+        **kwargs: Any,
+    ) -> StudioRunReport:
+        captured["spec"] = spec
+        captured["kwargs"] = kwargs
+        return StudioRunReport(
+            ok=True,
+            stages_completed=["decup", "plan"],
+        )
+
+    monkeypatch.setattr(studio_cli, "run_studio", fake_run_studio)
+    rc = studio_cli.main(
+        [
+            "plan-only",
+            str(tmp_path / "video.mp4"),
+            "--output-dir",
+            str(tmp_path / "plan_only_out"),
+            "--recipe",
+            "teste_completo",
+            "--planner-mode",
+            "off",
+        ]
+    )
+    assert rc == 0
+    assert captured["spec"].stages == ["decup", "plan"]
+    assert captured["spec"].recipe_slug == "teste_completo"
+    assert captured["spec"].planner_mode == "off"
+
+    import inspect
+
+    tool_fn = getattr(mcp_server.studio_run, "fn", mcp_server.studio_run)
+    signature = inspect.signature(tool_fn)
+    assert {
+        "recipe_slug",
+        "edit_plan_path",
+        "planner_mode",
+        "reuse_plan",
+    } <= set(signature.parameters)
+    mcp_spec = mcp_server._build_spec(
+        inputs=[str(tmp_path / "video.mp4")],
+        recipe_slug="teste_completo",
+        edit_plan_path="plan.json",
+        planner_mode="explicit_plan",
+        reuse_plan=False,
+    )
+    assert mcp_spec.recipe_slug == "teste_completo"
+    assert mcp_spec.edit_plan_path == "plan.json"
+    assert mcp_spec.planner_mode == "explicit_plan"
+    assert mcp_spec.reuse_plan is False

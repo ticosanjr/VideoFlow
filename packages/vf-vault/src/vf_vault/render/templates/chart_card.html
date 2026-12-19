@@ -1,0 +1,179 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<title>Chart Card</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { width: 100%; height: 100%; overflow: hidden; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    display: grid; place-items: center;
+    background: radial-gradient(1200px 800px at 30% 20%, #24344d 0%, #0b1220 60%, #05080f 100%);
+  }
+  body.alpha { background: transparent; }
+  #stage { display: grid; place-items: center; width: 100%; height: 100%; }
+  #card {
+    width: min(1100px, 92vw);
+    max-height: 94vh;
+    padding: 48px 52px;
+    border-radius: 24px;
+    background: #101826;
+    color: #eef2f7;
+    box-shadow: 0 30px 80px rgba(0,0,0,0.55), 0 4px 18px rgba(0,0,0,0.35);
+    transform-origin: center center;
+    will-change: transform, opacity;
+  }
+  .chart-title { font-size: 42px; font-weight: 800; line-height: 1.15; }
+  .chart-subtitle { margin-top: 10px; font-size: 24px; color: #a8b3c2; }
+  .chart-h { margin-top: 36px; display: flex; flex-direction: column; gap: 20px; }
+  .chart-hrow { display: grid; grid-template-columns: 150px 1fr 110px; gap: 16px; align-items: center; }
+  .chart-label { font-size: 23px; color: #a8b3c2; text-align: right; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .chart-track { height: 34px; border-radius: 10px; background: rgba(255,255,255,0.10); overflow: hidden; }
+  .chart-fill { height: 100%; width: 0%; border-radius: 10px; }
+  .chart-value { font-size: 24px; font-weight: 700; }
+  .chart-v { margin-top: 36px; display: flex; align-items: flex-end; gap: 22px; height: 340px; border-bottom: 2px solid rgba(255,255,255,0.18); padding-bottom: 0; }
+  .chart-col { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: flex-end; height: 100%; }
+  .chart-col .chart-value { margin-bottom: 10px; text-align: center; }
+  .chart-colbar { width: 100%; max-width: 110px; border-radius: 10px 10px 0 0; height: 0%; }
+  .chart-collabel { margin-top: 12px; font-size: 21px; color: #a8b3c2; text-align: center; }
+  .chart-source { margin-top: 26px; font-size: 19px; color: #8b98a5; }
+  @media (max-aspect-ratio: 3/4) {
+    #card { width: 94vw; padding: 34px 26px; }
+    .chart-title { font-size: 32px; }
+    .chart-hrow { grid-template-columns: 90px 1fr 74px; }
+    .chart-v { height: 260px; gap: 12px; }
+  }
+</style>
+</head>
+<body>
+<div id="stage"></div>
+<script src="_common.js"></script>
+<script>
+(function () {
+  "use strict";
+  var state = null;
+  var cardEl = null;
+  var markEl = null;
+  var styleObj = null;
+  var fills = [];
+  var Common = window.__BrollCommon;
+  var el = Common.el;
+  var clamp01 = Common.clamp01;
+  var easeInOut = Common.easeInOut;
+  var waitForImages = Common.waitForImages;
+
+  function formatValue(item) {
+    if (typeof item.display_value === "string" && item.display_value) {
+      return item.display_value;
+    }
+    var value = typeof item.value === "number" ? item.value : 0;
+    var text = Number.isInteger(value) ? String(value) : value.toFixed(2);
+    var unit = typeof state.unit === "string" ? state.unit : "";
+    return unit ? text + " " + unit : text;
+  }
+
+  function barColor(item) {
+    if (typeof item.color === "string" && /^#[0-9a-fA-F]{6}$/.test(item.color)) {
+      return item.color;
+    }
+    if (item.highlighted) {
+      var accent = styleObj && typeof styleObj.accent_color === "string"
+        && /^#[0-9a-fA-F]{6}$/.test(styleObj.accent_color)
+        ? styleObj.accent_color
+        : "#1d9bf0";
+      return accent;
+    }
+    return "rgba(148,163,184,0.55)";
+  }
+
+  window.__initTemplate = async function (payload) {
+    state = payload || {};
+    markEl = null;
+    fills = [];
+    styleObj = (state.style && typeof state.style === "object") ? state.style : null;
+    document.body.className = (state.alpha === true || (styleObj && styleObj.alpha === true)) ? "alpha" : "";
+
+    var stage = document.getElementById("stage");
+    stage.replaceChildren();
+    var alphaOn = state.alpha === true || (styleObj && styleObj.alpha === true);
+    if (styleObj && styleObj.wallpaper && !alphaOn) {
+      Common.applyWallpaper(stage, styleObj.wallpaper);
+    }
+    cardEl = el("div", null);
+    cardEl.id = "card";
+
+    cardEl.appendChild(el("h1", "chart-title", typeof state.title === "string" ? state.title : ""));
+    if (typeof state.subtitle === "string" && state.subtitle) {
+      cardEl.appendChild(el("p", "chart-subtitle", state.subtitle));
+    }
+
+    var items = Array.isArray(state.items) ? state.items : [];
+    var maxValue = 1;
+    items.forEach(function (item) {
+      var v = typeof item.value === "number" && item.value > 0 ? item.value : 0;
+      if (v > maxValue) { maxValue = v; }
+    });
+    var vertical = state.chart_orientation === "vertical";
+
+    if (vertical) {
+      var plot = el("div", "chart-v");
+      items.forEach(function (item) {
+        var col = el("div", "chart-col");
+        col.appendChild(el("div", "chart-value", formatValue(item)));
+        var bar = el("div", "chart-colbar");
+        bar.style.background = barColor(item);
+        col.appendChild(bar);
+        col.appendChild(el("div", "chart-collabel", typeof item.label === "string" ? item.label : ""));
+        plot.appendChild(col);
+        var v = typeof item.value === "number" && item.value > 0 ? item.value : 0;
+        fills.push({ node: bar, pct: (v / maxValue) * 100, prop: "height" });
+      });
+      cardEl.appendChild(plot);
+    } else {
+      var rows = el("div", "chart-h");
+      items.forEach(function (item) {
+        var row = el("div", "chart-hrow");
+        row.appendChild(el("div", "chart-label", typeof item.label === "string" ? item.label : ""));
+        var track = el("div", "chart-track");
+        var bar = el("div", "chart-fill");
+        bar.style.background = barColor(item);
+        track.appendChild(bar);
+        row.appendChild(track);
+        row.appendChild(el("div", "chart-value", formatValue(item)));
+        rows.appendChild(row);
+        var v = typeof item.value === "number" && item.value > 0 ? item.value : 0;
+        fills.push({ node: bar, pct: (v / maxValue) * 100, prop: "width" });
+      });
+      cardEl.appendChild(rows);
+    }
+
+    if (typeof state.source_label === "string" && state.source_label) {
+      cardEl.appendChild(el("div", "chart-source", state.source_label));
+    }
+
+    stage.appendChild(cardEl);
+    if (styleObj) { Common.applyCardStyle(cardEl, styleObj, state); }
+    if (document.fonts && document.fonts.ready) { await document.fonts.ready; }
+    await waitForImages(cardEl);
+    window.__renderFrame(0, 2);
+    return true;
+  };
+
+  window.__renderFrame = function (frameIndex, totalFrames) {
+    if (!cardEl) { return true; }
+    var t = clamp01(Number(frameIndex) / Math.max(1, Number(totalFrames) - 1));
+    var progress = easeInOut(clamp01(t / 0.85));
+    fills.forEach(function (entry) {
+      entry.node.style[entry.prop] = (entry.pct * progress).toFixed(2) + "%";
+    });
+    if (styleObj) {
+      return Common.applyCardMotionV2(cardEl, markEl, styleObj, frameIndex, totalFrames);
+    }
+    return Common.applyCardMotion(cardEl, markEl, "zoom_in", frameIndex, totalFrames);
+  };
+
+})();
+</script>
+</body>
+</html>

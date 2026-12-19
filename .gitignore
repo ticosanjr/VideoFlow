@@ -1,9 +1,48 @@
-.venv/
+# Python
 __pycache__/
 *.py[cod]
+*.egg-info/
+.venv/
+build/
+dist/
 .pytest_cache/
-.mypy_cache/
 .ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Legado histórico e artefatos gerados
+Legado/
+TesteRapido/
+releases/
+data/
+PLANO_*.md
+
+# Segredos (nunca commitar chaves reais)
 .env
+!.env.example
+
+# Mídia pesada
+*.mp4
+*.mkv
+*.mov
+*.webm
+*.avi
+*.wav
+*.mp3
+*.ogg
+*.flac
+*.m4a
+*.aac
+*.jpg
+*.jpeg
+*.png
+*.webp
+*.gif
+*.bmp
+
+# OS / editores
 .DS_Store
 Thumbs.db
+.idea/
+.vscode/

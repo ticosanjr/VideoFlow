@@ -1,0 +1,53 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "vf-audio"
+version = "1.19.0"
+description = "Free music/SFX search, dialogue gain and ducking for VF Studio"
+requires-python = ">=3.11"
+dependencies = [
+    "fastmcp>=2.12,<3",
+    "httpx>=0.27",
+    "numpy>=1.26",
+    "pydantic>=2.8",
+    "vf-core",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3",
+    "ruff>=0.8",
+]
+
+[project.scripts]
+vf-audio = "vf_audio.cli:main"
+vf-audio-mcp = "vf_audio.mcp_server:main"
+
+[tool.uv.sources]
+vf-core = { workspace = true }
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/vf_audio"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"AGENTS.md" = "vf_audio/AGENTS.md"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+markers = [
+    "integration: tests that require melt or long media jobs",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["vf_audio"]

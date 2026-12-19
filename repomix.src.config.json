@@ -1,0 +1,56 @@
+{
+  "$schema": "https://repomix.com/schema/repomix-config.json",
+  "input": {
+    "maxFileSize": 1048576
+  },
+  "output": {
+    "filePath": "releases/repomix-videoflow-v0.3.0-src.md",
+    "style": "markdown",
+    "compress": true,
+    "headerText": "# VideoFlow Studio — repomix src-only (código-fonte, docs e contratos; sem Legado/)",
+    "instructionFilePath": ""
+  },
+  "include": [
+    "packages/*/src/**/*.py",
+    "packages/*/AGENTS.md",
+    "packages/*/README.md",
+    "packages/*/pyproject.toml",
+    "tools/*.py",
+    "scripts/*.py",
+    "recipes/*.md",
+    "channels/*.json",
+    "themes/*.json",
+    "docs/*.md",
+    "mcp_registry.json",
+    "README.md",
+    "ARCHITECTURE.md",
+    "AGENTS.md",
+    "packages/vf-planner/src/**/*.py",
+    "packages/vf-planner/AGENTS.md"
+  ],
+  "ignore": {
+    "useDefaultPatterns": true,
+    "useGitignore": true,
+    "customPatterns": [
+      "Legado/**",
+      "TesteRapido/**",
+      "releases/**",
+      ".venv/**",
+      ".git/**",
+      "data/**",
+      "**/__pycache__/**",
+      "**/tests/**",
+      "**/.pytest_cache/**",
+      "**/.ruff_cache/**",
+      "**/*.pyc",
+      "repomix-legado.md",
+      "PLANO_*.md",
+      "uv.lock",
+      ".env",
+      "**/.env"
+    ]
+  },
+  "security": {
+    "enableSecurityCheck": true
+  }
+}

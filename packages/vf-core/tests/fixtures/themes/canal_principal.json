@@ -1,0 +1,13 @@
+{
+  "name": "canal_principal",
+  "description": "Editorial vibrante do canal principal",
+  "accent_color": "#F59E0B",
+  "secondary_color": "#38BDF8",
+  "bg_rgba": "rgba(15, 23, 42, 0.90)",
+  "border_rgba": "rgba(148, 163, 184, 0.25)",
+  "text_color": "#F8FAFC",
+  "muted_color": "#94A3B8",
+  "font_family": "Segoe UI, Arial, sans-serif",
+  "caption_font": "Montserrat",
+  "caption_active_hex": "#EC4899"
+}

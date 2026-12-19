@@ -1,0 +1,623 @@
+"""Deterministic multi-source timeline assembler and narrator PiP helpers."""
+
+from __future__ import annotations
+
+import math
+import re
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from typing import Any
+
+from .contracts import (
+    AspectPreset,
+    AssetEntry,
+    MediaInputSpec,
+    SafeAreaSpec,
+    safe_area_for,
+)
+from .envelope import BaseTimeline
+from .ffmpeg import CoreMediaError, MediaProbe, probe_media
+from .kdenlive import (
+    KdenliveAsset,
+    KdenliveClipItem,
+    KdenliveCropSpec,
+    KdenliveProfile,
+    KdenliveTrackSpec,
+    KdenliveTransformKeyframe,
+)
+
+_PIP_CORNERS = ("top_left", "top_right", "bottom_left", "bottom_right")
+
+
+def aspect_preset_for_profile(profile: KdenliveProfile) -> AspectPreset:
+    if profile.height > profile.width:
+        return "portrait_9_16"
+    if profile.width == profile.height:
+        return "square_1_1"
+    return "landscape_16_9"
+
+
+def _frame_at(seconds: float, profile: KdenliveProfile) -> int:
+    return max(
+        0,
+        int(round(float(seconds) * profile.fps_num / profile.fps_den)),
+    )
+
+
+def _sanitize_asset_id(raw: str, used: set[str]) -> str:
+    cleaned = re.sub(r"[^a-zA-Z0-9_-]+", "_", raw).strip("_") or "input"
+    base = cleaned[:56]
+    candidate = base
+    index = 2
+    while candidate in used:
+        candidate = f"{base}_{index}"
+        index += 1
+    used.add(candidate)
+    return candidate
+
+
+def _trimmed_bounds(
+    spec: MediaInputSpec,
+    probe: MediaProbe,
+) -> tuple[float, float]:
+    duration = max(0.0, float(probe.duration_sec))
+    start = max(0.0, float(spec.start_sec))
+    if duration > 0:
+        start = min(start, max(0.0, duration - 0.001))
+    end = duration if spec.end_sec is None else float(spec.end_sec)
+    if duration > 0:
+        end = min(end, duration)
+    if end <= start:
+        raise ValueError("invalid_input_bounds")
+    return start, end
+
+
+def _input_asset(
+    spec: MediaInputSpec,
+    *,
+    asset_id: str,
+    path: Path,
+    probe: MediaProbe,
+    profile: KdenliveProfile,
+) -> KdenliveAsset:
+    has_video = bool(probe.has_video)
+    source_frames = int(probe.total_frames or 0)
+    if source_frames <= 0:
+        source_frames = max(
+            1,
+            int(math.ceil(float(probe.duration_sec) * profile.fps_num / profile.fps_den)),
+        )
+    width = int(probe.display_width or probe.width or (profile.width if has_video else 0))
+    height = int(probe.display_height or probe.height or (profile.height if has_video else 0))
+    fps_num = int(probe.fps_num or profile.fps_num)
+    fps_den = int(probe.fps_den or profile.fps_den)
+    return KdenliveAsset(
+        asset_id=asset_id,
+        path=str(path.resolve()),
+        kind="video" if has_video else "audio",
+        duration_frames=max(1, source_frames),
+        width=max(0, width),
+        height=max(0, height),
+        fps_num=max(1, fps_num),
+        fps_den=max(1, fps_den),
+        sample_rate=max(1, int(probe.sample_rate or 48000)),
+        channels=max(
+            0,
+            int(probe.channels or (2 if has_video else 1)),
+        ),
+        video_index=max(0, int(probe.video_stream_index)) if probe.has_video else -1,
+        audio_index=max(0, int(probe.audio_stream_index)) if probe.has_audio else -1,
+        bit_rate=max(0, int(probe.bit_rate or 0)),
+        file_size=max(0, int(probe.file_size or 0)),
+    )
+
+
+def _clip_for_input(
+    *,
+    asset_id: str,
+    spec: MediaInputSpec,
+    probe: MediaProbe,
+    profile: KdenliveProfile,
+    group_key: str = "",
+    max_duration_sec: float | None = None,
+) -> KdenliveClipItem:
+    start, end = _trimmed_bounds(spec, probe)
+    if max_duration_sec is not None:
+        end = min(end, start + max(0.0, float(max_duration_sec)))
+    start_frame = _frame_at(start, profile)
+    end_frame = max(start_frame + 1, _frame_at(end, profile))
+    return KdenliveClipItem(
+        asset_id=asset_id,
+        timeline_in_frame=0,
+        source_in_frame=start_frame,
+        duration_frames=max(1, end_frame - start_frame),
+        av_group_key=group_key,
+    )
+
+
+def _pick_primary(
+    entries: list[dict[str, Any]],
+) -> tuple[dict[str, Any], dict[str, Any] | None, list[dict[str, Any]]]:
+    narrators = [e for e in entries if e["spec"].role == "audio_narrator"]
+    a_rolls = [e for e in entries if e["spec"].role == "a_roll"]
+    primary_voice: dict[str, Any] | None = None
+    primary_video: dict[str, Any] | None = None
+    auxiliary: list[dict[str, Any]] = []
+    if narrators:
+        candidate = next(
+            (e for e in narrators if e["probe"].has_audio),
+            None,
+        )
+        if candidate is None:
+            raise ValueError("missing_primary_audio_source")
+        primary_voice = candidate
+        primary_video = next(
+            (e for e in a_rolls if e["probe"].has_video),
+            None,
+        )
+        for entry in entries:
+            if entry is primary_voice or entry is primary_video:
+                continue
+            if entry["spec"].role == "a_roll" and not entry["probe"].has_video:
+                continue
+            auxiliary.append(entry)
+    else:
+        candidate = next(
+            (e for e in a_rolls if e["probe"].has_audio),
+            None,
+        )
+        if candidate is None:
+            candidate = next(
+                (e for e in entries if e["spec"].role == "a_roll" and e["probe"].has_audio),
+                None,
+            )
+        if candidate is None:
+            raise ValueError("missing_primary_audio_source")
+        primary_voice = candidate
+        primary_video = candidate if candidate["probe"].has_video else None
+        if primary_video is None:
+            primary_video = next(
+                (e for e in a_rolls if e["probe"].has_video),
+                None,
+            )
+        for entry in entries:
+            if entry is primary_voice or entry is primary_video:
+                continue
+            if entry["spec"].role == "a_roll" and not entry["probe"].has_video:
+                continue
+            auxiliary.append(entry)
+    return primary_voice, primary_video, auxiliary
+
+
+def build_multi_source_timeline(
+    inputs: Sequence[MediaInputSpec],
+    profile: KdenliveProfile,
+) -> BaseTimeline:
+    """Build a deterministic ``BaseTimeline`` for single/multi-source jobs.
+
+    Roles map to canonical tracks: ``a_roll``/``audio_narrator`` supply
+    the primary voice on ``A1``; the primary video fills ``V1``; auxiliary
+    ``screen`` / ``b_roll_source`` / secondary ``a_roll`` sources are
+    placed on ``V2``+ as trimmed subclips sharing the same timeline.
+    """
+    specs = [
+        item if isinstance(item, MediaInputSpec) else MediaInputSpec.model_validate(item)
+        for item in inputs
+    ]
+    if not specs:
+        raise ValueError("missing_primary_audio_source")
+    aspect = aspect_preset_for_profile(profile)
+    safe_area: SafeAreaSpec = safe_area_for(aspect)
+    used_ids: set[str] = set()
+    entries: list[dict[str, Any]] = []
+    for spec in specs:
+        path = Path(spec.path).expanduser()
+        if not path.is_absolute():
+            path = Path.cwd() / path
+        probe = probe_media(path)
+        raw_id = spec.label.strip() or spec.role
+        asset_id = _sanitize_asset_id(raw_id, used_ids)
+        entries.append(
+            {
+                "spec": spec,
+                "path": path.resolve(),
+                "probe": probe,
+                "asset_id": asset_id,
+            }
+        )
+    primary_voice, primary_video, auxiliary = _pick_primary(entries)
+    voice_start, voice_end = _trimmed_bounds(primary_voice["spec"], primary_voice["probe"])
+    voice_duration = max(0.0, voice_end - voice_start)
+    video_duration = 0.0
+    if primary_video is not None:
+        video_start, video_end = _trimmed_bounds(primary_video["spec"], primary_video["probe"])
+        video_duration = max(0.0, video_end - video_start)
+    duration = max(voice_duration, video_duration, 0.01)
+
+    assets: list[KdenliveAsset] = []
+    asset_by_id: dict[str, KdenliveAsset] = {}
+    for entry in entries:
+        asset = _input_asset(
+            entry["spec"],
+            asset_id=entry["asset_id"],
+            path=entry["path"],
+            probe=entry["probe"],
+            profile=profile,
+        )
+        assets.append(asset)
+        asset_by_id[asset.asset_id] = asset
+
+    video_tracks: list[KdenliveTrackSpec] = []
+    v1_clips: list[KdenliveClipItem] = []
+    if primary_video is not None:
+        same_as_voice = primary_video is primary_voice
+        group_key = primary_video["asset_id"] if same_as_voice else ""
+        v1_clips.append(
+            _clip_for_input(
+                asset_id=primary_video["asset_id"],
+                spec=primary_video["spec"],
+                probe=primary_video["probe"],
+                profile=profile,
+                group_key=group_key,
+                max_duration_sec=duration,
+            )
+        )
+    elif primary_voice["probe"].has_video:
+        v1_clips.append(
+            _clip_for_input(
+                asset_id=primary_voice["asset_id"],
+                spec=primary_voice["spec"],
+                probe=primary_voice["probe"],
+                profile=profile,
+                group_key=primary_voice["asset_id"],
+                max_duration_sec=duration,
+            )
+        )
+    video_tracks.append(KdenliveTrackSpec(name="V1", kind="video", clips=v1_clips))
+
+    aux_sorted = sorted(
+        enumerate(auxiliary),
+        key=lambda pair: (
+            {
+                "screen": 0,
+                "b_roll_source": 1,
+                "a_roll": 2,
+                "audio_narrator": 3,
+            }.get(pair[1]["spec"].role, 9),
+            pair[0],
+        ),
+    )
+    for aux_index, (_position, entry) in enumerate(aux_sorted):
+        if not entry["probe"].has_video:
+            continue
+        track_name = f"V{aux_index + 2}"
+        clip = _clip_for_input(
+            asset_id=entry["asset_id"],
+            spec=entry["spec"],
+            probe=entry["probe"],
+            profile=profile,
+            max_duration_sec=duration,
+        )
+        video_tracks.append(
+            KdenliveTrackSpec(
+                name=track_name,
+                kind="video",
+                clips=[clip],
+            )
+        )
+
+    voice_group = primary_voice["asset_id"] if primary_video is primary_voice else ""
+    voice_clip = _clip_for_input(
+        asset_id=primary_voice["asset_id"],
+        spec=primary_voice["spec"],
+        probe=primary_voice["probe"],
+        profile=profile,
+        group_key=voice_group,
+        max_duration_sec=duration,
+    )
+    audio_tracks = [
+        KdenliveTrackSpec(
+            name="A1",
+            kind="audio",
+            clips=[voice_clip],
+        )
+    ]
+    tracks = [*audio_tracks, *video_tracks]
+    mode = (
+        "single_video"
+        if len(specs) == 1 and specs[0].role == "a_roll"
+        else "multi_source_single_project"
+    )
+    source_path = primary_video["path"] if primary_video is not None else primary_voice["path"]
+    return BaseTimeline(
+        source_video=str(source_path),
+        edited_duration_sec=duration,
+        profile=profile,
+        assets=assets,
+        tracks=tracks,
+        aspect_preset=aspect,
+        safe_area=safe_area,
+        input_roles=[spec.role for spec in specs],
+        multi_source=True,
+        multi_source_mode=mode,
+    )
+
+
+def _normalize_corner(corner: str | None) -> str:
+    cleaned = str(corner or "bottom_right").strip().lower().replace("-", "_")
+    if cleaned == "auto" or not cleaned:
+        cleaned = "bottom_right"
+    if cleaned not in _PIP_CORNERS:
+        raise ValueError("invalid_pip_corner")
+    return cleaned
+
+
+def _normalize_face_box(
+    face_box: Any,
+    *,
+    source_width: float,
+    source_height: float,
+) -> tuple[float, float, float, float]:
+    """Normalize a face box to ``(cx, cy, bw, bh)`` in 0..1."""
+    raw: list[float]
+    if face_box is None:
+        return 0.5, 0.35, 0.22, 0.30
+    if isinstance(face_box, Mapping):
+        if all(key in face_box for key in ("cx", "cy", "bw", "bh")):
+            raw = [
+                float(face_box["cx"]),
+                float(face_box["cy"]),
+                float(face_box["bw"]),
+                float(face_box["bh"]),
+            ]
+            return _clamp_face_box(raw)
+        if all(key in face_box for key in ("x", "y", "w", "h")):
+            x = float(face_box["x"])
+            y = float(face_box["y"])
+            w = float(face_box["w"])
+            h = float(face_box["h"])
+        elif all(key in face_box for key in ("left", "top", "width", "height")):
+            x = float(face_box["left"])
+            y = float(face_box["top"])
+            w = float(face_box["width"])
+            h = float(face_box["height"])
+        else:
+            return 0.5, 0.35, 0.22, 0.30
+        if max(abs(x), abs(y), abs(w), abs(h)) > 1.0:
+            x /= max(1.0, source_width)
+            y /= max(1.0, source_height)
+            w /= max(1.0, source_width)
+            h /= max(1.0, source_height)
+        return _clamp_face_box([x + w / 2.0, y + h / 2.0, w, h])
+    if isinstance(face_box, Sequence) and not isinstance(face_box, (str, bytes)):
+        values = [float(value) for value in face_box]
+        if len(values) != 4:
+            return 0.5, 0.35, 0.22, 0.30
+        if max(abs(value) for value in values) > 1.0:
+            # Treat as pixel box x, y, w, h when any value exceeds 1.
+            x, y, w, h = values
+            values = [
+                x + w / 2.0,
+                y + h / 2.0,
+                w,
+                h,
+            ]
+            values[0] /= max(1.0, source_width)
+            values[1] /= max(1.0, source_height)
+            values[2] /= max(1.0, source_width)
+            values[3] /= max(1.0, source_height)
+        return _clamp_face_box(values)
+    return 0.5, 0.35, 0.22, 0.30
+
+
+def _clamp_face_box(values: Sequence[float]) -> tuple[float, float, float, float]:
+    cx = min(1.0, max(0.0, float(values[0])))
+    cy = min(1.0, max(0.0, float(values[1])))
+    bw = min(1.0, max(0.01, float(values[2])))
+    bh = min(1.0, max(0.01, float(values[3])))
+    return cx, cy, bw, bh
+
+
+def _source_dimensions(
+    source_path: str | Path,
+    profile: KdenliveProfile,
+) -> tuple[int, int]:
+    path = Path(source_path).expanduser()
+    if path.is_file():
+        try:
+            probe = probe_media(path)
+            if probe.has_video:
+                width = int(probe.display_width or probe.width or profile.width)
+                height = int(probe.display_height or probe.height or profile.height)
+                if width > 0 and height > 0:
+                    return width, height
+        except CoreMediaError:
+            pass
+    return int(profile.width), int(profile.height)
+
+
+def _pip_crop_spec(
+    source_width: int,
+    source_height: int,
+    *,
+    cx: float,
+    cy: float,
+    bw: float,
+    bh: float,
+    aspect: float,
+) -> KdenliveCropSpec:
+    face_w = max(1.0, bw * source_width)
+    face_h = max(1.0, bh * source_height)
+    crop_w = max(face_w * 2.4, face_h * 2.4 * aspect, source_width * 0.30)
+    crop_w = min(float(source_width), crop_w)
+    crop_h = crop_w / max(0.01, aspect)
+    if crop_h > source_height:
+        crop_h = float(source_height)
+        crop_w = crop_h * aspect
+    crop_w_i = max(1, min(source_width, int(round(crop_w))))
+    crop_h_i = max(1, min(source_height, int(round(crop_h))))
+    left = int(round(cx * source_width - crop_w_i / 2.0))
+    top = int(round(cy * source_height - crop_h_i / 2.0))
+    left = max(0, min(source_width - crop_w_i, left))
+    top = max(0, min(source_height - crop_h_i, top))
+    return KdenliveCropSpec(
+        left=left,
+        right=max(0, source_width - left - crop_w_i),
+        top=top,
+        bottom=max(0, source_height - top - crop_h_i),
+    )
+
+
+def _pip_rect(
+    *,
+    profile: KdenliveProfile,
+    corner: str,
+) -> dict[str, Any]:
+    canvas_w = int(profile.width)
+    canvas_h = int(profile.height)
+    aspect_preset = aspect_preset_for_profile(profile)
+    safe = safe_area_for(aspect_preset)
+    pip_w = max(2, int(round(canvas_w * 0.30)))
+    pip_h = max(2, int(round(pip_w * canvas_h / max(1, canvas_w))))
+    left_bound = safe.left_px
+    right_bound = max(left_bound, canvas_w - safe.right_px)
+    top_bound = safe.top_px
+    bottom_bound = max(top_bound, canvas_h - safe.bottom_px)
+    if corner == "top_left":
+        x, y = left_bound, top_bound
+    elif corner == "top_right":
+        x, y = right_bound - pip_w, top_bound
+    elif corner == "bottom_left":
+        x, y = left_bound, bottom_bound - pip_h
+    else:
+        x, y = right_bound - pip_w, bottom_bound - pip_h
+    x = max(0, min(canvas_w - pip_w, x))
+    y = max(0, min(canvas_h - pip_h, y))
+    return {
+        "frame_offset": 0,
+        "x": int(x),
+        "y": int(y),
+        "width": int(pip_w),
+        "height": int(pip_h),
+        "opacity": 1.0,
+        "rotation": 0.0,
+    }
+
+
+def build_narrator_pip_entry(
+    source_path: str | Path,
+    start_sec: float,
+    end_sec: float,
+    face_box: Any,
+    corner: str,
+    profile: KdenliveProfile,
+) -> AssetEntry:
+    """Build a PiP narrator ``AssetEntry`` (V3, qtblend) for a face box."""
+    if end_sec <= start_sec or start_sec < 0:
+        raise ValueError("invalid_pip_bounds")
+    normalized_corner = _normalize_corner(corner)
+    source_w, source_h = _source_dimensions(source_path, profile)
+    cx, cy, bw, bh = _normalize_face_box(
+        face_box,
+        source_width=source_w,
+        source_height=source_h,
+    )
+    rect = _pip_rect(profile=profile, corner=normalized_corner)
+    crop = _pip_crop_spec(
+        source_w,
+        source_h,
+        cx=cx,
+        cy=cy,
+        bw=bw,
+        bh=bh,
+        aspect=float(rect["width"]) / max(1.0, float(rect["height"])),
+    )
+    duration_frames = max(
+        1,
+        _frame_at(end_sec, profile) - _frame_at(start_sec, profile),
+    )
+    timing = {
+        "duration_ms": max(0, int(round((end_sec - start_sec) * 1000.0))),
+        "peak_frame_ms": 0,
+        "aspect": aspect_preset_for_profile(profile),
+        "has_alpha": False,
+        "content_hash": "",
+    }
+    return AssetEntry(
+        asset_id="narrator_pip",
+        stage="broll",
+        kind="video",
+        path=str(source_path),
+        start_sec=float(start_sec),
+        end_sec=float(end_sec),
+        duration_sec=float(end_sec - start_sec),
+        z_hint=15,
+        has_alpha=False,
+        provider="vf-core",
+        license="local_curated",
+        approved=True,
+        screen_zone="",
+        meta={
+            "narrator_pip": True,
+            "pip": True,
+            "pip_corner": normalized_corner,
+            "allow_broll_overlap": True,
+            "source_in_frame": 0,
+            "asset_duration_frames": duration_frames,
+            "width": source_w,
+            "height": source_h,
+            "fps_num": profile.fps_num,
+            "fps_den": profile.fps_den,
+            "face_box": [cx, cy, bw, bh],
+            "crop": crop.model_dump(mode="json"),
+            "transform_keyframes": [rect],
+            "timing": timing,
+        },
+    )
+
+
+def build_narrator_pip_track(
+    source_path: str | Path,
+    start_sec: float,
+    end_sec: float,
+    face_box: Any,
+    corner: str,
+    profile: KdenliveProfile,
+) -> KdenliveTrackSpec:
+    """Return a ready-to-use ``V3`` track with the narrator PiP clip."""
+    entry = build_narrator_pip_entry(
+        source_path,
+        start_sec,
+        end_sec,
+        face_box,
+        corner,
+        profile,
+    )
+    start_frame = _frame_at(start_sec, profile)
+    end_frame = max(start_frame + 1, _frame_at(end_sec, profile))
+    meta = entry.meta
+    clip = KdenliveClipItem(
+        asset_id="narrator_pip",
+        timeline_in_frame=start_frame,
+        source_in_frame=0,
+        duration_frames=end_frame - start_frame,
+        av_group_key=f"narrator_pip_{start_frame}",
+        crop=KdenliveCropSpec.model_validate(meta.get("crop") or {}),
+        transform_keyframes=[
+            KdenliveTransformKeyframe.model_validate(item)
+            for item in (meta.get("transform_keyframes") or [])
+        ],
+    )
+    return KdenliveTrackSpec(
+        name="V3",
+        kind="video",
+        clips=[clip],
+    )
+
+
+__all__ = [
+    "aspect_preset_for_profile",
+    "build_multi_source_timeline",
+    "build_narrator_pip_entry",
+    "build_narrator_pip_track",
+]

@@ -1,0 +1,155 @@
+# Motores de decupagem: `vf-cut` vs `vf-decup`
+
+O VideoFlow 0.3.0 traz dois motores intercambiáveis atrás do mesmo
+protocolo (`vf_core.decup_protocol`). Ambos recebem `DecupRequest`, produzem
+`DecupResult` e exportam para Kdenlive por padrão (`targets=["kdenlive"]`).
+MP4 `preview`/`final` são opt-in via `melt`.
+
+## Perfis de decupagem
+
+`DecupProfile = conservative | balanced | aggressive`. O protocolo traduz o
+perfil para o vocabulário de cada motor (sempre `cut_mode="hard"`):
+
+| Perfil | `aggressiveness` no motor | Comportamento editorial |
+| --- | --- | --- |
+| `conservative` | `relaxed` | Preserva mais pausas/fala; cortes menos agressivos |
+| `balanced` | `balanced` | Equilíbrio entre ritmo e preservação |
+| `aggressive` | `tight` | Remove mais silêncios/pausas; ritmo mais denso |
+
+O perfil pode vir do `ChannelProfile` (`decup_engine`, `decup_profile`) ou ser
+sobrescrito no CLI (`--decup-engine`, `--decup-profile`).
+
+## Protocolo unificado
+
+Contrato em `packages/vf-core/src/vf_core/decup_protocol.py`:
+
+```json
+{
+  "engine": "vf_cut",
+  "video_path": "/caminho/video.mp4",
+  "work_dir": "/caminho/work",
+  "output_dir": "/caminho/out",
+  "profile": "balanced",
+  "aspect_preset": "landscape_16_9",
+  "glossary": [],
+  "targets": ["kdenlive"],
+  "auto_approve_clean": false
+}
+```
+
+Resposta (`DecupResult`, `extra="forbid"`):
+
+```json
+{
+  "ok": true,
+  "engine": "vf_cut",
+  "status": "completed",
+  "job_state_path": ".../state/video_job_state.json",
+  "base_timeline_path": ".../state/video_base_timeline.json",
+  "edited_transcript_path": ".../state/video_edited_transcript.json",
+  "aligned_words_path": ".../work/aligned_words.json",
+  "audio_envelope_path": ".../state/video_audio_envelope.json",
+  "kdenlive_path": ".../video_final.kdenlive",
+  "metrics": {
+    "edited_duration_sec": 42.1,
+    "segment_count": 8,
+    "kept_word_count": 120,
+    "kdenlive_valid": 1,
+    "elapsed_sec": 35.2
+  },
+  "error_code": ""
+}
+```
+
+`status` pode ser `completed`, `needs_review` (gates editoriais/verify
+pendentes, com `job_state_path` para revisão) ou `failed`.
+
+Invocação direta pelos workers:
+
+```bash
+uv run --project packages/vf-cut vf-cut protocol-run --request-json request.json
+uv run --project packages/vf-decup vf-decup protocol-run --request-json request.json
+```
+
+Em Python (`vf-core`):
+
+```python
+from vf_core.decup_protocol import DecupRequest, dispatch_decup_cli
+
+result = dispatch_decup_cli(
+    DecupRequest(
+        engine="vf_cut",  # ou "vf_decup"
+        video_path="video.mp4",
+        work_dir="work",
+        output_dir="out",
+        profile="balanced",
+    ),
+    workspace_root=workspace,
+)
+```
+
+`dispatch_decup_cli` chama o worker via `vf_core.cli_bridge.run_worker_json`
+com `uv run --project packages/<pacote> <binário> protocol-run`, sem shell, e
+valida o JSON de resposta.
+
+## `vf-cut` — Clip-first / Silence-first
+
+- Binários: `vf-cut`, `vf-cut-mcp`.
+- Etapas CLI: `health`, `analyze`, `transcript`, `plan`, `export`,
+  `protocol-run`, `reuse-or-status`, `locate-phrase`.
+- Fluxo: detecção de fala/clipes, transcrição por clipes (Whisper
+  `faster_whisper` ou `crisper_whisper`), alinhamento opcional (`align`),
+  planejamento determinístico com gates de repetição/continuidade/retake,
+  verificação cirúrgica (`verify_audio=True`) e exportação Kdenlive.
+- O `build_cut_plan` lê `media.json`, `transcript.json`, `rms_10ms.npy` e
+  produz `cut_plan.json` + auditoria/review; o export valida o plano e publica
+  a base verificada no `_vf_cache` para reuso.
+- `EditedTranscript.origin = "vf_cut"`.
+
+## `vf-decup` — Word-Atomic
+
+- Binários: `vf-decup`, `vf-decup-mcp` (alias `vf_decup`).
+- Etapas CLI: `health`, `analyze`, `plan`, `apply`, `review`, `export`,
+  `protocol-run`, `run`, `reuse-or-status`, etc.
+- Fluxo: VAD Silero + Whisper em macro-chunks com overlap, alinhamento global
+  MMS-300M (`torchaudio.pipelines.MMS_FA`, extra `[align]`) para 100% das
+  palavras, `word_graph.json`, espaçamento por palavra/frase
+  (`word_gap_ms`, `sentence_gap_ms`, `min_cut_silence_ms`, `edge_guard_ms`),
+  gates editoriais (retakes, filler, hesitações) e verificação cirúrgica.
+- Se o extra `align` não estiver instalado, `analyze` falha explicitamente com
+  `aligner_unavailable` (não há fallback silencioso).
+- `EditedTranscript.origin = "vf_decup"`.
+
+## Comparação lado a lado
+
+```bash
+uv run --project packages/vf-orchestrator vf-studio compare-decup video.mp4 \
+  --output-dir comparacao --decup-profile balanced
+```
+
+Saídas:
+
+```text
+comparacao/
+  cut/                  # execução vf-cut (JobState, base, .kdenlive base)
+  decup/                # execução vf-decup
+  decup_comparison.json # métricas lado a lado
+```
+
+`decup_comparison.json` contém `engines` (`vf_cut`, `vf_decup`), campos
+consolidados `cut`/`decup`, `comparison` (`edited_duration_sec`, `clip_count`,
+`words_kept`, `elapsed_sec`, `kdenlive_valid`) e `results`. O `ok` só é `true`
+quando ambos os motores concluem e os `.kdenlive` base são válidos.
+
+## Cache e escolha no orquestrador
+
+- `--decup-engine vf_cut|vf_decup` e `--decup-profile conservative|balanced|aggressive`.
+- Cache por vídeo em `engine_<engine>/profile_<profile>/cache_entry.json`;
+  trocar motor ou perfil nunca reutiliza cache do outro slot.
+- `batch` isola falhas por vídeo; `multi_source` aplica papéis
+  (`a_roll`, `b_roll_source`, `audio_narrator`, `screen`) sobre a base
+  decupada e suporta PiP do narrador em V3.
+- `--auto-approve-clean` aplica ações seguras durante o planejamento;
+  `--no-cache` desabilita reuso.
+- O padrão nunca gera `.mp4`; `--render-melt` é o único gatilho de render no
+  orquestrador.

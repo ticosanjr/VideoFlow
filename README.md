@@ -1,24 +1,235 @@
-# VideoFlow — Legado
+# VideoFlow 0.3.0
 
-Acervo dos projetos legados do VideoFlow, preservados como snapshot:
+Monorepo modular para edição editorial automatizada com Kdenlive-first
+(`2b`, sem MP4 intermediário por padrão): decupagem por dois motores
+intercambiáveis, planejamento editorial validado por `vf-planner`
+(`RecipeSpec` + `EditPlan` + Golden Set), Asset Vault com busca semântica e
+Enum fechado para LLMs, MoGraph HTML em WebM VP9 Alpha, B-roll, áudio com
+ducking/SFX, legendas nativas `.ass`, Shorts `9:16` e orquestração em CLI JSON.
 
-- `Legado/BRolling/` — broll-factory (v0.14.0)
-- `Legado/VF_Decup/` — vf_decup (v6.0.0 e v0.5.0)
-- `Legado/VF_Studio/` — vf-studio (v3.7.0)
+## Instalação rápida (Windows)
 
-## Repomix
+1. Extraia o ZIP de release (`releases/videoflow-studio-v0.3.0-windows.zip`).
+2. Execute `instalar_videoflow.bat` (duplo clique) na raiz extraída:
+   - instala/valida `uv`;
+   - encerra MCPs antigos e libera a porta `64011`;
+   - verifica/instala FFmpeg e ffprobe via winget;
+   - sincroniza os 11 pacotes (incluindo `vf-planner`), instala Playwright Chromium e cria `TesteRapido/`.
+3. Para preparar outra pasta de edição (com `opencode.json` local e guias):
 
-`repomix-legado.md` é o pacote consolidado em Markdown de todos os arquivos de código, testes e documentação dentro de `Legado/`, comprimido com Tree-sitter (mantendo cabeçalhos de funções, classes e assinaturas).
-
-Gerado com:
-
-```bash
-npx repomix Legado --style markdown --compress --output repomix-legado.md \
-  --ignore "**/.venv/**,**/.git/**,**/__pycache__/**,**/.mypy_cache/**,**/.ruff_cache/**,**/.pytest_cache/**,**/repomix-*.md,**/repomix-*.xml,**/dist/**,**/releases/**,**/*.whl,**/*.zip,**/*.gz,**/*.pyc" \
-  --header-text "# VideoFlow — Legado (repomix consolidado)"
+```bat
+preparar_pasta_videoflow.bat "C:\Edicao\MeuProjeto" --profile all
 ```
 
-## Release v1.0.0
+A instalação leve (sem extras pesados `ai`, `align`, `asr`, `matte`, `vision`)
+pode ser feita com `videoflow.bat install-lite` ou
+`instalar_videoflow.bat --lite`.
 
-- `Legado.zip` — pasta `Legado/` completa (sem `.git`, `.venv` e caches)
-- `repomix-legado.md` — repomix consolidado
+## Uso diário (`videoflow.bat`)
+
+| Comando | Função |
+| --- | --- |
+| `videoflow.bat install [--lite]` | Instalação completa (pacotes, Chromium, `TesteRapido/`, health) |
+| `videoflow.bat install-lite` | Instalação sem extras CUDA/SigLIP pesados |
+| `videoflow.bat prepare <pasta> [--profile ...]` | Prepara pasta de edição e MCPs locais |
+| `videoflow.bat test-quick` | Prepara/atualiza `TesteRapido/` e roda health offline |
+| `videoflow.bat test-showcase [args]` | Executa o showcase dual (`vf-cut` + `vf-decup`) em `TesteRapido/`; use `--synthetic` para mídia determinística |
+| `videoflow.bat doctor` | Health check dos pacotes e workers |
+| `videoflow.bat apis` | Assistente de chaves de API (`tools/configure_apis.py`) |
+| `videoflow.bat vault-ui` | Sobe a UI local do Vault em `http://127.0.0.1:64011` |
+| `videoflow.bat vault-stop` | Libera a porta `64011` |
+| `videoflow.bat repomix` | Gera os 4 arquivos Repomix versionados em `releases/` |
+| `videoflow.bat release [--verify-zip]` | Gera o ZIP Windows + `releases/SHA256SUMS.txt` |
+
+Também é possível executar os fluxos diretamente:
+
+```bash
+uv run --project packages/vf-orchestrator vf-studio run video.mp4 --output-dir saida
+uv run --project packages/vf-orchestrator vf-studio compare-decup video.mp4 --output-dir cmp
+uv run --project packages/vf-core python tools/vf_studio_setup.py health
+
+# Showcase dual completo (offline, zero melt)
+uv run --project packages/vf-orchestrator python tools/run_full_showcase.py \
+  --dir TesteRapido --synthetic
+```
+
+O showcase grava `TesteRapido/showcase_out/vf_cut/<stem>_vf_cut_final.kdenlive`,
+`TesteRapido/showcase_out/vf_decup/<stem>_vf_decup_final.kdenlive`,
+`decup_comparison.html`, `decup_comparison.json`, `showcase_report.json`,
+`dashboard.html` e os Shorts `shorts/short_derived_9x16.kdenlive` e
+`short_standalone_9x16.kdenlive`. O `showcase_report.json` registra
+`melt_executed: false`, `missing_effects: []`, `engines_validated` e
+`planner_mode_used`; o `melt` nunca é chamado por padrão.
+
+## Arquitetura de pastas
+
+```text
+packages/        # 11 pacotes isolados (workspace uv)
+  vf-core/       # contratos, EditPlan/RecipeSpec, Golden Set, envelope Kdenlive, validação, perfis/temas, decup_protocol, cli_bridge
+  vf-cut/        # motor de decupagem Clip-first / Silence-first
+  vf-decup/      # motor de decupagem Word-Atomic
+  vf-vault/      # Asset Vault local (SQLite), packs, busca e Enum fechado
+  vf-planner/    # PlannerBrief/EditPlan via LLM OpenAI-compatible ou brief_only + validação fail-closed
+  vf-mograph/    # cards HTML -> WebM VP9 Alpha, camera_fx, site_3d, templates
+  vf-broll/      # busca/aplicação de B-roll (vídeo/imagem, Ken Burns) em V2
+  vf-audio/      # diálogo normalizado A1, música ducked A3, SFX A2
+  vf-captions/   # legendas nativas .ass (.kdenlive.ass) e SRT
+  vf-shorts/     # Shorts 9:16 derivados e verticais
+  vf-orchestrator/ # vf-studio / vf-studio-mcp (estágios, lote, multi-source, compare-decup)
+tools/           # setup, chaves de API, assets e showcase
+scripts/         # free_port, pack_repomix, build_release
+recipes/         # 14 receitas de edição em Markdown
+channels/        # 8 perfis de canal (ChannelProfile) + default embutido
+themes/          # 2 temas de marca (BrandTheme) + default embutido
+docs/            # documentação técnica detalhada
+tests/           # testes transversais (fronteiras, setup/bats, repomix/release)
+TesteRapido/     # pasta criada pelo instalador (mídia, vault_seed, opencode.json)
+Legado/          # referência histórica SOMENTE LEITURA (fora de Git/Repomix/Release)
+```
+
+## Módulos e binários
+
+| Pacote | Binário principal | Papel |
+| --- | --- | --- |
+| `vf-core` | `vf-core` | Contratos e utilitários compartilhados; único import interno permitido |
+| `vf-cut` | `vf-cut` / `vf-cut-mcp` | Decupagem por clipes e silêncios |
+| `vf-decup` | `vf-decup` / `vf-decup-mcp` | Decupagem word-atomic com alinhador MMS |
+| `vf-vault` | `vf-vault` / `vf-vault-mcp` | Vault de mídia, packs iniciais e consulta JSON |
+| `vf-planner` | `vf-planner` / `vf-planner-mcp` | Planejamento editorial (`PlannerBrief`/`edit_plan.json`) validado contra `RecipeSpec` e `VaultEnumCatalog` |
+| `vf-mograph` | `vf-mograph` / `vf-mograph-mcp` | Cards e templates em WebM VP9 Alpha; câmera V1 |
+| `vf-broll` | `vf-broll` / `vf-broll-mcp` | B-roll e Ken Burns na V2 |
+| `vf-audio` | `vf-audio` / `vf-audio-mcp` | Normalização de voz, música com ducking e SFX |
+| `vf-captions` | `vf-captions` / `vf-captions-mcp` | Legendas `.ass` nativas e smart |
+| `vf-shorts` | `vf-shorts` / `vf-shorts-mcp` | Shorts `9:16` |
+| `vf-orchestrator` | `vf-studio` / `vf-studio-mcp` | Orquestração dos estágios e MCP agregado |
+
+Regras completas de fronteiras e contratos: [ARCHITECTURE.md](ARCHITECTURE.md).
+
+## Pipeline e multi-vídeo
+
+O orquestrador executa por padrão:
+
+```text
+decup -> plan -> broll -> mograph -> audio -> captions -> finalize
+```
+
+O estágio `plan` gera `_dados/state/edit_plan.json` com `vf-planner` (`llm_api`)
+ou valida um plano determinístico explícito (`--planner-mode explicit_plan
+--edit-plan plano.json`) contra `RecipeSpec` + `VaultEnumCatalog` + timestamps
+reais da decupagem. As receitas em `recipes/*.md` carregam um bloco
+`recipe_spec:json` estruturado (`RecipeSpec`), e `golden_reference.json` +
+`vf-core compare-decup/--golden-json` produzem o Golden Set lado a lado.
+`shorts` é opcional (`--stages ...,shorts`). Os modos disponíveis são:
+
+```bash
+# Um vídeo (single)
+uv run --project packages/vf-orchestrator vf-studio run video.mp4 --output-dir out
+
+# Lote independente (cada item falha isoladamente)
+uv run --project packages/vf-orchestrator vf-studio batch a.mp4 b.mp4 --output-dir lote
+
+# Multi-fonte com papéis e PiP do narrador
+uv run --project packages/vf-orchestrator vf-studio run alvo.mp4 --mode multi_source \
+  --a-roll host.mp4 --b-roll-source pool.mp4 --audio-narrator voz.wav \
+  --narrator-pip --narrator-pip-corner top_right --output-dir multi
+
+# Planejamento validado (edit_plan.json) com receita estruturada
+uv run --project packages/vf-orchestrator vf-studio run video.mp4 --output-dir out \
+  --recipe-slug teste_completo --planner-mode explicit_plan --edit-plan plan.json
+uv run --project packages/vf-orchestrator vf-studio run video.mp4 --output-dir out \
+  --recipe-slug teste_completo --plan-only
+
+# Comparação lado a lado dos dois motores de decupagem (Golden Set opcional)
+uv run --project packages/vf-orchestrator vf-studio compare-decup video.mp4 \
+  --output-dir cmp --decup-profile balanced --golden-json golden_reference.json
+```
+
+Detalhes de papéis, envelope, safe areas e cache: [ARCHITECTURE.md](ARCHITECTURE.md)
+e [docs/DECUP_ENGINES.md](docs/DECUP_ENGINES.md). A decupagem pode ser escolhida
+por `--decup-engine vf_cut|vf_decup` e `--decup-profile
+conservative|balanced|aggressive`, ou herdada do `ChannelProfile`.
+
+## Asset Vault e Enum fechado
+
+O Vault guarda mídia aprovada em SQLite local (`data/` por padrão) e expõe um
+catálogo fechado para consultas de LLM/agentes:
+
+```bash
+uv run --project packages/vf-vault vf-vault seed-sfx --no-embed --data-dir data --json
+uv run --project packages/vf-vault vf-vault seed-music --no-embed --data-dir data --json
+uv run --project packages/vf-vault vf-vault ingest-image foto.png --approve --no-embed --data-dir data
+uv run --project packages/vf-vault vf-vault catalog-enum --data-dir data
+uv run --project packages/vf-vault vf-vault query-json --data-dir data \
+  --request-json request.json --no-embed
+```
+
+`catalog-enum` devolve `VaultEnumCatalog` (`tags_by_type`, `labels`,
+`audio_ids`, `updated_at_utc`). `query-json` valida tags/IDs contra esse Enum
+(`strict_enum=true` por padrão), aplica cooldown sobre `recent_used_ids` e
+retorna `peak_frame_ms` para alinhamento de SFX. O uso é registrado com
+`record-use`. Documentação completa: [docs/VAULT_E_ENUM.md](docs/VAULT_E_ENUM.md).
+
+## Teste rápido e receitas
+
+- `videoflow.bat test-quick` prepara `TesteRapido/` com `opencode.json`,
+  `AGENTS.md`, `MCP_GUIDES/`, `.opencode/commands/teste-completo.md` e
+  `vault_seed/`.
+- `videoflow.bat test-showcase --synthetic` roda o teste completo dual
+  (`vf-cut` + `vf-decup`) com Golden Set, `decup_comparison.html` e Shorts,
+  sem `melt`. Com um vídeo real na raiz e sem `golden_reference.json`, o
+  comparativo usa `golden_mode="auto_baseline"`.
+- As 14 receitas ficam em `recipes/` (por exemplo `recipes/teste_completo.md`,
+  `recipes/youtube.md`, `recipes/shorts.md`). No OpenCode, use o comando
+  `/teste-completo` ou peça o fluxo desejado.
+- O padrão é Kdenlive-first: nada de `.mp4` automático. Renderização via
+  `melt` é sempre opt-in (`--render-melt` ou comando explícito de render).
+
+## Qualidade, Repomix e release
+
+```bash
+# Lint + testes transversais (fronteiras, setup/bats, showcase, repomix/release)
+uv run --project packages/vf-core ruff check packages tools scripts tests
+uv run --project packages/vf-core pytest tests/ packages/vf-core/tests -q
+uv run --project packages/vf-planner pytest packages/vf-planner/tests -q
+uv run --project packages/vf-orchestrator pytest packages/vf-orchestrator/tests -q
+
+# Gera os 4 repomixes versionados em releases/ (sem Legado/)
+uv run --project packages/vf-core python scripts/pack_repomix.py
+
+# Valida, empacota o ZIP Windows e verifica SHA-256
+uv run --project packages/vf-core python scripts/build_release.py --verify-zip
+```
+
+Os arquivos gerados usam a versão de `pyproject.toml` (`0.3.0`):
+
+- `releases/repomix-videoflow-v0.3.0.md` (consolidado);
+- `releases/repomix-videoflow-v0.3.0-src.md` (src/docs/contratos);
+- `releases/repomix-videoflow-v0.3.0-src-core-decup.md` (inclui `vf-planner`);
+- `releases/repomix-videoflow-v0.3.0-src-media-vault.md`;
+- `releases/videoflow-studio-v0.3.0-windows.zip`;
+- `releases/SHA256SUMS.txt`.
+
+`Legado/`, `.venv/`, `.git/`, caches, `.env` real, `TesteRapido/` e
+artefatos de `releases/` nunca entram no ZIP nem nos Repomix; o ZIP e os
+Repomix incluem `packages/vf-planner` e os testes falham fechado se ele faltar. Os `.bat` são
+normalizados em CRLF no empacotamento. Configs: `repomix.config.json`,
+`repomix.src.config.json`, `repomix.src-core-decup.config.json` e
+`repomix.src-media-vault.config.json`.
+
+## Chaves de API e mídia local
+
+Copie `.env.example` para `.env` ou rode `videoflow.bat apis` (o assistente
+grava em `~/.vf-studio/.env` e espelha no `.env` local existente). Nenhuma
+chave é impressa por completo. Sem chaves, os provedores keyless e as pastas
+locais aprovadas continuam funcionando. Guia completo:
+[docs/APIS_E_CHAVES.md](docs/APIS_E_CHAVES.md).
+
+## Documentação
+
+- [ARCHITECTURE.md](ARCHITECTURE.md) — camadas, fronteiras, contratos e fluxo.
+- [AGENTS.md](AGENTS.md) — guia operacional para agentes OpenCode.
+- [docs/APIS_E_CHAVES.md](docs/APIS_E_CHAVES.md) — chaves e provedores.
+- [docs/CHANNELS.md](docs/CHANNELS.md) — perfis de canal.
+- [docs/THEMES.md](docs/THEMES.md) — temas de marca.
+- [docs/VAULT_E_ENUM.md](docs/VAULT_E_ENUM.md) — Vault e Enum fechado.
+- [docs/DECUP_ENGINES.md](docs/DECUP_ENGINES.md) — `vf-cut` vs `vf-decup`.

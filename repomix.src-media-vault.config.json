@@ -1,0 +1,63 @@
+{
+  "$schema": "https://repomix.com/schema/repomix-config.json",
+  "input": {
+    "maxFileSize": 1048576
+  },
+  "output": {
+    "filePath": "releases/repomix-videoflow-v0.3.0-src-media-vault.md",
+    "style": "markdown",
+    "compress": false,
+    "headerText": "# VideoFlow Studio — repomix media + vault + mograph + shorts (sem Legado/)",
+    "instructionFilePath": ""
+  },
+  "include": [
+    "packages/vf-vault/src/**/*.py",
+    "packages/vf-mograph/src/**/*.py",
+    "packages/vf-broll/src/**/*.py",
+    "packages/vf-audio/src/**/*.py",
+    "packages/vf-captions/src/**/*.py",
+    "packages/vf-shorts/src/**/*.py",
+    "packages/vf-vault/AGENTS.md",
+    "packages/vf-vault/README.md",
+    "packages/vf-mograph/AGENTS.md",
+    "packages/vf-mograph/README.md",
+    "packages/vf-broll/AGENTS.md",
+    "packages/vf-broll/README.md",
+    "packages/vf-audio/AGENTS.md",
+    "packages/vf-audio/README.md",
+    "packages/vf-captions/AGENTS.md",
+    "packages/vf-captions/README.md",
+    "packages/vf-shorts/AGENTS.md",
+    "packages/vf-shorts/README.md",
+    "recipes/*.md",
+    "channels/*.json",
+    "themes/*.json",
+    "docs/*.md",
+    "mcp_registry.json"
+  ],
+  "ignore": {
+    "useDefaultPatterns": true,
+    "useGitignore": true,
+    "customPatterns": [
+      "Legado/**",
+      "TesteRapido/**",
+      "releases/**",
+      ".venv/**",
+      ".git/**",
+      "data/**",
+      "**/__pycache__/**",
+      "**/tests/**",
+      "**/.pytest_cache/**",
+      "**/.ruff_cache/**",
+      "**/*.pyc",
+      "repomix-legado.md",
+      "PLANO_*.md",
+      "uv.lock",
+      ".env",
+      "**/.env"
+    ]
+  },
+  "security": {
+    "enableSecurityCheck": true
+  }
+}

@@ -1,0 +1,158 @@
+# Asset Vault e Enum fechado
+
+O `vf-vault` é o acervo local de mídia aprovada (SQLite + arquivos em
+`data/`). Para chamadas de LLM e agentes, ele expõe um catálogo fechado
+(`VaultEnumCatalog`) e um worker JSON (`query-json`) que rejeita
+fail-closed qualquer ID ou tag fora do Enum.
+
+## Modelo `VaultEnumCatalog`
+
+Definido em `packages/vf-core/src/vf_core/contracts.py`:
+
+```json
+{
+  "schema_version": 1,
+  "tags_by_type": {
+    "video": ["tema:tech", "tipo:video"],
+    "image": ["tema:tech", "tipo:image"],
+    "sfx": ["sfx:whoosh", "tipo:sfx", "uso:transition"],
+    "music": ["music:ambient", "mood:calm", "tipo:music", "uso:bgm"]
+  },
+  "labels": ["minha-pasta"],
+  "audio_ids": {
+    "sfx": ["12:Whoosh de transição"],
+    "music": ["9:Calm Ambient"]
+  },
+  "updated_at_utc": "2026-01-01T00:00:00+00:00"
+}
+```
+
+- `tags_by_type`: chaves de mídia `video`, `image`, `sfx`, `music`; apenas
+  assets com status `approved`.
+- `labels`: slugs das labels/pastas do Vault.
+- `audio_ids`: até 20 SFX e 10 músicas aprovadas, no formato `id:título`.
+- Tags são normalizadas e validadas contra prefixos permitidos (`ent`, `tipo`,
+  `tema`, `uso`, `sfx`, `music`, `mood`, `fmt`, `orient`, `src`, `img`, `vid`).
+
+## CLI
+
+```bash
+# Popular o Vault em ambiente limpo/offline (packs procedurais)
+uv run --project packages/vf-vault vf-vault seed-sfx --data-dir data --no-embed --json
+uv run --project packages/vf-vault vf-vault seed-music --data-dir data --no-embed --json
+
+# Ingerir mídia local
+uv run --project packages/vf-vault vf-vault ingest-image foto.png \
+  --approve --no-embed --data-dir data --json
+uv run --project packages/vf-vault vf-vault ingest-json --data-dir data \
+  --request-json asset.json
+
+# Catálogo e consulta estruturada
+uv run --project packages/vf-vault vf-vault catalog-enum --data-dir data
+uv run --project packages/vf-vault vf-vault query-json --data-dir data \
+  --request-json request.json --no-embed
+uv run --project packages/vf-vault vf-vault record-use --data-dir data --asset-id 12
+```
+
+Também existe o MCP `vf-vault-mcp` com as mesmas operações.
+
+## `query-json`
+
+Requisição (`VaultQueryRequest`, `extra="forbid"`):
+
+| Campo | Default | Descrição |
+| --- | --- | --- |
+| `media_type` | obrigatório | `video`, `image`, `sfx` ou `music` |
+| `query` | `""` | Texto de busca (semântica quando houver embedder; senão lexical) |
+| `required_tags` | `[]` | Todas devem existir em `tags_by_type[media_type]` |
+| `prefer_tags` | `[]` | Priorizam ranking |
+| `asset_ids` | `[]` | Busca direta por IDs aprovados (ignora query) |
+| `orientation` | `"any"` | `landscape`, `portrait` ou `any` (imagens/vídeos) |
+| `min_score` | `0.0` | Score mínimo (0–1) |
+| `limit` | `10` | Máximo de resultados |
+| `exclude_ids` | `[]` | IDs excluídos |
+| `recent_used_ids` | `[]` | Histórico para política de cooldown |
+| `cooldown_window` | `3` | Quantos IDs recentes bloquear |
+| `strict_enum` | `true` | Rejeita tags fora de `tags_by_type` com `invalid_enum_tag` |
+| `no_embed` | `false` | Força busca lexical sem carregar embedder |
+
+Exemplo:
+
+```json
+{
+  "media_type": "sfx",
+  "query": "whoosh",
+  "required_tags": ["sfx:whoosh"],
+  "prefer_tags": ["uso:transition"],
+  "limit": 3,
+  "recent_used_ids": [7, 8],
+  "cooldown_window": 3,
+  "no_embed": true
+}
+```
+
+Resposta:
+
+```json
+{
+  "ok": true,
+  "media_type": "sfx",
+  "search_mode": "lexical",
+  "cooldown_window": 3,
+  "cooldown_relaxed": false,
+  "count": 1,
+  "results": [
+    {
+      "asset_id": 12,
+      "media_type": "sfx",
+      "file_path": ".../data/sfx/whoosh.wav",
+      "title": "Whoosh de transição",
+      "duration_ms": 700,
+      "peak_frame_ms": 80,
+      "has_alpha": false,
+      "tags": ["sfx:whoosh", "tipo:sfx", "uso:transition"],
+      "labels": [],
+      "license": "local_curated",
+      "creator": "vf-vault",
+      "source_url": "",
+      "score": 0.9,
+      "cooldown_relaxed": false,
+      "gain_jitter_db": 0.4,
+      "search_mode": "lexical"
+    }
+  ],
+  "items": ["..."],
+  "assets": ["..."]
+}
+```
+
+`results`, `items` e `assets` são equivalentes. `peak_frame_ms` é derivado do
+pico do áudio e alimenta o alinhamento de SFX no `vf-audio`.
+
+## Enum fail-closed e cooldown
+
+- `strict_enum=true` (default): qualquer `required_tags` fora do catálogo
+  retorna erro `invalid_enum_tag` (exit code diferente de zero no CLI). O
+  `fix_hint` orienta a consultar `catalog-enum` para ver as tags permitidas.
+- `required_tags` vazio não é validado contra o Enum; `prefer_tags` são só
+  priorização.
+- Cooldown (`apply_cooldown_policy`): IDs em `recent_used_ids` (últimos
+  `cooldown_window`) são bloqueados. Se o pool aprovado do tipo for menor ou
+  igual à janela, a política relaxa e sinaliza `cooldown_relaxed=true`.
+- `record-use` registra `use_count`/`last_used_at` para alimentar
+  `recent_used_ids` nas próximas buscas. `vf-broll` e `vf-audio` consultam o
+  Vault via CLI JSON e chamam `record-use` automaticamente após aplicar itens
+  com `vault_asset_id`.
+
+## Integração com os workers
+
+- `vf-broll search --source-mode vault_first|vault_only --vault-data-dir data`
+  retorna candidatos `vault-<id>` com `local_path` e créditos; `apply` registra
+  uso.
+- `vf-audio search --kind sfx|music --source-mode vault_only --vault-data-dir data`
+  retorna candidatos com `peak_frame_ms`; `apply` usa esse pico para alinhar
+  `at_sec` ao evento visual e registra uso.
+- `vf-mograph render-card`/`render-site3d` geram `AssetTimingMeta` com
+  `peak_frame_ms` e `duration_ms` para sincronização dos SFX.
+- `vf-core` exporta `VaultEnumCatalog`; `vf-orchestrator` oferece
+  `vf-studio catalog-enum --data-dir data`.

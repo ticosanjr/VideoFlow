@@ -1,0 +1,67 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "vf-mograph"
+version = "1.18.0"
+description = "Isolated MoGraph engine: HTML cards/templates to verified WebM VP9 Alpha plus Kdenlive camera motion"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "fastmcp>=2.12,<3",
+    "numpy>=1.26",
+    "pillow>=10",
+    "playwright>=1.48",
+    "pydantic>=2.8",
+    "vf-core",
+]
+
+[project.optional-dependencies]
+matte = [
+    "onnxruntime>=1.19",
+    "rembg>=2.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3",
+    "ruff>=0.8",
+]
+
+[project.scripts]
+vf-mograph = "vf_mograph.cli:main"
+vf-mograph-mcp = "vf_mograph.mcp_server:main"
+
+[tool.uv.sources]
+vf-core = { workspace = true }
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/vf_mograph"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"AGENTS.md" = "vf_mograph/AGENTS.md"
+
+[tool.hatch.build]
+artifacts = [
+    "src/vf_mograph/cards_engine/templates/*.html",
+    "src/vf_mograph/cards_engine/templates/*.js",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+markers = [
+    "integration: tests that require melt or long media jobs",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["vf_mograph"]

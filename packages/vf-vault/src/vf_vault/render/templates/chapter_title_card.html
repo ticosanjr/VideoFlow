@@ -1,0 +1,127 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<title>Chapter Title Card</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { width: 100%; height: 100%; overflow: hidden; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    display: grid; place-items: center;
+    background: radial-gradient(1200px 800px at 50% 20%, #24344d 0%, #0b1220 60%, #05080f 100%);
+  }
+  body.alpha { background: transparent; }
+  #stage { display: grid; place-items: center; width: 100%; height: 100%; }
+  #card {
+    width: min(1120px, 90vw);
+    padding: 46px 56px;
+    border-radius: 24px;
+    background: rgba(16, 24, 38, 0.90);
+    color: #eef2f7;
+    box-shadow: 0 30px 80px rgba(0,0,0,0.50), 0 4px 18px rgba(0,0,0,0.30);
+    transform-origin: center center;
+    will-change: transform, opacity;
+    text-align: center;
+  }
+  #card.align-left { text-align: left; }
+  .chapter-number {
+    display: inline-block;
+    font-size: clamp(26px, 3vw, 42px); font-weight: 800;
+    letter-spacing: 0.22em; color: var(--accent, #1d9bf0);
+    margin-bottom: 14px;
+  }
+  .chapter-title {
+    font-family: Georgia, "Times New Roman", Times, serif;
+    font-size: clamp(38px, 5.4vw, 76px);
+    line-height: 1.08; font-weight: 700;
+    overflow-wrap: anywhere;
+  }
+  .chapter-subtitle {
+    margin-top: 18px;
+    font-size: clamp(20px, 2.4vw, 31px); line-height: 1.4;
+    color: #a8b3c2; overflow-wrap: anywhere;
+  }
+  .chapter-line {
+    margin-top: 30px; height: 5px; width: 100%;
+    border-radius: 999px; background: var(--accent, #1d9bf0);
+    transform-origin: left center;
+  }
+  #card.align-center .chapter-line { transform-origin: center center; }
+  @media (max-aspect-ratio: 1/1) {
+    #card { width: 92vw; padding: 32px 28px; }
+    .chapter-line { margin-top: 22px; }
+  }
+  @media (max-height: 500px) {
+    #card { padding: 24px 34px; }
+    .chapter-title { font-size: clamp(32px, 5vw, 54px); }
+    .chapter-line { margin-top: 16px; }
+  }
+</style>
+</head>
+<body>
+<div id="stage"></div>
+<script src="_common.js"></script>
+<script>
+(function () {
+  "use strict";
+  var state = null;
+  var cardEl = null;
+  var lineEl = null;
+  var styleObj = null;
+  var Common = window.__BrollCommon;
+  var el = Common.el;
+  var clamp01 = Common.clamp01;
+  var waitForImages = Common.waitForImages;
+
+  window.__initTemplate = async function (payload) {
+    state = payload || {};
+    styleObj = (state.style && typeof state.style === "object") ? state.style : null;
+    var alphaOn = state.alpha === true || (styleObj && styleObj.alpha === true);
+    document.body.className = alphaOn ? "alpha" : "";
+
+    var stage = document.getElementById("stage");
+    stage.replaceChildren();
+    if (styleObj && styleObj.wallpaper && !alphaOn) {
+      Common.applyWallpaper(stage, styleObj.wallpaper);
+    }
+    cardEl = el("div", null);
+    cardEl.id = "card";
+    var align = state.align === "left" ? "left" : "center";
+    cardEl.classList.add("align-" + align);
+
+    var numberText = typeof state.chapter_number === "string" && state.chapter_number
+      ? state.chapter_number
+      : "01";
+    cardEl.appendChild(el("div", "chapter-number", numberText));
+    cardEl.appendChild(el("h1", "chapter-title", typeof state.title === "string" ? state.title : ""));
+    if (typeof state.subtitle === "string" && state.subtitle) {
+      cardEl.appendChild(el("p", "chapter-subtitle", state.subtitle));
+    }
+    lineEl = el("div", "chapter-line");
+    cardEl.appendChild(lineEl);
+
+    stage.appendChild(cardEl);
+    if (styleObj) { Common.applyCardStyle(cardEl, styleObj, state); }
+    if (document.fonts && document.fonts.ready) { await document.fonts.ready; }
+    await waitForImages(cardEl);
+    window.__renderFrame(0, 2);
+    return true;
+  };
+
+  window.__renderFrame = function (frameIndex, totalFrames) {
+    if (!cardEl) { return true; }
+    var t = clamp01(Number(frameIndex) / Math.max(1, Number(totalFrames) - 1));
+    if (lineEl) {
+      var easing = styleObj && typeof styleObj.motion_easing === "string"
+        ? styleObj.motion_easing
+        : "ease_in_out_sine";
+      var progress = Common.applyEasing(easing, clamp01(t / 0.85));
+      lineEl.style.transform = "scaleX(" + progress.toFixed(4) + ")";
+    }
+    return Common.applyCardMotionV2(cardEl, null, styleObj, frameIndex, totalFrames);
+  };
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,381 @@
+"""Local compatibility primitives for the migrated card engine."""
+
+from __future__ import annotations
+
+import base64
+import contextlib
+import mimetypes
+import os
+import subprocess
+import tempfile
+import threading
+import urllib.request
+from collections.abc import Iterable
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any, Literal
+from uuid import uuid4
+
+from pydantic import BaseModel, ConfigDict, Field
+from vf_core.ffmpeg import find_ffmpeg, probe_media, probe_webm_has_alpha
+
+from ..models import MotionRenderError
+
+VideoEncoder = Literal["auto", "h264_nvenc", "libx264"]
+AlphaFormat = Literal["webm", "mov"]
+KenBurnsMotion = Literal[
+    "zoom_in",
+    "zoom_out",
+    "pan_left",
+    "pan_right",
+    "diagonal_kb",
+    "zoom_in_slow",
+    "zoom_out_slow",
+    "diagonal_tl_br",
+    "diagonal_br_tl",
+    "pan_up",
+    "pan_down",
+    "static",
+]
+VideoLookEffect = Literal[
+    "none",
+    "cinematic_warm",
+    "cinematic_cool",
+    "noir_bw",
+    "high_contrast",
+    "vignette",
+    "tech_cyan",
+]
+VideoTransitionEffect = Literal["none", "fade_in", "fade_out", "fade_in_out"]
+ViewportMode = Literal["desktop", "mobile", "tablet"]
+
+
+class MediaProcessingError(RuntimeError):
+    """Media processing failure raised by the card engine."""
+
+
+class OperationCancelledError(RuntimeError):
+    """Cooperative cancellation signal."""
+
+
+def check_cancelled(
+    cancel_event: threading.Event | None,
+    stage: str = "",
+) -> None:
+    if cancel_event is not None and cancel_event.is_set():
+        suffix = f" ({stage})" if stage else ""
+        raise OperationCancelledError(f"operação cancelada pelo usuário{suffix}")
+
+
+class MediaInfo(BaseModel):
+    """Metadata returned by card/site renders."""
+
+    model_config = ConfigDict(extra="allow")
+
+    duration_sec: float = 0.0
+    width: int = 0
+    height: int = 0
+    fps: float = 0.0
+    has_audio: bool = False
+    has_alpha: bool = False
+    path: str = ""
+    video_codec: str = ""
+    pix_fmt: str = ""
+    total_frames: int = 0
+
+
+class HtmlTemplateRecord(BaseModel):
+    """Minimal template record used for schema inspection."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    id: int = -1
+    slug: str = ""
+    name: str = ""
+    description: str = ""
+    file_path: Path = Path(".")
+    sample_data: dict[str, object] = Field(default_factory=dict)
+    default_duration_sec: float = 5.0
+    tags: list[str] = Field(default_factory=list)
+    labels: list[str] = Field(default_factory=list)
+    created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+    updated_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+
+
+def write_bytes_atomic(path: Path, data: bytes) -> Path:
+    """Write bytes atomically via a temporary file in the same directory."""
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temporary = target.parent / f".{target.name}.{uuid4().hex}.tmp"
+    try:
+        temporary.write_bytes(data)
+        os.replace(temporary, target)
+        return target
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def log_event(*_args: Any, **_kwargs: Any) -> None:
+    """No-op structured logging shim for the isolated card engine."""
+
+
+def _data_uri_for_local(path: Path) -> str:
+    mime, _encoding = mimetypes.guess_type(str(path))
+    if mime is None or not mime.startswith("image/"):
+        mime = "image/png"
+    encoded = base64.b64encode(path.read_bytes()).decode("ascii")
+    return f"data:{mime};base64,{encoded}"
+
+
+def download_image_as_data_uri(
+    url: str,
+    max_bytes: int = 10 * 1024 * 1024,
+) -> str | None:
+    """Download an image as a data URI or return None on failure."""
+    candidate = str(url or "").strip()
+    if not candidate:
+        return None
+    if candidate.startswith("data:"):
+        return candidate
+    if not candidate.startswith(("http://", "https://")):
+        local = Path(candidate)
+        if local.is_file():
+            return _data_uri_for_local(local)
+        return None
+    try:
+        request = urllib.request.Request(
+            candidate,
+            headers={"User-Agent": "Mozilla/5.0 (vf-mograph)"},
+        )
+        with urllib.request.urlopen(request, timeout=10.0) as response:
+            content_type = str(response.headers.get("Content-Type", ""))
+            mime = content_type.split(";")[0].strip().lower()
+            if not mime.startswith("image/"):
+                return None
+            data = response.read(int(max_bytes) + 1)
+    except Exception:  # noqa: BLE001 - optional remote media
+        return None
+    if not data or len(data) > int(max_bytes):
+        return None
+    encoded = base64.b64encode(data).decode("ascii")
+    return f"data:{mime};base64,{encoded}"
+
+
+def require_vp9_encoder(ffmpeg: str | None = None) -> None:
+    """Fail closed when the FFmpeg build lacks libvpx-vp9."""
+    executable = ffmpeg or find_ffmpeg()
+    completed = subprocess.run(
+        [executable, "-hide_banner", "-encoders"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+        timeout=30,
+    )
+    combined = f"{completed.stdout}\n{completed.stderr}"
+    if completed.returncode != 0 or "libvpx-vp9" not in combined:
+        raise MotionRenderError(
+            "vp9_encoder_missing",
+            "libvpx-vp9 encoder is not available in this FFmpeg build",
+        )
+
+
+def _encode_args(
+    *,
+    alpha: bool,
+    alpha_format: AlphaFormat,
+    encoder: VideoEncoder,
+) -> list[str]:
+    if not alpha:
+        codec = "h264_nvenc" if encoder == "h264_nvenc" else "libx264"
+        args = ["-an", "-c:v", codec]
+        if codec == "libx264":
+            args += ["-preset", "ultrafast"]
+        args += [
+            "-pix_fmt",
+            "yuv420p",
+            "-movflags",
+            "+faststart",
+        ]
+        return args
+    if alpha_format == "webm":
+        return [
+            "-an",
+            "-c:v",
+            "libvpx-vp9",
+            "-pix_fmt",
+            "yuva420p",
+            "-auto-alt-ref",
+            "0",
+            "-lag-in-frames",
+            "0",
+            "-row-mt",
+            "1",
+            "-cpu-used",
+            "4",
+            "-deadline",
+            "good",
+            "-b:v",
+            "0",
+            "-crf",
+            "30",
+        ]
+    return [
+        "-an",
+        "-c:v",
+        "prores_ks",
+        "-profile:v",
+        "4444",
+        "-pix_fmt",
+        "yuva444p10le",
+    ]
+
+
+def _read_tail(handle: Any, limit: int = 2000) -> str:
+    try:
+        handle.seek(0)
+        payload = handle.read()
+    except OSError:
+        return ""
+    if isinstance(payload, bytes):
+        return payload.decode("utf-8", errors="replace")[-limit:]
+    return str(payload)[-limit:]
+
+
+def _probe_media_info(
+    destination: Path,
+    *,
+    alpha: bool,
+    alpha_format: AlphaFormat,
+) -> MediaInfo:
+    probe = probe_media(destination)
+    fps = float(probe.fps_num) / float(probe.fps_den) if probe.fps_den else 0.0
+    has_alpha = bool(
+        alpha and (probe_webm_has_alpha(destination) if alpha_format == "webm" else True)
+    )
+    return MediaInfo(
+        duration_sec=float(probe.duration_sec),
+        width=int(probe.width or probe.display_width),
+        height=int(probe.height or probe.display_height),
+        fps=fps,
+        has_audio=bool(probe.has_audio),
+        has_alpha=has_alpha,
+        path=str(destination),
+        video_codec=str(probe.video_codec),
+        pix_fmt=str(probe.pix_fmt),
+        total_frames=int(probe.total_frames),
+    )
+
+
+def encode_png_stream(
+    frames: Iterable[bytes],
+    output_path: Path,
+    fps: int = 30,
+    alpha: bool = False,
+    alpha_format: AlphaFormat = "webm",
+    encoder: VideoEncoder = "auto",
+) -> MediaInfo:
+    """Encode PNG frames to MP4 or verified alpha WebM/MOV."""
+    destination = Path(output_path)
+    if fps <= 0:
+        raise ValueError("fps deve ser > 0")
+    if alpha_format not in ("webm", "mov"):
+        raise ValueError(f"alpha_format inválido: {alpha_format!r}")
+    ffmpeg = find_ffmpeg()
+    if alpha and alpha_format == "webm":
+        require_vp9_encoder(ffmpeg)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    suffix = (
+        ".webm"
+        if alpha and alpha_format == "webm"
+        else ".mov"
+        if alpha and alpha_format == "mov"
+        else destination.suffix or ".mp4"
+    )
+    tmp_path = destination.parent / (f".{destination.stem}.{uuid4().hex}.tmp{suffix}")
+    cmd = [
+        ffmpeg,
+        "-hide_banner",
+        "-y",
+        "-f",
+        "image2pipe",
+        "-vcodec",
+        "png",
+        "-framerate",
+        str(int(fps)),
+        "-i",
+        "-",
+        *_encode_args(
+            alpha=alpha,
+            alpha_format=alpha_format,
+            encoder=encoder,
+        ),
+        str(tmp_path),
+    ]
+    with tempfile.TemporaryFile() as stderr_file:
+        proc: subprocess.Popen[bytes] | None = None
+        frame_count = 0
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                stderr=stderr_file,
+            )
+            assert proc.stdin is not None
+            for frame in frames:
+                if not frame:
+                    raise ValueError("frame PNG vazio não é permitido")
+                frame_count += 1
+                proc.stdin.write(bytes(frame))
+            proc.stdin.close()
+            return_code = proc.wait(timeout=600)
+            if frame_count == 0:
+                raise ValueError("encode_png_stream recebeu 0 frames")
+            if return_code != 0:
+                detail = _read_tail(stderr_file)
+                raise MediaProcessingError(f"ffmpeg falhou (exit {return_code}): {detail}")
+        except BaseException:
+            if proc is not None and proc.poll() is None:
+                with contextlib.suppress(Exception):
+                    proc.kill()
+                with contextlib.suppress(Exception):
+                    proc.wait(timeout=5)
+            tmp_path.unlink(missing_ok=True)
+            raise
+    try:
+        if alpha and alpha_format == "webm":
+            if not probe_webm_has_alpha(tmp_path):
+                raise MotionRenderError(
+                    "alpha_channel_missing",
+                    f"encoded WebM has no verified alpha channel: {tmp_path}",
+                )
+        os.replace(tmp_path, destination)
+    finally:
+        tmp_path.unlink(missing_ok=True)
+    return _probe_media_info(
+        destination,
+        alpha=alpha,
+        alpha_format=alpha_format,
+    )
+
+
+__all__ = [
+    "AlphaFormat",
+    "HtmlTemplateRecord",
+    "KenBurnsMotion",
+    "MediaInfo",
+    "MediaProcessingError",
+    "OperationCancelledError",
+    "VideoEncoder",
+    "VideoLookEffect",
+    "VideoTransitionEffect",
+    "ViewportMode",
+    "check_cancelled",
+    "download_image_as_data_uri",
+    "encode_png_stream",
+    "log_event",
+    "require_vp9_encoder",
+    "write_bytes_atomic",
+]

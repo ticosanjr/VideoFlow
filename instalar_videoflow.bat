@@ -1,0 +1,14 @@
+@echo off
+setlocal enabledelayedexpansion
+chcp 65001 >nul
+cd /d "%~dp0"
+set "PYTHONUTF8=1"
+set "PYTHONIOENCODING=utf-8"
+rem Wrapper 1-clique: delega para videoflow.bat install.
+rem Fluxo completo: where uv / astral.sh/uv/install.ps1; where ffmpeg / where ffprobe / winget install Gyan.FFmpeg;
+rem taskkill /F /IM vf-cut-mcp.exe (e demais *-mcp.exe); scripts\free_port.py porta 64011;
+rem tools\vf_studio_setup.py install; TesteRapido/ + vault_seed/; health dos pacotes.
+call "%~dp0videoflow.bat" install %*
+set "RC=%errorlevel%"
+if "%~1"=="" pause
+endlocal & exit /b %RC%

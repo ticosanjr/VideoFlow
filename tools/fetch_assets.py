@@ -1,0 +1,261 @@
+"""Opt-in asset fetcher: matte weights and approved-media folders.
+
+100% opt-in: ``--status`` and ``--init-approved`` never download
+anything. ``--fetch-matte`` downloads ``u2net_human_seg.onnx`` into
+the rembg cache (``$U2NET_HOME`` or ``~/.u2net``) only when called
+explicitly, writing through a UUID temp file + atomic replace.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import urllib.request
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+from uuid import uuid4
+
+MATTE_FILENAME = "u2net_human_seg.onnx"
+MATTE_URL = (
+    "https://github.com/danielgatis/rembg/releases/download/"
+    "v0.0.0/u2net_human_seg.onnx"
+)
+_APPROVED_KINDS = ("sfx", "music", "broll")
+
+
+def matte_cache_path() -> Path:
+    """Path of the cached rembg human-segmentation weights."""
+    env_home = os.environ.get("U2NET_HOME", "").strip()
+    if env_home:
+        return Path(env_home).expanduser() / MATTE_FILENAME
+    return Path.home() / ".u2net" / MATTE_FILENAME
+
+
+def _approved_root() -> Path:
+    env_root = os.environ.get("VF_STUDIO_APPROVED_DIR", "").strip()
+    if env_root:
+        return Path(env_root).expanduser()
+    return Path.home() / ".vf-studio" / "approved"
+
+
+def _default_http_get(url: str, dest: Path) -> None:
+    request = urllib.request.Request(
+        url, headers={"User-Agent": "vf-studio-fetch-assets"}
+    )
+    with urllib.request.urlopen(request, timeout=300) as response:
+        dest.write_bytes(response.read())
+
+
+def init_approved(root: Path | None = None) -> dict[str, Any]:
+    """Create the three approved-media folders (idempotent)."""
+    base = Path(root).expanduser() if root else _approved_root()
+    created: list[str] = []
+    for kind in _APPROVED_KINDS:
+        folder = base / kind
+        folder.mkdir(parents=True, exist_ok=True)
+        readme = folder / "LEIA-ME.txt"
+        if not readme.exists():
+            readme.write_text(
+                f"Pasta de midia aprovada ({kind}) do VF Studio.\n"
+                "Arquivos aqui sao usados localmente pelos provedores "
+                "vf-audio/vf-broll (source_mode).\n",
+                encoding="utf-8",
+            )
+            created.append(str(readme))
+    return {
+        "ok": True,
+        "approved_root": str(base),
+        "readmes_created": created,
+        "folders": [str(base / kind) for kind in _APPROVED_KINDS],
+    }
+
+
+def fetch_matte(
+    *,
+    force: bool = False,
+    http_get_fn: Callable[[str, Path], Any] | None = None,
+    url: str = MATTE_URL,
+) -> dict[str, Any]:
+    """Download the matte weights explicitly (atomic, validated)."""
+    dest = matte_cache_path()
+    expected_sha = os.environ.get(
+        "VF_U2NET_SHA256", ""
+    ).strip().lower()
+    if dest.is_file() and dest.stat().st_size > 1_000_000 and not force:
+        return {
+            "ok": True,
+            "status": "already_cached",
+            "path": str(dest),
+            "size_bytes": dest.stat().st_size,
+        }
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    temporary = dest.with_name(
+        f".{dest.name}.{uuid4().hex}.tmp"
+    )
+    getter = http_get_fn or _default_http_get
+    try:
+        getter(url, temporary)
+        size = temporary.stat().st_size if temporary.is_file() else 0
+        if size <= 1_000_000:
+            return {
+                "ok": False,
+                "status": "download_invalid",
+                "error_code": "matte_download_invalid",
+                "path": str(dest),
+                "size_bytes": size,
+            }
+        if expected_sha:
+            digest = hashlib.sha256(
+                temporary.read_bytes()
+            ).hexdigest()
+            if digest != expected_sha:
+                return {
+                    "ok": False,
+                    "status": "download_invalid",
+                    "error_code": "matte_sha256_mismatch",
+                    "path": str(dest),
+                    "size_bytes": size,
+                }
+        os.replace(temporary, dest)
+    except OSError as exc:
+        return {
+            "ok": False,
+            "status": "download_failed",
+            "error_code": "matte_download_failed",
+            "error": str(exc),
+            "path": str(dest),
+        }
+    finally:
+        temporary.unlink(missing_ok=True)
+    return {
+        "ok": True,
+        "status": "downloaded",
+        "path": str(dest),
+        "size_bytes": dest.stat().st_size,
+    }
+
+
+def assets_status(root: Path | None = None) -> dict[str, Any]:
+    """Report approved-media counts and matte cache state."""
+    base = Path(root).expanduser() if root else _approved_root()
+    counts: dict[str, int] = {}
+    for kind in _APPROVED_KINDS:
+        folder = base / kind
+        if folder.is_dir():
+            counts[kind] = sum(
+                1
+                for path in folder.rglob("*")
+                if path.is_file()
+                and not path.name.startswith(".")
+                and path.suffix.casefold() != ".txt"
+                and path.stat().st_size > 0
+            )
+        else:
+            counts[kind] = 0
+    matte = matte_cache_path()
+    return {
+        "ok": True,
+        "approved_root": str(base),
+        "approved_counts": counts,
+        "matte": {
+            "path": str(matte),
+            "cached": matte.is_file(),
+            "size_bytes": (
+                matte.stat().st_size if matte.is_file() else 0
+            ),
+        },
+    }
+
+
+def _default_open_dir(path: Path) -> None:
+    """Open a folder in the OS file manager (best-effort)."""
+    if sys.platform == "win32":
+        os.startfile(path)  # noqa: S606 - opt-in local folder open
+    elif sys.platform == "darwin":
+        subprocess.Popen(
+            ["open", str(path)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    else:
+        subprocess.Popen(
+            ["xdg-open", str(path)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+
+
+def main(
+    argv: list[str] | None = None,
+    *,
+    open_dir_fn: Callable[[Path], Any] | None = None,
+) -> int:
+    parser = argparse.ArgumentParser(prog="fetch_assets")
+    parser.add_argument(
+        "--init-approved",
+        action="store_true",
+        help="create ~/.vf-studio/approved/{sfx,music,broll}",
+    )
+    parser.add_argument(
+        "--fetch-matte",
+        action="store_true",
+        help="download u2net_human_seg.onnx explicitly",
+    )
+    parser.add_argument(
+        "--status",
+        action="store_true",
+        help="show approved counts and matte cache status",
+    )
+    parser.add_argument("--force", action="store_true")
+    parser.add_argument("--approved-root", default="")
+    parser.add_argument(
+        "--open-folder",
+        action="store_true",
+        help="open the approved-media folder in the file manager",
+    )
+    parser.add_argument(
+        "--no-open",
+        action="store_true",
+        help="never open the file manager",
+    )
+    args = parser.parse_args(argv)
+    root = (
+        Path(args.approved_root).expanduser()
+        if args.approved_root
+        else None
+    )
+    explicit = bool(
+        args.init_approved or args.fetch_matte or args.status
+    )
+    should_open = (
+        (not explicit or args.open_folder) and not args.no_open
+    )
+    if args.init_approved:
+        payload = init_approved(root)
+    elif args.fetch_matte:
+        payload = fetch_matte(force=bool(args.force))
+    elif args.status:
+        payload = assets_status(root)
+    else:
+        # No flags: create the three approved roots, show status.
+        init_payload = init_approved(root)
+        payload = assets_status(root)
+        payload["init"] = init_payload
+    print(json.dumps(payload, ensure_ascii=False, indent=2))
+    if should_open and payload.get("ok"):
+        target = (
+            Path(root).expanduser()
+            if root is not None
+            else _approved_root()
+        )
+        (open_dir_fn or _default_open_dir)(target)
+    return 0 if payload.get("ok") else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

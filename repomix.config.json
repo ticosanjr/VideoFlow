@@ -1,0 +1,57 @@
+{
+  "$schema": "https://repomix.com/schema/repomix-config.json",
+  "input": {
+    "maxFileSize": 1048576
+  },
+  "output": {
+    "filePath": "releases/repomix-videoflow-v0.3.0.md",
+    "style": "markdown",
+    "compress": true,
+    "headerText": "# VideoFlow Studio — repomix consolidado (sem Legado/)",
+    "instructionFilePath": ""
+  },
+  "ignore": {
+    "useDefaultPatterns": true,
+    "useGitignore": true,
+    "customPatterns": [
+      "Legado/**",
+      "TesteRapido/**",
+      "releases/**",
+      ".venv/**",
+      ".git/**",
+      "data/**",
+      "**/__pycache__/**",
+      "**/.pytest_cache/**",
+      "**/.ruff_cache/**",
+      "**/*.pyc",
+      "repomix-legado.md",
+      "PLANO_*.md",
+      "uv.lock",
+      ".env",
+      "**/.env",
+      "**/*.mp4",
+      "**/*.mkv",
+      "**/*.mov",
+      "**/*.webm",
+      "**/*.avi",
+      "**/*.m4v",
+      "**/*.wav",
+      "**/*.mp3",
+      "**/*.ogg",
+      "**/*.flac",
+      "**/*.m4a",
+      "**/*.aac",
+      "**/*.png",
+      "**/*.jpg",
+      "**/*.jpeg",
+      "**/*.webp",
+      "**/*.gif",
+      "**/*.bmp",
+      "**/*.ico",
+      "**/*.pdf"
+    ]
+  },
+  "security": {
+    "enableSecurityCheck": true
+  }
+}

@@ -1,0 +1,32 @@
+{
+  "name": "bernardes_ai",
+  "description": "Bernardes AI — tecnologia e manutenção com acabamento de canal",
+  "theme": "bernardes_ai",
+  "caption_preset": "editorial_gold",
+  "caption_mode": "smart",
+  "voice_polish": "broadcast",
+  "ducking_mode": "tight_adaptive",
+  "music_min_duration_sec": 60.0,
+  "broll_min_duration_sec": 2.5,
+  "broll_max_duration_sec": 5.5,
+  "speaker_x_hint": null,
+  "local_music_dir": "",
+  "local_sfx_dir": "",
+  "local_broll_dir": "",
+  "default_glossary": [
+    "IA",
+    "OpenAI",
+    "Anthropic",
+    "Claude",
+    "ChatGPT",
+    "Gemini",
+    "DeepSeek",
+    "n8n",
+    "MCP",
+    "GitHub",
+    "API",
+    "LLM"
+  ],
+  "caption_size": "media",
+  "caption_position": "bottom"
+}

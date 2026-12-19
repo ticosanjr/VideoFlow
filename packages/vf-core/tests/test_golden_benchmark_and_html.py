@@ -1,0 +1,472 @@
+"""Fase 5 tests: Golden Set evaluator and offline comparison HTML."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+from pydantic import ValidationError
+
+from vf_core import (
+    AudioEnvelope,
+    DecupComparisonReport,
+    DecupEngineMetrics,
+    GoldenReferenceSpec,
+    build_decup_comparison,
+    derive_baseline_golden,
+    evaluate_decup_against_golden,
+    golden_from_value,
+    normalize_words,
+    render_decup_comparison_html,
+)
+from vf_core.contracts import EditedSentence, EditedTranscript, EditedWord
+
+
+def _transcript(
+    words: list[str],
+    *,
+    edited_duration: float = 10.0,
+    source_end: float | None = None,
+    origin: str = "vf_cut",
+    source_video: str = "video.mp4",
+) -> EditedTranscript:
+    duration = max(0.1, float(edited_duration))
+    step = duration / max(1, len(words))
+    edited_words = [
+        EditedWord(
+            word=word,
+            edited_start_sec=round(index * step, 4),
+            edited_end_sec=round((index + 1) * step, 4),
+            source_start_sec=round(index * step, 4),
+            source_end_sec=round((index + 1) * step, 4),
+            clip_id="clip_0",
+        )
+        for index, word in enumerate(words)
+    ]
+    span_end = float(source_end if source_end is not None else duration)
+    sentence = EditedSentence(
+        id=0,
+        clip_id="clip_0",
+        edited_start_sec=0.0,
+        edited_end_sec=duration,
+        source_start_sec=0.0,
+        source_end_sec=max(duration, span_end),
+        text=" ".join(words),
+        words=edited_words,
+    )
+    return EditedTranscript(
+        origin=origin,  # type: ignore[arg-type]
+        source_video=source_video,
+        fps_num=30,
+        fps_den=1,
+        width=1920,
+        height=1080,
+        edited_duration_sec=duration,
+        sentences=[sentence],
+    )
+
+
+def _envelope(
+    values: list[float],
+    *,
+    noise_floor_db: float = -55.0,
+) -> AudioEnvelope:
+    return AudioEnvelope(
+        schema_version=1,
+        sample_rate=16000,
+        hop_ms=10,
+        noise_floor_db=noise_floor_db,
+        rms_db_10ms=list(values),
+    )
+
+
+def _golden(**overrides: Any) -> GoldenReferenceSpec:
+    payload: dict[str, Any] = {
+        "schema_version": 1,
+        "video_name": "video.mp4",
+        "expected_words": [
+            "um",
+            "dois",
+            "tres",
+            "quatro",
+            "cinco",
+            "seis",
+            "sete",
+            "oito",
+            "nove",
+            "dez",
+        ],
+        "retake_phrases": [],
+        "silence_threshold_db": -42.0,
+        "max_residual_silence_ms": 600,
+        "max_words_lost_conservative": 0,
+        "max_words_lost_aggressive": 2,
+    }
+    payload.update(overrides)
+    return GoldenReferenceSpec.model_validate(payload)
+
+
+def _winner_engines() -> dict[str, dict[str, Any]]:
+    words = ["um", "dois", "tres", "quatro", "cinco", "seis", "sete", "oito", "nove", "dez"]
+    cut_transcript = _transcript(words, edited_duration=10.0, source_end=10.0)
+    decup_transcript = _transcript(
+        words[:-1],
+        edited_duration=7.0,
+        source_end=7.0,
+        origin="vf_decup",
+    )
+    cut_envelope = _envelope([-60.0] * 70 + [-20.0] * 30)
+    decup_envelope = _envelope([-20.0] * 100)
+    return {
+        "vf_cut": {
+            "ok": True,
+            "engine": "vf_cut",
+            "edited_duration_sec": 10.0,
+            "source_duration_sec": 10.0,
+            "clip_count": 1,
+            "words_kept": 10,
+            "elapsed_sec": 1.2,
+            "kdenlive_valid": True,
+            "kdenlive_path": "cut/video_vf_cut_final.kdenlive",
+            "transcript": cut_transcript,
+            "envelope": cut_envelope,
+        },
+        "vf_decup": {
+            "ok": True,
+            "engine": "vf_decup",
+            "edited_duration_sec": 7.0,
+            "source_duration_sec": 10.0,
+            "clip_count": 1,
+            "words_kept": 9,
+            "elapsed_sec": 0.8,
+            "kdenlive_valid": True,
+            "kdenlive_path": "decup/video_vf_decup_final.kdenlive",
+            "transcript": decup_transcript,
+            "envelope": decup_envelope,
+        },
+    }
+
+
+def test_normalize_words_nfkd_lowercase_and_punctuation() -> None:
+    assert normalize_words("Olá, MUNDO! Ação — 2026.") == [
+        "ola",
+        "mundo",
+        "acao",
+        "2026",
+    ]
+    assert normalize_words(["Árvore", "café"]) == ["arvore", "cafe"]
+
+
+def test_evaluate_word_loss_recall_retakes_and_golden_bounds() -> None:
+    transcript = _transcript(["Olá", "mundo", "teste"], edited_duration=6.0)
+    golden = GoldenReferenceSpec(
+        video_name="video.mp4",
+        expected_words=["Olá", "mundo!", "teste", "final"],
+        retake_phrases=["teste"],
+        max_words_lost_conservative=0,
+        max_words_lost_aggressive=2,
+    )
+    metrics = evaluate_decup_against_golden(
+        transcript=transcript,
+        golden=golden,
+        envelope=_envelope([-20.0] * 50),
+        profile="aggressive",
+        engine="vf_decup",
+        source_duration_sec=10.0,
+        kdenlive_valid=True,
+        kdenlive_path="/tmp/out/video_vf_decup_final.kdenlive",
+    )
+    assert metrics.words_lost_count == 1
+    assert metrics.words_lost_samples == ["final"]
+    assert metrics.word_recall_pct == 75.0
+    assert metrics.retakes_remaining_count == 1
+    assert metrics.word_recall_pct == 75.0
+    assert metrics.edited_duration_sec == 6.0
+    assert metrics.removed_sec == 4.0
+    assert metrics.compression_pct == 40.0
+    assert metrics.words_kept == 3
+    assert metrics.clip_count == 1
+    assert metrics.kdenlive_valid is True
+    assert metrics.kdenlive_path.endswith("video_vf_decup_final.kdenlive")
+    assert metrics.passed is False  # retake still present
+
+    strict = evaluate_decup_against_golden(
+        transcript,
+        golden,
+        _envelope([-20.0] * 50),
+        profile="conservative",
+        engine="vf_cut",
+    )
+    assert strict.words_lost_count == 1
+    assert strict.word_recall_pct == 75.0
+    assert strict.passed is False
+
+
+def test_evaluate_exact_residual_silences_and_empty_envelope_warning() -> None:
+    transcript = _transcript(["a", "b"], edited_duration=2.0)
+    golden = GoldenReferenceSpec(
+        video_name="video.mp4",
+        expected_words=["a", "b"],
+        silence_threshold_db=-42.0,
+        max_residual_silence_ms=600,
+    )
+    envelope = _envelope(
+        [-60.0] * 70 + [-20.0] * 10 + [-60.0] * 50 + [-20.0] * 20
+    )
+    metrics = evaluate_decup_against_golden(
+        transcript,
+        envelope=envelope,
+        golden=golden,
+        profile="balanced",
+    )
+    assert metrics.residual_silences_gt_600ms == 1
+    assert metrics.max_residual_silence_ms == 700
+    assert metrics.warnings == []
+    assert metrics.passed is False
+
+    exact_sixty = _envelope([-60.0] * 60 + [-20.0] * 10)
+    exact_metrics = evaluate_decup_against_golden(
+        transcript,
+        golden=golden,
+        envelope=exact_sixty,
+        profile="balanced",
+    )
+    assert exact_metrics.residual_silences_gt_600ms == 1
+    assert exact_metrics.max_residual_silence_ms == 600
+
+    empty = evaluate_decup_against_golden(
+        transcript,
+        golden=golden,
+        envelope=_envelope([]),
+        profile="balanced",
+    )
+    assert empty.residual_silences_gt_600ms == 0
+    assert empty.max_residual_silence_ms == 0
+    assert "envelope_missing" in empty.warnings
+    missing = evaluate_decup_against_golden(
+        transcript,
+        golden=golden,
+        envelope=None,
+        profile="balanced",
+    )
+    assert missing.residual_silences_gt_600ms == 0
+    assert "envelope_missing" in missing.warnings
+
+
+def test_profile_changes_suggested_winner_between_conservative_and_aggressive() -> None:
+    engines = _winner_engines()
+    golden = _golden()
+    conservative = build_decup_comparison(
+        engines=engines,
+        golden=golden,
+        profile="conservative",
+        video_name="video.mp4",
+    )
+    aggressive = build_decup_comparison(
+        engines=engines,
+        golden=golden,
+        profile="aggressive",
+        video_name="video.mp4",
+    )
+    assert conservative.winner == "vf_cut"
+    assert aggressive.winner == "vf_decup"
+    assert conservative.golden_mode == "explicit_golden"
+    assert conservative.engines["vf_cut"].score_total > (
+        conservative.engines["vf_decup"].score_total
+    )
+    assert aggressive.engines["vf_decup"].score_total > (
+        aggressive.engines["vf_cut"].score_total
+    )
+    assert aggressive.engines["vf_decup"].passed is True
+    assert conservative.comparison["score_total"]["vf_cut"] > (
+        conservative.comparison["score_total"]["vf_decup"]
+    )
+    assert conservative.word_diff_total >= 1
+    diff_pairs = {
+        (entry["word"], entry["present_in"], entry["absent_in"])
+        for entry in conservative.word_diff
+    }
+    assert ("dez", "vf_cut", "vf_decup") in diff_pairs
+
+
+def test_derive_baseline_golden_and_auto_baseline_mode(tmp_path: Path) -> None:
+    cut_transcript = _transcript(["Olá", "mundo", "Olá"], edited_duration=3.0)
+    decup_transcript = _transcript(
+        ["mundo", "teste"],
+        edited_duration=2.0,
+        origin="vf_decup",
+    )
+    envelope = _envelope([-20.0] * 30, noise_floor_db=-55.0)
+    baseline = derive_baseline_golden(
+        [cut_transcript, decup_transcript],
+        video_name="video.mp4",
+        envelope=envelope,
+    )
+    assert baseline.video_name == "video.mp4"
+    assert baseline.expected_words == ["ola", "mundo", "teste"]
+    assert baseline.silence_threshold_db == -49.0
+
+    engines = {
+        "vf_cut": {
+            "ok": True,
+            "transcript": cut_transcript,
+            "envelope": envelope,
+            "edited_duration_sec": 3.0,
+            "kdenlive_valid": True,
+        },
+        "vf_decup": {
+            "ok": True,
+            "transcript": decup_transcript,
+            "envelope": envelope,
+            "edited_duration_sec": 2.0,
+            "kdenlive_valid": True,
+        },
+    }
+    report = build_decup_comparison(
+        engines=engines,
+        profile="balanced",
+        video_name="video.mp4",
+        source_duration_sec=3.0,
+    )
+    assert report.golden_mode == "auto_baseline"
+    assert report.golden is not None
+    assert set(report.golden.expected_words) == {"ola", "mundo", "teste"}
+    assert "auto_baseline" in render_decup_comparison_html(
+        report,
+        tmp_path / "auto.html",
+    ).read_text(encoding="utf-8")
+
+
+def test_render_html_escapes_dynamic_text_and_contains_required_sections(
+    tmp_path: Path,
+) -> None:
+    report = build_decup_comparison(
+        engines=_winner_engines(),
+        golden=_golden(),
+        profile="conservative",
+        video_name='<script>alert("x")</script>',
+    )
+    report = report.model_copy(
+        update={
+            "winner": "vf_cut",
+            "word_diff": [
+                {
+                    "word": "<img src=x onerror=alert(1)>",
+                    "present_in": "vf_cut",
+                    "absent_in": "vf_decup",
+                }
+            ],
+            "word_diff_total": 1,
+        }
+    )
+    html_path = render_decup_comparison_html(
+        report,
+        tmp_path / "decup_comparison.html",
+    )
+    content = html_path.read_text(encoding="utf-8")
+    assert html_path.is_file()
+    assert "<script>" not in content.lower()
+    assert "&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt;" in content
+    assert "&lt;img src=x onerror=alert(1)&gt;" in content
+    assert "vf-cut" in content
+    assert "vf-decup" in content
+    assert "explicit_golden" in content
+    assert "conservative" in content
+    assert "vf_cut_final.kdenlive" in content
+    assert "vf_decup_final.kdenlive" in content
+    assert 'href="cut/video_vf_cut_final.kdenlive"' in content
+    assert 'href="decup/video_vf_decup_final.kdenlive"' in content
+    assert "<svg" in content
+    assert "timeline-kept" in content
+    assert "comparison-table" in content
+    assert "diff-table" in content
+    assert "metric-pass" in content
+    assert "metric-fail" in content
+    assert "http://" not in content
+    assert "https://" not in content
+    assert "cdn" not in content.lower()
+
+    directory_target = render_decup_comparison_html(
+        report,
+        output_dir=tmp_path,
+        output_name="dir_report.html",
+    )
+    assert directory_target == (tmp_path / "dir_report.html").resolve()
+    assert directory_target.is_file()
+
+
+def test_failed_engine_still_renders_html_with_error_code(tmp_path: Path) -> None:
+    engines = _winner_engines()
+    engines["vf_decup"] = {
+        "ok": False,
+        "engine": "vf_decup",
+        "error_code": "decup_worker_failed",
+        "message": "worker crashed",
+        "kdenlive_valid": False,
+    }
+    report = build_decup_comparison(
+        engines=engines,
+        golden=_golden(),
+        profile="balanced",
+        video_name="video.mp4",
+    )
+    failed = report.engines["vf_decup"]
+    assert failed.ok is False
+    assert failed.error_code == "decup_worker_failed"
+    assert failed.passed is False
+    assert failed.score_total == 0.0
+    assert report.winner == "vf_cut"
+    html_path = render_decup_comparison_html(
+        report,
+        tmp_path / "failed.html",
+    )
+    content = html_path.read_text(encoding="utf-8")
+    assert "FAILED" in content
+    assert "decup_worker_failed" in content
+    assert "worker crashed" not in content or "decup_worker_failed" in content
+
+
+def test_golden_from_json_and_models_are_strict(tmp_path: Path) -> None:
+    golden_path = tmp_path / "golden_reference.json"
+    payload = _golden().model_dump(mode="json")
+    golden_path.write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    loaded = golden_from_value(golden_path)
+    assert loaded == _golden()
+    report = build_decup_comparison(
+        engines=_winner_engines(),
+        golden_json=golden_path,
+        profile="conservative",
+    )
+    assert report.golden_mode == "explicit_golden"
+    assert report.golden == _golden()
+
+    with pytest.raises(ValidationError):
+        GoldenReferenceSpec.model_validate(
+            {**payload, "extra_field": True}
+        )
+    with pytest.raises(ValidationError):
+        DecupEngineMetrics.model_validate(
+            {
+                "engine": "invalid",
+                "profile": "balanced",
+            }
+        )
+    metrics = DecupEngineMetrics(
+        engine="vf_cut",
+        profile="balanced",
+        kdenlive_valid=True,
+    )
+    report = DecupComparisonReport(
+        profile="balanced",
+        golden=loaded,
+        engines={"vf_cut": metrics},
+        winner="vf_cut",
+    )
+    assert report.golden_reference == loaded
+    assert report.vf_cut == metrics
+    assert report.winner_suggested == "vf_cut"

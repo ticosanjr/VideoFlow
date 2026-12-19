@@ -1,0 +1,82 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "vf_decup"
+version = "0.5.0"
+description = "Standalone AI rough-cut engine with MCP tools"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "av>=11,<19",
+    "fastmcp>=2.12,<3",
+    "faster-whisper>=1.1",
+    "numpy>=1.26",
+    "nvidia-cublas-cu12>=12.4,<12.9.3; sys_platform == 'win32'",
+    "nvidia-cudnn-cu12>=9.1; sys_platform == 'win32'",
+    "pydantic>=2.8",
+    "vf-core",
+]
+
+[project.optional-dependencies]
+cuda = [
+    "nvidia-cublas-cu12>=12.4,<12.9.3",
+    "nvidia-cudnn-cu12>=9.1",
+]
+crisper = [
+    "torch>=2.5",
+    "transformers>=4.48",
+]
+align = [
+    "torch>=2.5",
+    "torchaudio>=2.5",
+    "transformers>=4.48",
+]
+
+[project.scripts]
+vf_decup = "vf_decup.cli:main"
+vf_decup-mcp = "vf_decup.mcp_server:main"
+vf-decup = "vf_decup.cli:main"
+vf-decup-mcp = "vf_decup.mcp_server:main"
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3",
+    "ruff>=0.8",
+]
+
+[[tool.uv.index]]
+name = "pytorch-cu128"
+url = "https://download.pytorch.org/whl/cu128"
+explicit = true
+
+[tool.uv.sources]
+torch = { index = "pytorch-cu128" }
+torchaudio = { index = "pytorch-cu128" }
+vf-core = { workspace = true }
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/vf_decup"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"AGENTS.md" = "vf_decup/AGENTS.md"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+markers = [
+    "integration: tests that download models or run long FFmpeg jobs",
+    "real_media: golden smoke tests against real speech media and models",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["vf_decup"]

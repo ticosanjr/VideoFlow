@@ -1,0 +1,815 @@
+"""Word graph construction and deterministic Layer-1 error detection."""
+
+from __future__ import annotations
+
+import re
+import unicodedata
+from collections.abc import Sequence
+from difflib import SequenceMatcher
+
+import numpy as np
+
+from .acoustic import (
+    BIN_SAMPLES_48K,
+    estimate_hf_noise_floor_db,
+    estimate_noise_floor_db,
+    expand_word_acoustic_bounds,
+)
+from .models import (
+    PLAN_VERSION,
+    SAMPLE_RATE,
+    AtomicClip,
+    ClipFlag,
+    Word,
+    WordGraph,
+    WordNode,
+)
+
+TERMINAL_RE = re.compile(r'[.!?]["\')\]]*$')
+WORD_RE = re.compile(r"[a-z0-9]+")
+CREDIT_RE = re.compile(
+    r"legendas?\s+(?:por|pela|pelo|comunidade|adriana)|"
+    r"transcri[cç][aã]o\s+e\s+legendas?|"
+    r"amara\.org|inscreva[\s-]?se|"
+    r"obrigad[oa]\s+por\s+assistir|"
+    r"acesse\s+o\s+(?:link|nosso\s+site)|www\.",
+    re.IGNORECASE,
+)
+
+PAUSE_SPLIT_SAMPLES = int(0.350 * SAMPLE_RATE)
+MAX_CLIP_WORDS = 25
+HOTWORD_ECHO_MAX_SEC = 2.2
+HOTWORD_ECHO_RATIO = 0.75
+ISOLATION_GAP_SAMPLES = int(0.5 * SAMPLE_RATE)
+RETAKE_WINDOW_WORDS = 80
+RETAKE_WINDOW_SEC = 60.0
+SIMILAR_SENTENCE_RATIO = 0.72
+MIN_CONTENT_FUZZY_RATIO = 0.80
+AV_OFFSET_MAX_SEC = 0.5
+
+FILLER_TOKENS = frozenset(
+    {"ne", "gente", "ta", "entao", "tipo", "sabe", "cara", "ok", "okay"}
+)
+STUTTER_STOPLIST = frozenset(
+    {"muito", "bem", "mais", "ja", "devagar", "pouco", "nao", "sem", "nem", "nunca"}
+)
+CLICHE_TOKENS = frozenset(
+    {"tchau", "obrigado", "obrigada", "teste", "gravando", "valendo", "aham", "cof"}
+)
+STOPWORDS = frozenset(
+    {
+        "a",
+        "o",
+        "as",
+        "os",
+        "um",
+        "uma",
+        "de",
+        "do",
+        "da",
+        "dos",
+        "das",
+        "e",
+        "que",
+        "em",
+        "no",
+        "na",
+        "nos",
+        "nas",
+        "para",
+        "por",
+        "com",
+        "se",
+        "ao",
+        "aos",
+        "eu",
+        "voce",
+        "ele",
+        "ela",
+        "isso",
+        "esse",
+        "essa",
+        "este",
+        "esta",
+        "gente",
+        "acho",
+        "tem",
+        "ter",
+        "foi",
+        "sao",
+        "ser",
+        "mais",
+        "muito",
+        "nao",
+        "sim",
+        "mas",
+        "ou",
+        "como",
+        "quando",
+        "onde",
+        "porque",
+    }
+)
+PT_GRAMMAR_WORDS = frozenset(
+    {
+        "para",
+        "pra",
+        "numa",
+        "num",
+        "com",
+        "que",
+        "sobre",
+        "quando",
+        "porque",
+        "como",
+        "onde",
+        "pelo",
+        "pela",
+        "entre",
+        "mais",
+        "muito",
+        "esse",
+        "essa",
+        "isso",
+        "este",
+        "esta",
+        "aqui",
+        "voce",
+        "gente",
+        "entao",
+        "mas",
+        "nao",
+        "sim",
+        "seu",
+        "sua",
+        "nosso",
+        "nossa",
+    }
+)
+ORDINALS = frozenset(
+    {
+        "primeiro",
+        "primeira",
+        "segundo",
+        "segunda",
+        "terceiro",
+        "terceira",
+        "quarto",
+        "quarta",
+        "quinto",
+        "quinta",
+        "first",
+        "second",
+        "third",
+        "fourth",
+        "fifth",
+        "1st",
+        "2nd",
+        "3rd",
+        "4th",
+        "5th",
+    }
+)
+ENUMERATION_MARKERS = frozenset(
+    {"nao", "nunca", "sem", "outra", "outro", "nenhum", "nem"}
+)
+
+
+def _fold_ascii(text: str) -> str:
+    normalized = unicodedata.normalize("NFKD", str(text).casefold())
+    return "".join(
+        character
+        for character in normalized
+        if not unicodedata.combining(character)
+    )
+
+
+def _tokens(text: str) -> list[str]:
+    return WORD_RE.findall(_fold_ascii(text))
+
+
+def _word_token(word: WordNode) -> str:
+    tokens = _tokens(word.text)
+    if tokens:
+        return "".join(tokens)
+    return "".join(_tokens(word.norm_text))
+
+
+def _numbers_match(left: Sequence[str], right: Sequence[str]) -> bool:
+    return [token for token in left if token.isdigit()] == [
+        token for token in right if token.isdigit()
+    ]
+
+
+def _ordinals_match(left: Sequence[str], right: Sequence[str]) -> bool:
+    return {token for token in left if token in ORDINALS} == {
+        token for token in right if token in ORDINALS
+    }
+
+
+def _content_tokens(tokens: Sequence[str]) -> set[str]:
+    return {
+        token
+        for token in tokens
+        if token not in STOPWORDS and len(token) >= 2
+    }
+
+
+def _is_enumeration_pair(
+    left_tokens: Sequence[str],
+    right_tokens: Sequence[str],
+) -> bool:
+    prefix_len = 0
+    for left_token, right_token in zip(left_tokens, right_tokens, strict=False):
+        if left_token != right_token:
+            break
+        prefix_len += 1
+    if prefix_len < 2:
+        return False
+    if left_tokens[0] not in ENUMERATION_MARKERS:
+        return False
+    left_content = _content_tokens(left_tokens[prefix_len:])
+    right_content = _content_tokens(right_tokens[prefix_len:])
+    return bool(
+        left_content
+        and right_content
+        and left_content.isdisjoint(right_content)
+    )
+
+
+def _token_similar(left: str, right: str) -> bool:
+    if left == right:
+        return True
+    if len(left) < 3 or len(right) < 3:
+        return False
+    return SequenceMatcher(None, left, right).ratio() >= MIN_CONTENT_FUZZY_RATIO
+
+
+def _content_prefix_matches(
+    left: Sequence[str],
+    right: Sequence[str],
+) -> int:
+    left_content = [token for token in left if token not in STOPWORDS]
+    right_content = [token for token in right if token not in STOPWORDS]
+    matched = 0
+    for left_token, right_token in zip(left_content, right_content, strict=False):
+        if not _token_similar(left_token, right_token):
+            break
+        matched += 1
+    return matched
+
+
+def _prepare_words(
+    aligned_words: Sequence[WordNode],
+    *,
+    av_start_offset_sec: float,
+    media_samples: int,
+) -> list[WordNode]:
+    offset_sec = max(-AV_OFFSET_MAX_SEC, min(av_start_offset_sec, AV_OFFSET_MAX_SEC))
+    offset_samples = int(round(offset_sec * SAMPLE_RATE))
+    shifted: list[WordNode] = []
+    for word in aligned_words:
+        updates: dict[str, object] = {}
+        for field_name in (
+            "phonetic_start_sample",
+            "phonetic_end_sample",
+            "acoustic_start_sample",
+            "acoustic_end_sample",
+        ):
+            value = getattr(word, field_name) + offset_samples
+            updates[field_name] = max(0, min(int(value), max(0, media_samples)))
+        if int(updates["phonetic_end_sample"]) <= int(updates["phonetic_start_sample"]):
+            updates["phonetic_end_sample"] = int(updates["phonetic_start_sample"]) + 1
+        if int(updates["acoustic_end_sample"]) <= int(updates["acoustic_start_sample"]):
+            updates["acoustic_end_sample"] = int(updates["acoustic_start_sample"]) + 1
+        shifted.append(word.model_copy(update=updates))
+    return shifted
+
+
+def _speech_clip_groups(words: Sequence[WordNode]) -> list[list[int]]:
+    groups: list[list[int]] = []
+    current: list[int] = []
+    for index, word in enumerate(words):
+        if current:
+            previous = words[current[-1]]
+            gap = word.acoustic_start_sample - previous.acoustic_end_sample
+            if (
+                previous.is_sentence_end
+                or gap >= PAUSE_SPLIT_SAMPLES
+                or len(current) >= MAX_CLIP_WORDS
+            ):
+                groups.append(current)
+                current = []
+        current.append(index)
+    if current:
+        groups.append(current)
+    return groups
+
+
+def _peak_db(
+    start_sample: int,
+    end_sample: int,
+    rms_db_10ms: np.ndarray,
+) -> float:
+    if rms_db_10ms.size == 0:
+        return -20.0
+    start_bin = max(0, start_sample // BIN_SAMPLES_48K)
+    end_bin = min(
+        int(rms_db_10ms.size),
+        max(start_bin + 1, int(np.ceil(end_sample / BIN_SAMPLES_48K))),
+    )
+    if start_bin >= end_bin:
+        return -20.0
+    values = rms_db_10ms[start_bin:end_bin]
+    finite = values[np.isfinite(values)]
+    return float(np.max(finite)) if finite.size else -20.0
+
+
+def _add_word_flag(word: WordNode, flag: ClipFlag) -> None:
+    if flag not in word.flags:
+        word.flags = [*word.flags, flag]
+
+
+def _add_clip_flag(clip: AtomicClip, flag: ClipFlag) -> None:
+    if flag not in clip.flags:
+        clip.flags = [*clip.flags, flag]
+
+
+def _mark_hallucinations(
+    words: list[WordNode],
+    clips: list[AtomicClip],
+    *,
+    hotwords: str | None,
+    rms_db_10ms: np.ndarray,
+    noise_floor_db: float,
+) -> None:
+    words_by_clip: dict[int, list[int]] = {}
+    for index, word in enumerate(words):
+        words_by_clip.setdefault(word.clip_id, []).append(index)
+    speech_clips = [clip for clip in clips if clip.kind == "speech"]
+    edge_clip_ids = (
+        {speech_clips[0].clip_id, speech_clips[-1].clip_id}
+        if speech_clips
+        else set()
+    )
+
+    for clip in clips:
+        if clip.kind != "speech":
+            continue
+        word_indices = words_by_clip.get(clip.clip_id, [])
+        if not word_indices:
+            continue
+        clip_text = " ".join(words[index].text for index in word_indices)
+        if CREDIT_RE.search(_fold_ascii(clip_text)):
+            for index in word_indices:
+                _add_word_flag(words[index], "HALLUCINATION")
+
+    hotword_tokens = {
+        token for token in _tokens(hotwords or "") if token
+    }
+    if hotword_tokens:
+        for start in range(len(words)):
+            span_tokens: list[str] = []
+            for end in range(start, min(len(words), start + 8)):
+                span_tokens.extend(_tokens(words[end].text) or [_word_token(words[end])])
+                duration = (
+                    words[end].acoustic_end_sample
+                    - words[start].acoustic_start_sample
+                ) / SAMPLE_RATE
+                if duration > HOTWORD_ECHO_MAX_SEC:
+                    break
+                if len(span_tokens) < 2:
+                    continue
+                if any(token in PT_GRAMMAR_WORDS for token in span_tokens):
+                    continue
+                matched = sum(
+                    1 for token in span_tokens if token in hotword_tokens
+                )
+                if matched / len(span_tokens) >= HOTWORD_ECHO_RATIO:
+                    for index in range(start, end + 1):
+                        _add_word_flag(words[index], "HALLUCINATION")
+
+    for index, word in enumerate(words):
+        token = _word_token(word)
+        previous = words[index - 1] if index > 0 else None
+        following = words[index + 1] if index + 1 < len(words) else None
+        before_gap = (
+            word.acoustic_start_sample - previous.acoustic_end_sample
+            if previous is not None
+            else ISOLATION_GAP_SAMPLES
+        )
+        after_gap = (
+            following.acoustic_start_sample - word.acoustic_end_sample
+            if following is not None
+            else ISOLATION_GAP_SAMPLES
+        )
+        isolated_left = before_gap >= ISOLATION_GAP_SAMPLES
+        isolated_right = after_gap >= ISOLATION_GAP_SAMPLES
+        isolated_both = isolated_left and isolated_right
+        isolated_any = isolated_left or isolated_right
+        if token in CLICHE_TOKENS:
+            clip_word_count = len(words_by_clip.get(word.clip_id, []))
+            low_confidence = (
+                word.asr_prob is not None and word.asr_prob < 0.5
+            )
+            if clip_word_count <= 2 and (
+                isolated_both
+                or word.clip_id in edge_clip_ids
+                or low_confidence
+            ):
+                _add_word_flag(word, "HALLUCINATION")
+            continue
+        if word.align_score < 0.15:
+            start_bin = max(0, word.acoustic_start_sample // BIN_SAMPLES_48K)
+            end_bin = min(
+                int(rms_db_10ms.size),
+                max(start_bin + 1, int(np.ceil(word.acoustic_end_sample / BIN_SAMPLES_48K))),
+            )
+            peak = -80.0
+            if start_bin < end_bin:
+                segment = rms_db_10ms[start_bin:end_bin]
+                finite = segment[np.isfinite(segment)]
+                if finite.size:
+                    peak = float(np.max(finite))
+            if isolated_any and peak <= noise_floor_db + 6.0:
+                _add_word_flag(word, "HALLUCINATION")
+
+
+def _mark_stutters(words: list[WordNode]) -> None:
+    for left, right in zip(words, words[1:], strict=False):
+        left_token = _word_token(left)
+        right_token = _word_token(right)
+        if not left_token or left_token != right_token:
+            continue
+        if left_token in STUTTER_STOPLIST:
+            continue
+        _add_word_flag(left, "INTERNAL_STUTTER")
+        _add_word_flag(right, "INTERNAL_STUTTER")
+
+
+def _mark_retakes(
+    words: list[WordNode],
+    clips: list[AtomicClip],
+) -> None:
+    if len(words) < 2:
+        return
+    tokens = [_word_token(word) for word in words]
+    clip_by_id = {clip.clip_id: clip for clip in clips}
+    next_group = 0
+    for clip in clips:
+        if clip.retake_group is not None:
+            next_group = max(next_group, clip.retake_group + 1)
+    max_time = RETAKE_WINDOW_SEC * SAMPLE_RATE
+    marked_pairs: set[tuple[int, int]] = set()
+
+    def mark_retake(left_indices: Sequence[int], right_indices: Sequence[int]) -> None:
+        nonlocal next_group
+        all_indices = [*left_indices, *right_indices]
+        same_clip = len({words[index].clip_id for index in all_indices}) == 1
+        for index in all_indices:
+            _add_word_flag(words[index], "RETAKE_CANDIDATE")
+            if same_clip:
+                _add_word_flag(words[index], "INTERNAL_RESTART")
+        involved_clips: list[AtomicClip] = []
+        for index in all_indices:
+            clip = clip_by_id.get(words[index].clip_id)
+            if clip is not None and clip not in involved_clips:
+                involved_clips.append(clip)
+        group = next(
+            (
+                clip.retake_group
+                for clip in involved_clips
+                if clip.retake_group is not None
+            ),
+            None,
+        )
+        if group is None:
+            group = next_group
+            next_group += 1
+        for clip in involved_clips:
+            clip.retake_group = group
+            _add_clip_flag(clip, "RETAKE_CANDIDATE")
+            if same_clip:
+                _add_clip_flag(clip, "INTERNAL_RESTART")
+
+    for right_start in range(1, len(words)):
+        lookback = max(0, right_start - RETAKE_WINDOW_WORDS)
+        for left_start in range(lookback, right_start):
+            pair_key = (left_start, right_start)
+            if pair_key in marked_pairs:
+                continue
+            if (
+                words[right_start].acoustic_start_sample
+                - words[left_start].acoustic_start_sample
+                > max_time
+            ):
+                continue
+            max_prefix = min(
+                len(words) - right_start,
+                right_start - left_start,
+                8,
+            )
+            exact_prefix = 0
+            for offset in range(max_prefix):
+                if not tokens[left_start + offset]:
+                    break
+                if tokens[left_start + offset] != tokens[right_start + offset]:
+                    break
+                exact_prefix += 1
+            left_seq = tokens[left_start : left_start + max_prefix]
+            right_seq = tokens[right_start : right_start + max_prefix]
+            content_matches = _content_prefix_matches(left_seq, right_seq)
+            prefix_span = max(exact_prefix, 2)
+            left_ext = tokens[
+                left_start : min(
+                    right_start,
+                    left_start + prefix_span + 4,
+                )
+            ]
+            right_ext = tokens[
+                right_start : min(
+                    len(words),
+                    right_start + prefix_span + 4,
+                )
+            ]
+            if _is_enumeration_pair(left_ext, right_ext):
+                continue
+            if exact_prefix >= 3:
+                prefix_tokens = tokens[
+                    left_start : left_start + exact_prefix
+                ]
+                if not any(
+                    token and token not in STOPWORDS
+                    for token in prefix_tokens
+                ):
+                    continue
+            elif content_matches < 2:
+                continue
+            left_compare = tokens[left_start : left_start + prefix_span]
+            right_compare = tokens[right_start : right_start + prefix_span]
+            if not _numbers_match(left_compare, right_compare):
+                continue
+            if not _ordinals_match(left_compare, right_compare):
+                continue
+            length = max(prefix_span, 2)
+            if right_start + length > len(words):
+                length = len(words) - right_start
+            if length < 2:
+                continue
+            left_indices = list(range(left_start, min(len(words), left_start + length)))
+            right_indices = list(range(right_start, min(len(words), right_start + length)))
+            if not left_indices or not right_indices:
+                continue
+            marked_pairs.add(pair_key)
+            mark_retake(left_indices, right_indices)
+            break
+
+    speech_clips = [clip for clip in clips if clip.kind == "speech"]
+    for left_index, left in enumerate(speech_clips):
+        left_tokens = _tokens(left.text)
+        if len(left_tokens) < 2:
+            continue
+        for right in speech_clips[left_index + 1 :]:
+            if right.start_sample - left.start_sample > max_time:
+                break
+            right_tokens = _tokens(right.text)
+            if len(right_tokens) < 2:
+                continue
+            if not _numbers_match(left_tokens, right_tokens):
+                continue
+            if not _ordinals_match(left_tokens, right_tokens):
+                continue
+            if _is_enumeration_pair(left_tokens, right_tokens):
+                continue
+            ratio = SequenceMatcher(
+                None,
+                " ".join(left_tokens),
+                " ".join(right_tokens),
+                autojunk=False,
+            ).ratio()
+            if ratio < SIMILAR_SENTENCE_RATIO:
+                continue
+            left_word_ids = [
+                index for index, word in enumerate(words)
+                if word.clip_id == left.clip_id
+            ]
+            right_word_ids = [
+                index for index, word in enumerate(words)
+                if word.clip_id == right.clip_id
+            ]
+            if not left_word_ids or not right_word_ids:
+                continue
+            mark_retake(left_word_ids, right_word_ids)
+            last_word = words[left_word_ids[-1]]
+            if "ABORTED" not in left.flags and not last_word.is_sentence_end:
+                _add_clip_flag(left, "ABORTED")
+            break
+
+    for index, clip in enumerate(speech_clips):
+        if "ABORTED" in clip.flags or index + 1 >= len(speech_clips):
+            continue
+        text_tokens = _tokens(clip.text)
+        if not text_tokens or len(text_tokens) > 5:
+            continue
+        if clip.text.rstrip().endswith(("...", "…")):
+            _add_clip_flag(clip, "ABORTED")
+            continue
+        next_clip = speech_clips[index + 1]
+        next_tokens = _tokens(next_clip.text)
+        common = len((set(text_tokens) & set(next_tokens)) - STOPWORDS)
+        if common >= 2:
+            clip_words = [
+                word for word in words if word.clip_id == clip.clip_id
+            ]
+            if not clip_words or not clip_words[-1].is_sentence_end:
+                _add_clip_flag(clip, "ABORTED")
+
+
+def _mark_fillers_and_aggregate(
+    words: list[WordNode],
+    clips: list[AtomicClip],
+) -> None:
+    words_by_clip: dict[int, list[int]] = {}
+    for index, word in enumerate(words):
+        words_by_clip.setdefault(word.clip_id, []).append(index)
+    for clip in clips:
+        if clip.kind != "speech":
+            continue
+        indices = words_by_clip.get(clip.clip_id, [])
+        clip_tokens = [
+            token
+            for index in indices
+            for token in (_tokens(words[index].text) or [_word_token(words[index])])
+        ]
+        if clip_tokens and all(token in FILLER_TOKENS for token in clip_tokens):
+            _add_clip_flag(clip, "FILLER")
+        for index in indices:
+            for flag in words[index].flags:
+                _add_clip_flag(clip, flag)
+
+
+def build_word_graph(
+    aligned_words: Sequence[WordNode],
+    non_speech_spans: Sequence[tuple[int, int, float]],
+    rms_db_10ms: np.ndarray,
+    hf_rms_db_10ms: np.ndarray,
+    *,
+    vad_probs_10ms: np.ndarray | None = None,
+    media_samples: int,
+    hotwords: str | None = None,
+    av_start_offset_sec: float = 0.0,
+) -> WordGraph:
+    """Build a WordGraph with acoustic expansion, clips and Layer-1 flags."""
+    rms = np.asarray(rms_db_10ms, dtype=np.float64)
+    hf_rms = np.asarray(hf_rms_db_10ms, dtype=np.float64)
+    noise_floor_db = estimate_noise_floor_db(rms)
+    hf_noise_floor_db = estimate_hf_noise_floor_db(hf_rms)
+
+    prepared = _prepare_words(
+        aligned_words,
+        av_start_offset_sec=av_start_offset_sec,
+        media_samples=media_samples,
+    )
+    expanded = expand_word_acoustic_bounds(
+        prepared,
+        rms,
+        hf_rms,
+        vad_probs_10ms=vad_probs_10ms,
+        noise_floor_db=noise_floor_db,
+        hf_noise_floor_db=hf_noise_floor_db,
+        media_samples=media_samples,
+    )
+    words: list[WordNode] = []
+    for index, word in enumerate(expanded):
+        sentence_end = bool(TERMINAL_RE.search(word.text.strip()))
+        words.append(
+            word.model_copy(
+                update={
+                    "word_id": index,
+                    "is_sentence_end": sentence_end,
+                }
+            )
+        )
+
+    offset_sec = max(-AV_OFFSET_MAX_SEC, min(av_start_offset_sec, AV_OFFSET_MAX_SEC))
+    offset_samples = int(round(offset_sec * SAMPLE_RATE))
+    shifted_spans: list[tuple[int, int, float]] = []
+    for span_start, span_end, peak in non_speech_spans:
+        start = max(0, min(int(span_start) + offset_samples, max(0, media_samples)))
+        end = max(start, min(int(span_end) + offset_samples, max(0, media_samples)))
+        if end > start:
+            shifted_spans.append((start, end, float(peak)))
+    shifted_spans.sort(key=lambda item: item[0])
+
+    groups = _speech_clip_groups(words)
+    items: list[dict[str, object]] = []
+    for group in groups:
+        group_words = [words[index] for index in group]
+        start_sample = min(word.acoustic_start_sample for word in group_words)
+        end_sample = max(word.acoustic_end_sample for word in group_words)
+        start_sample = max(0, min(start_sample, max(0, media_samples - 1)))
+        end_sample = max(start_sample + 1, min(end_sample, max(1, media_samples)))
+        items.append(
+            {
+                "kind": "speech",
+                "start": start_sample,
+                "end": end_sample,
+                "group": group,
+                "peak": _peak_db(start_sample, end_sample, rms),
+            }
+        )
+    for start_sample, end_sample, peak in shifted_spans:
+        items.append(
+            {
+                "kind": "non_speech_audio",
+                "start": start_sample,
+                "end": end_sample,
+                "group": [],
+                "peak": peak,
+            }
+        )
+    items.sort(key=lambda item: (int(item["start"]), 0 if item["kind"] == "speech" else 1))
+
+    clips: list[AtomicClip] = []
+    clip_id_for_word: dict[int, int] = {}
+    index_in_clip_for_word: dict[int, int] = {}
+    for clip_id, item in enumerate(items):
+        kind = str(item["kind"])
+        start_sample = int(item["start"])
+        end_sample = int(item["end"])
+        peak = float(item.get("peak", -20.0))
+        if kind == "non_speech_audio":
+            clips.append(
+                AtomicClip(
+                    clip_id=clip_id,
+                    kind="non_speech_audio",
+                    start_sample=start_sample,
+                    end_sample=end_sample,
+                    peak_db=peak,
+                    text="",
+                    flags=["NON_SPEECH_AUDIO"],
+                )
+            )
+            continue
+        group_indices = list(item["group"])  # type: ignore[arg-type]
+        clip_words: list[Word] = []
+        texts: list[str] = []
+        for position, word_index in enumerate(group_indices):
+            word = words[word_index]
+            clip_id_for_word[word_index] = clip_id
+            index_in_clip_for_word[word_index] = position
+            texts.append(word.text)
+            clip_words.append(
+                Word(
+                    index=position,
+                    text=word.text,
+                    start_sample=word.acoustic_start_sample,
+                    end_sample=word.acoustic_end_sample,
+                    probability=word.asr_prob,
+                    low_confidence=(
+                        word.asr_prob is not None and word.asr_prob < 0.5
+                    ),
+                )
+            )
+        clips.append(
+            AtomicClip(
+                clip_id=clip_id,
+                kind="speech",
+                start_sample=start_sample,
+                end_sample=end_sample,
+                peak_db=peak,
+                text=" ".join(texts).strip(),
+                words=clip_words,
+            )
+        )
+
+    for index, word in enumerate(words):
+        clip_id = clip_id_for_word.get(index, 0)
+        words[index] = word.model_copy(
+            update={
+                "word_id": index,
+                "clip_id": clip_id,
+                "index_in_clip": index_in_clip_for_word.get(index, 0),
+            }
+        )
+
+    _mark_hallucinations(
+        words,
+        clips,
+        hotwords=hotwords,
+        rms_db_10ms=rms,
+        noise_floor_db=noise_floor_db,
+    )
+    _mark_stutters(words)
+    _mark_retakes(words, clips)
+    _mark_fillers_and_aggregate(words, clips)
+
+    return WordGraph(
+        version=PLAN_VERSION,
+        sample_rate=SAMPLE_RATE,
+        duration_samples=max(0, int(media_samples)),
+        noise_floor_db=round(float(noise_floor_db), 3),
+        hf_noise_floor_db=round(float(hf_noise_floor_db), 3),
+        words=words,
+        clips=clips,
+    )

@@ -1,0 +1,1118 @@
+"""OpenCV multi-stage speaker tracking and smoothed cover-crop keyframes."""
+
+from __future__ import annotations
+
+import os
+import statistics
+import subprocess
+import tempfile
+import time
+from collections.abc import Sequence
+from functools import lru_cache
+from pathlib import Path
+from typing import Any
+
+import cv2
+import numpy as np
+from vf_core.ffmpeg import (
+    CoreMediaError,
+    find_ffmpeg,
+    probe_media,
+)
+from vf_core.progress import TaskProgress, compute_task_timeout
+
+from .models import FaceTrackPoint
+
+DEADZONE_FRAC = 0.09
+EMA_ALPHA = 0.25
+MAX_KEYFRAMES = 25
+TRACKING_FACE = "haar_face"
+TRACKING_CORNER = "corner_facecam"
+TRACKING_UPPERBODY = "haar_upperbody"
+TRACKING_MOTION = "motion_centroid"
+TRACKING_MANUAL = "manual_hint"
+TRACKING_SKIN = "skin_region"
+TRACKING_CENTERED = "centered_fallback"
+
+_CASCADE_FILES = {
+    "alt2": "haarcascade_frontalface_alt2.xml",
+    "default": "haarcascade_frontalface_default.xml",
+    "profile": "haarcascade_profileface.xml",
+    "upperbody": "haarcascade_upperbody.xml",
+}
+
+
+@lru_cache(maxsize=8)
+def _load_cascade_cached(filename: str, classifier: Any) -> Any:
+    try:
+        cascade = classifier(os.path.join(cv2.data.haarcascades, filename))
+    except Exception:  # noqa: BLE001 - missing XML caches as None
+        return None
+    try:
+        if cascade.empty():
+            return None
+    except Exception:  # noqa: BLE001 - fakes without empty()
+        return None
+    return cascade
+
+
+def _load_cascade(filename: str) -> Any | None:
+    """Cached Haar cascade (one instance per file/classifier)."""
+    return _load_cascade_cached(filename, cv2.CascadeClassifier)
+
+
+_load_cascade.cache_clear = _load_cascade_cached.cache_clear  # type: ignore[attr-defined]
+
+
+def _load_detector() -> tuple[Any, str] | None:
+    cascade = _load_cascade("haarcascade_frontalface_default.xml")
+    if cascade is None:
+        return None
+    try:
+        ffmpeg = find_ffmpeg()
+    except CoreMediaError:
+        return None
+    return cascade, ffmpeg
+
+
+def _load_detectors() -> tuple[dict[str, Any], str] | None:
+    try:
+        ffmpeg = find_ffmpeg()
+    except CoreMediaError:
+        return None
+    detectors = {stage: _load_cascade(filename) for stage, filename in _CASCADE_FILES.items()}
+    return detectors, ffmpeg
+
+
+def _validate_hint(speaker_x_hint: float | None) -> float | None:
+    if speaker_x_hint is None:
+        return None
+    hint = float(speaker_x_hint)
+    if not 0.0 <= hint <= 1.0:
+        raise ValueError("invalid_speaker_x_hint")
+    return hint
+
+
+def _hint_points(
+    *,
+    source_start_sec: float,
+    source_end_sec: float,
+    edited_start_sec: float,
+    sample_fps: float,
+    hint: float,
+) -> list[FaceTrackPoint]:
+    duration = max(0.0, source_end_sec - source_start_sec)
+    count = max(1, int(round(duration * sample_fps)))
+    return [
+        FaceTrackPoint(
+            time_sec=edited_start_sec + index / sample_fps,
+            cx=hint,
+            cy=0.5,
+            detected=True,
+        )
+        for index in range(count)
+    ]
+
+
+def _largest_rect(faces: Any) -> tuple[int, int, int, int] | None:
+    if faces is None or len(faces) == 0:
+        return None
+    x, y, rect_w, rect_h = max(
+        faces,
+        key=lambda rect: int(rect[2]) * int(rect[3]),
+    )
+    return int(x), int(y), int(rect_w), int(rect_h)
+
+
+def _detect_largest(cascade: Any, gray: Any) -> tuple[int, int, int, int] | None:
+    if cascade is None:
+        return None
+    faces = cascade.detectMultiScale(
+        gray,
+        scaleFactor=1.1,
+        minNeighbors=4,
+        minSize=(40, 40),
+    )
+    return _largest_rect(faces)
+
+
+def _is_corner_position(
+    cx: float,
+    cy: float,
+    bw: float,
+) -> bool:
+    """True when a small face (bw < 0.22) sits in a frame corner."""
+    if bw <= 0 or bw >= 0.22:
+        return False
+    horizontal = cx < 0.36 or cx > 0.64
+    vertical = cy < 0.42 or cy > 0.58
+    return horizontal and vertical
+
+
+def _detect_corner_facecam(
+    gray: Any,
+    detectors: dict[str, Any],
+) -> tuple[float, float, float, float] | None:
+    """Detect a small facecam in a frame corner (PIP overlay).
+
+    Inspects 36% x 42% corner quadrants (upscaled 1.5x) in the order
+    top_right, bottom_right, top_left, bottom_left and returns the
+    face center plus normalized ``(bw, bh)``, or ``None``.
+    """
+    height, width = gray.shape[:2]
+    if width <= 0 or height <= 0:
+        return None
+    quad_w = max(1, int(round(width * 0.36)))
+    quad_h = max(1, int(round(height * 0.42)))
+    corners = [
+        (width - quad_w, 0),
+        (width - quad_w, height - quad_h),
+        (0, 0),
+        (0, height - quad_h),
+    ]
+    clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+    for origin_x, origin_y in corners:
+        crop = gray[
+            origin_y : origin_y + quad_h,
+            origin_x : origin_x + quad_w,
+        ]
+        if crop.size == 0:
+            continue
+        enhanced = clahe.apply(crop)
+        upscaled = cv2.resize(
+            enhanced,
+            None,
+            fx=1.5,
+            fy=1.5,
+            interpolation=cv2.INTER_CUBIC,
+        )
+        for stage_name in ("alt2", "default"):
+            rect = _detect_largest(detectors.get(stage_name), upscaled)
+            if rect is None:
+                continue
+            rect_x, rect_y, rect_w, rect_h = rect
+            center_x = origin_x + (rect_x + rect_w / 2.0) / 1.5
+            center_y = origin_y + (rect_y + rect_h / 2.0) / 1.5
+            return (
+                min(1.0, max(0.0, center_x / width)),
+                min(1.0, max(0.0, center_y / height)),
+                min(1.0, (rect_w / 1.5) / width),
+                min(1.0, (rect_h / 1.5) / height),
+            )
+    return None
+
+
+def _motion_centroid(
+    previous_gray: Any,
+    gray: Any,
+) -> tuple[float, float] | None:
+    """Centroid of inter-frame motion in the upper 65% band."""
+    height, width = gray.shape[:2]
+    if width <= 0 or height <= 0:
+        return None
+    region_h = max(1, int(height * 0.65))
+    diff = cv2.absdiff(gray[:region_h], previous_gray[:region_h])
+    _threshold, mask = cv2.threshold(diff, 25, 255, cv2.THRESH_BINARY)
+    changed = cv2.countNonZero(mask)
+    minimum = max(50, int(region_h * width * 0.0005))
+    if changed < minimum:
+        return None
+    moments = cv2.moments(mask)
+    total = float(moments.get("m00", 0.0) or 0.0)
+    if total <= 0:
+        return None
+    cx = float(moments["m10"]) / total / width
+    cy = float(moments["m01"]) / total / height
+    return min(0.80, max(0.20, cx)), min(1.0, max(0.0, cy))
+
+
+def _detect_skin_region(image: Any) -> tuple[float, float] | None:
+    """Largest skin-tone cluster centroid in the upper 70% band.
+
+    YCrCb skin range (Cr 133-173, Cb 77-127); requires the largest
+    blob to cover at least 1% of the searched region.
+    """
+    height, width = image.shape[:2]
+    if width <= 0 or height <= 0:
+        return None
+    region_h = max(1, int(height * 0.7))
+    region = image[:region_h]
+    converted = cv2.cvtColor(region, cv2.COLOR_BGR2YCrCb)
+    mask = cv2.inRange(converted, (0, 133, 77), (255, 173, 127))
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel, iterations=2)
+    contours, _hier = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if not contours:
+        return None
+    largest = max(contours, key=cv2.contourArea)
+    if cv2.contourArea(largest) < 0.01 * region_h * width:
+        return None
+    moments = cv2.moments(largest)
+    total = float(moments.get("m00", 0.0) or 0.0)
+    if total <= 0:
+        return None
+    cx = float(moments["m10"]) / total / width
+    cy = float(moments["m01"]) / total / height
+    return (
+        min(1.0, max(0.0, cx)),
+        min(1.0, max(0.0, cy)),
+    )
+
+
+def _extract_frames_fallback(
+    source: Path,
+    ffmpeg: str,
+    *,
+    source_start_sec: float,
+    sample_fps: float,
+    expected_frames: int,
+) -> list[tuple[int, Any]]:
+    """Extract a whole segment of raw BGR frames in one spawn."""
+    frames: list[tuple[int, Any]] = []
+    try:
+        probe = probe_media(source)
+    except CoreMediaError:
+        return frames
+    orig_w, orig_h = int(probe.width), int(probe.height)
+    if orig_w <= 0 or orig_h <= 0 or sample_fps <= 0:
+        return frames
+    if expected_frames < 1:
+        expected_frames = 1
+    scaled_w = 960
+    scaled_h = max(2, int(round(orig_h * scaled_w / orig_w / 2)) * 2)
+    frame_bytes = scaled_w * scaled_h * 3
+    duration_sec = expected_frames / float(sample_fps)
+    command = [
+        ffmpeg,
+        "-nostdin",
+        "-y",
+        "-ss",
+        f"{max(0.0, source_start_sec):.6f}",
+        "-t",
+        f"{duration_sec:.6f}",
+        "-i",
+        str(source),
+        "-vf",
+        f"fps={sample_fps},scale=960:-2",
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "bgr24",
+        "-",
+    ]
+    try:
+        completed = subprocess.run(
+            command,
+            capture_output=True,
+            timeout=600,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return frames
+    if completed.returncode != 0:
+        return frames
+    raw = completed.stdout or b""
+    count = min(expected_frames, len(raw) // frame_bytes)
+    for index in range(count):
+        chunk = raw[index * frame_bytes : (index + 1) * frame_bytes]
+        image = np.frombuffer(chunk, dtype=np.uint8).reshape(scaled_h, scaled_w, 3).copy()
+        frames.append((index, image))
+    return frames
+
+
+def _read_frames_cv2(
+    source: Path,
+    source_start_sec: float,
+    source_end_sec: float,
+    sample_fps: float,
+    *,
+    deadline: float | None = None,
+) -> list[tuple[int, Any]]:
+    """Sample frames in RAM via one ``cv2.VideoCapture`` (no PNGs on disk).
+
+    Seeks to ``source_start_sec`` and advances sequentially to each
+    sampled frame (``>= 3`` frames wanted by the caller), resized to
+    960 px wide like the historical extraction did. Returns ``[]``
+    when the capture cannot open
+    or read, so the caller falls back to the raw-pipe extractor.
+    """
+    frames: list[tuple[int, Any]] = []
+    if sample_fps <= 0:
+        return frames
+    duration_sec = max(0.0, float(source_end_sec) - float(source_start_sec))
+    expected = max(1, int(round(duration_sec * float(sample_fps))))
+    capture = cv2.VideoCapture(str(source))
+    try:
+        if not capture.isOpened():
+            return frames
+        fps = float(capture.get(cv2.CAP_PROP_FPS) or 0.0)
+        if fps <= 0:
+            fps = float(sample_fps)
+        start_frame = max(0, int(round(float(source_start_sec) * fps)))
+        capture.set(cv2.CAP_PROP_POS_FRAMES, float(start_frame))
+        positioned = int(capture.get(cv2.CAP_PROP_POS_FRAMES) or 0)
+        current = positioned if positioned >= 0 else start_frame
+        for index in range(expected):
+            if deadline is not None and time.monotonic() > deadline:
+                break
+            target = start_frame + int(round(index * fps / float(sample_fps)))
+            while current < target:
+                ok, _discard = capture.read()
+                if not ok:
+                    return frames
+                current += 1
+            ok, frame = capture.read()
+            if not ok or frame is None:
+                break
+            current += 1
+            height, width = frame.shape[:2]
+            if width != 960:
+                scaled_h = max(1, int(round(height * 960 / width)))
+                frame = cv2.resize(
+                    frame,
+                    (960, scaled_h),
+                    interpolation=cv2.INTER_AREA,
+                )
+            frames.append((index, frame.copy()))
+        return frames
+    except Exception:  # noqa: BLE001 - caller falls back to ffmpeg pipe
+        return frames
+    finally:
+        capture.release()
+
+
+def _segment_reason(method: str, stats: dict[str, Any]) -> str:
+    if int(stats.get("frames_decoded") or 0) <= 0:
+        return "no_frames_decoded"
+    if float(stats.get("mean_luma") or 0.0) < 12.0:
+        return "dark_frame"
+    if method == TRACKING_SKIN:
+        return "skin_region_fallback"
+    if method == TRACKING_CENTERED:
+        return "no_detection_centered"
+    return "detected"
+
+
+def _track_points_in_range(
+    source: Path,
+    detectors: dict[str, Any],
+    ffmpeg: str,
+    *,
+    source_start_sec: float,
+    source_end_sec: float,
+    sample_fps: float,
+    edited_start_sec: float,
+    timeout_sec: float | None,
+    progress_dir: Path | None,
+) -> tuple[list[FaceTrackPoint], dict[str, int], dict[str, Any]]:
+    points: list[FaceTrackPoint] = []
+    counts = {
+        TRACKING_FACE: 0,
+        TRACKING_CORNER: 0,
+        TRACKING_UPPERBODY: 0,
+        TRACKING_MOTION: 0,
+        TRACKING_SKIN: 0,
+    }
+    stats: dict[str, Any] = {
+        "frames_decoded": 0,
+        "mean_luma": 0.0,
+        "fallback_used": False,
+    }
+    range_duration = max(
+        0.0,
+        float(source_end_sec) - float(source_start_sec),
+    )
+    if range_duration > 0:
+        # At least 3 sampled frames per segment (20/50/80% alike):
+        # short segments get a denser effective sampling rate.
+        sample_fps = max(
+            float(sample_fps),
+            min(10.0, 3.0 / range_duration),
+        )
+    budget = (
+        float(timeout_sec)
+        if timeout_sec is not None
+        else compute_task_timeout(
+            range_duration,
+            base_sec=60.0,
+            per_unit_sec=10.0,
+            max_sec=900.0,
+        )
+    )
+    deadline = time.monotonic() + budget
+    expected_frames = max(1, int(round(range_duration * sample_fps)))
+    with tempfile.TemporaryDirectory(prefix="vf_shorts_faces_") as raw:
+        progress = TaskProgress(
+            progress_dir if progress_dir is not None else Path(raw),
+            "face_tracking",
+            expected_frames,
+        )
+        progress.update(0, "face_tracking_start")
+        clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+        # Frames are decoded straight into RAM via VideoCapture; the
+        # temporary directory only hosts the progress heartbeat when
+        # no progress_dir was given (no frame PNGs are written).
+        frames = _read_frames_cv2(
+            source,
+            source_start_sec,
+            source_end_sec,
+            sample_fps,
+            deadline=deadline,
+        )
+        if not frames:
+            stats["fallback_used"] = True
+            frames = _extract_frames_fallback(
+                source,
+                ffmpeg,
+                source_start_sec=source_start_sec,
+                sample_fps=sample_fps,
+                expected_frames=expected_frames,
+            )
+        previous_gray: Any = None
+        luma_total = 0.0
+        for index, image in frames:
+            if time.monotonic() > deadline:
+                raise TimeoutError("face_tracking_timeout")
+            progress.update(index, f"frame {index + 1}")
+            height, width = image.shape[:2]
+            if width <= 0 or height <= 0:
+                previous_gray = None
+                continue
+            stats["frames_decoded"] += 1
+            raw_gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+            luma_total += float(raw_gray.mean())
+            gray = clahe.apply(raw_gray)
+            rect = _detect_largest(detectors.get("alt2"), gray)
+            stage = TRACKING_FACE
+            if rect is None:
+                rect = _detect_largest(detectors.get("default"), gray)
+            if rect is None and detectors.get("profile") is not None:
+                rect = _detect_largest(
+                    detectors.get("profile"),
+                    cv2.flip(gray, 1),
+                )
+                if rect is not None:
+                    rect_x, rect_y, rect_w, rect_h = rect
+                    rect = (
+                        width - rect_x - rect_w,
+                        rect_y,
+                        rect_w,
+                        rect_h,
+                    )
+            corner_center: tuple[float, float, float, float] | None = None
+            if rect is None:
+                corner_center = _detect_corner_facecam(gray, detectors)
+                if corner_center is not None:
+                    stage = TRACKING_CORNER
+            if rect is None and corner_center is None:
+                rect = _detect_largest(detectors.get("upperbody"), gray)
+                stage = TRACKING_UPPERBODY
+            point: FaceTrackPoint | None = None
+            if corner_center is not None:
+                point = FaceTrackPoint(
+                    time_sec=edited_start_sec + index / sample_fps,
+                    cx=corner_center[0],
+                    cy=corner_center[1],
+                    bw=corner_center[2],
+                    bh=corner_center[3],
+                    in_corner=True,
+                    detected=True,
+                )
+                counts[TRACKING_CORNER] += 1
+            elif rect is not None:
+                rect_x, rect_y, rect_w, rect_h = rect
+                point_cx = min(1.0, max(0.0, (rect_x + rect_w / 2.0) / width))
+                point_cy = min(1.0, max(0.0, (rect_y + rect_h / 2.0) / height))
+                point_bw = min(1.0, rect_w / width)
+                if point_bw < 0.04 and not _is_corner_position(point_cx, point_cy, point_bw):
+                    # Tiny false positive: skip rect/point and let
+                    # motion/skin fallbacks below take over.
+                    point = None
+                else:
+                    point = FaceTrackPoint(
+                        time_sec=edited_start_sec + index / sample_fps,
+                        cx=point_cx,
+                        cy=point_cy,
+                        bw=point_bw,
+                        bh=min(1.0, rect_h / height),
+                        in_corner=_is_corner_position(point_cx, point_cy, point_bw),
+                        detected=True,
+                    )
+                    counts[stage] += 1
+            elif previous_gray is not None:
+                centroid = _motion_centroid(previous_gray, gray)
+                if centroid is not None:
+                    motion_cx, motion_cy = centroid
+                    point = FaceTrackPoint(
+                        time_sec=edited_start_sec + index / sample_fps,
+                        cx=motion_cx,
+                        cy=motion_cy,
+                        detected=True,
+                    )
+                    counts[TRACKING_MOTION] += 1
+            if point is None:
+                skin_center = _detect_skin_region(image)
+                if skin_center is not None:
+                    point = FaceTrackPoint(
+                        time_sec=edited_start_sec + index / sample_fps,
+                        cx=skin_center[0],
+                        cy=skin_center[1],
+                        detected=True,
+                    )
+                    counts[TRACKING_SKIN] += 1
+            previous_gray = gray
+            if point is not None:
+                points.append(point)
+        progress.done("face_tracking_done")
+    if stats["frames_decoded"]:
+        stats["mean_luma"] = round(luma_total / int(stats["frames_decoded"]), 6)
+    return points, counts, stats
+
+
+def _method_from_counts(counts: dict[str, int]) -> str:
+    if counts.get(TRACKING_FACE, 0) > 0:
+        return TRACKING_FACE
+    if counts.get(TRACKING_CORNER, 0) > 0:
+        return TRACKING_CORNER
+    if counts.get(TRACKING_UPPERBODY, 0) > 0:
+        return TRACKING_UPPERBODY
+    if counts.get(TRACKING_MOTION, 0) > 0:
+        return TRACKING_MOTION
+    if counts.get(TRACKING_SKIN, 0) > 0:
+        return TRACKING_SKIN
+    return TRACKING_CENTERED
+
+
+def _detect_points_in_range(
+    source: Path,
+    cascade: Any,
+    ffmpeg: str,
+    *,
+    source_start_sec: float,
+    source_end_sec: float,
+    sample_fps: float,
+    edited_start_sec: float,
+) -> list[FaceTrackPoint]:
+    points, _counts, _stats = _track_points_in_range(
+        source,
+        {"default": cascade},
+        ffmpeg,
+        source_start_sec=source_start_sec,
+        source_end_sec=source_end_sec,
+        sample_fps=sample_fps,
+        edited_start_sec=edited_start_sec,
+        timeout_sec=None,
+        progress_dir=None,
+    )
+    return points
+
+
+def track_speaker(
+    video_path: Path,
+    start_sec: float,
+    end_sec: float,
+    *,
+    sample_fps: float = 2.0,
+    speaker_x_hint: float | None = None,
+    timeout_sec: float | None = None,
+    progress_dir: Path | None = None,
+) -> tuple[list[FaceTrackPoint], str]:
+    """Track the speaker over ``[start, end)``; return points + method."""
+    hint = _validate_hint(speaker_x_hint)
+    if end_sec <= start_sec or sample_fps <= 0:
+        return [], TRACKING_CENTERED
+    if hint is not None:
+        return (
+            _hint_points(
+                source_start_sec=float(start_sec),
+                source_end_sec=float(end_sec),
+                edited_start_sec=float(start_sec),
+                sample_fps=float(sample_fps),
+                hint=hint,
+            ),
+            TRACKING_MANUAL,
+        )
+    source = Path(video_path).expanduser()
+    if not source.is_file():
+        return [], TRACKING_CENTERED
+    loaded = _load_detectors()
+    if loaded is None:
+        return [], TRACKING_CENTERED
+    detectors, ffmpeg = loaded
+    points, counts, _stats = _track_points_in_range(
+        source,
+        detectors,
+        ffmpeg,
+        source_start_sec=float(start_sec),
+        source_end_sec=float(end_sec),
+        sample_fps=float(sample_fps),
+        edited_start_sec=float(start_sec),
+        timeout_sec=timeout_sec,
+        progress_dir=progress_dir,
+    )
+    return points, _method_from_counts(counts)
+
+
+def track_speaker_centers(
+    video_path: Path,
+    start_sec: float,
+    end_sec: float,
+    *,
+    sample_fps: float = 2.0,
+    speaker_x_hint: float | None = None,
+) -> list[FaceTrackPoint]:
+    """Detect the largest speaker anchor per sampled frame (2 fps)."""
+    points, _method = track_speaker(
+        video_path,
+        start_sec,
+        end_sec,
+        sample_fps=sample_fps,
+        speaker_x_hint=speaker_x_hint,
+    )
+    return points
+
+
+def _segment_values(
+    segment: Any,
+) -> tuple[float, float, float | None, float] | None:
+    if isinstance(segment, dict):
+        getter = segment.get
+    else:
+        getter = lambda key: getattr(segment, key, None)  # noqa: E731
+    try:
+        start = float(getter("source_start_sec"))
+        end = float(getter("source_end_sec"))
+        raw_edited = getter("edited_start_sec")
+        edited = float(raw_edited) if raw_edited is not None else None
+        raw_duration = getter("duration_sec")
+        duration = float(raw_duration) if raw_duration is not None else end - start
+    except (TypeError, ValueError):
+        return None
+    if end <= start or duration <= 0:
+        return None
+    return start, end, edited, duration
+
+
+def track_speaker_from_segments_detailed(
+    video_path: Path,
+    source_segments: Sequence[Any],
+    *,
+    sample_fps: float = 2.0,
+    speaker_x_hint: float | None = None,
+    timeout_sec: float | None = None,
+    progress_dir: Path | None = None,
+) -> tuple[list[FaceTrackPoint], str, list[dict[str, Any]]]:
+    """Per-segment tracking with a ``segment_tracking`` breakdown.
+
+    Segment order of preference is haar_face -> corner_facecam ->
+    haar_upperbody -> motion_centroid -> centered_fallback, applied
+    independently per BaseTimeline segment so framing can change
+    between full-screen and PIP sources within one Short.
+    """
+    hint = _validate_hint(speaker_x_hint)
+    if sample_fps <= 0:
+        return [], TRACKING_CENTERED, []
+    segments = [
+        values for segment in source_segments if (values := _segment_values(segment)) is not None
+    ]
+    if hint is not None:
+        hint_points: list[FaceTrackPoint] = []
+        segment_tracking: list[dict[str, Any]] = []
+        edited_cursor = 0.0
+        for seg_index, (
+            seg_start,
+            seg_end,
+            seg_edited,
+            seg_duration,
+        ) in enumerate(segments):
+            edited_start = edited_cursor if seg_edited is None else seg_edited
+            seg_points = _hint_points(
+                source_start_sec=seg_start,
+                source_end_sec=seg_end,
+                edited_start_sec=edited_start,
+                sample_fps=float(sample_fps),
+                hint=hint,
+            )
+            hint_points.extend(seg_points)
+            segment_tracking.append(
+                {
+                    "segment_index": seg_index,
+                    "start_sec": round(float(edited_start), 6),
+                    "end_sec": round(float(edited_start + seg_duration), 6),
+                    "tracking_method": TRACKING_MANUAL,
+                    "frames_decoded": len(seg_points),
+                    "mean_luma": 0.0,
+                    "reason": "manual_hint",
+                    "fallback_used": False,
+                    "suggested_speaker_x_hint": hint,
+                    "points": len(seg_points),
+                    "cx_median": hint,
+                }
+            )
+            edited_cursor = edited_start + seg_duration
+        hint_points.sort(key=lambda point: point.time_sec)
+        return hint_points, TRACKING_MANUAL, segment_tracking
+    source = Path(video_path).expanduser()
+    if not source.is_file() or not segments:
+        return [], TRACKING_CENTERED, []
+    loaded = _load_detectors()
+    if loaded is None:
+        return [], TRACKING_CENTERED, []
+    detectors, ffmpeg = loaded
+    points: list[FaceTrackPoint] = []
+    total_counts = {
+        TRACKING_FACE: 0,
+        TRACKING_CORNER: 0,
+        TRACKING_UPPERBODY: 0,
+        TRACKING_MOTION: 0,
+        TRACKING_SKIN: 0,
+    }
+    segment_tracking = []
+    edited_cursor = 0.0
+    for seg_index, (
+        seg_start,
+        seg_end,
+        seg_edited,
+        seg_duration,
+    ) in enumerate(segments):
+        edited_start = edited_cursor if seg_edited is None else seg_edited
+        seg_points, seg_counts, seg_stats = _track_points_in_range(
+            source,
+            detectors,
+            ffmpeg,
+            source_start_sec=seg_start,
+            source_end_sec=seg_end,
+            sample_fps=float(sample_fps),
+            edited_start_sec=edited_start,
+            timeout_sec=timeout_sec,
+            progress_dir=progress_dir,
+        )
+        points.extend(seg_points)
+        for key in total_counts:
+            total_counts[key] += seg_counts.get(key, 0)
+        seg_method = _method_from_counts(seg_counts)
+        segment_tracking.append(
+            {
+                "segment_index": seg_index,
+                "start_sec": round(float(edited_start), 6),
+                "end_sec": round(float(edited_start + seg_duration), 6),
+                "tracking_method": seg_method,
+                "frames_decoded": int(seg_stats.get("frames_decoded") or 0),
+                "mean_luma": float(seg_stats.get("mean_luma") or 0.0),
+                "reason": _segment_reason(seg_method, seg_stats),
+                "fallback_used": seg_method == TRACKING_CENTERED,
+                "suggested_speaker_x_hint": (
+                    round(
+                        float(statistics.median(p.cx for p in seg_points)),
+                        3,
+                    )
+                    if seg_points
+                    else 0.5
+                ),
+                "cx_median": (
+                    round(
+                        float(statistics.median(p.cx for p in seg_points)),
+                        6,
+                    )
+                    if seg_points
+                    else None
+                ),
+                "points": len(seg_points),
+            }
+        )
+        edited_cursor = edited_start + seg_duration
+    # Fallback segments inherit the Short-wide robust face median
+    # instead of jumping to the 0.5 center.
+    face_points = [point for point in points if point.detected and point.bw > 0]
+    if face_points:
+        global_cx = float(statistics.median(point.cx for point in face_points))
+        global_cy = float(statistics.median(point.cy for point in face_points))
+        for entry in segment_tracking:
+            if entry.get("tracking_method") != TRACKING_CENTERED:
+                continue
+            entry["suggested_speaker_x_hint"] = round(global_cx, 3)
+            seg_start_t = float(entry.get("start_sec") or 0.0)
+            seg_end_t = float(entry.get("end_sec") or 0.0)
+            replaced = False
+            for point_index, point in enumerate(points):
+                if seg_start_t <= point.time_sec < seg_end_t:
+                    points[point_index] = point.model_copy(
+                        update={"cx": global_cx, "cy": global_cy}
+                    )
+                    replaced = True
+            _ = replaced
+    points.sort(key=lambda point: point.time_sec)
+    return points, _method_from_counts(total_counts), segment_tracking
+
+
+def track_speaker_from_segments(
+    video_path: Path,
+    source_segments: Sequence[Any],
+    *,
+    sample_fps: float = 2.0,
+    speaker_x_hint: float | None = None,
+    timeout_sec: float | None = None,
+    progress_dir: Path | None = None,
+) -> tuple[list[FaceTrackPoint], str]:
+    """Track speakers over real source segments, in edited (Short) time.
+
+    Each segment (as returned by
+    ``vf_core.envelope.map_edited_window_to_source``) is sampled at its
+    *source* interval and points are remapped to
+    ``[edited_start, edited_start + duration]``, so mode ``2b`` cuts
+    stay frame-synchronized with the sliced Short timeline.
+    Returns ``(points, tracking_method)``.
+    """
+    points, method, _tracking = track_speaker_from_segments_detailed(
+        video_path,
+        source_segments,
+        sample_fps=sample_fps,
+        speaker_x_hint=speaker_x_hint,
+        timeout_sec=timeout_sec,
+        progress_dir=progress_dir,
+    )
+    return points, method
+
+
+def track_speaker_centers_from_segments(
+    video_path: Path,
+    source_segments: Sequence[Any],
+    *,
+    sample_fps: float = 2.0,
+    speaker_x_hint: float | None = None,
+) -> list[FaceTrackPoint]:
+    """Track faces over real source segments, in edited (Short) time."""
+    points, _method = track_speaker_from_segments(
+        video_path,
+        source_segments,
+        sample_fps=sample_fps,
+        speaker_x_hint=speaker_x_hint,
+    )
+    return points
+
+
+def compute_safe_face_crop(
+    source_width: int,
+    source_height: int,
+    target_width: int,
+    target_height: int,
+    *,
+    cx: float,
+    cy: float,
+    bw: float,
+    bh: float,
+    tight_head: bool = False,
+) -> tuple[int, int, int, int]:
+    """Crop ``(w, h, x, y)`` keeping 100% of the face box inside.
+
+    The crop has the target aspect and at least ``1.8x`` the face
+    width (``2.4x`` with ``tight_head``) of head/shoulder margin;
+    the window is shifted (never shrunk below the face) so the
+    whole face bbox stays strictly inside, even at frame edges.
+    Unknown sizes (bw/bh == 0) fall back to a 20% x 25% estimate.
+    """
+    if source_width <= 0 or source_height <= 0:
+        raise ValueError("invalid_source_size")
+    if target_width <= 0 or target_height <= 0:
+        raise ValueError("invalid_target_size")
+    aspect = target_width / target_height
+    center_x = min(1.0, max(0.0, float(cx)))
+    center_y = min(1.0, max(0.0, float(cy)))
+    if bw > 0:
+        face_w = float(bw) * source_width
+    else:
+        face_w = 0.20 * source_width
+    if bh > 0:
+        face_h = float(bh) * source_height
+    elif bw > 0:
+        face_h = face_w
+    else:
+        face_h = 0.25 * source_height
+    factor = 2.4 if tight_head else 1.8
+    needed_w = max(face_w * factor, face_h * factor * aspect)
+    crop_w = min(float(source_width), needed_w)
+    crop_h = crop_w / aspect
+    if crop_h > source_height:
+        crop_h = float(source_height)
+        crop_w = crop_h * aspect
+    crop_w_i = max(1, int(round(crop_w)))
+    crop_h_i = max(1, int(round(crop_h)))
+    if crop_w_i > source_width:
+        crop_w_i = int(source_width)
+        crop_h_i = max(1, int(round(crop_w_i / aspect)))
+    if crop_h_i > source_height:
+        crop_h_i = int(source_height)
+        crop_w_i = max(1, int(round(crop_h_i * aspect)))
+    face_left = center_x * source_width - face_w / 2.0
+    face_right = face_left + face_w
+    face_top = center_y * source_height - face_h / 2.0
+    face_bottom = face_top + face_h
+
+    def _place(
+        ideal: float,
+        low_contain: float,
+        high_contain: float,
+        limit: int,
+        size: int,
+    ) -> int:
+        max_pos = max(0, int(limit) - int(size))
+        low = max(0.0, low_contain)
+        high = min(float(max_pos), high_contain)
+        if low <= high:
+            return int(round(min(high, max(low, ideal))))
+        return int(round(min(float(max_pos), max(0.0, ideal))))
+
+    crop_x = _place(
+        center_x * source_width - crop_w_i / 2.0,
+        face_right - crop_w_i,
+        face_left,
+        int(source_width),
+        crop_w_i,
+    )
+    crop_y = _place(
+        center_y * source_height - crop_h_i / 2.0,
+        face_bottom - crop_h_i,
+        face_top,
+        int(source_height),
+        crop_h_i,
+    )
+    crop_x = min(crop_x, max(0, int(source_width) - crop_w_i))
+    crop_y = min(crop_y, max(0, int(source_height) - crop_h_i))
+    return crop_w_i, crop_h_i, crop_x, crop_y
+
+
+def _cover_rect(
+    anchor_cx: float,
+    anchor_cy: float,
+    *,
+    source_width: int,
+    source_height: int,
+    target_width: int,
+    target_height: int,
+    bw: float = 0.0,
+    bh: float = 0.0,
+) -> dict[str, Any]:
+    scale = max(
+        target_width / source_width,
+        target_height / source_height,
+    )
+    rect_w = int(round(source_width * scale))
+    rect_h = int(round(source_height * scale))
+    desired_x = int(round(target_width / 2.0 - anchor_cx * rect_w))
+    desired_y = int(round(target_height / 2.0 - anchor_cy * rect_h))
+    x = max(target_width - rect_w, min(0, desired_x))
+    y = max(target_height - rect_h, min(0, desired_y))
+    if bw > 0:
+        face_left = (anchor_cx - bw / 2.0) * rect_w
+        face_right = (anchor_cx + bw / 2.0) * rect_w
+        low = max(target_width - rect_w, -face_left)
+        high = min(0, target_width - face_right)
+        if low <= high:
+            x = min(high, max(low, desired_x))
+    if bh > 0:
+        face_top = (anchor_cy - bh / 2.0) * rect_h
+        face_bottom = (anchor_cy + bh / 2.0) * rect_h
+        low = max(target_height - rect_h, -face_top)
+        high = min(0, target_height - face_bottom)
+        if low <= high:
+            y = min(high, max(low, desired_y))
+    return {
+        "x": int(x),
+        "y": int(y),
+        "width": int(rect_w),
+        "height": int(rect_h),
+        "opacity": 1.0,
+        "rotation": 0.0,
+    }
+
+
+def build_smoothed_crop_keyframes(
+    points: Sequence[FaceTrackPoint],
+    *,
+    duration_sec: float,
+    fps_num: int,
+    fps_den: int,
+    source_width: int,
+    source_height: int,
+    target_width: int,
+    target_height: int,
+    max_keyframes: int = MAX_KEYFRAMES,
+) -> list[dict[str, Any]]:
+    """Smooth face centers (deadzone + EMA) into cover qtblend rects."""
+    if fps_num <= 0 or fps_den <= 0:
+        raise ValueError("invalid_fps")
+    if source_width <= 0 or source_height <= 0:
+        raise ValueError("invalid_source_size")
+    if target_width <= 0 or target_height <= 0:
+        raise ValueError("invalid_target_size")
+    if duration_sec <= 0:
+        return []
+    duration_frames = max(
+        1,
+        int(round(duration_sec * fps_num / fps_den)),
+    )
+    cap = max(1, int(max_keyframes))
+
+    def centered() -> dict[str, Any]:
+        return _cover_rect(
+            0.5,
+            0.5,
+            source_width=source_width,
+            source_height=source_height,
+            target_width=target_width,
+            target_height=target_height,
+        )
+
+    if not points:
+        rect = centered()
+        return [{"frame_offset": 0, **rect}]
+
+    anchor_cx = float(points[0].cx)
+    anchor_cy = float(points[0].cy)
+    smoothed: list[tuple[float, dict[str, Any]]] = []
+    for point in points:
+        if abs(float(point.cx) - anchor_cx) >= DEADZONE_FRAC:
+            anchor_cx += EMA_ALPHA * (float(point.cx) - anchor_cx)
+        if abs(float(point.cy) - anchor_cy) >= DEADZONE_FRAC:
+            anchor_cy += EMA_ALPHA * (float(point.cy) - anchor_cy)
+        smoothed.append(
+            (
+                float(point.time_sec),
+                _cover_rect(
+                    anchor_cx,
+                    anchor_cy,
+                    source_width=source_width,
+                    source_height=source_height,
+                    target_width=target_width,
+                    target_height=target_height,
+                    bw=float(point.bw),
+                    bh=float(point.bh),
+                ),
+            )
+        )
+    if len(smoothed) > cap:
+        indices = {
+            int(round(index * (len(smoothed) - 1) / (cap - 1))) if cap > 1 else 0
+            for index in range(cap)
+        }
+        smoothed = [smoothed[index] for index in sorted(indices)]
+
+    keyframes: list[dict[str, Any]] = []
+    for moment, rect in smoothed:
+        frame_offset = min(
+            duration_frames - 1,
+            max(0, int(round(moment * fps_num / fps_den))),
+        )
+        entry = {"frame_offset": frame_offset, **rect}
+        if keyframes and keyframes[-1]["frame_offset"] == frame_offset:
+            keyframes[-1] = entry
+        else:
+            keyframes.append(entry)
+    if keyframes and int(keyframes[0]["frame_offset"]) > 0:
+        first = dict(keyframes[0])
+        first["frame_offset"] = 0
+        keyframes.insert(0, first)
+    if not keyframes:
+        rect = centered()
+        return [{"frame_offset": 0, **rect}]
+    return keyframes

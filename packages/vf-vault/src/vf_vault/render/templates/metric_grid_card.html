@@ -1,0 +1,170 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<title>Metric Grid Card</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { width: 100%; height: 100%; overflow: hidden; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    display: grid; place-items: center;
+    background: radial-gradient(1200px 800px at 30% 20%, #24344d 0%, #0b1220 60%, #05080f 100%);
+  }
+  body.alpha { background: transparent; }
+  #stage { display: grid; place-items: center; width: 100%; height: 100%; }
+  #card {
+    width: min(1180px, 92vw);
+    max-height: 92vh;
+    padding: 42px 50px;
+    border-radius: 24px;
+    background: #101826;
+    color: #eef2f7;
+    box-shadow: 0 30px 80px rgba(0,0,0,0.55), 0 4px 18px rgba(0,0,0,0.35);
+    transform-origin: center center;
+    will-change: transform, opacity;
+    overflow: hidden;
+  }
+  .metrics-title { font-size: clamp(28px, 3.4vw, 46px); font-weight: 800; line-height: 1.14; }
+  .metrics-subtitle { margin-top: 8px; font-size: clamp(17px, 1.9vw, 24px); color: #a8b3c2; }
+  .metrics-grid {
+    margin-top: 28px; display: grid; gap: 18px;
+  }
+  .metrics-grid.cols-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .metrics-grid.cols-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .metric-item {
+    padding: 22px 24px;
+    border-radius: 16px;
+    background: rgba(255,255,255,0.055);
+    border: 1px solid rgba(255,255,255,0.10);
+    transform-origin: center center;
+    will-change: transform, opacity;
+  }
+  .metric-item.highlighted {
+    border-color: var(--accent, #1d9bf0);
+    background: rgba(29,155,240,0.12);
+  }
+  .metric-label {
+    font-size: 16px; font-weight: 800; letter-spacing: 0.14em;
+    text-transform: uppercase; color: #8b98a5;
+    overflow-wrap: anywhere;
+  }
+  .metric-value {
+    margin-top: 10px;
+    font-size: clamp(30px, 4vw, 54px); line-height: 1.05; font-weight: 800;
+    color: var(--accent, #1d9bf0); overflow-wrap: anywhere;
+  }
+  .metric-detail {
+    margin-top: 8px; font-size: clamp(15px, 1.65vw, 20px); line-height: 1.35;
+    color: #a8b3c2; overflow-wrap: anywhere;
+  }
+  .metrics-source { margin-top: 24px; font-size: 17px; color: #8b98a5; }
+  @media (max-aspect-ratio: 1/1) {
+    #card { width: 92vw; padding: 28px 26px; }
+    .metrics-grid { margin-top: 18px; gap: 12px; }
+    .metrics-grid.cols-3 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .metric-item { padding: 16px 16px; }
+    .metrics-source { margin-top: 16px; }
+  }
+  @media (max-height: 500px) {
+    #card { padding: 22px 32px; }
+    .metrics-grid { margin-top: 14px; gap: 10px; }
+    .metric-item { padding: 12px 16px; }
+    .metric-value { margin-top: 4px; }
+    .metrics-source { margin-top: 12px; }
+  }
+</style>
+</head>
+<body>
+<div id="stage"></div>
+<script src="_common.js"></script>
+<script>
+(function () {
+  "use strict";
+  var state = null;
+  var cardEl = null;
+  var styleObj = null;
+  var itemEls = [];
+  var Common = window.__BrollCommon;
+  var el = Common.el;
+  var clamp01 = Common.clamp01;
+  var waitForImages = Common.waitForImages;
+
+  window.__initTemplate = async function (payload) {
+    state = payload || {};
+    itemEls = [];
+    styleObj = (state.style && typeof state.style === "object") ? state.style : null;
+    var alphaOn = state.alpha === true || (styleObj && styleObj.alpha === true);
+    document.body.className = alphaOn ? "alpha" : "";
+
+    var stage = document.getElementById("stage");
+    stage.replaceChildren();
+    if (styleObj && styleObj.wallpaper && !alphaOn) {
+      Common.applyWallpaper(stage, styleObj.wallpaper);
+    }
+    cardEl = el("div", null);
+    cardEl.id = "card";
+
+    cardEl.appendChild(el("h1", "metrics-title", typeof state.title === "string" ? state.title : ""));
+    if (typeof state.subtitle === "string" && state.subtitle) {
+      cardEl.appendChild(el("p", "metrics-subtitle", state.subtitle));
+    }
+
+    var columns = state.columns === 3 ? 3 : 2;
+    var grid = el("div", "metrics-grid cols-" + columns);
+    var items = Array.isArray(state.items) ? state.items : [];
+    items.forEach(function (item) {
+      var node = el("div", "metric-item" + (item && item.highlighted === true ? " highlighted" : ""));
+      node.appendChild(el(
+        "div",
+        "metric-label",
+        item && typeof item.label === "string" ? item.label : ""
+      ));
+      node.appendChild(el(
+        "div",
+        "metric-value",
+        item && item.value != null ? String(item.value) : ""
+      ));
+      if (item && typeof item.detail === "string" && item.detail) {
+        node.appendChild(el("div", "metric-detail", item.detail));
+      }
+      grid.appendChild(node);
+      itemEls.push(node);
+    });
+    cardEl.appendChild(grid);
+
+    if (typeof state.source_label === "string" && state.source_label) {
+      cardEl.appendChild(el("div", "metrics-source", state.source_label));
+    }
+
+    stage.appendChild(cardEl);
+    if (styleObj) { Common.applyCardStyle(cardEl, styleObj, state); }
+    if (document.fonts && document.fonts.ready) { await document.fonts.ready; }
+    await waitForImages(cardEl);
+    window.__renderFrame(0, 2);
+    return true;
+  };
+
+  window.__renderFrame = function (frameIndex, totalFrames) {
+    if (!cardEl) { return true; }
+    var t = clamp01(Number(frameIndex) / Math.max(1, Number(totalFrames) - 1));
+    var stagger = state.stagger_reveal !== false;
+    var count = Math.max(1, itemEls.length);
+    itemEls.forEach(function (node, index) {
+      if (!stagger) {
+        node.style.opacity = "1";
+        node.style.transform = "";
+        return;
+      }
+      var startAt = 0.12 + (index * 0.55) / count;
+      var p = clamp01((t - startAt) / 0.18);
+      var eased = Common.applyEasing("ease_out_cubic", p);
+      node.style.opacity = String(p);
+      node.style.transform = "translateY(" + ((1 - eased) * 24).toFixed(2) + "px)";
+    });
+    return Common.applyCardMotionV2(cardEl, null, styleObj, frameIndex, totalFrames);
+  };
+})();
+</script>
+</body>
+</html>

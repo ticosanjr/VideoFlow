@@ -1,0 +1,186 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<title>Tweet Card</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { width: 100%; height: 100%; overflow: hidden; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    display: grid; place-items: center;
+    background: radial-gradient(1200px 800px at 30% 20%, #2b3a4a 0%, #0b1220 60%, #05080f 100%);
+  }
+  body.alpha { background: transparent; }
+  body.light { background: radial-gradient(1200px 800px at 30% 20%, #dfe9f5 0%, #aebfd4 100%); }
+  body.light.alpha { background: transparent; }
+  #stage { display: grid; place-items: center; width: 100%; height: 100%; }
+  #card {
+    width: min(920px, 88vw);
+    max-height: 92vh;
+    padding: 44px 48px;
+    border-radius: 28px;
+    background: #15202b;
+    color: #e7e9ea;
+    box-shadow: 0 30px 80px rgba(0,0,0,0.55), 0 4px 18px rgba(0,0,0,0.35);
+    transform-origin: center center;
+    will-change: transform, opacity;
+  }
+  body.light #card { background: #ffffff; color: #0f1419; box-shadow: 0 30px 80px rgba(15,23,42,0.25); }
+  .header { display: flex; align-items: center; gap: 18px; margin-bottom: 22px; }
+  .avatar { width: 76px; height: 76px; border-radius: 50%; object-fit: cover; flex: none; background: #1d9bf0; }
+  .avatar-fallback {
+    display: grid; place-items: center; color: #fff; font-weight: 700; font-size: 30px;
+  }
+  .author { display: flex; align-items: center; gap: 8px; font-size: 30px; font-weight: 700; }
+  .badge { width: 26px; height: 26px; flex: none; }
+  .handle { font-size: 24px; color: #8b98a5; font-weight: 400; margin-top: 2px; }
+  body.light .handle { color: #536471; }
+  .created { margin-left: auto; font-size: 20px; color: #8b98a5; white-space: nowrap; }
+  body.light .created { color: #536471; }
+  .text { font-size: 42px; line-height: 1.38; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .text mark {
+    color: inherit;
+    border-radius: 8px;
+    padding: 0 4px;
+    background: linear-gradient(90deg, rgba(29,155,240,0.0) 0%, rgba(29,155,240,0.45) 100%);
+    background-size: 0% 100%;
+    background-repeat: no-repeat;
+  }
+  .media { margin-top: 26px; width: 100%; border-radius: 18px; object-fit: cover; max-height: 44vh; }
+  .stats { display: flex; gap: 36px; margin-top: 26px; font-size: 22px; color: #8b98a5; }
+  body.light .stats { color: #536471; }
+</style>
+</head>
+<body>
+<div id="stage"></div>
+<script src="_common.js"></script>
+<script>
+(function () {
+  "use strict";
+  var state = null;
+  var cardEl = null;
+  var markEl = null;
+  var cameraPreset = "zoom_in";
+  var styleObj = null;
+  var Common = window.__BrollCommon;
+  var el = Common.el;
+  var waitForImages = Common.waitForImages;
+
+
+
+
+
+
+  function buildText(container, payload) {
+    markEl = Common.appendHighlighted(container, payload.text, payload.highlight_phrase);
+  }
+
+  function buildAvatar(header, payload) {
+    var uri = typeof payload.avatar_data_uri === "string" ? payload.avatar_data_uri : "";
+    if (uri) {
+      var img = el("img", "avatar");
+      img.alt = "";
+      img.src = uri;
+      header.appendChild(img);
+      return;
+    }
+    var name = typeof payload.author_name === "string" ? payload.author_name : "?";
+    var initial = name.trim().charAt(0).toUpperCase() || "?";
+    header.appendChild(el("div", "avatar avatar-fallback", initial));
+  }
+
+  function buildBadge(authorBox, payload) {
+    if (!payload.verified) { return; }
+    var svgNs = "http://www.w3.org/2000/svg";
+    var svg = document.createElementNS(svgNs, "svg");
+    svg.setAttribute("class", "badge");
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.setAttribute("aria-hidden", "true");
+    var path = document.createElementNS(svgNs, "path");
+    path.setAttribute("fill", "#1d9bf0");
+    path.setAttribute(
+      "d",
+      "M12 2l2.4 2.1 3.1-.5 1 3 3 1-.5 3.1L23 13l-2 2.3.5 3.1-3 1-1 3-3.1-.5L12 24l-2.4-2.1-3.1.5-1-3-3-1 .5-3.1L1 13l2-2.3L2.5 7.6l3-1 1-3 3.1.5z" +
+      "M10.6 15.6l-3-3 1.4-1.4 1.6 1.6 5-5L17 9.2z"
+    );
+    svg.appendChild(path);
+    authorBox.appendChild(svg);
+  }
+
+  window.__initTemplate = async function (payload) {
+    state = payload || {};
+    var presets = ["center", "pan_left", "pan_right", "zoom_in", "zoom_out"];
+    cameraPreset = Common.resolveCameraPreset(state.camera_preset, presets, "zoom_in");
+    styleObj = (state.style && typeof state.style === "object") ? state.style : null;
+    markEl = null;
+    document.body.className = [
+      state.theme === "light" ? "light" : "",
+      state.alpha === true ? "alpha" : ""
+    ].join(" ").trim();
+
+    var stage = document.getElementById("stage");
+    stage.replaceChildren();
+    var alphaOn = state.alpha === true || (styleObj && styleObj.alpha === true);
+    if (styleObj && styleObj.wallpaper && !alphaOn) {
+      Common.applyWallpaper(stage, styleObj.wallpaper);
+    }
+    cardEl = el("div", null);
+    cardEl.id = "card";
+
+    var header = el("div", "header");
+    buildAvatar(header, state);
+    var authorBox = el("div", null);
+    var authorLine = el("div", "author", typeof state.author_name === "string" ? state.author_name : "");
+    buildBadge(authorLine, state);
+    authorBox.appendChild(authorLine);
+    var handle = typeof state.author_handle === "string" ? state.author_handle : "";
+    if (handle && handle.charAt(0) !== "@") { handle = "@" + handle; }
+    authorBox.appendChild(el("div", "handle", handle));
+    header.appendChild(authorBox);
+    if (typeof state.created_at === "string" && state.created_at) {
+      header.appendChild(el("div", "created", state.created_at));
+    }
+    cardEl.appendChild(header);
+
+    var textBox = el("div", "text");
+    buildText(textBox, state);
+    cardEl.appendChild(textBox);
+
+    var mediaUri = typeof state.media_data_uri === "string" ? state.media_data_uri : "";
+    if (mediaUri) {
+      var media = el("img", "media");
+      media.alt = "";
+      media.src = mediaUri;
+      cardEl.appendChild(media);
+    }
+
+    var stats = el("div", "stats");
+    if (typeof state.likes === "number") {
+      stats.appendChild(el("span", null, "♥ " + state.likes));
+    }
+    if (typeof state.retweets === "number") {
+      stats.appendChild(el("span", null, "↻ " + state.retweets));
+    }
+    if (stats.childNodes.length > 0) { cardEl.appendChild(stats); }
+
+    stage.appendChild(cardEl);
+    if (styleObj) { Common.applyCardStyle(cardEl, styleObj, state); }
+    if (document.fonts && document.fonts.ready) { await document.fonts.ready; }
+    await waitForImages(cardEl);
+    window.__renderFrame(0, 2);
+    return true;
+  };
+
+  window.__renderFrame = function (frameIndex, totalFrames) {
+    if (!cardEl) { return true; }
+    if (styleObj) {
+      return Common.applyCardMotionV2(cardEl, markEl, styleObj, frameIndex, totalFrames);
+    }
+    return Common.applyCardMotion(cardEl, markEl, cameraPreset, frameIndex, totalFrames);
+  };
+
+})();
+</script>
+</body>
+</html>
