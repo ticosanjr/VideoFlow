@@ -137,6 +137,8 @@ class BrollPlacement(BaseModel):
     alternatives: list[dict[str, Any]] = Field(default_factory=list)
     pip_narrator: bool = False
     pip_corner: PipCorner = "bottom_right"
+    pip_source_path: str = ""
+    pip_face_box: list[float] | None = None
     vault_asset_id: int = Field(default=0, ge=0)
     peak_frame_ms: int = Field(default=0, ge=0)
     has_alpha: bool = False

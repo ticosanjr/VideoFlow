@@ -326,10 +326,10 @@ def test_ui_v7_e2e_journey(tmp_path: Path) -> None:
             mcp_text = ""
             while time.time() < deadline:
                 mcp_text = page.locator("#mcp-config-code").text_content() or ""
-                if "broll-factory" in mcp_text:
+                if "vf-vault" in mcp_text:
                     break
                 time.sleep(0.3)
-            assert "broll-factory" in mcp_text
+            assert "vf-vault" in mcp_text
 
             page.locator("#maintenance-gc-dry-btn").click()
             page.locator("#maintenance-output").wait_for(timeout=15000)

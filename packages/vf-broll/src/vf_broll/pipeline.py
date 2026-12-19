@@ -636,6 +636,12 @@ def _asset_from_placement(
         "provider": placement.provider,
         "pip_narrator": bool(placement.pip_narrator),
         "pip_corner": str(placement.pip_corner),
+        "pip_source_path": str(placement.pip_source_path or ""),
+        "pip_face_box": (
+            [float(value) for value in placement.pip_face_box]
+            if placement.pip_face_box is not None
+            else None
+        ),
         "vault_asset_id": int(placement.vault_asset_id),
         "peak_frame_ms": max(0, int(placement.peak_frame_ms)),
         "has_alpha": bool(placement.has_alpha),
@@ -2027,6 +2033,14 @@ def _placements_from_manifest(
                 source_url=asset.source_url,
                 pip_narrator=bool(meta.get("pip_narrator", False)),
                 pip_corner=str(meta.get("pip_corner") or "bottom_right"),
+                pip_source_path=str(meta.get("pip_source_path") or ""),
+                pip_face_box=(
+                    [float(value) for value in raw_face_box]
+                    if isinstance(
+                        (raw_face_box := meta.get("pip_face_box")), list
+                    )
+                    else None
+                ),
                 peak_frame_ms=int(
                     meta.get("peak_frame_ms")
                     or (

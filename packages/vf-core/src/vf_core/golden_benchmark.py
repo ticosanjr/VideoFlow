@@ -111,6 +111,7 @@ class DecupComparisonReport(BaseModel):
     word_diff: list[dict[str, Any]] = Field(default_factory=list)
     word_diff_total: int = 0
     warnings: list[str] = Field(default_factory=list)
+    execution_notes: dict[str, str] = Field(default_factory=dict)
     html_path: str = ""
 
     @property
@@ -1745,6 +1746,41 @@ def render_decup_comparison_html(
             + "</tbody></table>"
         )
 
+    execution_notes_items: list[str] = []
+    has_execution_warning = False
+    for engine_name in ("vf_cut", "vf_decup"):
+        note = str(
+            resolved_report.execution_notes.get(engine_name) or ""
+        ).strip()
+        if not note:
+            continue
+        lowered_note = note.casefold()
+        if any(
+            token in lowered_note
+            for token in ("fallback", "seeded", "aligner_unavailable")
+        ):
+            has_execution_warning = True
+        execution_notes_items.append(
+            f"<li><strong>{_escape(engine_name)}</strong>: "
+            f"{_escape(note)}</li>"
+        )
+    execution_notes_html = ""
+    if execution_notes_items:
+        notes_class = (
+            "execution-notes warning"
+            if has_execution_warning
+            else "execution-notes"
+        )
+        notes_title = (
+            "Aviso de execução"
+            if has_execution_warning
+            else "Modo de execução"
+        )
+        execution_notes_html = (
+            f'<section class="{notes_class}">'
+            f"<strong>{_escape(notes_title)}</strong>"
+            f"<ul>{''.join(execution_notes_items)}</ul></section>\n"
+        )
     winner = resolved_report.winner or "empate"
     winner_text = {
         "vf_cut": "vf-cut",
@@ -1799,6 +1835,11 @@ def render_decup_comparison_html(
         ".timeline-caption,.timeline-empty{font-size:11px;fill:#475569;}\n"
         ".summary,.empty{color:#475569;}.warnings{background:#fff7ed;"
         "padding:12px 20px;border-radius:10px;border:1px solid #fdba74;}\n"
+        ".execution-notes{background:#eff6ff;border:1px solid #93c5fd;"
+        "border-radius:10px;padding:12px 16px;margin:14px 0 0;color:#0f172a;}\n"
+        ".execution-notes.warning{background:#fff7ed;"
+        "border-color:#fb923c;color:#7c2d12;}\n"
+        ".execution-notes ul{margin:8px 0 0 18px;padding:0;}\n"
         "</style>\n</head>\n<body>\n"
         "<header>\n"
         f"<h1>{_escape(title)}</h1>\n"
@@ -1808,6 +1849,7 @@ def render_decup_comparison_html(
         f"Palavras de referência: {golden_words}</p>\n"
         f'<p class="winner">Vencedor sugerido: <strong>'
         f"{_escape(winner_text)}</strong></p>\n"
+        f"{execution_notes_html}"
         f'<nav class="actions">{"".join(engine_buttons)}</nav>\n'
         "</header>\n"
         "<main>\n"

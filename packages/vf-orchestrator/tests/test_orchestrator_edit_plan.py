@@ -20,6 +20,9 @@ from vf_orchestrator import cli as studio_cli
 from vf_orchestrator import mcp_server
 from vf_orchestrator.models import StudioRunReport, StudioRunSpec
 from vf_orchestrator.plan_translator import (
+    CARD_KIND_MAP,
+    NATIVE_TEMPLATE_NAMES,
+    resolve_mograph_template,
     to_audio_payload,
     to_broll_payload,
     to_captions_payload,
@@ -260,6 +263,8 @@ class EditPlanWorkerRunner(_BaseFakeWorkerRunner):
         self.planner_commands: list[list[str]] = []
         self.planner_plan_calls: list[list[str]] = []
         self.site3d_calls: list[list[str]] = []
+        self.render_card_calls: list[list[str]] = []
+        self.render_template_calls: list[list[str]] = []
         self.broll_items_seen: list[list[dict[str, Any]]] = []
         self.mograph_items_seen: list[list[dict[str, Any]]] = []
         self.audio_music_seen: list[list[dict[str, Any]]] = []
@@ -306,15 +311,36 @@ class EditPlanWorkerRunner(_BaseFakeWorkerRunner):
                     write_json_atomic(Path(output), brief)
                 return {"ok": True, "brief": brief, "brief_path": output}
             return {"ok": True}
-        if binary == "vf-mograph" and args and args[0] == "render-site3d":
+        if (
+            binary == "vf-mograph"
+            and args
+            and args[0] in {"render-site3d", "render-card", "render-template"}
+        ):
             self.calls.append(list(command))
-            self.site3d_calls.append(list(command))
+            subcommand = args[0]
             out = Path(self._arg(args, "--out"))
+            duration = float(self._arg(args, "--duration") or 2.0)
+            peak_frame_ms = int(round(duration * 0.16 * 1000.0))
+            template = ""
+            if subcommand == "render-site3d":
+                self.site3d_calls.append(list(command))
+                template = "site_3d"
+            elif subcommand == "render-card":
+                self.render_card_calls.append(list(command))
+                template = f"card:{self._arg(args, '--kind')}"
+            else:
+                self.render_template_calls.append(list(command))
+                template = self._arg(args, "--template")
             return {
                 "ok": True,
                 "path": str(out),
                 "has_alpha": True,
-                "template": "site_3d",
+                "template": template,
+                "peak_frame_ms": peak_frame_ms,
+                "timing": {
+                    "duration_ms": int(round(duration * 1000.0)),
+                    "peak_frame_ms": peak_frame_ms,
+                },
             }
         if binary == "vf-broll" and args and args[0] == "apply":
             items_path = Path(self._arg(args, "--items"))
@@ -797,3 +823,303 @@ def test_cli_plan_flags_plan_only_and_mcp_parameters(
     assert mcp_spec.edit_plan_path == "plan.json"
     assert mcp_spec.planner_mode == "explicit_plan"
     assert mcp_spec.reuse_plan is False
+
+
+
+CARD_TEMPLATE_KINDS: list[tuple[str, str]] = [
+    ("tweet_card", "tweet"),
+    ("headline_card", "headline"),
+    ("news_brief_card", "news_brief"),
+    ("stat_card", "stat"),
+    ("chart_card", "chart"),
+    ("comparison_card", "comparison"),
+    ("list_timeline_card", "list_timeline"),
+    ("lower_third_card", "lower_third"),
+    ("metric_grid_card", "metric_grid"),
+    ("chapter_title_card", "chapter_title"),
+    ("code_card", "code"),
+    ("quote_card", "quote"),
+    ("social_comment_card", "social_comment"),
+]
+
+
+def test_plan_translator_maps_all_cards_site3d_and_native_templates() -> None:
+    assert CARD_KIND_MAP["tweet_card"] == "tweet"
+    assert CARD_KIND_MAP["quote_card"] == "quote"
+    assert CARD_KIND_MAP["lower_third_card"] == "lower_third"
+    for canonical in (
+        "tweet",
+        "headline",
+        "quote",
+        "stat",
+        "comparison",
+        "chart",
+        "code",
+        "list_timeline",
+        "social_comment",
+        "news_brief",
+        "chapter_title",
+        "metric_grid",
+    ):
+        assert resolve_mograph_template(canonical) == ("card", canonical)
+    assert resolve_mograph_template("lower_third") == ("template", "lower_third")
+    assert "quote_card" in NATIVE_TEMPLATE_NAMES
+    for native in (
+        "kpi_counter",
+        "bar_chart",
+        "news_card",
+        "kinetic_title",
+        "callout_box",
+        "line_chart",
+        "donut_chart",
+        "comparison_table",
+        "timeline_steps",
+        "bullet_checklist",
+        "code_block",
+        "terminal_command",
+        "architecture_flow",
+        "prompt_card",
+    ):
+        assert resolve_mograph_template(native) == ("template", native)
+    assert resolve_mograph_template("nao_existe") == ("", "")
+
+    payload = _plan_payload()
+    payload["edited_duration_sec"] = 20.0
+    mographs: list[dict[str, Any]] = []
+    for index, (template, _kind) in enumerate(CARD_TEMPLATE_KINDS):
+        start = round(index * 0.4, 2)
+        mographs.append(
+            {
+                "slot_id": (
+                    "mograph:card 01" if index == 0 else f"card_{index + 1:02d}"
+                ),
+                "start_sec": start,
+                "end_sec": round(start + 0.3, 2),
+                "template": template,
+                "params": {},
+                "reason": "card",
+            }
+        )
+    mographs.append(
+        {
+            "slot_id": "site_01",
+            "start_sec": 6.0,
+            "end_sec": 6.3,
+            "template": "site_3d",
+            "params": {"url": "https://example.com"},
+            "reason": "site",
+        }
+    )
+    mographs.append(
+        {
+            "slot_id": "native_01",
+            "start_sec": 7.0,
+            "end_sec": 9.0,
+            "template": "kpi_counter",
+            "params": {"value_to": 42, "label": "x"},
+            "reason": "native",
+        }
+    )
+    mographs.append(
+        {
+            "slot_id": "native_02",
+            "start_sec": 10.0,
+            "end_sec": 14.0,
+            "template": "lower_third",
+            "params": {"name": "Ana"},
+            "reason": "lower third",
+        }
+    )
+    payload["mographs"] = mographs
+    payload["brolls"] = []
+    payload["camera_fx"] = []
+    payload["music"] = []
+    payload["sfx"] = [
+        {
+            "slot_id": "s1",
+            "at_sec": 0.1,
+            "vault_asset_id": 7,
+            "required_tags": ["sfx:whoosh"],
+            "linked_slot_id": "mograph:card 01",
+            "gain_db": -18.0,
+            "reason": "entrada",
+        }
+    ]
+    plan = EditPlan.model_validate(payload)
+    mograph = to_mograph_payload(plan)
+    assert len(mograph["cards"]) == 13
+    assert [item["category"] for item in mograph["cards"]] == ["card"] * 13
+    assert [item["canonical_template"] for item in mograph["cards"]] == [
+        kind for _template, kind in CARD_TEMPLATE_KINDS
+    ]
+    assert [item["slot_id"] for item in mograph["site_3d"]] == ["site_01"]
+    assert [item["template"] for item in mograph["lower_third"]] == [
+        "lower_third"
+    ]
+    assert sorted(item["template"] for item in mograph["templates"]) == [
+        "kpi_counter",
+        "lower_third",
+    ]
+    special_card = next(
+        item for item in mograph["items"] if item["slot_id"] == "mograph:card 01"
+    )
+    audio = to_audio_payload(plan)
+    sfx = audio["sfx"][0]
+    assert sfx["linked_slot_id"] == "mograph:card 01"
+    assert sfx["event_asset_id"] == special_card["asset_id"]
+    assert sfx["linked_asset_id"] == special_card["asset_id"]
+    assert sfx["event_asset_id"] == "mograph_card_01"
+
+
+def test_planned_mograph_routes_all_cards_site3d_native_and_syncs_sfx(
+    plan_media: dict[str, Path],
+    tmp_path: Path,
+) -> None:
+    media = _copy_media(plan_media, tmp_path)
+    allowed = [template for template, _kind in CARD_TEMPLATE_KINDS]
+    allowed.extend(["site_3d", "kpi_counter", "lower_third"])
+    recipe_payload = {
+        **RECIPE_SPEC,
+        "slug": "cards_plan",
+        "allowed_mograph_templates": allowed,
+        "mograph_duration_sec": [0.2, 4.0],
+    }
+    recipe_path = _write_recipe(tmp_path, spec=recipe_payload)
+    plan_payload = _plan_payload(slug="cards_plan")
+    plan_payload["brolls"] = []
+    mographs: list[dict[str, Any]] = []
+    for index, (template, _kind) in enumerate(CARD_TEMPLATE_KINDS):
+        start = round(index * 0.3, 2)
+        mographs.append(
+            {
+                "slot_id": (
+                    "mograph:card 01" if index == 0 else f"card_{index + 1:02d}"
+                ),
+                "start_sec": start,
+                "end_sec": round(start + 0.3, 2),
+                "template": template,
+                "params": {},
+                "reason": "card",
+            }
+        )
+    mographs.append(
+        {
+            "slot_id": "site_01",
+            "start_sec": 3.9,
+            "end_sec": 5.9,
+            "template": "site_3d",
+            "params": {"url": "https://example.com", "title": "Demo"},
+            "reason": "site",
+        }
+    )
+    mographs.append(
+        {
+            "slot_id": "native_01",
+            "start_sec": 5.9,
+            "end_sec": 7.9,
+            "template": "kpi_counter",
+            "params": {"value_to": 42, "label": "x"},
+            "reason": "native",
+        }
+    )
+    plan_payload["mographs"] = mographs
+    plan_payload["sfx"] = [
+        {
+            "slot_id": "s1",
+            "at_sec": 0.1,
+            "vault_asset_id": 7,
+            "required_tags": ["sfx:whoosh"],
+            "linked_slot_id": "mograph:card 01",
+            "gain_db": -18.0,
+            "reason": "entrada do card",
+        }
+    ]
+    plan_payload["music"] = []
+    plan_path = tmp_path / "cards_edit_plan.json"
+    write_json_atomic(plan_path, plan_payload)
+    studio, fake = _make_runner(media)
+    out = tmp_path / "cards_out"
+    spec = StudioRunSpec(
+        mode="single",
+        inputs=[str(media["video"])],
+        output_dir=str(out),
+        channel_profile="default",
+        recipe_slug=str(recipe_path),
+        planner_mode="explicit_plan",
+        edit_plan_path=str(plan_path),
+        stages=["decup", "plan", "mograph", "audio"],
+    )
+    report = studio.run(spec)
+    assert report.ok is True, report.errors
+    assert len(fake.render_card_calls) == 13
+    rendered_kinds = [
+        command[command.index("--kind") + 1]
+        for command in fake.render_card_calls
+    ]
+    assert rendered_kinds == [kind for _template, kind in CARD_TEMPLATE_KINDS]
+    assert len(fake.site3d_calls) == 1
+    assert len(fake.render_template_calls) == 1
+    template_cmd = fake.render_template_calls[0]
+    assert template_cmd[template_cmd.index("--template") + 1] == "kpi_counter"
+    motion_items = fake.mograph_items_seen[0]
+    by_asset = {str(item["asset_id"]): item for item in motion_items}
+    special = by_asset["mograph_card_01"]
+    assert special["asset_id"] == "mograph_card_01"
+    assert special["peak_frame_ms"] == int(round(0.3 * 0.16 * 1000.0))
+    native = by_asset["native_01"]
+    assert native["peak_frame_ms"] == int(round(2.0 * 0.16 * 1000.0))
+    sfx_items = fake.audio_sfx_seen[0]
+    assert sfx_items[0]["linked_slot_id"] == "mograph:card 01"
+    assert sfx_items[0]["event_asset_id"] == special["asset_id"]
+    assert sfx_items[0]["event_asset_id"] == "mograph_card_01"
+
+
+def test_planned_mograph_unknown_template_fails_closed(
+    plan_media: dict[str, Path],
+    tmp_path: Path,
+) -> None:
+    media = _copy_media(plan_media, tmp_path)
+    recipe_payload = {
+        **RECIPE_SPEC,
+        "slug": "unknown_template_plan",
+        "allowed_mograph_templates": ["template_desconhecido"],
+        "mograph_duration_sec": [0.2, 4.0],
+    }
+    recipe_path = _write_recipe(tmp_path, spec=recipe_payload)
+    plan_payload = _plan_payload(slug="unknown_template_plan")
+    plan_payload["brolls"] = []
+    plan_payload["sfx"] = []
+    plan_payload["music"] = []
+    plan_payload["mographs"] = [
+        {
+            "slot_id": "m1",
+            "start_sec": 0.2,
+            "end_sec": 2.4,
+            "template": "template_desconhecido",
+            "params": {},
+            "reason": "invalido",
+        }
+    ]
+    plan_path = tmp_path / "unknown_edit_plan.json"
+    write_json_atomic(plan_path, plan_payload)
+    studio, fake = _make_runner(media)
+    out = tmp_path / "unknown_out"
+    spec = StudioRunSpec(
+        mode="single",
+        inputs=[str(media["video"])],
+        output_dir=str(out),
+        channel_profile="default",
+        recipe_slug=str(recipe_path),
+        planner_mode="explicit_plan",
+        edit_plan_path=str(plan_path),
+        stages=["decup", "plan", "mograph"],
+    )
+    report = studio.run(spec)
+    assert report.ok is False
+    assert report.stages_failed == ["mograph"]
+    assert report.errors[0]["stage"] == "mograph"
+    assert report.errors[0]["code"] == "unknown_mograph_template"
+    assert not fake.render_card_calls
+    assert not fake.render_template_calls
+    assert not fake.site3d_calls
+    assert not fake.calls_for("vf-mograph", "apply")

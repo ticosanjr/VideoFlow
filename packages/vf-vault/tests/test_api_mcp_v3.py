@@ -15,7 +15,7 @@ from vf_vault.config import Settings
 from vf_vault.db import AssetCreate, AssetRepository
 from vf_vault.mcp_server import (
     configure_mcp,
-    export_timeline_fcpxml,
+    export_timeline_plan_json,
     ingest_sfx,
     mark_sfx_used,
     search_sfx,
@@ -144,7 +144,7 @@ def test_upload_media_png_ken_burns(env: EnvTuple, tmp_path: Path) -> None:
     assert len(repo.list_assets(media_type="video")) == 1
 
 
-def test_match_script_include_sfx_and_export_fcpxml(
+def test_match_script_include_sfx_and_export_kdenlive_plan(
     env: EnvTuple, tmp_path: Path
 ) -> None:
     _s, repo, engine, _p, client = env
@@ -169,13 +169,21 @@ def test_match_script_include_sfx_and_export_fcpxml(
     assert without_sfx.json()["sfx_suggestions"] == []
 
     exported = client.post(
-        "/api/export/fcpxml",
-        json={"plan": plan, "project_name": "Teste", "fps": 30},
+        "/api/export/kdenlive-plan",
+        json={
+            "plan": plan,
+            "project_name": "Teste",
+            "aspect_preset": "landscape_16_9",
+            "fps": 30,
+        },
     )
     assert exported.status_code == 200
-    assert exported.headers.get("content-type", "").startswith("application/xml")
-    assert b"<!DOCTYPE fcpxml>" in exported.content
-    assert b'lane="-1"' in exported.content
+    assert exported.headers.get("content-type", "").startswith("application/json")
+    exported_payload = exported.json()
+    assert exported_payload["kind"] == "kdenlive_plan_draft"
+    assert exported_payload["project_name"] == "Teste"
+    assert len(exported_payload["brolls"]) == 1
+    assert len(exported_payload["sfx"]) == 1
 
     empty_plan = {
         "total_cues": 0,
@@ -186,8 +194,13 @@ def test_match_script_include_sfx_and_export_fcpxml(
         "gaps": [],
         "sfx_suggestions": [],
     }
-    empty = client.post("/api/export/fcpxml", json={"plan": empty_plan})
-    assert empty.status_code == 400
+    empty = client.post("/api/export/kdenlive-plan", json={"plan": empty_plan})
+    assert empty.status_code == 200
+    empty_payload = empty.json()
+    assert empty_payload["brolls"] == []
+    assert empty_payload["sfx"] == []
+    assert empty_payload["music"] == []
+    assert empty_payload["gaps"] == []
 
 
 def test_sfx_ingest_folder_missing_is_404(env: EnvTuple) -> None:
@@ -253,11 +266,11 @@ def test_mcp_v3_sfx_tools_and_export(env: EnvTuple, tmp_path: Path) -> None:
     folder_report = ingest_sfx(str(folder), auto_approve=True)
     assert folder_report["created"]
 
-    out_fcpxml = tmp_path / "timeline.fcpxml"
-    summary = export_timeline_fcpxml(
-        SRT_ONE, str(out_fcpxml), project_name="MCPTest", fps=30, include_sfx=True
+    out_plan = tmp_path / "timeline.json"
+    summary = export_timeline_plan_json(
+        SRT_ONE, str(out_plan), project_name="MCPTest", fps=30, include_sfx=True
     )
-    assert out_fcpxml.exists()
+    assert out_plan.exists()
     assert summary["matched_count"] == 1
     assert summary["sfx_count"] == 1
-    assert summary["output_path"] == str(out_fcpxml)
+    assert summary["output_path"] == str(out_plan)

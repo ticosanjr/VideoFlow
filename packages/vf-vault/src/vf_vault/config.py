@@ -43,7 +43,7 @@ class Settings(BaseSettings):
     ytdlp_cookies_from_browser: str | None = None
     ytdlp_js_runtime: str | None = None
     ytdlp_remote_components: str = "ejs:github"
-    default_alpha_format: AlphaFormatChoice = "mov"
+    default_alpha_format: AlphaFormatChoice = "webm"
     min_search_score: float = Field(default=0.22, ge=0.0, le=1.0)
     wallpapers_dir: Path | None = None
     images_dir: Path | None = None

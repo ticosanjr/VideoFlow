@@ -37,7 +37,11 @@ REQUIRED_FILES: tuple[str, ...] = (
     "repomix.src-media-vault.config.json",
     "packages/vf-planner/pyproject.toml",
     "packages/vf-planner/AGENTS.md",
+    "packages/vf-planner/README.md",
     "packages/vf-planner/src/vf_planner/__init__.py",
+    "packages/vf-vault/AGENTS.md",
+    "docs/MIDIA_APROVADA.md",
+    "recipes/testar_vf_decup.md",
 )
 
 REQUIRED_DIRS: tuple[str, ...] = (
@@ -200,8 +204,27 @@ def verify_bundle(zip_path: Path, root: Path = ROOT) -> dict[str, Any]:
                     raise ReleaseError(f"release_included_legado: {name}")
                 if any(part in _SKIP_PARTS - {"Legado"} for part in parts):
                     raise ReleaseError(f"release_included_forbidden_dir: {name}")
-                if normalized == ".env" or normalized.endswith("/.env"):
+                if any(
+                    part == ".env"
+                    or (
+                        part.startswith(".env.")
+                        and part != ".env.example"
+                    )
+                    for part in parts
+                ):
                     raise ReleaseError(f"release_included_env: {name}")
+                if normalized.startswith(
+                    "packages/vf-vault/src/vf_vault/render/templates/"
+                ):
+                    raise ReleaseError(
+                        f"release_included_vault_templates: {name}"
+                    )
+                if normalized == (
+                    "packages/vf-vault/src/vf_vault/pipeline/export.py"
+                ) or normalized.lower().endswith(".fcpxml"):
+                    raise ReleaseError(
+                        f"release_included_fcpxml: {name}"
+                    )
                 if normalized.startswith("TesteRapido/output/"):
                     raise ReleaseError(f"release_included_test_output: {name}")
                 if normalized.startswith("releases/"):
@@ -234,6 +257,36 @@ def _repository_checks(root: Path) -> list[str]:
     if missing:
         raise ReleaseError(
             "workspace_missing_required_entries: " + ", ".join(sorted(missing))
+        )
+    forbidden_templates = (
+        Path(root)
+        / "packages"
+        / "vf-vault"
+        / "src"
+        / "vf_vault"
+        / "render"
+        / "templates"
+    )
+    if forbidden_templates.exists() and any(
+        path.is_file() for path in forbidden_templates.rglob("*")
+    ):
+        raise ReleaseError(
+            "workspace_forbidden_vault_templates: "
+            "packages/vf-vault/src/vf_vault/render/templates/"
+        )
+    forbidden_export = (
+        Path(root)
+        / "packages"
+        / "vf-vault"
+        / "src"
+        / "vf_vault"
+        / "pipeline"
+        / "export.py"
+    )
+    if forbidden_export.exists():
+        raise ReleaseError(
+            "workspace_forbidden_fcpxml_export: "
+            "packages/vf-vault/src/vf_vault/pipeline/export.py"
         )
     return missing
 

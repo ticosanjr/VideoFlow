@@ -1,6 +1,6 @@
 # Motores de decupagem: `vf-cut` vs `vf-decup`
 
-O VideoFlow 0.3.0 traz dois motores intercambiáveis atrás do mesmo
+O VideoFlow 0.4.0 traz dois motores intercambiáveis atrás do mesmo
 protocolo (`vf_core.decup_protocol`). Ambos recebem `DecupRequest`, produzem
 `DecupResult` e exportam para Kdenlive por padrão (`targets=["kdenlive"]`).
 MP4 `preview`/`final` são opt-in via `melt`.
@@ -149,7 +149,25 @@ quando ambos os motores concluem e os `.kdenlive` base são válidos.
 - `batch` isola falhas por vídeo; `multi_source` aplica papéis
   (`a_roll`, `b_roll_source`, `audio_narrator`, `screen`) sobre a base
   decupada e suporta PiP do narrador em V3.
+- Vários `b_roll_source` são probeados por duração real e distribuídos em
+  round-robin nos slots `source="b_roll_source"`, com `source_in_sec` distintos
+  dentro de `[start_sec, end_sec]` (passo determinístico com clamp seguro).
+- B-rolls com `pip_narrator=True` geram automaticamente clipes V3 sincronizados
+  no envelope, com `source_in_frame` mapeado pela decupagem (inclusive cortes no
+  meio do B-roll) e supressão quando `hide_v1=True`.
 - `--auto-approve-clean` aplica ações seguras durante o planejamento;
   `--no-cache` desabilita reuso.
 - O padrão nunca gera `.mp4`; `--render-melt` é o único gatilho de render no
   orquestrador.
+
+## Showcase dual e transparência de execução
+
+No comparativo `vf-cut` vs `vf-decup`, o showcase tenta `vf-decup`
+nativamente primeiro. Se o motor retornar `aligner_unavailable` (ambiente
+`--lite` sem MMS-300M), o runner deriva o cache de análise do `vf-cut` e
+reexecuta planner/export reais do `vf-decup`, marcando `execution_mode` como
+`seeded_fallback_aligner_unavailable`. Em sucesso nativo, o modo é `native`.
+Outros erros (ex.: `validation_error`, `media_error`) falham fechados sem seed.
+O modo é gravado em `showcase_report.json`, `decup_comparison.json` e exibido
+no cabeçalho de `decup_comparison.html` via `execution_notes` (com destaque de
+aviso para fallback).

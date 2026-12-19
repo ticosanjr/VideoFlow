@@ -66,7 +66,11 @@ def _write_fake_workspace(tmp_path: Path, version: str = "9.9.9") -> Path:
         "packages/vf-core/src/dummy.py",
         "packages/vf-planner/pyproject.toml",
         "packages/vf-planner/AGENTS.md",
+        "packages/vf-planner/README.md",
         "packages/vf-planner/src/vf_planner/__init__.py",
+        "packages/vf-vault/AGENTS.md",
+        "docs/MIDIA_APROVADA.md",
+        "recipes/testar_vf_decup.md",
         "tests/test_exemplo.py",
     ]
     for relative in required_files:
@@ -108,7 +112,7 @@ def _write_fake_workspace(tmp_path: Path, version: str = "9.9.9") -> Path:
 
 def test_repomix_configs_are_valid_versioned_and_exclude_legado() -> None:
     version = pack_repomix.read_version(ROOT)
-    assert version == "0.3.0"
+    assert version == "0.4.0"
     configs = sorted(ROOT.glob("repomix*.config.json"))
     assert {path.name for path in configs} == set(pack_repomix.CONFIG_OUTPUTS)
     for config_path in configs:
@@ -302,8 +306,22 @@ def test_build_bundle_excludes_forbidden_and_writes_checksums(
         assert "packages/vf-core/src/dummy.py" in names
         assert "packages/vf-planner/src/vf_planner/__init__.py" in names
         assert "packages/vf-planner/AGENTS.md" in names
+        assert "packages/vf-planner/README.md" in names
+        assert "packages/vf-vault/AGENTS.md" in names
+        assert "docs/MIDIA_APROVADA.md" in names
+        assert "recipes/testar_vf_decup.md" in names
         assert "scripts/build_release.py" in names
         assert "repomix.config.json" in names
+        assert not any(
+            name.startswith(
+                "packages/vf-vault/src/vf_vault/render/templates/"
+            )
+            for name in names
+        )
+        assert (
+            "packages/vf-vault/src/vf_vault/pipeline/export.py"
+            not in names
+        )
         assert all(not name.startswith("Legado/") for name in names)
         assert ".env" not in names
         assert not any(name.startswith(".venv/") for name in names)
@@ -343,6 +361,41 @@ def test_build_release_verify_fails_closed_on_leaks_and_validation(
         build_release.verify_bundle(bad_zip, root)
 
     with zipfile.ZipFile(bad_zip, "w") as archive:
+        archive.writestr(".env.local", "SECRET=1")
+    with pytest.raises(build_release.ReleaseError, match="release_included_env"):
+        build_release.verify_bundle(bad_zip, root)
+
+    with zipfile.ZipFile(bad_zip, "w") as archive:
+        archive.writestr(
+            "packages/vf-vault/src/vf_vault/render/templates/stat_card.html",
+            "<html/>",
+        )
+    with pytest.raises(
+        build_release.ReleaseError,
+        match="release_included_vault_templates",
+    ):
+        build_release.verify_bundle(bad_zip, root)
+
+    with zipfile.ZipFile(bad_zip, "w") as archive:
+        archive.writestr(
+            "packages/vf-vault/src/vf_vault/pipeline/export.py",
+            "legacy",
+        )
+    with pytest.raises(
+        build_release.ReleaseError,
+        match="release_included_fcpxml",
+    ):
+        build_release.verify_bundle(bad_zip, root)
+
+    with zipfile.ZipFile(bad_zip, "w") as archive:
+        archive.writestr("timeline.fcpxml", "<fcpxml/>")
+    with pytest.raises(
+        build_release.ReleaseError,
+        match="release_included_fcpxml",
+    ):
+        build_release.verify_bundle(bad_zip, root)
+
+    with zipfile.ZipFile(bad_zip, "w") as archive:
         archive.writestr("videoflow.bat", b"@echo off\n")
     with pytest.raises(build_release.ReleaseError, match="release_bat_not_crlf"):
         build_release.verify_bundle(bad_zip, root)
@@ -366,17 +419,78 @@ def test_build_release_verify_fails_closed_on_leaks_and_validation(
     with pytest.raises(build_release.ReleaseError, match="workspace_missing_required"):
         build_release.build_bundle(missing_root, run_validation=False)
 
+    for required_rel in (
+        "packages/vf-vault/AGENTS.md",
+        "packages/vf-planner/README.md",
+        "docs/MIDIA_APROVADA.md",
+        "recipes/testar_vf_decup.md",
+    ):
+        required_root = _write_fake_workspace(
+            tmp_path / f"missing_{Path(required_rel).stem}",
+            "9.9.9",
+        )
+        (required_root / required_rel).unlink()
+        with pytest.raises(
+            build_release.ReleaseError,
+            match="workspace_missing_required",
+        ):
+            build_release.build_bundle(
+                required_root,
+                run_validation=False,
+            )
+
+    template_root = _write_fake_workspace(tmp_path / "template_leak", "9.9.9")
+    templates_dir = (
+        template_root
+        / "packages"
+        / "vf-vault"
+        / "src"
+        / "vf_vault"
+        / "render"
+        / "templates"
+    )
+    templates_dir.mkdir(parents=True)
+    (templates_dir / "stat_card.html").write_text("<html/>", encoding="utf-8")
+    with pytest.raises(
+        build_release.ReleaseError,
+        match="workspace_forbidden_vault_templates",
+    ):
+        build_release.build_bundle(template_root, run_validation=False)
+
+    export_root = _write_fake_workspace(tmp_path / "export_leak", "9.9.9")
+    export_path = (
+        export_root
+        / "packages"
+        / "vf-vault"
+        / "src"
+        / "vf_vault"
+        / "pipeline"
+        / "export.py"
+    )
+    export_path.parent.mkdir(parents=True, exist_ok=True)
+    export_path.write_text("# legacy fcpxml\n", encoding="utf-8")
+    with pytest.raises(
+        build_release.ReleaseError,
+        match="workspace_forbidden_fcpxml_export",
+    ):
+        build_release.build_bundle(export_root, run_validation=False)
+
 
 def test_release_version_matches_pyproject_and_bats_keep_crlf() -> None:
     version = build_release.read_version(ROOT)
-    assert version == "0.3.0"
+    assert version == "0.4.0"
+    registry = json.loads(
+        (ROOT / "mcp_registry.json").read_text(encoding="utf-8")
+    )
+    assert registry["workspace_version"] == version
     launcher = (ROOT / "videoflow.bat").read_text(encoding="utf-8")
     assert "pack_repomix.py" in launcher
     assert "build_release.py" in launcher
     assert ":mode_release" in launcher
     assert ":mode_repomix" in launcher
     assert "vf-planner-mcp.exe" in launcher
-    assert "0.3.0" in launcher
+    assert "0.4.0" in launcher
+    assert "0.3.0" not in launcher
     assert "run_full_showcase.py" in launcher
     assert "decup_comparison.html" in launcher
     raw = (ROOT / "videoflow.bat").read_bytes()
@@ -388,6 +502,9 @@ def test_release_version_matches_pyproject_and_bats_keep_crlf() -> None:
         "videoflow.bat",
     ):
         assert (ROOT / name).is_file()
+    for config_path in sorted(ROOT.glob("repomix*.config.json")):
+        payload = json.loads(config_path.read_text(encoding="utf-8"))
+        assert "v0.4.0" in payload["output"]["filePath"]
 
 
 def test_release_blocks_missing_vf_planner(tmp_path: Path) -> None:

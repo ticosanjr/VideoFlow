@@ -42,7 +42,7 @@ from vf_core.envelope import (
     compile_envelope_kdenlive,
     strip_final_suffix,
 )
-from vf_core.ffmpeg import probe_media
+from vf_core.ffmpeg import CoreMediaError, probe_media
 from vf_core.golden_benchmark import (
     build_decup_comparison,
     golden_from_value,
@@ -70,6 +70,7 @@ from vf_core.workspace import (
 from . import __version__
 from .models import FIXED_STAGE_ORDER, StudioRunReport, StudioRunSpec
 from .plan_translator import (
+    resolve_mograph_template,
     to_audio_payload,
     to_broll_payload,
     to_captions_payload,
@@ -98,31 +99,6 @@ _STAGE_MARKERS: dict[str, tuple[str, ...]] = {
     "finalize": ("finalize", "final"),
 }
 
-_MOGRAPH_TEMPLATE_KINDS = frozenset(
-    {
-        "kpi_counter",
-        "bar_chart",
-        "lower_third",
-        "news_card",
-        "kinetic_title",
-        "callout_box",
-        "line_chart",
-        "donut_chart",
-        "comparison_table",
-        "timeline_steps",
-        "quote_card",
-        "bullet_checklist",
-        "code_block",
-        "terminal_command",
-        "architecture_flow",
-        "prompt_card",
-    }
-)
-_MOGRAPH_CARD_TEMPLATE_ALIASES = {
-    "tweet_card": "tweet",
-    "headline_card": "headline",
-    "stat_card": "stat",
-}
 _MOGRAPH_DOCKS = frozenset(
     {"auto", "right", "left", "bottom", "top_right", "top_left", "center"}
 )
@@ -2031,7 +2007,15 @@ class StudioRunner:
             return
         placements: list[dict[str, Any]] = []
         if spec.broll_items:
-            placements.extend(dict(item) for item in spec.broll_items)
+            placements.extend(
+                self._prepare_broll_slot_metadata(
+                    spec=spec,
+                    inputs=inputs,
+                    items=[dict(item) for item in spec.broll_items],
+                    profile=profile,
+                    report=report,
+                )
+            )
         elif profile.broll_coverage_mode != "off":
             slots_payload: dict[str, Any] = {"slots": []}
             command = self._worker_command(
@@ -2254,6 +2238,13 @@ class StudioRunner:
             self._mark_stage_skipped(job_path, "broll")
             report.warnings.append("broll_plan_empty")
             return
+        planned_items = self._prepare_broll_slot_metadata(
+            spec=spec,
+            inputs=inputs,
+            items=planned_items,
+            profile=profile,
+            report=report,
+        )
         pool_dir = self._broll_pool_dir(spec, inputs)
         orientation = self._plan_orientation(plan.aspect_preset)
         placements: list[dict[str, Any]] = []
@@ -2336,6 +2327,170 @@ class StudioRunner:
             report,
             stage="broll",
         )
+
+    def _broll_source_windows(
+        self,
+        *,
+        inputs: Sequence[MediaInputSpec],
+        report: StudioRunReport,
+    ) -> list[tuple[float, float]]:
+        """Probe ``b_roll_source`` inputs and return usable edited windows."""
+        windows: list[tuple[float, float]] = []
+        for item in inputs:
+            if item.role != "b_roll_source":
+                continue
+            path = self._abs_input_path(item.path)
+            label = str(item.label or path.stem or "b_roll_source")
+            if not path.is_file():
+                report.warnings.append(f"broll_source_missing:{label}")
+                continue
+            try:
+                probe = probe_media(path)
+            except (CoreMediaError, OSError) as exc:
+                report.warnings.append(
+                    f"broll_source_probe_failed:{label}:{type(exc).__name__}"
+                )
+                continue
+            duration = max(0.0, float(probe.duration_sec or 0.0))
+            if not probe.has_video or duration <= 0.0:
+                report.warnings.append(
+                    f"broll_source_without_video:{label}"
+                )
+                continue
+            start = max(0.0, float(item.start_sec or 0.0))
+            start = min(start, max(0.0, duration - 0.001))
+            end = (
+                float(item.end_sec)
+                if item.end_sec is not None
+                else duration
+            )
+            end = min(end, duration)
+            if end <= start:
+                report.warnings.append(
+                    f"broll_source_invalid_window:{label}"
+                )
+                continue
+            windows.append((start, end))
+        return windows
+
+    @staticmethod
+    def _broll_pip_face_box(
+        spec: StudioRunSpec,
+        profile: ChannelProfile,
+    ) -> list[float] | None:
+        raw = spec.narrator_pip_face_box
+        if isinstance(raw, list):
+            try:
+                values = [float(value) for value in raw]
+            except (TypeError, ValueError):
+                values = []
+            if len(values) == 4:
+                return values
+        elif isinstance(raw, Mapping):
+            try:
+                if all(key in raw for key in ("cx", "cy", "bw", "bh")):
+                    return [
+                        float(raw["cx"]),
+                        float(raw["cy"]),
+                        float(raw["bw"]),
+                        float(raw["bh"]),
+                    ]
+                if all(key in raw for key in ("x", "y", "w", "h")):
+                    x = float(raw["x"])
+                    y = float(raw["y"])
+                    w = float(raw["w"])
+                    h = float(raw["h"])
+                elif all(
+                    key in raw for key in ("left", "top", "width", "height")
+                ):
+                    x = float(raw["left"])
+                    y = float(raw["top"])
+                    w = float(raw["width"])
+                    h = float(raw["height"])
+                else:
+                    x = y = w = h = -1.0
+                if max(abs(x), abs(y), abs(w), abs(h)) > 1.0:
+                    return [x, y, w, h]
+                if w >= 0.0 and h >= 0.0:
+                    return [x + w / 2.0, y + h / 2.0, w, h]
+            except (TypeError, ValueError):
+                pass
+        hint = profile.speaker_x_hint
+        if hint is not None:
+            try:
+                cx = float(hint)
+            except (TypeError, ValueError):
+                cx = -1.0
+            if 0.0 <= cx <= 1.0:
+                return [cx, 0.35, 0.22, 0.30]
+        return None
+
+    def _prepare_broll_slot_metadata(
+        self,
+        *,
+        spec: StudioRunSpec,
+        inputs: Sequence[MediaInputSpec],
+        items: list[dict[str, Any]],
+        profile: ChannelProfile,
+        report: StudioRunReport,
+    ) -> list[dict[str, Any]]:
+        """Apply distinct b_roll_source offsets and narrator PiP metadata."""
+        prepared = [dict(item) for item in items]
+        windows = self._broll_source_windows(
+            inputs=inputs,
+            report=report,
+        )
+        source_indexes = [
+            index
+            for index, item in enumerate(prepared)
+            if str(item.get("source") or "").strip() == "b_roll_source"
+        ]
+        if windows and source_indexes:
+            assigned: dict[int, list[int]] = {}
+            for sequence, item_index in enumerate(source_indexes):
+                source_slot = sequence % len(windows)
+                assigned.setdefault(source_slot, []).append(item_index)
+            for source_slot, indexes in assigned.items():
+                effective_start, effective_end = windows[source_slot]
+                usable_span = max(0.0, effective_end - effective_start)
+                count_for_source = len(indexes)
+                for local_index, item_index in enumerate(indexes):
+                    item = prepared[item_index]
+                    try:
+                        slot_start = float(item.get("start_sec") or 0.0)
+                        slot_end = float(item.get("end_sec") or 0.0)
+                    except (TypeError, ValueError):
+                        slot_start, slot_end = 0.0, 0.0
+                    slot_duration = max(0.0, slot_end - slot_start)
+                    step = max(
+                        slot_duration,
+                        usable_span / max(1, count_for_source),
+                    )
+                    max_source_in = max(
+                        effective_start,
+                        effective_end - slot_duration,
+                    )
+                    if usable_span <= 1e-9:
+                        source_in = effective_start
+                    else:
+                        offset = (local_index * step) % usable_span
+                        source_in = effective_start + offset
+                        source_in = min(
+                            max(effective_start, source_in),
+                            max_source_in,
+                        )
+                    item["source_in_sec"] = round(max(0.0, source_in), 6)
+        pip_source = self._pip_source_path(spec, inputs)
+        pip_source_text = str(pip_source.resolve()) if pip_source is not None else ""
+        pip_face_box = self._broll_pip_face_box(spec, profile)
+        for item in prepared:
+            if item.get("pip_narrator") is not True:
+                continue
+            if pip_source_text:
+                item["pip_source_path"] = pip_source_text
+            if pip_face_box is not None:
+                item["pip_face_box"] = list(pip_face_box)
+        return prepared
 
     def _search_planned_broll(
         self,
@@ -2471,6 +2626,10 @@ class StudioRunner:
             "motion": str(item.get("motion") or "zoom_in"),
             "pip_narrator": bool(item.get("pip_narrator", False)),
             "pip_corner": str(item.get("pip_corner") or "bottom_right"),
+            "source_in_sec": round(
+                max(0.0, float(item.get("source_in_sec") or 0.0)),
+                6,
+            ),
             "vault_asset_id": vault_id,
             "use_vault_broll": bool(vault_id > 0),
             "query": str(item.get("query") or ""),
@@ -2483,6 +2642,16 @@ class StudioRunner:
         source_url = _valid_source_url(candidate.get("source_url"))
         if source_url:
             placement["source_url"] = source_url
+        if item.get("pip_source_path"):
+            placement["pip_source_path"] = str(item.get("pip_source_path"))
+        raw_face_box = item.get("pip_face_box")
+        if isinstance(raw_face_box, list):
+            try:
+                placement["pip_face_box"] = [
+                    float(value) for value in raw_face_box
+                ]
+            except (TypeError, ValueError):
+                pass
         raw_tags = candidate.get("tags")
         if isinstance(raw_tags, list):
             placement["tags"] = [str(tag) for tag in raw_tags]
@@ -2825,7 +2994,7 @@ class StudioRunner:
                 continue
             if not recipe.mograph_enabled:
                 continue
-            rendered_path = self._render_planned_mograph(
+            rendered_path, peak_frame_ms = self._render_planned_mograph(
                 item=item,
                 plan=plan,
                 job_path=job_path,
@@ -2834,7 +3003,8 @@ class StudioRunner:
                 profile=profile,
                 report=report,
             )
-            template = str(item.get("template") or "")
+            template = str(item.get("template") or "").strip()
+            route_kind, canonical_template = resolve_mograph_template(template)
             worker_item: dict[str, Any] = {
                 "kind": "graphic",
                 "asset_id": str(item.get("asset_id") or "graphic"),
@@ -2842,14 +3012,17 @@ class StudioRunner:
                 "end_sec": float(item.get("end_sec") or 0.0),
                 "local_path": rendered_path,
                 "approved": True,
+                "peak_frame_ms": max(0, int(peak_frame_ms)),
             }
             dock = str(item.get("dock") or "auto")
             if dock in _MOGRAPH_DOCKS:
                 worker_item["dock"] = dock
-            if template in _MOGRAPH_TEMPLATE_KINDS:
-                worker_item["template"] = template
+            if route_kind == "template":
+                worker_item["template"] = canonical_template
                 params = item.get("params")
-                worker_item["params"] = dict(params) if isinstance(params, Mapping) else {}
+                worker_item["params"] = (
+                    dict(params) if isinstance(params, Mapping) else {}
+                )
             worker_items.append(worker_item)
         if not worker_items:
             report.warnings.append("mograph_no_items")
@@ -2907,8 +3080,16 @@ class StudioRunner:
         )
 
     @staticmethod
-    def _mograph_render_template(template: str) -> str:
-        return _MOGRAPH_CARD_TEMPLATE_ALIASES.get(template, template)
+    def _mograph_peak_frame_ms(payload: Mapping[str, Any]) -> int:
+        raw = payload.get("peak_frame_ms")
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+            return max(0, int(round(float(raw))))
+        timing = payload.get("timing")
+        if isinstance(timing, Mapping):
+            raw = timing.get("peak_frame_ms")
+            if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+                return max(0, int(round(float(raw))))
+        return 0
 
     def _render_planned_mograph(
         self,
@@ -2920,8 +3101,15 @@ class StudioRunner:
         layout: Any,
         profile: ChannelProfile,
         report: StudioRunReport,
-    ) -> str:
+    ) -> tuple[str, int]:
         template = str(item.get("template") or "").strip()
+        route_kind, canonical_template = resolve_mograph_template(template)
+        if not route_kind:
+            raise StageFailure(
+                "mograph",
+                "unknown_mograph_template",
+                f"template MoGraph desconhecido: {template!r}",
+            )
         params = item.get("params")
         params_dict = dict(params) if isinstance(params, Mapping) else {}
         start_sec = float(item.get("start_sec") or 0.0)
@@ -2930,11 +3118,27 @@ class StudioRunner:
         asset_id = _slug_asset_id(str(item.get("asset_id") or "mograph"), "mograph")
         out_path = layout.motion_dir / f"plan_{asset_id}.webm"
         params_json = json.dumps(params_dict, ensure_ascii=False)
-        if template == "site_3d":
+        if route_kind == "site_3d":
             command = self._worker_command(
                 "vf-mograph",
                 "vf-mograph",
                 "render-site3d",
+                "--payload-json",
+                params_json,
+                "--out",
+                str(out_path),
+                "--aspect-preset",
+                plan.aspect_preset,
+                "--duration",
+                str(duration),
+            )
+        elif route_kind == "card":
+            command = self._worker_command(
+                "vf-mograph",
+                "vf-mograph",
+                "render-card",
+                "--kind",
+                canonical_template,
                 "--payload-json",
                 params_json,
                 "--out",
@@ -2950,7 +3154,7 @@ class StudioRunner:
                 "vf-mograph",
                 "render-template",
                 "--template",
-                self._mograph_render_template(template),
+                canonical_template,
                 "--params",
                 params_json,
                 "--out",
@@ -2982,7 +3186,7 @@ class StudioRunner:
             path = output_dir / path
         report.warnings.extend(_payload_warnings(payload))
         _ = job_path
-        return str(path)
+        return str(path), self._mograph_peak_frame_ms(payload)
 
     def _render_auto_graphic(
         self,
@@ -3582,6 +3786,13 @@ class StudioRunner:
         if vault_id <= 0:
             vault_id = int(item.get("vault_asset_id") or 0)
         linked_slot_id = str(item.get("linked_slot_id") or "")
+        linked_asset_id = str(
+            item.get("event_asset_id")
+            or item.get("linked_asset_id")
+            or ""
+        )
+        if not linked_asset_id and linked_slot_id:
+            linked_asset_id = _slug_asset_id(linked_slot_id, "")
         linked_duration = float(slot_durations.get(linked_slot_id, 2.5))
         max_duration = max(0.1, min(15.0, linked_duration))
         category = str(item.get("category") or "whoosh")
@@ -3603,7 +3814,7 @@ class StudioRunner:
             "creator": str(candidate.get("creator") or ""),
             "license": str(candidate.get("license") or "local_curated"),
             "license_version": str(candidate.get("license_version") or ""),
-            "event_asset_id": str(item.get("linked_asset_id") or ""),
+            "event_asset_id": linked_asset_id,
             "vault_asset_id": vault_id,
         }
         if linked_slot_id:

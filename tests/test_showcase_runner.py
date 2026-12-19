@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import json
+import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
+
+from vf_core.cli_bridge import WorkerBridgeError
 
 ROOT = Path(__file__).resolve().parents[1]
 TOOLS = ROOT / "tools"
@@ -325,6 +329,8 @@ def test_build_comparison_writes_html_with_relative_final_links(
             "ok": True,
             "engine": engine,
             "status": "completed",
+            "execution_mode": "native",
+            "decup_execution_mode": "native",
             "edited_transcript_path": str(transcript_path),
             "audio_envelope_path": str(envelope_path),
             "kdenlive_path": str(final),
@@ -352,6 +358,57 @@ def test_build_comparison_writes_html_with_relative_final_links(
     assert payload["ok"] is True
     assert payload["comparison_html_path"] == str(html_path.resolve())
     assert payload["golden_mode"] == "explicit_golden"
+    assert report["execution_notes"] == {
+        "vf_cut": "native",
+        "vf_decup": "native",
+    }
+    assert payload["execution_notes"]["vf_decup"] == "native"
+    assert payload["decup_execution_modes"] == {
+        "vf_cut": "native",
+        "vf_decup": "native",
+    }
+    assert "Modo de execução" in html_text
+    assert "native" in html_text
+
+    fallback_out = tmp_path / "showcase_out_fallback"
+    fallback_out.mkdir(parents=True)
+    fallback_engines = {
+        **engines,
+        "vf_decup": {
+            **engines["vf_decup"],
+            "execution_mode": None,
+            "decup_execution_mode": "seeded_fallback_aligner_unavailable",
+        },
+    }
+    fallback_report, fallback_html_path, fallback_json_path = (
+        showcase_runner._build_comparison(
+            showcase_out=fallback_out,
+            engines=fallback_engines,
+            golden_model=golden,
+            golden_mode="explicit_golden",
+            video_name="showcase_video.mp4",
+            source_duration=12.0,
+        )
+    )
+    fallback_html = fallback_html_path.read_text(encoding="utf-8")
+    assert fallback_report["execution_notes"]["vf_decup"] == (
+        "seeded_fallback_aligner_unavailable"
+    )
+    assert "seeded_fallback_aligner_unavailable" in fallback_html
+    assert "execution-notes warning" in fallback_html
+    assert "Aviso de execução" in fallback_html
+    fallback_payload = json.loads(
+        fallback_json_path.read_text(encoding="utf-8")
+    )
+    assert fallback_payload["execution_notes"]["vf_decup"] == (
+        "seeded_fallback_aligner_unavailable"
+    )
+    assert fallback_payload["decup_execution_modes"]["vf_decup"] == (
+        "seeded_fallback_aligner_unavailable"
+    )
+    assert fallback_payload["benchmark"]["execution_notes"]["vf_decup"] == (
+        "seeded_fallback_aligner_unavailable"
+    )
 
 
 def _fake_fixture_result(target: Path) -> dict[str, Any]:
@@ -417,6 +474,8 @@ def test_run_showcase_report_contract_and_fail_closed(
             "ok": True,
             "engine": engine,
             "status": "completed",
+            "execution_mode": "native",
+            "decup_execution_mode": "native",
             "output_dir": str(engine_out),
             "job_state_path": str(job_state),
             "edited_transcript_path": "",
@@ -521,6 +580,40 @@ def test_run_showcase_report_contract_and_fail_closed(
     )
     assert saved["ok"] is True
     assert saved["missing_effects"] == []
+    assert report["decup_execution_modes"] == {
+        "vf_cut": "native",
+        "vf_decup": "native",
+    }
+    assert report["execution_notes"] == {
+        "vf_cut": "native",
+        "vf_decup": "native",
+    }
+
+    def fallback_engine(**kwargs: Any) -> dict[str, Any]:
+        summary = fake_run_engine(**kwargs)
+        if kwargs["engine"] == "vf_decup":
+            summary["execution_mode"] = "seeded_fallback_aligner_unavailable"
+            summary["decup_execution_mode"] = (
+                "seeded_fallback_aligner_unavailable"
+            )
+        return summary
+
+    monkeypatch.setattr(showcase_runner, "_run_engine", fallback_engine)
+    fallback_report = showcase_runner.run_showcase(
+        target,
+        synthetic=True,
+        workspace_root=ROOT,
+    )
+    assert fallback_report["ok"] is True
+    assert fallback_report["decup_execution_modes"]["vf_decup"] == (
+        "seeded_fallback_aligner_unavailable"
+    )
+    assert fallback_report["execution_notes"]["vf_decup"] == (
+        "seeded_fallback_aligner_unavailable"
+    )
+    assert "vf_decup:seeded_fallback_aligner_unavailable" in (
+        fallback_report["warnings"]
+    )
 
     def failing_engine(**kwargs: Any) -> dict[str, Any]:
         if kwargs["engine"] == "vf_decup":
@@ -539,3 +632,161 @@ def test_run_showcase_report_contract_and_fail_closed(
     assert "dual_decup" in failed["missing_effects"]
     assert Path(failed["comparison_html_path"]).is_file()
     assert any("vf_decup" in error for error in failed["errors"])
+
+
+class _ScriptedStudio:
+    def __init__(self, reports: list[Any]) -> None:
+        self.reports = list(reports)
+        self.calls = 0
+
+    def run(self, _spec: Any) -> Any:
+        self.calls += 1
+        return self.reports.pop(0)
+
+
+def _report(ok: bool, code: str = "") -> Any:
+    errors = (
+        []
+        if ok
+        else [{"code": code or "decup_failed", "message": code}]
+    )
+    return SimpleNamespace(ok=ok, errors=errors)
+
+
+def test_decup_fallback_only_on_aligner_unavailable() -> None:
+    spec = SimpleNamespace()
+
+    native_studio = _ScriptedStudio([_report(True)])
+    seeds: list[bool] = []
+    native_report, mode = showcase_runner._run_decup_with_fallback(
+        studio=native_studio,
+        decup_spec=spec,
+        engine="vf_decup",
+        allow_seed_fallback=True,
+        seed_fn=lambda: seeds.append(True) or True,
+    )
+    assert native_report.ok is True
+    assert mode == "native"
+    assert native_studio.calls == 1
+    assert seeds == []
+
+    fallback_studio = _ScriptedStudio(
+        [_report(False, "aligner_unavailable"), _report(True)]
+    )
+    seed_calls: list[bool] = []
+    fallback_report, fallback_mode = showcase_runner._run_decup_with_fallback(
+        studio=fallback_studio,
+        decup_spec=spec,
+        engine="vf_decup",
+        allow_seed_fallback=True,
+        seed_fn=lambda: seed_calls.append(True) or True,
+    )
+    assert fallback_report.ok is True
+    assert fallback_mode == "seeded_fallback_aligner_unavailable"
+    assert fallback_studio.calls == 2
+    assert seed_calls == [True]
+
+    failed_studio = _ScriptedStudio([_report(False, "validation_error")])
+    failed_seeds: list[bool] = []
+    with pytest.raises(showcase_runner.ShowcaseError) as exc_info:
+        showcase_runner._run_decup_with_fallback(
+            studio=failed_studio,
+            decup_spec=spec,
+            engine="vf_decup",
+            allow_seed_fallback=True,
+            seed_fn=lambda: failed_seeds.append(True) or True,
+        )
+    assert exc_info.value.code == "validation_error"
+    assert failed_studio.calls == 1
+    assert failed_seeds == []
+
+    retry_failed_studio = _ScriptedStudio(
+        [_report(False, "aligner_unavailable"), _report(False, "media_error")]
+    )
+    retry_seeds: list[bool] = []
+    with pytest.raises(showcase_runner.ShowcaseError) as retry_exc:
+        showcase_runner._run_decup_with_fallback(
+            studio=retry_failed_studio,
+            decup_spec=spec,
+            engine="vf_decup",
+            allow_seed_fallback=True,
+            seed_fn=lambda: retry_seeds.append(True) or True,
+        )
+    assert retry_exc.value.code == "media_error"
+    assert retry_failed_studio.calls == 2
+    assert retry_seeds == [True]
+
+    cut_studio = _ScriptedStudio([_report(False, "aligner_unavailable")])
+    cut_seeds: list[bool] = []
+    with pytest.raises(showcase_runner.ShowcaseError) as cut_exc:
+        showcase_runner._run_decup_with_fallback(
+            studio=cut_studio,
+            decup_spec=spec,
+            engine="vf_cut",
+            allow_seed_fallback=True,
+            seed_fn=lambda: cut_seeds.append(True) or True,
+        )
+    assert cut_exc.value.code == "aligner_unavailable"
+    assert cut_seeds == []
+
+
+def test_structured_worker_runner_preserves_error_code_on_exit_one(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def failing_protocol(command: list[str], **_kwargs: Any) -> Any:
+        return subprocess.CompletedProcess(
+            command,
+            1,
+            stdout=json.dumps(
+                {"ok": False, "error_code": "aligner_unavailable"}
+            ),
+            stderr="",
+        )
+
+    monkeypatch.setattr(showcase_runner.subprocess, "run", failing_protocol)
+    payload = showcase_runner._structured_worker_runner(
+        [
+            "uv",
+            "run",
+            "--project",
+            "packages/vf-decupp",
+            "vf-decup",
+            "protocol-run",
+            "--request-json",
+            "request.json",
+        ],
+        cwd=ROOT,
+        timeout_sec=10.0,
+    )
+    assert payload["ok"] is False
+    assert payload["error_code"] == "aligner_unavailable"
+
+    def broken_protocol(command: list[str], **_kwargs: Any) -> Any:
+        return subprocess.CompletedProcess(
+            command,
+            1,
+            stdout="not-json",
+            stderr="traceback",
+        )
+
+    monkeypatch.setattr(
+        showcase_runner.subprocess,
+        "run",
+        broken_protocol,
+    )
+    with pytest.raises(WorkerBridgeError) as exc_info:
+        showcase_runner._structured_worker_runner(
+            [
+                "uv",
+                "run",
+                "--project",
+                "packages/vf-decupp",
+                "vf-decup",
+                "protocol-run",
+                "--request-json",
+                "request.json",
+            ],
+            cwd=ROOT,
+            timeout_sec=10.0,
+        )
+    assert exc_info.value.code == "worker_failed"

@@ -32,6 +32,7 @@ from vf_core.envelope import (
     compile_envelope_kdenlive,
 )
 from vf_core.ffmpeg import find_ffmpeg, run_ffmpeg_safe
+from vf_core.profiles import ChannelProfile
 from vf_core.workspace import ensure_project_layout
 from vf_orchestrator.models import StudioRunSpec
 from vf_orchestrator.runner import StudioRunner
@@ -1137,6 +1138,93 @@ def test_multi_source_uses_core_timeline_local_pool_and_narrator_pip(
     assert "qtblend" in final.read_text(encoding="utf-8")
 
 
+def test_multi_source_b_roll_source_round_robin_and_pip_metadata(
+    media_templates: dict[str, Path],
+    tmp_path: Path,
+) -> None:
+    media = _copy_media(media_templates, tmp_path)
+    source_one = tmp_path / "pool_one" / "source_one.mp4"
+    source_two = tmp_path / "pool_two" / "source_two.mp4"
+    for source in (source_one, source_two):
+        source.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(media_templates["video"], source)
+    presenter = tmp_path / "presenter.mp4"
+    shutil.copyfile(media_templates["video"], presenter)
+    studio, fake = _make_runner(media)
+    _ = fake
+    out = tmp_path / "multi_offsets_out"
+    pip_face_box = [0.55, 0.35, 0.22, 0.28]
+    slots: list[dict[str, Any]] = []
+    for index in range(4):
+        start = round(0.05 + index * 0.2, 2)
+        item: dict[str, Any] = {
+            "asset_id": f"b{index + 1}",
+            "candidate_id": "local-video-1",
+            "local_path": str(media["broll"]),
+            "kind": "video",
+            "source": "b_roll_source",
+            "start_sec": start,
+            "end_sec": round(start + 0.2, 2),
+            "motion": "zoom_in",
+        }
+        if index in {0, 2}:
+            item["pip_narrator"] = True
+            item["pip_corner"] = "top_left"
+        slots.append(item)
+    spec = StudioRunSpec(
+        mode="multi_source",
+        inputs=[
+            MediaInputSpec(path=str(media["video"]), role="a_roll", label="host"),
+            MediaInputSpec(
+                path=str(source_one),
+                role="b_roll_source",
+                label="pool_one",
+                start_sec=0.1,
+                end_sec=1.1,
+            ),
+            MediaInputSpec(
+                path=str(source_two),
+                role="b_roll_source",
+                label="pool_two",
+                start_sec=0.0,
+                end_sec=0.6,
+            ),
+        ],
+        output_dir=str(out),
+        channel_profile="default",
+        decup_engine="vf_cut",
+        decup_profile="balanced",
+        narrator_pip=False,
+        narrator_pip_source=str(presenter),
+        narrator_pip_face_box=pip_face_box,
+        broll_items=slots,
+        stages=["decup", "broll", "mograph", "audio", "captions", "finalize"],
+    )
+    report = studio.run(spec)
+    assert report.ok is True, report.errors
+    items_path = out / "_dados" / "state" / "broll_items.json"
+    placements = json.loads(items_path.read_text(encoding="utf-8"))
+    assert len(placements) == 4
+    offsets = [float(item["source_in_sec"]) for item in placements]
+    assert offsets == pytest.approx([0.1, 0.0, 0.6, 0.3], abs=1e-6)
+    assert len(set(offsets)) == 4
+    for index, placement in enumerate(placements):
+        if index in {0, 2}:
+            assert placement["pip_narrator"] is True
+            assert placement["pip_corner"] == "top_left"
+            assert placement["pip_source_path"] == str(presenter.resolve())
+            assert placement["pip_face_box"] == pytest.approx(pip_face_box)
+        else:
+            assert placement.get("pip_narrator", False) is False
+            assert "pip_source_path" not in placement
+            assert "pip_face_box" not in placement
+    hinted = StudioRunner._broll_pip_face_box(
+        StudioRunSpec(),
+        ChannelProfile(name="hint", speaker_x_hint=0.42),
+    )
+    assert hinted == pytest.approx([0.42, 0.35, 0.22, 0.30])
+
+
 def test_resume_after_audio_failure_skips_completed_stages(
     media_templates: dict[str, Path],
     tmp_path: Path,
@@ -1298,7 +1386,7 @@ def test_root_recipes_channels_and_themes_migrated() -> None:
     recipes = sorted((root / "recipes").glob("*.md"))
     themes = sorted((root / "themes").glob("*.json"))
     assert len(channels) == 8
-    assert len(recipes) == 14
+    assert len(recipes) == 15
     assert {path.stem for path in themes} == {"bernardes_ai", "canal_principal"}
     for path in channels:
         data = json.loads(path.read_text(encoding="utf-8"))

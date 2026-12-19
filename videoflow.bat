@@ -31,7 +31,7 @@ goto :usage_error
 :menu
 set "INTERACTIVE=1"
 set "CMD="
-echo ==== VideoFlow 0.3.0 - videoflow.bat ====
+echo ==== VideoFlow 0.4.0 - videoflow.bat ====
 echo Pasta: %ROOT%
 echo [1] Instalar completo (extras + Playwright Chromium + TesteRapido)
 echo [2] Instalar leve (--lite, sem extras CUDA/SigLIP pesados)
@@ -84,7 +84,7 @@ goto :install_collect
 
 :install_common
 echo ============================================
-echo  VideoFlow 0.3.0 - instalacao unificada
+echo  VideoFlow 0.4.0 - instalacao unificada
 echo ============================================
 where uv >nul 2>nul
 if errorlevel 1 goto :install_install_uv

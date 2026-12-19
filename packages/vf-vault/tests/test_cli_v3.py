@@ -161,7 +161,7 @@ def test_cli_search_sfx_lexical(
 # -- export / match --no-sfx / mcp-config -----------------------------------------------
 
 
-def test_cli_export_fcpxml_and_no_sfx_flag(
+def test_cli_export_plan_json_and_no_sfx_flag(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
@@ -181,32 +181,37 @@ def test_cli_export_fcpxml_and_no_sfx_flag(
     srt_path.write_text(
         "1\n00:00:01,000 --> 00:00:03,500\nred car driving\n", encoding="utf-8"
     )
-    out_path = tmp_path / "timeline.fcpxml"
+    out_path = tmp_path / "timeline.json"
     code = main(
         [
-            "export-fcpxml",
+            "export-plan-json",
             "--srt",
             str(srt_path),
             "--out",
             str(out_path),
             "--project-name",
             "CLI Test",
+            "--aspect-preset",
+            "portrait_9_16",
             "--data-dir",
             str(tmp_path / "data"),
         ]
     )
     assert code == 0
-    content = out_path.read_text(encoding="utf-8")
-    assert "<!DOCTYPE fcpxml>" in content
-    assert 'lane="-1"' in content
+    content = json.loads(out_path.read_text(encoding="utf-8"))
+    assert content["kind"] == "kdenlive_plan_draft"
+    assert content["project_name"] == "CLI Test"
+    assert content["aspect_preset"] == "portrait_9_16"
+    assert len(content["brolls"]) == 1
+    assert len(content["sfx"]) == 1
 
     bad_fps = main(
         [
-            "export-fcpxml",
+            "export-plan-json",
             "--srt",
             str(srt_path),
             "--out",
-            str(tmp_path / "bad.fcpxml"),
+            str(tmp_path / "bad.json"),
             "--fps",
             "45",
             "--data-dir",
@@ -218,11 +223,11 @@ def test_cli_export_fcpxml_and_no_sfx_flag(
 
     missing = main(
         [
-            "export-fcpxml",
+            "export-plan-json",
             "--srt",
             str(tmp_path / "missing.srt"),
             "--out",
-            str(tmp_path / "x.fcpxml"),
+            str(tmp_path / "x.json"),
             "--data-dir",
             str(tmp_path / "data"),
         ]
@@ -251,10 +256,10 @@ def test_cli_mcp_config(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> N
     code = main(["mcp-config", "--project-dir", str(tmp_path)])
     assert code == 0
     raw = capsys.readouterr().out
-    assert "broll-factory" in raw
+    assert "vf-vault" in raw
     config = json.loads(raw)
-    server = config["mcpServers"]["broll-factory"]
-    assert server["command"].endswith("broll-factory.bat")
+    server = config["mcpServers"]["vf-vault"]
+    assert server["command"].endswith("vf-vault.bat")
     assert server["args"] == ["mcp"]
     assert server["cwd"] == str(tmp_path.resolve())
 
@@ -264,6 +269,6 @@ def test_cli_mcp_config(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> N
     )
     assert code2 == 0
     config2 = json.loads(capsys.readouterr().out)
-    server2 = config2["mcpServers"]["broll-factory"]
+    server2 = config2["mcpServers"]["vf-vault"]
     assert server2["command"] == sys.executable
     assert "-m" in server2["args"]

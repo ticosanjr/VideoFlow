@@ -60,10 +60,11 @@ vf-core = { workspace = true }
 [tool.hatch.build.targets.wheel]
 packages = ["src/vf_vault"]
 
+[tool.hatch.build.targets.wheel.force-include]
+"AGENTS.md" = "vf_vault/AGENTS.md"
+
 [tool.hatch.build]
 artifacts = [
-    "src/vf_vault/render/templates/*.html",
-    "src/vf_vault/render/templates/*.js",
     "src/vf_vault/api/static/*.html",
     "src/vf_vault/api/static/*.css",
     "src/vf_vault/api/static/*.js",

@@ -15,7 +15,6 @@ from PIL import Image
 
 import vf_vault.media.audio as audio_module
 import vf_vault.pipeline.ingest as ingest_module
-import vf_vault.render.renderer as renderer_module
 from vf_vault.config import Settings
 from vf_vault.db import AssetCreate, AssetRepository
 from vf_vault.extractors.video import download_audio_section
@@ -303,13 +302,23 @@ def test_find_visual_duplicate_ignores_sfx_and_music_embeddings(tmp_path: Path) 
 # -- render_batch_parallel: reuso + isolamento + ordem -------------------------------------------
 
 
+def _tweet_template_path() -> Path:
+    from vf_vault.render_bridge import builtin_templates_via_mograph
+
+    templates = builtin_templates_via_mograph().get("templates") or []
+    for item in templates:
+        if isinstance(item, dict) and item.get("slug") == "tweet":
+            return Path(str(item["file_path"]))
+    raise AssertionError("template tweet não encontrado no vf-mograph")
+
+
 def _tweet_job(job_id: str, output: Path, text: str) -> RenderJob:
     payload = TweetCardPayload(
         author_name="Ana", author_handle="ana", text=text
     ).model_dump(mode="json")
     return RenderJob(
         job_id=job_id,
-        template_path=renderer_module._TWEET_TEMPLATE,
+        template_path=_tweet_template_path(),
         payload=payload,
         output_path=output,
         options=RenderOptions(

@@ -1,4 +1,4 @@
-# Arquitetura — VideoFlow 0.3.0
+# Arquitetura — VideoFlow 0.4.0
 
 Este documento descreve as fronteiras, os contratos compartilhados e o fluxo
 de dados do monorepo. A regra central é: **pacotes irmãos nunca importam
@@ -38,7 +38,10 @@ JSON estrito em `stdout` e artefatos em disco.
   `DecupRequest`/`DecupResult` via `protocol-run`, com métricas e artefatos
   equivalentes.
 - **Asset Producers**: cada pacote gera/gerencia um tipo de ativo e compila
-  seu estágio via `vf_core.envelope` (sem importar irmãos).
+  seu estágio via `vf_core.envelope` (sem importar irmãos). O `vf-vault` usa
+  `render_bridge` CLI JSON para obter catálogo/schemas/templates do
+  `vf-mograph` (sem cópia local de templates; `default_alpha_format="webm"`) e
+  exporta planos JSON Kdenlive (`export-plan-json`) sem exportador FCPXML.
 - **Planejador (`vf-planner`)**: gera `PlannerBrief` compacto e `EditPlan`
   validado fail-closed; consulta o Vault somente via CLI JSON e nunca importa
   pacotes irmãos.
@@ -88,7 +91,7 @@ resolvidos e absolutizados ao copiar o estado para outra pasta
 | `AudioEnvelope` | `vf_core.contracts` | Envelope de áudio (`rms_db_10ms`, etc.) usado por legendas e validação |
 | `RecipeSpec` | `vf_core.recipe_spec` | Bloco `recipe_spec:json` das receitas Markdown: cadências, durações, templates/efeitos permitidos, regras de SFX/música/legendas |
 | `EditPlan` (`BrollIntent`, `MoGraphIntent`, `CameraFxIntent`, `SfxIntent`, `MusicIntent`, `CaptionIntent`) | `vf_core.edit_plan` | Plano editorial restrito e validado por `validate_edit_plan` contra receita, duração real e `VaultEnumCatalog` |
-| `GoldenReferenceSpec` / `DecupComparisonReport` | `vf_core.golden_benchmark` | Golden Set determinístico, avaliação de recall/silêncios e comparativo HTML/JSON `vf-cut` vs `vf-decup` |
+| `GoldenReferenceSpec` / `DecupComparisonReport` | `vf_core.golden_benchmark` | Golden Set determinístico, avaliação de recall/silêncios e comparativo HTML/JSON `vf-cut` vs `vf-decup` (inclui `execution_notes` por motor, com aviso visual de fallback) |
 | `BaseTimeline` | `vf_core.envelope` | Timeline base compilável com perfil Kdenlive, assets e tracks (A1/V1 e multi-fonte) |
 | `DecupRequest` / `DecupResult` | `vf_core.decup_protocol` | Contrato agnóstico de execução dos motores de decupagem |
 | `ChannelProfile` | `vf_core.profiles` | Defaults editoriais por canal (tema, legendas, áudio, B-roll, câmera, `decup_engine`, `decup_profile`) |
@@ -105,7 +108,11 @@ resolvidos e absolutizados ao copiar o estado para outra pasta
 - **V1** fonte A-roll com `camera_fx` (keyframes `qtblend` de zoom/pan/punch/drop);
 - **V2** B-roll vídeo/imagem (Ken Burns via `qtblend`), recortado para não
   colidir com gráficos quando aplicável;
-- **V3** PiP do narrador/presentador e sobreposições de sujeito;
+- **V3** PiP do narrador/presentador e sobreposições de sujeito; B-rolls
+  aprovados com `meta["pip_narrator"] = True` sintetizam automaticamente um
+  clipe V3 por segmento mapeado (`map_edited_window_to_source`), com
+  `source_in_frame` exato, `z_hint=20`, `allow_broll_overlap=True` e fonte
+  auxiliar opcional via `pip_source_path` (suprimido em `hide_v1`);
 - **V4** MoGraph HTML (WebM VP9 Alpha) e textos atrás do apresentador;
 - **V5** legendas nativas `.ass` referenciadas como sidecar
   `<projeto>.kdenlive.ass` com `avfilter.subtitles`.
@@ -142,9 +149,16 @@ colisões entre faixas gráficas.
    plano determinístico `--edit-plan`/`explicit_plan`. O `JobState` guarda
    `edit_plan.json` + `planner_brief.json`; violações falham fechadas.
 3. `broll` — `vf-broll` busca/aplica B-roll vídeo/imagem em V2; PiP do narrador
-   em V3 quando solicitado.
+   em V3 quando solicitado (automático por slot via `pip_narrator`). Em
+   `multi_source`, entradas `b_roll_source` são probeadas por duração real e os
+   `source_in_sec` são distribuídos em round-robin com passos determinísticos
+   dentro de `[start_sec, end_sec]`; `pip_source_path`/`pip_face_box` são
+   propagados ao estágio.
 4. `mograph` — `vf-mograph` renderiza cards/templates/site 3D em WebM VP9 Alpha
-   e aplica `camera_fx` na V1.
+   (13 cards unificados, `site_3d` e templates nativos; templates desconhecidos
+   falham com `unknown_mograph_template`) e aplica `camera_fx` na V1. O
+   sidecar `<arquivo>.webm.manifest.json` preserva `timing`/`asset_timings`
+   (`peak_frame_ms`, `duration_ms`, `content_hash`) para o sync de SFX.
 5. `audio` — `vf-audio` normaliza diálogo (`-16 LUFS` alvo), aplica música com
    ducking e SFX alinhados (`peak_frame_ms`).
 6. `captions` — `vf-captions` gera `.ass` nativo respeitando safe area e
@@ -177,19 +191,26 @@ ainda `showcase_out/shorts/short_derived_9x16.kdenlive`,
 `short_standalone_9x16.kdenlive`, `dashboard.html` e
 `showcase_report.json` (`ok`, `melt_executed: false`, `missing_effects`,
 `engines_validated`, `planner_mode_used`). Falha de um motor mantém o HTML com
-o erro e retorna exit code `1` (fail-closed).
+o erro e retorna exit code `1` (fail-closed). O runner tenta `vf-decup`
+nativamente primeiro; só em `error_code="aligner_unavailable"` executa o seed
+determinístico derivado do `vf-cut` e reexecuta planner/export reais, marcando
+`execution_mode` como `seeded_fallback_aligner_unavailable` (ou `native`) em
+`showcase_report.json` e no comparativo.
 
 ## Fronteiras de release e documentação local
 
 - `Legado/` é referência histórica somente leitura e é excluído de Git,
   Repomix e do ZIP de release.
 - `scripts/pack_repomix.py` sincroniza `output.filePath` dos quatro configs
-  versionados (`0.3.0`) e falha fechado se `repomix`/`npx` faltar, se o
+  versionados (`0.4.0`) e falha fechado se `repomix`/`npx` faltar, se o
   arquivo sair vazio ou se o conteúdo incluir entradas de origem `Legado/`;
   os configs incluem `packages/vf-planner/src/**/*.py` e
   `packages/vf-planner/AGENTS.md`.
 - `scripts/build_release.py` valida lint e testes transversais, exige
-  `packages/vf-planner` no ZIP, coleta os arquivos permitidos, normaliza `.bat`
-  em CRLF, bloqueia `Legado/`, `.env`, caches, `TesteRapido/` e `releases/`,
-  gera o ZIP Windows `videoflow-studio-0.3.0-windows.zip` e `SHA256SUMS.txt`,
-  e verifica o pacote com `--verify-zip`.
+  `packages/vf-planner` (com README), `packages/vf-vault/AGENTS.md`,
+  `docs/MIDIA_APROVADA.md` e `recipes/testar_vf_decup.md` no ZIP, coleta os
+  arquivos permitidos, normaliza `.bat` em CRLF, bloqueia `Legado/`, `.env`,
+  caches, `TesteRapido/`, `releases/`, `packages/vf-vault/.../render/templates/`
+  e `pipeline/export.py` (FCPXML), gera o ZIP Windows
+  `videoflow-studio-v0.4.0-windows.zip` e `SHA256SUMS.txt`, e verifica o pacote
+  com `--verify-zip`.

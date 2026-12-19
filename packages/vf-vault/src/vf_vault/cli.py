@@ -12,7 +12,7 @@ import re
 import shutil
 import sys
 import tempfile
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, cast, get_args
 from urllib.parse import urlparse
@@ -55,7 +55,7 @@ from vf_vault.logging_utils import (
     configure_log_store,
 )
 from vf_vault.media.ffmpeg import compose_video_over_wallpaper
-from vf_vault.pipeline.export import export_match_plan_fcpxml
+from vf_vault.pipeline.export_plan import export_match_plan_json
 from vf_vault.pipeline.ingest import (
     BatchIngestReport,
     IngestPipeline,
@@ -88,7 +88,6 @@ from vf_vault.pipeline.recipes import (
 from vf_vault.pipeline.sfx import SfxIngestPipeline
 from vf_vault.render.cards import (
     CARD_REGISTRY,
-    get_card_catalog,
     preview_card_png,
     render_card,
 )
@@ -99,21 +98,22 @@ from vf_vault.render.renderer import (
     Site3DPayload,
     SiteRenderConfig,
     TweetCardPayload,
-    render_headline_card,
-    render_quote_card,
     render_site_3d,
-    render_tweet_card,
 )
 from vf_vault.render.styles_config import (
     CARD_STYLE_PRESETS,
     CardStyleConfig,
     EasingCurve,
 )
-from vf_vault.render.templates_manager import inspect_any_template_schema
 from vf_vault.render.wallpapers import (
     WALLPAPER_PRESETS,
     WallpaperConfig,
     render_wallpaper_png,
+)
+from vf_vault.render_bridge import (
+    RenderBridgeError,
+    cards_catalog_via_mograph,
+    resolve_template_schema_via_mograph,
 )
 from vf_vault.search.embedder import (
     SemanticSearchEngine,
@@ -597,7 +597,8 @@ def _cmd_render_tweet(args: argparse.Namespace) -> int:
         alpha=bool(args.alpha),
     )
     try:
-        render_tweet_card(
+        render_card(
+            "tweet",
             payload,
             output_path,
             RenderOptions(
@@ -810,7 +811,8 @@ def _cmd_render_headline(args: argparse.Namespace) -> int:
             payload = payload.model_copy(
                 update={"image_data_uri": download_image_as_data_uri(payload.image_data_uri)}
             )
-        render_headline_card(
+        render_card(
+            "headline",
             payload,
             output_path,
             RenderOptions(
@@ -839,7 +841,8 @@ def _cmd_render_quote(args: argparse.Namespace) -> int:
         return 1
     settings = _settings_from_args(args)
     try:
-        render_quote_card(
+        render_card(
+            "quote",
             payload,
             output_path,
             RenderOptions(
@@ -1053,7 +1056,7 @@ def _cmd_search_sfx(args: argparse.Namespace) -> int:
     return 0
 
 
-def _cmd_export_fcpxml(args: argparse.Namespace) -> int:
+def _cmd_export_plan_json(args: argparse.Namespace) -> int:
     srt_path = Path(args.srt)
     if not srt_path.exists():
         print(f"arquivo SRT não encontrado: {srt_path}", file=sys.stderr)
@@ -1078,14 +1081,15 @@ def _cmd_export_fcpxml(args: argparse.Namespace) -> int:
                 engine,
                 music_query=str(getattr(args, "music_query", "") or ""),
             )
-        dest = export_match_plan_fcpxml(
+        dest = export_match_plan_json(
             plan,
             Path(args.out),
             project_name=str(args.project_name),
+            aspect_preset=str(getattr(args, "aspect_preset", "landscape_16_9")),
             fps=int(args.fps),
         )
     except (OSError, RuntimeError, ValueError) as exc:
-        print(f"erro ao exportar FCPXML: {exc}", file=sys.stderr)
+        print(f"erro ao exportar plano JSON: {exc}", file=sys.stderr)
         return 1
     print(str(dest))
     return 0
@@ -1100,11 +1104,11 @@ def _cmd_mcp_config(args: argparse.Namespace) -> int:
         command = sys.executable
         mcp_args = ["-m", "vf_vault.cli", "mcp"]
     else:
-        command = str(project_dir / "broll-factory.bat")
+        command = str(project_dir / "vf-vault.bat")
         mcp_args = ["mcp"]
     config = {
         "mcpServers": {
-            "broll-factory": {
+            "vf-vault": {
                 "command": command,
                 "args": mcp_args,
                 "cwd": str(project_dir),
@@ -1559,18 +1563,37 @@ def _card_title(payload: dict[str, object], kind: str) -> str:
 def _cmd_card_catalog(args: argparse.Namespace) -> int:
     settings = _settings_from_args(args)
     repo = _build_repo(settings)
-    custom = {record.name: record.style for record in repo.list_card_presets()}
-    catalog = get_card_catalog(custom)
-    catalog_any: dict[str, Any] = catalog
+    try:
+        raw_catalog = cards_catalog_via_mograph()
+    except RenderBridgeError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    catalog: dict[str, Any] = {
+        key: value for key, value in raw_catalog.items() if key != "ok"
+    }
+    style_presets = dict(
+        cast(Mapping[str, object], catalog.get("style_presets") or {})
+    )
+    for record in repo.list_card_presets():
+        style = record.style
+        style_presets[record.name] = (
+            style.model_dump(mode="json")
+            if hasattr(style, "model_dump")
+            else dict(cast(Mapping[str, object], style))
+        )
+    catalog["style_presets"] = style_presets
+    catalog["presets"] = style_presets
     if getattr(args, "json", False):
         print(json.dumps(catalog, ensure_ascii=False))
     else:
-        for card in catalog_any["cards"]:
+        for card in cast(list[dict[str, object]], catalog["cards"]):
             print(f"{card['kind']}: {card['label']} ({card['default_tag']})")
-        print(f"presets: {', '.join(sorted(catalog_any['style_presets']))}")
-        print(f"looks: {', '.join(catalog_any['look_effects'])}")
-        print(f"transitions: {', '.join(catalog_any['transition_effects'])}")
-        print(f"aspects: {', '.join(catalog_any['aspects'])}")
+        print(f"presets: {', '.join(sorted(style_presets))}")
+        print(f"looks: {', '.join(cast(list[str], catalog['look_effects']))}")
+        print(
+            f"transitions: {', '.join(cast(list[str], catalog['transition_effects']))}"
+        )
+        print(f"aspects: {', '.join(cast(list[str], catalog['aspects']))}")
     return 0
 
 
@@ -2170,7 +2193,10 @@ def _cmd_inspect_template(args: argparse.Namespace) -> int:
     settings = _settings_from_args(args)
     repo = _build_repo(settings)
     try:
-        schema = inspect_any_template_schema(target_text, repo=repo)
+        schema = resolve_template_schema_via_mograph(target_text, repo=repo)
+    except RenderBridgeError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
     except ValueError as exc:
         print(str(exc), file=sys.stderr)
         return 2
@@ -2995,17 +3021,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_search_sfx.set_defaults(handler=_cmd_search_sfx)
 
     p_export = subparsers.add_parser(
-        "export-fcpxml", parents=[common], help="exportar plano SRT para FCPXML"
+        "export-plan-json",
+        parents=[common],
+        help="exportar plano SRT para rascunho JSON Kdenlive/edit_plan",
     )
     p_export.add_argument("--srt", required=True)
     p_export.add_argument("--out", required=True)
     p_export.add_argument("--project-name", default="broll_plan")
+    p_export.add_argument("--aspect-preset", default="landscape_16_9")
     p_export.add_argument("--fps", type=int, default=30)
     p_export.add_argument("--min-score", type=float, default=None)
     p_export.add_argument("--no-sfx", action="store_true")
     p_export.add_argument("--include-music", action="store_true")
     p_export.add_argument("--music-query", default="")
-    p_export.set_defaults(handler=_cmd_export_fcpxml)
+    p_export.set_defaults(handler=_cmd_export_plan_json)
 
     p_mcp_config = subparsers.add_parser(
         "mcp-config", parents=[common], help="imprimir JSON de configuração MCP"

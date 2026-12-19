@@ -1,9 +1,9 @@
-"""Testes da Fase 2 v0.5: pipeline de música, busca e export FCPXML."""
+"""Testes da Fase 2 v0.5: pipeline de música, busca e export JSON."""
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
-from xml.etree import ElementTree as ET
 
 import pytest
 from conftest import FakeEmbedder
@@ -12,7 +12,7 @@ from PIL import Image
 from vf_vault.config import Settings
 from vf_vault.db import AssetCreate, AssetRepository
 from vf_vault.media.music_synth import synthesize_music
-from vf_vault.pipeline.export import export_match_plan_fcpxml
+from vf_vault.pipeline.export_plan import export_match_plan_json
 from vf_vault.pipeline.matcher import (
     MatchedSlot,
     MatchPlan,
@@ -224,7 +224,9 @@ def test_attach_music_tracks_no_music_returns_empty(
     assert result.music_tracks == []
 
 
-def test_export_fcpxml_music_lane(env: tuple[Settings, AssetRepository], tmp_path: Path) -> None:
+def test_export_plan_json_music_lane(
+    env: tuple[Settings, AssetRepository], tmp_path: Path
+) -> None:
     _settings, repo = env
     music_id = _direct_music(repo, tmp_path, "tech bed", "a", duration=16.0)
     plan = MatchPlan(
@@ -237,23 +239,16 @@ def test_export_fcpxml_music_lane(env: tuple[Settings, AssetRepository], tmp_pat
     attach_music_tracks(plan, repo, search_engine=None)
     assert plan.music_tracks and plan.music_tracks[0].asset_id == music_id
 
-    output = export_match_plan_fcpxml(plan, tmp_path / "timeline.fcpxml")
-    content = output.read_text(encoding="utf-8")
-    assert "<media-rep" in content
-    root = ET.fromstring(content)
-    resources = root.find("resources")
-    assert resources is not None
-    assets = list(resources.findall("asset"))
-    audio_assets = [a for a in assets if a.attrib.get("hasAudio") == "1"]
-    assert len(audio_assets) == 1
-    assert "format" not in audio_assets[0].attrib
-    assert audio_assets[0].find("media-rep") is not None
-
-    spine = root.find("./library/event/project/sequence/spine")
-    assert spine is not None
-    music_clips = [
-        clip for clip in spine.iter("asset-clip") if clip.attrib.get("lane") == "-2"
-    ]
-    assert len(music_clips) == 1
-    assert music_clips[0].attrib["role"] == "music"
-    assert music_clips[0].attrib["offset"] == "0s"
+    output = export_match_plan_json(
+        plan, tmp_path / "timeline.json", project_name="Music Test"
+    )
+    assert isinstance(output, Path)
+    payload = json.loads(output.read_text(encoding="utf-8"))
+    assert payload["project_name"] == "Music Test"
+    assert payload["aspect_preset"] == "landscape_16_9"
+    assert len(payload["brolls"]) == 1
+    assert payload["brolls"][0]["start_sec"] == 0.0
+    assert len(payload["music"]) == 1
+    assert payload["music"][0]["file_path"] == plan.music_tracks[0].file_path
+    assert payload["music"][0]["asset_id"] == music_id
+    assert payload["music"][0]["start_sec"] == 0.0

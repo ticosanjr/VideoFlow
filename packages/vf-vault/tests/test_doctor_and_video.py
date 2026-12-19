@@ -29,7 +29,7 @@ def test_settings_new_defaults(tmp_path: Path) -> None:
     assert settings.ytdlp_cookies_file is None
     assert settings.ytdlp_cookies_from_browser is None
     assert settings.ytdlp_js_runtime is None
-    assert settings.default_alpha_format == "mov"
+    assert settings.default_alpha_format == "webm"
     assert settings.min_search_score == pytest.approx(0.22)
     assert Settings(min_search_score=0.0).min_search_score == 0.0
     assert Settings(min_search_score=1.0).min_search_score == 1.0

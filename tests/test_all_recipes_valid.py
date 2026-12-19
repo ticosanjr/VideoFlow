@@ -23,7 +23,8 @@ def _load_recipes() -> dict[str, RecipeSpec]:
 
 def test_all_recipes_parse_with_unique_slugs_and_editorial_body() -> None:
     recipes = _load_recipes()
-    assert len(recipes) == 14
+    assert len(recipes) == 15
+    assert "testar_vf_decup.md" in recipes
     slugs = [spec.slug for spec in recipes.values()]
     assert len(slugs) == len(set(slugs))
     for filename, spec in recipes.items():

@@ -1,4 +1,4 @@
-/* broll-factory UI modular (vanilla JS, offline, DOM seguro via textContent). */
+/* vf-vault UI modular (vanilla JS, offline, DOM seguro via textContent). */
 (function () {
   "use strict";
 
@@ -3990,10 +3990,10 @@
     var response = await apiFetch("/api/logs/export?" + params.toString());
     var blob = await response.blob();
     var filename = fmt === "jsonl"
-      ? "broll-factory.jsonl"
+      ? "vf-vault.jsonl"
       : fmt === "txt"
-        ? "broll-factory.txt"
-        : "broll-factory-debug.zip";
+        ? "vf-vault.txt"
+        : "vf-vault-debug.zip";
     var objectUrl = URL.createObjectURL(blob);
     var link = el("a");
     link.href = objectUrl;

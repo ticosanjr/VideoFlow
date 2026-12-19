@@ -122,7 +122,7 @@ def _clean_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 def test_mcp_registry_v2_is_complete_and_paths_exist() -> None:
     registry = setup.load_registry(ROOT)
     assert registry["schema_version"] == 2
-    assert registry.get("workspace_version") == "0.3.0"
+    assert registry.get("workspace_version") == "0.4.0"
     package_names = {item["name"] for item in registry["packages"]}
     assert package_names == EXPECTED_PACKAGES
     for package in registry["packages"]:
@@ -146,8 +146,14 @@ def test_mcp_registry_v2_is_complete_and_paths_exist() -> None:
     assert "vf-orchestrator" in profiles["all"]
     assert "vf-planner" in profiles["all"]
     assert "vf-planner" in profiles["youtube"]
+    assert "vf-decup" in profiles["youtube"]
     assert "vf-planner" in profiles["shorts"]
+    assert "vf-decup" in profiles["shorts"]
     assert "vf-vault" in profiles["vault"]
+    vault_mcp = next(
+        item for item in registry["mcps"] if item["name"] == "vf-vault"
+    )
+    assert vault_mcp["guide"] == "packages/vf-vault/AGENTS.md"
     assert "vf-cut" in profiles["minimal"]
     assert [recipe["name"] for recipe in registry["recipes"]] == [
         "teste-completo",
@@ -164,6 +170,7 @@ def test_mcp_registry_v2_is_complete_and_paths_exist() -> None:
         "short-demo",
         "short-split-broll",
         "short-dark",
+        "testar-vf-decup",
     ]
     for recipe in registry["recipes"]:
         assert (ROOT / str(recipe["source"])).is_file(), recipe["name"]
@@ -370,6 +377,12 @@ def test_prepare_merges_existing_opencode_with_bom_and_spaces(
     assert command_path.is_file()
     assert command_path.read_text(encoding="utf-8").startswith("---\ndescription: ")
     assert (target / "MCP_GUIDES" / "teste-completo.md").is_file()
+    assert (target / ".opencode" / "commands" / "testar-vf-decup.md").is_file()
+    assert (target / "MCP_GUIDES" / "testar-vf-decup.md").is_file()
+    vault_guide = (target / "MCP_GUIDES" / "vf-vault-AGENTS.md").read_text(
+        encoding="utf-8"
+    )
+    assert vault_guide.startswith("# vf-vault guide")
 
     second = setup.register_mcps(target, root=workspace, create=True)
     assert second["ok"] is True
@@ -397,6 +410,7 @@ def test_prepare_profiles_and_global_config_refusal(
         "youtube": {
             "vf-orchestrator",
             "vf-cut",
+            "vf-decup",
             "vf-captions",
             "vf-broll",
             "vf-audio",
@@ -406,6 +420,7 @@ def test_prepare_profiles_and_global_config_refusal(
         "shorts": {
             "vf-orchestrator",
             "vf-cut",
+            "vf-decup",
             "vf-captions",
             "vf-broll",
             "vf-audio",

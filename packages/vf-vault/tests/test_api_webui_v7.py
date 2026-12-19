@@ -254,8 +254,8 @@ def test_mcp_config_payload(tmp_path: Path) -> None:
     response = client.get("/api/mcp-config")
     assert response.status_code == 200
     payload = response.json()
-    server = payload["mcpServers"]["broll-factory"]
-    assert str(server["command"]).endswith("broll-factory.bat")
+    server = payload["mcpServers"]["vf-vault"]
+    assert str(server["command"]).endswith("vf-vault.bat")
     assert server["args"] == ["mcp"]
     assert server["cwd"] == str(Path.cwd().resolve())
 

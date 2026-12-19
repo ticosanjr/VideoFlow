@@ -1,4 +1,4 @@
-"""Servidor MCP (stdio) do broll-factory para editores semi-automáticos."""
+"""Servidor MCP (stdio) do vf-vault para editores semi-automáticos."""
 
 from __future__ import annotations
 
@@ -12,7 +12,6 @@ import shutil
 import tempfile
 from array import array
 from collections.abc import Callable, Mapping, Sequence
-from datetime import UTC, datetime
 from functools import wraps
 from pathlib import Path
 from typing import Any, Literal, cast
@@ -50,7 +49,7 @@ from vf_vault.media.ffmpeg import (
     KenBurnsMotion,
     compose_video_over_wallpaper,
 )
-from vf_vault.pipeline.export import export_match_plan_fcpxml
+from vf_vault.pipeline.export_plan import export_match_plan_json
 from vf_vault.pipeline.ingest import (
     BatchIngestReport,
     IngestPipeline,
@@ -79,8 +78,6 @@ from vf_vault.pipeline.tagging import infer_smart_tags
 from vf_vault.render.cards import (
     CARD_REGISTRY,
     CardKind,
-    get_card_catalog,
-    get_card_schema,
     render_card,
 )
 from vf_vault.render.cards import preview_card_png as preview_card_png_unified
@@ -92,13 +89,19 @@ from vf_vault.render.styles_config import (
     EasingCurve,
 )
 from vf_vault.render.templates_manager import (
-    inspect_any_template_schema,
     inspect_html_template_schema,
     render_managed_template,
 )
 from vf_vault.render.wallpapers import (
     WallpaperConfig,
     render_wallpaper_png,
+)
+from vf_vault.render_bridge import (
+    RenderBridgeError,
+    builtin_template_records_via_mograph,
+    card_schema_via_mograph,
+    cards_catalog_via_mograph,
+    resolve_template_schema_via_mograph,
 )
 from vf_vault.search.embedder import (
     BatchSearchQuery,
@@ -399,9 +402,9 @@ _FIX_HINTS: dict[str, str] = {
     "file_not_found": "verifique se o caminho existe e se o diretório de dados está correto",
     "media_error": "verifique o ffmpeg/ffprobe e a integridade do arquivo de mídia",
     "embedder_unavailable": (
-        "instale o extra de IA (pip install \"broll-factory[ai]\") ou rode o doctor"
+        "instale o extra de IA (pip install \"vf-vault[ai]\") ou rode o doctor"
     ),
-    "unexpected_error": "consulte o doctor (broll-factory doctor) e tente novamente",
+    "unexpected_error": "consulte o doctor (vf-vault doctor) e tente novamente",
 }
 
 
@@ -614,7 +617,7 @@ def call_guarded(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
     return tool_guard(fn)(*args, **kwargs)
 
 
-mcp = FastMCP("broll-factory")
+mcp = FastMCP("vf-vault")
 
 
 def search_broll(
@@ -1003,7 +1006,7 @@ def ingest_sfx(
     raise FileNotFoundError(f"fonte SFX não encontrada: {source}")
 
 
-def export_timeline_fcpxml(
+def export_timeline_plan_json(
     srt_content: str,
     output_path: str,
     project_name: str = "broll_plan",
@@ -1012,8 +1015,9 @@ def export_timeline_fcpxml(
     min_score: float | None = None,
     include_music: bool = False,
     music_query: str = "",
+    aspect_preset: str = "landscape_16_9",
 ) -> dict[str, object]:
-    """Gera o MatchPlan do SRT e exporta FCPXML com B-rolls + SFX."""
+    """Gera o MatchPlan do SRT e exporta rascunho JSON Kdenlive/edit_plan."""
     context = _resolve_context()
     resolved_min_score = (
         context.settings.min_search_score
@@ -1035,15 +1039,18 @@ def export_timeline_fcpxml(
             context.search_engine,
             music_query=music_query,
         )
-    destination = export_match_plan_fcpxml(
+    destination = export_match_plan_json(
         plan,
         Path(output_path),
         project_name=project_name,
+        aspect_preset=aspect_preset,
         fps=int(fps),
     )
+    assert isinstance(destination, Path)
     return {
         "output_path": str(destination),
         "project_name": project_name,
+        "aspect_preset": aspect_preset,
         "fps": int(fps),
         "total_cues": int(plan.total_cues),
         "matched_count": int(plan.matched_count),
@@ -1446,53 +1453,7 @@ def list_html_templates() -> list[dict[str, object]]:
 
 
 def _builtin_html_template_records() -> list[HtmlTemplateRecord]:
-    templates_dir = (
-        Path(__file__).resolve().parent / "render" / "templates"
-    )
-    card_by_file = {
-        info.template_name: info for info in CARD_REGISTRY.values()
-    }
-    created_at = datetime(2026, 1, 1, tzinfo=UTC)
-    records: list[HtmlTemplateRecord] = []
-    for index, path in enumerate(
-        sorted(templates_dir.glob("*.html"), key=lambda item: item.name),
-        start=1,
-    ):
-        info = card_by_file.get(path.name)
-        if info is not None:
-            slug = str(info.kind)
-            name = info.label
-            description = info.description
-            tags = [info.default_tag]
-            sample_data = dict(info.example)
-        elif path.name == "site_3d.html":
-            slug = "site_3d"
-            name = "Site 3D"
-            description = "Página web em perspectiva 3D com scroll suave."
-            tags = ["tipo:template"]
-            sample_data = {}
-        else:
-            slug = path.stem
-            name = path.stem.replace("_", " ").title()
-            description = "Template HTML built-in."
-            tags = ["tipo:template"]
-            sample_data = {}
-        records.append(
-            HtmlTemplateRecord(
-                id=-index,
-                slug=slug,
-                name=name,
-                description=description,
-                file_path=path,
-                sample_data=sample_data,
-                default_duration_sec=5.0,
-                tags=tags,
-                labels=[],
-                created_at=created_at,
-                updated_at=created_at,
-            )
-        )
-    return records
+    return cast(list[HtmlTemplateRecord], builtin_template_records_via_mograph())
 
 
 def list_available_templates() -> dict[str, object]:
@@ -1500,7 +1461,14 @@ def list_available_templates() -> dict[str, object]:
     context = _resolve_context()
     cards: list[dict[str, object]] = []
     for kind, info in CARD_REGISTRY.items():
-        schema = get_card_schema(kind)
+        schema_payload = card_schema_via_mograph(kind)
+        schema_raw = schema_payload.get("schema")
+        if not isinstance(schema_raw, Mapping):
+            raise RenderBridgeError(
+                "invalid_mograph_response",
+                f"schema inválido para card {kind!r}",
+            )
+        schema = dict(schema_raw)
         schema_fields = cast(list[dict[str, object]], schema["fields"])
         cards.append(
             {
@@ -1554,7 +1522,9 @@ def inspect_template_schema(
     if not clean:
         raise LookupError("slug_or_kind não pode ser vazio")
     try:
-        return inspect_any_template_schema(clean, repo=context.repo)
+        return resolve_template_schema_via_mograph(clean, repo=context.repo)
+    except RenderBridgeError:
+        raise
     except ValueError as exc:
         message = str(exc).casefold()
         if "não encontrado" in message or "desconhecido" in message:
@@ -2071,11 +2041,23 @@ def _mcp_card_title(payload: dict[str, object], kind: str) -> str:
 def list_card_types_and_effects() -> dict[str, object]:
     """Catálogo completo: 13 cards, presets (built-in + custom) e efeitos."""
     context = _resolve_context()
-    custom = {
-        record.name: record.style
-        for record in context.repo.list_card_presets()
+    payload = cards_catalog_via_mograph()
+    catalog: dict[str, object] = {
+        key: value for key, value in payload.items() if key != "ok"
     }
-    return get_card_catalog(custom)
+    style_presets = dict(
+        cast(Mapping[str, object], catalog.get("style_presets") or {})
+    )
+    for record in context.repo.list_card_presets():
+        style = record.style
+        style_presets[record.name] = (
+            style.model_dump(mode="json")
+            if hasattr(style, "model_dump")
+            else dict(cast(Mapping[str, object], style))
+        )
+    catalog["style_presets"] = style_presets
+    catalog["presets"] = style_presets
+    return catalog
 
 
 def _mcp_wallpapers_dir(context: _Context) -> Path:
@@ -2385,7 +2367,7 @@ for _tool_fn in (
     search_all_resources,
     mark_sfx_used,
     ingest_sfx,
-    export_timeline_fcpxml,
+    export_timeline_plan_json,
     generate_card_broll,
     generate_card_variants,
     apply_wallpaper_to_broll,
@@ -2439,7 +2421,7 @@ __all__ = [
     "copy_tags_between_assets",
     "create_label",
     "export_debug_logs",
-    "export_timeline_fcpxml",
+    "export_timeline_plan_json",
     "extract_images_from_video",
     "extract_news_brief_metadata",
     "generate_broll_from_image",

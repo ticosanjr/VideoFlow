@@ -16,7 +16,7 @@ from vf_vault.config import Settings
 from vf_vault.db import AssetCreate, AssetRepository
 from vf_vault.mcp_server import (
     configure_mcp,
-    export_timeline_fcpxml,
+    export_timeline_plan_json,
     get_library_stats,
     ingest_music,
     mark_music_used,
@@ -155,16 +155,17 @@ def test_mcp_ingest_music_and_export_with_music(
     ingested = ingest_music(str(source), auto_approve=True)
     assert ingested["media_type"] == "music"
 
-    out = tmp_path / "timeline.fcpxml"
-    summary = export_timeline_fcpxml(
+    out = tmp_path / "timeline.json"
+    summary = export_timeline_plan_json(
         SRT_ONE, str(out), include_music=True, music_query="tech"
     )
     assert out.exists()
     assert summary["matched_count"] == 1
     assert summary["music_count"] == 1
-    content = out.read_text(encoding="utf-8")
-    assert 'lane="-2"' in content
-    assert 'role="music"' in content
+    content = json.loads(out.read_text(encoding="utf-8"))
+    assert len(content["music"]) == 1
+    music_path = Path(str(content["music"][0]["file_path"]))
+    assert music_path.is_file()
 
 
 # -- CLI -----------------------------------------------------------------------------------
@@ -269,10 +270,10 @@ def test_cli_stats_and_export_fcpxml_include_music(
 
     srt_path = tmp_path / "roteiro.srt"
     srt_path.write_text(SRT_ONE, encoding="utf-8")
-    out_path = tmp_path / "timeline.fcpxml"
+    out_path = tmp_path / "timeline.json"
     export_code = main(
         [
-            "export-fcpxml",
+            "export-plan-json",
             "--srt",
             str(srt_path),
             "--out",
@@ -285,6 +286,6 @@ def test_cli_stats_and_export_fcpxml_include_music(
         ]
     )
     assert export_code == 0
-    content = out_path.read_text(encoding="utf-8")
-    assert 'lane="-2"' in content
-    assert 'role="music"' in content
+    content = json.loads(out_path.read_text(encoding="utf-8"))
+    assert len(content["music"]) == 1
+    assert content["music"][0]["file_path"]

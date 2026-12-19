@@ -1,0 +1,354 @@
+"""Fase 2: síntese automática de PiP V3 sincronizado em B-rolls."""
+
+from __future__ import annotations
+
+import wave
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+import pytest
+
+from vf_core.contracts import (
+    AssetEntry,
+    JobState,
+    StageManifest,
+    write_json_atomic,
+)
+from vf_core.envelope import (
+    BaseTimeline,
+    _synthesize_broll_pip_entries,
+    compile_envelope_kdenlive,
+)
+from vf_core.ffmpeg import find_ffmpeg, run_ffmpeg_safe
+from vf_core.kdenlive import (
+    KdenliveAsset,
+    KdenliveClipItem,
+    KdenliveProfile,
+    KdenliveTrackSpec,
+    validate_kdenlive_file,
+)
+
+
+def _profile() -> KdenliveProfile:
+    return KdenliveProfile(width=1280, height=720, fps_num=30, fps_den=1)
+
+
+def _make_video(path: Path, *, size: str = "640x360", seconds: float = 1.0) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    run_ffmpeg_safe(
+        [
+            find_ffmpeg(),
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            f"testsrc2=size={size}:rate=30:duration={seconds}",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            str(path),
+        ],
+        timeout=60.0,
+        stage="phase2_test_video",
+    )
+    return path
+
+
+def _base_timeline(
+    tmp_path: Path,
+    *,
+    source: Path,
+) -> tuple[BaseTimeline, Path]:
+    profile = _profile()
+    asset = KdenliveAsset(
+        asset_id="source",
+        path=str(source),
+        kind="video",
+        duration_frames=240,
+        width=1280,
+        height=720,
+        fps_num=30,
+        fps_den=1,
+    )
+    clips = [
+        KdenliveClipItem(
+            asset_id="source",
+            timeline_in_frame=0,
+            source_in_frame=0,
+            duration_frames=60,
+            av_group_key="cut-1",
+        ),
+        KdenliveClipItem(
+            asset_id="source",
+            timeline_in_frame=60,
+            source_in_frame=90,
+            duration_frames=60,
+            av_group_key="cut-2",
+        ),
+    ]
+    base = BaseTimeline(
+        source_video=str(source),
+        edited_duration_sec=4.0,
+        profile=profile,
+        assets=[asset],
+        tracks=[
+            KdenliveTrackSpec(name="A1", kind="audio", clips=clips),
+            KdenliveTrackSpec(name="V1", kind="video", clips=clips),
+        ],
+    )
+    path = tmp_path / "base_timeline.json"
+    write_json_atomic(path, base)
+    return base, path
+
+
+def _job(
+    tmp_path: Path,
+    *,
+    source: Path,
+    base_path: Path,
+    assets: list[AssetEntry],
+    hide_v1: bool = False,
+) -> tuple[JobState, Path]:
+    manifest = StageManifest(
+        stage="broll",
+        base_video=str(source),
+        assets=assets,
+        created_at_utc="2026-12-19T00:00:00Z",
+    )
+    manifest_path = tmp_path / "manifests" / "broll.json"
+    write_json_atomic(manifest_path, manifest)
+    job = JobState(
+        job_id="phase2-job",
+        project_dir=str(tmp_path),
+        source_video=str(source),
+        base_video=str(source),
+        base_timeline_path=str(base_path),
+        hide_v1=hide_v1,
+        completed_stages=["cut"],
+        manifests={"broll": str(manifest_path)},
+    )
+    job_path = tmp_path / "job_state.json"
+    write_json_atomic(job_path, job)
+    return job, job_path
+
+
+def _broll_entry(
+    path: Path,
+    *,
+    meta: dict[str, object] | None = None,
+    start_sec: float = 1.0,
+    end_sec: float = 3.0,
+) -> AssetEntry:
+    return AssetEntry(
+        asset_id="b1",
+        stage="broll",
+        kind="video",
+        path=str(path),
+        start_sec=start_sec,
+        end_sec=end_sec,
+        duration_sec=end_sec - start_sec,
+        z_hint=10,
+        approved=True,
+        meta={"pip_narrator": True, "pip_corner": "top_right", **(meta or {})},
+    )
+
+
+def test_synthesizes_v3_pip_across_decup_cut_and_preserves_v2(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "source.mp4"
+    source.write_bytes(b"source")
+    broll_path = tmp_path / "broll.mp4"
+    broll_path.write_bytes(b"broll")
+    base, base_path = _base_timeline(tmp_path, source=source)
+    broll = _broll_entry(broll_path)
+    job, job_path = _job(
+        tmp_path, source=source, base_path=base_path, assets=[broll]
+    )
+
+    entries = _synthesize_broll_pip_entries(
+        base,
+        job,
+        [("broll", broll)],
+    )
+    pips = [
+        entry
+        for stage, entry in entries
+        if stage == "broll" and entry.meta.get("narrator_pip") is True
+    ]
+    assert len(pips) == 2
+    assert [(pip.start_sec, pip.end_sec) for pip in pips] == [
+        (1.0, 2.0),
+        (2.0, 3.0),
+    ]
+    assert [pip.meta["source_in_frame"] for pip in pips] == [30, 90]
+    for pip in pips:
+        assert pip.z_hint == 20
+        assert pip.meta["allow_broll_overlap"] is True
+        assert pip.meta["pip_corner"] == "top_right"
+        assert pip.meta["crop"]
+        assert pip.meta["transform_keyframes"]
+        assert pip.meta["asset_duration_frames"] == (
+            int(pip.meta["source_in_frame"])
+            + round((pip.end_sec - pip.start_sec) * 30)
+        )
+
+    output = tmp_path / "auto_pip.kdenlive"
+    compile_envelope_kdenlive(job_path, output)
+    report = validate_kdenlive_file(output)
+    assert report["ok"] is True
+    assert report["video_tracks"] == 3
+    # V1(2 decup clips) + V2(1 B-roll intacto) + V3(2 PiP segments).
+    assert report["video_clips"] == 5
+    xml = output.read_text(encoding="utf-8")
+    assert "qtblend" in xml
+    assert "avfilter.crop" in xml
+    root = ET.parse(output).getroot()
+    v2_windows = [
+        entry
+        for entry in root.findall(".//playlist/entry")
+        if entry.find("property[@name='kdenlive:id']") is not None
+    ]
+    assert v2_windows
+
+
+def test_multi_source_pip_uses_auxiliary_video_and_face_box(
+    tmp_path: Path,
+) -> None:
+    base_source = tmp_path / "a_roll.mp4"
+    base_source.write_bytes(b"base")
+    auxiliary = _make_video(tmp_path / "presenter_aux.mp4", size="640x360")
+    broll_path = tmp_path / "broll.mp4"
+    broll_path.write_bytes(b"broll")
+    base, base_path = _base_timeline(tmp_path, source=base_source)
+    broll = _broll_entry(
+        broll_path,
+        start_sec=0.5,
+        end_sec=1.5,
+        meta={
+            "pip_source_path": str(auxiliary),
+            "pip_face_box": [0.62, 0.4, 0.2, 0.26],
+            "pip_corner": "bottom_left",
+        },
+    )
+    job, _job_path = _job(
+        tmp_path, source=base_source, base_path=base_path, assets=[broll]
+    )
+    entries = _synthesize_broll_pip_entries(
+        base,
+        job,
+        [("broll", broll)],
+    )
+    pips = [
+        entry
+        for stage, entry in entries
+        if entry.meta.get("narrator_pip") is True
+    ]
+    assert len(pips) == 1
+    pip = pips[0]
+    assert Path(pip.path) == auxiliary.resolve()
+    assert pip.meta["width"] == 640
+    assert pip.meta["height"] == 360
+    assert pip.meta["pip_corner"] == "bottom_left"
+    assert pip.meta["face_box"] == [0.62, 0.4, 0.2, 0.26]
+    assert pip.meta["source_in_frame"] == 15
+    assert pip.z_hint == 20
+
+
+def test_hide_v1_suppresses_pip_synthesis(tmp_path: Path) -> None:
+    source = tmp_path / "source.mp4"
+    source.write_bytes(b"source")
+    broll_path = tmp_path / "broll.mp4"
+    broll_path.write_bytes(b"broll")
+    base, base_path = _base_timeline(tmp_path, source=source)
+    broll = _broll_entry(broll_path)
+    job, job_path = _job(
+        tmp_path,
+        source=source,
+        base_path=base_path,
+        assets=[broll],
+        hide_v1=True,
+    )
+    entries = _synthesize_broll_pip_entries(base, job, [("broll", broll)])
+    assert len(entries) == 1
+    output = tmp_path / "hidden.kdenlive"
+    compile_envelope_kdenlive(job_path, output)
+    report = validate_kdenlive_file(output)
+    assert report["ok"] is True
+    xml = output.read_text(encoding="utf-8")
+    assert "narrator_pip" not in xml
+    assert "avfilter.crop" not in xml
+
+
+def test_existing_v3_overlap_prevents_duplicate(tmp_path: Path) -> None:
+    source = tmp_path / "source.mp4"
+    source.write_bytes(b"source")
+    broll_path = tmp_path / "broll.mp4"
+    broll_path.write_bytes(b"broll")
+    base, base_path = _base_timeline(tmp_path, source=source)
+    broll = _broll_entry(broll_path, start_sec=1.0, end_sec=3.0)
+    existing_v3 = AssetEntry(
+        asset_id="explicit_pip",
+        stage="broll",
+        kind="video",
+        path=str(source),
+        start_sec=1.0,
+        end_sec=3.0,
+        duration_sec=2.0,
+        z_hint=15,
+        approved=True,
+        meta={"kind": "narrator_pip", "narrator_pip": True},
+    )
+    job, job_path = _job(
+        tmp_path,
+        source=source,
+        base_path=base_path,
+        assets=[broll, existing_v3],
+    )
+    entries = _synthesize_broll_pip_entries(
+        base,
+        job,
+        [("broll", broll), ("broll", existing_v3)],
+    )
+    assert len(entries) == 2
+    assert sum(1 for _stage, entry in entries if entry.meta.get("narrator_pip")) == 1
+    output = tmp_path / "existing.kdenlive"
+    compile_envelope_kdenlive(job_path, output)
+    report = validate_kdenlive_file(output)
+    assert report["ok"] is True
+    assert report["video_tracks"] == 3
+    assert report["video_clips"] == 4
+
+
+def test_audio_only_pip_source_skips_pip_with_warning(tmp_path: Path) -> None:
+    source = tmp_path / "source.mp4"
+    source.write_bytes(b"source")
+    broll_path = tmp_path / "broll.mp4"
+    broll_path.write_bytes(b"broll")
+    audio_path = tmp_path / "narrator.wav"
+    with wave.open(str(audio_path), "wb") as handle:
+        handle.setnchannels(1)
+        handle.setsampwidth(2)
+        handle.setframerate(16000)
+        handle.writeframes(b"\x00\x00" * 1600)
+    base, base_path = _base_timeline(tmp_path, source=source)
+    broll = _broll_entry(
+        broll_path,
+        meta={"pip_source_path": str(audio_path)},
+    )
+    job, job_path = _job(
+        tmp_path, source=source, base_path=base_path, assets=[broll]
+    )
+    with pytest.warns(RuntimeWarning, match="without_video"):
+        entries = _synthesize_broll_pip_entries(base, job, [("broll", broll)])
+    assert len(entries) == 1
+    output = tmp_path / "audio_pip_source.kdenlive"
+    compile_envelope_kdenlive(job_path, output)
+    report = validate_kdenlive_file(output)
+    assert report["ok"] is True
+    xml = output.read_text(encoding="utf-8")
+    assert "narrator_pip" not in xml
+    assert "avfilter.crop" not in xml

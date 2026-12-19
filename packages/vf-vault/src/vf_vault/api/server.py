@@ -18,13 +18,14 @@ from typing import Annotated, Any, Literal, cast
 from urllib.parse import parse_qs
 
 import httpx
-from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from vf_vault import __version__
+from vf_vault import render_bridge as _render_bridge
 from vf_vault.config import Settings
 from vf_vault.db import (
     AssetNotFoundError,
@@ -74,7 +75,7 @@ from vf_vault.media.ffmpeg import (
     image_to_ken_burns,
     normalize_video,
 )
-from vf_vault.pipeline.export import export_match_plan_fcpxml
+from vf_vault.pipeline.export_plan import export_match_plan_json
 from vf_vault.pipeline.ingest import (
     BatchIngestReport,
     IngestPipeline,
@@ -111,8 +112,6 @@ from vf_vault.pipeline.sfx import SfxIngestPipeline
 from vf_vault.render.cards import (
     CARD_REGISTRY,
     CardKind,
-    get_card_catalog,
-    get_card_schema,
     render_card,
 )
 from vf_vault.render.cards import preview_card_png as preview_card_png_unified
@@ -122,10 +121,6 @@ from vf_vault.render.renderer import (
     RenderOptions,
     SiteRenderConfig,
     TweetCardPayload,
-    render_headline_card,
-    render_preview_png,
-    render_quote_card,
-    render_tweet_card,
 )
 from vf_vault.render.styles_config import (
     CARD_STYLE_PRESETS,
@@ -146,6 +141,12 @@ from vf_vault.render.wallpapers import (
     render_wallpaper_png,
     save_wallpaper_image,
 )
+from vf_vault.render_bridge import (
+    RenderBridgeError,
+    builtin_templates_via_mograph,
+    card_schema_via_mograph,
+    cards_catalog_via_mograph,
+)
 from vf_vault.search.embedder import (
     BatchSearchItemResult,
     BatchSearchQuery,
@@ -164,16 +165,6 @@ _LOOK_FORM: Any = Form(default="none")
 _TRANSITION_FORM: Any = Form(default="none")
 _STATIC_INDEX = Path(__file__).parent / "static" / "index.html"
 _STATIC_DIR = Path(__file__).parent / "static"
-_TWEET_TEMPLATE = (
-    Path(__file__).resolve().parent.parent / "render" / "templates" / "tweet_card.html"
-)
-_HEADLINE_TEMPLATE = (
-    Path(__file__).resolve().parent.parent / "render" / "templates" / "headline_card.html"
-)
-_QUOTE_TEMPLATE = (
-    Path(__file__).resolve().parent.parent / "render" / "templates" / "quote_card.html"
-)
-_PACKAGE_TEMPLATES_DIR = _TWEET_TEMPLATE.parent
 _BUILTIN_TEMPLATE_CREATED_AT = datetime(2026, 1, 1, tzinfo=UTC)
 _IMAGE_UPLOAD_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".gif"})
 _IMAGE_MIME_TYPES: dict[str, str] = {
@@ -186,6 +177,31 @@ _IMAGE_MIME_TYPES: dict[str, str] = {
 _MEDIA_TYPE_FILTERS: frozenset[str] = frozenset(
     {"video", "image", "sfx", "music"}
 )
+
+_ORIGINAL_BUILTIN_TEMPLATES = builtin_templates_via_mograph
+_ORIGINAL_CARD_SCHEMA = card_schema_via_mograph
+_ORIGINAL_CARDS_CATALOG = cards_catalog_via_mograph
+
+
+def _bridge_builtin_templates() -> dict[str, object]:
+    fn = builtin_templates_via_mograph
+    if fn is _ORIGINAL_BUILTIN_TEMPLATES:
+        fn = _render_bridge.builtin_templates_via_mograph
+    return fn()
+
+
+def _bridge_card_schema(kind: str) -> dict[str, object]:
+    fn = card_schema_via_mograph
+    if fn is _ORIGINAL_CARD_SCHEMA:
+        fn = _render_bridge.card_schema_via_mograph
+    return fn(kind)
+
+
+def _bridge_cards_catalog() -> dict[str, object]:
+    fn = cards_catalog_via_mograph
+    if fn is _ORIGINAL_CARDS_CATALOG:
+        fn = _render_bridge.cards_catalog_via_mograph
+    return fn()
 
 
 class TagsUpdate(BaseModel):
@@ -276,9 +292,10 @@ class SfxUrlRequest(BaseModel):
     auto_approve: bool = False
 
 
-class ExportFcpxmlRequest(BaseModel):
+class ExportKdenlivePlanRequest(BaseModel):
     plan: MatchPlan
     project_name: str = "broll_plan"
+    aspect_preset: AspectPreset = "landscape_16_9"
     fps: int = 30
 
 
@@ -578,46 +595,37 @@ class RecipeCreateRequest(BaseModel):
 
 
 def _builtin_html_templates() -> list[HtmlTemplateRecord]:
-    """Registros sintéticos dos templates HTML embarcados no pacote."""
-    card_by_file = {
-        info.template_name: info for info in CARD_REGISTRY.values()
-    }
+    """Registros dos templates HTML embutidos, resolvidos via vf-mograph."""
+    payload = _bridge_builtin_templates()
+    raw_templates = payload.get("templates")
+    if not isinstance(raw_templates, list):
+        raise RenderBridgeError(
+            "invalid_mograph_response",
+            "builtin-templates sem lista templates",
+        )
     records: list[HtmlTemplateRecord] = []
-    for index, path in enumerate(
-        sorted(_PACKAGE_TEMPLATES_DIR.glob("*.html"), key=lambda item: item.name),
-        start=1,
-    ):
-        info = card_by_file.get(path.name)
-        slug: str
-        name: str
-        description: str
-        tags: list[str]
-        sample_data: dict[str, object]
-        if info is not None:
-            slug = str(info.kind)
-            name = info.label
-            description = info.description
-            tags = [info.default_tag]
-            sample_data = dict(info.example)
-        elif path.name == "site_3d.html":
-            slug = "site_3d"
-            name = "Site 3D"
-            description = "Página web em perspectiva 3D com scroll suave."
-            tags = ["tipo:template"]
-            sample_data = {}
-        else:
-            slug = path.stem
-            name = path.stem.replace("_", " ").title()
-            description = "Template HTML built-in."
-            tags = ["tipo:template"]
-            sample_data = {}
+    for index, raw in enumerate(raw_templates, start=1):
+        if not isinstance(raw, Mapping):
+            continue
+        slug = str(raw.get("slug") or "").strip()
+        file_path = str(raw.get("file_path") or "").strip()
+        if not slug or not file_path:
+            continue
+        raw_tags = raw.get("tags")
+        tags = (
+            [str(tag) for tag in raw_tags]
+            if isinstance(raw_tags, list)
+            else []
+        )
+        raw_sample = raw.get("sample_data")
+        sample_data = dict(raw_sample) if isinstance(raw_sample, Mapping) else {}
         records.append(
             HtmlTemplateRecord(
                 id=-index,
                 slug=slug,
-                name=name,
-                description=description,
-                file_path=path,
+                name=str(raw.get("name") or slug),
+                description=str(raw.get("description") or ""),
+                file_path=Path(file_path),
                 sample_data=sample_data,
                 default_duration_sec=5.0,
                 tags=tags,
@@ -902,7 +910,7 @@ def create_app(
             resolved_job_manager.shutdown(wait=False)
             resolved_log_store.close()
 
-    app = FastAPI(title="broll-factory", version=__version__, lifespan=lifespan)
+    app = FastAPI(title="vf-vault", version=__version__, lifespan=lifespan)
     app.state.settings = resolved_settings
     app.state.repo = resolved_repo
     app.state.search_engine = resolved_engine
@@ -921,6 +929,16 @@ def create_app(
             resolved_settings, resolved_repo, music_embedder
         )
     app.state.music_pipeline = resolved_music_pipeline
+
+    @app.exception_handler(RenderBridgeError)
+    async def render_bridge_error_handler(
+        _request: Request, exc: RenderBridgeError
+    ) -> JSONResponse:
+        status_code = 503 if exc.code == "mograph_unavailable" else 502
+        return JSONResponse(
+            status_code=status_code,
+            content={"detail": str(exc), "error_code": exc.code},
+        )
 
     cors_origins = resolved_settings.parsed_cors_origins()
     if cors_origins:
@@ -1114,29 +1132,6 @@ def create_app(
             labels=list(labels),
         )
 
-    def _render_preview_bytes(
-        template_path: Path,
-        payload_dict: dict[str, object],
-        alpha: bool,
-        tmp_dir: Path,
-    ) -> bytes:
-        """Renderiza preview PNG em temporário (limpo em ``finally``) e lê os bytes."""
-        with tempfile.NamedTemporaryFile(
-            prefix="preview-",
-            suffix=".png",
-            dir=str(tmp_dir),
-            delete=False,
-        ) as tmp_handle:
-            temp_path = Path(tmp_handle.name)
-        try:
-            render_preview_png(
-                template_path, payload_dict, temp_path, alpha=bool(alpha)
-            )
-            return temp_path.read_bytes()
-        finally:
-            with contextlib.suppress(OSError):
-                temp_path.unlink(missing_ok=True)
-
     def _register_rendered_card(
         *,
         render_fn: Callable[..., Any],
@@ -1185,7 +1180,9 @@ def create_app(
         body: ManualTweetRequest, validated_tags: list[str]
     ) -> AssetRecord:
         return _register_rendered_card(
-            render_fn=render_tweet_card,
+            render_fn=lambda payload, out, options: render_card(
+                "tweet", payload, out, options
+            ),
             payload=body.payload,
             duration_sec=float(body.duration_sec),
             alpha=bool(body.payload.alpha),
@@ -1201,7 +1198,9 @@ def create_app(
         body: ManualHeadlineRequest, validated_tags: list[str]
     ) -> AssetRecord:
         return _register_rendered_card(
-            render_fn=render_headline_card,
+            render_fn=lambda payload, out, options: render_card(
+                "headline", payload, out, options
+            ),
             payload=body.payload,
             duration_sec=float(body.duration_sec),
             alpha=bool(body.payload.alpha),
@@ -1217,7 +1216,9 @@ def create_app(
         body: ManualQuoteRequest, validated_tags: list[str]
     ) -> AssetRecord:
         return _register_rendered_card(
-            render_fn=render_quote_card,
+            render_fn=lambda payload, out, options: render_card(
+                "quote", payload, out, options
+            ),
             payload=body.payload,
             duration_sec=float(body.duration_sec),
             alpha=bool(body.payload.alpha),
@@ -1246,8 +1247,8 @@ def create_app(
         project_dir = Path.cwd().resolve()
         return {
             "mcpServers": {
-                "broll-factory": {
-                    "command": str(project_dir / "broll-factory.bat"),
+                "vf-vault": {
+                    "command": str(project_dir / "vf-vault.bat"),
                     "args": ["mcp"],
                     "cwd": str(project_dir),
                 }
@@ -1984,7 +1985,7 @@ def create_app(
             ),
             "hint": (
                 "Sem sessão salva, sites com login/Cloudflare podem bloquear; "
-                "rode 'broll-factory web-login <url>' ou configure "
+                "rode 'vf-vault web-login <url>' ou configure "
                 "WEB_CDP_URL/WEB_USER_DATA_DIR/WEB_STORAGE_STATE_PATH no .env."
             ),
         }
@@ -2601,11 +2602,13 @@ def create_app(
     async def preview_tweet(body: TweetCardPayload) -> Response:
         try:
             content = await asyncio.to_thread(
-                _render_preview_bytes,
-                _TWEET_TEMPLATE,
+                _render_card_preview_bytes,
+                "tweet",
                 body.model_dump(mode="json"),
+                0.5,
+                "landscape_16_9",
                 bool(body.alpha),
-                _tmp_dir(),
+                _wallpapers_dir(),
             )
             return Response(content=content, media_type="image/png")
         except ValueError as exc:
@@ -2617,11 +2620,13 @@ def create_app(
     async def preview_headline(body: HeadlineCardPayload) -> Response:
         try:
             content = await asyncio.to_thread(
-                _render_preview_bytes,
-                _HEADLINE_TEMPLATE,
+                _render_card_preview_bytes,
+                "headline",
                 body.model_dump(mode="json"),
+                0.5,
+                "landscape_16_9",
                 bool(body.alpha),
-                _tmp_dir(),
+                _wallpapers_dir(),
             )
             return Response(content=content, media_type="image/png")
         except ValueError as exc:
@@ -2633,11 +2638,13 @@ def create_app(
     async def preview_quote(body: QuoteCardPayload) -> Response:
         try:
             content = await asyncio.to_thread(
-                _render_preview_bytes,
-                _QUOTE_TEMPLATE,
+                _render_card_preview_bytes,
+                "quote",
                 body.model_dump(mode="json"),
+                0.5,
+                "landscape_16_9",
                 bool(body.alpha),
-                _tmp_dir(),
+                _wallpapers_dir(),
             )
             return Response(content=content, media_type="image/png")
         except ValueError as exc:
@@ -2870,11 +2877,23 @@ def create_app(
 
     @app.get("/api/cards/catalog")
     async def cards_catalog() -> dict[str, object]:
-        custom = {
-            record.name: record.style
-            for record in resolved_repo.list_card_presets()
+        payload = _bridge_cards_catalog()
+        catalog: dict[str, object] = {
+            key: value for key, value in payload.items() if key != "ok"
         }
-        return get_card_catalog(custom)
+        style_presets = dict(
+            cast(Mapping[str, object], catalog.get("style_presets") or {})
+        )
+        for record in resolved_repo.list_card_presets():
+            style = record.style
+            style_presets[record.name] = (
+                style.model_dump(mode="json")
+                if hasattr(style, "model_dump")
+                else dict(cast(Mapping[str, object], style))
+            )
+        catalog["style_presets"] = style_presets
+        catalog["presets"] = style_presets
+        return catalog
 
     @app.get("/api/cards/{kind}/schema")
     async def card_schema_endpoint(kind: str) -> dict[str, object]:
@@ -2882,7 +2901,13 @@ def create_app(
             raise HTTPException(
                 status_code=404, detail=f"kind de card desconhecido: {kind!r}"
             )
-        return get_card_schema(kind)
+        payload = _bridge_card_schema(kind)
+        schema = payload.get("schema")
+        if not isinstance(schema, Mapping):
+            raise HTTPException(
+                status_code=502, detail="schema de card inválido do vf-mograph"
+            )
+        return dict(schema)
 
     @app.post("/api/cards/preview")
     async def cards_preview(body: CardPreviewRequest) -> Response:
@@ -3400,46 +3425,33 @@ def create_app(
                     temp_path.unlink(missing_ok=True)
             await file.close()
 
-    @app.post("/api/export/fcpxml")
-    async def export_fcpxml(body: ExportFcpxmlRequest) -> Response:
-        if int(body.plan.total_cues) <= 0:
-            raise HTTPException(status_code=400, detail="plan vazio: nada para exportar")
-        temp_path: Path | None = None
+    @app.post("/api/export/kdenlive-plan")
+    async def export_kdenlive_plan(body: ExportKdenlivePlanRequest) -> Response:
         try:
-            with tempfile.NamedTemporaryFile(
-                prefix="export-fcpxml-",
-                suffix=".fcpxml",
-                dir=str(_tmp_dir()),
-                delete=False,
-            ) as handle:
-                temp_path = Path(handle.name)
-            await asyncio.to_thread(
-                export_match_plan_fcpxml,
+            draft = await asyncio.to_thread(
+                export_match_plan_json,
                 body.plan,
-                temp_path,
                 project_name=body.project_name,
+                aspect_preset=str(body.aspect_preset),
                 fps=int(body.fps),
             )
-            content = temp_path.read_bytes()
             safe_name = (
                 str(body.project_name).replace('"', "_").replace("/", "_").strip()
                 or "broll_plan"
             )
             return Response(
-                content=content,
-                media_type="application/xml",
+                content=json.dumps(
+                    draft, ensure_ascii=False, indent=2
+                ).encode("utf-8"),
+                media_type="application/json",
                 headers={
-                    "Content-Disposition": f'attachment; filename="{safe_name}.fcpxml"'
+                    "Content-Disposition": f'attachment; filename="{safe_name}.json"'
                 },
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except (OSError, RuntimeError) as exc:
             raise HTTPException(status_code=500, detail=str(exc)) from exc
-        finally:
-            if temp_path is not None:
-                with contextlib.suppress(OSError):
-                    temp_path.unlink(missing_ok=True)
 
     # -- labels (pastas) -------------------------------------------------
 
@@ -3797,21 +3809,34 @@ def create_app(
 
     @app.get("/api/templates/catalog")
     async def templates_catalog_endpoint() -> dict[str, object]:
+        catalog_payload = _bridge_cards_catalog()
+        raw_cards = catalog_payload.get("cards")
         cards: list[dict[str, object]] = []
-        for kind, info in CARD_REGISTRY.items():
-            schema = get_card_schema(kind)
-            cards.append(
-                {
-                    "id": kind,
-                    "slug": kind,
-                    "kind": kind,
-                    "label": info.label,
-                    "name": info.label,
-                    "description": info.description,
-                    "schema": schema,
-                    "supports": schema["supports"],
-                }
-            )
+        if isinstance(raw_cards, list):
+            for raw_card in raw_cards:
+                if not isinstance(raw_card, Mapping):
+                    continue
+                kind = str(raw_card.get("kind") or "").strip()
+                if not kind:
+                    continue
+                schema_payload = _bridge_card_schema(kind)
+                schema_raw = schema_payload.get("schema")
+                if not isinstance(schema_raw, Mapping):
+                    continue
+                schema = dict(schema_raw)
+                label = str(raw_card.get("label") or kind)
+                cards.append(
+                    {
+                        "id": kind,
+                        "slug": kind,
+                        "kind": kind,
+                        "label": label,
+                        "name": label,
+                        "description": str(raw_card.get("description") or ""),
+                        "schema": schema,
+                        "supports": schema.get("supports"),
+                    }
+                )
         html_templates: list[dict[str, object]] = []
         for template_record in [
             *_builtin_html_templates(),
@@ -4334,7 +4359,7 @@ __all__ = [
     "BatchTagsRequest",
     "BatchTagsResult",
     "CopyTagsRequest",
-    "ExportFcpxmlRequest",
+    "ExportKdenlivePlanRequest",
     "ExtractImagesRequest",
     "ExtractNewsMetaRequest",
     "GenerateBrollRequest",

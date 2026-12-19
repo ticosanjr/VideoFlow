@@ -18,6 +18,7 @@ from PIL import Image, ImageEnhance, ImageFilter, ImageOps, UnidentifiedImageErr
 from pydantic import ValidationError
 from vf_core.contracts import (
     AssetEntry,
+    AssetTimingMeta,
     EditedTranscript,
     JobState,
     ReviewItem,
@@ -67,6 +68,7 @@ from .models import (
     MotionApplyResult,
     MotionGraphicSpec,
     MotionPlacement,
+    MotionRenderManifest,
 )
 from .renderer import (
     HtmlBatchRenderJob,
@@ -603,6 +605,57 @@ def _video_entry_meta(
         ),
         "file_size": int(probe.file_size),
     }
+
+
+_PEAK_FRAME_RATIO = 0.16
+
+
+def _motion_aspect_preset(profile: KdenliveProfile) -> str:
+    if profile.width > profile.height:
+        return "landscape_16_9"
+    if profile.width < profile.height:
+        return "portrait_9_16"
+    return "square_1_1"
+
+
+def _motion_timing_sidecar(path: Path) -> Path:
+    return path.with_name(f"{path.name}.manifest.json")
+
+
+def _graphic_timing_payload(
+    *,
+    local: Path | None,
+    dest: Path,
+    duration_sec: float,
+    has_alpha: bool,
+    profile: KdenliveProfile,
+    uid: str,
+    warnings: list[str],
+) -> dict[str, Any]:
+    """Preserve rendered timing from the sidecar; fallback closed."""
+    source = local if local is not None else dest
+    sidecar = _motion_timing_sidecar(source)
+    if not sidecar.is_file():
+        warnings.append(f"motion_manifest_missing:{uid}")
+    else:
+        try:
+            manifest = read_json_model(sidecar, MotionRenderManifest)
+        except (OSError, ValueError, ValidationError):
+            warnings.append(f"motion_manifest_invalid:{uid}")
+        else:
+            if manifest.timing is not None:
+                return manifest.timing.model_dump(mode="json")
+            warnings.append(f"motion_manifest_timing_missing:{uid}")
+    fallback = AssetTimingMeta(
+        duration_ms=int(round(float(duration_sec) * 1000.0)),
+        peak_frame_ms=int(
+            round(float(duration_sec) * _PEAK_FRAME_RATIO * 1000.0)
+        ),
+        aspect=_motion_aspect_preset(profile),  # type: ignore[arg-type]
+        has_alpha=bool(has_alpha),
+        content_hash="",
+    )
+    return fallback.model_dump(mode="json")
 
 
 def _aspect_diverges(
@@ -1465,6 +1518,20 @@ def apply_motion_project(
                     pre_rendered_alpha
                     or probe_webm_has_alpha(dest)
                 )
+            timing_duration = (
+                float(placement.duration_sec)
+                if (placement.duration_sec or 0) > 0
+                else duration
+            )
+            timing_payload = _graphic_timing_payload(
+                local=local,
+                dest=dest,
+                duration_sec=timing_duration,
+                has_alpha=bool(item_has_alpha),
+                profile=profile,
+                uid=uid,
+                warnings=warnings,
+            )
             entries.append(
                 AssetEntry(
                     asset_id=uid,
@@ -1498,6 +1565,7 @@ def apply_motion_project(
                         "allow_broll_overlap": bool(
                             placement.allow_broll_overlap
                         ),
+                        "timing": timing_payload,
                         **(
                             {"caption_collision_avoided": True}
                             if item_index in bottom_safe_by_index
@@ -2388,6 +2456,12 @@ def apply_motion_project(
     )
     if project_name:
         stage_path = None
+    asset_timings = {
+        entry.asset_id: dict(entry.meta["timing"])
+        for entry in entries
+        if isinstance(entry.meta, dict)
+        and isinstance(entry.meta.get("timing"), dict)
+    }
     manifest = StageManifest(
         stage="motion",
         base_video=job.base_video or job.source_video,
@@ -2396,6 +2470,7 @@ def apply_motion_project(
         created_at_utc=datetime.now(UTC).isoformat(),
         meta={
             "warnings": list(warnings),
+            "asset_timings": asset_timings,
             **(
                 {"v1_camera_fx": camera_fx_items}
                 if camera_fx_items

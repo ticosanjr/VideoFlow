@@ -1,4 +1,4 @@
-# VideoFlow 0.3.0
+# VideoFlow 0.4.0
 
 Monorepo modular para edição editorial automatizada com Kdenlive-first
 (`2b`, sem MP4 intermediário por padrão): decupagem por dois motores
@@ -9,7 +9,7 @@ ducking/SFX, legendas nativas `.ass`, Shorts `9:16` e orquestração em CLI JSON
 
 ## Instalação rápida (Windows)
 
-1. Extraia o ZIP de release (`releases/videoflow-studio-v0.3.0-windows.zip`).
+1. Extraia o ZIP de release (`releases/videoflow-studio-v0.4.0-windows.zip`).
 2. Execute `instalar_videoflow.bat` (duplo clique) na raiz extraída:
    - instala/valida `uv`;
    - encerra MCPs antigos e libera a porta `64011`;
@@ -58,8 +58,12 @@ O showcase grava `TesteRapido/showcase_out/vf_cut/<stem>_vf_cut_final.kdenlive`,
 `decup_comparison.html`, `decup_comparison.json`, `showcase_report.json`,
 `dashboard.html` e os Shorts `shorts/short_derived_9x16.kdenlive` e
 `short_standalone_9x16.kdenlive`. O `showcase_report.json` registra
-`melt_executed: false`, `missing_effects: []`, `engines_validated` e
-`planner_mode_used`; o `melt` nunca é chamado por padrão.
+`melt_executed: false`, `missing_effects: []`, `engines_validated`,
+`planner_mode_used` e `execution_notes`/`decup_execution_modes`; o `melt`
+nunca é chamado por padrão. O showcase tenta `vf-decup` nativamente primeiro e
+só usa o seed derivado do `vf-cut` quando o motor retorna
+`aligner_unavailable`, registrando `execution_mode` (`native` ou
+`seeded_fallback_aligner_unavailable`) no relatório e no comparativo.
 
 ## Arquitetura de pastas
 
@@ -78,7 +82,7 @@ packages/        # 11 pacotes isolados (workspace uv)
   vf-orchestrator/ # vf-studio / vf-studio-mcp (estágios, lote, multi-source, compare-decup)
 tools/           # setup, chaves de API, assets e showcase
 scripts/         # free_port, pack_repomix, build_release
-recipes/         # 14 receitas de edição em Markdown
+recipes/         # 15 receitas de edição em Markdown
 channels/        # 8 perfis de canal (ChannelProfile) + default embutido
 themes/          # 2 temas de marca (BrandTheme) + default embutido
 docs/            # documentação técnica detalhada
@@ -144,6 +148,16 @@ uv run --project packages/vf-orchestrator vf-studio compare-decup video.mp4 \
   --output-dir cmp --decup-profile balanced --golden-json golden_reference.json
 ```
 
+**PiP automático e `b_roll_source` fatiado:** todo B-roll aprovado com
+`meta["pip_narrator"] = True` sintetiza automaticamente clipes V3 sincronizados
+em `vf_core.envelope.compile_envelope_kdenlive` via
+`map_edited_window_to_source` (inclusive quando há corte de decupagem no meio
+do B-roll), com `source_in_frame` exato, `pip_source_path` auxiliar opcional e
+supressão em `hide_v1`. Em `multi_source` com vários arquivos `b_roll_source`,
+o orquestrador probeia a duração real, alterna as fontes em round-robin e
+distribui `source_in_sec` distintos dentro da janela configurada; o envelope
+de SFX sincroniza 1:1 por `event_asset_id`/`peak_frame_ms`.
+
 Detalhes de papéis, envelope, safe areas e cache: [ARCHITECTURE.md](ARCHITECTURE.md)
 e [docs/DECUP_ENGINES.md](docs/DECUP_ENGINES.md). A decupagem pode ser escolhida
 por `--decup-engine vf_cut|vf_decup` e `--decup-profile
@@ -167,7 +181,12 @@ uv run --project packages/vf-vault vf-vault query-json --data-dir data \
 `audio_ids`, `updated_at_utc`). `query-json` valida tags/IDs contra esse Enum
 (`strict_enum=true` por padrão), aplica cooldown sobre `recent_used_ids` e
 retorna `peak_frame_ms` para alinhamento de SFX. O uso é registrado com
-`record-use`. Documentação completa: [docs/VAULT_E_ENUM.md](docs/VAULT_E_ENUM.md).
+`record-use`. O `vf-vault` não mantém cópia local de templates HTML: catálogo de
+cards, schemas e templates built-in vêm do `vf-mograph` via CLI JSON
+(`render_bridge`, fail-closed `mograph_unavailable`), o alpha padrão é WebM VP9
+(`default_alpha_format="webm"`) e a exportação de roteiro é o plano JSON
+compatível com Kdenlive (`export-plan-json` / `/api/export/kdenlive-plan`, sem
+exportador FCPXML). Documentação completa: [docs/VAULT_E_ENUM.md](docs/VAULT_E_ENUM.md).
 
 ## Teste rápido e receitas
 
@@ -178,9 +197,10 @@ retorna `peak_frame_ms` para alinhamento de SFX. O uso é registrado com
   (`vf-cut` + `vf-decup`) com Golden Set, `decup_comparison.html` e Shorts,
   sem `melt`. Com um vídeo real na raiz e sem `golden_reference.json`, o
   comparativo usa `golden_mode="auto_baseline"`.
-- As 14 receitas ficam em `recipes/` (por exemplo `recipes/teste_completo.md`,
-  `recipes/youtube.md`, `recipes/shorts.md`). No OpenCode, use o comando
-  `/teste-completo` ou peça o fluxo desejado.
+- As 15 receitas ficam em `recipes/` (por exemplo `recipes/teste_completo.md`,
+  `recipes/youtube.md`, `recipes/shorts.md`, `recipes/testar_vf_decup.md`). No
+  OpenCode, use os comandos `/teste-completo` ou `/testar-vf-decup` ou peça o
+  fluxo desejado.
 - O padrão é Kdenlive-first: nada de `.mp4` automático. Renderização via
   `melt` é sempre opt-in (`--render-melt` ou comando explícito de render).
 
@@ -200,21 +220,23 @@ uv run --project packages/vf-core python scripts/pack_repomix.py
 uv run --project packages/vf-core python scripts/build_release.py --verify-zip
 ```
 
-Os arquivos gerados usam a versão de `pyproject.toml` (`0.3.0`):
+Os arquivos gerados usam a versão de `pyproject.toml` (`0.4.0`):
 
-- `releases/repomix-videoflow-v0.3.0.md` (consolidado);
-- `releases/repomix-videoflow-v0.3.0-src.md` (src/docs/contratos);
-- `releases/repomix-videoflow-v0.3.0-src-core-decup.md` (inclui `vf-planner`);
-- `releases/repomix-videoflow-v0.3.0-src-media-vault.md`;
-- `releases/videoflow-studio-v0.3.0-windows.zip`;
+- `releases/repomix-videoflow-v0.4.0.md` (consolidado);
+- `releases/repomix-videoflow-v0.4.0-src.md` (src/docs/contratos);
+- `releases/repomix-videoflow-v0.4.0-src-core-decup.md` (inclui `vf-planner`);
+- `releases/repomix-videoflow-v0.4.0-src-media-vault.md`;
+- `releases/videoflow-studio-v0.4.0-windows.zip`;
 - `releases/SHA256SUMS.txt`.
 
-`Legado/`, `.venv/`, `.git/`, caches, `.env` real, `TesteRapido/` e
-artefatos de `releases/` nunca entram no ZIP nem nos Repomix; o ZIP e os
-Repomix incluem `packages/vf-planner` e os testes falham fechado se ele faltar. Os `.bat` são
-normalizados em CRLF no empacotamento. Configs: `repomix.config.json`,
-`repomix.src.config.json`, `repomix.src-core-decup.config.json` e
-`repomix.src-media-vault.config.json`.
+`Legado/`, `.venv/`, `.git/`, caches, `.env` real, `TesteRapido/`, artefatos de
+`releases/` e os caminhos proibidos `vf-vault/.../render/templates/` e
+`pipeline/export.py` (FCPXML) nunca entram no ZIP nem nos Repomix. O ZIP exige
+`packages/vf-planner` (com README), `packages/vf-vault/AGENTS.md`,
+`docs/MIDIA_APROVADA.md` e `recipes/testar_vf_decup.md`, e falha fechado se
+faltarem. Os `.bat` são normalizados em CRLF no empacotamento. Configs:
+`repomix.config.json`, `repomix.src.config.json`,
+`repomix.src-core-decup.config.json` e `repomix.src-media-vault.config.json`.
 
 ## Chaves de API e mídia local
 
@@ -233,3 +255,5 @@ locais aprovadas continuam funcionando. Guia completo:
 - [docs/THEMES.md](docs/THEMES.md) — temas de marca.
 - [docs/VAULT_E_ENUM.md](docs/VAULT_E_ENUM.md) — Vault e Enum fechado.
 - [docs/DECUP_ENGINES.md](docs/DECUP_ENGINES.md) — `vf-cut` vs `vf-decup`.
+- [docs/MIDIA_APROVADA.md](docs/MIDIA_APROVADA.md) — mídia aprovada local vs `vf-vault`.
+- [packages/vf-planner/README.md](packages/vf-planner/README.md) — CLI/MCP e contratos do planejador.

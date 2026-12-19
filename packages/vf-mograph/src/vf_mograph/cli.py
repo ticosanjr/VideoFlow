@@ -13,7 +13,11 @@ from vf_core.env import configure_clean_cli
 configure_clean_cli()
 
 from .camera_fx import build_camera_fx_keyframes  # noqa: E402
-from .cards_engine.cards import CARD_REGISTRY  # noqa: E402
+from .cards_engine.cards import (  # noqa: E402
+    CARD_REGISTRY,
+    get_card_catalog,
+    get_card_schema,
+)
 from .mcp_server import (  # noqa: E402
     motion_apply_impl,
     motion_apply_review_impl,
@@ -194,6 +198,45 @@ def _handle_render_template_args(args: argparse.Namespace) -> dict[str, Any]:
     }
 
 
+def _builtin_templates_payload() -> dict[str, Any]:
+    """Metadados dos templates HTML embutidos no cards_engine do vf-mograph."""
+    templates_dir = Path(__file__).resolve().parent / "cards_engine" / "templates"
+    card_by_file = {info.template_name: info for info in CARD_REGISTRY.values()}
+    templates: list[dict[str, Any]] = []
+    for path in sorted(templates_dir.glob("*.html"), key=lambda item: item.name):
+        resolved = path.resolve()
+        info = card_by_file.get(path.name)
+        if info is not None:
+            slug = str(info.kind)
+            name = info.label
+            description = info.description
+            tags = [info.default_tag]
+            sample_data = dict(info.example)
+        elif path.name == "site_3d.html":
+            slug = "site_3d"
+            name = "Site 3D"
+            description = "Página web em perspectiva 3D com scroll suave."
+            tags = ["tipo:template"]
+            sample_data = {}
+        else:
+            slug = path.stem
+            name = path.stem.replace("_", " ").title()
+            description = "Template HTML built-in."
+            tags = ["tipo:template"]
+            sample_data = {}
+        templates.append(
+            {
+                "slug": slug,
+                "name": name,
+                "description": description,
+                "file_path": str(resolved),
+                "tags": tags,
+                "sample_data": sample_data,
+            }
+        )
+    return {"ok": True, "templates": templates}
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="vf-mograph")
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -205,6 +248,17 @@ def main(argv: list[str] | None = None) -> int:
         help="run a local rembg smoke test (never downloads weights)",
     )
     subparsers.add_parser("templates")
+    subparsers.add_parser(
+        "cards-catalog", help="list built-in cards catalog + style presets (JSON)"
+    )
+    card_schema_parser = subparsers.add_parser(
+        "card-schema", help="show introspectable schema for a card kind (JSON)"
+    )
+    card_schema_parser.add_argument("--kind", default="")
+    card_schema_parser.add_argument("--request-json", default="")
+    subparsers.add_parser(
+        "builtin-templates", help="list built-in HTML template metadata (JSON)"
+    )
 
     locate_parser = subparsers.add_parser("locate-phrase")
     locate_parser.add_argument("job_state")
@@ -467,6 +521,42 @@ def main(argv: list[str] | None = None) -> int:
         )
     if args.command == "templates":
         return _print(motion_templates_impl())
+    if args.command == "cards-catalog":
+        catalog = get_card_catalog()
+        return _print(
+            {
+                "ok": True,
+                **catalog,
+                "presets": catalog["style_presets"],
+            }
+        )
+    if args.command == "card-schema":
+        try:
+            req = (
+                _parse_json_object(args.request_json, "request-json")
+                if args.request_json
+                else {}
+            )
+            kind = str(args.kind or req.get("kind") or "").strip()
+            if not kind or kind not in CARD_REGISTRY:
+                return _print(
+                    {
+                        "ok": False,
+                        "error_code": "unknown_card_kind",
+                        "error": f"kind de card desconhecido: {kind!r}",
+                    }
+                )
+            return _print({"ok": True, "schema": get_card_schema(kind)})
+        except (ValueError, ValidationError) as exc:
+            return _print(
+                {
+                    "ok": False,
+                    "error_code": "unknown_card_kind",
+                    "error": str(exc),
+                }
+            )
+    if args.command == "builtin-templates":
+        return _print(_builtin_templates_payload())
     if args.command == "locate-phrase":
         return _print(
             motion_locate_phrase_impl(

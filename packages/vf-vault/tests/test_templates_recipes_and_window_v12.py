@@ -59,14 +59,17 @@ pytestmark = pytest.mark.skipif(
     reason="ffmpeg/ffprobe ausentes no PATH",
 )
 
-_SITE_TEMPLATE = (
-    Path(__file__).resolve().parents[1]
-    / "src"
-    / "vf_vault"
-    / "render"
-    / "templates"
-    / "site_3d.html"
-)
+def _site_template_path() -> Path:
+    from vf_vault.render_bridge import builtin_templates_via_mograph
+
+    templates = builtin_templates_via_mograph().get("templates") or []
+    for item in templates:
+        if isinstance(item, dict) and item.get("slug") == "site_3d":
+            return Path(str(item["file_path"]))
+    raise AssertionError("template site_3d não encontrado no vf-mograph")
+
+
+_SITE_TEMPLATE = _site_template_path()
 _EXPECTED_RECIPE_SLUGS: tuple[str, ...] = (
     "site_elegant_3d",
     "site_close_clean",

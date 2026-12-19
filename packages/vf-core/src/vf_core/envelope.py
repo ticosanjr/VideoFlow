@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import warnings
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Literal
@@ -1150,6 +1151,128 @@ def _strip_glued_v2_fades(
     return result
 
 
+def _is_pip_v3_entry(entry: AssetEntry) -> bool:
+    meta = entry.meta if isinstance(entry.meta, dict) else {}
+    if (
+        meta.get("narrator_pip")
+        or meta.get("pip")
+        or meta.get("kind") == "narrator_pip"
+    ):
+        return True
+    if entry.stage == "motion":
+        return False
+    return 15 <= int(entry.z_hint) <= 25
+
+
+def _overlaps_interval(
+    start_sec: float,
+    end_sec: float,
+    interval: tuple[float, float],
+) -> bool:
+    return start_sec < interval[1] and end_sec > interval[0]
+
+
+def _synthesize_broll_pip_entries(
+    base: BaseTimeline,
+    job: JobState,
+    video_entries: Sequence[tuple[str, AssetEntry]],
+) -> list[tuple[str, AssetEntry]]:
+    """Synthesize synchronized V3 narrator PiPs for B-roll PiP slots."""
+    entries = list(video_entries)
+    if job.hide_v1:
+        return entries
+    existing_v3: list[tuple[float, float]] = [
+        (float(entry.start_sec), float(entry.end_sec))
+        for _stage, entry in entries
+        if entry.approved and _is_pip_v3_entry(entry)
+    ]
+    from .multi_source import build_narrator_pip_entry
+
+    profile = base.profile
+    base_source = Path(base.source_video).expanduser()
+    for stage, entry in list(video_entries):
+        if stage != "broll" or not entry.approved:
+            continue
+        meta = entry.meta if isinstance(entry.meta, dict) else {}
+        if meta.get("pip_narrator") is not True:
+            continue
+        entry_start = float(entry.start_sec)
+        entry_end = float(entry.end_sec)
+        if entry_end <= entry_start:
+            continue
+        if any(
+            _overlaps_interval(entry_start, entry_end, interval)
+            for interval in existing_v3
+        ):
+            continue
+        source_video = base_source
+        raw_source_path = str(meta.get("pip_source_path") or "").strip()
+        if raw_source_path:
+            candidate = Path(raw_source_path).expanduser()
+            if not candidate.is_absolute():
+                project_dir = (
+                    Path(job.project_dir).expanduser()
+                    if str(job.project_dir or "").strip()
+                    else Path.cwd()
+                )
+                candidate = project_dir / candidate
+            if candidate.is_file():
+                try:
+                    probe = probe_media(candidate)
+                except (CoreMediaError, OSError):
+                    warnings.warn(
+                        f"broll_pip_source_invalid: {candidate}",
+                        RuntimeWarning,
+                        stacklevel=2,
+                    )
+                    continue
+                if not probe.has_video:
+                    warnings.warn(
+                        f"broll_pip_source_without_video: {candidate}",
+                        RuntimeWarning,
+                        stacklevel=2,
+                    )
+                    continue
+                source_video = candidate.resolve()
+        segments = map_edited_window_to_source(base, entry_start, entry_end)
+        corner = str(meta.get("pip_corner") or "bottom_right")
+        face_box = meta.get("pip_face_box")
+        for segment in segments:
+            seg_start = float(segment["edited_start_sec"])
+            seg_end = float(segment["edited_end_sec"])
+            if seg_end <= seg_start:
+                continue
+            source_start = float(segment["source_start_sec"])
+            try:
+                pip_entry = build_narrator_pip_entry(
+                    source_path=source_video,
+                    start_sec=seg_start,
+                    end_sec=seg_end,
+                    face_box=face_box,
+                    corner=corner,
+                    profile=profile,
+                )
+            except ValueError:
+                continue
+            source_in_frame = _frame_at(source_start, profile)
+            duration_frames = max(
+                1,
+                _frame_at(seg_end, profile) - _frame_at(seg_start, profile),
+            )
+            pip_meta = dict(pip_entry.meta or {})
+            pip_meta["source_in_frame"] = int(source_in_frame)
+            pip_meta["asset_duration_frames"] = int(
+                source_in_frame + duration_frames
+            )
+            pip_meta["allow_broll_overlap"] = True
+            pip_entry = pip_entry.model_copy(
+                update={"z_hint": 20, "meta": pip_meta}
+            )
+            entries.append((stage, pip_entry))
+            existing_v3.append((seg_start, seg_end))
+    return entries
+
+
 def _canonical_video_band(
     entry: AssetEntry,
     *,
@@ -1402,6 +1525,7 @@ def compile_envelope_kdenlive(
         video_entries = _filtered
     video_entries = _close_hide_v1_gaps(video_entries, hide_v1=job.hide_v1, profile=base.profile)
     video_entries = _strip_glued_v2_fades(video_entries, hide_v1=job.hide_v1)
+    video_entries = _synthesize_broll_pip_entries(base, job, video_entries)
     # Canonical video bands: V1=base/A-roll, V2=B-roll/screen,
     # V3=PiP/Subject, V4=MoGraph, V5=Captions (subtitle sidecar).
     # Legacy manifests preserve the historical z-band order so old

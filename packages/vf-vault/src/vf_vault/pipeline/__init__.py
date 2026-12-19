@@ -1,7 +1,7 @@
 """Pipeline de ingestão unificado por URL e matcher de roteiro/SRT."""
 
 from vf_vault.cancellation import OperationCancelledError
-from vf_vault.pipeline.export import export_match_plan_fcpxml
+from vf_vault.pipeline.export_plan import export_match_plan_json
 from vf_vault.pipeline.ingest import (
     BatchIngestReport,
     IngestPipeline,
@@ -65,7 +65,7 @@ __all__ = [
     "backfill_dhashes",
     "build_cues_from_srt",
     "classify_url",
-    "export_match_plan_fcpxml",
+    "export_match_plan_json",
     "group_cues_into_windows",
     "group_urls_for_ingest",
     "infer_music_tags_from_name",

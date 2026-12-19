@@ -62,6 +62,76 @@ _SFX_CATEGORY_ALIASES = {
 }
 
 
+CARD_KIND_MAP: dict[str, str] = {
+    "tweet": "tweet",
+    "tweet_card": "tweet",
+    "headline": "headline",
+    "headline_card": "headline",
+    "quote": "quote",
+    "quote_card": "quote",
+    "stat": "stat",
+    "stat_card": "stat",
+    "comparison": "comparison",
+    "comparison_card": "comparison",
+    "chart": "chart",
+    "chart_card": "chart",
+    "code": "code",
+    "code_card": "code",
+    "list_timeline": "list_timeline",
+    "list_timeline_card": "list_timeline",
+    "social_comment": "social_comment",
+    "social_comment_card": "social_comment",
+    "news_brief": "news_brief",
+    "news_brief_card": "news_brief",
+    "lower_third_card": "lower_third",
+    "chapter_title": "chapter_title",
+    "chapter_title_card": "chapter_title",
+    "metric_grid": "metric_grid",
+    "metric_grid_card": "metric_grid",
+}
+NATIVE_TEMPLATE_NAMES: frozenset[str] = frozenset(
+    {
+        "kpi_counter",
+        "bar_chart",
+        "lower_third",
+        "news_card",
+        "kinetic_title",
+        "callout_box",
+        "line_chart",
+        "donut_chart",
+        "comparison_table",
+        "timeline_steps",
+        "quote_card",
+        "bullet_checklist",
+        "code_block",
+        "terminal_command",
+        "architecture_flow",
+        "prompt_card",
+    }
+)
+
+
+def resolve_mograph_template(template: str) -> tuple[str, str]:
+    """Resolve a MoGraph template name to ``(route_kind, canonical_name)``.
+
+    ``lower_third`` remains a native template because that is the historic
+    render-template contract; ``lower_third_card`` maps to the card kind.
+    """
+    cleaned = str(template or "").strip()
+    if not cleaned:
+        return "", ""
+    if cleaned == "site_3d":
+        return "site_3d", "site_3d"
+    if cleaned == "lower_third":
+        return "template", "lower_third"
+    card_kind = CARD_KIND_MAP.get(cleaned)
+    if card_kind is not None:
+        return "card", card_kind
+    if cleaned in NATIVE_TEMPLATE_NAMES:
+        return "template", cleaned
+    return "", ""
+
+
 def _slug_id(raw: str, fallback: str) -> str:
     cleaned = "".join(
         character if character.isalnum() or character in "-_" else "_"
@@ -162,18 +232,22 @@ def to_broll_payload(plan: EditPlan) -> dict[str, Any]:
 
 def _mograph_item(intent: MoGraphIntent, index: int) -> dict[str, Any]:
     template = str(intent.template or "").strip()
-    if template == "site_3d":
+    route_kind, canonical = resolve_mograph_template(template)
+    if route_kind == "site_3d":
         category = "site_3d"
-    elif template == "lower_third":
-        category = "lower_third"
-    else:
+    elif route_kind == "card":
         category = "card"
+    elif route_kind == "template":
+        category = "lower_third" if canonical == "lower_third" else "template"
+    else:
+        category = "unknown"
     return {
         "slot_id": intent.slot_id,
         "asset_id": _slug_id(intent.slot_id, f"mograph_{index:02d}"),
         "kind": "graphic",
         "category": category,
         "template": template,
+        "canonical_template": canonical,
         "params": dict(intent.params or {}),
         "start_sec": float(intent.start_sec),
         "end_sec": float(intent.end_sec),
@@ -211,12 +285,18 @@ def to_mograph_payload(plan: EditPlan) -> dict[str, Any]:
     lower_thirds = [
         item for item in mograph_items if item["category"] == "lower_third"
     ]
+    templates = [
+        item
+        for item in mograph_items
+        if item["category"] in {"lower_third", "template"}
+    ]
     site_3d = [item for item in mograph_items if item["category"] == "site_3d"]
     items = [*mograph_items, *camera_items]
     return {
         "aspect_preset": plan.aspect_preset,
         "cards": cards,
         "lower_third": lower_thirds,
+        "templates": templates,
         "site_3d": site_3d,
         "camera_fx": camera_items,
         "items": items,
@@ -253,6 +333,7 @@ def _sfx_item(intent: SfxIntent, index: int) -> dict[str, Any]:
         or "sfx"
     )
     linked = str(intent.linked_slot_id or "")
+    linked_asset_id = _slug_id(linked, "") if linked else ""
     return {
         "slot_id": intent.slot_id,
         "asset_id": _slug_id(intent.slot_id, f"sfx_{index:02d}"),
@@ -260,7 +341,8 @@ def _sfx_item(intent: SfxIntent, index: int) -> dict[str, Any]:
         "vault_asset_id": vault_id,
         "required_tags": tags,
         "linked_slot_id": linked,
-        "linked_asset_id": _slug_id(linked, "") if linked else "",
+        "linked_asset_id": linked_asset_id,
+        "event_asset_id": linked_asset_id,
         "gain_db": float(intent.gain_db),
         "reason": str(intent.reason or ""),
         "category": _sfx_category(intent),
@@ -305,6 +387,9 @@ def to_captions_payload(plan: EditPlan) -> dict[str, Any]:
 
 
 __all__ = [
+    "CARD_KIND_MAP",
+    "NATIVE_TEMPLATE_NAMES",
+    "resolve_mograph_template",
     "to_audio_payload",
     "to_broll_payload",
     "to_captions_payload",

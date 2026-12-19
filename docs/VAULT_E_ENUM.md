@@ -153,6 +153,15 @@ pico do áudio e alimenta o alinhamento de SFX no `vf-audio`.
   retorna candidatos com `peak_frame_ms`; `apply` usa esse pico para alinhar
   `at_sec` ao evento visual e registra uso.
 - `vf-mograph render-card`/`render-site3d` geram `AssetTimingMeta` com
-  `peak_frame_ms` e `duration_ms` para sincronização dos SFX.
+  `peak_frame_ms` e `duration_ms` para sincronização dos SFX; o sidecar
+  `<arquivo>.webm.manifest.json` é preservado por `vf-mograph apply` em
+  `AssetEntry.meta["timing"]` e `manifest.meta["asset_timings"]`.
+- `vf-mograph` é a fonte única de cards, schemas e templates HTML built-in do
+  `vf-vault` via `render_bridge` (CLI JSON com cache em memória e falha fechada
+  `mograph_unavailable`); o Vault não possui `render/templates/` local e usa
+  `default_alpha_format="webm"`.
+- A exportação de roteiro do Vault é `export-plan-json`
+  (`POST /api/export/kdenlive-plan`), gerando JSON determinístico compatível
+  com Kdenlive/`vf_core.edit_plan`; não existe exportador FCPXML.
 - `vf-core` exporta `VaultEnumCatalog`; `vf-orchestrator` oferece
   `vf-studio catalog-enum --data-dir data`.

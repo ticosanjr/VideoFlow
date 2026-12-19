@@ -1,4 +1,4 @@
-"""Unified VideoFlow 0.3.0 setup, registry and local OpenCode preparer.
+"""Unified VideoFlow 0.4.0 setup, registry and local OpenCode preparer.
 
 The script is intentionally stdlib-only so it can run directly with
 ``uv run --no-project python tools/vf_studio_setup.py ...`` before the
@@ -342,9 +342,9 @@ def _combined_agents(
     recipes: Sequence[Mapping[str, Any]] | None = None,
 ) -> str:
     lines = [
-        "# VideoFlow 0.3.0 — MCPs locais",
+        "# VideoFlow 0.4.0 — MCPs locais",
         "",
-        "Esta pasta reúne os MCPs do workspace VideoFlow 0.3.0:",
+        "Esta pasta reúne os MCPs do workspace VideoFlow 0.4.0:",
         "",
     ]
     for mcp in mcps:
@@ -621,7 +621,7 @@ def create_quick_test(
         seed_readme.write_text(
             "\n".join(
                 [
-                    "vault_seed do VideoFlow 0.3.0",
+                    "vault_seed do VideoFlow 0.4.0",
                     "",
                     "Coloque aqui assets locais (vídeos, fotos, SFX, músicas)",
                     "para ingerir no vf-vault durante o teste/showcase.",
@@ -635,7 +635,7 @@ def create_quick_test(
         readme.write_text(
             "\n".join(
                 [
-                    "TesteRapido do VideoFlow 0.3.0",
+                    "TesteRapido do VideoFlow 0.4.0",
                     "",
                     "Abra o OpenCode nesta pasta para testar os MCPs.",
                     "Config local: opencode.json | Guias: MCP_GUIDES/",

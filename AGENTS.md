@@ -1,6 +1,6 @@
 # VideoFlow Studio — guia para agentes OpenCode
 
-Você opera o monorepo VideoFlow 0.3.0. Trabalhe preferencialmente
+Você opera o monorepo VideoFlow 0.4.0. Trabalhe preferencialmente
 dentro da pasta de projeto do usuário (`TesteRapido/` ou pasta preparada por
 `videoflow.bat prepare`), não na raiz do monorepo, e preserve `Legado/` como
 somente leitura.
@@ -22,6 +22,13 @@ somente leitura.
   `decup -> broll -> mograph -> audio -> captions -> finalize` (+ `shorts`).
 - `recipes/`, `channels/`, `themes/`, `docs/`: receitas, perfis, temas e
   documentação técnica.
+
+- `packages/vf-vault`: templates/schemas de cards vêm do `vf-mograph` via
+  `render_bridge` (alpha padrão `webm`; exportação `export-plan-json`, sem
+  FCPXML local).
+- `vf-core` compila PiP automático por slot (`pip_narrator` em B-roll gera V3
+  sincronizado, mesmo com corte no meio do B-roll) e o orquestrador fatia
+  `b_roll_source` multi-vídeo em `source_in_sec` distintos.
 
 ## Regras invioláveis
 
@@ -64,7 +71,8 @@ uv run --project packages/vf-orchestrator vf-studio compare-decup video.mp4 \
 ```
 
 Para receitas editoriais completas, siga a receita escolhida em `recipes/`
-(por exemplo `recipes/teste_completo.md`). No OpenCode, use `/teste-completo`
+(por exemplo `recipes/teste_completo.md`; o teste de motor é
+`recipes/testar_vf_decup.md`, comando `/testar-vf-decup`). No OpenCode, use `/teste-completo`
 ou peça o fluxo desejado. Se houver um `job_state.json` em andamento, reutilize
 os estágios concluídos (`completed_stages`) antes de repetir trabalho.
 
@@ -84,7 +92,10 @@ precisa existir em `tags_by_type[media_type]`; IDs de áudio vêm de
 ### Decupagem
 
 Consulte `docs/DECUP_ENGINES.md`. Use `vf-studio compare-decup` para comparar
-`vf-cut` e `vf-decup` no mesmo vídeo. Perfis: `conservative` (`relaxed`),
+`vf-cut` e `vf-decup` no mesmo vídeo. No showcase dual, `vf-decup` roda
+nativamente primeiro; o seed derivado do `vf-cut` só ocorre em
+`aligner_unavailable` e aparece como `seeded_fallback_aligner_unavailable` em
+`execution_mode`/`execution_notes` do relatório e do HTML. Perfis: `conservative` (`relaxed`),
 `balanced`, `aggressive` (`tight`), todos com `cut_mode="hard"` no protocolo.
 
 ### MoGraph e Shorts
@@ -103,6 +114,8 @@ Consulte `docs/DECUP_ENGINES.md`. Use `vf-studio compare-decup` para comparar
 - `docs/CHANNELS.md` / `docs/THEMES.md` — perfis e temas.
 - `docs/VAULT_E_ENUM.md` — catálogo fechado e cooldown.
 - `docs/DECUP_ENGINES.md` — arquitetura e protocolo dos motores de decupagem.
+- `docs/MIDIA_APROVADA.md` — biblioteca local aprovada e prioridade do `vf-vault`.
+- `packages/vf-planner/README.md` — CLI, MCP, `VF_LLM_*` e `PlannerBrief`.
 
 ## Qualidade e entrega
 

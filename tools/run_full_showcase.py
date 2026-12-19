@@ -23,7 +23,7 @@ import sys
 import tempfile
 import unicodedata
 import uuid
-from collections.abc import Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -62,6 +62,142 @@ def _write_text_atomic(path: Path, content: str) -> Path:
     finally:
         temporary.unlink(missing_ok=True)
     return target
+
+
+def _structured_worker_runner(
+    command: Sequence[str],
+    *,
+    cwd: Path | None = None,
+    timeout_sec: float = 600.0,
+    env_extra: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Preserve structured JSON error codes from ``vf-decupp protocol-run``.
+
+    The CLI exits with code 1 for a failed ``DecupResult`` while still printing
+    the structured JSON on stdout. Reading that JSON is required so the
+    showcase can distinguish ``aligner_unavailable`` from real failures.
+    """
+    command_list = [str(part) for part in command]
+    if (
+        not any(
+            token in {"vf-decup", "vf-decupp"}
+            for token in command_list
+        )
+        or "protocol-run" not in command_list
+    ):
+        from vf_core.cli_bridge import run_worker_json
+
+        return run_worker_json(
+            command_list,
+            cwd=Path(cwd) if cwd is not None else None,
+            timeout_sec=float(timeout_sec),
+            env_extra=dict(env_extra) if env_extra else None,
+        )
+    from vf_core.cli_bridge import WorkerBridgeError
+
+    env = dict(os.environ)
+    env["PYTHONUTF8"] = "1"
+    if env_extra:
+        env.update({str(key): str(value) for key, value in env_extra.items()})
+    try:
+        completed = subprocess.run(
+            command_list,
+            cwd=str(cwd) if cwd is not None else None,
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=float(timeout_sec),
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raw_stderr = exc.stderr
+        stderr_tail = (
+            raw_stderr.decode("utf-8", errors="replace")
+            if isinstance(raw_stderr, bytes)
+            else str(raw_stderr or "")
+        )[-2000:]
+        raise WorkerBridgeError(
+            "worker_timeout",
+            returncode=None,
+            stderr_tail=stderr_tail,
+        ) from exc
+    except OSError as exc:
+        raise WorkerBridgeError(
+            "worker_launch_failed",
+            returncode=None,
+            stderr_tail=str(exc),
+        ) from exc
+    stderr_tail = (completed.stderr or "")[-2000:]
+    try:
+        payload = json.loads(completed.stdout or "")
+    except (json.JSONDecodeError, TypeError):
+        payload = None
+    if isinstance(payload, dict):
+        if completed.returncode == 0:
+            return payload
+        if payload.get("ok") is False and str(
+            payload.get("error_code") or ""
+        ).strip():
+            return payload
+    if completed.returncode != 0:
+        raise WorkerBridgeError(
+            "worker_failed",
+            returncode=completed.returncode,
+            stderr_tail=stderr_tail,
+        )
+    raise WorkerBridgeError(
+        "invalid_worker_json",
+        returncode=completed.returncode,
+        stderr_tail=stderr_tail,
+    )
+
+
+def _decup_failure(report: Any) -> tuple[str, str]:
+    errors = list(getattr(report, "errors", []) or [])
+    first = (
+        errors[0]
+        if errors and isinstance(errors[0], Mapping)
+        else {}
+    )
+    code = str(first.get("code") or "decup_failed")
+    message = str(first.get("message") or "decup stage failed")
+    if code != "aligner_unavailable":
+        details = " ".join(
+            str(first.get(key) or "")
+            for key in ("message", "stderr_tail")
+        )
+        if "aligner_unavailable" in details:
+            code = "aligner_unavailable"
+    return code, message
+
+
+def _run_decup_with_fallback(
+    *,
+    studio: Any,
+    decup_spec: Any,
+    engine: str,
+    allow_seed_fallback: bool,
+    seed_fn: Callable[[], bool],
+) -> tuple[Any, str]:
+    """Run vf-decup natively first; seed only on aligner_unavailable."""
+    report = studio.run(decup_spec)
+    if getattr(report, "ok", False):
+        return report, "native"
+    code, message = _decup_failure(report)
+    if (
+        engine == "vf_decup"
+        and allow_seed_fallback
+        and code == "aligner_unavailable"
+    ):
+        if seed_fn():
+            retry = studio.run(decup_spec)
+            if getattr(retry, "ok", False):
+                return retry, "seeded_fallback_aligner_unavailable"
+            retry_code, retry_message = _decup_failure(retry)
+            raise ShowcaseError(retry_code, retry_message)
+    raise ShowcaseError(code, message)
 
 
 def _escape(value: Any) -> str:
@@ -409,30 +545,32 @@ def _run_engine(
         stem=stem,
     )
     engine_input = Path(inputs[0].path)
-    if engine == "vf_decup" and seed_decup_from_cut:
-        vf_cut_work = (
-            _engine_output_dir(showcase_out, "vf_cut")
-            / "_dados"
-            / "intermediarios"
-            / "decup_work"
-        )
-        vf_decup_work = (
-            engine_out / "_dados" / "intermediarios" / "decup_work"
-        )
-        _seed_vf_decup_work(
-            vf_cut_work=vf_cut_work,
-            vf_decup_work=vf_decup_work,
-            vf_decup_video=engine_input,
-        )
     if llm_configured:
         from vf_core.env import load_workspace_env
 
         load_workspace_env()
 
+    from vf_orchestrator import runner as runner_module
     from vf_orchestrator.models import StudioRunSpec
-    from vf_orchestrator.runner import StudioRunner
 
+    StudioRunner = runner_module.StudioRunner
     studio = StudioRunner(workspace_root=workspace, timeout_sec=600.0)
+    _default_worker = getattr(
+        runner_module,
+        "_default_worker_runner",
+        None,
+    )
+    _original_bridge = getattr(
+        runner_module,
+        "_ORIGINAL_RUN_WORKER_JSON",
+        None,
+    )
+    if (
+        _default_worker is not None
+        and getattr(studio, "worker_runner", None) is _default_worker
+        and getattr(runner_module, "run_worker_json", None) is _original_bridge
+    ):
+        studio.worker_runner = _structured_worker_runner
     base_kwargs: dict[str, Any] = {
         "mode": "multi_source",
         "inputs": inputs,
@@ -452,14 +590,30 @@ def _run_engine(
         stages=["decup"],
         planner_mode="off",
     )
-    decup_report = studio.run(decup_spec)
-    if not decup_report.ok:
-        errors = list(decup_report.errors)
-        first = errors[0] if errors else {}
-        raise ShowcaseError(
-            str(first.get("code") or "decup_failed"),
-            str(first.get("message") or "decup stage failed"),
+
+    def _seed_fallback() -> bool:
+        vf_cut_work = (
+            _engine_output_dir(showcase_out, "vf_cut")
+            / "_dados"
+            / "intermediarios"
+            / "decup_work"
         )
+        vf_decup_work = (
+            engine_out / "_dados" / "intermediarios" / "decup_work"
+        )
+        return _seed_vf_decup_work(
+            vf_cut_work=vf_cut_work,
+            vf_decup_work=vf_decup_work,
+            vf_decup_video=engine_input,
+        )
+
+    decup_report, execution_mode = _run_decup_with_fallback(
+        studio=studio,
+        decup_spec=decup_spec,
+        engine=engine,
+        allow_seed_fallback=bool(seed_decup_from_cut),
+        seed_fn=_seed_fallback,
+    )
     job_path = Path(decup_report.job_state_path)
     job = read_json_model(job_path, JobState)
     transcript_path = Path(job.edited_transcript_path)
@@ -528,6 +682,8 @@ def _run_engine(
         "ok": True,
         "engine": engine,
         "status": "completed",
+        "execution_mode": execution_mode,
+        "decup_execution_mode": execution_mode,
         "output_dir": str(engine_out.resolve()),
         "job_state_path": str(job_path.resolve()),
         "base_timeline_path": str(job.base_timeline_path or ""),
@@ -748,6 +904,21 @@ def _build_comparison(
         source_duration_sec=source_duration or None,
         output_dir=showcase_out,
     )
+    execution_modes: dict[str, str] = {}
+    execution_notes: dict[str, str] = {}
+    for engine_name in ("vf_cut", "vf_decup"):
+        raw_summary = engines.get(engine_name)
+        summary = raw_summary if isinstance(raw_summary, Mapping) else {}
+        mode = str(
+            summary.get("execution_mode")
+            or summary.get("decup_execution_mode")
+            or "native"
+        )
+        execution_modes[engine_name] = mode
+        execution_notes[engine_name] = mode
+    report = report.model_copy(
+        update={"execution_notes": execution_notes}
+    )
     html_path = render_decup_comparison_html(
         report,
         showcase_out / "decup_comparison.html",
@@ -773,6 +944,9 @@ def _build_comparison(
         "outputs": {"vf_cut": "vf_cut", "vf_decup": "vf_decup"},
         "comparison_path": str(json_path.resolve()),
         "comparison_html_path": str(html_path.resolve()),
+        "execution_notes": dict(report.execution_notes),
+        "decup_execution_modes": dict(execution_modes),
+        "decup_execution_mode": execution_modes.get("vf_decup", "native"),
         "golden_mode": report.golden_mode,
         "golden_reference": (
             report.golden.model_dump(mode="json")
@@ -935,11 +1109,11 @@ def _write_dashboard(
     )
     content = (
         "<!doctype html>\n<html lang=\"pt-BR\"><head><meta charset=\"utf-8\">"
-        "<title>VideoFlow 0.3.0 — Showcase Dual</title>"
+        "<title>VideoFlow 0.4.0 — Showcase Dual</title>"
         "<style>body{font-family:system-ui,sans-serif;margin:24px;"
         "background:#0f172a;color:#f8fafc;}a{color:#38bdf8;}"
         "ul{line-height:1.9;}</style></head><body>"
-        "<h1>VideoFlow 0.3.0 — Showcase Dual</h1>"
+        "<h1>VideoFlow 0.4.0 — Showcase Dual</h1>"
         f"<p>Status: <strong>{'PASS' if report.get('ok') else 'FAIL'}</strong>"
         f" · melt_executed: {_escape(report.get('melt_executed'))}"
         f" · missing_effects: {_escape(report.get('missing_effects'))}</p>"
@@ -1089,6 +1263,19 @@ def run_showcase(
                 plan_path=plan_path,
                 b_roll_source=b_roll_source,
             )
+        execution_modes = {
+            engine_name: str(
+                (engines.get(engine_name) or {}).get("execution_mode")
+                or (engines.get(engine_name) or {}).get(
+                    "decup_execution_mode"
+                )
+                or "native"
+            )
+            for engine_name in ("vf_cut", "vf_decup")
+        }
+        for engine_name, mode in execution_modes.items():
+            if mode != "native":
+                warnings.append(f"{engine_name}:{mode}")
         comparison_report: dict[str, Any] = {}
         html_path = showcase_out / "decup_comparison.html"
         json_path = showcase_out / "decup_comparison.json"
@@ -1210,6 +1397,15 @@ def run_showcase(
             "golden_reference_path": golden_source,
             "golden_winner": comparison_report.get("winner", ""),
             "golden_metrics": comparison_report.get("engines", {}),
+            "execution_notes": {
+                engine_name: mode
+                for engine_name, mode in execution_modes.items()
+            },
+            "decup_execution_modes": execution_modes,
+            "decup_execution_mode": execution_modes.get(
+                "vf_decup",
+                "native",
+            ),
             "effects": engine_effects,
             "shorts": shorts_state,
             "outputs": outputs,

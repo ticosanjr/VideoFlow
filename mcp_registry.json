@@ -1,6 +1,6 @@
 {
   "schema_version": 2,
-  "workspace_version": "0.3.0",
+  "workspace_version": "0.4.0",
   "packages": [
     {
       "name": "vf-core",
@@ -143,7 +143,7 @@
         "ai"
       ],
       "entry": "vf-vault-mcp",
-      "guide": "packages/vf-vault/README.md"
+      "guide": "packages/vf-vault/AGENTS.md"
     },
     {
       "name": "vf-planner",
@@ -216,6 +216,7 @@
     "youtube": [
       "vf-orchestrator",
       "vf-cut",
+      "vf-decup",
       "vf-captions",
       "vf-broll",
       "vf-audio",
@@ -225,6 +226,7 @@
     "shorts": [
       "vf-orchestrator",
       "vf-cut",
+      "vf-decup",
       "vf-captions",
       "vf-broll",
       "vf-audio",
@@ -311,6 +313,11 @@
       "name": "short-dark",
       "source": "recipes/short_dark.md",
       "description": "Short faceless com B-roll cobrindo 100% do video"
+    },
+    {
+      "name": "testar-vf-decup",
+      "source": "recipes/testar_vf_decup.md",
+      "description": "Testa o motor vf-decupp de ponta a ponta sem gerar MP4"
     }
   ]
 }
