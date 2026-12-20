@@ -25,7 +25,7 @@ from vf_core.decup_protocol import (
     DecupRequest,
     DecupResult,
 )
-from vf_core.env import configure_clean_cli
+from vf_core.env import configure_clean_cli, load_json_arg
 from vf_core.kdenlive import validate_kdenlive_file
 
 # Suppress third-party import-time warnings (FastMCP/authlib below)
@@ -57,19 +57,14 @@ def _json(value: object) -> str:
 
 
 def _parse_json(value: str, label: str) -> Any:
-    text = value
-    if value.startswith("@"):
-        path = Path(value[1:])
-        try:
-            text = path.read_text(encoding="utf-8-sig")
-        except FileNotFoundError as exc:
-            raise FileNotFoundError(
-                f"file_not_found: {path}"
-            ) from exc
     try:
-        return json.loads(text)
-    except json.JSONDecodeError as exc:
-        raise ValueError(f"{label} must be valid JSON: {exc}") from exc
+        return load_json_arg(value)
+    except FileNotFoundError:
+        raise
+    except (ValueError, OSError) as exc:
+        raise ValueError(
+            f"{label} must be valid JSON: {exc}"
+        ) from exc
 
 
 def _parse_json_items(value: str, label: str) -> list[Any]:
@@ -989,7 +984,7 @@ def main(argv: list[str] | None = None) -> int:
                 cleanup_analysis_wav=args.cleanup_analysis_wav,
                 channel_profile=args.channel_profile,
                 text_corrections=(
-                    json.loads(args.text_corrections)
+                    load_json_arg(args.text_corrections)
                     if args.text_corrections
                     else None
                 ),

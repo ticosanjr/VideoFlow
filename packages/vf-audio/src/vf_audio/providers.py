@@ -1570,6 +1570,37 @@ def _approved_audio_candidates(
     return candidates
 
 
+def _requested_audio_asset_ids(
+    asset_ids: Sequence[int | str] | int | str | None,
+    vault_asset_ids: Sequence[int | str] | int | str | None,
+) -> list[int]:
+    raw = asset_ids if asset_ids is not None else vault_asset_ids
+    if raw is None:
+        return []
+    values: Sequence[object]
+    if isinstance(raw, (int, str)) and not isinstance(raw, bool):
+        values = [raw]
+    else:
+        values = list(raw)
+    ids: list[int] = []
+    for value in values:
+        if isinstance(value, bool):
+            continue
+        if isinstance(value, int):
+            candidate = value
+        else:
+            text = str(value).strip()
+            if text.startswith("vault-"):
+                text = text[len("vault-") :]
+            match = re.match(r"^\s*(\d+)", text)
+            if match is None:
+                continue
+            candidate = int(match.group(1))
+        if candidate > 0 and candidate not in ids:
+            ids.append(candidate)
+    return ids
+
+
 def search_audio(
     query: str,
     output_dir: Path,
@@ -1608,9 +1639,14 @@ def search_audio(
 ) -> tuple[list[AudioCandidate], list[str]]:
     """Vault-only by default; external providers require explicit opt-in."""
     load_workspace_env()
+    requested_asset_ids = _requested_audio_asset_ids(
+        asset_ids, vault_asset_ids
+    )
     query = query.strip()
-    if not query:
+    if not query and not requested_asset_ids:
         raise ValueError("missing_audio_query")
+    if not query:
+        query = "audio"
     if kind not in {"music", "sfx"}:
         raise ValueError("invalid_kind")
     if limit <= 0:
@@ -1654,6 +1690,67 @@ def search_audio(
         asset_ids = vault_asset_ids
     if recent_used_ids is None:
         recent_used_ids = vault_recent_used_ids
+    if requested_asset_ids:
+        direct_warnings: list[str] = []
+        vault_error_code = ""
+        try:
+            direct_candidates = _vault_search_audio_candidates(
+                query,
+                kind,
+                max(max(1, int(limit)), len(requested_asset_ids)),
+                min_score=0.0,
+                required_tags=(),
+                prefer_tags=(),
+                asset_ids=requested_asset_ids,
+                exclude_ids=exclude_ids,
+                recent_used_ids=recent_used_ids,
+                cooldown_window=cooldown_window,
+                vault_data_dir=vault_data_dir,
+                vault_runner=vault_runner,
+                vault_adapter_instance=vault_adapter_instance,
+            )
+        except vault_adapter.VaultAdapterError as exc:
+            if exc.code in {"invalid_enum_tag", "vault_invalid_request"}:
+                raise ValueError(str(exc)) from exc
+            direct_candidates = []
+            vault_error_code = str(exc.code or "vault_unavailable")
+        direct_candidates = [
+            candidate
+            for candidate in direct_candidates
+            if candidate.local_path
+            and Path(candidate.local_path).expanduser().is_file()
+        ]
+        found_ids = {
+            int(candidate.asset_id)
+            for candidate in direct_candidates
+            if int(candidate.asset_id) > 0
+        }
+        missing_ids = [
+            asset_id
+            for asset_id in requested_asset_ids
+            if asset_id not in found_ids
+        ]
+        for asset_id in missing_ids:
+            warning = f"vault_asset_id_not_found:{asset_id}"
+            if warning not in direct_warnings:
+                direct_warnings.append(warning)
+        if missing_ids and source_mode == "vault_only":
+            raise ValueError(
+                f"vault_asset_id_not_found:{missing_ids[0]}"
+            )
+        if vault_error_code:
+            direct_warnings.append(
+                f"vault_unavailable: {vault_error_code}"
+            )
+        requested_set = set(requested_asset_ids)
+        direct_results = [
+            candidate
+            for candidate in direct_candidates
+            if int(candidate.asset_id) in requested_set
+        ][: max(1, int(limit))]
+        if direct_results and persist_catalog:
+            _persist_audio_catalog(output, direct_results)
+        return direct_results, direct_warnings
     if source_mode in {"vault_only", "vault_first"}:
         try:
             vault_candidates = _vault_search_audio_candidates(

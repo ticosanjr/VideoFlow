@@ -1,6 +1,6 @@
 [project]
 name = "videoflow-studio"
-version = "1.0.1"
+version = "1.0.2"
 description = "VideoFlow Studio monorepo workspace"
 requires-python = ">=3.11"
 dependencies = []
@@ -14,6 +14,7 @@ members = ["packages/*"]
 [tool.pytest.ini_options]
 testpaths = ["packages", "tests"]
 addopts = "-q --strict-markers"
+asyncio_default_fixture_loop_scope = "function"
 markers = [
     "smoke: fast critical-path smoke tier",
     "core: main functional core tier (non-extended/non-integration)",

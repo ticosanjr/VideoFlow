@@ -139,6 +139,8 @@ class CaptionIntent(BaseModel):
     enabled: bool = True
     mode: Literal["off", "smart", "full"] = "smart"
     safe_area_enforced: bool = True
+    style_rotation: list[str] = Field(default_factory=list)
+    size_rotation: list[str] = Field(default_factory=list)
 
 
 class EditPlan(BaseModel):

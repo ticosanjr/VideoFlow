@@ -10,6 +10,7 @@ from typing import Any
 import pytest
 
 from vf_core import cli_bridge as cli_bridge_module
+from vf_core import transactional_stage
 from vf_core import vault_client as vault_client_module
 from vf_core.cli_bridge import (
     WorkerBridgeError,
@@ -151,6 +152,77 @@ def test_run_worker_json_isolates_stdout_and_stderr() -> None:
     with pytest.raises(WorkerBridgeError) as exc_info:
         run_worker_json(polluted)
     assert exc_info.value.code == "invalid_worker_json"
+
+
+def test_run_worker_json_extracts_structured_error_from_stdout() -> None:
+    error_payload = {
+        "ok": False,
+        "error_code": "validation_error",
+        "error": "clip_exceeds_asset_duration: asset=aux duration=180",
+        "fix_hint": "Ajuste a duração do clipe ao asset.",
+    }
+    script = (
+        "import json, sys; "
+        f"print(json.dumps({error_payload!r})); "
+        "sys.exit(1)"
+    )
+    with pytest.raises(WorkerBridgeError) as exc_info:
+        run_worker_json([sys.executable, "-c", script], timeout_sec=10.0)
+    error = exc_info.value
+    assert error.code == "validation_error"
+    assert error.worker_error_code == "validation_error"
+    assert "clip_exceeds_asset_duration" in error.worker_error
+    assert "clip_exceeds_asset_duration" in str(error)
+    assert error.fix_hint == "Ajuste a duração do clipe ao asset."
+    assert error.stderr_tail == ""
+    assert "clip_exceeds_asset_duration" in error.stdout_tail
+    assert error.returncode == 1
+
+
+def test_transactional_stage_restores_bytes_and_removes_partial_files(
+    tmp_path: Path,
+) -> None:
+    job_path = tmp_path / "state" / "job_state.json"
+    manifest_path = tmp_path / "manifests" / "broll.json"
+    job_path.parent.mkdir(parents=True)
+    manifest_path.parent.mkdir(parents=True)
+    original_job = b'{"completed_stages": ["cut"], "manifests": {}}\r\n'
+    original_manifest = b'{"old": true}\n'
+    job_path.write_bytes(original_job)
+    manifest_path.write_bytes(original_manifest)
+
+    with pytest.raises(RuntimeError, match="compile_envelope_kdenlive failed"):
+        with transactional_stage(job_path, manifest_path):
+            job_path.write_bytes(
+                b'{"completed_stages": ["cut", "broll"], "manifests": {"broll": "x"}}\n'
+            )
+            manifest_path.write_bytes(b'{"partial": true}\n')
+            raise RuntimeError("compile_envelope_kdenlive failed")
+
+    assert job_path.read_bytes() == original_job
+    assert manifest_path.read_bytes() == original_manifest
+
+    new_manifest = tmp_path / "manifests" / "motion.json"
+    with pytest.raises(ValueError, match="partial failure"):
+        with transactional_stage(job_path, new_manifest):
+            job_path.write_bytes(b"mutated")
+            new_manifest.write_bytes(b"partial")
+            raise ValueError("partial failure")
+    assert job_path.read_bytes() == original_job
+    assert not new_manifest.exists()
+
+    new_job = tmp_path / "state" / "new_job.json"
+    with pytest.raises(ValueError, match="job creation failed"):
+        with transactional_stage(new_job, None):
+            new_job.write_bytes(b"partial")
+            raise ValueError("job creation failed")
+    assert not new_job.exists()
+
+    with transactional_stage(job_path, manifest_path):
+        job_path.write_bytes(b'{"completed_stages": ["cut", "broll"]}\n')
+        manifest_path.write_bytes(b'{"new": true}\n')
+    assert job_path.read_bytes() == b'{"completed_stages": ["cut", "broll"]}\n'
+    assert manifest_path.read_bytes() == b'{"new": true}\n'
 
 
 def test_vault_catalog_cache_hit_force_refresh_and_record_invalidation(

@@ -38,6 +38,7 @@ FULL_VERIFY_CHUNK_SEC = 25.0
 DEAD_RMS_MARGIN_DB = 4.5
 DEAD_HF_MARGIN_DB = 9.0
 SEAM_RISKY_TOLERANCE_SEC = 0.35
+WINDOW_MERGE_TOLERANCE_SEC = 0.25
 _WORD_RE = re.compile(r"[a-z0-9]+")
 _STUTTER_STOPWORDS = frozenset(
     {"que", "muito", "bem", "mais", "ja", "devagar", "pouco", "nao", "sem", "nem", "nunca"}
@@ -342,6 +343,7 @@ def _select_windows(
     if not risky_indices:
         return []
     half = int(round(SEAM_WINDOW_HALF_SEC * VERIFY_SAMPLE_RATE))
+    tolerance = int(round(WINDOW_MERGE_TOLERANCE_SEC * VERIFY_SAMPLE_RATE))
     intervals: list[tuple[int, int]] = []
     for index in sorted(risky_indices):
         seam_sec = float(seams[index]["seam_edit_sec"])
@@ -350,7 +352,7 @@ def _select_windows(
         end = min(total, center + half)
         if end <= start:
             continue
-        if intervals and start < intervals[-1][1]:
+        if intervals and start - intervals[-1][1] <= tolerance:
             intervals[-1] = (intervals[-1][0], max(intervals[-1][1], end))
         else:
             intervals.append((start, end))
@@ -434,6 +436,214 @@ def _transcribe_windows(
     return heard, texts
 
 
+def _clip_id_confirmation_candidates(value: object) -> set[str]:
+    if isinstance(value, bool) or value is None:
+        return set()
+    if isinstance(value, (int, float)):
+        number = float(value)
+        candidates = {
+            str(value),
+            f"{number:.3f}",
+            f"{number:.2f}",
+            str(int(number)) if number.is_integer() else str(number),
+        }
+        return {item.strip().lower() for item in candidates if item}
+    text = str(value).strip().lower()
+    if not text:
+        return set()
+    candidates = {text}
+    if text.isdigit():
+        candidates.add(str(int(text)))
+    elif len(text) >= 2 and text[-1].isdigit():
+        digits = "".join(
+            character
+            for character in text
+            if character.isdigit()
+        )
+        if digits and text.rstrip("0123456789").endswith("s"):
+            candidates.add(str(int(digits)))
+    return candidates
+
+
+def _item_confirmation_candidates(
+    item: dict[str, object],
+) -> set[str]:
+    candidates: set[str] = set()
+    raw_clip_ids = item.get("clip_ids")
+    if isinstance(raw_clip_ids, list):
+        for clip_id in raw_clip_ids:
+            candidates.update(
+                _clip_id_confirmation_candidates(clip_id)
+            )
+    for key in (
+        "clip_id",
+        "item_id",
+        "window_key",
+        "window_id",
+        "id",
+        "start_sec",
+        "end_sec",
+        "edit_sec",
+    ):
+        if key in item:
+            candidates.update(
+                _clip_id_confirmation_candidates(item.get(key))
+            )
+    start = item.get("start_sec", item.get("edit_sec"))
+    end = item.get("end_sec", item.get("edit_sec"))
+    if isinstance(start, (int, float)) and isinstance(
+        end, (int, float)
+    ):
+        start_f = float(start)
+        end_f = float(end)
+        for separator in ("..", "-", "_", ":"):
+            candidates.add(
+                f"{start_f:.3f}{separator}{end_f:.3f}".lower()
+            )
+            candidates.add(
+                f"{start_f:.2f}{separator}{end_f:.2f}".lower()
+            )
+    return {item for item in candidates if item}
+
+
+def _confirmation_value_candidates(value: object) -> set[str]:
+    if isinstance(value, str) and ".." in value:
+        left, _, right = value.partition("..")
+        candidates = _clip_id_confirmation_candidates(value)
+        candidates.update(_clip_id_confirmation_candidates(left))
+        candidates.update(_clip_id_confirmation_candidates(right))
+        return candidates
+    if isinstance(value, str) and "-" in value:
+        left, _, right = value.partition("-")
+        if left.strip() and right.strip():
+            candidates = _clip_id_confirmation_candidates(value)
+            candidates.update(_clip_id_confirmation_candidates(left))
+            candidates.update(_clip_id_confirmation_candidates(right))
+            return candidates
+    return _clip_id_confirmation_candidates(value)
+
+
+def item_matches_confirmation(
+    item: dict[str, object],
+    confirmed_values: Sequence[object],
+) -> bool:
+    item_candidates = _item_confirmation_candidates(item)
+    if not item_candidates:
+        return False
+    for value in confirmed_values:
+        candidates = _confirmation_value_candidates(value)
+        if item_candidates & candidates:
+            return True
+    return False
+
+
+def split_verify_repetitions(
+    plan: CutPlan,
+    *,
+    confirm_verify_all: bool = False,
+) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
+    summary = plan.verify_summary
+    if summary is None:
+        return [], []
+    confirmed_values = list(plan.confirm_verify_clip_ids)
+    confirm_all = bool(
+        confirm_verify_all
+        or getattr(plan, "confirm_verify_all", False)
+    )
+    pending: list[dict[str, object]] = []
+    confirmed: list[dict[str, object]] = []
+    for item in summary.heard_repetitions:
+        if (
+            item.get("autocorrection") is True
+            and item.get("discard_range_suggestion")
+        ):
+            pending.append(item)
+            continue
+        if confirm_all or item_matches_confirmation(
+            item, confirmed_values
+        ):
+            confirmed.append(item)
+        else:
+            pending.append(item)
+    return pending, confirmed
+
+
+_split_verify_repetitions = split_verify_repetitions
+
+
+def _segment_edit_ranges(plan: CutPlan) -> list[tuple[float, float, str]]:
+    ranges: list[tuple[float, float, str]] = []
+    for segment in plan.segments:
+        start = float(segment.audio_timeline_in_sample) / SAMPLE_RATE
+        end = float(segment.audio_timeline_out_sample) / SAMPLE_RATE
+        if end <= start:
+            start = (
+                float(
+                    models_frame_to_sample(
+                        segment.timeline_in_frame,
+                        plan.media.fps_num,
+                        plan.media.fps_den,
+                    )
+                )
+                / SAMPLE_RATE
+            )
+            end = (
+                float(
+                    models_frame_to_sample(
+                        segment.timeline_out_frame,
+                        plan.media.fps_num,
+                        plan.media.fps_den,
+                    )
+                )
+                / SAMPLE_RATE
+            )
+        if end > start:
+            ranges.append((start, end, str(segment.clip_id)))
+    return ranges
+
+
+def models_frame_to_sample(
+    frame: int,
+    fps_num: int,
+    fps_den: int,
+) -> int:
+    if fps_num <= 0 or fps_den <= 0:
+        return 0
+    return int(round(int(frame) * SAMPLE_RATE * fps_den / fps_num))
+
+
+def _active_clip_ids_between(
+    edit_ranges: Sequence[tuple[float, float, str]],
+    start_sec: float,
+    end_sec: float,
+) -> list[str]:
+    if not edit_ranges:
+        return []
+    low = min(start_sec, end_sec)
+    high = max(start_sec, end_sec)
+    ids: list[str] = []
+    for start, end, clip_id in edit_ranges:
+        if end <= low or start >= high:
+            continue
+        if clip_id not in ids:
+            ids.append(clip_id)
+    if ids:
+        return ids
+    midpoint = (low + high) / 2.0
+    nearest: tuple[float, str] | None = None
+    for start, end, clip_id in edit_ranges:
+        distance = (
+            start - midpoint
+            if midpoint < start
+            else midpoint - end
+            if midpoint > end
+            else 0.0
+        )
+        if nearest is None or distance < nearest[0]:
+            nearest = (distance, clip_id)
+    return [nearest[1]] if nearest is not None else []
+
+
 def _heard_repetitions(
     heard: Sequence[dict[str, object]],
     plan: CutPlan,
@@ -441,7 +651,46 @@ def _heard_repetitions(
     items: list[dict[str, object]] = []
     tokens = [_tokens(str(item.get("word", ""))) for item in heard]
     flat_tokens = [token[0] if token else "" for token in tokens]
-    confirmed = set(plan.confirm_verify_clip_ids)
+    confirmed_values = list(plan.confirm_verify_clip_ids)
+    edit_ranges = _segment_edit_ranges(plan)
+
+    def _base_item(
+        kind: str,
+        phrase: str,
+        edit_sec: float,
+        start_sec: float,
+        end_sec: float,
+        *,
+        autocorrection: bool = False,
+    ) -> dict[str, object]:
+        clip_ids = _active_clip_ids_between(
+            edit_ranges, start_sec, end_sec
+        )
+        start_rounded = round(float(start_sec), 3)
+        end_rounded = round(max(float(end_sec), float(start_sec)), 3)
+        item: dict[str, object] = {
+            "kind": kind,
+            "words": phrase,
+            "snippet": phrase,
+            "edit_sec": round(edit_sec, 3),
+            "start_sec": start_rounded,
+            "end_sec": end_rounded,
+            "clip_ids": clip_ids,
+            "window_id": f"{start_rounded:.3f}..{end_rounded:.3f}",
+            "window_key": f"{start_rounded:.3f}..{end_rounded:.3f}",
+            "autocorrection": autocorrection,
+            "suggested_action": {
+                "inspect_edit_sec": round(edit_sec, 3)
+            },
+        }
+        item["item_id"] = len(items) + 1
+        item["status"] = (
+            "confirmed"
+            if item_matches_confirmation(item, confirmed_values)
+            else "pending"
+        )
+        return item
+
     for index in range(1, len(heard)):
         token = flat_tokens[index]
         if not token or token != flat_tokens[index - 1]:
@@ -449,18 +698,19 @@ def _heard_repetitions(
         if token in _STUTTER_STOPWORDS:
             continue
         edit_sec = float(heard[index].get("start_sec", 0.0) or 0.0)
+        previous_sec = float(
+            heard[index - 1].get("start_sec", edit_sec) or edit_sec
+        )
+        end_sec = float(heard[index].get("end_sec", edit_sec) or edit_sec)
         phrase = f"{heard[index - 1]['word']} {heard[index]['word']}"
         items.append(
-            {
-                "kind": "consecutive_word",
-                "words": phrase,
-                "snippet": phrase,
-                "edit_sec": round(edit_sec, 3),
-                "clip_ids": [],
-                "status": "confirmed" if confirmed else "pending",
-                "autocorrection": False,
-                "suggested_action": {"inspect_edit_sec": round(edit_sec, 3)},
-            }
+            _base_item(
+                "consecutive_word",
+                phrase,
+                edit_sec,
+                previous_sec,
+                max(end_sec, edit_sec),
+            )
         )
     for ngram_size in (2, 3):
         for position in range(0, len(flat_tokens) - 2 * ngram_size + 1):
@@ -477,6 +727,16 @@ def _heard_repetitions(
             right_start = float(
                 heard[position + ngram_size].get("start_sec", 0.0) or 0.0
             )
+            right_end = float(
+                heard[position + 2 * ngram_size - 1].get(
+                    "end_sec", right_start
+                )
+                or right_start
+            )
+            left_start = float(
+                heard[position].get("start_sec", right_start)
+                or right_start
+            )
             phrase = " ".join(
                 str(heard[index].get("word", ""))
                 for index in range(
@@ -484,22 +744,22 @@ def _heard_repetitions(
                     position + 2 * ngram_size,
                 )
             )
-            content = [token for token in left if token not in _STUTTER_STOPWORDS]
+            content = [
+                token for token in left if token not in _STUTTER_STOPWORDS
+            ]
             autocorrection = bool(
                 len(content) >= 2
                 and content[0][:5] == content[-1][:5]
             )
             items.append(
-                {
-                    "kind": "ngram_repeat",
-                    "words": phrase,
-                    "snippet": phrase,
-                    "edit_sec": round(right_start, 3),
-                    "clip_ids": [],
-                    "status": "confirmed" if confirmed else "pending",
-                    "autocorrection": autocorrection,
-                    "suggested_action": {"inspect_edit_sec": round(right_start, 3)},
-                }
+                _base_item(
+                    "ngram_repeat",
+                    phrase,
+                    right_start,
+                    left_start,
+                    max(right_end, right_start),
+                    autocorrection=autocorrection,
+                )
             )
     return items
 

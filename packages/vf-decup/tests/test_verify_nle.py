@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 from vf_core.envelope import BaseTimeline
 
-from vf_decup import models, nle, planner, verify
+from vf_decup import acoustic, mcp_server, models, nle, planner, verify
 
 
 def _media(
@@ -924,3 +924,239 @@ def _verify_planner_work(tmp_path: Path) -> tuple[models.MediaInfo, models.WordG
         handle.setframerate(16000)
         handle.writeframes(np.zeros(16000, dtype="<i2").tobytes())
     return media, graph, work
+
+
+def test_select_windows_merges_62ms_gap_with_quarter_second_tolerance(
+    tmp_path: Path,
+) -> None:
+    plan = _make_plan(
+        tmp_path,
+        [(0, 90), (90, 180), (180, 270)],
+        total_frames=300,
+        risky_cuts=[
+            _risky_cut(3.0, clip_id="s1"),
+            _risky_cut(6.062, clip_id="s2"),
+        ],
+    )
+    graph = _empty_graph(plan)
+    seams = [
+        {
+            "seam_edit_sec": 3.0,
+            "left_clip_id": "s1",
+            "right_clip_id": "s2",
+            "risky": True,
+        },
+        {
+            "seam_edit_sec": 6.062,
+            "left_clip_id": "s2",
+            "right_clip_id": "s3",
+            "risky": True,
+        },
+    ]
+    rendered = np.zeros(
+        10 * verify.VERIFY_SAMPLE_RATE, dtype=np.float32
+    )
+
+    windows = verify._select_windows(
+        plan,
+        graph,
+        rendered,
+        seams,
+        full_verify=False,
+    )
+
+    assert len(windows) == 1
+    start, end = windows[0]
+    assert start == int(1.5 * verify.VERIFY_SAMPLE_RATE)
+    assert end == int(7.562 * verify.VERIFY_SAMPLE_RATE)
+    assert (end - start) / verify.VERIFY_SAMPLE_RATE == pytest.approx(
+        6.062, abs=0.002
+    )
+
+
+def test_heard_repetitions_populates_clip_ids_and_window_confirmation(
+    tmp_path: Path,
+) -> None:
+    plan = _make_plan(
+        tmp_path,
+        [(0, 90), (120, 210)],
+        total_frames=300,
+    )
+    heard = [
+        {"word": "casa", "start_sec": 1.0, "end_sec": 1.1},
+        {"word": "casa", "start_sec": 1.2, "end_sec": 1.3},
+    ]
+
+    repetitions = verify._heard_repetitions(heard, plan)
+
+    assert repetitions
+    item = repetitions[0]
+    assert item["clip_ids"]
+    assert "s1" in item["clip_ids"]
+    assert item["window_key"]
+    assert item["start_sec"] == pytest.approx(1.0)
+    assert item["end_sec"] == pytest.approx(1.3)
+    assert item["status"] == "pending"
+
+    confirmed_plan = plan.model_copy(
+        update={
+            "confirm_verify_clip_ids": [1],
+            "verify_summary": models.VerifySummary(
+                heard_repetitions_count=1,
+                heard_repetitions=[item],
+            ),
+        }
+    )
+    pending, confirmed = mcp_server._split_verify_repetitions(
+        confirmed_plan
+    )
+    assert pending == []
+    assert confirmed == [item]
+
+    legacy_item = dict(item)
+    legacy_item["clip_ids"] = []
+    legacy_plan = plan.model_copy(
+        update={
+            "confirm_verify_clip_ids": [legacy_item["window_key"]],
+            "verify_summary": models.VerifySummary(
+                heard_repetitions_count=1,
+                heard_repetitions=[legacy_item],
+            ),
+        }
+    )
+    pending_legacy, confirmed_legacy = (
+        mcp_server._split_verify_repetitions(legacy_plan)
+    )
+    assert pending_legacy == []
+    assert confirmed_legacy == [legacy_item]
+
+    pending_all, confirmed_all = mcp_server._split_verify_repetitions(
+        plan.model_copy(
+            update={
+                "verify_summary": models.VerifySummary(
+                    heard_repetitions_count=1,
+                    heard_repetitions=[legacy_item],
+                )
+            }
+        ),
+        confirm_verify_all=True,
+    )
+    assert pending_all == []
+    assert confirmed_all == [legacy_item]
+
+
+def test_acoustic_clamp_stretched_word_and_silent_audio(tmp_path: Path) -> None:
+    word = models.WordNode(
+        word_id=0,
+        clip_id=0,
+        index_in_clip=0,
+        text="palavra",
+        norm_text="palavra",
+        phonetic_start_sample=0,
+        phonetic_end_sample=3 * models.SAMPLE_RATE,
+        acoustic_start_sample=0,
+        acoustic_end_sample=3 * models.SAMPLE_RATE,
+    )
+    rms = np.full(300, -80.0, dtype=np.float64)
+    rms[:50] = -20.0
+
+    clamped = acoustic.clamp_stretched_word_bounds(
+        [word],
+        rms,
+        media_samples=10 * models.SAMPLE_RATE,
+    )
+    expected_end = (
+        50 * acoustic.BIN_SAMPLES_48K
+        + int(round(acoustic.STRETCHED_TAIL_RELEASE_SEC * models.SAMPLE_RATE))
+    )
+    assert clamped[0].acoustic_end_sample == pytest.approx(
+        expected_end, abs=1
+    )
+    assert clamped[0].acoustic_end_sample < word.acoustic_end_sample
+    assert clamped[0].phonetic_end_sample == word.phonetic_end_sample
+
+    silent = np.full(300, -80.0, dtype=np.float64)
+    assert acoustic.clamp_stretched_word_bounds(
+        [word],
+        silent,
+        media_samples=10 * models.SAMPLE_RATE,
+    )[0].acoustic_end_sample == word.acoustic_end_sample
+
+    short_pause_rms = np.full(60, -80.0, dtype=np.float64)
+    short_pause_rms[:10] = -20.0
+    short_pause_rms[31:36] = -25.0
+    fricative_word = word.model_copy(
+        update={
+            "text": "dados",
+            "norm_text": "dados",
+            "phonetic_end_sample": 36 * acoustic.BIN_SAMPLES_48K,
+            "acoustic_end_sample": 36 * acoustic.BIN_SAMPLES_48K,
+        }
+    )
+    preserved = acoustic.clamp_stretched_word_bounds(
+        [fricative_word],
+        short_pause_rms,
+        media_samples=models.SAMPLE_RATE,
+    )
+    assert preserved[0].acoustic_end_sample == fricative_word.acoustic_end_sample
+
+
+def test_planner_clamps_stretched_word_and_trims_dead_tail_with_fade(
+    tmp_path: Path,
+) -> None:
+    media = _media(tmp_path, total_frames=300)
+    graph = models.WordGraph(
+        duration_samples=10 * models.SAMPLE_RATE,
+        words=[
+            models.WordNode(
+                word_id=0,
+                clip_id=0,
+                index_in_clip=0,
+                text="palavra",
+                norm_text="palavra",
+                phonetic_start_sample=0,
+                phonetic_end_sample=3 * models.SAMPLE_RATE,
+                acoustic_start_sample=0,
+                acoustic_end_sample=3 * models.SAMPLE_RATE,
+            )
+        ],
+        clips=[
+            models.AtomicClip(
+                clip_id=0,
+                start_sample=0,
+                end_sample=3 * models.SAMPLE_RATE,
+                text="palavra",
+                words=[
+                    models.Word(
+                        index=0,
+                        text="palavra",
+                        start_sample=0,
+                        end_sample=3 * models.SAMPLE_RATE,
+                    )
+                ],
+            )
+        ],
+    )
+    work = tmp_path / "work_clamp"
+    work.mkdir()
+    (work / "media.json").write_text(
+        media.model_dump_json(), encoding="utf-8"
+    )
+    (work / "word_graph.json").write_text(
+        graph.model_dump_json(), encoding="utf-8"
+    )
+    rms = np.full(1000, -80.0, dtype=np.float64)
+    rms[:50] = -20.0
+    np.save(work / "rms_10ms.npy", rms)
+    np.save(work / "hf_rms_10ms.npy", np.full(1000, -80.0))
+
+    plan = planner.build_cut_plan(
+        work,
+        auto_apply_safe_actions=True,
+        inspect_long_gaps=False,
+    )
+
+    assert plan.edited_duration_sec < 1.0
+    assert plan.segments[0].fade_out_samples >= int(
+        0.015 * models.SAMPLE_RATE
+    )

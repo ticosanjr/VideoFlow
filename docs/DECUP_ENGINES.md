@@ -1,6 +1,6 @@
 # Motores de decupagem: `vf-cut` vs `vf-decup`
 
-O VideoFlow 1.0.1 traz dois motores intercambiáveis atrás do mesmo
+O VideoFlow 1.0.2 traz dois motores intercambiáveis atrás do mesmo
 protocolo (`vf_core.decup_protocol`). Ambos recebem `DecupRequest`, produzem
 `DecupResult` e exportam para Kdenlive por padrão (`targets=["kdenlive"]`).
 MP4 `preview`/`final` são opt-in via `melt`.
@@ -214,3 +214,34 @@ no cabeçalho de `decup_comparison.html` via `execution_notes` (com destaque de
 aviso para fallback). O showcase também audita explicitamente
 `pip_v3_synthesized` no `.kdenlive` final, além dos demais efeitos (Camera FX,
 B-roll/Ken Burns, MoGraph alpha/cards/site 3D, áudio e legendas).
+
+## Cache compartilhado, áudio deduplicado e flags de retomada
+
+- `VF_STUDIO_VIDEO_CACHE_DIR` define a raiz explícita do cache por vídeo
+  (fingerprint SHA-256 + nome do arquivo), usada por `vf-cut`, `vf-decup` e
+  pelo orquestrador. Quando não definida, o cache fica em
+  `<pasta_do_video>/_vf_cache/`. Trocar motor ou perfil continua isolando o
+  slot `engine_<engine>/profile_<profile>/cache_entry.json`; `--no-cache` ou
+  `VF_STUDIO_DISABLE_SHARED_CACHE=1` desabilitam o reuso. No showcase, use
+  `--decup-cache-dir <dir>` para apontar essa raiz explicitamente.
+- Áudio normalizado do diálogo em cache usa deduplicação por hardlink
+  (`vf_core.video_cache.link_or_copy_file`, com fallback `shutil.copy2`): o
+  arquivo `dialogue_a1_norm.wav` pode apontar para o mesmo inode do cache sem
+  duplicar mídia em disco.
+- `--auto-approve-clean` promove decupagem limpa para `ok` sem revisão manual,
+  nos dois motores e no estágio `plan` do orquestrador.
+- `--cut-job-state <job_state.json>` e `--decup-job-state <job_state.json>`
+  aceitam um `JobState` pré-revisado e pulam a decupagem/ASR usando o fluxo
+  oficial (`source_job_state`/`resolve_or_copy_job_state`); caminho inexistente
+  falha imediatamente com `file_not_found` antes de qualquer worker.
+- `--keep-out` preserva artefatos existentes de `<showcase_out>` fora dos
+  alvos da rodada atual; combinado com `--decup-cache-dir`, evita apagar o
+  cache e publica os 4 `.kdenlive` + `.ass` em `<showcase_out>/kdenlive/`.
+- Em CLIs que aceitam JSON inline (`--request-json`, `--params`,
+  `--payload-json`, `--text-corrections`, `--items`, etc.), `@arquivo.json`
+  lê o JSON de um arquivo UTF-8 (inclusive com BOM). No PowerShell, proteja o
+  `@` com aspas simples: `--request-json '@request.json'` (ou
+  `--text-corrections '@correcoes.json'`).
+- No Windows, exporte `HF_HUB_DISABLE_SYMLINKS_WARNING=1` e
+  `UV_LINK_MODE=copy` (os `.bat` já definem quando ausentes) para evitar
+  avisos de symlink do cache Hugging Face/uv.

@@ -246,9 +246,12 @@ class VaultAdapter:
             except VaultAdapterError:
                 raise
             except WorkerBridgeError as exc:
+                detail = f"vf-vault {subcommand} falhou"
+                if exc.worker_error:
+                    detail = f"{detail}: {exc.worker_error}"
                 raise VaultAdapterError(
-                    exc.code,
-                    f"vf-vault {subcommand} falhou",
+                    exc.worker_error_code or exc.code,
+                    detail,
                     exc.stderr_tail,
                 ) from exc
             except (OSError, ValueError) as exc:
@@ -425,9 +428,18 @@ class VaultAdapter:
         )
         if not payload.get("ok", False):
             raise VaultAdapterError(
-                "vault_record_use_failed",
-                str(payload.get("error") or payload.get("message") or ""),
+                str(payload.get("error_code") or "vault_record_use_failed"),
+                str(
+                    payload.get("error")
+                    or payload.get("message")
+                    or ""
+                ),
             )
+        result = dict(payload)
+        if "recorded_ids" not in result:
+            recorded = result.get("recorded")
+            if isinstance(recorded, list):
+                result["recorded_ids"] = list(recorded)
         self._catalog_cache = None
         self._catalog_cache_at = 0.0
         self._record_history(
@@ -435,7 +447,7 @@ class VaultAdapter:
             media_type=media_type,
             media_types=media_types,
         )
-        return payload
+        return result
 
     record = record_use
 

@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import json
+import sqlite3
+import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
 import httpx
+import pytest
 from PIL import Image
 from vf_core.contracts import (
     EditedSentence,
@@ -408,3 +412,173 @@ def test_pip_metadata_and_asset_timing_propagate_to_manifest(
     kdenlive_text = Path(result.kdenlive_path).read_text(encoding="utf-8")
     assert "qtblend" in kdenlive_text
     assert runner.calls[-1] == ("record-use", {"asset_ids": [42]})
+
+
+def test_search_broll_vault_asset_id_resolves_direct_without_http(
+    tmp_path: Path,
+) -> None:
+    image = _png(tmp_path / "direto.png")
+    runner = FakeVaultRunner(
+        results=[
+            {
+                "asset_id": 7,
+                "file_path": str(image.resolve()),
+                "media_type": "image",
+                "title": "Direto",
+                "duration_ms": 0,
+                "peak_frame_ms": 0,
+                "tags": [],
+                "license": "local_curated",
+                "score": 0.01,
+            }
+        ]
+    )
+    calls = {"http": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls["http"] += 1
+        return httpx.Response(500)
+
+    candidates, warnings = search_broll(
+        "cidade",
+        tmp_path / "direct",
+        kind="image",
+        limit=5,
+        providers=["openverse"],
+        transport=httpx.MockTransport(handler),
+        source_mode="vault_first",
+        allow_external_fallback=True,
+        min_score=0.9,
+        required_tags=["tema:inexistente"],
+        vault_asset_ids=[7],
+        vault_runner=runner,
+    )
+    assert len(candidates) == 1
+    assert candidates[0].asset_id == 7
+    assert candidates[0].local_path == str(image.resolve())
+    assert calls["http"] == 0
+    assert warnings == []
+    assert "broll_vault_fallback_to_external" not in warnings
+    assert len(runner.calls) == 1
+    subcommand, request = runner.calls[0]
+    assert subcommand == "query-json"
+    assert request is not None
+    assert request["media_type"] == "image"
+    assert request["asset_ids"] == [7]
+    assert request["required_tags"] == []
+    assert request["min_score"] == 0.0
+    assert request["orientation"] == "any"
+
+
+def test_search_broll_vault_asset_id_missing_fails_closed(
+    tmp_path: Path,
+) -> None:
+    calls = {"http": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls["http"] += 1
+        return httpx.Response(500)
+
+    candidates, warnings = search_broll(
+        "cidade",
+        tmp_path / "missing",
+        kind="image",
+        limit=1,
+        providers=["openverse"],
+        transport=httpx.MockTransport(handler),
+        source_mode="vault_first",
+        allow_external_fallback=True,
+        asset_ids=[999],
+        vault_runner=FakeVaultRunner(results=[]),
+    )
+    assert candidates == []
+    assert calls["http"] == 0
+    assert "vault_asset_id_not_found:999" in warnings
+    assert "broll_vault_fallback_to_external" not in warnings
+
+    with pytest.raises(ValueError, match="vault_asset_id_not_found:999"):
+        search_broll(
+            "cidade",
+            tmp_path / "missing_only",
+            kind="image",
+            limit=1,
+            providers=["openverse"],
+            transport=httpx.MockTransport(handler),
+            source_mode="vault_only",
+            asset_ids=[999],
+            vault_runner=FakeVaultRunner(results=[]),
+        )
+    assert calls["http"] == 0
+
+
+def test_apply_broll_real_vault_record_use_has_no_failed_warning(
+    tmp_path: Path,
+) -> None:
+    root = Path(__file__).resolve().parents[3]
+    data_dir = tmp_path / "vault-data"
+    image = _png(tmp_path / "vault_real.png", 1280, 720)
+    ingest_request = tmp_path / "ingest.json"
+    ingest_request.write_text(
+        json.dumps(
+            {
+                "file_path": str(image.resolve()),
+                "media_type": "image",
+                "source_type": "image",
+                "title": "Vault Real",
+                "duration_sec": 0.0,
+                "tags": ["tema:tech"],
+                "license": "local_curated",
+            }
+        ),
+        encoding="utf-8",
+    )
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "vf_vault.cli",
+            "ingest-json",
+            "--data-dir",
+            str(data_dir),
+            "--request-json",
+            str(ingest_request),
+        ],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
+    asset_id = int(json.loads(completed.stdout)["ingested"][0]["id"])
+    job_path = _broll_job(tmp_path)
+    placement = BrollPlacement(
+        asset_id="vault_real",
+        local_path=str(image),
+        kind="image",
+        start_sec=0.5,
+        end_sec=2.0,
+        motion="zoom_in",
+        provider="vf_vault",
+        candidate_id=f"vault-{asset_id}",
+        vault_asset_id=asset_id,
+    )
+
+    result = apply_broll_project(
+        output_dir=tmp_path / "apply_real",
+        placements=[placement],
+        job_state_path=job_path,
+        vault_data_dir=data_dir,
+    )
+
+    assert result.placement_count == 1
+    assert not any(
+        warning.startswith("vault_record_use_failed")
+        for warning in result.warnings
+    )
+    with sqlite3.connect(data_dir / "broll.db") as connection:
+        row = connection.execute(
+            "SELECT use_count FROM assets WHERE id = ?",
+            (asset_id,),
+        ).fetchone()
+    assert row is not None and int(row[0]) == 1

@@ -245,7 +245,7 @@ def test_take_order_inversion_triggers_warning() -> None:
     )
 
 
-def test_take_order_inversion_is_inviolable() -> None:
+def test_take_order_inversion_suppressed_when_drop_confirmed() -> None:
     earlier = _clip(
         41,
         0.0,
@@ -266,15 +266,14 @@ def test_take_order_inversion_is_inviolable() -> None:
         source_clips=[earlier, later],
     )
 
-    assert any(
+    assert not any(
         warning.clip_id == 43
         and "Inversão de take" in warning.note
-        and "mantenha C43" in warning.note
         for warning in warnings
     )
 
 
-def test_build_plan_take_order_inversion_is_inviolable() -> None:
+def test_build_plan_confirmed_take_drop_has_no_inversion_warning() -> None:
     earlier = _clip(
         41,
         0.0,
@@ -287,6 +286,18 @@ def test_build_plan_take_order_inversion_is_inviolable() -> None:
         "que o contrato tinha sido assinado",
     )
 
+    unconfirmed = planner.build_plan(
+        media=_media(),
+        clips=[earlier, later],
+        rms_db_10ms=np.full(2000, -20.0, dtype=np.float64),
+        discard_clip_ids=[43],
+    )
+    assert any(
+        warning.clip_id == 43
+        and "Inversão de take" in warning.note
+        for warning in unconfirmed.destructive_drop_warnings
+    )
+
     plan = planner.build_plan(
         media=_media(),
         clips=[earlier, later],
@@ -295,7 +306,7 @@ def test_build_plan_take_order_inversion_is_inviolable() -> None:
         confirm_drop_clip_ids=[43],
     )
 
-    assert any(
+    assert not any(
         warning.clip_id == 43
         and "Inversão de take" in warning.note
         for warning in plan.destructive_drop_warnings

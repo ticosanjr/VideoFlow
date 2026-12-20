@@ -48,6 +48,7 @@ from vf_core.workspace import (
     record_stage_metric,
     resolve_or_copy_job_state,
     resolve_target_kdenlive_path,
+    transactional_stage,
     uses_dados_layout,
 )
 
@@ -1050,16 +1051,17 @@ def apply_audio_project(
         if _layout_audio is not None
         else output / "manifests" / "audio.json"
     )
-    upsert_stage_manifest(
-        job_path,
-        manifest,
-        manifest_path,
-        kdenlive_path=kdenlive_path,
-    )
-    compile_envelope_kdenlive(job_path, kdenlive_path)
-    if stage_path is not None:
-        stage_path.parent.mkdir(parents=True, exist_ok=True)
-        copy_kdenlive_with_sidecar(kdenlive_path, stage_path)
+    with transactional_stage(job_path, manifest_path):
+        upsert_stage_manifest(
+            job_path,
+            manifest,
+            manifest_path,
+            kdenlive_path=kdenlive_path,
+        )
+        compile_envelope_kdenlive(job_path, kdenlive_path)
+        if stage_path is not None:
+            stage_path.parent.mkdir(parents=True, exist_ok=True)
+            copy_kdenlive_with_sidecar(kdenlive_path, stage_path)
     vault_asset_ids: list[int] = []
     vault_media_types: dict[int, str] = {}
     for placement in [*parsed_music, *parsed_sfx]:

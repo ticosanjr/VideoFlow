@@ -1,4 +1,4 @@
-# VideoFlow 1.0.1
+# VideoFlow 1.0.2
 
 Monorepo modular para edição editorial automatizada com Kdenlive-first
 (`2b`, sem MP4 intermediário por padrão): decupagem por dois motores
@@ -9,7 +9,7 @@ ducking/SFX, legendas nativas `.ass`, Shorts `9:16` e orquestração em CLI JSON
 
 ## Instalação rápida (Windows)
 
-1. Extraia o ZIP de release (`releases/videoflow-studio-v1.0.1-windows.zip`).
+1. Extraia o ZIP de release (`releases/videoflow-studio-v1.0.2-windows.zip`).
 2. Execute `instalar_videoflow.bat` (duplo clique) na raiz extraída:
    - instala/valida `uv`;
    - encerra MCPs antigos e libera a porta `64011`;
@@ -77,14 +77,25 @@ uv run --project packages/vf-orchestrator python tools/run_full_showcase.py \
 O showcase grava `TesteRapido/showcase_out/vf_cut/<stem>_vf_cut_final.kdenlive`,
 `TesteRapido/showcase_out/vf_decup/<stem>_vf_decup_final.kdenlive`,
 `decup_comparison.html`, `decup_comparison.json`, `showcase_report.json`,
-`dashboard.html` e os Shorts `shorts/short_derived_9x16.kdenlive` e
-`short_standalone_9x16.kdenlive`. O `showcase_report.json` registra
+`showcase_edit_plan_seed.json`, `golden_reference.json`, `dashboard.html` e os
+Shorts `shorts/short_derived_9x16.kdenlive` e `short_standalone_9x16.kdenlive`.
+Os 4 projetos finais ficam publicados diretamente em
+`<showcase_out>/kdenlive/` com nomes autoexplicativos e sidecars `.ass`:
+`01_longo_vf_cut_completo_16x9.kdenlive`,
+`02_longo_vf_decup_completo_16x9.kdenlive`,
+`03_short_derivado_longo_9x16.kdenlive` e
+`04_short_standalone_9x16.kdenlive` (mais os `.kdenlive.ass`). Flags úteis:
+`--auto-approve-clean`, `--decup-cache-dir <dir>`, `--keep-out`,
+`--cut-job-state <path>` e `--decup-job-state <path>`. O `showcase_report.json`
+registra `pipeline_ok`, `golden_passed`, `all_gates_passed`, `ok`,
 `melt_executed: false`, `missing_effects: []`, `engines_validated`,
-`planner_mode_used` e `execution_notes`/`decup_execution_modes`; o `melt`
-nunca é chamado por padrão. O showcase tenta `vf-decup` nativamente primeiro e
-só usa o seed derivado do `vf-cut` quando o motor retorna
-`aligner_unavailable`, registrando `execution_mode` (`native` ou
-`seeded_fallback_aligner_unavailable`) no relatório e no comparativo.
+`shorts_validation`, `planner_mode_used`, `outputs` (com `kdenlive_dir`,
+`kdenlive_files`, `golden_reference`, `edit_plan_seed`, `benchmark_html`) e
+`warnings` agregados por estágio (topo + aninhados); o `melt` nunca é chamado
+por padrão. O showcase tenta `vf-decup` nativamente primeiro e só usa o seed
+derivado do `vf-cut` quando o motor retorna `aligner_unavailable`, registrando
+`execution_mode` (`native` ou `seeded_fallback_aligner_unavailable`) no
+relatório e no comparativo.
 
 ## Arquitetura de pastas
 
@@ -244,12 +255,19 @@ exportador FCPXML). Documentação completa: [docs/VAULT_E_ENUM.md](docs/VAULT_E
 - O padrão é Kdenlive-first: nada de `.mp4` automático. Renderização via
   `melt` é sempre opt-in (`--render-melt` ou comando explícito de render).
 
-## Qualidade, Repomix e release
+## Qualidade, testes, Repomix e release
 
 ```bash
-# Lint + testes transversais (fronteiras, setup/bats, showcase, repomix/release)
-uv run --project packages/vf-core ruff check packages tools scripts tests
-uv run --project packages/vf-core pytest tests/ packages/vf-core/tests -q
+# Lint global
+uv run ruff check packages scripts tools tests
+
+# Camadas oficiais de teste (smoke e core)
+uv run python scripts/run_tests.py smoke
+uv run python scripts/run_tests.py core
+
+# Testes transversais e do núcleo diretamente
+uv run pytest -q tests/ packages/vf-core/tests/test_edit_plan_and_recipes.py \
+  packages/vf-core/tests/test_golden_benchmark_and_html.py
 uv run --project packages/vf-planner pytest packages/vf-planner/tests -q
 uv run --project packages/vf-orchestrator pytest packages/vf-orchestrator/tests -q
 
@@ -278,13 +296,13 @@ releases existentes nunca são reutilizados; cada release sobe a versão. Em
 falha de validação, `git`, `repomix` ou `gh`, o comando retorna exit code `1`
 fail-closed.
 
-Os arquivos gerados usam a versão de `pyproject.toml` (`1.0.1`):
+Os arquivos gerados usam a versão de `pyproject.toml` (`1.0.2`):
 
-- `releases/repomix-videoflow-v1.0.1.md` (consolidado);
-- `releases/repomix-videoflow-v1.0.1-src.md` (src/docs/contratos);
-- `releases/repomix-videoflow-v1.0.1-src-core-decup.md` (inclui `vf-planner`);
-- `releases/repomix-videoflow-v1.0.1-src-media-vault.md`;
-- `releases/videoflow-studio-v1.0.1-windows.zip`;
+- `releases/repomix-videoflow-v1.0.2.md` (consolidado);
+- `releases/repomix-videoflow-v1.0.2-src.md` (src/docs/contratos);
+- `releases/repomix-videoflow-v1.0.2-src-core-decup.md` (inclui `vf-planner`);
+- `releases/repomix-videoflow-v1.0.2-src-media-vault.md`;
+- `releases/videoflow-studio-v1.0.2-windows.zip`;
 - `releases/SHA256SUMS.txt`.
 
 `Legado/`, `.venv/`, `.git/`, caches, `.env` real, `TesteRapido/`, artefatos de
@@ -295,6 +313,18 @@ Os arquivos gerados usam a versão de `pyproject.toml` (`1.0.1`):
 faltarem. Os `.bat` são normalizados em CRLF no empacotamento. Configs:
 `repomix.config.json`, `repomix.src.config.json`,
 `repomix.src-core-decup.config.json` e `repomix.src-media-vault.config.json`.
+
+## Variáveis de ambiente úteis
+
+| Variável | Uso |
+| --- | --- |
+| `VF_STUDIO_VIDEO_CACHE_DIR` | Raiz do cache compartilhado por fingerprint de vídeo (`vf-cut`/`vf-decup`/orquestrador); no showcase equivale a `--decup-cache-dir <dir>` |
+| `HF_HUB_DISABLE_SYMLINKS_WARNING=1` | Silencia avisos de symlink do cache Hugging Face no Windows (definido pelos `.bat` quando ausente) |
+| `UV_LINK_MODE=copy` | Evita avisos de hardlink/symlink do `uv` em volumes Windows (definido pelos `.bat` quando ausente) |
+| `VF_STUDIO_DISABLE_SHARED_CACHE=1` | Desliga o reuso de `_vf_cache` |
+
+No PowerShell: `$env:VF_STUDIO_VIDEO_CACHE_DIR = "C:\cache\videoflow"`; para
+JSON inline em CLI use `'@arquivo.json'` (aspas simples protegem o `@`).
 
 ## Chaves de API e mídia local
 

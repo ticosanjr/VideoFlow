@@ -59,12 +59,14 @@ from vf_core.workspace import (
     ensure_project_layout,
     find_project_file,
     record_stage_metric,
+    write_text_atomic,
 )
 
 from .face_tracker import (
     compute_safe_face_crop,
     track_speaker_from_segments_detailed,
 )
+from .hook_selector import suggest_short_hooks
 from .models import (
     FaceTrackPoint,
     ShortCreateResult,
@@ -79,6 +81,198 @@ _VIDEO_EXTENSIONS = {".mp4", ".mkv", ".webm", ".mov", ".m4v"}
 def _resolve_path(base: Path, raw: str) -> Path:
     path = Path(raw).expanduser()
     return path if path.is_absolute() else base / path
+
+
+def _transcript_has_speech(transcript: EditedTranscript) -> bool:
+    return any(
+        bool(str(sentence.text or "").strip()) or bool(sentence.words)
+        for sentence in transcript.sentences
+    )
+
+
+def _select_auto_short_window(
+    transcript: EditedTranscript,
+    duration: float,
+    scene_map: SceneMap | None,
+    source_mode: ShortSourceMode,
+) -> tuple[float, float]:
+    """Select an editorial hook window when bounds are omitted.
+
+    Long videos (>=30 s) use ``hook_selector``; short fixtures keep the
+    useful available duration deterministically without failing.
+    """
+    if source_mode == "standalone_vertical":
+        return 0.0, duration
+    if duration >= 30.0:
+        hooks = suggest_short_hooks(
+            transcript,
+            max_hooks=1,
+            min_duration_sec=20.0,
+            max_duration_sec=45.0,
+            scene_map=scene_map,
+        )
+        if not hooks:
+            hooks = suggest_short_hooks(
+                transcript,
+                max_hooks=1,
+                min_duration_sec=15.0,
+                max_duration_sec=55.0,
+                scene_map=scene_map,
+            )
+        if hooks:
+            hook = hooks[0]
+            start = max(0.0, min(float(hook.start_sec), max(0.0, duration - 0.05)))
+            end = min(duration, float(hook.end_sec))
+            if end - start >= 1.0:
+                return start, end
+    if duration >= 15.0:
+        hooks = suggest_short_hooks(
+            transcript,
+            max_hooks=1,
+            min_duration_sec=15.0,
+            max_duration_sec=55.0,
+            scene_map=scene_map,
+        )
+        if hooks:
+            hook = hooks[0]
+            start = max(0.0, min(float(hook.start_sec), max(0.0, duration - 0.05)))
+            end = min(duration, float(hook.end_sec))
+            if end - start >= 1.0:
+                return start, end
+    return 0.0, duration
+
+
+def _format_ass_time(seconds: float) -> str:
+    total_cs = max(0, int(round(float(seconds) * 100.0)))
+    hours, remainder = divmod(total_cs, 360_000)
+    minutes, remainder = divmod(remainder, 6_000)
+    secs, centis = divmod(remainder, 100)
+    return f"{hours}:{minutes:02d}:{secs:02d}.{centis:02d}"
+
+
+def _escape_ass_text(text: str) -> str:
+    escaped = str(text).replace("\\", "\\\\").replace("{", "\\{").replace("}", "\\}")
+    return escaped.replace("\r\n", " ").replace("\r", " ").replace("\n", " ").strip()
+
+
+def _portrait_ass_events(
+    transcript: EditedTranscript,
+    duration: float,
+) -> list[tuple[float, float, str]]:
+    words: list[tuple[float, float, str]] = []
+    for sentence in transcript.sentences:
+        if sentence.words:
+            for word in sentence.words:
+                text = _escape_ass_text(word.word)
+                if not text:
+                    continue
+                start = float(word.edited_start_sec)
+                end = float(word.edited_end_sec)
+                if 0.0 <= start < duration and end > start:
+                    words.append((start, min(duration, end), text))
+            continue
+        text = str(sentence.text or "").strip()
+        if not text:
+            continue
+        tokens = [token for token in text.split() if token]
+        if not tokens:
+            continue
+        start = max(0.0, float(sentence.edited_start_sec))
+        end = min(duration, float(sentence.edited_end_sec))
+        if end <= start:
+            continue
+        share = (end - start) / len(tokens)
+        for index, token in enumerate(tokens):
+            word_start = min(duration, start + index * share)
+            word_end = min(duration, start + (index + 1) * share)
+            if word_end > word_start:
+                words.append((word_start, word_end, _escape_ass_text(token)))
+    if not words:
+        return []
+    words.sort(key=lambda item: (item[0], item[1]))
+    events: list[tuple[float, float, str]] = []
+    previous_end = 0.0
+    group_size = 3
+    for index in range(0, len(words), group_size):
+        group = words[index : index + group_size]
+        start = max(float(group[0][0]), previous_end)
+        if start >= duration - 0.01:
+            break
+        end = max(start + 0.05, min(duration, float(group[-1][1]) + 0.12))
+        if end <= start:
+            continue
+        text = " ".join(item[2] for item in group).upper()
+        events.append((start, end, text))
+        previous_end = end
+    return events
+
+
+def _write_portrait_short_ass(
+    transcript: EditedTranscript,
+    destination: Path,
+    duration: float,
+) -> Path | None:
+    """Write a 9:16 ASS caption file respecting the portrait safe area."""
+    events = _portrait_ass_events(transcript, max(0.1, float(duration)))
+    if not events:
+        return None
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    style_name = "opus_punch_grande_lower_third"
+    style_format = (
+        "Format: Name, Fontname, Fontsize, PrimaryColour, "
+        "SecondaryColour, OutlineColour, BackColour, Bold, Italic, "
+        "Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, "
+        "BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, "
+        "MarginV, Encoding"
+    )
+    style_line = (
+        f"Style: {style_name},Arial,104,&H00FFFFFF,&H000000FF,"
+        "&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,4.0,2.0,2,"
+        "60,160,480,1"
+    )
+    default_style = (
+        "Style: Default,Arial,104,&H00FFFFFF,&H000000FF,"
+        "&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,4.0,2.0,2,"
+        "60,160,480,1"
+    )
+    dialogues = "\n".join(
+        (
+            f"Dialogue: 0,{_format_ass_time(start)},{_format_ass_time(end)},"
+            f"{style_name},,0,0,0,,{text}"
+        )
+        for start, end, text in events
+    )
+    content = "\n".join(
+        [
+            "[Script Info]",
+            "; Short captions 9:16 geradas por vf-shorts",
+            "; caption_size=grande caption_position=lower_third",
+            "; safe_area=portrait_9_16 left_px=60 right_px=160 bottom_px=480",
+            "LayoutResX: 1080",
+            "LayoutResY: 1920",
+            "PlayResX: 1080",
+            "PlayResY: 1920",
+            "ScaledBorderAndShadow: yes",
+            "ScriptType: v4.00+",
+            "WrapStyle: 0",
+            "",
+            "[Kdenlive Extradata]",
+            "MaxLayer: 0",
+            f"DefaultStyles: {style_name}",
+            "",
+            "[V4+ Styles]",
+            style_format,
+            default_style,
+            style_line,
+            "",
+            "[Events]",
+            "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
+            dialogues,
+            "",
+        ]
+    )
+    write_text_atomic(destination, content)
+    return destination
 
 
 def _load_transcript(
@@ -1786,8 +1980,8 @@ def _prepare_single_bottom_cover(
 def create_short_project(
     *,
     output_dir: Path,
-    start_sec: float,
-    end_sec: float,
+    start_sec: float | None = None,
+    end_sec: float | None = None,
     job_state_path: Path | None = None,
     video_path: Path | None = None,
     transcript_path: Path | None = None,
@@ -1814,7 +2008,11 @@ def create_short_project(
     configure_clean_cli()
     if job_state_path is None and video_path is None:
         raise ValueError("missing_short_input")
-    if end_sec <= start_sec or start_sec < 0:
+    if (start_sec is None) != (end_sec is None):
+        raise ValueError("invalid_short_bounds")
+    if start_sec is not None and end_sec is not None and (
+        float(end_sec) <= float(start_sec) or float(start_sec) < 0
+    ):
         raise ValueError("invalid_short_bounds")
     if layout == "split_screen" and not (0.15 <= split_ratio <= 0.85):
         raise ValueError("invalid_split_ratio")
@@ -1931,11 +2129,26 @@ def create_short_project(
     edited_duration = float(base.edited_duration_sec)
     if edited_duration <= 0:
         edited_duration = float(transcript.edited_duration_sec)
-    if start_sec >= edited_duration:
+    auto_selected = start_sec is None and end_sec is None
+    if auto_selected:
+        start_value, end_value = _select_auto_short_window(
+            transcript,
+            edited_duration,
+            scene_map_obj,
+            source_mode,
+        )
+    else:
+        start_value = float(start_sec)  # type: ignore[arg-type]
+        end_value = float(end_sec)  # type: ignore[arg-type]
+    if start_value < 0 or end_value <= start_value:
         raise ValueError("invalid_short_bounds")
-    end_sec = min(float(end_sec), edited_duration)
-    if end_sec <= start_sec:
+    if start_value >= edited_duration:
         raise ValueError("invalid_short_bounds")
+    end_value = min(end_value, edited_duration)
+    if end_value <= start_value:
+        raise ValueError("invalid_short_bounds")
+    start_sec = start_value
+    end_sec = end_value
 
     original_profile = base.profile
     source_asset = next(
@@ -2851,6 +3064,19 @@ def create_short_project(
     kdenlive_path = short_dir / f"{clean_name}.kdenlive"
     write_json_atomic(base_path, sliced_base)
     write_json_atomic(transcript_out, sliced_transcript)
+    if (
+        subtitle_path is None
+        and _transcript_has_speech(sliced_transcript)
+        and (auto_selected or edited_duration >= 30.0)
+    ):
+        auto_ass = layout_dados.legendas_dir / f"{clean_name}.ass"
+        generated_ass = _write_portrait_short_ass(
+            sliced_transcript,
+            auto_ass,
+            short_duration,
+        )
+        if generated_ass is not None:
+            subtitle_path = generated_ass.resolve()
 
     manifests: dict[str, str] = {}
     completed = ["shorts"]

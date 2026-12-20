@@ -1863,6 +1863,7 @@ def _plan_impl_core(
     else:
         status = "needs_cleanup"
     pending_heard, confirmed_heard = _split_verify_repetitions(plan)
+    verify_passed = _verify_passed(plan)
     blocking_reasons: list[str] = []
     if plan.aligner_error:
         blocking_reasons.append("aligner_error")
@@ -1870,8 +1871,15 @@ def _plan_impl_core(
         blocking_reasons.append("repetition_gate_failed")
     if plan.destructive_drop_warnings:
         blocking_reasons.append("destructive_drop_unconfirmed")
-    if plan.verify_summary is not None and not _verify_passed(plan):
+    if plan.verify_summary is not None and not verify_passed:
         blocking_reasons.append("verify_not_passed")
+    status = planner.planner_gates.resolve_plan_status(
+        status,
+        export_blocked=bool(blocking_reasons),
+        verify_passed=verify_passed,
+        residual_repetitions=len(plan.residual_repetitions),
+        destructive_drop_warnings=len(plan.destructive_drop_warnings),
+    )
     advisory_warnings: list[str] = []
     if auto_apply_replaced_saved_plan:
         advisory_warnings.append("auto_apply_replaced_saved_plan")
@@ -1931,7 +1939,7 @@ def _plan_impl_core(
             if plan.verify_summary is not None
             else None
         ),
-        "verify_passed": _verify_passed(plan),
+        "verify_passed": verify_passed,
         "plan_path": None if dry_run else str(work / "cut_plan.json"),
         "audit_path": None if dry_run else str(work / "cut_audit.md"),
         "review_script_path": (
@@ -1983,6 +1991,7 @@ def _plan_impl_core(
         "applied_trims": [
             item.model_dump(mode="json") for item in plan.applied_trims
         ],
+        "auto_applied_actions": list(plan.auto_applied_actions),
         "replace_dropped_previous_trims": (
             replace_dropped_previous_trims
         ),

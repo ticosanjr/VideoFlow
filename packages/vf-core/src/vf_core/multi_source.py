@@ -81,12 +81,10 @@ def _input_asset(
     profile: KdenliveProfile,
 ) -> KdenliveAsset:
     has_video = bool(probe.has_video)
-    source_frames = int(probe.total_frames or 0)
-    if source_frames <= 0:
-        source_frames = max(
-            1,
-            int(math.ceil(float(probe.duration_sec) * profile.fps_num / profile.fps_den)),
-        )
+    duration_frames = max(
+        1,
+        int(math.floor(float(probe.duration_sec) * profile.fps_num / profile.fps_den)),
+    )
     width = int(probe.display_width or probe.width or (profile.width if has_video else 0))
     height = int(probe.display_height or probe.height or (profile.height if has_video else 0))
     fps_num = int(probe.fps_num or profile.fps_num)
@@ -95,7 +93,7 @@ def _input_asset(
         asset_id=asset_id,
         path=str(path.resolve()),
         kind="video" if has_video else "audio",
-        duration_frames=max(1, source_frames),
+        duration_frames=duration_frames,
         width=max(0, width),
         height=max(0, height),
         fps_num=max(1, fps_num),
@@ -124,13 +122,18 @@ def _clip_for_input(
     start, end = _trimmed_bounds(spec, probe)
     if max_duration_sec is not None:
         end = min(end, start + max(0.0, float(max_duration_sec)))
-    start_frame = _frame_at(start, profile)
-    end_frame = max(start_frame + 1, _frame_at(end, profile))
+    total_frames = max(
+        1,
+        int(math.floor(float(probe.duration_sec) * profile.fps_num / profile.fps_den)),
+    )
+    start_frame = min(_frame_at(start, profile), total_frames - 1)
+    end_frame = max(start_frame + 1, min(total_frames, _frame_at(end, profile)))
+    duration_frames = max(1, min(total_frames - start_frame, end_frame - start_frame))
     return KdenliveClipItem(
         asset_id=asset_id,
         timeline_in_frame=0,
         source_in_frame=start_frame,
-        duration_frames=max(1, end_frame - start_frame),
+        duration_frames=duration_frames,
         av_group_key=group_key,
     )
 

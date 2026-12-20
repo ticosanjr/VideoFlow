@@ -13,7 +13,10 @@ from typing import Any, Literal
 import numpy as np
 
 from . import aligner
-from .acoustic import compute_hf_rms_db_10ms
+from .acoustic import (
+    clamp_stretched_word_bounds,
+    compute_hf_rms_db_10ms,
+)
 from .media import load_wav_16k_float32
 from .models import (
     MIN_SEGMENT_MS,
@@ -36,6 +39,7 @@ from .models import (
     resolve_profile,
 )
 from .planner_gates import (
+    _auto_apply_action_safety,
     _broken_continuity_warnings,
     _clip_gate,
     _clip_review_flags,
@@ -948,17 +952,27 @@ def _auto_apply_safe_actions(
         return trial
 
     for pass_index in range(3):
-        parsed = [
-            (action, *_parse_safe_action(action))
-            for action in (
-                dict(item.suggested_action or {})
-                for item in build.plan.residual_repetitions
-                if item.suggested_action
+        parsed: list[
+            tuple[dict[str, Any], list[int], ClipTrim | None]
+        ] = []
+        for residual in build.plan.residual_repetitions:
+            if not residual.suggested_action:
+                continue
+            action = dict(residual.suggested_action)
+            if action.get("safe") is False:
+                continue
+            issue = _auto_apply_action_safety(
+                action,
+                list(build.clips or ()),
+                residual_kind=residual.kind,
+                sentence_ids=residual.sentence_ids,
+                similarity=residual.similarity,
             )
-        ]
-        parsed = [
-            entry for entry in parsed if entry[1] or entry[2] is not None
-        ]
+            if issue is not None:
+                continue
+            drops, trim = _parse_safe_action(action)
+            if drops or trim is not None:
+                parsed.append((action, drops, trim))
         if not parsed:
             break
         batch_drop = list(
@@ -1036,9 +1050,40 @@ def _auto_apply_safe_actions(
             progressed = True
         if not progressed:
             break
+    residuals: list[Any] = []
+    annotated_blocked = False
+    for residual in build.plan.residual_repetitions:
+        action = residual.suggested_action
+        if action:
+            issue = (
+                action.get("safe") is False
+                or _auto_apply_action_safety(
+                    dict(action),
+                    list(build.clips or ()),
+                    residual_kind=residual.kind,
+                    sentence_ids=residual.sentence_ids,
+                    similarity=residual.similarity,
+                )
+                is not None
+            )
+            if issue and action.get("safe") is not False:
+                action = {**action, "safe": False}
+                residual = residual.model_copy(
+                    update={"suggested_action": action}
+                )
+                annotated_blocked = True
+        residuals.append(residual)
+    if annotated_blocked:
+        build.plan = build.plan.model_copy(
+            update={"residual_repetitions": residuals}
+        )
     if applied:
         build.plan = build.plan.model_copy(
             update={"auto_applied_actions": applied}
+        )
+    elif annotated_blocked:
+        build.plan = build.plan.model_copy(
+            update={"auto_applied_actions": []}
         )
     return build
 
@@ -1094,6 +1139,15 @@ def _auto_apply_and_realign(
         return build
     if not newly_aligned:
         return build
+    blocked_keys = {
+        (
+            residual.kind,
+            tuple(residual.sentence_ids),
+            residual.snippet,
+        )
+        for residual in build.plan.residual_repetitions
+        if (residual.suggested_action or {}).get("safe") is False
+    }
     rebuilt = _build_clip_plan(
         **{
             **build_kwargs,
@@ -1105,6 +1159,27 @@ def _auto_apply_and_realign(
             ),
         }
     )
+    if blocked_keys:
+        residuals: list[Any] = []
+        for residual in rebuilt.plan.residual_repetitions:
+            key = (
+                residual.kind,
+                tuple(residual.sentence_ids),
+                residual.snippet,
+            )
+            if key in blocked_keys and residual.suggested_action:
+                residual = residual.model_copy(
+                    update={
+                        "suggested_action": {
+                            **residual.suggested_action,
+                            "safe": False,
+                        }
+                    }
+                )
+            residuals.append(residual)
+        rebuilt.plan = rebuilt.plan.model_copy(
+            update={"residual_repetitions": residuals}
+        )
     rebuilt.plan = rebuilt.plan.model_copy(
         update={
             "aligner_error": aligner_error,
@@ -1205,6 +1280,24 @@ def _build_clip_plan(
         raise PlannerError(f"unknown cut_mode: {cut_mode!r}")
     if not 0 <= cut_offset_ms <= 500:
         raise PlannerError("cut_offset_ms must be in 0..500")
+    if rms_db_10ms is not None and np.asarray(rms_db_10ms).size:
+        media_samples = frame_to_sample(
+            media.total_frames, media.fps_num, media.fps_den
+        )
+        clamped_clips: list[AtomicClip] = []
+        for clip in clips:
+            if clip.words:
+                clamped_words = clamp_stretched_word_bounds(
+                    clip.words,
+                    rms_db_10ms,
+                    media_samples=media_samples,
+                )
+                if clamped_words != list(clip.words):
+                    clip = clip.model_copy(
+                        update={"words": clamped_words}
+                    )
+            clamped_clips.append(clip)
+        clips = clamped_clips
     profile = resolve_profile(
         aggressiveness,
         max_pause_ms=max_pause_ms,

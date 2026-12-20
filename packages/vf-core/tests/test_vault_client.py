@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 import json
+import os
+import sqlite3
+import subprocess
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
@@ -14,8 +18,12 @@ from vf_core import (
     VaultAdapter,
     VaultAdapterError,
     VaultClient,
+    load_json_arg,
 )
 from vf_core.cli_bridge import WorkerBridgeError
+from vf_core.video_cache import link_or_copy_file
+
+ROOT = Path(__file__).resolve().parents[3]
 
 
 def _vault_workspace(tmp_path: Path) -> tuple[Path, Path, Path]:
@@ -162,3 +170,130 @@ def test_corrupt_history_is_ignored_and_cooldown_window_preserved(
     adapter.query("sfx", "whoosh")
     assert captured["recent_used_ids"] == [7]
     assert captured["cooldown_window"] == DEFAULT_COOLDOWN_WINDOW
+
+
+def test_record_use_and_direct_asset_query_real_vault_cli(
+    tmp_path: Path,
+) -> None:
+    data_dir = tmp_path / "vault-data"
+    media = tmp_path / "whoosh.wav"
+    media.write_bytes(b"fake-wav")
+    ingest_request = tmp_path / "ingest.json"
+    ingest_request.write_text(
+        json.dumps(
+            {
+                "file_path": str(media),
+                "media_type": "sfx",
+                "source_type": "sfx",
+                "title": "Whoosh Real",
+                "duration_sec": 0.75,
+                "tags": ["sfx:whoosh", "tipo:sfx"],
+                "license": "local_curated",
+            }
+        ),
+        encoding="utf-8",
+    )
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "vf_vault.cli",
+            "ingest-json",
+            "--data-dir",
+            str(data_dir),
+            "--request-json",
+            str(ingest_request),
+        ],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
+    asset_id = int(
+        json.loads(completed.stdout)["ingested"][0]["id"]
+    )
+
+    adapter = VaultAdapter(
+        data_dir=data_dir,
+        workspace_root=ROOT,
+        timeout_sec=120.0,
+    )
+    recorded = adapter.record_use([asset_id], media_type="sfx")
+    assert recorded["ok"] is True
+    assert recorded["recorded_ids"] == [asset_id]
+    with sqlite3.connect(data_dir / "broll.db") as connection:
+        row = connection.execute(
+            "SELECT use_count, last_used_at FROM assets WHERE id = ?",
+            (asset_id,),
+        ).fetchone()
+    assert row is not None
+    assert int(row[0]) == 1
+    assert row[1]
+    history = json.loads(
+        (data_dir / ".vf_usage_history.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert history["sfx"] == [asset_id]
+
+    queried = adapter.query(
+        "sfx",
+        "",
+        asset_ids=[asset_id],
+        no_embed=True,
+    )
+    assert queried["search_mode"] == "asset_ids"
+    assert queried["results"][0]["asset_id"] == asset_id
+    assert queried["results"][0]["score"] == 1.0
+
+    with pytest.raises(VaultAdapterError) as missing:
+        adapter.record_use([999_999])
+    assert missing.value.code == "asset_not_found"
+
+
+def test_link_or_copy_file_hardlinks_and_falls_back_on_exdev(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = tmp_path / "cache" / "dialogue_a1_norm.wav"
+    source.parent.mkdir(parents=True)
+    source.write_bytes(b"normalized-dialogue" * 128)
+    destination = tmp_path / "project_a" / "dialogue_a1_norm.wav"
+
+    result = link_or_copy_file(source, destination)
+
+    assert result == destination
+    assert destination.read_bytes() == source.read_bytes()
+    assert os.stat(destination).st_ino == os.stat(source).st_ino
+
+    def _exdev(*_args: object, **_kwargs: object) -> None:
+        raise OSError(18, "Invalid cross-device link")
+
+    monkeypatch.setattr(os, "link", _exdev)
+    fallback = tmp_path / "project_b" / "dialogue_a1_norm.wav"
+    linked = link_or_copy_file(source, fallback)
+    assert linked == fallback
+    assert fallback.read_bytes() == source.read_bytes()
+    assert os.stat(fallback).st_ino != os.stat(source).st_ino
+
+
+def test_load_json_arg_inline_utf8_utf16_and_missing(
+    tmp_path: Path,
+) -> None:
+    assert load_json_arg('{"a": 1}') == {"a": 1}
+    utf8_path = tmp_path / "utf8.json"
+    utf8_path.write_text(
+        json.dumps([1, 2], ensure_ascii=False), encoding="utf-8-sig"
+    )
+    assert load_json_arg(f"@{utf8_path}") == [1, 2]
+    utf16_path = tmp_path / "powershell.json"
+    utf16_path.write_bytes(
+        json.dumps({"b": 2}, ensure_ascii=False).encode("utf-16")
+    )
+    assert load_json_arg(f"@{utf16_path}") == {"b": 2}
+    with pytest.raises(FileNotFoundError, match="file_not_found"):
+        load_json_arg(f"@{tmp_path / 'missing.json'}")
+    with pytest.raises(ValueError, match="invalid_json"):
+        load_json_arg("{broken")

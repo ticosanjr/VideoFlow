@@ -341,6 +341,144 @@ def expand_word_acoustic_bounds(
     return expanded
 
 
+STRETCHED_TAIL_THRESHOLD_MS = 350
+STRETCHED_TAIL_RELEASE_SEC = 0.12
+DEAD_TAIL_THRESHOLD_MS = 600
+DEAD_TAIL_FADE_MS = 15
+WORD_RMS_FLOOR_PERCENTILE = 10.0
+WORD_RMS_FLOOR_MARGIN_DB = 8.0
+
+
+def _rms_activity(rms_db_10ms: np.ndarray) -> np.ndarray:
+    values = np.asarray(rms_db_10ms, dtype=np.float64)
+    if values.ndim != 1:
+        raise ValueError("rms_db_10ms must be a 1-D array")
+    finite = values[np.isfinite(values)]
+    if finite.size == 0:
+        return np.zeros(values.size, dtype=bool)
+    floor = (
+        float(np.percentile(finite, WORD_RMS_FLOOR_PERCENTILE))
+        + WORD_RMS_FLOOR_MARGIN_DB
+    )
+    return np.isfinite(values) & (values > floor)
+
+
+def clamp_stretched_word_bounds(
+    words: Sequence[WordNode],
+    rms_db_10ms: np.ndarray,
+    *,
+    media_samples: int | None = None,
+    tail_silence_threshold_ms: int = STRETCHED_TAIL_THRESHOLD_MS,
+    release_margin_sec: float = STRETCHED_TAIL_RELEASE_SEC,
+    min_word_ms: int = 20,
+) -> list[WordNode]:
+    """Recuar fim acústico esticado de palavras ASR em silêncio contínuo.
+
+    O piso de fala é ``percentile(rms, 10) + 8 dB``. Áudio completamente
+    silencioso (ou uniforme) retorna as palavras inalteradas.
+    """
+    items = list(words)
+    if not items:
+        return items
+    active = _rms_activity(rms_db_10ms)
+    if active.size == 0 or not bool(np.any(active)):
+        return items
+    threshold_bins = max(
+        1, int(np.ceil(tail_silence_threshold_ms / 10.0))
+    )
+    release_samples = int(round(release_margin_sec * SAMPLE_RATE))
+    min_samples = max(1, int(round(min_word_ms * SAMPLE_RATE / 1000.0)))
+    result: list[WordNode] = []
+    for word in items:
+        start = int(word.acoustic_start_sample)
+        end = int(word.acoustic_end_sample)
+        if end <= start:
+            result.append(word)
+            continue
+        first_bin = max(0, start // BIN_SAMPLES_48K)
+        end_bin = min(
+            active.size, int(np.ceil(end / BIN_SAMPLES_48K))
+        )
+        if end_bin <= first_bin:
+            result.append(word)
+            continue
+        active_indices = np.flatnonzero(active[first_bin:end_bin])
+        if active_indices.size == 0:
+            result.append(word)
+            continue
+        last_active = first_bin + int(active_indices[-1])
+        trailing_bins = (end_bin - 1) - last_active
+        if trailing_bins < threshold_bins:
+            result.append(word)
+            continue
+        active_end_sample = (last_active + 1) * BIN_SAMPLES_48K
+        new_end = active_end_sample + release_samples
+        new_end = max(new_end, start + min_samples)
+        if media_samples is not None:
+            new_end = min(new_end, max(0, int(media_samples)))
+        new_end = min(new_end, end)
+        if new_end >= end:
+            result.append(word)
+            continue
+        result.append(
+            word.model_copy(
+                update={"acoustic_end_sample": int(new_end)}
+            )
+        )
+    return result
+
+
+def trim_dead_tail_bounds(
+    start_sample: int,
+    end_sample: int,
+    rms_db_10ms: np.ndarray,
+    *,
+    media_samples: int | None = None,
+    dead_tail_threshold_ms: int = DEAD_TAIL_THRESHOLD_MS,
+    release_margin_sec: float = STRETCHED_TAIL_RELEASE_SEC,
+    fade_ms: int = DEAD_TAIL_FADE_MS,
+) -> tuple[int, int, int]:
+    """Aparar cauda morta >= threshold; retorna ``(start, end, fade)``."""
+    start = max(0, int(start_sample))
+    end = int(end_sample)
+    if end <= start:
+        return start, end, 0
+    active = _rms_activity(rms_db_10ms)
+    if active.size == 0 or not bool(np.any(active)):
+        return start, end, 0
+    first_bin = max(0, start // BIN_SAMPLES_48K)
+    end_bin = min(active.size, int(np.ceil(end / BIN_SAMPLES_48K)))
+    if end_bin <= first_bin:
+        return start, end, 0
+    active_indices = np.flatnonzero(active[first_bin:end_bin])
+    if active_indices.size == 0:
+        return start, end, 0
+    last_active = first_bin + int(active_indices[-1])
+    trailing_bins = (end_bin - 1) - last_active
+    if trailing_bins * 10 < dead_tail_threshold_ms:
+        return start, end, 0
+    new_end = (last_active + 1) * BIN_SAMPLES_48K + int(
+        round(release_margin_sec * SAMPLE_RATE)
+    )
+    new_end = max(start + 1, min(end, new_end))
+    if media_samples is not None:
+        new_end = min(new_end, max(start + 1, int(media_samples)))
+    if new_end >= end:
+        return start, end, 0
+    fade_samples = min(
+        int(round(fade_ms * SAMPLE_RATE / 1000.0)),
+        max(0, new_end - start),
+    )
+    return start, new_end, fade_samples
+
+
+clamp_stretched_word_ends = clamp_stretched_word_bounds
+clamp_stretched_words = clamp_stretched_word_bounds
+clamp_words_to_speech_end = clamp_stretched_word_bounds
+clamp_word_bounds_to_rms = clamp_stretched_word_bounds
+prune_dead_tail_bounds = trim_dead_tail_bounds
+
+
 def snap_coarticulation_cut(
     target_sample: int,
     rms_db_10ms: np.ndarray,

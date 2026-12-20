@@ -15,6 +15,7 @@ import shutil
 import subprocess
 import time
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import nullcontext
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -70,6 +71,7 @@ from vf_core.workspace import (
     build_youtube_upload_md,
     ensure_project_layout,
     resolve_or_copy_job_state,
+    transactional_stage,
 )
 
 from . import __version__
@@ -448,6 +450,17 @@ def _build_run_summary(
     if total > 0.0 or "total" not in timing_payload:
         timing_payload["total"] = round(total, 3)
     warning_list = _dedupe_strings(report.warnings if warnings is None else warnings)
+    if not report.ok:
+        for error in report.errors:
+            code = str(error.get("code") or error.get("error_code") or "").strip()
+            detail = str(
+                error.get("error_detail") or error.get("error") or ""
+            ).strip()
+            if detail:
+                warning_list.append(
+                    f"error_detail:{code}:{detail}" if code else f"error_detail:{detail}"
+                )
+        warning_list = _dedupe_strings(warning_list)
     return RunSummary(
         schema_version=1,
         ok=bool(report.ok),
@@ -1602,136 +1615,159 @@ class StudioRunner:
                             3,
                         )
                         continue
-                    if stage == "decup":
-                        if engine == "ab":
-                            current_job_path = self._run_ab_decup_stage(
-                                spec=spec,
-                                output_dir=resolved_output,
-                                layout=layout,
-                                stem=stem,
-                                primary=primary_path,
-                                inputs=normalized_inputs,
-                                profile=profile,
-                                decup_profile=decup_profile,
-                                report=report,
+                    manifest_key = _MANIFEST_STAGE_KEY.get(stage)
+                    stage_manifest_path = None
+                    if (
+                        manifest_key
+                        and current_job_path is not None
+                        and job is not None
+                    ):
+                        stage_manifest_path = self._manifest_path_for_job(
+                            job,
+                            current_job_path,
+                            resolved_output,
+                            layout,
+                            manifest_key,
+                        )
+                    transaction = (
+                        transactional_stage(
+                            current_job_path,
+                            stage_manifest_path,
+                        )
+                        if current_job_path is not None
+                        else nullcontext()
+                    )
+                    with transaction:
+                        if stage == "decup":
+                            if engine == "ab":
+                                current_job_path = self._run_ab_decup_stage(
+                                    spec=spec,
+                                    output_dir=resolved_output,
+                                    layout=layout,
+                                    stem=stem,
+                                    primary=primary_path,
+                                    inputs=normalized_inputs,
+                                    profile=profile,
+                                    decup_profile=decup_profile,
+                                    report=report,
+                                )
+                            else:
+                                current_job_path = self._run_decup_stage(
+                                    spec=spec,
+                                    output_dir=resolved_output,
+                                    layout=layout,
+                                    stem=stem,
+                                    primary=primary_path,
+                                    inputs=normalized_inputs,
+                                    profile=profile,
+                                    engine=engine,
+                                    decup_profile=decup_profile,
+                                    report=report,
+                                )
+                            job = read_json_model(current_job_path, JobState)
+                            report.job_state_path = str(current_job_path)
+                            report.cache_hit = bool(
+                                report.artifacts.get("decup", {}).get("cache_hit")
+                            )
+                            report.cache_key = str(
+                                report.artifacts.get("decup", {}).get("cache_key", "")
+                            )
+                            report.cache_dir = str(
+                                report.artifacts.get("decup", {}).get("cache_dir", "")
                             )
                         else:
-                            current_job_path = self._run_decup_stage(
-                                spec=spec,
-                                output_dir=resolved_output,
-                                layout=layout,
-                                stem=stem,
-                                primary=primary_path,
-                                inputs=normalized_inputs,
-                                profile=profile,
-                                engine=engine,
-                                decup_profile=decup_profile,
-                                report=report,
-                            )
-                        job = read_json_model(current_job_path, JobState)
-                        report.job_state_path = str(current_job_path)
-                        report.cache_hit = bool(
-                            report.artifacts.get("decup", {}).get("cache_hit")
+                            assert current_job_path is not None and job is not None
+                            if stage == "plan":
+                                self._run_plan_stage(
+                                    spec=spec,
+                                    job_path=current_job_path,
+                                    layout=layout,
+                                    report=report,
+                                )
+                            elif stage == "broll":
+                                self._run_broll_stage(
+                                    spec=spec,
+                                    job_path=current_job_path,
+                                    job=job,
+                                    output_dir=resolved_output,
+                                    layout=layout,
+                                    inputs=normalized_inputs,
+                                    profile=profile,
+                                    report=report,
+                                )
+                            elif stage == "mograph":
+                                self._run_mograph_stage(
+                                    spec=spec,
+                                    job_path=current_job_path,
+                                    job=job,
+                                    output_dir=resolved_output,
+                                    layout=layout,
+                                    profile=profile,
+                                    report=report,
+                                )
+                            elif stage == "audio":
+                                self._run_audio_stage(
+                                    spec=spec,
+                                    job_path=current_job_path,
+                                    job=job,
+                                    output_dir=resolved_output,
+                                    layout=layout,
+                                    profile=profile,
+                                    report=report,
+                                )
+                            elif stage == "captions":
+                                self._run_captions_stage(
+                                    spec=spec,
+                                    job_path=current_job_path,
+                                    job=job,
+                                    output_dir=resolved_output,
+                                    layout=layout,
+                                    profile=profile,
+                                    report=report,
+                                )
+                            elif stage == "shorts":
+                                self._run_shorts_stage(
+                                    spec=spec,
+                                    job_path=current_job_path,
+                                    job=job,
+                                    output_dir=resolved_output,
+                                    layout=layout,
+                                    inputs=normalized_inputs,
+                                    profile=profile,
+                                    report=report,
+                                )
+                            elif stage == "finalize":
+                                self._run_finalize_stage(
+                                    spec=spec,
+                                    job_path=current_job_path,
+                                    job=job,
+                                    output_dir=resolved_output,
+                                    primary=primary_path,
+                                    profile=profile,
+                                    report=report,
+                                )
+                            else:
+                                raise StageFailure(
+                                    stage,
+                                    "unknown_stage",
+                                    f"unknown stage: {stage}",
+                                )
+                        job = self._mark_stage_done(current_job_path, stage)
+                        report.stages_completed.append(stage)
+                        if stage in job.skipped_stages and stage not in report.stages_skipped:
+                            report.stages_skipped.append(stage)
+                        self._hydrate_report_from_job(
+                            report,
+                            job,
+                            current_job_path,
                         )
-                        report.cache_key = str(
-                            report.artifacts.get("decup", {}).get("cache_key", "")
+                        self._persist_run_state(
+                            resolved_output,
+                            layout,
+                            spec,
+                            report,
+                            current_job_path,
                         )
-                        report.cache_dir = str(
-                            report.artifacts.get("decup", {}).get("cache_dir", "")
-                        )
-                    else:
-                        assert current_job_path is not None and job is not None
-                        if stage == "plan":
-                            self._run_plan_stage(
-                                spec=spec,
-                                job_path=current_job_path,
-                                layout=layout,
-                                report=report,
-                            )
-                        elif stage == "broll":
-                            self._run_broll_stage(
-                                spec=spec,
-                                job_path=current_job_path,
-                                job=job,
-                                output_dir=resolved_output,
-                                layout=layout,
-                                inputs=normalized_inputs,
-                                profile=profile,
-                                report=report,
-                            )
-                        elif stage == "mograph":
-                            self._run_mograph_stage(
-                                spec=spec,
-                                job_path=current_job_path,
-                                job=job,
-                                output_dir=resolved_output,
-                                layout=layout,
-                                profile=profile,
-                                report=report,
-                            )
-                        elif stage == "audio":
-                            self._run_audio_stage(
-                                spec=spec,
-                                job_path=current_job_path,
-                                job=job,
-                                output_dir=resolved_output,
-                                layout=layout,
-                                profile=profile,
-                                report=report,
-                            )
-                        elif stage == "captions":
-                            self._run_captions_stage(
-                                spec=spec,
-                                job_path=current_job_path,
-                                job=job,
-                                output_dir=resolved_output,
-                                layout=layout,
-                                profile=profile,
-                                report=report,
-                            )
-                        elif stage == "shorts":
-                            self._run_shorts_stage(
-                                spec=spec,
-                                job_path=current_job_path,
-                                job=job,
-                                output_dir=resolved_output,
-                                layout=layout,
-                                inputs=normalized_inputs,
-                                profile=profile,
-                                report=report,
-                            )
-                        elif stage == "finalize":
-                            self._run_finalize_stage(
-                                spec=spec,
-                                job_path=current_job_path,
-                                job=job,
-                                output_dir=resolved_output,
-                                primary=primary_path,
-                                profile=profile,
-                                report=report,
-                            )
-                        else:
-                            raise StageFailure(
-                                stage,
-                                "unknown_stage",
-                                f"unknown stage: {stage}",
-                            )
-                    job = self._mark_stage_done(current_job_path, stage)
-                    report.stages_completed.append(stage)
-                    if stage in job.skipped_stages and stage not in report.stages_skipped:
-                        report.stages_skipped.append(stage)
-                    self._hydrate_report_from_job(
-                        report,
-                        job,
-                        current_job_path,
-                    )
-                    self._persist_run_state(
-                        resolved_output,
-                        layout,
-                        spec,
-                        report,
-                        current_job_path,
-                    )
                     report.timings_sec[stage] = round(
                         time.perf_counter() - stage_started,
                         3,
@@ -4596,12 +4632,7 @@ class StudioRunner:
             apply_cmd.extend(["--sfx", str(sfx_path)])
         if spec.vault_data_dir:
             apply_cmd.extend(["--vault-data-dir", spec.vault_data_dir])
-        payload_apply = self._invoke_audio_apply_with_linked_slot_compat(
-            apply_cmd,
-            sfx_items=sfx_items,
-            sfx_path=sfx_path,
-            report=report,
-        )
+        payload_apply = self._invoke(apply_cmd)
         self._check_worker_ok("audio", payload_apply)
         report.warnings.extend(_payload_warnings(payload_apply))
         self._record_worker_paths(
@@ -4816,54 +4847,10 @@ class StudioRunner:
             "event_asset_id": linked_asset_id,
             "vault_asset_id": vault_id,
         }
-        if linked_slot_id:
-            placement["linked_slot_id"] = linked_slot_id
         source_url = _valid_source_url(candidate.get("source_url"))
         if source_url:
             placement["source_url"] = source_url
         return placement
-
-    def _invoke_audio_apply_with_linked_slot_compat(
-        self,
-        command: list[str],
-        *,
-        sfx_items: Sequence[Mapping[str, Any]],
-        sfx_path: Path | None,
-        report: StudioRunReport,
-    ) -> dict[str, Any]:
-        has_linked = any("linked_slot_id" in item for item in sfx_items)
-        if not has_linked or sfx_path is None:
-            return self._invoke(command)
-        try:
-            payload = self._invoke(command)
-        except _cli_bridge.WorkerBridgeError:
-            self._drop_linked_slot_id(sfx_path, sfx_items)
-            report.warnings.append(
-                "audio_linked_slot_id_dropped_for_worker_compat"
-            )
-            return self._invoke(command)
-        if payload.get("ok") is False and "linked_slot_id" in str(payload):
-            self._drop_linked_slot_id(sfx_path, sfx_items)
-            report.warnings.append(
-                "audio_linked_slot_id_dropped_for_worker_compat"
-            )
-            return self._invoke(command)
-        return payload
-
-    @staticmethod
-    def _drop_linked_slot_id(
-        sfx_path: Path,
-        sfx_items: Sequence[Mapping[str, Any]],
-    ) -> None:
-        safe_items = [
-            {
-                str(key): value
-                for key, value in item.items()
-                if str(key) != "linked_slot_id"
-            }
-            for item in sfx_items
-        ]
-        write_json_atomic(sfx_path, safe_items)
 
     def _build_music_placement(
         self,
@@ -5175,6 +5162,20 @@ class StudioRunner:
             if profile.captions_allow_over_broll
             else "--no-allow-over-broll",
         )
+        style_rotation = [
+            str(name).strip()
+            for name in (payload.get("style_rotation") or [])
+            if str(name).strip()
+        ]
+        if style_rotation:
+            command.extend(["--style-rotation", ",".join(style_rotation)])
+        size_rotation = [
+            str(name).strip()
+            for name in (payload.get("size_rotation") or [])
+            if str(name).strip()
+        ]
+        if size_rotation:
+            command.extend(["--size-rotation", ",".join(size_rotation)])
         payload_captions = self._invoke(command)
         self._check_worker_ok("captions", payload_captions)
         report.warnings.extend(_payload_warnings(payload_captions))
@@ -6750,12 +6751,23 @@ class StudioRunner:
                 error["details"] = exc.details
             return error
         if isinstance(exc, _cli_bridge.WorkerBridgeError):
+            code = str(getattr(exc, "code", "") or "worker_failed")
+            worker_error = str(getattr(exc, "worker_error", "") or "")
+            detail = worker_error or str(exc)
             return {
                 "stage": stage,
-                "code": exc.code,
+                "code": code,
+                "error_code": code,
                 "message": str(exc),
-                "returncode": exc.returncode,
-                "stderr_tail": exc.stderr_tail,
+                "error": detail,
+                "error_detail": detail,
+                "worker_error_code": str(
+                    getattr(exc, "worker_error_code", "") or code
+                ),
+                "fix_hint": str(getattr(exc, "fix_hint", "") or ""),
+                "returncode": getattr(exc, "returncode", None),
+                "stdout_tail": str(getattr(exc, "stdout_tail", "") or ""),
+                "stderr_tail": str(getattr(exc, "stderr_tail", "") or ""),
             }
         return {
             "stage": stage,

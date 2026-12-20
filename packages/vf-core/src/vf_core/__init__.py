@@ -40,6 +40,7 @@ from .edit_plan import (
 )
 from .env import (
     configure_clean_cli,
+    load_json_arg,
     load_workspace_env,
     mask_secret,
     resolve_workspace_env_path,
@@ -153,6 +154,7 @@ from .video_cache import (
     clone_cached_base_job,
     compute_video_fingerprint,
     is_shared_cache_disabled,
+    link_or_copy_file,
     prune_media_pool,
     prune_video_cache,
     read_video_cache_index,
@@ -179,6 +181,7 @@ from .workspace import (
     resolve_shared_cache_dir,
     resolve_target_kdenlive_path,
     tidy_project_output,
+    transactional_stage,
     uses_dados_layout,
     write_text_atomic,
 )
@@ -207,6 +210,7 @@ __all__ = [
     "mcp_setup_cli",
     "kill_process_tree",
     "upsert_env_key",
+    "load_json_arg",
     "resolve_workspace_env_path",
     "mask_secret",
     "load_brand_theme",
@@ -218,6 +222,7 @@ __all__ = [
     "ensure_project_layout",
     "find_project_file",
     "tidy_project_output",
+    "transactional_stage",
     "record_stage_metric",
     "resolve_or_copy_job_state",
     "resolve_target_kdenlive_path",
@@ -234,6 +239,7 @@ __all__ = [
     "update_video_cache_index",
     "clone_cached_base_job",
     "audio_cache_path",
+    "link_or_copy_file",
     "CaptionSize",
     "CaptionPosition",
     "build_project_dashboard_html",

@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-import shutil
 import tempfile
 import time
 import wave
@@ -28,6 +27,7 @@ from vf_core.video_cache import (
     audio_cache_path,
     compute_video_fingerprint,
     is_shared_cache_disabled,
+    link_or_copy_file,
 )
 from vf_core.workspace import write_text_atomic
 
@@ -405,7 +405,7 @@ def build_normalized_dialogue_wav(
             and _cached_probe.has_audio
             and abs(_cached_probe.duration_sec - expected_duration) <= 0.15
         ):
-            shutil.copy2(_cache_path, dest)
+            link_or_copy_file(_cache_path, dest)
             _sidecar = _cache_path.with_suffix(".json")
             _measured: float | None = None
             _measured_tp: float | None = None
@@ -554,8 +554,7 @@ def build_normalized_dialogue_wav(
             raise ValueError("dialogue_wav_duration_mismatch")
         temporary.replace(dest)
         if _cache_path is not None:
-            _cache_path.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(dest, _cache_path)
+            link_or_copy_file(dest, _cache_path)
             _measured_final, _tp_final = measure_loudness(dest)
             write_text_atomic(
                 _cache_path.with_suffix(".json"),

@@ -23,11 +23,22 @@ class WorkerBridgeError(RuntimeError):
         code: str,
         returncode: int | None = None,
         stderr_tail: str = "",
+        *,
+        worker_error_code: str = "",
+        worker_error: str = "",
+        fix_hint: str = "",
+        stdout_tail: str = "",
     ) -> None:
         self.code = code
         self.returncode = returncode
         self.stderr_tail = stderr_tail
+        self.worker_error_code = worker_error_code or code
+        self.worker_error = worker_error
+        self.fix_hint = fix_hint
+        self.stdout_tail = stdout_tail
         message = f"{code} (returncode={returncode})"
+        if worker_error:
+            message = f"{code}: {worker_error} (returncode={returncode})"
         if stderr_tail:
             message = f"{message}: {stderr_tail}"
         super().__init__(message)
@@ -89,6 +100,16 @@ def _stderr_tail(stderr: str) -> str:
     return stderr[-_STDERR_TAIL_LIMIT:]
 
 
+def _worker_error_payload(stdout: str) -> dict[str, Any] | None:
+    try:
+        payload = json.loads(stdout or "")
+    except (json.JSONDecodeError, TypeError):
+        return None
+    if not isinstance(payload, dict) or payload.get("ok") is not False:
+        return None
+    return payload
+
+
 def run_worker_json(
     command: Sequence[str],
     *,
@@ -137,11 +158,30 @@ def run_worker_json(
         ) from exc
 
     stderr_tail = _stderr_tail(completed.stderr or "")
+    stdout_tail = _stderr_tail(completed.stdout or "")
     if completed.returncode != 0:
+        error_payload = _worker_error_payload(completed.stdout or "")
+        if error_payload is not None:
+            raw_code = str(error_payload.get("error_code") or "").strip()
+            code = raw_code or "worker_failed"
+            raw_error = error_payload.get("error")
+            if raw_error is None:
+                raw_error = error_payload.get("message")
+            worker_error = str(raw_error).strip() if raw_error is not None else ""
+            raise WorkerBridgeError(
+                code=code,
+                returncode=completed.returncode,
+                stderr_tail=stderr_tail,
+                worker_error_code=code,
+                worker_error=worker_error,
+                fix_hint=str(error_payload.get("fix_hint") or ""),
+                stdout_tail=stdout_tail,
+            )
         raise WorkerBridgeError(
             code="worker_failed",
             returncode=completed.returncode,
             stderr_tail=stderr_tail,
+            stdout_tail=stdout_tail,
         )
 
     try:

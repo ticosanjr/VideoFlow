@@ -2582,9 +2582,18 @@ def _cmd_record_use(args: argparse.Namespace) -> int:
         recorded.append(int(asset_id))
     payload_out: dict[str, object] = {
         "ok": not missing,
+        "recorded_ids": recorded,
         "recorded": recorded,
         "missing": missing,
     }
+    if missing:
+        payload_out.update(
+            {
+                "error_code": "asset_not_found",
+                "error": "assets não encontrados: "
+                + ", ".join(str(item) for item in missing),
+            }
+        )
     _emit_worker_json(payload_out)
     return 0 if not missing else 1
 

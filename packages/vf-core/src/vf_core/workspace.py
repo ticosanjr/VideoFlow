@@ -9,7 +9,8 @@ import shutil
 import subprocess
 import threading
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -45,6 +46,42 @@ def write_text_atomic(
 
 
 _write_text_atomic = write_text_atomic
+
+
+def _write_bytes_atomic(path: Path, content: bytes) -> Path:
+    """Write raw bytes atomically via a UUID temp file + ``os.replace``."""
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temporary = target.with_name(f".{target.name}.{uuid4().hex}.tmp")
+    try:
+        temporary.write_bytes(content)
+        os.replace(temporary, target)
+    finally:
+        temporary.unlink(missing_ok=True)
+    return target
+
+
+@contextmanager
+def transactional_stage(
+    job_path: Path | str,
+    manifest_path: Path | str | None = None,
+) -> Iterator[None]:
+    """Restore job/manifest bytes if a stage block raises any exception."""
+    paths = [Path(job_path)]
+    if manifest_path is not None:
+        paths.append(Path(manifest_path))
+    snapshots: dict[Path, bytes | None] = {}
+    for path in paths:
+        snapshots[path] = path.read_bytes() if path.is_file() else None
+    try:
+        yield
+    except BaseException:
+        for path, previous in snapshots.items():
+            if previous is None:
+                path.unlink(missing_ok=True)
+            else:
+                _write_bytes_atomic(path, previous)
+        raise
 
 
 def resolve_shared_cache_dir(

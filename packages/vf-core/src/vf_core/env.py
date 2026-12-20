@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import sys
 import warnings
 from pathlib import Path
+from typing import Any
 
 from .workspace import write_text_atomic
 
@@ -44,6 +46,38 @@ def configure_clean_cli() -> None:
             reconfigure(encoding="utf-8", errors="replace")
         except (AttributeError, OSError, ValueError):
             continue
+
+
+def load_json_arg(raw: str) -> Any:
+    """Parse inline JSON or ``@path.json`` (UTF-8/UTF-8-SIG or UTF-16)."""
+    text = str(raw)
+    source_label = "argument"
+    if text.startswith("@"):
+        path = Path(text[1:].strip()).expanduser()
+        source_label = str(path)
+        try:
+            payload = path.read_bytes()
+        except FileNotFoundError as exc:
+            raise FileNotFoundError(f"file_not_found: {path}") from exc
+        decoded: str | None = None
+        decode_error: UnicodeError | None = None
+        for encoding in ("utf-8-sig", "utf-16"):
+            try:
+                decoded = payload.decode(encoding)
+                break
+            except UnicodeError as exc:
+                decode_error = exc
+        if decoded is None:
+            raise ValueError(
+                f"invalid_json_encoding: {path}: {decode_error}"
+            ) from decode_error
+        text = decoded
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise ValueError(
+            f"invalid_json ({source_label}): {exc}"
+        ) from exc
 
 
 def _start_dir(search_from: Path | None) -> Path:

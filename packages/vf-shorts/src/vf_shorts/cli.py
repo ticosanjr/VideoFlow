@@ -40,8 +40,8 @@ def main(argv: list[str] | None = None) -> int:
 
     create_parser = subparsers.add_parser("create")
     create_parser.add_argument("--output-dir", required=True)
-    create_parser.add_argument("--start", type=float, required=True)
-    create_parser.add_argument("--end", type=float, required=True)
+    create_parser.add_argument("--start", type=float, default=None)
+    create_parser.add_argument("--end", type=float, default=None)
     create_parser.add_argument("--job-state", default="")
     create_parser.add_argument("--video", default="")
     create_parser.add_argument("--transcript", default="")

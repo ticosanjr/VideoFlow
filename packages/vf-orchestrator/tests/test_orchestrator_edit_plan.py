@@ -503,8 +503,9 @@ def test_llm_plan_stage_runs_between_decup_and_media_workers(
         assert command[command.index("--source-mode") + 1] == "vault_only"
         assert "--allow-external-fallback" not in command
     sfx_items = fake.audio_sfx_seen[0]
-    assert sfx_items[0]["linked_slot_id"] == "m1"
+    assert "linked_slot_id" not in sfx_items[0]
     assert sfx_items[0]["event_asset_id"] == "m1"
+    assert "audio_linked_slot_id_dropped_for_worker_compat" not in report.warnings
     music_items = fake.audio_music_seen[0]
     assert music_items[0]["vault_asset_id"] == 8
     captions_cmd = fake.calls_for("vf-captions", "generate")[0]
@@ -1081,9 +1082,10 @@ def test_planned_mograph_routes_all_cards_site3d_native_and_syncs_sfx(
     native = by_asset["native_01"]
     assert native["peak_frame_ms"] == int(round(2.0 * 0.16 * 1000.0))
     sfx_items = fake.audio_sfx_seen[0]
-    assert sfx_items[0]["linked_slot_id"] == "mograph:card 01"
+    assert "linked_slot_id" not in sfx_items[0]
     assert sfx_items[0]["event_asset_id"] == special["asset_id"]
     assert sfx_items[0]["event_asset_id"] == "mograph_card_01"
+    assert "audio_linked_slot_id_dropped_for_worker_compat" not in report.warnings
 
 
 def test_planned_mograph_unknown_template_fails_closed(

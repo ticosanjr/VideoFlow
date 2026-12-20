@@ -11,6 +11,7 @@ import numpy as np
 
 from .acoustic import (
     BIN_SAMPLES_48K,
+    clamp_stretched_word_bounds,
     estimate_hf_noise_floor_db,
     estimate_noise_floor_db,
     expand_word_acoustic_bounds,
@@ -677,6 +678,11 @@ def build_word_graph(
         vad_probs_10ms=vad_probs_10ms,
         noise_floor_db=noise_floor_db,
         hf_noise_floor_db=hf_noise_floor_db,
+        media_samples=media_samples,
+    )
+    expanded = clamp_stretched_word_bounds(
+        expanded,
+        rms,
         media_samples=media_samples,
     )
     words: list[WordNode] = []

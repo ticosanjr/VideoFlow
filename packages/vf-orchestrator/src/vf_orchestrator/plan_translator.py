@@ -551,12 +551,25 @@ def to_captions_payload(
         effective_mode = plan_mode
     else:
         effective_mode = "smart"
-    return {
+    payload: dict[str, Any] = {
         "enabled": effective_mode != "off",
         "mode": effective_mode,
         "aspect_preset": plan.aspect_preset,
         "safe_area_enforced": bool(plan.captions.safe_area_enforced),
     }
+    if plan.captions.style_rotation:
+        payload["style_rotation"] = [
+            str(name).strip()
+            for name in plan.captions.style_rotation
+            if str(name).strip()
+        ]
+    if plan.captions.size_rotation:
+        payload["size_rotation"] = [
+            str(name).strip()
+            for name in plan.captions.size_rotation
+            if str(name).strip()
+        ]
+    return payload
 
 
 __all__ = [

@@ -192,8 +192,8 @@ def shorts_suggest_hooks(
 @tool_guard
 def shorts_create_impl(
     output_dir: str,
-    start_sec: float,
-    end_sec: float,
+    start_sec: float | None = None,
+    end_sec: float | None = None,
     job_state_path: str = "",
     video_path: str = "",
     transcript_path: str = "",
@@ -263,8 +263,8 @@ def shorts_create_impl(
 @mcp.tool
 def shorts_create(
     output_dir: str,
-    start_sec: float,
-    end_sec: float,
+    start_sec: float | None = None,
+    end_sec: float | None = None,
     job_state_path: str = "",
     video_path: str = "",
     transcript_path: str = "",

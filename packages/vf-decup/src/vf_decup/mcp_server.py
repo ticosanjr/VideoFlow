@@ -1869,28 +1869,13 @@ def _validate_trim_word_proofs(trims: Sequence[ClipTrim]) -> None:
 
 def _split_verify_repetitions(
     plan: CutPlan,
+    *,
+    confirm_verify_all: bool = False,
 ) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
-    summary = plan.verify_summary
-    if summary is None:
-        return [], []
-    confirmed_ids = set(plan.confirm_verify_clip_ids)
-    pending: list[dict[str, object]] = []
-    confirmed: list[dict[str, object]] = []
-    for item in summary.heard_repetitions:
-        if (
-            item.get("autocorrection") is True
-            and item.get("discard_range_suggestion")
-        ):
-            pending.append(item)
-            continue
-        clip_ids = item.get("clip_ids")
-        if not isinstance(clip_ids, list):
-            clip_ids = []
-        if any(clip_id in confirmed_ids for clip_id in clip_ids):
-            confirmed.append(item)
-        else:
-            pending.append(item)
-    return pending, confirmed
+    return verify.split_verify_repetitions(
+        plan,
+        confirm_verify_all=confirm_verify_all,
+    )
 
 
 def _unconfirmed_verify_repetitions(

@@ -58,6 +58,7 @@ from vf_core.workspace import (
     refresh_downstream_stages,
     resolve_or_copy_job_state,
     resolve_target_kdenlive_path,
+    transactional_stage,
 )
 
 from . import vault_adapter
@@ -1911,16 +1912,17 @@ def apply_broll_project(
         if _layout is not None
         else output / "manifests" / "broll.json"
     )
-    upsert_stage_manifest(
-        job_path,
-        manifest,
-        manifest_path,
-        kdenlive_path=kdenlive_path,
-    )
-    compile_envelope_kdenlive(job_path, kdenlive_path)
-    if stage_path is not None:
-        stage_path.parent.mkdir(parents=True, exist_ok=True)
-        copy_kdenlive_with_sidecar(kdenlive_path, stage_path)
+    with transactional_stage(job_path, manifest_path):
+        upsert_stage_manifest(
+            job_path,
+            manifest,
+            manifest_path,
+            kdenlive_path=kdenlive_path,
+        )
+        compile_envelope_kdenlive(job_path, kdenlive_path)
+        if stage_path is not None:
+            stage_path.parent.mkdir(parents=True, exist_ok=True)
+            copy_kdenlive_with_sidecar(kdenlive_path, stage_path)
     vault_asset_ids: list[int] = []
     vault_media_types: dict[int, str] = {}
     for placement, _resolved_local in resolved:

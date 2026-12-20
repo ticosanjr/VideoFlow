@@ -1662,6 +1662,7 @@ def _destructive_drop_warnings(
         clip.clip_id: clip
         for clip in ordered
         if clip.clip_id in dropped_ids
+        and clip.clip_id not in confirmed_drop
         and not any(
             flag in clip.flags
             for flag in ("HALLUCINATION", "FILLER")
@@ -3134,6 +3135,230 @@ def _annotate_destructive_trim(
     if is_start_trim:
         action["preferred_alternative"] = "trim_previous_clip_end"
     return action
+
+
+_AUTO_APPLY_ORPHAN_CONNECTORS = frozenset(
+    {
+        "e",
+        "ou",
+        "de",
+        "para",
+        "que",
+        "com",
+        "por",
+        "mas",
+        "porque",
+    }
+)
+
+
+def resolve_plan_status(
+    current_status: str,
+    *,
+    export_blocked: bool,
+    verify_passed: bool,
+    residual_repetitions: int,
+    destructive_drop_warnings: int,
+) -> str:
+    """Promote a clean reviewed plan out of ``needs_review``."""
+    if (
+        not export_blocked
+        and verify_passed
+        and residual_repetitions == 0
+        and destructive_drop_warnings == 0
+    ):
+        return "ok"
+    return current_status
+
+
+_resolve_plan_status = resolve_plan_status
+
+
+def _auto_apply_result_tokens(
+    clip: AtomicClip,
+    action: dict[str, object],
+) -> list[str]:
+    words = list(clip.words)
+    clip_id = action.get("clip_id")
+    if (
+        words
+        and isinstance(clip_id, int)
+        and not isinstance(clip_id, bool)
+        and clip_id == clip.clip_id
+    ):
+        start_index = action.get("trim_start_at_word_index")
+        end_index = action.get("trim_end_before_word_index")
+        if isinstance(start_index, int) and not isinstance(
+            start_index, bool
+        ):
+            words = [
+                word for word in words if word.index >= start_index
+            ]
+        if isinstance(end_index, int) and not isinstance(end_index, bool):
+            words = [word for word in words if word.index < end_index]
+        excisions = action.get("excise_ranges")
+        if isinstance(excisions, list):
+            removed: set[int] = set()
+            for item in excisions:
+                if not isinstance(item, dict):
+                    continue
+                raw_start = item.get("start_word_index")
+                raw_end = item.get("end_before_word_index")
+                if (
+                    isinstance(raw_start, int)
+                    and not isinstance(raw_start, bool)
+                    and isinstance(raw_end, int)
+                    and not isinstance(raw_end, bool)
+                    and raw_end > raw_start
+                ):
+                    removed.update(range(raw_start, raw_end))
+            if removed:
+                words = [
+                    word for word in words if word.index not in removed
+                ]
+    if words:
+        return [
+            token
+            for word in words
+            for token in _clip_text_tokens(word.text)
+        ]
+    return _clip_text_tokens(clip.text)
+
+
+def _is_auto_apply_enumeration(
+    texts: Sequence[str],
+) -> bool:
+    non_empty = [str(text or "") for text in texts if str(text or "")]
+    if len(non_empty) < 2 and not any(
+        "," in text or ";" in text or "..." in text or "…" in text
+        for text in non_empty
+    ):
+        return False
+    tokens = [
+        token
+        for text in non_empty
+        for token in _clip_text_tokens(text)
+    ]
+    if not tokens:
+        return False
+    ordinals = {token for token in tokens if token in _ORDINALS}
+    if len(ordinals) >= 2:
+        return True
+    digit_tokens = {token for token in tokens if token.isdigit()}
+    if len(digit_tokens) >= 2:
+        return True
+    if ordinals and digit_tokens:
+        return True
+    if ordinals and len(non_empty) >= 2:
+        return True
+    raw = " ".join(non_empty).casefold()
+    if re.search(r"\b\d+\s*[,;]\s*\d+", raw):
+        return True
+    parts = [
+        part.strip()
+        for part in re.split(r"[,;]|\.\.\.|…", raw)
+        if part.strip()
+    ]
+    if len(parts) >= 2:
+        part_tokens = [_clip_text_tokens(part) for part in parts]
+        verb_like = [
+            item[0]
+            for item in part_tokens
+            if item
+            and len(item[0]) >= 4
+            and item[0].endswith(("ar", "er", "ir"))
+        ]
+        if len(verb_like) >= 2:
+            return True
+        content_parts = [
+            item for item in part_tokens if _clip_content_tokens(item)
+        ]
+        if len(content_parts) >= 3:
+            return True
+    return False
+
+
+def _auto_apply_action_safety(
+    action: dict[str, object] | None,
+    clips: Sequence[AtomicClip],
+    *,
+    residual_kind: str = "",
+    sentence_ids: Sequence[int] = (),
+    similarity: float = 1.0,
+) -> str | None:
+    """Return a blocking reason when an auto-action is semantically unsafe."""
+    del residual_kind
+    if not action:
+        return None
+    ordered = sorted(clips, key=lambda item: item.start_sample)
+    raw_drops = action.get("drop_clip_ids")
+    dropped = {
+        int(item)
+        for item in (raw_drops or [])
+        if isinstance(item, int) and not isinstance(item, bool)
+    }
+    raw_clip_id = action.get("clip_id")
+    action_clip_id = (
+        raw_clip_id
+        if isinstance(raw_clip_id, int)
+        and not isinstance(raw_clip_id, bool)
+        else None
+    )
+    scope_ids = {int(item) for item in sentence_ids if isinstance(item, int)}
+    if action_clip_id is not None:
+        scope_ids.add(action_clip_id)
+    scope_ids.update(dropped)
+    if not scope_ids:
+        scope_ids = {clip.clip_id for clip in ordered}
+    for index, clip in enumerate(ordered):
+        if clip.clip_id not in dropped:
+            continue
+        for neighbor_index in range(index - 1, -1, -1):
+            neighbor = ordered[neighbor_index]
+            if neighbor.clip_id not in dropped:
+                scope_ids.add(neighbor.clip_id)
+                break
+        for neighbor_index in range(index + 1, len(ordered)):
+            neighbor = ordered[neighbor_index]
+            if neighbor.clip_id not in dropped:
+                scope_ids.add(neighbor.clip_id)
+                break
+    scope_clips = [
+        clip for clip in ordered if clip.clip_id in scope_ids
+    ]
+    for clip in scope_clips:
+        if clip.clip_id in dropped:
+            continue
+        tokens = _auto_apply_result_tokens(clip, action)
+        if not tokens:
+            continue
+        if tokens[0] in _AUTO_APPLY_ORPHAN_CONNECTORS:
+            return f"orphan_connector_start:{clip.clip_id}"
+        if tokens[-1] in _AUTO_APPLY_ORPHAN_CONNECTORS:
+            return f"orphan_connector_end:{clip.clip_id}"
+    if _is_auto_apply_enumeration([clip.text for clip in scope_clips]):
+        effective_similarity = float(similarity)
+        if len(scope_clips) >= 2:
+            token_sets = [
+                _clip_text_tokens(clip.text) for clip in scope_clips
+            ]
+            pair_similarities = [
+                SequenceMatcher(
+                    None,
+                    " ".join(left),
+                    " ".join(right),
+                    autojunk=False,
+                ).ratio()
+                for index, left in enumerate(token_sets)
+                for right in token_sets[index + 1 :]
+            ]
+            if pair_similarities:
+                effective_similarity = min(
+                    effective_similarity, max(pair_similarities)
+                )
+        if effective_similarity < 0.85:
+            return "enumeration_not_near_exact"
+    return None
 
 
 def _clip_gate(

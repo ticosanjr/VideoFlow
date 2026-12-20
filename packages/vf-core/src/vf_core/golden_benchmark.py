@@ -23,10 +23,12 @@ from .contracts import (
     EditedTranscript,
     JobState,
     read_json_model,
+    write_json_atomic,
 )
 from .workspace import write_text_atomic
 
 GoldenMode = Literal["explicit_golden", "auto_baseline"]
+ReferenceMode = Literal["golden_file", "auto_baseline"]
 
 _WORD_RE = re.compile(r"[^\W_]+", flags=re.UNICODE)
 
@@ -38,13 +40,17 @@ _METRIC_ROWS: tuple[tuple[str, str, str], ...] = (
     ("clip_count", "Clipes", "neutral"),
     ("words_kept", "Palavras mantidas", "positive"),
     ("words_lost_count", "Palavras perdidas", "zero"),
+    ("lost_words", "Palavras perdidas (alias)", "zero"),
     ("word_recall_pct", "Recall de palavras (%)", "recall"),
     ("retakes_remaining_count", "Retakes restantes", "zero"),
     ("residual_silences_gt_600ms", "Silêncios residuais >600ms", "zero"),
     ("max_residual_silence_ms", "Maior silêncio residual (ms)", "silence"),
+    ("max_silence_ms", "Maior silêncio (ms) (alias)", "silence"),
     ("elapsed_sec", "Tempo de execução (s)", "neutral"),
     ("score_total", "Score total (0-100)", "score"),
     ("kdenlive_valid", "Kdenlive válido", "bool"),
+    ("reference_mode", "Modo de referência", "neutral"),
+    ("failure_reasons", "Motivos de falha", "neutral"),
     ("passed", "Golden PASS", "bool"),
 )
 
@@ -80,14 +86,18 @@ class DecupEngineMetrics(BaseModel):
     words_kept: int = 0
     words_lost_count: int = 0
     words_lost_samples: list[str] = Field(default_factory=list)
+    lost_words: int = 0
     word_recall_pct: float = 100.0
     retakes_remaining_count: int = 0
     residual_silences_gt_600ms: int = 0
     max_residual_silence_ms: int = 0
+    max_silence_ms: int = 0
     kdenlive_valid: bool = False
     kdenlive_path: str = ""
+    reference_mode: ReferenceMode = "golden_file"
     score_total: float = 0.0
     passed: bool = False
+    failure_reasons: list[str] = Field(default_factory=list)
     ok: bool = True
     error_code: str = ""
     warnings: list[str] = Field(default_factory=list)
@@ -104,7 +114,9 @@ class DecupComparisonReport(BaseModel):
     video_name: str = ""
     profile: DecupProfile = "balanced"
     golden_mode: GoldenMode = "auto_baseline"
+    reference_mode: ReferenceMode = "auto_baseline"
     golden: GoldenReferenceSpec | None = None
+    golden_reference_path: str = ""
     engines: dict[str, DecupEngineMetrics] = Field(default_factory=dict)
     winner: str = ""
     comparison: dict[str, Any] = Field(default_factory=dict)
@@ -574,6 +586,7 @@ def _build_metrics(
     kdenlive_path: str,
     ok: bool,
     error_code: str,
+    reference_mode: ReferenceMode = "golden_file",
 ) -> DecupEngineMetrics:
     warnings: list[str] = []
     expected = normalize_words(golden.expected_words)
@@ -664,6 +677,23 @@ def _build_metrics(
         )
     )
     max_lost = _max_words_lost_for_profile(golden, profile)
+    failure_reasons: list[str] = []
+    if not ok:
+        failure_reasons.append(f"engine_error={error_code or 'failed'}")
+    if not kdenlive_valid:
+        failure_reasons.append("kdenlive_invalid")
+    if edited <= 0.0:
+        failure_reasons.append("edited_duration_invalid")
+    if words_lost > max_lost:
+        failure_reasons.append(f"lost_words={words_lost}")
+    if retakes > 0:
+        failure_reasons.append(f"retakes_remaining={retakes}")
+    if residual_count > 0:
+        failure_reasons.append(
+            f"residual_silences_gt_600ms={residual_count}"
+        )
+    if max_residual_ms > int(golden.max_residual_silence_ms):
+        failure_reasons.append(f"max_silence_ms={max_residual_ms}")
     passed = bool(
         ok
         and kdenlive_valid
@@ -676,6 +706,8 @@ def _build_metrics(
     if not ok:
         passed = False
         score = 0.0
+    if passed:
+        failure_reasons = []
     return DecupEngineMetrics(
         engine=engine,
         profile=profile,
@@ -688,14 +720,18 @@ def _build_metrics(
         words_kept=max(0, final_words_kept),
         words_lost_count=words_lost,
         words_lost_samples=lost_samples[:20],
+        lost_words=words_lost,
         word_recall_pct=recall,
         retakes_remaining_count=retakes,
         residual_silences_gt_600ms=residual_count,
         max_residual_silence_ms=max_residual_ms,
+        max_silence_ms=max_residual_ms,
         kdenlive_valid=bool(kdenlive_valid) if ok else False,
         kdenlive_path=str(kdenlive_path or ""),
+        reference_mode=reference_mode,
         score_total=score,
         passed=passed,
+        failure_reasons=failure_reasons,
         ok=bool(ok),
         error_code=str(error_code or ""),
         warnings=warnings,
@@ -777,6 +813,7 @@ def evaluate_decup_against_golden(
     ok: bool = True,
     error_code: str = "",
     engine_result: Mapping[str, Any] | None = None,
+    reference_mode: ReferenceMode = "golden_file",
 ) -> DecupEngineMetrics:
     """Evaluate one engine transcript/envelope against ``GoldenReferenceSpec``."""
     engine_data: dict[str, Any] = dict(engine_result or {})
@@ -916,6 +953,7 @@ def evaluate_decup_against_golden(
         kdenlive_path=kdenlive_path_value,
         ok=ok_value,
         error_code=error_value,
+        reference_mode=reference_mode,
     )
 
 
@@ -1279,6 +1317,7 @@ def build_decup_comparison(
         envelope_values[engine] = _envelope_model(envelope_raw)
     golden_path_value = golden_json if golden_json is not None else resolved_golden
     golden_model = golden_from_value(golden_path_value) if golden_path_value is not None else None
+    explicit_reference = golden_path_value is not None
     if golden_model is None:
         golden_model = derive_baseline_golden(
             [
@@ -1289,10 +1328,12 @@ def build_decup_comparison(
             envelope=envelope_values.get("vf_cut") or envelope_values.get("vf_decup"),
         )
         resolved_mode: GoldenMode = "auto_baseline"
+        reference_mode: ReferenceMode = "auto_baseline"
     else:
         resolved_mode = "explicit_golden"
         if golden_mode in ("explicit_golden", "auto_baseline"):
             resolved_mode = golden_mode  # type: ignore[assignment]
+        reference_mode = "golden_file" if explicit_reference else "auto_baseline"
     resolved_duration = source_duration_sec
     if resolved_duration is None or resolved_duration <= 0.0:
         candidates = [
@@ -1322,7 +1363,9 @@ def build_decup_comparison(
                 engine=engine,  # type: ignore[arg-type]
                 profile=profile,
                 kdenlive_valid=False,
+                reference_mode=reference_mode,
                 passed=False,
+                failure_reasons=["engine_missing"],
                 ok=False,
                 error_code="engine_missing",
                 score_total=0.0,
@@ -1341,6 +1384,7 @@ def build_decup_comparison(
             engine=engine,  # type: ignore[arg-type]
             source_duration_sec=resolved_duration,
             engine_result=raw,
+            reference_mode=reference_mode,
         )
         metrics[engine] = metric
         warnings.extend(f"{engine}:{item}" for item in metric.warnings)
@@ -1361,12 +1405,21 @@ def build_decup_comparison(
         ).strip()
         if note:
             execution_notes[engine] = note
+    golden_reference_path = ""
+    if output_root is not None:
+        persisted = write_json_atomic(
+            output_root / "golden_reference.json",
+            golden_model,
+        )
+        golden_reference_path = str(persisted.resolve())
     report = DecupComparisonReport(
         schema_version=1,
         video_name=resolved_video,
         profile=profile,
         golden_mode=resolved_mode,
+        reference_mode=reference_mode,
         golden=golden_model,
+        golden_reference_path=golden_reference_path,
         engines=metrics,
         winner=winner,
         comparison=_comparison_table(metrics),
@@ -1521,6 +1574,8 @@ def _criterion_status(
 def _format_metric_value(value: Any) -> str:
     if isinstance(value, bool):
         return "PASS" if value else "FAIL"
+    if isinstance(value, list):
+        return ", ".join(str(item) for item in value) if value else "—"
     if isinstance(value, int):
         return str(value)
     if isinstance(value, float):
@@ -1890,6 +1945,7 @@ __all__ = [
     "DecupEngineMetrics",
     "GoldenMode",
     "GoldenReferenceSpec",
+    "ReferenceMode",
     "build_decup_comparison",
     "derive_baseline_golden",
     "evaluate_decup_against_golden",

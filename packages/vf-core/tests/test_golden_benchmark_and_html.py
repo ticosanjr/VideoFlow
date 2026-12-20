@@ -496,3 +496,96 @@ def test_golden_from_json_and_models_are_strict(tmp_path: Path) -> None:
     assert report.golden_reference == loaded
     assert report.vf_cut == metrics
     assert report.winner_suggested == "vf_cut"
+
+
+def test_failure_reasons_and_alias_metrics_for_silence_and_lost_words() -> None:
+    transcript = _transcript(["Olá", "mundo"], edited_duration=4.0)
+    golden = GoldenReferenceSpec(
+        video_name="video.mp4",
+        expected_words=["Olá", "mundo", "teste", "final"],
+        silence_threshold_db=-42.0,
+        max_residual_silence_ms=600,
+        max_words_lost_conservative=0,
+        max_words_lost_aggressive=2,
+    )
+    envelope = _envelope(
+        [-60.0] * 70 + [-20.0] * 20 + [-60.0] * 70 + [-20.0] * 20
+    )
+    metrics = evaluate_decup_against_golden(
+        transcript,
+        golden=golden,
+        envelope=envelope,
+        profile="conservative",
+        engine="vf_cut",
+        kdenlive_valid=True,
+        reference_mode="auto_baseline",
+    )
+    assert metrics.passed is False
+    assert metrics.lost_words == 2
+    assert metrics.words_lost_count == 2
+    assert metrics.residual_silences_gt_600ms == 2
+    assert metrics.max_silence_ms == 700
+    assert metrics.max_residual_silence_ms == 700
+    assert metrics.reference_mode == "auto_baseline"
+    assert metrics.failure_reasons == [
+        "lost_words=2",
+        "residual_silences_gt_600ms=2",
+        "max_silence_ms=700",
+    ]
+
+    passing = evaluate_decup_against_golden(
+        _transcript(["Olá", "mundo", "teste", "final"], edited_duration=4.0),
+        golden=golden,
+        envelope=_envelope([-20.0] * 100),
+        profile="conservative",
+        engine="vf_cut",
+        kdenlive_valid=True,
+    )
+    assert passing.passed is True
+    assert passing.failure_reasons == []
+    assert passing.lost_words == 0
+    assert passing.max_silence_ms == 0
+
+
+def test_auto_baseline_and_golden_file_persist_reference_json(tmp_path: Path) -> None:
+    auto_dir = tmp_path / "auto_out"
+    auto_report = build_decup_comparison(
+        engines=_winner_engines(),
+        profile="balanced",
+        video_name="video.mp4",
+        source_duration_sec=10.0,
+        output_dir=auto_dir,
+    )
+    auto_golden_path = auto_dir / "golden_reference.json"
+    assert auto_report.golden_mode == "auto_baseline"
+    assert auto_report.reference_mode == "auto_baseline"
+    assert auto_report.golden_reference_path == str(auto_golden_path.resolve())
+    assert auto_golden_path.is_file()
+    persisted_auto = golden_from_value(auto_golden_path)
+    assert persisted_auto == auto_report.golden
+    assert all(
+        metric.reference_mode == "auto_baseline"
+        for metric in auto_report.engines.values()
+    )
+
+    golden_file = tmp_path / "input_golden.json"
+    golden_file.write_text(
+        json.dumps(_golden().model_dump(mode="json"), ensure_ascii=False),
+        encoding="utf-8",
+    )
+    explicit_dir = tmp_path / "explicit_out"
+    explicit_report = build_decup_comparison(
+        engines=_winner_engines(),
+        golden_json=golden_file,
+        profile="conservative",
+        output_dir=explicit_dir,
+    )
+    explicit_golden_path = explicit_dir / "golden_reference.json"
+    assert explicit_report.golden_mode == "explicit_golden"
+    assert explicit_report.reference_mode == "golden_file"
+    assert explicit_golden_path.is_file()
+    assert golden_from_value(explicit_golden_path) == _golden()
+    assert all(
+        metric.reference_mode == "golden_file"
+        for metric in explicit_report.engines.values()
+    )

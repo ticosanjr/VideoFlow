@@ -2061,6 +2061,113 @@ def _sanitize_visual_query(query: str, *, context_text: str = "") -> tuple[str, 
     return scene, True
 
 
+def _explicit_vault_asset_ids(
+    asset_ids: Sequence[int | str] | int | str | None,
+    vault_asset_ids: Sequence[int | str] | int | str | None,
+) -> list[int]:
+    raw = asset_ids if asset_ids is not None else vault_asset_ids
+    if raw is None:
+        return []
+    values: Sequence[object]
+    if isinstance(raw, (int, str)) and not isinstance(raw, bool):
+        values = [raw]
+    else:
+        values = list(raw)
+    ids: list[int] = []
+    for value in values:
+        if isinstance(value, bool):
+            continue
+        if isinstance(value, int):
+            candidate = value
+        else:
+            text = str(value).strip()
+            if text.startswith("vault-"):
+                text = text[len("vault-") :]
+            match = re.match(r"^\s*(\d+)", text)
+            if match is None:
+                continue
+            candidate = int(match.group(1))
+        if candidate > 0 and candidate not in ids:
+            ids.append(candidate)
+    return ids
+
+
+def _search_broll_explicit_vault_ids(
+    requested_ids: Sequence[int],
+    *,
+    query: str,
+    output: Path,
+    kind: SearchKind,
+    limit: int,
+    source_mode: str,
+    persist_catalog: bool,
+    recent_used_ids: Sequence[int | str] | int | str | None,
+    cooldown_window: int,
+    vault_data_dir: str | Path | None,
+    vault_runner: object | None,
+    vault_adapter_instance: object | None,
+) -> tuple[list[BrollCandidate], list[str]]:
+    warnings: list[str] = []
+    vault_unavailable_code = ""
+    try:
+        candidates = _vault_search_candidates(
+            query,
+            kind,
+            "any",
+            max(max(1, int(limit)), len(requested_ids)),
+            min_score=0.0,
+            required_tags=(),
+            prefer_tags=(),
+            asset_ids=list(requested_ids),
+            exclude_candidate_ids=(),
+            recent_used_ids=recent_used_ids,
+            cooldown_window=cooldown_window,
+            vault_data_dir=vault_data_dir,
+            vault_runner=vault_runner,
+            vault_adapter_instance=vault_adapter_instance,
+        )
+    except vault_adapter.VaultAdapterError as exc:
+        if exc.code in {"invalid_enum_tag", "vault_invalid_request"}:
+            raise ValueError(str(exc)) from exc
+        candidates = []
+        vault_unavailable_code = str(exc.code or "vault_unavailable")
+    candidates = [
+        candidate
+        for candidate in candidates
+        if candidate.local_path
+        and Path(candidate.local_path).expanduser().is_file()
+    ]
+    found_ids = {
+        int(candidate.asset_id)
+        for candidate in candidates
+        if int(candidate.asset_id) > 0
+    }
+    missing_ids = [
+        asset_id
+        for asset_id in requested_ids
+        if asset_id not in found_ids
+    ]
+    for asset_id in missing_ids:
+        warning = f"vault_asset_id_not_found:{asset_id}"
+        if warning not in warnings:
+            warnings.append(warning)
+    if missing_ids and source_mode == "vault_only":
+        raise ValueError(f"vault_asset_id_not_found:{missing_ids[0]}")
+    if vault_unavailable_code:
+        warnings.append(
+            f"vault_unavailable: {vault_unavailable_code}"
+        )
+    requested_set = set(requested_ids)
+    results = [
+        candidate
+        for candidate in candidates
+        if int(candidate.asset_id) in requested_set
+    ][: max(1, int(limit))]
+    if persist_catalog and results:
+        _persist_catalog(output, results)
+    return results, warnings
+
+
 def search_broll(
     query: str,
     output_dir: Path,
@@ -2105,9 +2212,14 @@ def search_broll(
     load_workspace_env()
     if allow_external_fallback is None:
         allow_external_fallback = source_mode == "vault_first"
+    requested_asset_ids = _explicit_vault_asset_ids(
+        asset_ids, vault_asset_ids
+    )
     query = query.strip()
-    if not query:
+    if not query and not requested_asset_ids:
         raise ValueError("missing_broll_query")
+    if not query:
+        query = "broll"
     query, _generic_expanded = _sanitize_visual_query(query, context_text=context_text)
     if kind not in {"any", "video", "image"}:
         raise ValueError("invalid_kind")
@@ -2139,6 +2251,21 @@ def search_broll(
         asset_ids = vault_asset_ids
     if recent_used_ids is None:
         recent_used_ids = vault_recent_used_ids
+    if requested_asset_ids:
+        return _search_broll_explicit_vault_ids(
+            requested_asset_ids,
+            query=query,
+            output=output,
+            kind=kind,
+            limit=limit,
+            source_mode=source_mode,
+            persist_catalog=persist_catalog,
+            recent_used_ids=recent_used_ids,
+            cooldown_window=cooldown_window,
+            vault_data_dir=vault_data_dir,
+            vault_runner=vault_runner,
+            vault_adapter_instance=vault_adapter_instance,
+        )
     if source_mode in {"vault_first", "vault_only"}:
         vault_unavailable_code = ""
         try:

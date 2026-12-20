@@ -37,6 +37,7 @@ def _make_video(
     size: str = "1280x720",
     seconds: float = 2.0,
     audio: bool = True,
+    fps: str = "30",
 ) -> Path:
     ffmpeg = find_ffmpeg()
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -46,7 +47,7 @@ def _make_video(
         "-f",
         "lavfi",
         "-i",
-        f"testsrc2=size={size}:rate=30:duration={seconds}",
+        f"testsrc2=size={size}:rate={fps}:duration={seconds}",
     ]
     if audio:
         command += [
@@ -83,12 +84,18 @@ def _make_wav(path: Path, *, seconds: float = 2.0) -> Path:
     return path
 
 
-def _profile(width: int = 1280, height: int = 720) -> KdenliveProfile:
+def _profile(
+    width: int = 1280,
+    height: int = 720,
+    *,
+    fps_num: int = 30,
+    fps_den: int = 1,
+) -> KdenliveProfile:
     return KdenliveProfile(
         width=width,
         height=height,
-        fps_num=30,
-        fps_den=1,
+        fps_num=fps_num,
+        fps_den=fps_den,
     )
 
 
@@ -168,6 +175,75 @@ def test_multi_source_narrator_swap_and_auxiliary_tracks(tmp_path: Path) -> None
     # b_roll_source is sliced to its MediaInputSpec window without re-encoding.
     assert v3_clip.source_in_frame == 6
     assert v3_clip.duration_frames == 36
+
+
+@pytest.mark.parametrize(
+    ("source_fps", "expected_frames"),
+    [
+        ("30", 180),
+        ("24", 180),
+        ("30000/1001", 180),
+    ],
+)
+def test_multi_source_converts_auxiliary_fps_to_project_profile(
+    tmp_path: Path,
+    source_fps: str,
+    expected_frames: int,
+) -> None:
+    primary = _make_video(
+        tmp_path / "primary.mp4",
+        size="320x180",
+        seconds=3.0,
+        audio=True,
+        fps="30",
+    )
+    auxiliary = _make_video(
+        tmp_path / "auxiliary.mp4",
+        size="320x180",
+        seconds=3.0,
+        audio=False,
+        fps=source_fps,
+    )
+    inputs = [
+        MediaInputSpec(path=str(primary), role="a_roll", label="host"),
+        MediaInputSpec(path=str(auxiliary), role="b_roll_source", label="aux"),
+    ]
+    timeline = build_multi_source_timeline(
+        inputs,
+        _profile(1280, 720, fps_num=60, fps_den=1),
+    )
+    assets = {asset.asset_id: asset for asset in timeline.assets}
+    assert assets["aux"].duration_frames == expected_frames
+    aux_clips = [
+        clip
+        for track in timeline.tracks
+        for clip in track.clips
+        if clip.asset_id == "aux"
+    ]
+    assert aux_clips
+    for clip in aux_clips:
+        assert (
+            clip.source_in_frame + clip.duration_frames
+            <= assets["aux"].duration_frames
+        )
+    base_path = tmp_path / "base_timeline.json"
+    write_json_atomic(base_path, timeline)
+    job_path = tmp_path / "job_state.json"
+    write_json_atomic(
+        job_path,
+        JobState(
+            job_id="fps-conversion-job",
+            project_dir=str(tmp_path),
+            source_video=str(primary.resolve()),
+            base_timeline_path=str(base_path.resolve()),
+            inputs=inputs,
+            completed_stages=["cut"],
+        ),
+    )
+    output = tmp_path / "multi_60fps.kdenlive"
+    compile_envelope_kdenlive(job_path, output)
+    report = validate_kdenlive_file(output)
+    assert report["ok"] is True
 
 
 def test_multi_source_missing_primary_audio_fails_closed(tmp_path: Path) -> None:

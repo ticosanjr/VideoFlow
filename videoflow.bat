@@ -4,6 +4,8 @@ chcp 65001 >nul
 cd /d "%~dp0"
 set "PYTHONUTF8=1"
 set "PYTHONIOENCODING=utf-8"
+if not defined HF_HUB_DISABLE_SYMLINKS_WARNING set "HF_HUB_DISABLE_SYMLINKS_WARNING=1"
+if not defined UV_LINK_MODE set "UV_LINK_MODE=copy"
 set "UV_HTTP_TIMEOUT=120"
 set "PIP_DISABLE_PIP_VERSION_CHECK=1"
 set "PIP_NO_INPUT=1"
@@ -34,7 +36,7 @@ goto :usage_error
 :menu
 set "INTERACTIVE=1"
 set "CMD="
-echo ==== VideoFlow 1.0.1 - videoflow.bat ====
+echo ==== VideoFlow 1.0.2 - videoflow.bat ====
 echo Pasta: %ROOT%
 echo [1] Instalar completo (extras + Playwright Chromium + TesteRapido)
 echo [2] Instalar leve (--lite, sem extras CUDA/SigLIP pesados)
@@ -87,7 +89,7 @@ goto :install_collect
 
 :install_common
 echo ============================================
-echo  VideoFlow 1.0.1 - instalacao unificada
+echo  VideoFlow 1.0.2 - instalacao unificada
 echo ============================================
 where uv >nul 2>nul
 if errorlevel 1 goto :install_install_uv
@@ -274,6 +276,7 @@ set "RC=1"
 goto :finish
 
 :mode_test_showcase
+rem Flags oficiais do showcase: --synthetic --auto-approve-clean --decup-cache-dir <dir> --keep-out --cut-job-state <path> --decup-job-state <path>
 set "SHOWCASE_ARGS="
 :showcase_collect
 if "%~1"=="" goto :showcase_run
@@ -288,8 +291,10 @@ if "%RC%"=="0" (
   echo Showcase concluido em "%ROOT%\TesteRapido\showcase_out":
   echo   "%ROOT%\TesteRapido\showcase_out\vf_cut\*_vf_cut_final.kdenlive"
   echo   "%ROOT%\TesteRapido\showcase_out\vf_decup\*_vf_decup_final.kdenlive"
+  echo   "%ROOT%\TesteRapido\showcase_out\kdenlive\*.kdenlive"
   echo   "%ROOT%\TesteRapido\showcase_out\decup_comparison.html"
   echo   "%ROOT%\TesteRapido\showcase_out\dashboard.html"
+  echo   Flags: --auto-approve-clean --decup-cache-dir --keep-out --cut-job-state --decup-job-state
 )
 goto :finish
 

@@ -4,6 +4,8 @@ chcp 65001 >nul
 cd /d "%~dp0"
 set "PYTHONUTF8=1"
 set "PYTHONIOENCODING=utf-8"
+if not defined HF_HUB_DISABLE_SYMLINKS_WARNING set "HF_HUB_DISABLE_SYMLINKS_WARNING=1"
+if not defined UV_LINK_MODE set "UV_LINK_MODE=copy"
 rem Wrapper 1-clique: delega para videoflow.bat install.
 rem Fluxo completo: where uv / astral.sh/uv/install.ps1; where ffmpeg / where ffprobe / winget install Gyan.FFmpeg;
 rem taskkill /F /IM vf-cut-mcp.exe (e demais *-mcp.exe); scripts\free_port.py porta 64011;

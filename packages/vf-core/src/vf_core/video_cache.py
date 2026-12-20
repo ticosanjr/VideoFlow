@@ -230,6 +230,30 @@ def audio_cache_path(video_path: Path, cache_key: str) -> Path:
     return resolve_video_cache_dir(video_path) / "audio_cache" / f"{safe_key}.wav"
 
 
+def link_or_copy_file(source: Path, destination: Path) -> Path:
+    """Materialize ``destination`` as a hardlink to ``source`` when possible."""
+    src = Path(source)
+    dest = Path(destination)
+    if not src.is_file():
+        raise FileNotFoundError(f"cache_source_missing: {src}")
+    if dest.exists():
+        try:
+            if os.path.samefile(src, dest):
+                return dest
+        except OSError:
+            pass
+        dest.unlink()
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.link(src, dest)
+    except OSError:
+        shutil.copy2(src, dest)
+    return dest
+
+
+materialize_cached_file = link_or_copy_file
+
+
 def _media_pool_root() -> Path:
     env_value = os.environ.get("VF_STUDIO_MEDIA_POOL_DIR", "").strip()
     if env_value:

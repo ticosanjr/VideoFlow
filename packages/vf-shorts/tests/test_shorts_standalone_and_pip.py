@@ -362,3 +362,155 @@ def test_broll_with_face_pip_uses_v2_broll_and_v3_face_fallback(
     assert report["ok"] is True
     assert report["video_tracks"] >= 3
     assert not list(Path(result.output_dir).rglob("*.mp4"))
+
+
+def _long_hook_job(tmp_path: Path, *, seconds: float = 42.0) -> tuple[Path, EditedTranscript]:
+    from vf_core.contracts import write_json_atomic as _write
+
+    video = _make_video(
+        tmp_path / "long_hook.mp4",
+        size="640x360",
+        seconds=seconds,
+        color="navy",
+    )
+    texts = (
+        "cidade à noite com 3 carros",
+        "linha calma do roteiro aqui",
+        "Atenção: segredo importante!",
+        "o projeto segue em linha reta",
+        "mais 42 resultados finais agora",
+        "fechamento com detalhe técnico",
+        "resumo prático do processo",
+        "comparação final entre versões",
+        "conclusão direta do teste",
+    )
+    sentences = [
+        _sentence(index, index * 5.0, min(seconds, index * 5.0 + 4.0), texts[index % len(texts)])
+        for index in range(int(seconds // 5.0) + 1)
+        if index * 5.0 < seconds
+    ]
+    transcript = EditedTranscript(
+        source_video=str(video.resolve()),
+        width=640,
+        height=360,
+        fps_num=30,
+        fps_den=1,
+        edited_duration_sec=seconds,
+        sentences=sentences,
+    )
+    transcript_path = tmp_path / "long_hook_transcript.json"
+    _write(transcript_path, transcript)
+    base_path = tmp_path / "long_hook_base.json"
+    _write(base_path, base_timeline_from_video(video))
+    job_path = tmp_path / "long_hook_job.json"
+    _write(
+        job_path,
+        JobState(
+            job_id="long_hook_job",
+            project_dir=str(tmp_path.resolve()),
+            source_video=str(video.resolve()),
+            base_video=str(video.resolve()),
+            base_timeline_path=str(base_path.resolve()),
+            edited_transcript_path=str(transcript_path.resolve()),
+            completed_stages=["cut"],
+            layout_version=2,
+            aspect_preset="landscape_16_9",
+        ),
+    )
+    return job_path, transcript
+
+
+def test_from_long_job_auto_hook_and_portrait_captions_validate_final(
+    tmp_path: Path,
+) -> None:
+    from vf_core.validator import validate_final_project
+
+    from vf_shorts.hook_selector import suggest_short_hooks
+
+    job_path, transcript = _long_hook_job(tmp_path, seconds=42.0)
+    expected_hooks = suggest_short_hooks(
+        transcript,
+        max_hooks=1,
+        min_duration_sec=20.0,
+        max_duration_sec=45.0,
+    )
+    assert expected_hooks
+    result = create_short_project(
+        output_dir=tmp_path / "out",
+        job_state_path=job_path,
+        layout="full_face",
+        track_face=False,
+        short_name="short_hook_auto",
+        source_mode="from_long_job",
+    )
+    assert result.start_sec == pytest.approx(expected_hooks[0].start_sec, abs=1e-6)
+    assert result.end_sec == pytest.approx(expected_hooks[0].end_sec, abs=1e-6)
+    assert 15.0 <= result.duration_sec <= 55.0
+    assert result.duration_sec > 15.0
+    ass_path = Path(result.subtitle_ass_path)
+    assert ass_path.is_file()
+    ass_text = ass_path.read_text(encoding="utf-8")
+    assert "PlayResX: 1080" in ass_text
+    assert "PlayResY: 1920" in ass_text
+    assert "opus_punch_grande_lower_third" in ass_text
+    assert "lower_third" in ass_text and "grande" in ass_text
+    assert ",60,160,480,1" in ass_text
+    assert "Dialogue:" in ass_text
+    short_kdenlive = Path(result.kdenlive_path)
+    assert short_kdenlive.with_name(f"{short_kdenlive.name}.ass").is_file()
+    short_job = read_json_model(Path(result.job_state_path), JobState)
+    assert "captions" in short_job.manifests
+    report = validate_final_project(
+        short_kdenlive,
+        Path(result.job_state_path),
+        output_dir=Path(result.output_dir),
+        require_zero_mp4=True,
+        write_reports=False,
+    )
+    assert report["ok"] is True, report
+    assert report["editorial_checks"]["short_letterbox_crop_detected"] is False
+    assert report["editorial_checks"]["short_double_crop_detected"] is False
+
+
+def test_from_long_job_short_fixture_auto_uses_available_duration(
+    tmp_path: Path,
+) -> None:
+    from vf_core.validator import validate_final_project
+
+    video = _make_video(tmp_path / "tiny_long.mp4", size="640x360", seconds=4.0)
+    transcript = _vertical_transcript(video, width=640, height=360, duration=4.0)
+    base = base_timeline_from_video(video)
+    base_path = tmp_path / "tiny_base.json"
+    write_json_atomic(base_path, base)
+    job_path = tmp_path / "tiny_job.json"
+    write_json_atomic(
+        job_path,
+        JobState(
+            job_id="tiny_job",
+            project_dir=str(tmp_path.resolve()),
+            source_video=str(video.resolve()),
+            base_video=str(video.resolve()),
+            base_timeline_path=str(base_path.resolve()),
+            edited_transcript_path=str(transcript.resolve()),
+            completed_stages=["cut"],
+            layout_version=2,
+        ),
+    )
+    result = create_short_project(
+        output_dir=tmp_path / "out_tiny",
+        job_state_path=job_path,
+        layout="full_face",
+        track_face=False,
+        short_name="short_tiny_auto",
+        source_mode="from_long_job",
+    )
+    assert result.start_sec == 0.0
+    assert result.end_sec == pytest.approx(4.0, abs=0.1)
+    assert result.duration_sec > 0.0
+    assert Path(result.subtitle_ass_path).is_file()
+    report = validate_final_project(
+        Path(result.kdenlive_path),
+        Path(result.job_state_path),
+        write_reports=False,
+    )
+    assert report["ok"] is True, report

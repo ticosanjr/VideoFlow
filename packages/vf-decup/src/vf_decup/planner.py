@@ -14,8 +14,10 @@ import numpy as np
 from . import reports, verify
 from .acoustic import (
     BIN_SAMPLES_48K,
+    clamp_stretched_word_bounds,
     estimate_noise_floor_db,
     snap_coarticulation_cut,
+    trim_dead_tail_bounds,
 )
 from .graph import (
     STOPWORDS,
@@ -51,6 +53,7 @@ from .models import (
 
 FRAME_THIRTY_MS_SAMPLES = 30 * (SAMPLE_RATE // 1000)
 COARTICULATION_FADE_MIN_MS = 10
+DEAD_TAIL_FADE_MS = 15
 HOTWORD_ECHO_STOPWORDS = STOPWORDS | frozenset({"nao", "sem", "nem", "nunca"})
 ANAPHORIC_PRONOUNS = frozenset(
     {"ele", "ela", "eles", "elas", "isso", "isto", "esse", "essa", "este", "esta"}
@@ -647,6 +650,7 @@ def _build_spans(
     spacing: Any,
     rms: np.ndarray,
     media_samples: int,
+    dead_tail_word_ids: set[int] | None = None,
 ) -> list[_Span]:
     kept_indices = [
         index for index, unit in enumerate(units) if not unit.dropped
@@ -873,6 +877,31 @@ def _build_spans(
             forced_cut_out=forced_out,
         )
     )
+    for span in spans:
+        _unused_start, trimmed_end, fade_samples = trim_dead_tail_bounds(
+            span.start_sample,
+            span.end_sample,
+            rms,
+            media_samples=media_samples,
+        )
+        if trimmed_end < span.end_sample:
+            span.end_sample = trimmed_end
+            span.last_word_end_sample = min(
+                span.last_word_end_sample, trimmed_end
+            )
+            span.fade_out_samples = max(
+                span.fade_out_samples, fade_samples
+            )
+        if dead_tail_word_ids and span.unit_indices:
+            last_unit = units[span.unit_indices[-1]]
+            if (
+                isinstance(last_unit, WordNode)
+                and last_unit.word_id in dead_tail_word_ids
+            ):
+                span.fade_out_samples = max(
+                    span.fade_out_samples,
+                    _ms_to_samples(DEAD_TAIL_FADE_MS),
+                )
     return spans
 
 
@@ -1721,6 +1750,23 @@ def _build_once(
     for word in word_nodes:
         word.dropped = False
         word.drop_reason = None
+    media_samples = graph.duration_samples or media.duration_samples
+    dead_tail_word_ids = {
+        word.word_id
+        for word in graph.words
+        if trim_dead_tail_bounds(
+            word.acoustic_start_sample,
+            word.acoustic_end_sample,
+            rms,
+            media_samples=media_samples,
+        )[2]
+        > 0
+    }
+    word_nodes = clamp_stretched_word_bounds(
+        word_nodes,
+        rms,
+        media_samples=media_samples,
+    )
     exclusive_hallucination_clip_ids = (
         _exclusively_hallucination_clip_ids(graph, word_nodes)
         if auto_drop_hallucinations
@@ -1738,7 +1784,6 @@ def _build_once(
         set(state.manual_drop_word_ids) - exclusive_word_ids
     )
     clip_by_id = {clip.clip_id: clip for clip in graph.clips}
-    media_samples = graph.duration_samples or media.duration_samples
     non_speech_units = [
         _NonSpeechUnit(
             clip_id=clip.clip_id,
@@ -1826,6 +1871,7 @@ def _build_once(
         spacing=spacing,
         rms=rms,
         media_samples=media_samples,
+        dead_tail_word_ids=dead_tail_word_ids,
     )
     segments, stats = _quantize_spans(
         spans,
@@ -2054,6 +2100,43 @@ def _apply_auto_actions(
             applied_actions = applied_actions[: len(applied_actions) - len(pass_actions)]
             break
         plan, updated_graph = next_plan, next_graph
+    media_samples = graph.duration_samples or media.duration_samples
+    clamped_word_ids = sorted(
+        original.word_id
+        for original, current in zip(
+            graph.words, updated_graph.words, strict=False
+        )
+        if current.acoustic_end_sample < original.acoustic_end_sample
+    )
+    if clamped_word_ids:
+        applied_actions.insert(
+            0,
+            {
+                "pass": 0,
+                "action": "clamp_stretched_word_bounds",
+                "word_ids": clamped_word_ids,
+            },
+        )
+    dead_tail_word_ids = sorted(
+        word.word_id
+        for word in graph.words
+        if trim_dead_tail_bounds(
+            word.acoustic_start_sample,
+            word.acoustic_end_sample,
+            rms,
+            media_samples=media_samples,
+        )[2]
+        > 0
+    )
+    if dead_tail_word_ids:
+        applied_actions.insert(
+            0,
+            {
+                "pass": 0,
+                "action": "trim_dead_tail_bounds",
+                "word_ids": dead_tail_word_ids,
+            },
+        )
     plan = plan.model_copy(update={"auto_applied_actions": applied_actions})
     return plan, updated_graph
 
