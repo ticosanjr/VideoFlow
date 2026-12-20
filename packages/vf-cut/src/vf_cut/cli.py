@@ -21,6 +21,7 @@ from vf_core.contracts import (
 )
 from vf_core.decup_protocol import (
     DECUP_PROFILE_PRESETS,
+    DecupHealth,
     DecupRequest,
     DecupResult,
 )
@@ -226,29 +227,121 @@ def _kdenlive_valid(path: str) -> int:
     return 1 if payload.get("ok") is True else 0
 
 
+def _source_duration_sec(
+    plan_payload: Mapping[str, object],
+    work: Path | None,
+) -> float:
+    for key in ("source_duration_sec", "source_duration"):
+        value = plan_payload.get(key)
+        if (
+            isinstance(value, (int, float))
+            and not isinstance(value, bool)
+            and float(value) > 0.0
+        ):
+            return float(value)
+    if work is None:
+        return 0.0
+    media_path = work / "media.json"
+    if not media_path.is_file():
+        return 0.0
+    try:
+        media = json.loads(media_path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return 0.0
+    if not isinstance(media, Mapping):
+        return 0.0
+    for key in ("duration_sec", "source_duration_sec"):
+        value = media.get(key)
+        if (
+            isinstance(value, (int, float))
+            and not isinstance(value, bool)
+            and float(value) > 0.0
+        ):
+            return float(value)
+    return 0.0
+
+
+def _cut_count(plan_payload: Mapping[str, object]) -> int:
+    direct = plan_payload.get("cut_count")
+    if (
+        isinstance(direct, (int, float))
+        and not isinstance(direct, bool)
+        and int(direct) >= 0
+    ):
+        return int(direct)
+    removed = plan_payload.get("removed_segments")
+    if isinstance(removed, list):
+        return len(removed)
+    segments = plan_payload.get("segments")
+    if isinstance(segments, list):
+        return max(0, len(segments) - 1)
+    return 0
+
+
 def _build_protocol_metrics(
     plan_payload: Mapping[str, object],
     edited_transcript_path: str,
     kdenlive_path: str,
     elapsed_sec: float,
+    *,
+    work: Path | None = None,
 ) -> dict[str, float | int]:
     kept_words = 0
+    transcript_edited_sec = 0.0
+    transcript_source_end_sec = 0.0
     if edited_transcript_path:
         try:
             text = Path(edited_transcript_path).read_text(encoding="utf-8-sig")
             transcript = EditedTranscript.model_validate_json(text)
             kept_words = sum(len(sentence.words) for sentence in transcript.sentences)
+            transcript_edited_sec = max(0.0, float(transcript.edited_duration_sec))
+            transcript_source_end_sec = max(
+                (float(sentence.source_end_sec) for sentence in transcript.sentences),
+                default=0.0,
+            )
         except (OSError, ValidationError, ValueError):
             kept_words = 0
+    edited_sec = _as_float(plan_payload.get("edited_duration_sec"))
+    if edited_sec <= 0.0:
+        edited_sec = transcript_edited_sec
+    source_sec = _source_duration_sec(plan_payload, work)
+    if source_sec <= 0.0:
+        source_sec = max(transcript_source_end_sec, edited_sec)
+    if source_sec <= 0.0:
+        source_sec = edited_sec
+    removed_sec = max(0.0, source_sec - edited_sec)
+    raw_ratio = plan_payload.get("speech_ratio")
+    if (
+        isinstance(raw_ratio, (int, float))
+        and not isinstance(raw_ratio, bool)
+    ):
+        speech_ratio = max(0.0, min(1.0, float(raw_ratio)))
+    elif source_sec > 0.0:
+        speech_ratio = max(0.0, min(1.0, edited_sec / source_sec))
+    else:
+        speech_ratio = 0.0
     return {
-        "edited_duration_sec": round(
-            _as_float(plan_payload.get("edited_duration_sec")), 6
-        ),
+        "source_duration_sec": round(source_sec, 6),
+        "edited_duration_sec": round(edited_sec, 6),
+        "removed_sec": round(removed_sec, 6),
+        "cut_count": _cut_count(plan_payload),
+        "speech_ratio": round(speech_ratio, 6),
         "segment_count": _as_int(plan_payload.get("segment_count")),
         "kept_word_count": kept_words,
         "kdenlive_valid": _kdenlive_valid(kdenlive_path),
         "elapsed_sec": round(elapsed_sec, 3),
     }
+
+
+def _health_payload(payload: Mapping[str, object]) -> dict[str, Any]:
+    health = DecupHealth(
+        ok=payload.get("ok") is True,
+        engine=_ENGINE,
+        version=str(payload.get("package_version") or __version__),
+        protocol_version=str(payload.get("protocol_version") or "1.0"),
+        details=dict(payload),
+    )
+    return health.model_dump(mode="json")
 
 
 def _export_error_code(export: Mapping[str, object]) -> str:
@@ -317,6 +410,7 @@ def _run_protocol(request: DecupRequest) -> DecupResult:
             paths["edited_transcript_path"],
             "",
             time.perf_counter() - started,
+            work=work,
         )
         return DecupResult(
             ok=True,
@@ -341,6 +435,7 @@ def _run_protocol(request: DecupRequest) -> DecupResult:
         paths["edited_transcript_path"],
         paths["kdenlive_path"],
         time.perf_counter() - started,
+        work=work,
     )
     if export.get("ok") is not True:
         return DecupResult(
@@ -562,9 +657,11 @@ def main(argv: list[str] | None = None) -> int:
         return exit_code
     try:
         if args.command == "health":
-            payload = _health_impl(
-                args.work_dir,
-                probe_aligner=args.probe_aligner,
+            payload = _health_payload(
+                _health_impl(
+                    args.work_dir,
+                    probe_aligner=args.probe_aligner,
+                )
             )
         elif args.command == "transcript":
             payload = _transcript_impl(

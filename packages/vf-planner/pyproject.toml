@@ -36,6 +36,13 @@ packages = ["src/vf_planner"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"
+markers = [
+    "smoke: fast critical-path smoke tier",
+    "core: main functional core tier (non-extended/non-integration)",
+    "extended: historical regression and WebUI extended tier",
+    "integration: tests that require melt or long media jobs",
+    "ui: WebUI/UI tests",
+]
 
 [tool.ruff]
 line-length = 100

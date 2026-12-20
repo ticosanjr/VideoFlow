@@ -8,8 +8,10 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from .cli_bridge import WorkerBridgeError, run_worker_json
+from .cli_bridge import WorkerBridgeError, build_worker_command, run_worker_json
 from .contracts import AspectPreset, DecupEngine, DecupProfile
+
+_ORIGINAL_RUN_WORKER_JSON = run_worker_json
 
 DecupTarget = Literal["kdenlive", "preview", "final"]
 DecupStatus = Literal["completed", "needs_review", "failed"]
@@ -32,6 +34,12 @@ DECUP_PROFILE_PRESETS: dict[DecupProfile, dict[str, str]] = {
 _ENGINE_ENTRYPOINTS: dict[DecupEngine, tuple[str, str]] = {
     "vf_cut": ("vf-cut", "vf-cut"),
     "vf_decup": ("vf-decup", "vf-decup"),
+}
+
+
+_ENGINE_MODULES: dict[DecupEngine, str] = {
+    "vf_cut": "vf_cut.cli",
+    "vf_decup": "vf_decup.cli",
 }
 
 
@@ -104,6 +112,47 @@ def _resolve_video_path(video_path: str, workspace_root: Path) -> Path:
     return workspace_root / path
 
 
+def _artifact_exists(raw_path: str, workspace_root: Path) -> bool:
+    value = str(raw_path or "").strip()
+    if not value:
+        return False
+    path = Path(value).expanduser()
+    if not path.is_absolute():
+        path = workspace_root / path
+    return path.is_file()
+
+
+def _invalid_artifacts_result(
+    result: DecupResult,
+    workspace_root: Path,
+) -> DecupResult | None:
+    if not result.ok:
+        return None
+    required_paths = (
+        result.job_state_path,
+        result.base_timeline_path,
+        result.edited_transcript_path,
+        result.audio_envelope_path,
+        result.kdenlive_path,
+    )
+    raw_optional = (result.aligned_words_path,)
+    if any(
+        not _artifact_exists(raw_path, workspace_root)
+        for raw_path in required_paths
+    ) or any(
+        raw_path and not _artifact_exists(raw_path, workspace_root)
+        for raw_path in raw_optional
+    ):
+        return result.model_copy(
+            update={
+                "ok": False,
+                "status": "failed",
+                "error_code": "decup_artifact_missing",
+            }
+        )
+    return None
+
+
 def dispatch_decup_cli(
     request: DecupRequest,
     *,
@@ -111,6 +160,9 @@ def dispatch_decup_cli(
 ) -> DecupResult:
     """Invoke the requested engine worker via CLI and parse its DecupResult."""
     workspace = Path(workspace_root).expanduser().resolve()
+    video_path = _resolve_video_path(request.video_path, workspace)
+    if not video_path.is_file():
+        return _failed_result(request.engine, "file_not_found")
     project_name, binary_name = _ENGINE_ENTRYPOINTS[request.engine]
     project_dir = workspace / "packages" / project_name
 
@@ -120,27 +172,43 @@ def dispatch_decup_cli(
             request.model_dump_json(indent=2) + "\n",
             encoding="utf-8",
         )
-        command = [
-            "uv",
-            "run",
-            "--project",
-            str(project_dir),
+        worker_args = ["protocol-run", "--request-json", str(request_path)]
+        fast_command = build_worker_command(
+            project_dir,
             binary_name,
-            "protocol-run",
-            "--request-json",
-            str(request_path),
-        ]
+            _ENGINE_MODULES[request.engine],
+            worker_args,
+        )
+        if run_worker_json is _ORIGINAL_RUN_WORKER_JSON:
+            command = fast_command
+        else:
+            command = [
+                "uv",
+                "run",
+                "--project",
+                str(project_dir),
+                binary_name,
+                *worker_args,
+            ]
         try:
             payload = run_worker_json(command, cwd=workspace)
         except WorkerBridgeError as exc:
-            video_path = _resolve_video_path(request.video_path, workspace)
-            error_code = "file_not_found" if not video_path.is_file() else exc.code
+            error_code = (
+                "file_not_found"
+                if not video_path.is_file()
+                else exc.code
+            )
             return _failed_result(request.engine, error_code)
 
     try:
-        return DecupResult.model_validate(payload)
+        result = DecupResult.model_validate(payload)
     except ValidationError:
         return _failed_result(request.engine, "invalid_worker_result")
+    invalid = _invalid_artifacts_result(result, workspace)
+    return invalid if invalid is not None else result
+
+
+run_decup_engine = dispatch_decup_cli
 
 
 __all__ = [
@@ -151,4 +219,5 @@ __all__ = [
     "DecupStatus",
     "DecupTarget",
     "dispatch_decup_cli",
+    "run_decup_engine",
 ]

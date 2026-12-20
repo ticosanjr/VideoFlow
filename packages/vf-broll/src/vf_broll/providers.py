@@ -1802,6 +1802,7 @@ def _vault_search_candidates(
     cooldown_window: int = vault_adapter.DEFAULT_COOLDOWN_WINDOW,
     vault_data_dir: str | Path | None = None,
     vault_runner: object | None = None,
+    vault_adapter_instance: object | None = None,
 ) -> list[BrollCandidate]:
     media_types: list[str] = ["video", "image"] if kind == "any" else [str(kind)]
     exclude_int_ids: list[int] = []
@@ -1814,22 +1815,28 @@ def _vault_search_candidates(
     combined: list[BrollCandidate] = []
     seen: set[str] = set()
     for media_type in media_types:
-        payload = vault_adapter.query_vault(
-            media_type,
-            query,
-            required_tags=required_tags,
-            prefer_tags=prefer_tags,
-            asset_ids=asset_ids,
-            orientation=orientation,
-            min_score=float(min_score),
-            limit=int(limit),
-            exclude_ids=exclude_int_ids,
-            recent_used_ids=recent_used_ids,
-            cooldown_window=int(cooldown_window),
-            strict_enum=True,
-            data_dir=vault_data_dir,
-            runner=vault_runner,  # type: ignore[arg-type]
-        )
+        query_kwargs = {
+            "required_tags": required_tags,
+            "prefer_tags": prefer_tags,
+            "asset_ids": asset_ids,
+            "orientation": orientation,
+            "min_score": float(min_score),
+            "limit": int(limit),
+            "exclude_ids": exclude_int_ids,
+            "recent_used_ids": recent_used_ids,
+            "cooldown_window": int(cooldown_window),
+            "strict_enum": True,
+        }
+        if vault_adapter_instance is not None:
+            payload = vault_adapter_instance.query(media_type, query, **query_kwargs)
+        else:
+            payload = vault_adapter.query_vault(
+                media_type,
+                query,
+                **query_kwargs,
+                data_dir=vault_data_dir,
+                runner=vault_runner,  # type: ignore[arg-type]
+            )
         items = payload.get("results") or payload.get("items") or []
         if not isinstance(items, list):
             continue
@@ -2082,6 +2089,7 @@ def search_broll(
     cooldown_window: int = vault_adapter.DEFAULT_COOLDOWN_WINDOW,
     vault_data_dir: str | Path | None = None,
     vault_runner: object | None = None,
+    vault_adapter_instance: object | None = None,
     use_vault_broll: bool = False,
     vault_required_tags: Sequence[str] = (),
     vault_prefer_tags: Sequence[str] = (),
@@ -2148,6 +2156,7 @@ def search_broll(
                 cooldown_window=cooldown_window,
                 vault_data_dir=vault_data_dir,
                 vault_runner=vault_runner,
+                vault_adapter_instance=vault_adapter_instance,
             )
         except vault_adapter.VaultAdapterError as exc:
             if exc.code in {"invalid_enum_tag", "vault_invalid_request"}:
@@ -2731,6 +2740,10 @@ def search_broll_batch(
     unique: dict[tuple[str, str, str, int], dict[str, Any]] = {}
     for item in parsed:
         unique.setdefault(dedup_key(item), item)
+    shared_vault_adapter = vault_adapter.VaultAdapter(
+        data_dir=vault_data_dir,
+        runner=vault_runner,
+    )
 
     def run_one(item: dict[str, Any]) -> tuple[list[BrollCandidate], list[str]]:
         if not item["query"].strip():
@@ -2761,6 +2774,7 @@ def search_broll_batch(
                 cooldown_window=cooldown_window,
                 vault_data_dir=vault_data_dir,
                 vault_runner=vault_runner,
+                vault_adapter_instance=shared_vault_adapter,
                 use_vault_broll=use_vault_broll,
                 vault_required_tags=vault_required_tags,
                 vault_prefer_tags=vault_prefer_tags,

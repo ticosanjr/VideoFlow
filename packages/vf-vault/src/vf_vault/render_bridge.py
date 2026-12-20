@@ -476,10 +476,8 @@ def resolve_template_schema_via_mograph(
 
 
 def card_catalog_snapshot() -> dict[str, Any]:
-    """Local schema snapshot (non-rendering) preserved for compatibility."""
-    from .render.cards import get_card_catalog
-
-    return get_card_catalog({})
+    """Compatibility alias that delegates card catalog to ``vf-mograph`` CLI."""
+    return cards_catalog_via_mograph()
 
 
 __all__ = [

@@ -4,11 +4,7 @@ from __future__ import annotations
 
 import argparse
 import importlib.util
-import inspect
 import json
-from collections.abc import Callable
-from dataclasses import asdict
-from functools import wraps
 from pathlib import Path
 from typing import Any, Literal
 
@@ -20,10 +16,11 @@ from vf_core.contracts import (
     read_json_model,
 )
 from vf_core.env import configure_clean_cli
-from vf_core.ffmpeg import CoreMediaError, find_ffmpeg, find_ffprobe
-from vf_core.mcp_common import load_job_transcript
-from vf_core.melt import find_melt
-from vf_core.nvenc import probe_nvenc
+from vf_core.mcp_common import (
+    base_media_health,
+    build_tool_guard,
+    load_job_transcript,
+)
 from vf_core.profiles import load_channel_profile
 from vf_core.transcript import resolve_transcript
 
@@ -62,91 +59,15 @@ _FIX_HINTS = {
 }
 
 
-def _error_code(exc: Exception) -> str:
-    if isinstance(exc, CoreMediaError):
-        if exc.code in {"melt_not_found", "output_file_locked"}:
-            return exc.code
-        return "media_error"
-    if isinstance(exc, FileNotFoundError):
-        if "transcript_not_found" in str(exc):
-            return "transcript_not_found"
-        return "media_error"
-    if isinstance(exc, PermissionError):
-        return "output_file_locked"
-    message = str(exc)
-    for code in (
-        "missing_caption_input",
-        "unknown_caption_preset",
-        "overlapping_caption_ranges",
-        "missing_caption_ranges",
-        "invalid_first_seconds",
-        "aligner_unavailable",
-        "empty_ass_events",
-        "transcript_not_found",
-        "asr_dependency_missing",
-        "invalid_transcript_schema",
-        "melt_not_found",
-        "output_file_locked",
-        "validation_error",
-        "media_error",
-    ):
-        if code in message:
-            return code
-    if isinstance(exc, (ValueError, TypeError)):
-        return "validation_error"
-    return "media_error"
+tool_guard = build_tool_guard(_FIX_HINTS)
 
 
-def _tool_error(fn: Callable[..., Any], exc: Exception) -> dict[str, Any]:
-    code = _error_code(exc)
+def _health_payload(work_dir: str = "") -> dict[str, Any]:
+    base = base_media_health(work_dir)
     return {
-        "ok": False,
-        "error_code": code,
-        "message": f"{type(exc).__name__}: {exc}",
-        "fix_hint": _FIX_HINTS.get(code, _FIX_HINTS["media_error"]),
-    }
-
-
-def tool_guard(fn: Callable[..., Any]) -> Callable[..., Any]:
-    signature = inspect.signature(fn)
-
-    @wraps(fn)
-    def guarded(*args: Any, **kwargs: Any) -> dict[str, Any]:
-        try:
-            return fn(*args, **kwargs)
-        except Exception as exc:
-            return _tool_error(fn, exc)
-
-    guarded.__signature__ = signature  # type: ignore[attr-defined]
-    return guarded
-
-
-def _health_payload() -> dict[str, Any]:
-    ffmpeg: str | None = None
-    ffprobe: str | None = None
-    nvenc_payload: dict[str, object] | None = None
-    try:
-        ffmpeg = find_ffmpeg()
-    except CoreMediaError:
-        pass
-    try:
-        ffprobe = find_ffprobe()
-    except CoreMediaError:
-        pass
-    try:
-        nvenc_payload = asdict(probe_nvenc())
-    except CoreMediaError:
-        pass
-    melt = find_melt()
-    return {
-        "ok": bool(ffmpeg and ffprobe),
+        **base,
         "version": __version__,
         "vf_core_version": vf_core_version,
-        "ffmpeg": ffmpeg,
-        "ffprobe": ffprobe,
-        "melt_path": str(melt) if melt is not None else None,
-        "melt_ok": melt is not None,
-        "nvenc": nvenc_payload,
         "preset_fonts_status": preset_fonts_status(),
         "asr_available": (importlib.util.find_spec("faster_whisper") is not None),
         "aligner": aligner_status(),
@@ -201,7 +122,7 @@ def _suggest_transcript(
 @tool_guard
 def captions_health_impl(work_dir: str = "") -> dict[str, Any]:
     """Report FFmpeg, melt, NVENC, fonts, ASR and package versions."""
-    return _health_payload()
+    return _health_payload(work_dir)
 
 
 @mcp.tool

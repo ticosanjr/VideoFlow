@@ -91,6 +91,14 @@ ignore_missing_imports = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+addopts = "-q"
+markers = [
+    "smoke: fast critical-path smoke tier",
+    "core: main functional core tier (non-extended/non-integration)",
+    "extended: historical regression and WebUI extended tier",
+    "integration: tests that require melt or long media jobs",
+    "ui: WebUI/UI tests",
+]
 pythonpath = ["src"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"

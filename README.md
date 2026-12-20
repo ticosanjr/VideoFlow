@@ -26,6 +26,25 @@ A instalação leve (sem extras pesados `ai`, `align`, `asr`, `matte`, `vision`)
 pode ser feita com `videoflow.bat install-lite` ou
 `instalar_videoflow.bat --lite`.
 
+## Teste Real em 3 Passos (Windows)
+
+```bat
+videoflow.bat doctor
+videoflow.bat vault-ui
+videoflow.bat run "C:\Edicao\video.mp4" --output-dir "C:\Edicao\saida"
+```
+
+1. `doctor` valida FFmpeg/ffprobe, `melt`, NVENC, Playwright, os dois motores de
+   decupagem e as contagens de assets aprovados no Vault (com avisos e
+   `fix_hints` acionáveis).
+2. `vault-ui` abre a curadoria local em `http://127.0.0.1:64011` para aprovar
+   vídeos, imagens, SFX e músicas no Vault.
+3. `run` executa o pipeline em 1 comando e grava `.kdenlive` validado,
+   `dashboard.html` e `run_summary.json` com tempos, contagens e warnings na
+   pasta de saída. O padrão segue Kdenlive-first (sem `.mp4`); use
+   `--render-mode preview` para rascunho via `melt` ou `--decup-engine ab`
+   para comparar `vf_cut` e `vf_decup` lado a lado.
+
 ## Uso diário (`videoflow.bat`)
 
 | Comando | Função |
@@ -35,7 +54,8 @@ pode ser feita com `videoflow.bat install-lite` ou
 | `videoflow.bat prepare <pasta> [--profile ...]` | Prepara pasta de edição e MCPs locais |
 | `videoflow.bat test-quick` | Prepara/atualiza `TesteRapido/` e roda health offline |
 | `videoflow.bat test-showcase [args]` | Executa o showcase dual (`vf-cut` + `vf-decup`) em `TesteRapido/`; use `--synthetic` para mídia determinística |
-| `videoflow.bat doctor` | Health check dos pacotes e workers |
+| `videoflow.bat run <video> [args]` | Executa o pipeline em 1 comando (`--output-dir`, `--decup-engine vf_cut\|vf_decup\|ab`, `--render-mode preview\|none`) |
+| `videoflow.bat doctor` | Diagnóstico consolidado de ambiente, Vault e ambos os motores de decupagem (JSON + `fix_hints`) |
 | `videoflow.bat apis` | Assistente de chaves de API (`tools/configure_apis.py`) |
 | `videoflow.bat vault-ui` | Sobe a UI local do Vault em `http://127.0.0.1:64011` |
 | `videoflow.bat vault-stop` | Libera a porta `64011` |

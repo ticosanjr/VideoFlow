@@ -6,14 +6,14 @@ Kdenlive-first (`2b`, sem MP4 intermediário) ou vídeos avulsos (`2C`).
 ## Instalação
 
 O fluxo oficial é o instalador unificado da raiz
-(`instalar_vf_studio.bat`), que instala `vf-core[asr]`, `vf-cut[align]` e
+(`instalar_videoflow.bat`), que instala `vf-core[asr]`, `vf-cut[align]` e
 `vf-captions[asr]`, valida os três e cria `TesteRapido/` com todos os MCPs.
 Os bats deste pacote são wrappers de compatibilidade.
 
-1. No Windows, execute `instalar_vf_studio.bat` na raiz do bundle.
+1. No Windows, execute `instalar_videoflow.bat` na raiz do bundle.
 2. Para preparar outra pasta de edição:
    ```bat
-   preparar_pasta_vf_studio.bat "C:\Edicao\MeuProjeto"
+   preparar_pasta_videoflow.bat "C:\Edicao\MeuProjeto"
    ```
 
 O instalador unificado roda `uv sync`, valida FFmpeg/ffprobe, executa os

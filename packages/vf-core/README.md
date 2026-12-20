@@ -6,7 +6,7 @@ revisão para as ferramentas VF.
 ## Instalação e preparação
 
 O fluxo oficial é o instalador unificado da raiz
-(`instalar_vf_studio.bat`), que sincroniza `vf-core[asr]`, `vf-cut[align]` e
+(`instalar_videoflow.bat`), que sincroniza `vf-core[asr]`, `vf-cut[align]` e
 `vf-captions[asr]`, valida os três e cria `TesteRapido/` com todos os MCPs.
 Os bats deste pacote são wrappers de compatibilidade.
 

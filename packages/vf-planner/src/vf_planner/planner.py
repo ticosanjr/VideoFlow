@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import inspect
 import json
+import re
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -35,6 +36,9 @@ from .context_builder import (
 from .llm_client import LlmClient, LlmClientError, extract_json_object
 
 _MAX_DEPTH = 8
+_MAX_REPAIR_RETRIES = 2
+_EPS = 1e-9
+_AUDIO_ID_RE = re.compile(r"^\s*(\d+)")
 
 
 def _object_schema(
@@ -282,6 +286,237 @@ def _schema_violations(exc: ValidationError) -> list[EditPlanViolation]:
     return violations
 
 
+def _parse_catalog_asset_id(entry: object) -> int | None:
+    if isinstance(entry, bool):
+        return None
+    if isinstance(entry, int):
+        return entry if entry > 0 else None
+    match = _AUDIO_ID_RE.match(str(entry).strip())
+    if match is None:
+        return None
+    value = int(match.group(1))
+    return value if value > 0 else None
+
+
+def _catalog_asset_ids(
+    catalog: VaultEnumCatalog,
+    media_types: Sequence[str],
+) -> set[int]:
+    ids: set[int] = set()
+    for media_type in media_types:
+        for entry in catalog.audio_ids.get(media_type, []):
+            parsed = _parse_catalog_asset_id(entry)
+            if parsed is not None:
+                ids.add(parsed)
+    return ids
+
+
+def _catalog_tags(
+    catalog: VaultEnumCatalog,
+    media_types: Sequence[str],
+) -> list[str]:
+    tags: set[str] = set()
+    for media_type in media_types:
+        tags.update(str(tag) for tag in catalog.tags_by_type.get(media_type, []))
+    return sorted(tags)
+
+
+def _allowed_values_text(values: Sequence[object]) -> str:
+    rendered = ", ".join(str(value) for value in values)
+    return rendered or "(nenhum)"
+
+
+def _strict_plan_violations(
+    plan: EditPlan,
+    catalog: VaultEnumCatalog,
+    recipe: RecipeSpec,
+    edited_duration_sec: float,
+) -> list[EditPlanViolation]:
+    duration = float(edited_duration_sec)
+    violations = list(
+        validate_edit_plan(plan, recipe, catalog, duration)
+    )
+    seen = {
+        (violation.code, violation.field_path)
+        for violation in violations
+    }
+
+    def add(
+        code: str,
+        field_path: str,
+        message: str,
+        fix_hint: str,
+    ) -> None:
+        key = (code, field_path)
+        if key in seen:
+            return
+        seen.add(key)
+        violations.append(
+            EditPlanViolation(
+                code=code,
+                field_path=field_path,
+                message=message,
+                fix_hint=fix_hint,
+            )
+        )
+
+    tag_checks: tuple[tuple[Sequence[Any], str, tuple[str, ...]], ...] = (
+        (plan.brolls, "brolls", ("video", "image")),
+        (plan.sfx, "sfx", ("sfx",)),
+        (plan.music, "music", ("music",)),
+    )
+    for items, section, media_types in tag_checks:
+        allowed_tags = _catalog_tags(catalog, media_types)
+        allowed_text = _allowed_values_text(allowed_tags)
+        for index, item in enumerate(items):
+            for tag_index, tag in enumerate(item.required_tags):
+                if str(tag) in allowed_tags:
+                    continue
+                add(
+                    "tag_not_in_vault_enum",
+                    f"{section}[{index}].required_tags[{tag_index}]",
+                    (
+                        f"tag {tag!r} não existe no VaultEnumCatalog para "
+                        f"{'/'.join(media_types)}"
+                    ),
+                    f"Use apenas tags permitidas: {allowed_text}",
+                )
+
+    asset_checks: tuple[
+        tuple[Sequence[Any], str, tuple[str, ...], bool],
+        ...,
+    ] = (
+        (plan.sfx, "sfx", ("sfx",), True),
+        (plan.music, "music", ("music",), True),
+        (plan.brolls, "brolls", ("video", "image"), False),
+    )
+    for items, section, media_types, required_list in asset_checks:
+        allowed_ids = _catalog_asset_ids(catalog, media_types)
+        allowed_text = _allowed_values_text(sorted(allowed_ids))
+        catalog_empty = (
+            not any(catalog.tags_by_type.values())
+            and not any(catalog.audio_ids.values())
+            and not catalog.labels
+        )
+        for index, item in enumerate(items):
+            raw_id = getattr(item, "vault_asset_id", None)
+            if raw_id is None:
+                continue
+            asset_id = int(raw_id)
+            if asset_id in allowed_ids:
+                continue
+            if (
+                not required_list
+                and not allowed_ids
+                and not catalog_empty
+            ):
+                continue
+            add(
+                "asset_not_in_vault_enum",
+                f"{section}[{index}].vault_asset_id",
+                (
+                    f"vault_asset_id={asset_id} não existe no "
+                    f"VaultEnumCatalog para {'/'.join(media_types)}"
+                ),
+                f"Use apenas IDs do VaultEnumCatalog: {allowed_text}",
+            )
+
+    allowed_templates = [str(template) for template in recipe.allowed_mograph_templates]
+    templates_text = _allowed_values_text(allowed_templates)
+    for index, mograph in enumerate(plan.mographs):
+        template = str(mograph.template)
+        if template not in allowed_templates:
+            add(
+                "mograph_template_not_allowed",
+                f"mographs[{index}].template",
+                f"template {template!r} não permitido na receita",
+                f"Use um destes templates: {templates_text}",
+            )
+        elif template == "site_3d" and not recipe.allow_site_3d:
+            add(
+                "mograph_template_not_allowed",
+                f"mographs[{index}].template",
+                "template 'site_3d' exige allow_site_3d=true na receita",
+                "Ative allow_site_3d ou remova o template site_3d.",
+            )
+
+    allowed_effects = [str(effect) for effect in recipe.allowed_camera_fx]
+    effects_text = _allowed_values_text(allowed_effects)
+    for index, camera in enumerate(plan.camera_fx):
+        effect = str(camera.effect)
+        if effect in allowed_effects:
+            continue
+        add(
+            "camera_fx_effect_not_allowed",
+            f"camera_fx[{index}].effect",
+            f"efeito {effect!r} não permitido na receita",
+            f"Use um destes efeitos: {effects_text}",
+        )
+
+    window_items: tuple[tuple[str, Sequence[Any]], ...] = (
+        ("brolls", plan.brolls),
+        ("mographs", plan.mographs),
+        ("camera_fx", plan.camera_fx),
+        ("music", plan.music),
+    )
+    for section, items in window_items:
+        for index, item in enumerate(items):
+            start_sec = float(item.start_sec)
+            end_sec = float(item.end_sec)
+            if end_sec <= start_sec:
+                add(
+                    "interval_invalid_bounds",
+                    f"{section}[{index}]",
+                    (
+                        f"intervalo inválido: end_sec={end_sec} deve ser "
+                        f"> start_sec={start_sec}"
+                    ),
+                    "Garanta start_sec < end_sec para todos os intervalos.",
+                )
+            if start_sec < -_EPS or end_sec > duration + _EPS:
+                add(
+                    "interval_out_of_bounds",
+                    f"{section}[{index}]",
+                    (
+                        f"intervalo [{start_sec}, {end_sec}] fora de "
+                        f"[0.0, {duration}]"
+                    ),
+                    f"Ajuste o intervalo para ficar dentro de 0.0..{duration}.",
+                )
+
+    for index, sfx in enumerate(plan.sfx):
+        at_sec = float(sfx.at_sec)
+        if at_sec < -_EPS or at_sec > duration + _EPS:
+            add(
+                "interval_out_of_bounds",
+                f"sfx[{index}].at_sec",
+                f"at_sec={at_sec} fora de [0.0, {duration}]",
+                f"Ajuste at_sec para ficar dentro de 0.0..{duration}.",
+            )
+    return violations
+
+
+def validate_plan_against_catalog(
+    plan: EditPlan,
+    catalog: VaultEnumCatalog,
+    recipe_spec: RecipeSpec,
+) -> list[str]:
+    """Return closed-enum/recipe violations as deterministic text lines."""
+    violations = _strict_plan_violations(
+        plan,
+        catalog,
+        recipe_spec,
+        float(plan.edited_duration_sec),
+    )
+    return [
+        (
+            f"{violation.code}: {violation.field_path}: "
+            f"{violation.message} | {violation.fix_hint}"
+        )
+        for violation in violations
+    ]
+
+
 def _call_llm_method(
     method: Callable[..., Any],
     messages: Sequence[Mapping[str, str]],
@@ -437,7 +672,7 @@ def generate_edit_plan(
     output_dir: Path | str | None = None,
     output_path: Path | str | None = None,
     edit_plan_path: Path | str | None = None,
-    max_retries: int = 1,
+    max_retries: int = _MAX_REPAIR_RETRIES,
     max_candidates_per_window: int = 3,
 ) -> EditPlan | PlannerBrief:
     """Generate and validate an EditPlan, with at most ``max_retries`` repairs."""
@@ -507,7 +742,8 @@ def generate_edit_plan(
         output_path=output_path,
         edit_plan_path=edit_plan_path,
     )
-    total_attempts = max(1, int(max_retries) + 1)
+    retry_budget = max(0, min(_MAX_REPAIR_RETRIES, int(max_retries)))
+    total_attempts = retry_budget + 1
     for attempt_number in range(1, total_attempts + 1):
         try:
             raw_response = _call_llm(target, messages, schema)
@@ -558,10 +794,10 @@ def generate_edit_plan(
         except ValidationError as exc:
             violations = _schema_violations(exc)
         else:
-            violations = validate_edit_plan(
+            violations = _strict_plan_violations(
                 plan,
-                resolved_recipe_model,
                 resolved_vault,
+                resolved_recipe_model,
                 duration,
             )
         if not violations and plan is not None:
@@ -597,24 +833,25 @@ def generate_edit_plan(
             ]
             continue
         message = (
-            "EditPlan continuou inválido após retry determinístico"
+            "EditPlan continuou inválido após retries determinísticos "
+            f"(max_retries={retry_budget})"
         )
         _write_debug(
             path=debug_path,
-            error_code="edit_plan_validation_failed",
+            error_code="plan_enum_violation",
             message=message,
             attempts=attempts,
             violations=violations,
             brief=brief,
         )
         raise PlannerError(
-            "edit_plan_validation_failed",
+            "plan_enum_violation",
             message,
             violations=violations,
             details={"attempts": len(attempts)},
         )
     raise PlannerError(
-        "edit_plan_validation_failed",
+        "plan_enum_violation",
         "nenhuma tentativa executada",
     )
 
@@ -714,10 +951,10 @@ def validate_plan_payload(
         duration = float(resolved_brief.edited_duration_sec)
     else:
         duration = float(parsed_plan.edited_duration_sec)
-    violations = validate_edit_plan(
+    violations = _strict_plan_violations(
         parsed_plan,
-        resolved_recipe,
         resolved_vault,
+        resolved_recipe,
         duration,
     )
     return {
@@ -737,5 +974,6 @@ __all__ = [
     "edit_plan_schema",
     "generate_edit_plan",
     "validate_edit_plan",
+    "validate_plan_against_catalog",
     "validate_plan_payload",
 ]

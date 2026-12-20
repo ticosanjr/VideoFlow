@@ -4,11 +4,7 @@ from __future__ import annotations
 
 import argparse
 import importlib.util
-import inspect
 import json
-from collections.abc import Callable
-from dataclasses import asdict
-from functools import wraps
 from pathlib import Path
 from typing import Any, Literal
 
@@ -19,10 +15,11 @@ from vf_core.contracts import (
     JobState,
     read_json_model,
 )
-from vf_core.ffmpeg import CoreMediaError, find_ffmpeg, find_ffprobe
-from vf_core.mcp_common import load_job_transcript, make_tool_guard
-from vf_core.melt import find_melt
-from vf_core.nvenc import probe_nvenc
+from vf_core.mcp_common import (
+    base_media_health,
+    build_tool_guard,
+    load_job_transcript,
+)
 from vf_core.scene_map import load_scene_map
 from vf_core.transcript import locate_phrase, resolve_transcript
 
@@ -63,107 +60,11 @@ _FIX_HINTS = {
 }
 
 
-def _error_code(exc: Exception) -> str:
-    if isinstance(exc, CoreMediaError):
-        if exc.code in {"melt_not_found", "output_file_locked"}:
-            return exc.code
-        return "media_error"
-    if isinstance(exc, FileNotFoundError):
-        message = str(exc)
-        for code in (
-            "transcript_not_found",
-            "short_bottom_media_missing",
-            "subtitle_not_found",
-        ):
-            if code in message:
-                return code
-        return "media_error"
-    if isinstance(exc, PermissionError):
-        return "output_file_locked"
-    message = str(exc)
-    for code in (
-        "missing_short_input",
-        "invalid_short_bounds",
-        "invalid_split_ratio",
-        "invalid_source_mode",
-        "standalone_vertical_requires_portrait_video",
-        "invalid_pip_corner",
-        "invalid_face_pip_clip",
-        "invalid_speaker_x_hint",
-        "invalid_bottom_fit_mode",
-        "short_bottom_media_missing",
-        "subtitle_not_found",
-        "transcript_not_found",
-        "invalid_transcript_schema",
-        "melt_not_found",
-        "output_file_locked",
-        "validation_error",
-        "media_error",
-    ):
-        if code in message:
-            return code
-    if isinstance(exc, (ValueError, TypeError)):
-        return "validation_error"
-    return "media_error"
+tool_guard = build_tool_guard(_FIX_HINTS)
 
 
-def _tool_error(fn: Callable[..., Any], exc: Exception) -> dict[str, Any]:
-    code = _error_code(exc)
-    return {
-        "ok": False,
-        "error_code": code,
-        "message": f"{type(exc).__name__}: {exc}",
-        "fix_hint": _FIX_HINTS.get(code, _FIX_HINTS["media_error"]),
-    }
-
-
-def tool_guard(fn: Callable[..., Any]) -> Callable[..., Any]:
-    """Guard delegating to ``vf_core.mcp_common.make_tool_guard``.
-
-    Core formats ``{error_code, error}``; this thin wrapper enriches
-    failures back to the shorts payload shape (``message`` +
-    ``fix_hint`` from ``_FIX_HINTS``), preserving signatures.
-    """
-    signature = inspect.signature(fn)
-    substring_codes = {code: code for code in _FIX_HINTS if code != "media_error"}
-    core_guarded = make_tool_guard(error_codes=substring_codes)(fn)
-
-    @wraps(fn)
-    def guarded(*args: Any, **kwargs: Any) -> dict[str, Any]:
-        result = core_guarded(*args, **kwargs)
-        if isinstance(result, dict) and result.get("ok") is False:
-            code = str(result.get("error_code") or "media_error")
-            if code not in _FIX_HINTS:
-                code = "media_error"
-            return {
-                "ok": False,
-                "error_code": code,
-                "message": str(result.get("error") or ""),
-                "fix_hint": _FIX_HINTS.get(code, _FIX_HINTS["media_error"]),
-            }
-        return result  # type: ignore[return-value]
-
-    guarded.__signature__ = signature  # type: ignore[attr-defined]
-    return guarded
-
-
-def _health_payload() -> dict[str, Any]:
-    ffmpeg: str | None = None
-    ffprobe: str | None = None
-    nvenc_payload: dict[str, object] | None = None
-    try:
-        ffmpeg = find_ffmpeg()
-    except CoreMediaError:
-        pass
-    try:
-        ffprobe = find_ffprobe()
-    except CoreMediaError:
-        pass
-    try:
-        nvenc_payload = asdict(probe_nvenc())
-    except CoreMediaError:
-        pass
-    melt = find_melt()
+def _health_payload(work_dir: str = "") -> dict[str, Any]:
+    base = base_media_health(work_dir)
     opencv_version: str | None = None
     if importlib.util.find_spec("cv2") is not None:
         try:
@@ -173,14 +74,9 @@ def _health_payload() -> dict[str, Any]:
         except Exception:
             opencv_version = None
     return {
-        "ok": bool(ffmpeg and ffprobe),
+        **base,
         "version": __version__,
         "vf_core_version": vf_core_version,
-        "ffmpeg": ffmpeg,
-        "ffprobe": ffprobe,
-        "melt_path": str(melt) if melt is not None else None,
-        "melt_ok": melt is not None,
-        "nvenc": nvenc_payload,
         "opencv_version": opencv_version,
     }
 
@@ -228,7 +124,7 @@ def _load_transcript(
 @tool_guard
 def shorts_health_impl(work_dir: str = "") -> dict[str, Any]:
     """Report FFmpeg, melt, NVENC, OpenCV and package versions."""
-    return _health_payload()
+    return _health_payload(work_dir)
 
 
 @mcp.tool

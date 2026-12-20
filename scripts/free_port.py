@@ -1,6 +1,6 @@
 """Localiza e encerra processos ouvindo em uma porta TCP local.
 
-Usado pelo launcher Windows ``broll-factory.bat`` para garantir que uma
+Usado pelo launcher Windows ``videoflow.bat`` para garantir que uma
 instância antiga do servidor não continue servindo a UI após uma atualização.
 No Windows usa ``netstat -ano -p tcp`` + ``taskkill /T /F`` (stdlib apenas);
 em Linux/macOS tenta ``lsof`` como cortesia para desenvolvimento/testes.

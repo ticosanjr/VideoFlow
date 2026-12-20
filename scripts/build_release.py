@@ -68,6 +68,8 @@ _SKIP_PARTS = frozenset(
         "releases",
         "TesteRapido",
         "data",
+        "_dados",
+        "_vf_cache",
         "htmlcov",
         "build",
         "dist",
@@ -76,7 +78,16 @@ _SKIP_PARTS = frozenset(
     }
 )
 
-_SKIP_NAMES = frozenset({"repomix-legado.md", ".env"})
+_SKIP_NAMES = frozenset(
+    {
+        "repomix-legado.md",
+        ".env",
+        "run_summary.json",
+        "run_metrics.json",
+        "studio_batch_report.json",
+        "studio_short_report.json",
+    }
+)
 
 _ZIP_DATE_TIME = (2024, 1, 1, 0, 0, 0)
 _VERSION_BANNER_RE = re.compile(r"VideoFlow\s+([0-9]+\.[0-9]+\.[0-9]+)")

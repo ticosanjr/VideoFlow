@@ -36,10 +36,14 @@ def _make_asset(
     tags: list[str] | None = None,
     status: str = "approved",
     title: str | None = None,
+    create_file: bool = True,
     **overrides: object,
 ) -> int:
+    file_path = tmp_path / f"{name}.bin"
+    if create_file and not file_path.exists():
+        file_path.write_bytes(name.encode("utf-8"))
     payload: dict[str, object] = {
-        "file_path": tmp_path / f"{name}.bin",
+        "file_path": file_path,
         "sha256": hashlib.sha256(name.encode("utf-8")).hexdigest(),
         "source_type": media_type,
         "duration_sec": 5.0,
@@ -474,6 +478,7 @@ def test_cli_catalog_enum_ingest_json_and_record_use(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     data_dir = tmp_path / "cli-data"
+    (tmp_path / "whoosh.wav").write_bytes(b"fake-wav")
     ingest_payload = _write_request(
         tmp_path,
         {
@@ -550,6 +555,55 @@ def test_cli_catalog_enum_ingest_json_and_record_use(
     assert code == 0
     assert queried["results"][0]["peak_frame_ms"] == 80
     assert queried["results"][0]["duration_ms"] == 750
+
+
+def test_enum_and_query_ignore_orphan_assets_with_structured_warning(
+    tmp_path: Path,
+) -> None:
+    repo = AssetRepository(tmp_path / "orphans.db")
+    orphan_id = _make_asset(
+        repo,
+        tmp_path,
+        "orphan-whoosh",
+        media_type="sfx",
+        tags=["sfx:whoosh", "sfx:orphan-tag"],
+        title="Orphan Whoosh",
+        create_file=False,
+    )
+    valid_id = _make_asset(
+        repo,
+        tmp_path,
+        "valid-whoosh",
+        media_type="sfx",
+        tags=["sfx:whoosh"],
+        title="Valid Whoosh",
+    )
+    with pytest.warns(RuntimeWarning, match="vault_orphan_asset_skipped"):
+        catalog = build_vault_enum_catalog(repo)
+    assert catalog.tags_by_type["sfx"] == ["sfx:whoosh"]
+    assert catalog.audio_ids["sfx"] == [f"{valid_id}:Valid Whoosh"]
+    assert all(str(orphan_id) not in item for item in catalog.audio_ids["sfx"])
+
+    result = execute_vault_query(
+        repo,
+        {
+            "media_type": "sfx",
+            "query": "whoosh",
+            "no_embed": True,
+            "limit": 10,
+        },
+    )
+    assert [item["asset_id"] for item in result["results"]] == [valid_id]
+    assert any(
+        warning == f"vault_orphan_asset_skipped:{orphan_id}"
+        for warning in result["warnings"]
+    )
+    by_id = execute_vault_query(
+        repo,
+        {"media_type": "sfx", "asset_ids": [orphan_id, valid_id]},
+    )
+    assert [item["asset_id"] for item in by_id["results"]] == [valid_id]
+    assert f"vault_orphan_asset_skipped:{orphan_id}" in by_id["warnings"]
 
 
 def test_query_request_validation_fail_closed(tmp_path: Path) -> None:

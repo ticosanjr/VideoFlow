@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
+import warnings
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
@@ -30,8 +31,36 @@ MEDIA_TYPES: tuple[MediaType, ...] = ("video", "image", "sfx", "music")
 MAX_SFX_IDS = 20
 MAX_MUSIC_IDS = 10
 DEFAULT_COOLDOWN_WINDOW = min_cooldown_uses
+ORPHAN_ASSET_WARNING = "vault_orphan_asset_skipped"
 _LEADING_ID_RE = re.compile(r"^\s*(\d+)")
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
+
+
+def _asset_on_disk(asset: AssetRecord) -> bool:
+    raw_path = str(asset.file_path or "").strip()
+    if not raw_path:
+        return False
+    return Path(raw_path).expanduser().is_file()
+
+
+def _orphan_warning(asset: AssetRecord) -> str:
+    return f"{ORPHAN_ASSET_WARNING}:{int(asset.id)}"
+
+
+def _orphan_warnings(
+    repo: AssetRepository,
+    media_type: MediaType,
+) -> list[str]:
+    assets = repo.list_assets(
+        status="approved",
+        media_type=media_type,
+        limit=100000,
+    )
+    return [
+        _orphan_warning(asset)
+        for asset in assets
+        if not _asset_on_disk(asset)
+    ]
 
 
 class EnumValidationError(ValueError):
@@ -109,24 +138,34 @@ def build_vault_enum_catalog(
 ) -> VaultEnumCatalog:
     """Build the closed enum catalog from approved assets and labels."""
     tags_by_type: dict[str, list[str]] = {}
+    approved_by_type: dict[str, list[AssetRecord]] = {}
     for media_type in MEDIA_TYPES:
         assets = repo.list_assets(
             status="approved",
             media_type=media_type,
             limit=100000,
         )
+        valid_assets: list[AssetRecord] = []
+        for asset in assets:
+            if _asset_on_disk(asset):
+                valid_assets.append(asset)
+            else:
+                warnings.warn(
+                    _orphan_warning(asset),
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+        approved_by_type[media_type] = valid_assets
         tags_by_type[media_type] = sorted(
-            {tag for asset in assets for tag in asset.tags}
+            {tag for asset in valid_assets for tag in asset.tags}
         )
     label_slugs = sorted({label.slug for label in repo.list_labels()})
 
     def audio_entries(media_type: MediaType, maximum: int) -> list[str]:
-        assets = repo.list_assets(
-            status="approved",
-            media_type=media_type,
-            limit=100000,
+        ordered = sorted(
+            approved_by_type[media_type],
+            key=lambda item: (int(item.id), item.title),
         )
-        ordered = sorted(assets, key=lambda item: (int(item.id), item.title))
         entries: list[str] = []
         for asset in ordered[:maximum]:
             title = asset.title.strip() or Path(asset.file_path).stem
@@ -228,7 +267,7 @@ def _lexical_candidates(
     query_tokens = _tokens(request.query)
     scored: list[tuple[AssetRecord, float]] = []
     for asset in assets:
-        if int(asset.id) in excluded:
+        if int(asset.id) in excluded or not _asset_on_disk(asset):
             continue
         haystack = _tokens(" ".join([asset.title, asset.description, *asset.tags]))
         base = (
@@ -275,6 +314,8 @@ def _semantic_candidates(
         if asset is None or int(asset.id) in excluded:
             continue
         if asset.status != "approved" or asset.media_type != request.media_type:
+            continue
+        if not _asset_on_disk(asset):
             continue
         if not _orientation_matches(asset, request.orientation):
             continue
@@ -344,7 +385,7 @@ def _resolve_asset_ids(
         asset = repo.get_asset(asset_id)
         if asset is None or asset.status != "approved":
             continue
-        if asset.media_type != request.media_type:
+        if asset.media_type != request.media_type or not _asset_on_disk(asset):
             continue
         if asset_id in excluded:
             continue
@@ -441,6 +482,7 @@ def execute_vault_query(
         "results": items,
         "items": items,
         "assets": items,
+        "warnings": _orphan_warnings(repo, request.media_type),
     }
 
 
@@ -489,6 +531,7 @@ def _sha256_text(text: str) -> str:
 __all__ = [
     "DEFAULT_COOLDOWN_WINDOW",
     "MEDIA_TYPES",
+    "ORPHAN_ASSET_WARNING",
     "EnumValidationError",
     "VaultQueryRequest",
     "build_vault_enum_catalog",

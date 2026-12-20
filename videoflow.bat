@@ -18,10 +18,13 @@ shift
 if /I "%CMD%"=="install" goto :mode_install
 if /I "%CMD%"=="install-lite" goto :mode_install_lite
 if /I "%CMD%"=="prepare" goto :mode_prepare
+if /I "%CMD%"=="run" goto :mode_run
 if /I "%CMD%"=="vault-ui" goto :mode_vault_ui
 if /I "%CMD%"=="vault-stop" goto :mode_vault_stop
 if /I "%CMD%"=="test-quick" goto :mode_test_quick
 if /I "%CMD%"=="test-showcase" goto :mode_test_showcase
+if /I "%CMD%"=="showcase" goto :mode_test_showcase
+if /I "%CMD%"=="test" goto :mode_test
 if /I "%CMD%"=="doctor" goto :mode_doctor
 if /I "%CMD%"=="apis" goto :mode_apis
 if /I "%CMD%"=="repomix" goto :mode_repomix
@@ -63,7 +66,7 @@ echo Opcao invalida.
 goto :menu
 
 :usage_error
-echo Uso: videoflow.bat [install ^| install-lite ^| prepare ^<pasta^> ^| vault-ui ^| vault-stop ^| test-quick ^| test-showcase ^| doctor ^| apis ^| repomix ^| release] 1>&2
+echo Uso: videoflow.bat [install ^| install-lite ^| prepare ^<pasta^> ^| run ^<video^> [args] ^| vault-ui ^| vault-stop ^| test-quick ^| test-showcase ^| showcase ^| test ^| doctor ^| apis ^| repomix ^| release] 1>&2
 exit /b 2
 
 :mode_install
@@ -138,6 +141,14 @@ where ffprobe >nul 2>nul
 if errorlevel 1 goto :install_ffmpeg_fail
 
 :install_ffmpeg_ready
+where melt >nul 2>nul
+if errorlevel 1 (
+  if exist "%PROGRAMFILES%\kdenlive\bin\melt.exe" (
+    set "PATH=%PROGRAMFILES%\kdenlive\bin;%PATH%"
+  ) else (
+    echo [AVISO] melt/Kdenlive nao encontrado no PATH; o render opt-in via melt dependera dele.
+  )
+)
 echo [6/7] Sincronizando pacotes, extras, MCPs e TesteRapido...
 uv run --no-project python "%ROOT%\tools\vf_studio_setup.py" install %LITE_FLAG% !INSTALL_EXTRA!
 if errorlevel 1 goto :install_setup_fail
@@ -271,7 +282,7 @@ shift
 goto :showcase_collect
 
 :showcase_run
-uv run --project "%ROOT%\packages\vf-orchestrator" python "%ROOT%\tools\run_full_showcase.py" --dir TesteRapido !SHOWCASE_ARGS!
+uv run --project "%ROOT%\packages\vf-orchestrator" python "%ROOT%\tools\run_full_showcase.py" --dir "%ROOT%\TesteRapido" !SHOWCASE_ARGS!
 set "RC=%errorlevel%"
 if "%RC%"=="0" (
   echo Showcase concluido em "%ROOT%\TesteRapido\showcase_out":
@@ -280,6 +291,23 @@ if "%RC%"=="0" (
   echo   "%ROOT%\TesteRapido\showcase_out\decup_comparison.html"
   echo   "%ROOT%\TesteRapido\showcase_out\dashboard.html"
 )
+goto :finish
+
+:mode_test
+set "TEST_ARGS="
+:test_collect
+if "%~1"=="" goto :test_run
+set "TEST_ARGS=!TEST_ARGS! %1"
+shift
+goto :test_collect
+
+:test_run
+if defined TEST_ARGS (
+  uv run python "%ROOT%\scripts\run_tests.py" !TEST_ARGS!
+) else (
+  uv run python "%ROOT%\scripts\run_tests.py" smoke
+)
+set "RC=%errorlevel%"
 goto :finish
 
 :mode_doctor
@@ -291,7 +319,20 @@ shift
 goto :doctor_collect
 
 :doctor_run
-uv run --no-project python "%ROOT%\tools\vf_studio_setup.py" health !DOCTOR_ARGS!
+uv run --project "%ROOT%\packages\vf-orchestrator" vf-studio doctor !DOCTOR_ARGS!
+set "RC=%errorlevel%"
+goto :finish
+
+:mode_run
+set "RUN_ARGS="
+:run_collect
+if "%~1"=="" goto :run_exec
+set "RUN_ARGS=!RUN_ARGS! %1"
+shift
+goto :run_collect
+
+:run_exec
+uv run --project "%ROOT%\packages\vf-orchestrator" vf-studio run !RUN_ARGS!
 set "RC=%errorlevel%"
 goto :finish
 
@@ -338,7 +379,8 @@ goto :finish
 if not defined RC set "RC=0"
 if defined INTERACTIVE (
   echo.
-  pause
+  if not "%RC%"=="0" if "%CI%"=="" pause
   goto :menu
 )
+if not "%RC%"=="0" if "%CI%"=="" if "%~1"=="" pause
 endlocal & exit /b %RC%

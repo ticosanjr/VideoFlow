@@ -90,6 +90,25 @@ def _peak_frame_ms(duration_sec: float, ratio: float = DEFAULT_PEAK_FRAME_RATIO)
     return int(round(float(duration_sec) * float(ratio) * 1000.0))
 
 
+def _is_alpha_error(exc: MotionRenderError) -> bool:
+    return exc.code in {"alpha_channel_missing", "mograph_alpha_missing"}
+
+
+def _normalize_alpha_error(exc: MotionRenderError) -> MotionRenderError:
+    if _is_alpha_error(exc):
+        return MotionRenderError("mograph_alpha_missing", str(exc))
+    return exc
+
+
+def _require_verified_alpha(path: Path, label: str) -> None:
+    if not probe_webm_has_alpha(path):
+        path.unlink(missing_ok=True)
+        raise MotionRenderError(
+            "mograph_alpha_missing",
+            f"{label} has no verified WebM VP9 alpha channel: {path}",
+        )
+
+
 def _build_result(
     *,
     final_path: Path,
@@ -214,14 +233,15 @@ def render_card_asset(
         )
         if hit is not None:
             _copy_atomic(hit, final_path)
-            has_alpha = bool(alpha and probe_webm_has_alpha(final_path))
+            if alpha:
+                _require_verified_alpha(final_path, "cached card")
             return _build_result(
                 final_path=final_path,
                 template_name=f"card:{kind}",
                 aspect_preset=aspect_preset,
                 duration_sec=duration_sec,
                 alpha=alpha,
-                has_alpha=has_alpha,
+                has_alpha=bool(alpha),
                 cache_hit=True,
                 cache_key=key,
                 peak_frame_ms=_peak_frame_ms(duration_sec),
@@ -238,21 +258,22 @@ def render_card_asset(
         alpha=bool(alpha),
         alpha_format="webm",
     )
-    media = _render_card(
-        kind,  # type: ignore[arg-type]
-        payload,
-        final_path,
-        options,
-        style_preset=style_preset,
-        aspect_preset=aspect_preset,
-        wallpapers_dir=Path(wallpapers_dir) if wallpapers_dir else None,
-    )
-    if alpha and not probe_webm_has_alpha(final_path):
-        final_path.unlink(missing_ok=True)
-        raise MotionRenderError(
-            "alpha_channel_missing",
-            f"rendered card has no alpha channel: {final_path}",
+    try:
+        media = _render_card(
+            kind,  # type: ignore[arg-type]
+            payload,
+            final_path,
+            options,
+            style_preset=style_preset,
+            aspect_preset=aspect_preset,
+            wallpapers_dir=Path(wallpapers_dir) if wallpapers_dir else None,
         )
+    except MotionRenderError as exc:
+        if alpha:
+            final_path.unlink(missing_ok=True)
+        raise _normalize_alpha_error(exc) from exc
+    if alpha:
+        _require_verified_alpha(final_path, "rendered card")
     if use_cache:
         cache_store(cache_root, key, final_path, suffix=suffix)
     return _build_result(
@@ -324,13 +345,15 @@ def render_site3d_asset(
         )
         if hit is not None:
             _copy_atomic(hit, final_path)
+            if alpha:
+                _require_verified_alpha(final_path, "cached site3d")
             return _build_result(
                 final_path=final_path,
                 template_name="site_3d",
                 aspect_preset=resolved_aspect,
                 duration_sec=duration_sec,
                 alpha=alpha,
-                has_alpha=bool(alpha and probe_webm_has_alpha(final_path)),
+                has_alpha=bool(alpha),
                 cache_hit=True,
                 cache_key=key,
                 peak_frame_ms=_peak_frame_ms(duration_sec),
@@ -346,18 +369,19 @@ def render_site3d_asset(
         alpha=bool(alpha),
         alpha_format="webm",
     )
-    media = _render_site_3d(
-        site,
-        final_path,
-        options,
-        wallpapers_dir=Path(wallpapers_dir) if wallpapers_dir else None,
-    )
-    if alpha and not probe_webm_has_alpha(final_path):
-        final_path.unlink(missing_ok=True)
-        raise MotionRenderError(
-            "alpha_channel_missing",
-            f"rendered site3d has no alpha channel: {final_path}",
+    try:
+        media = _render_site_3d(
+            site,
+            final_path,
+            options,
+            wallpapers_dir=Path(wallpapers_dir) if wallpapers_dir else None,
         )
+    except MotionRenderError as exc:
+        if alpha:
+            final_path.unlink(missing_ok=True)
+        raise _normalize_alpha_error(exc) from exc
+    if alpha:
+        _require_verified_alpha(final_path, "rendered site3d")
     if use_cache:
         cache_store(cache_root, key, final_path, suffix=suffix)
     return _build_result(
@@ -419,6 +443,7 @@ def render_motion_template_asset(
         hit = cache_lookup(cache_root, key, suffix=".webm", require_alpha=True)
         if hit is not None:
             _copy_atomic(hit, final_path)
+            _require_verified_alpha(final_path, "cached motion template")
             timing = spec.timing_meta(content_hash=sha256_file(final_path))
             return _build_result(
                 final_path=final_path,
@@ -446,18 +471,20 @@ def render_motion_template_asset(
         dock=spec.dock,
         aspect_preset=aspect_preset,
     )
-    probe = render_html_alpha_webm(
-        html_content,
-        final_path,
-        width=spec.width,
-        height=spec.height,
-        fps=spec.fps,
-        duration_sec=spec.duration_sec,
-        aspect_preset=aspect_preset,
-    )
-    if not probe_webm_has_alpha(final_path):
+    try:
+        probe = render_html_alpha_webm(
+            html_content,
+            final_path,
+            width=spec.width,
+            height=spec.height,
+            fps=spec.fps,
+            duration_sec=spec.duration_sec,
+            aspect_preset=aspect_preset,
+        )
+    except MotionRenderError as exc:
         final_path.unlink(missing_ok=True)
-        raise MotionRenderError("alpha_channel_missing", str(final_path))
+        raise _normalize_alpha_error(exc) from exc
+    _require_verified_alpha(final_path, "rendered motion template")
     if use_cache:
         cache_store(cache_root, key, final_path, suffix=".webm")
     timing = spec.timing_meta(content_hash=sha256_file(final_path))
@@ -529,13 +556,15 @@ def render_custom_template_asset(
         )
         if hit is not None:
             _copy_atomic(hit, final_path)
+            if alpha:
+                _require_verified_alpha(final_path, "cached custom template")
             return _build_result(
                 final_path=final_path,
                 template_name=source.name,
                 aspect_preset=aspect_preset,
                 duration_sec=duration_sec,
                 alpha=alpha,
-                has_alpha=bool(alpha and probe_webm_has_alpha(final_path)),
+                has_alpha=bool(alpha),
                 cache_hit=True,
                 cache_key=key,
                 peak_frame_ms=_peak_frame_ms(duration_sec),
@@ -543,52 +572,14 @@ def render_custom_template_asset(
                 height=height,
                 media=None,
             )
-    if "__initTemplate" in raw_html and "__renderFrame" in raw_html:
-        record = HtmlTemplateRecord(
-            slug=source.stem,
-            name=source.stem,
-            file_path=source,
-            sample_data=values,
-        )
-        options = RenderOptions(
-            width=width,
-            height=height,
-            fps=int(fps),
-            duration_sec=float(duration_sec),
-            alpha=bool(alpha),
-            alpha_format="webm",
-        )
-        media = render_managed_template(
-            record,
-            final_path,
-            payload=values,
-            style=style,
-            options=options,
-            aspect_preset=aspect_preset,
-            wallpapers_dir=Path(wallpapers_dir) if wallpapers_dir else None,
-        )
-    elif "__vfSetTime" in raw_html:
-        from .renderer import inject_safe_area_html
-
-        html_content = inject_safe_area_html(
-            raw_html,
-            width,
-            height,
-            aspect_preset,
-        )
-        media = render_html_alpha_webm(
-            html_content,
-            final_path,
-            width=width,
-            height=height,
-            fps=int(fps),
-            duration_sec=float(duration_sec),
-            aspect_preset=aspect_preset,
-        )
-    else:
-        prepared = final_path.with_name(f".{final_path.stem}.prepared.html")
-        try:
-            prepare_animatable_html(raw_html, prepared)
+    try:
+        if "__initTemplate" in raw_html and "__renderFrame" in raw_html:
+            record = HtmlTemplateRecord(
+                slug=source.stem,
+                name=source.stem,
+                file_path=source,
+                sample_data=values,
+            )
             options = RenderOptions(
                 width=width,
                 height=height,
@@ -597,20 +588,59 @@ def render_custom_template_asset(
                 alpha=bool(alpha),
                 alpha_format="webm",
             )
-            media = _render_card_html(
-                prepared,
-                values,
+            media = render_managed_template(
+                record,
                 final_path,
-                options,
+                payload=values,
+                style=style,
+                options=options,
+                aspect_preset=aspect_preset,
+                wallpapers_dir=Path(wallpapers_dir) if wallpapers_dir else None,
             )
-        finally:
-            prepared.unlink(missing_ok=True)
-    if alpha and not probe_webm_has_alpha(final_path):
-        final_path.unlink(missing_ok=True)
-        raise MotionRenderError(
-            "alpha_channel_missing",
-            f"rendered template has no alpha channel: {final_path}",
-        )
+        elif "__vfSetTime" in raw_html:
+            from .renderer import inject_safe_area_html
+
+            html_content = inject_safe_area_html(
+                raw_html,
+                width,
+                height,
+                aspect_preset,
+            )
+            media = render_html_alpha_webm(
+                html_content,
+                final_path,
+                width=width,
+                height=height,
+                fps=int(fps),
+                duration_sec=float(duration_sec),
+                aspect_preset=aspect_preset,
+            )
+        else:
+            prepared = final_path.with_name(f".{final_path.stem}.prepared.html")
+            try:
+                prepare_animatable_html(raw_html, prepared)
+                options = RenderOptions(
+                    width=width,
+                    height=height,
+                    fps=int(fps),
+                    duration_sec=float(duration_sec),
+                    alpha=bool(alpha),
+                    alpha_format="webm",
+                )
+                media = _render_card_html(
+                    prepared,
+                    values,
+                    final_path,
+                    options,
+                )
+            finally:
+                prepared.unlink(missing_ok=True)
+    except MotionRenderError as exc:
+        if alpha:
+            final_path.unlink(missing_ok=True)
+        raise _normalize_alpha_error(exc) from exc
+    if alpha:
+        _require_verified_alpha(final_path, "rendered custom template")
     if use_cache:
         cache_store(cache_root, key, final_path, suffix=suffix)
     return _build_result(

@@ -23,6 +23,7 @@ from vf_vault.render.styles_config import (
 from vf_vault.render.wallpapers import WallpaperConfig
 from vf_vault.render_bridge import (
     preview_template_via_mograph,
+    render_card_via_mograph,
     render_site3d_via_mograph,
     render_template_via_mograph,
 )
@@ -194,13 +195,6 @@ class RenderOptions(BaseModel):
     encoder: VideoEncoder = "auto"
 
 
-_TEMPLATES_DIR = Path(__file__).parent / "templates"
-_TWEET_TEMPLATE = _TEMPLATES_DIR / "tweet_card.html"
-_SITE_TEMPLATE = _TEMPLATES_DIR / "site_3d.html"
-_HEADLINE_TEMPLATE = _TEMPLATES_DIR / "headline_card.html"
-_QUOTE_TEMPLATE = _TEMPLATES_DIR / "quote_card.html"
-
-
 def _validate_options(options: RenderOptions) -> int:
     if options.duration_sec <= 0 or options.fps <= 0:
         raise ValueError("duration_sec e fps devem ser > 0")
@@ -322,12 +316,20 @@ def render_tweet_card(
     data["media_data_uri"] = _ensure_data_uri(payload.media_data_uri)
     data["alpha"] = effective_alpha
     encode_options = resolved.model_copy(update={"alpha": effective_alpha})
-    return render_html_template(
-        _TWEET_TEMPLATE,
-        data,
-        Path(output_path),
-        encode_options,
-    )
+    try:
+        result = render_card_via_mograph(
+            "tweet",
+            data,
+            Path(output_path),
+            options=encode_options,
+            aspect_preset=_aspect_from_dimensions(
+                encode_options.width,
+                encode_options.height,
+            ),
+        )
+    except Exception as exc:
+        raise RenderTemplateError(str(exc)) from exc
+    return _media_info_from_result(result, encode_options)
 
 
 def resolve_site_wallpaper_payload(
@@ -416,12 +418,20 @@ def render_headline_card(
     data["image_data_uri"] = _ensure_data_uri(payload.image_data_uri)
     data["alpha"] = effective_alpha
     encode_options = resolved.model_copy(update={"alpha": effective_alpha})
-    return render_html_template(
-        _HEADLINE_TEMPLATE,
-        data,
-        Path(output_path),
-        encode_options,
-    )
+    try:
+        result = render_card_via_mograph(
+            "headline",
+            data,
+            Path(output_path),
+            options=encode_options,
+            aspect_preset=_aspect_from_dimensions(
+                encode_options.width,
+                encode_options.height,
+            ),
+        )
+    except Exception as exc:
+        raise RenderTemplateError(str(exc)) from exc
+    return _media_info_from_result(result, encode_options)
 
 
 def render_quote_card(
@@ -437,12 +447,20 @@ def render_quote_card(
     data: dict[str, object] = payload.model_dump(mode="json")
     data["alpha"] = effective_alpha
     encode_options = resolved.model_copy(update={"alpha": effective_alpha})
-    return render_html_template(
-        _QUOTE_TEMPLATE,
-        data,
-        Path(output_path),
-        encode_options,
-    )
+    try:
+        result = render_card_via_mograph(
+            "quote",
+            data,
+            Path(output_path),
+            options=encode_options,
+            aspect_preset=_aspect_from_dimensions(
+                encode_options.width,
+                encode_options.height,
+            ),
+        )
+    except Exception as exc:
+        raise RenderTemplateError(str(exc)) from exc
+    return _media_info_from_result(result, encode_options)
 
 
 def render_preview_png(

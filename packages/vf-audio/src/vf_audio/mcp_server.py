@@ -3,11 +3,7 @@
 from __future__ import annotations
 
 import argparse
-import inspect
 import json
-from collections.abc import Callable
-from dataclasses import asdict
-from functools import wraps
 from pathlib import Path
 from typing import Any, Literal
 
@@ -25,10 +21,11 @@ from vf_core.contracts import (
 )
 from vf_core.env import configure_clean_cli, load_workspace_env
 from vf_core.envelope import BaseTimeline, base_timeline_from_video
-from vf_core.ffmpeg import CoreMediaError, find_ffmpeg, find_ffprobe
-from vf_core.mcp_common import resolve_job_profile
-from vf_core.melt import find_melt
-from vf_core.nvenc import probe_nvenc
+from vf_core.mcp_common import (
+    base_media_health,
+    build_tool_guard,
+    resolve_job_profile,
+)
 from vf_core.timeline_occupancy import load_timeline_occupancy
 from vf_core.transcript import resolve_transcript
 from vf_core.workspace import resolve_project_root
@@ -84,72 +81,7 @@ _FIX_HINTS = {
 }
 
 
-def _error_code(exc: Exception) -> str:
-    if isinstance(exc, CoreMediaError):
-        if exc.code in {"melt_not_found", "output_file_locked"}:
-            return exc.code
-        return "media_error"
-    if isinstance(exc, FileNotFoundError):
-        if "transcript_not_found" in str(exc):
-            return "transcript_not_found"
-        if "audio_asset_missing" in str(exc):
-            return "audio_asset_missing"
-        if "audio_manifest_missing" in str(exc):
-            return "audio_manifest_missing"
-        return "media_error"
-    if isinstance(exc, PermissionError):
-        return "output_file_locked"
-    message = str(exc)
-    for code in (
-        "missing_audio_input",
-        "empty_audio_plan",
-        "audio_asset_missing",
-        "audio_candidate_not_found",
-        "audio_manifest_missing",
-        "sfx_out_of_bounds",
-        "music_out_of_bounds",
-        "audio_track_too_short",
-        "missing_audio_query",
-        "vault_empty_no_fallback",
-        "vault_unavailable",
-        "invalid_enum_tag",
-        "invalid_kind",
-        "transcript_not_found",
-        "invalid_transcript_schema",
-        "melt_not_found",
-        "output_file_locked",
-        "validation_error",
-        "media_error",
-    ):
-        if code in message:
-            return code
-    if isinstance(exc, (ValueError, TypeError)):
-        return "validation_error"
-    return "media_error"
-
-
-def _tool_error(fn: Callable[..., Any], exc: Exception) -> dict[str, Any]:
-    code = _error_code(exc)
-    return {
-        "ok": False,
-        "error_code": code,
-        "message": f"{type(exc).__name__}: {exc}",
-        "fix_hint": _FIX_HINTS.get(code, _FIX_HINTS["media_error"]),
-    }
-
-
-def tool_guard(fn: Callable[..., Any]) -> Callable[..., Any]:
-    signature = inspect.signature(fn)
-
-    @wraps(fn)
-    def guarded(*args: Any, **kwargs: Any) -> dict[str, Any]:
-        try:
-            return fn(*args, **kwargs)
-        except Exception as exc:
-            return _tool_error(fn, exc)
-
-    guarded.__signature__ = signature  # type: ignore[attr-defined]
-    return guarded
+tool_guard = build_tool_guard(_FIX_HINTS)
 
 
 def _approved_media_health() -> dict[str, Any]:
@@ -161,23 +93,8 @@ def _approved_media_health() -> dict[str, Any]:
     }
 
 
-def _health_payload() -> dict[str, Any]:
-    ffmpeg: str | None = None
-    ffprobe: str | None = None
-    nvenc_payload: dict[str, object] | None = None
-    try:
-        ffmpeg = find_ffmpeg()
-    except CoreMediaError:
-        pass
-    try:
-        ffprobe = find_ffprobe()
-    except CoreMediaError:
-        pass
-    try:
-        nvenc_payload = asdict(probe_nvenc())
-    except CoreMediaError:
-        pass
-    melt = find_melt()
+def _health_payload(work_dir: str = "") -> dict[str, Any]:
+    base = base_media_health(work_dir)
     provider_status = providers_status()
     keyed = [
         name for name in ("freesound", "jamendo", "coverr") if provider_status[name]["configured"]
@@ -200,14 +117,9 @@ def _health_payload() -> dict[str, Any]:
         ),
     }
     return {
-        "ok": bool(ffmpeg and ffprobe),
+        **base,
         "version": __version__,
         "vf_core_version": vf_core_version,
-        "ffmpeg": ffmpeg,
-        "ffprobe": ffprobe,
-        "melt_path": str(melt) if melt is not None else None,
-        "melt_ok": melt is not None,
-        "nvenc": nvenc_payload,
         "providers": provider_status,
         "capability_summary": capability_summary,
         "approved_media": _approved_media_health(),
@@ -335,7 +247,7 @@ def _find_captions_plan(
 @tool_guard
 def audio_health_impl(work_dir: str = "") -> dict[str, Any]:
     """Report FFmpeg, melt, NVENC, providers and package versions."""
-    return _health_payload()
+    return _health_payload(work_dir)
 
 
 @mcp.tool

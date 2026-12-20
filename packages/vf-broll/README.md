@@ -6,13 +6,13 @@ intermediário), com Ken Burns via `qtblend`.
 ## Instalação
 
 O fluxo oficial é o instalador unificado da raiz
-(`instalar_vf_studio.bat`), que instala `vf-core`, `vf-cut`, `vf-captions` e
+(`instalar_videoflow.bat`), que instala `vf-core`, `vf-cut`, `vf-captions` e
 `vf-broll`, valida os quatro e registra todos os MCPs.
 
-1. No Windows, execute `instalar_vf_studio.bat` na raiz do bundle.
+1. No Windows, execute `instalar_videoflow.bat` na raiz do bundle.
 2. Para preparar outra pasta de edição:
    ```bat
-   preparar_pasta_vf_studio.bat "C:\Edicao\MeuProjeto"
+   preparar_pasta_videoflow.bat "C:\Edicao\MeuProjeto"
    ```
 
 ## Chaves opcionais
@@ -21,7 +21,7 @@ O fluxo oficial é o instalador unificado da raiz
   `COVERR_API_KEY` habilitam os provedores com chave (Unsplash:
   fotos com tracking `download_location`; Coverr: vídeos, com
   `allow_ai_generated=False` por padrão). Configure pelo
-  `configurar_apis.bat` da raiz.
+  `videoflow.bat apis` da raiz.
 - Sem chaves, a cascata usa `openverse` e `wikimedia` (keyless) e depois
   `local_media_dir`. Nenhuma chave é gravada em `opencode.json` nem logada.
 - Use `providers_status()` ou `broll_health` para ver o que está disponível.

@@ -1442,23 +1442,30 @@ def _vault_search_audio_candidates(
     cooldown_window: int = vault_adapter.DEFAULT_COOLDOWN_WINDOW,
     vault_data_dir: str | Path | None = None,
     vault_runner: object | None = None,
+    vault_adapter_instance: object | None = None,
 ) -> list[AudioCandidate]:
-    payload = vault_adapter.query_vault(
-        kind,
-        query,
-        required_tags=required_tags,
-        prefer_tags=prefer_tags,
-        asset_ids=asset_ids,
-        orientation="any",
-        min_score=float(min_score),
-        limit=int(limit),
-        exclude_ids=exclude_ids,
-        recent_used_ids=recent_used_ids,
-        cooldown_window=int(cooldown_window),
-        strict_enum=True,
-        data_dir=vault_data_dir,
-        runner=vault_runner,  # type: ignore[arg-type]
-    )
+    query_kwargs = {
+        "required_tags": required_tags,
+        "prefer_tags": prefer_tags,
+        "asset_ids": asset_ids,
+        "orientation": "any",
+        "min_score": float(min_score),
+        "limit": int(limit),
+        "exclude_ids": exclude_ids,
+        "recent_used_ids": recent_used_ids,
+        "cooldown_window": int(cooldown_window),
+        "strict_enum": True,
+    }
+    if vault_adapter_instance is not None:
+        payload = vault_adapter_instance.query(kind, query, **query_kwargs)
+    else:
+        payload = vault_adapter.query_vault(
+            kind,
+            query,
+            **query_kwargs,
+            data_dir=vault_data_dir,
+            runner=vault_runner,  # type: ignore[arg-type]
+        )
     items = payload.get("results") or payload.get("items") or []
     if not isinstance(items, list):
         return []
@@ -1484,12 +1491,16 @@ def _vault_has_media(
     *,
     vault_data_dir: str | Path | None = None,
     vault_runner: object | None = None,
+    vault_adapter_instance: object | None = None,
 ) -> bool:
     try:
-        payload = vault_adapter.catalog_enum_payload(
-            data_dir=vault_data_dir,
-            runner=vault_runner,  # type: ignore[arg-type]
-        )
+        if vault_adapter_instance is not None:
+            payload = vault_adapter_instance.catalog_payload()
+        else:
+            payload = vault_adapter.catalog_enum_payload(
+                data_dir=vault_data_dir,
+                runner=vault_runner,  # type: ignore[arg-type]
+            )
     except vault_adapter.VaultAdapterError:
         return False
     audio_ids = payload.get("audio_ids")
@@ -1587,6 +1598,7 @@ def search_audio(
     cooldown_window: int = vault_adapter.DEFAULT_COOLDOWN_WINDOW,
     vault_data_dir: str | Path | None = None,
     vault_runner: object | None = None,
+    vault_adapter_instance: object | None = None,
     vault_required_tags: Sequence[str] = (),
     vault_prefer_tags: Sequence[str] = (),
     vault_asset_ids: Sequence[int | str] | int | str | None = None,
@@ -1657,6 +1669,7 @@ def search_audio(
                 cooldown_window=cooldown_window,
                 vault_data_dir=vault_data_dir,
                 vault_runner=vault_runner,
+                vault_adapter_instance=vault_adapter_instance,
             )
         except vault_adapter.VaultAdapterError as exc:
             if exc.code in {"invalid_enum_tag", "vault_invalid_request"}:
@@ -1679,6 +1692,7 @@ def search_audio(
                 kind,
                 vault_data_dir=vault_data_dir,
                 vault_runner=vault_runner,
+                vault_adapter_instance=vault_adapter_instance,
             ):
                 raise ValueError(
                     "vault_empty_no_fallback: vf-vault sem áudio curado "
@@ -2111,6 +2125,10 @@ def search_audio_batch(
             )
     if not parsed:
         return [], []
+    shared_vault_adapter = vault_adapter.VaultAdapter(
+        data_dir=vault_data_dir,
+        runner=vault_runner,
+    )
 
     def _run_one(
         item: dict[str, Any],
@@ -2147,6 +2165,7 @@ def search_audio_batch(
                 cooldown_window=cooldown_window,
                 vault_data_dir=vault_data_dir,
                 vault_runner=vault_runner,
+                vault_adapter_instance=shared_vault_adapter,
                 vault_required_tags=vault_required_tags,
                 vault_prefer_tags=vault_prefer_tags,
                 vault_asset_ids=vault_asset_ids,

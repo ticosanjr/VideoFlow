@@ -16,6 +16,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field, model_validator
 from vf_core.browser import find_windows_browser
+from vf_core.ffmpeg import probe_webm_has_alpha
 
 from ..models import MotionRenderError
 from ..renderer import safe_area_css
@@ -211,6 +212,21 @@ _TWEET_TEMPLATE = _TEMPLATES_DIR / "tweet_card.html"
 _SITE_TEMPLATE = _TEMPLATES_DIR / "site_3d.html"
 _HEADLINE_TEMPLATE = _TEMPLATES_DIR / "headline_card.html"
 _QUOTE_TEMPLATE = _TEMPLATES_DIR / "quote_card.html"
+
+
+def _normalize_alpha_error(exc: MotionRenderError) -> MotionRenderError:
+    if exc.code in {"alpha_channel_missing", "mograph_alpha_missing"}:
+        return MotionRenderError("mograph_alpha_missing", str(exc))
+    return exc
+
+
+def _require_verified_alpha(path: Path, label: str) -> None:
+    if not probe_webm_has_alpha(path):
+        path.unlink(missing_ok=True)
+        raise MotionRenderError(
+            "mograph_alpha_missing",
+            f"{label} has no verified WebM VP9 alpha channel: {path}",
+        )
 
 
 def _validate_options(options: RenderOptions) -> int:
@@ -537,14 +553,24 @@ def render_html_template(
                         ) from exc
                     yield png
 
-            result = encode_png_stream(
-                frame_pngs(),
-                destination,
-                fps=options.fps,
-                alpha=effective_alpha,
-                alpha_format=options.alpha_format,
-                encoder=options.encoder,
-            )
+            try:
+                result = encode_png_stream(
+                    frame_pngs(),
+                    destination,
+                    fps=options.fps,
+                    alpha=effective_alpha,
+                    alpha_format=options.alpha_format,
+                    encoder=options.encoder,
+                )
+            except MotionRenderError as exc:
+                if effective_alpha:
+                    destination.unlink(missing_ok=True)
+                raise _normalize_alpha_error(exc) from exc
+            if (
+                effective_alpha
+                and options.alpha_format == "webm"
+            ):
+                _require_verified_alpha(destination, "rendered template")
             log_event(
                 "INFO",
                 "renderer",
@@ -884,14 +910,25 @@ def _render_job_with_browser(browser: Any, job: RenderJob) -> MediaInfo:
                     ) from exc
                 yield png
 
-        return encode_png_stream(
-            frame_pngs(),
-            Path(job.output_path),
-            fps=job.options.fps,
-            alpha=effective_alpha,
-            alpha_format=job.options.alpha_format,
-            encoder=job.options.encoder,
-        )
+        try:
+            result = encode_png_stream(
+                frame_pngs(),
+                Path(job.output_path),
+                fps=job.options.fps,
+                alpha=effective_alpha,
+                alpha_format=job.options.alpha_format,
+                encoder=job.options.encoder,
+            )
+        except MotionRenderError as exc:
+            if effective_alpha:
+                Path(job.output_path).unlink(missing_ok=True)
+            raise _normalize_alpha_error(exc) from exc
+        if effective_alpha and job.options.alpha_format == "webm":
+            _require_verified_alpha(
+                Path(job.output_path),
+                "rendered batch template",
+            )
+        return result
 
 
 def _run_render_chunk(chunk_json: str) -> str:

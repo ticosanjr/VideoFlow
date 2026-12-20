@@ -34,6 +34,7 @@ from vf_planner.mcp_server import (
     planner_health,
     planner_validate_edit_plan,
 )
+from vf_planner.planner import validate_plan_against_catalog
 
 ROOT = Path(__file__).resolve().parents[3]
 
@@ -617,18 +618,98 @@ def test_generate_edit_plan_fails_closed_after_retry_and_writes_debug(
             output_dir=tmp_path,
         )
     error = exc_info.value
-    assert error.code == "edit_plan_validation_failed"
+    assert error.code == "plan_enum_violation"
     assert {violation.code for violation in error.violations} >= {
         "track_overlap_v4"
     }
-    assert len(calls) == 2
+    assert len(calls) == 3
+    assert error.details["attempts"] == 3
     debug_path = tmp_path / "edit_plan_failed_debug.json"
     assert debug_path.is_file()
     debug = json.loads(debug_path.read_text(encoding="utf-8"))
-    assert debug["error_code"] == "edit_plan_validation_failed"
-    assert len(debug["attempts"]) == 2
+    assert debug["error_code"] == "plan_enum_violation"
+    assert len(debug["attempts"]) == 3
     assert debug["attempts"][0]["raw_response"] == raw
     assert not (tmp_path / "edit_plan.json").exists()
+
+
+def test_generate_edit_plan_repairs_on_second_retry_with_closed_enum(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        "vf_planner.llm_client.load_workspace_env",
+        lambda: [],
+    )
+    invalid_sfx = _valid_plan_payload()
+    invalid_sfx["sfx"][0]["vault_asset_id"] = 999  # type: ignore[index]
+    invalid_tag = _valid_plan_payload()
+    invalid_tag["music"][0]["required_tags"] = ["music:fantasma"]  # type: ignore[index]
+    calls: list[list[dict[str, str]]] = []
+
+    def fake_llm(messages: list[dict[str, str]]) -> str:
+        calls.append(messages)
+        if len(calls) == 1:
+            return json.dumps(invalid_sfx, ensure_ascii=False)
+        if len(calls) == 2:
+            return json.dumps(invalid_tag, ensure_ascii=False)
+        return json.dumps(_valid_plan_payload(), ensure_ascii=False)
+
+    plan = generate_edit_plan(
+        _transcript(),
+        _recipe(),
+        vault_enum=_catalog(),
+        llm_callable=fake_llm,
+        output_dir=tmp_path,
+    )
+    assert isinstance(plan, EditPlan)
+    assert len(calls) == 3
+    first_repair = calls[1][-1]["content"]
+    assert "asset_not_in_vault_enum" in first_repair
+    assert "999" in first_repair
+    assert "1, 2, 3" in calls[1][-1]["content"]
+    second_repair = calls[2][-1]["content"]
+    assert "tag_not_in_vault_enum" in second_repair
+    assert "music:ambient" in second_repair
+    assert (tmp_path / "edit_plan.json").is_file()
+
+
+def test_validate_plan_against_catalog_reports_all_closed_enum_violations() -> None:
+    valid = EditPlan.model_validate(_valid_plan_payload())
+    assert validate_plan_against_catalog(valid, _catalog(), _recipe()) == []
+
+    payload = _valid_plan_payload()
+    payload["brolls"][0]["vault_asset_id"] = 999  # type: ignore[index]
+    payload["brolls"][0]["required_tags"] = ["tag:fantasma"]  # type: ignore[index]
+    payload["brolls"][0]["end_sec"] = 75.0  # type: ignore[index]
+    payload["mographs"][0]["template"] = "headline_card"  # type: ignore[index]
+    payload["camera_fx"][0]["effect"] = "pan_right"  # type: ignore[index]
+    payload["sfx"][0]["vault_asset_id"] = 999  # type: ignore[index]
+    payload["sfx"][0]["required_tags"] = ["tema:tech"]  # type: ignore[index]
+    payload["music"][0]["vault_asset_id"] = 999  # type: ignore[index]
+    payload["music"][0]["required_tags"] = ["sfx:whoosh"]  # type: ignore[index]
+    invalid = EditPlan.model_validate(payload)
+
+    violations = validate_plan_against_catalog(invalid, _catalog(), _recipe())
+    joined = "\n".join(violations)
+    assert "asset_not_in_vault_enum" in joined
+    assert "tag_not_in_vault_enum" in joined
+    assert "mograph_template_not_allowed" in joined
+    assert "camera_fx_effect_not_allowed" in joined
+    assert "interval_out_of_bounds" in joined
+    assert "sfx:pop" in joined
+    assert "tweet_card, site_3d" in joined
+    assert "zoom_in, pan_left" in joined
+
+    payload = _valid_plan_payload()
+    payload["mographs"][0]["template"] = "site_3d"  # type: ignore[index]
+    recipe = _recipe().model_copy(update={"allow_site_3d": False})
+    site_violations = validate_plan_against_catalog(
+        EditPlan.model_validate(payload),
+        _catalog(),
+        recipe,
+    )
+    assert any("allow_site_3d" in item for item in site_violations)
 
 
 def test_llm_api_requires_config_but_brief_only_works(

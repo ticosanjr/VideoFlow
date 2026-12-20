@@ -14,7 +14,14 @@ from vf_core.contracts import (
     MediaInputSpec,
 )
 
-StudioMode = Literal["single", "batch_independent", "multi_source"]
+StudioDecupEngine = Literal["vf_cut", "vf_decup", "ab"]
+StudioMode = Literal[
+    "single",
+    "batch_independent",
+    "multi_source",
+    "short_from_long",
+    "short_standalone",
+]
 StageName = Literal[
     "decup",
     "plan",
@@ -66,12 +73,17 @@ class StudioRunSpec(BaseModel):
       ``<output_dir>/<video_stem>/``; failures do not abort the batch.
     - ``multi_source``: one project composed from ``MediaInputSpec`` roles via
       ``vf_core.multi_source.build_multi_source_timeline``.
+    - ``short_from_long``: derives 9:16 Shorts from an existing
+      ``source_job_state`` without re-running decup/ASR.
+    - ``short_standalone``: runs a standalone vertical Short decup
+      (``decup_profile="aggressive"`` unless explicitly overridden).
     """
 
     model_config = ConfigDict(extra="forbid")
 
     mode: StudioMode = "single"
-    decup_engine: DecupEngine = "vf_cut"
+    decup_engine: StudioDecupEngine = "vf_cut"
+    ab_primary: DecupEngine = "vf_cut"
     decup_profile: DecupProfile = "balanced"
     inputs: list[MediaInputSpec] = Field(default_factory=list)
     channel_profile: str = "default"
@@ -118,11 +130,28 @@ class StudioRunSpec(BaseModel):
     short_count: int = Field(default=3, ge=0, le=10)
     short_windows: list[dict[str, Any]] = Field(default_factory=list)
     shorts_captions: bool = False
+    source_job_state: str = ""
 
     # Validation/runtime knobs.
     strict_validation: bool = True
     qa_timeout_sec: float = Field(default=0.0, ge=0.0)
     worker_timeout_sec: float = Field(default=1800.0, gt=0.0)
+
+    @field_validator("mode", mode="before")
+    @classmethod
+    def _normalize_mode(cls, value: object) -> object:
+        if isinstance(value, str):
+            cleaned = value.strip().lower().replace("-", "_")
+            if cleaned in {"batch", "batch_independent"}:
+                return "batch_independent"
+            if cleaned in {
+                "single",
+                "multi_source",
+                "short_from_long",
+                "short_standalone",
+            }:
+                return cleaned
+        return value
 
     @field_validator("decup_engine", mode="before")
     @classmethod
@@ -132,6 +161,21 @@ class StudioRunSpec(BaseModel):
             if cleaned == "vf_decup":
                 return "vf_decup"
             if cleaned in {"vf_cut", "vfcut"}:
+                return "vf_cut"
+            if cleaned == "ab":
+                return "ab"
+        return value
+
+    @field_validator("ab_primary", mode="before")
+    @classmethod
+    def _normalize_ab_primary(cls, value: object) -> object:
+        if value is None:
+            return "vf_cut"
+        if isinstance(value, str):
+            cleaned = value.strip().lower().replace("-", "_")
+            if cleaned == "vf_decup":
+                return "vf_decup"
+            if cleaned in {"vf_cut", "vfcut", ""}:
                 return "vf_cut"
         return value
 
@@ -155,7 +199,7 @@ class StudioRunSpec(BaseModel):
                 return cleaned
         return value
 
-    @field_validator("recipe_slug", "edit_plan_path", mode="before")
+    @field_validator("recipe_slug", "edit_plan_path", "source_job_state", mode="before")
     @classmethod
     def _normalize_plan_strings(cls, value: object) -> str:
         if value is None:
@@ -266,11 +310,13 @@ class StudioRunReport(BaseModel):
     input_paths: list[str] = Field(default_factory=list)
     job_state_path: str = ""
     final_kdenlive_path: str = ""
-    decup_engine: DecupEngine = "vf_cut"
+    decup_engine: StudioDecupEngine = "vf_cut"
     decup_profile: DecupProfile = "balanced"
     channel_profile: str = "default"
     stages_requested: list[str] = Field(default_factory=list)
     stages_completed: list[str] = Field(default_factory=list)
+    recipe_slug: str = ""
+    aspect_preset: AspectPreset = "landscape_16_9"
     stages_skipped: list[str] = Field(default_factory=list)
     stages_failed: list[str] = Field(default_factory=list)
     errors: list[dict[str, Any]] = Field(default_factory=list)
@@ -285,6 +331,8 @@ class StudioRunReport(BaseModel):
     qa_sheet_path: str = ""
     validation: dict[str, Any] = Field(default_factory=dict)
     melt_render: dict[str, Any] = Field(default_factory=dict)
+    timings_sec: dict[str, float] = Field(default_factory=dict)
+    run_summary_path: str = ""
     elapsed_sec: float = 0.0
     item_index: int | None = None
     items: list[StudioRunReport] = Field(default_factory=list)
@@ -307,6 +355,16 @@ class StudioRunReport(BaseModel):
         return self.stages_failed
 
     @property
+    def completed(self) -> list[StudioRunReport]:
+        """Batch items that completed successfully."""
+        return [item for item in self.items if item.ok]
+
+    @property
+    def failed(self) -> list[StudioRunReport]:
+        """Batch items that failed in isolation."""
+        return [item for item in self.items if not item.ok]
+
+    @property
     def final_path(self) -> str:
         return self.final_kdenlive_path
 
@@ -326,12 +384,39 @@ class StudioRunReport(BaseModel):
 
 
 StudioRunReport.model_rebuild()
+BatchRunReport = StudioRunReport
+
+
+class RunSummary(BaseModel):
+    """Strict compact summary written as ``run_summary.json``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    schema_version: Literal[1] = 1
+    ok: bool = True
+    mode: str = ""
+    recipe: str = ""
+    decup_engine: str = ""
+    decup_profile: str = ""
+    aspect_preset: str = ""
+    failed_stage: str = ""
+    error_code: str = ""
+    timings_sec: dict[str, float] = Field(default_factory=dict)
+    counts: dict[str, int] = Field(default_factory=dict)
+    validation_ok: bool = False
+    validation_errors: list[str] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+    artifacts: dict[str, str] = Field(default_factory=dict)
+
 
 __all__ = [
+    "BatchRunReport",
     "DEFAULT_STAGES",
     "FIXED_STAGE_ORDER",
     "PlannerMode",
+    "RunSummary",
     "StageName",
+    "StudioDecupEngine",
     "StudioMode",
     "StudioRunReport",
     "StudioRunSpec",

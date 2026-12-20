@@ -22,10 +22,19 @@ FORBIDDEN_SIBLING_MODULES = frozenset(
         "vf_planner",
     }
 )
+EXPECTED_PACKAGE_MODULES = frozenset({"vf_core", *FORBIDDEN_SIBLING_MODULES})
 
 
 def _module_name(package_dir: Path) -> str:
     return package_dir.name.replace("-", "_")
+
+
+def _package_dirs() -> list[Path]:
+    return [
+        path
+        for path in sorted(PACKAGES_DIR.iterdir())
+        if path.is_dir() and not path.name.startswith(".")
+    ]
 
 
 def _iter_imported_modules(
@@ -71,8 +80,13 @@ def _scan_package(package_dir: Path) -> list[str]:
 
 def test_no_cross_package_python_imports() -> None:
     assert PACKAGES_DIR.is_dir(), "packages/ directory must exist"
+    package_dirs = _package_dirs()
+    package_modules = {_module_name(path) for path in package_dirs}
+    assert package_modules == EXPECTED_PACKAGE_MODULES, (
+        "All 11 workspace packages must be covered by the import boundary "
+        f"gate: {sorted(EXPECTED_PACKAGE_MODULES)}"
+    )
     violations: list[str] = []
-    for package_dir in sorted(PACKAGES_DIR.iterdir()):
-        if package_dir.is_dir():
-            violations.extend(_scan_package(package_dir))
+    for package_dir in package_dirs:
+        violations.extend(_scan_package(package_dir))
     assert not violations, "Cross-package imports detected:\n" + "\n".join(violations)

@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import subprocess
+import sys
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 _STDERR_TAIL_LIMIT = 2000
+_FORCE_UV_VALUES = frozenset({"1", "true", "yes", "on"})
 
 
 class WorkerBridgeError(RuntimeError):
@@ -28,6 +31,58 @@ class WorkerBridgeError(RuntimeError):
         if stderr_tail:
             message = f"{message}: {stderr_tail}"
         super().__init__(message)
+
+
+def _force_uv_run() -> bool:
+    raw = os.environ.get("VF_FORCE_UV_RUN", "").strip().lower()
+    return raw in _FORCE_UV_VALUES
+
+
+def _venv_entry_executable(entry_script: str) -> Path | None:
+    if not sys.executable:
+        return None
+    bin_dir = Path(sys.executable).parent
+    names = [entry_script]
+    if not entry_script.lower().endswith(".exe"):
+        names.append(f"{entry_script}.exe")
+    for name in names:
+        candidate = bin_dir / name
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _module_available(module_name: str) -> bool:
+    if not module_name:
+        return False
+    try:
+        return importlib.util.find_spec(module_name) is not None
+    except (ImportError, ValueError, AttributeError):
+        return False
+
+
+def build_worker_command(
+    package_dir: Path | str,
+    entry_script: str,
+    module_name: str,
+    args: Sequence[str],
+) -> list[str]:
+    """Resolve a fast JSON worker command with ``uv run`` fallback."""
+    worker_args = [str(arg) for arg in args]
+    if not _force_uv_run():
+        executable = _venv_entry_executable(str(entry_script))
+        if executable is not None:
+            return [str(executable), *worker_args]
+        if _module_available(str(module_name)):
+            return [sys.executable, "-m", str(module_name), *worker_args]
+    return [
+        "uv",
+        "run",
+        "--project",
+        str(package_dir),
+        str(entry_script),
+        *worker_args,
+    ]
 
 
 def _stderr_tail(stderr: str) -> str:

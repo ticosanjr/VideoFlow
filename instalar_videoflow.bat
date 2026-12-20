@@ -7,8 +7,8 @@ set "PYTHONIOENCODING=utf-8"
 rem Wrapper 1-clique: delega para videoflow.bat install.
 rem Fluxo completo: where uv / astral.sh/uv/install.ps1; where ffmpeg / where ffprobe / winget install Gyan.FFmpeg;
 rem taskkill /F /IM vf-cut-mcp.exe (e demais *-mcp.exe); scripts\free_port.py porta 64011;
-rem tools\vf_studio_setup.py install; TesteRapido/ + vault_seed/; health dos pacotes.
+rem where melt (Kdenlive opcional para render opt-in); tools\vf_studio_setup.py install; TesteRapido/ + vault_seed/; health dos pacotes.
 call "%~dp0videoflow.bat" install %*
 set "RC=%errorlevel%"
-if "%~1"=="" pause
+if not "%RC%"=="0" if "%CI%"=="" pause
 endlocal & exit /b %RC%

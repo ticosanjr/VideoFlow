@@ -10,6 +10,40 @@ import pytest
 from vf_cut import models
 
 
+def _mark_if_absent(item: pytest.Item, marker: pytest.MarkDecorator) -> None:
+    name = marker.name
+    if not any(existing.name == name for existing in item.iter_markers()):
+        item.add_marker(marker)
+
+
+def pytest_collection_modifyitems(
+    config: pytest.Config,
+    items: list[pytest.Item],
+) -> None:
+    _ = config
+    tests_dir = Path(__file__).resolve().parent
+    for item in items:
+        raw_path = getattr(item, "fspath", None)
+        if raw_path is None:
+            raw_path = getattr(item, "path", "")
+        item_path = Path(str(raw_path))
+        if item_path.resolve().parent != tests_dir:
+            continue
+        filename = item_path.name
+        if filename in {
+            "test_smoke.py",
+            "test_v45_cli_parity_health_and_gates.py",
+        }:
+            _mark_if_absent(item, pytest.mark.core)
+            _mark_if_absent(item, pytest.mark.smoke)
+            continue
+        if filename.startswith("test_v") and filename[6:7] in {"1", "2", "3", "4"}:
+            _mark_if_absent(item, pytest.mark.extended)
+            lowered = filename.lower()
+            if "ui" in lowered or "webui" in lowered:
+                _mark_if_absent(item, pytest.mark.ui)
+
+
 @pytest.fixture(scope="session")
 def ffmpeg() -> str:
     path = shutil.which("ffmpeg")

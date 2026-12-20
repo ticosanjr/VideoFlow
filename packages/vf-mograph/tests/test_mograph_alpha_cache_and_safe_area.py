@@ -221,7 +221,9 @@ def test_card_cache_hit_skips_render_and_emits_timing(
     timing = AssetTimingMeta.model_validate(result["timing"])
     assert timing.duration_ms == 1500
     assert timing.peak_frame_ms == 240
+    assert timing.aspect == "portrait_9_16"
     assert timing.has_alpha is True
+    assert timing.content_hash
     manifest = read_json_model(Path(result["manifest_path"]), MotionRenderManifest)
     assert manifest.cache_hit is True
     assert manifest.cache_key == key
@@ -341,6 +343,41 @@ def _png_bytes() -> bytes:
     buffer = io.BytesIO()
     Image.new("RGBA", (32, 32), (255, 0, 0, 255)).save(buffer, format="PNG")
     return buffer.getvalue()
+
+
+def test_service_alpha_probe_failure_fails_with_mograph_alpha_missing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    out = tmp_path / "opaque-service.webm"
+
+    def fake_render(
+        _kind: str,
+        _payload: object,
+        output: Path,
+        _options: object,
+        **_kwargs: object,
+    ) -> object:
+        Path(output).write_bytes(b"opaque-webm")
+        return {"ok": True}
+
+    def opaque_probe(_path: object) -> bool:
+        return False
+
+    monkeypatch.setattr(service_module, "_render_card", fake_render)
+    monkeypatch.setattr(service_module, "probe_webm_has_alpha", opaque_probe)
+    with pytest.raises(MotionRenderError) as excinfo:
+        render_card_asset(
+            "stat",
+            dict(CARD_EXAMPLES["stat"]),
+            out,
+            duration_sec=0.5,
+            fps=2,
+            alpha=True,
+            use_cache=False,
+        )
+    assert excinfo.value.code == "mograph_alpha_missing"
+    assert not out.exists()
 
 
 def test_alpha_missing_and_vp9_missing_fail_closed(

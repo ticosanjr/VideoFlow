@@ -37,6 +37,12 @@ from vf_core.contracts import (  # noqa: E402
 
 _ALL_EFFECT_CHECKS = (
     "camera_fx_v1",
+    "camera_fx_zoom_in",
+    "camera_fx_zoom_out",
+    "camera_fx_drop_in",
+    "camera_fx_drop_out",
+    "camera_fx_pan_left",
+    "camera_fx_pan_right",
     "broll_video",
     "broll_image_ken_burns",
     "narrator_pip_v3",
@@ -154,6 +160,55 @@ def test_generate_fixtures_plan_is_valid_for_both_durations() -> None:
             vault_info=vault_info,
             screenshot_path="/tmp/vf_site.png",
         )
+
+
+def test_showcase_plan_includes_full_camera_fx_catalog() -> None:
+    recipe = load_recipe_spec(ROOT / "recipes" / "teste_completo.md")
+    vault = _vault_catalog()
+    vault_info = _vault_info()
+    required = list(showcase_runner._REQUIRED_CAMERA_FX)
+    assert required == [
+        "zoom_in",
+        "zoom_out",
+        "drop_in",
+        "drop_out",
+        "pan_left",
+        "pan_right",
+    ]
+    for duration in (5.3, 9.5, 12.0):
+        seed = showcase_fixtures.build_showcase_edit_plan(
+            edited_duration_sec=duration,
+            recipe=recipe,
+            vault_enum=vault,
+            vault_info=vault_info,
+            screenshot_path="/tmp/vf_site.png",
+        )
+        plan = showcase_runner._ensure_full_showcase_plan(
+            seed,
+            duration=duration,
+            recipe=recipe,
+            vault_enum=vault,
+        )
+        assert [item.effect for item in plan.camera_fx] == required
+        for item in plan.camera_fx:
+            assert 0.0 <= item.start_sec < item.end_sec <= duration
+        for previous, current in zip(
+            plan.camera_fx,
+            plan.camera_fx[1:],
+            strict=False,
+        ):
+            assert previous.end_sec <= current.start_sec
+        assert validate_edit_plan(plan, recipe, vault, duration) == []
+        assert len(plan.brolls) == 2
+        assert {item.source for item in plan.brolls} == {"vault_id"}
+        assert all(item.pip_narrator for item in plan.brolls)
+        assert {item.template for item in plan.mographs} >= {
+            "lower_third",
+            "site_3d",
+        }
+        assert len(plan.sfx) == 2
+        assert len(plan.music) == 1
+        assert plan.captions.safe_area_enforced is True
 
 
 def test_golden_reference_is_deterministic_for_synthetic_phrases() -> None:
@@ -561,6 +616,12 @@ def test_run_showcase_report_contract_and_fail_closed(
     assert report["melt_executed"] is False
     assert report["missing_effects"] == []
     assert report["engines_validated"] == ["vf_cut", "vf_decup"]
+    assert report["camera_fx_catalog"] == list(
+        showcase_runner._REQUIRED_CAMERA_FX
+    )
+    for engine in ("vf_cut", "vf_decup"):
+        checks = report["effects"][engine]["checks"]
+        assert set(checks) >= set(_ALL_EFFECT_CHECKS)
     assert report["planner_mode_used"] == "explicit_plan"
     assert report["comparison_html_path"] == str(
         (target / "showcase_out" / "decup_comparison.html").resolve()

@@ -1870,12 +1870,19 @@ def create_short_project(
         original_job_path = Path(job_state_path).expanduser()
         original_job_dir = original_job_path.resolve().parent
         original_job = read_json_model(original_job_path, JobState)
-        base = _load_base_timeline(original_job, original_job_path)
-        transcript = _load_transcript(
-            original_job,
-            original_job_path,
-            Path(transcript_path) if transcript_path else None,
-        )
+        if not str(original_job.edited_transcript_path or "").strip():
+            raise ValueError("missing_source_transcript")
+        try:
+            base = _load_base_timeline(original_job, original_job_path)
+            transcript = _load_transcript(
+                original_job,
+                original_job_path,
+                Path(transcript_path) if transcript_path else None,
+            )
+        except FileNotFoundError as exc:
+            if transcript_path is None:
+                raise ValueError("missing_source_transcript") from exc
+            raise
         source_video = _resolve_path(
             original_job_path.parent,
             original_job.source_video,

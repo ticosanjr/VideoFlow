@@ -62,9 +62,6 @@ CardKind = Literal[
     "metric_grid",
 ]
 
-_TEMPLATES_DIR = Path(__file__).parent / "templates"
-
-
 class StatCardPayload(BaseModel):
     """Payload do card de número/KPI."""
 

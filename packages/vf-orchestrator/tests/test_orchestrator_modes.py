@@ -1225,6 +1225,219 @@ def test_multi_source_b_roll_source_round_robin_and_pip_metadata(
     assert hinted == pytest.approx([0.42, 0.35, 0.22, 0.30])
 
 
+def test_batch_missing_video_isolated_file_not_found(
+    media_templates: dict[str, Path],
+    tmp_path: Path,
+) -> None:
+    good_one = _copy_media(media_templates, tmp_path / "missing_one")
+    good_three = _copy_media(media_templates, tmp_path / "missing_three")
+    v1 = good_one["video"].with_name("um.mp4")
+    v3 = good_three["video"].with_name("tres.mp4")
+    good_one["video"].rename(v1)
+    good_three["video"].rename(v3)
+    missing = tmp_path / "dois.mp4"
+    root = tmp_path / "batch_missing_out"
+    fake = FakeWorkerRunner(
+        broll_asset=good_one["broll"],
+        music_asset=good_one["music"],
+        sfx_asset=good_one["sfx"],
+    )
+    studio = StudioRunner(worker_runner=fake, timeout_sec=30.0)
+    spec = StudioRunSpec(
+        mode="batch_independent",
+        inputs=[str(v1), str(missing), str(v3)],
+        output_dir=str(root),
+        decup_engine="vf_cut",
+        decup_profile="balanced",
+        stages=["decup"],
+    )
+    report = studio.run(spec)
+    assert report.ok is False
+    assert len(report.items) == 3
+    assert [item.ok for item in report.items] == [True, False, True]
+    assert len(report.completed) == 2
+    assert len(report.failed) == 1
+    assert report.failed[0].errors[0]["code"] == "file_not_found"
+    assert report.failed[0].item_index == 1
+    assert report.errors[0]["input"] == str(missing)
+    assert Path(report.items[0].output_dir).is_dir()
+    assert Path(report.items[2].output_dir).is_dir()
+    assert not Path(report.items[1].output_dir).joinpath(
+        "um_final.kdenlive"
+    ).exists()
+
+
+def test_short_standalone_defaults_aggressive_and_respects_override(
+    media_templates: dict[str, Path],
+    tmp_path: Path,
+) -> None:
+    media = _copy_media(media_templates, tmp_path)
+    studio, fake = _make_runner(media)
+    default_report = studio.run(
+        StudioRunSpec(
+            mode="short_standalone",
+            inputs=[str(media["video"])],
+            output_dir=str(tmp_path / "short_standalone_default"),
+            channel_profile="default",
+            decup_engine="vf_cut",
+            stages=["decup"],
+        )
+    )
+    assert default_report.ok is True, default_report.errors
+    assert default_report.mode == "short_standalone"
+    assert fake.decup_requests[-1]["profile"] == "aggressive"
+
+    override_report = studio.run(
+        StudioRunSpec(
+            mode="short_standalone",
+            inputs=[str(media["video"])],
+            output_dir=str(tmp_path / "short_standalone_override"),
+            channel_profile="default",
+            decup_engine="vf_cut",
+            decup_profile="conservative",
+            stages=["decup"],
+        )
+    )
+    assert override_report.ok is True, override_report.errors
+    assert fake.decup_requests[-1]["profile"] == "conservative"
+
+
+def test_multi_source_missing_audio_raises_value_error(
+    media_templates: dict[str, Path],
+    tmp_path: Path,
+) -> None:
+    media = _copy_media(media_templates, tmp_path)
+    studio, fake = _make_runner(media)
+    spec = StudioRunSpec(
+        mode="multi_source",
+        inputs=[
+            MediaInputSpec(
+                path=str(media["video"]),
+                role="b_roll_source",
+                label="pool",
+            )
+        ],
+        output_dir=str(tmp_path / "multi_missing_audio"),
+        stages=["decup"],
+    )
+    with pytest.raises(ValueError, match="multi_source_missing_audio_track"):
+        studio.run(spec)
+    assert fake.decup_requests == []
+
+
+def test_short_from_long_reuses_decup_and_renders_portrait_mograph_captions(
+    media_templates: dict[str, Path],
+    tmp_path: Path,
+) -> None:
+    media = _copy_media(media_templates, tmp_path)
+    studio, fake = _make_runner(media)
+    long_report = studio.run(
+        StudioRunSpec(
+            mode="single",
+            inputs=[str(media["video"])],
+            output_dir=str(tmp_path / "short_source_long"),
+            channel_profile="default",
+            decup_engine="vf_cut",
+            decup_profile="balanced",
+            stages=["decup"],
+        )
+    )
+    assert long_report.ok is True, long_report.errors
+    source_job_path = Path(long_report.job_state_path)
+    decup_before = len(fake.decup_requests)
+    short_out = tmp_path / "short_from_long_out"
+    report = studio.run(
+        StudioRunSpec(
+            mode="short_from_long",
+            source_job_state=str(source_job_path),
+            output_dir=str(short_out),
+            channel_profile="default",
+            stages=["shorts", "mograph", "captions"],
+            short_windows=[
+                {
+                    "start_sec": 0.1,
+                    "end_sec": 0.8,
+                    "layout": "full_face",
+                    "short_name": "short_01",
+                }
+            ],
+        )
+    )
+    assert report.ok is True, report.errors
+    assert report.mode == "short_from_long"
+    assert len(fake.decup_requests) == decup_before
+    shorts_calls = fake.calls_for("vf-shorts", "create")
+    assert len(shorts_calls) == 1
+    short_cmd = shorts_calls[0]
+    assert short_cmd[short_cmd.index("--job-state") + 1] == str(source_job_path)
+    assert short_cmd[short_cmd.index("--source-mode") + 1] == "from_long_job"
+    caption_calls = fake.calls_for("vf-captions", "generate")
+    assert caption_calls
+    caption_cmd = caption_calls[-1]
+    assert caption_cmd[caption_cmd.index("--caption-size") + 1] == "grande"
+    assert caption_cmd[caption_cmd.index("--caption-position") + 1] == "lower_third"
+    assert fake.calls_for("vf-mograph", "apply")
+    created = report.artifacts["shorts"]
+    assert created
+    short_job = read_json_model(Path(created[0]["job_state_path"]), JobState)
+    assert short_job.aspect_preset == "portrait_9_16"
+    assert short_job.safe_area is not None
+    assert short_job.safe_area.aspect == "portrait_9_16"
+    assert report.artifacts["short_from_long"]["reused_decup"] is True
+    assert set(report.stages_completed) >= {"shorts", "mograph", "captions"}
+
+
+def test_short_from_long_missing_source_transcript_fails_closed(
+    media_templates: dict[str, Path],
+    tmp_path: Path,
+) -> None:
+    media = _copy_media(media_templates, tmp_path)
+    studio, fake = _make_runner(media)
+    source_job_path = tmp_path / "long_without_transcript_job.json"
+    write_json_atomic(
+        source_job_path,
+        JobState(
+            job_id="long_no_transcript",
+            project_dir=str(tmp_path),
+            source_video=str(media["video"].resolve()),
+            edited_transcript_path="",
+            completed_stages=["cut"],
+            layout_version=2,
+        ),
+    )
+    report = studio.run(
+        StudioRunSpec(
+            mode="short_from_long",
+            source_job_state=str(source_job_path),
+            output_dir=str(tmp_path / "short_missing_transcript"),
+            short_windows=[
+                {
+                    "start_sec": 0.1,
+                    "end_sec": 0.8,
+                    "layout": "full_face",
+                    "short_name": "short_01",
+                }
+            ],
+        )
+    )
+    assert report.ok is False
+    assert report.errors
+    assert report.errors[0]["code"] == "missing_source_transcript"
+    assert not fake.calls_for("vf-shorts", "create")
+
+
+def test_studio_mode_aliases_and_strict_schema() -> None:
+    from pydantic import ValidationError
+
+    assert StudioRunSpec(mode="batch").mode == "batch_independent"
+    assert StudioRunSpec(mode="short_from_long").mode == "short_from_long"
+    assert StudioRunSpec(mode="short_standalone").mode == "short_standalone"
+    with pytest.raises(ValidationError):
+        StudioRunSpec(mode="invalid_mode")
+    with pytest.raises(ValidationError):
+        StudioRunSpec(unlisted_field=True)
+
+
 def test_resume_after_audio_failure_skips_completed_stages(
     media_templates: dict[str, Path],
     tmp_path: Path,
@@ -1351,6 +1564,8 @@ def test_cli_health_catalog_and_compare_wiring(
             "single",
             "batch_independent",
             "multi_source",
+            "short_from_long",
+            "short_standalone",
         ]
 
         assert studio_cli.main(["health"]) == 0

@@ -17,6 +17,8 @@ from vf_core.edit_plan import (
     MusicIntent,
     SfxIntent,
 )
+from vf_core.profiles import ChannelProfile
+from vf_core.recipe_spec import RecipeSpec
 
 _KEYS_MOTION = frozenset(
     {
@@ -219,19 +221,80 @@ def _broll_item(intent: BrollIntent, index: int) -> dict[str, Any]:
     }
 
 
-def to_broll_payload(plan: EditPlan) -> dict[str, Any]:
+def _bool_flag(
+    recipe: RecipeSpec | None,
+    profile: ChannelProfile | None,
+    recipe_field: str,
+    profile_field: str,
+    *,
+    default: bool = True,
+) -> bool:
+    if recipe is not None:
+        return bool(getattr(recipe, recipe_field, default))
+    if profile is not None:
+        return bool(getattr(profile, profile_field, default))
+    return default
+
+
+def _hide_v1_flag(
+    recipe: RecipeSpec | None,
+    profile: ChannelProfile | None,
+) -> bool:
+    if recipe is not None:
+        return bool(recipe.hide_v1)
+    if profile is not None:
+        return bool(profile.hide_v1)
+    return False
+
+
+def _broll_enabled_flag(
+    recipe: RecipeSpec | None,
+    profile: ChannelProfile | None,
+) -> bool:
+    if recipe is not None:
+        return bool(recipe.broll_enabled)
+    if profile is not None:
+        return str(profile.broll_coverage_mode) != "off"
+    return True
+
+
+def to_broll_payload(
+    plan: EditPlan,
+    *,
+    recipe: RecipeSpec | None = None,
+    profile: ChannelProfile | None = None,
+) -> dict[str, Any]:
     """Translate ``plan.brolls`` into B-roll placement payload entries."""
-    placements = [
-        _broll_item(intent, index)
-        for index, intent in enumerate(plan.brolls, start=1)
-    ]
-    return {
+    enabled = _broll_enabled_flag(recipe, profile)
+    hide_v1 = _hide_v1_flag(recipe, profile)
+    allow_pip = bool(recipe.allow_pip_narrator) if recipe is not None else True
+    placements: list[dict[str, Any]] = []
+    if enabled:
+        for index, intent in enumerate(plan.brolls, start=1):
+            item = _broll_item(intent, index)
+            if not allow_pip:
+                item["pip_narrator"] = False
+            placements.append(item)
+    payload: dict[str, Any] = {
         "aspect_preset": plan.aspect_preset,
         "source_mode": "vault_only",
         "placements": placements,
         "items": placements,
         "count": len(placements),
     }
+    if recipe is not None or profile is not None:
+        full_cover = hide_v1 or (
+            profile is not None
+            and str(profile.broll_coverage_mode) == "full_cover"
+        )
+        payload.update(
+            {
+                "enabled": enabled,
+                "hide_v1": hide_v1,
+                "full_cover": bool(full_cover),
+            }
+        )
+    return payload
 
 
 def _mograph_item(intent: MoGraphIntent, index: int) -> dict[str, Any]:
@@ -275,16 +338,49 @@ def _camera_fx_item(intent: CameraFxIntent, index: int) -> dict[str, Any]:
     }
 
 
-def to_mograph_payload(plan: EditPlan) -> dict[str, Any]:
+def to_mograph_payload(
+    plan: EditPlan,
+    *,
+    recipe: RecipeSpec | None = None,
+    profile: ChannelProfile | None = None,
+) -> dict[str, Any]:
     """Translate ``plan.mographs`` and ``plan.camera_fx`` into motion payloads."""
-    mograph_items = [
-        _mograph_item(intent, index)
-        for index, intent in enumerate(plan.mographs, start=1)
-    ]
-    camera_items = [
-        _camera_fx_item(intent, index)
-        for index, intent in enumerate(plan.camera_fx, start=1)
-    ]
+    mograph_enabled = _bool_flag(
+        recipe,
+        profile,
+        "mograph_enabled",
+        "motion_graphics_enabled",
+    )
+    camera_enabled = _bool_flag(
+        recipe,
+        profile,
+        "camera_fx_enabled",
+        "camera_fx_enabled",
+    )
+    allowed_templates = (
+        {str(template) for template in recipe.allowed_mograph_templates}
+        if recipe is not None
+        else None
+    )
+    mograph_items: list[dict[str, Any]] = []
+    if mograph_enabled:
+        for index, intent in enumerate(plan.mographs, start=1):
+            template = str(intent.template or "").strip()
+            if allowed_templates is not None and template not in allowed_templates:
+                continue
+            if (
+                recipe is not None
+                and template == "site_3d"
+                and not recipe.allow_site_3d
+            ):
+                continue
+            mograph_items.append(_mograph_item(intent, index))
+    camera_items: list[dict[str, Any]] = []
+    if camera_enabled:
+        camera_items = [
+            _camera_fx_item(intent, index)
+            for index, intent in enumerate(plan.camera_fx, start=1)
+        ]
     cards = [item for item in mograph_items if item["category"] == "card"]
     lower_thirds = [
         item
@@ -296,7 +392,7 @@ def to_mograph_payload(plan: EditPlan) -> dict[str, Any]:
     ]
     site_3d = [item for item in mograph_items if item["category"] == "site_3d"]
     items = [*mograph_items, *camera_items]
-    return {
+    payload: dict[str, Any] = {
         "aspect_preset": plan.aspect_preset,
         "cards": cards,
         "lower_third": lower_thirds,
@@ -306,6 +402,16 @@ def to_mograph_payload(plan: EditPlan) -> dict[str, Any]:
         "items": items,
         "count": len(items),
     }
+    if recipe is not None or profile is not None:
+        payload.update(
+            {
+                "enabled": bool(mograph_enabled or camera_enabled),
+                "mograph_enabled": mograph_enabled,
+                "camera_fx_enabled": camera_enabled,
+                "hide_v1": _hide_v1_flag(recipe, profile),
+            }
+        )
+    return payload
 
 
 def _music_item(intent: MusicIntent, index: int) -> dict[str, Any]:
@@ -356,34 +462,97 @@ def _sfx_item(intent: SfxIntent, index: int) -> dict[str, Any]:
     }
 
 
-def to_audio_payload(plan: EditPlan) -> dict[str, Any]:
+def to_audio_payload(
+    plan: EditPlan,
+    *,
+    recipe: RecipeSpec | None = None,
+    profile: ChannelProfile | None = None,
+) -> dict[str, Any]:
     """Translate ``plan.sfx`` and ``plan.music`` into an audio payload."""
-    music = [
-        _music_item(intent, index)
-        for index, intent in enumerate(plan.music, start=1)
-    ]
-    sfx = [
-        _sfx_item(intent, index)
-        for index, intent in enumerate(plan.sfx, start=1)
-    ]
-    return {
+    music_enabled = _bool_flag(
+        recipe,
+        profile,
+        "music_enabled",
+        "music_enabled",
+    )
+    sfx_enabled = _bool_flag(
+        recipe,
+        profile,
+        "sfx_enabled",
+        "sfx_enabled",
+    )
+    music = (
+        [
+            _music_item(intent, index)
+            for index, intent in enumerate(plan.music, start=1)
+        ]
+        if music_enabled
+        else []
+    )
+    sfx = (
+        [
+            _sfx_item(intent, index)
+            for index, intent in enumerate(plan.sfx, start=1)
+        ]
+        if sfx_enabled
+        else []
+    )
+    payload: dict[str, Any] = {
         "aspect_preset": plan.aspect_preset,
         "source_mode": "vault_only",
         "music": music,
         "sfx": sfx,
         "count": len(music) + len(sfx),
     }
+    if recipe is not None or profile is not None:
+        voice_only = not music_enabled and not sfx_enabled
+        payload.update(
+            {
+                "music_enabled": music_enabled,
+                "sfx_enabled": sfx_enabled,
+                "voice_only": voice_only,
+                "normalize_dialogue": True,
+                "requested_sections": (["music"] if music_enabled else [])
+                + (["sfx"] if sfx_enabled else []),
+            }
+        )
+    return payload
 
 
-def to_captions_payload(plan: EditPlan) -> dict[str, Any]:
+def _caption_mode_for(
+    recipe: RecipeSpec | None,
+    profile: ChannelProfile | None,
+) -> str | None:
+    if recipe is not None:
+        return str(recipe.captions_mode)
+    if profile is not None:
+        mode = str(profile.caption_mode)
+        if mode in {"off", "smart", "full"}:
+            return mode
+        return "smart"
+    return None
+
+
+def to_captions_payload(
+    plan: EditPlan,
+    *,
+    recipe: RecipeSpec | None = None,
+    profile: ChannelProfile | None = None,
+) -> dict[str, Any]:
     """Translate ``plan.captions`` into a captions configuration payload."""
-    effective_mode = (
-        str(plan.captions.mode)
-        if bool(plan.captions.enabled) and str(plan.captions.mode) != "off"
-        else "off"
-    )
+    plan_mode = str(plan.captions.mode)
+    plan_enabled = bool(plan.captions.enabled) and plan_mode != "off"
+    configured_mode = _caption_mode_for(recipe, profile)
+    if configured_mode == "off" or not plan_enabled:
+        effective_mode = "off"
+    elif configured_mode in {"smart", "full"}:
+        effective_mode = configured_mode
+    elif plan_mode in {"smart", "full"}:
+        effective_mode = plan_mode
+    else:
+        effective_mode = "smart"
     return {
-        "enabled": bool(plan.captions.enabled) and effective_mode != "off",
+        "enabled": effective_mode != "off",
         "mode": effective_mode,
         "aspect_preset": plan.aspect_preset,
         "safe_area_enforced": bool(plan.captions.safe_area_enforced),

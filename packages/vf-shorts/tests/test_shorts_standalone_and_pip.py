@@ -15,7 +15,7 @@ from vf_core.contracts import (
     safe_area_for,
     write_json_atomic,
 )
-from vf_core.envelope import BaseTimeline
+from vf_core.envelope import BaseTimeline, base_timeline_from_video
 from vf_core.ffmpeg import find_ffmpeg, run_ffmpeg_safe
 from vf_core.kdenlive import validate_kdenlive_file
 
@@ -210,6 +210,113 @@ def test_standalone_vertical_profile_supports_nonstandard_4k_resolution() -> Non
     assert (sliced.profile.width, sliced.profile.height) == (1080, 1920)
     assert sliced.aspect_preset == "portrait_9_16"
     assert sliced.safe_area == safe_area_for("portrait_9_16")
+
+
+def test_from_long_job_reuses_transcript_aligned_words_and_forces_portrait(
+    tmp_path: Path,
+) -> None:
+    video = _make_video(tmp_path / "long.mp4", size="1280x720", seconds=3.0)
+    transcript = _vertical_transcript(video, width=1280, height=720, duration=3.0)
+    base = base_timeline_from_video(video)
+    base_path = tmp_path / "long_base.json"
+    write_json_atomic(base_path, base)
+    aligned_path = tmp_path / "aligned_words.json"
+    write_json_atomic(
+        aligned_path,
+        {
+            "entries": {
+                "words": [
+                    {
+                        "start_sample": 0,
+                        "end_sample": 24000,
+                        "word": "short",
+                    },
+                    {
+                        "start_sample": 48000,
+                        "end_sample": 72000,
+                        "word": "vertical",
+                    },
+                ]
+            }
+        },
+    )
+    job_path = tmp_path / "long_job.json"
+    write_json_atomic(
+        job_path,
+        JobState(
+            job_id="long_job",
+            project_dir=str(tmp_path.resolve()),
+            source_video=str(video.resolve()),
+            base_video=str(video.resolve()),
+            base_timeline_path=str(base_path.resolve()),
+            edited_transcript_path=str(transcript.resolve()),
+            cut_aligned_words_path=str(aligned_path.resolve()),
+            completed_stages=["cut"],
+            layout_version=2,
+            aspect_preset="landscape_16_9",
+        ),
+    )
+    result = create_short_project(
+        output_dir=tmp_path / "out",
+        start_sec=0.2,
+        end_sec=2.6,
+        job_state_path=job_path,
+        layout="full_face",
+        track_face=False,
+        short_name="short_from_long",
+        source_mode="from_long_job",
+    )
+    assert result.source_mode == "from_long_job"
+    assert result.layout == "full_face"
+    assert (result.width, result.height) == (1080, 1920)
+    assert result.safe_area == safe_area_for("portrait_9_16").model_dump(
+        mode="json"
+    )
+    short_job = read_json_model(Path(result.job_state_path), JobState)
+    assert short_job.aspect_preset == "portrait_9_16"
+    assert short_job.safe_area is not None
+    assert short_job.safe_area.aspect == "portrait_9_16"
+    assert short_job.edited_transcript_path != str(transcript.resolve())
+    assert short_job.cut_aligned_words_path
+    aligned_out = Path(short_job.cut_aligned_words_path)
+    assert aligned_out.is_file()
+    aligned_payload = json.loads(aligned_out.read_text(encoding="utf-8"))
+    assert aligned_payload["entries"]["words"]
+    sliced_base = read_json_model(Path(result.base_timeline_path), BaseTimeline)
+    assert sliced_base.aspect_preset == "portrait_9_16"
+    assert (sliced_base.profile.width, sliced_base.profile.height) == (1080, 1920)
+    sliced_transcript = read_json_model(
+        Path(result.edited_transcript_path),
+        EditedTranscript,
+    )
+    assert (sliced_transcript.width, sliced_transcript.height) == (1080, 1920)
+    assert not list(Path(result.output_dir).rglob("*.mp4"))
+
+
+def test_from_long_job_missing_source_transcript_fails_closed(
+    tmp_path: Path,
+) -> None:
+    video = _make_video(tmp_path / "long_missing.mp4", size="1280x720", seconds=2.0)
+    job_path = tmp_path / "long_missing_job.json"
+    write_json_atomic(
+        job_path,
+        JobState(
+            job_id="long_missing",
+            project_dir=str(tmp_path.resolve()),
+            source_video=str(video.resolve()),
+            edited_transcript_path="",
+            completed_stages=["cut"],
+            layout_version=2,
+        ),
+    )
+    with pytest.raises(ValueError, match="missing_source_transcript"):
+        create_short_project(
+            output_dir=tmp_path / "out",
+            start_sec=0.0,
+            end_sec=1.5,
+            job_state_path=job_path,
+            source_mode="from_long_job",
+        )
 
 
 def test_broll_with_face_pip_uses_v2_broll_and_v3_face_fallback(

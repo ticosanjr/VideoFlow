@@ -4,18 +4,46 @@ from __future__ import annotations
 
 import argparse
 import json
+from pathlib import Path
 from typing import Any
 
 from vf_core.cli_bridge import WorkerBridgeError
 from vf_core.env import configure_clean_cli, load_workspace_env
+from vf_core.envelope import strip_final_suffix
+from vf_core.melt import render_kdenlive_mp4
+from vf_core.validator import validate_final_project
 
 from . import __version__
-from .models import StudioRunSpec
-from .runner import StudioRunner, compare_decup, run_studio
+from .models import StudioRunReport, StudioRunSpec
+from .runner import (
+    StudioRunner,
+    compare_decup,
+    refresh_run_summary,
+    run_doctor,
+    run_studio,
+)
+
+_MELT_FIX_HINT = (
+    "Instale o Kdenlive/melt ou defina VF_MELT_PATH; "
+    "o .kdenlive validado foi preservado."
+)
 
 
 def _print(payload: dict[str, Any]) -> None:
     print(json.dumps(payload, ensure_ascii=False, indent=2))
+
+
+def _report_payload(report: StudioRunReport) -> dict[str, Any]:
+    payload = report.model_dump(mode="json")
+    if not report.ok and report.errors:
+        first = report.errors[0]
+        payload.setdefault(
+            "error_code",
+            str(first.get("code") or first.get("error_code") or ""),
+        )
+        if first.get("fix_hint") and not payload.get("fix_hint"):
+            payload["fix_hint"] = str(first.get("fix_hint"))
+    return payload
 
 
 def _add_common_options(parser: argparse.ArgumentParser) -> None:
@@ -55,8 +83,14 @@ def _add_common_options(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument(
         "--decup-engine",
+        choices=("vf_cut", "vf_decup", "ab"),
+        default=None,
+    )
+    parser.add_argument(
+        "--ab-primary",
         choices=("vf_cut", "vf_decup"),
         default=None,
+        help="motor primário no modo ab (default: vf_cut)",
     )
     parser.add_argument(
         "--decup-profile",
@@ -68,7 +102,20 @@ def _add_common_options(parser: argparse.ArgumentParser) -> None:
         default=None,
         help="lista separada por vírgulas (ex.: decup,broll,audio,captions,finalize)",
     )
-    parser.add_argument("--render-melt", action="store_true")
+    parser.add_argument(
+        "--render-mode",
+        choices=("none", "preview", "final"),
+        default="none",
+        help=(
+            "none (padrão 2b: só .kdenlive), preview (rascunho melt) "
+            "ou final (render melt)"
+        ),
+    )
+    parser.add_argument(
+        "--render-melt",
+        action="store_true",
+        help="alias legado para --render-mode final via runner",
+    )
     parser.add_argument(
         "--aspect-preset",
         choices=("landscape_16_9", "portrait_9_16", "square_1_1"),
@@ -122,6 +169,7 @@ def _add_common_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--narrator-pip-source", default="")
     parser.add_argument("--short-count", type=int, default=3)
     parser.add_argument("--shorts-captions", action="store_true")
+    parser.add_argument("--source-job-state", default="")
     parser.add_argument("--strict-validation", action="store_true", default=True)
     parser.add_argument("--qa-timeout", type=float, default=0.0)
     parser.add_argument("--worker-timeout", type=float, default=1800.0)
@@ -161,6 +209,8 @@ def _collect_role_inputs(args: argparse.Namespace) -> list[Any]:
 
 
 def _spec_from_args(args: argparse.Namespace, *, mode: str | None = None) -> StudioRunSpec:
+    render_mode = str(getattr(args, "render_mode", "none") or "none")
+    legacy_render_melt = bool(getattr(args, "render_melt", False))
     payload: dict[str, Any] = {
         "mode": mode
         or getattr(args, "mode", None)
@@ -169,7 +219,7 @@ def _spec_from_args(args: argparse.Namespace, *, mode: str | None = None) -> Stu
         "channel_profile": getattr(args, "channel_profile", "default"),
         "recipe_slug": getattr(args, "recipe_slug", None) or "youtube",
         "reuse_plan": bool(getattr(args, "reuse_plan", True)),
-        "render_melt": bool(getattr(args, "render_melt", False)),
+        "render_melt": bool(legacy_render_melt and render_mode == "none"),
         "aspect_preset": getattr(args, "aspect_preset", "landscape_16_9"),
         "auto_approve_clean": bool(getattr(args, "auto_approve_clean", False)),
         "use_cache": bool(getattr(args, "use_cache", True)),
@@ -207,9 +257,15 @@ def _spec_from_args(args: argparse.Namespace, *, mode: str | None = None) -> Stu
     engine = getattr(args, "decup_engine", None)
     if engine:
         payload["decup_engine"] = engine
+    ab_primary = getattr(args, "ab_primary", None)
+    if ab_primary:
+        payload["ab_primary"] = ab_primary
     decup_profile = getattr(args, "decup_profile", None)
     if decup_profile:
         payload["decup_profile"] = decup_profile
+    source_job_state = getattr(args, "source_job_state", "")
+    if source_job_state:
+        payload["source_job_state"] = str(source_job_state)
     stages = getattr(args, "stages", None)
     if stages:
         payload["stages"] = stages
@@ -232,7 +288,13 @@ def build_parser() -> argparse.ArgumentParser:
     run_parser.add_argument("--input", dest="input_args", action="append", default=[])
     run_parser.add_argument(
         "--mode",
-        choices=("single", "batch_independent", "multi_source"),
+        choices=(
+            "single",
+            "batch_independent",
+            "multi_source",
+            "short_from_long",
+            "short_standalone",
+        ),
         default=None,
     )
     run_parser.add_argument(
@@ -344,6 +406,19 @@ def build_parser() -> argparse.ArgumentParser:
     catalog_parser.add_argument("--workspace-root", default=None)
     catalog_parser.add_argument("--data-dir", default="")
     catalog_parser.add_argument("--json", action="store_true")
+
+    doctor_parser = subparsers.add_parser(
+        "doctor",
+        help="diagnóstico consolidado de ambiente, Vault e motores de decupagem",
+    )
+    doctor_parser.add_argument("--workspace-root", default=None)
+    doctor_parser.add_argument(
+        "--data-dir",
+        "--vault-data-dir",
+        dest="data_dir",
+        default="",
+    )
+    doctor_parser.add_argument("--json", action="store_true")
     return parser
 
 
@@ -361,6 +436,157 @@ def _resolve_run_mode(args: argparse.Namespace) -> str:
     return "single"
 
 
+def _append_report_error(report: StudioRunReport, error: dict[str, Any]) -> None:
+    report.ok = False
+    report.errors.append(error)
+    stage = str(error.get("stage") or "finalize")
+    if stage not in report.stages_failed:
+        report.stages_failed.append(stage)
+
+
+def _render_single_report(report: StudioRunReport, mode: str) -> None:
+    final_raw = str(report.final_kdenlive_path or "").strip()
+    if not final_raw:
+        _append_report_error(
+            report,
+            {
+                "stage": "finalize",
+                "code": "final_kdenlive_missing",
+                "message": f"--render-mode {mode} exige um .kdenlive final validado",
+                "fix_hint": "Inclua finalize nos estágios antes de solicitar render.",
+            },
+        )
+        return
+    final_path = Path(final_raw).expanduser().resolve()
+    if not final_path.is_file():
+        _append_report_error(
+            report,
+            {
+                "stage": "finalize",
+                "code": "file_not_found",
+                "message": f"projeto final não encontrado: {final_path}",
+                "fix_hint": "Reexecute o estágio finalize antes do render.",
+            },
+        )
+        return
+    out_dir = (
+        Path(report.output_dir).expanduser().resolve()
+        if report.output_dir
+        else final_path.parent
+    )
+    job_raw = str(report.job_state_path or "").strip()
+    if not job_raw or not Path(job_raw).expanduser().is_file():
+        _append_report_error(
+            report,
+            {
+                "stage": "finalize",
+                "code": "job_state_missing",
+                "message": "JobState ausente para validar o projeto antes do melt",
+                "fix_hint": "Reexecute o pipeline para produzir o job_state.",
+            },
+        )
+        return
+    job_path = Path(job_raw).expanduser().resolve()
+    validation = validate_final_project(
+        final_path,
+        job_path,
+        output_dir=out_dir,
+        require_zero_mp4=False,
+        write_reports=True,
+        strict_editorial=False,
+    )
+    report.validation = validation
+    report.artifacts["final_validation_report"] = str(
+        validation.get("report_path") or ""
+    )
+    if validation.get("ok") is not True:
+        errors = validation.get("errors")
+        error_list = list(errors) if isinstance(errors, list) else []
+        message = "; ".join(str(item) for item in error_list) or (
+            "final project validation failed"
+        )
+        _append_report_error(
+            report,
+            {
+                "stage": "finalize",
+                "code": "final_validation_failed",
+                "message": message,
+                "details": {
+                    "errors": error_list,
+                    "warnings": validation.get("warnings") or [],
+                },
+            },
+        )
+        return
+    stem = strip_final_suffix(final_path.stem) or "video"
+    melt_mode = "preview" if mode == "preview" else "final"
+    suffix = "preview" if melt_mode == "preview" else "final"
+    output_mp4 = out_dir / f"{stem}_{suffix}.mp4"
+    try:
+        rendered = render_kdenlive_mp4(
+            final_path,
+            output_mp4,
+            mode=melt_mode,
+        )
+    except Exception as exc:  # noqa: BLE001 - structured melt failure
+        code = str(getattr(exc, "code", "") or type(exc).__name__)
+        error: dict[str, Any] = {
+            "stage": "finalize",
+            "code": code,
+            "message": str(exc),
+        }
+        if code == "melt_not_found":
+            error["fix_hint"] = _MELT_FIX_HINT
+        _append_report_error(report, error)
+        return
+    if hasattr(rendered, "model_dump"):
+        melted = rendered.model_dump(mode="json")
+    elif isinstance(rendered, dict):
+        melted = dict(rendered)
+    else:
+        melted = {
+            "project_path": str(final_path),
+            "output_path": str(output_mp4),
+            "mode": melt_mode,
+        }
+    report.melt_render = melted
+    report.artifacts["melt_mp4"] = str(
+        melted.get("output_path") or output_mp4
+    )
+    report.artifacts["render_mode"] = melt_mode
+    if melt_mode == "preview":
+        report.artifacts["preview_mp4"] = report.artifacts["melt_mp4"]
+
+
+def _apply_render_mode(
+    report: StudioRunReport,
+    mode: str,
+) -> StudioRunReport:
+    if mode not in {"preview", "final"}:
+        return report
+    if report.items:
+        for item in report.items:
+            _apply_render_mode(item, mode)
+        failed = [item for item in report.items if not item.ok]
+        if failed:
+            report.ok = False
+            for item in failed:
+                for error in item.errors:
+                    entry = dict(error)
+                    if entry not in report.errors:
+                        report.errors.append(entry)
+            if "finalize" not in report.stages_failed:
+                report.stages_failed.append("finalize")
+        else:
+            rendered = [item for item in report.items if item.melt_render]
+            if rendered:
+                report.melt_render = dict(rendered[0].melt_render)
+        return report
+    if report.ok:
+        _render_single_report(report, mode)
+    return report
+
+
 def main(argv: list[str] | None = None) -> int:
     configure_clean_cli()
     load_workspace_env()
@@ -370,7 +596,9 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "run":
             mode = _resolve_run_mode(args)
             spec = _spec_from_args(args, mode=mode)
-            if not spec.inputs:
+            if not spec.inputs and not (
+                spec.mode == "short_from_long" and spec.source_job_state
+            ):
                 _print(
                     {
                         "ok": False,
@@ -384,7 +612,9 @@ def main(argv: list[str] | None = None) -> int:
                 output_dir=args.output_dir,
                 workspace_root=args.workspace_root,
             )
-            _print(report.model_dump(mode="json"))
+            report = _apply_render_mode(report, str(args.render_mode))
+            refresh_run_summary(report)
+            _print(_report_payload(report))
             return 0 if report.ok else 1
         if args.command == "plan-only":
             mode = _resolve_run_mode(args)
@@ -404,7 +634,9 @@ def main(argv: list[str] | None = None) -> int:
                 output_dir=args.output_dir,
                 workspace_root=args.workspace_root,
             )
-            _print(report.model_dump(mode="json"))
+            report = _apply_render_mode(report, str(args.render_mode))
+            refresh_run_summary(report)
+            _print(_report_payload(report))
             return 0 if report.ok else 1
         if args.command == "batch":
             spec = _spec_from_args(args, mode="batch_independent")
@@ -422,7 +654,9 @@ def main(argv: list[str] | None = None) -> int:
                 output_dir=args.output_dir,
                 workspace_root=args.workspace_root,
             )
-            _print(report.model_dump(mode="json"))
+            report = _apply_render_mode(report, str(args.render_mode))
+            refresh_run_summary(report)
+            _print(_report_payload(report))
             return 0 if report.ok else 1
         if args.command == "compare-decup":
             payload = compare_decup(
@@ -449,6 +683,13 @@ def main(argv: list[str] | None = None) -> int:
             payload = studio.catalog_enum(data_dir=args.data_dir)
             _print(payload)
             return 0
+        if args.command == "doctor":
+            payload = run_doctor(
+                workspace_root=args.workspace_root,
+                data_dir=args.data_dir,
+            )
+            _print(payload)
+            return 0 if payload.get("ok") is True else 1
     except (WorkerBridgeError, ValueError, OSError) as exc:
         code = getattr(exc, "code", "") or type(exc).__name__
         _print({"ok": False, "error_code": code, "message": str(exc)})

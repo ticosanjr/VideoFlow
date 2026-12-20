@@ -7,14 +7,14 @@ Kdenlive-first (`2b`, sem MP4 intermediário).
 ## Instalação
 
 O fluxo oficial é o instalador unificado da raiz
-(`instalar_vf_studio.bat`), que instala `vf-core`, `vf-cut`, `vf-captions`,
+(`instalar_videoflow.bat`), que instala `vf-core`, `vf-cut`, `vf-captions`,
 `vf-broll`, `vf-audio`, `vf-shorts` e `vf-mograph`, valida os pacotes e
 registra os MCPs.
 
-1. No Windows, execute `instalar_vf_studio.bat` na raiz do bundle.
+1. No Windows, execute `instalar_videoflow.bat` na raiz do bundle.
 2. Para preparar outra pasta de edição:
    ```bat
-   preparar_pasta_vf_studio.bat "C:\Edicao\MeuProjeto"
+   preparar_pasta_videoflow.bat "C:\Edicao\MeuProjeto"
    ```
 
 O render de templates usa o Edge/Chrome já instalado via Playwright (sem

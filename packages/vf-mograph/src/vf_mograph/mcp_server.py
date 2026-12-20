@@ -4,13 +4,9 @@ from __future__ import annotations
 
 import argparse
 import importlib.util
-import inspect
 import json
 import re
 import subprocess
-from collections.abc import Callable
-from dataclasses import asdict
-from functools import wraps
 from pathlib import Path
 from typing import Any, Literal
 
@@ -24,10 +20,12 @@ from vf_core.contracts import (
     read_json_model,
 )
 from vf_core.env import configure_clean_cli
-from vf_core.ffmpeg import CoreMediaError, find_ffmpeg, find_ffprobe
-from vf_core.mcp_common import load_job_transcript, resolve_job_profile
-from vf_core.melt import find_melt
-from vf_core.nvenc import probe_nvenc
+from vf_core.mcp_common import (
+    base_media_health,
+    build_tool_guard,
+    load_job_transcript,
+    resolve_job_profile,
+)
 from vf_core.transcript import locate_phrase, resolve_transcript
 
 from . import __version__
@@ -118,92 +116,7 @@ _FIX_HINTS = {
 }
 
 
-def _error_code(exc: Exception) -> str:
-    if isinstance(exc, TimeoutError):
-        message = str(exc)
-        if "motion_render_timeout" in message:
-            return "motion_render_timeout"
-        if "matte_model_not_cached" in message:
-            return "matte_model_not_cached"
-        if "matte_timeout" in message:
-            return "matte_timeout"
-    if isinstance(exc, CoreMediaError):
-        if exc.code in {
-            "melt_not_found",
-            "output_file_locked",
-            "browser_not_found",
-        }:
-            return exc.code
-        return "media_error"
-    if isinstance(exc, RuntimeError) and (
-        "matte_dependency_missing" in str(exc)
-    ):
-        return "matte_dependency_missing"
-    if isinstance(exc, FileNotFoundError) and (
-        "matte_model_not_cached" in str(exc)
-    ):
-        return "matte_model_not_cached"
-    if isinstance(exc, FileNotFoundError):
-        message = str(exc)
-        for code in (
-            "transcript_not_found",
-            "motion_asset_missing",
-        ):
-            if code in message:
-                return code
-        return "media_error"
-    message = str(exc)
-    if "invalid_matte_timeout_sec" in message:
-        return "invalid_matte_timeout_sec"
-    for code in (
-        "missing_motion_input",
-        "empty_motion_items",
-        "motion_asset_missing",
-        "motion_out_of_bounds",
-        "unknown_motion_template",
-        "browser_not_found",
-        "matte_dependency_missing",
-        "matte_model_not_cached",
-        "matte_timeout",
-        "motion_render_timeout",
-        "matte_window_too_long",
-        "invalid_matte_timeout_sec",
-        "transcript_not_found",
-        "invalid_transcript_schema",
-        "melt_not_found",
-        "output_file_locked",
-        "validation_error",
-        "media_error",
-    ):
-        if code in message:
-            return code
-    if isinstance(exc, (ValueError, TypeError)):
-        return "validation_error"
-    return "media_error"
-
-
-def _tool_error(fn: Callable[..., Any], exc: Exception) -> dict[str, Any]:
-    code = _error_code(exc)
-    return {
-        "ok": False,
-        "error_code": code,
-        "message": f"{type(exc).__name__}: {exc}",
-        "fix_hint": _FIX_HINTS.get(code, _FIX_HINTS["media_error"]),
-    }
-
-
-def tool_guard(fn: Callable[..., Any]) -> Callable[..., Any]:
-    signature = inspect.signature(fn)
-
-    @wraps(fn)
-    def guarded(*args: Any, **kwargs: Any) -> dict[str, Any]:
-        try:
-            return fn(*args, **kwargs)
-        except Exception as exc:
-            return _tool_error(fn, exc)
-
-    guarded.__signature__ = signature  # type: ignore[attr-defined]
-    return guarded
+tool_guard = build_tool_guard(_FIX_HINTS)
 
 
 def _frei0r_corners_ok(melt: Path | None) -> bool:
@@ -222,10 +135,8 @@ def _frei0r_corners_ok(melt: Path | None) -> bool:
     return "frei0r.c0rners" in (completed.stdout + completed.stderr)
 
 
-def _ffmpeg_codec_ok(codec: str) -> bool:
-    try:
-        ffmpeg = find_ffmpeg()
-    except CoreMediaError:
+def _ffmpeg_codec_ok(codec: str, ffmpeg: str | None) -> bool:
+    if not ffmpeg:
         return False
     try:
         completed = subprocess.run(
@@ -244,38 +155,23 @@ def _ffmpeg_codec_ok(codec: str) -> bool:
     )
 
 
-def _health_payload(smoke_matte: bool = False) -> dict[str, Any]:
-    ffmpeg: str | None = None
-    ffprobe: str | None = None
-    nvenc_payload: dict[str, object] | None = None
-    try:
-        ffmpeg = find_ffmpeg()
-    except CoreMediaError:
-        pass
-    try:
-        ffprobe = find_ffprobe()
-    except CoreMediaError:
-        pass
-    try:
-        nvenc_payload = asdict(probe_nvenc())
-    except CoreMediaError:
-        pass
-    melt = find_melt()
+def _health_payload(
+    smoke_matte: bool = False,
+    work_dir: str = "",
+) -> dict[str, Any]:
+    base = base_media_health(work_dir)
+    melt_path = str(base.get("melt_path") or "")
+    melt = Path(melt_path) if melt_path else None
     browser = find_windows_browser()
     matte_report = matte_health_check(smoke_test=smoke_matte)
-    vp9_ok = _ffmpeg_codec_ok("libvpx-vp9")
+    vp9_ok = _ffmpeg_codec_ok("libvpx-vp9", str(base.get("ffmpeg") or "") or None)
     return {
-        "ok": bool(ffmpeg and ffprobe),
+        **base,
         "version": __version__,
         "vf_core_version": vf_core_version,
-        "ffmpeg": ffmpeg,
-        "ffprobe": ffprobe,
         "vp9_encoder_ok": vp9_ok,
         "libvpx_vp9_ok": vp9_ok,
         "codecs": {"libvpx-vp9": vp9_ok},
-        "melt_path": str(melt) if melt is not None else None,
-        "melt_ok": melt is not None,
-        "nvenc": nvenc_payload,
         "browser_path": str(browser) if browser is not None else None,
         "playwright_ok": (
             importlib.util.find_spec("playwright") is not None
@@ -298,7 +194,7 @@ def motion_health_impl(
     smoke_matte: bool = False,
 ) -> dict[str, Any]:
     """Report FFmpeg, melt, NVENC, browser, Playwright and matte."""
-    return _health_payload(smoke_matte=smoke_matte)
+    return _health_payload(smoke_matte=smoke_matte, work_dir=work_dir)
 
 
 @mcp.tool

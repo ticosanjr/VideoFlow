@@ -15,7 +15,8 @@ import pytest
 from test_orchestrator_modes import FakeWorkerRunner as _BaseFakeWorkerRunner
 from vf_core.contracts import JobState, read_json_model, write_json_atomic
 from vf_core.edit_plan import EditPlan
-from vf_core.ffmpeg import find_ffmpeg, run_ffmpeg_safe
+from vf_core.ffmpeg import CoreMediaError, find_ffmpeg, run_ffmpeg_safe
+from vf_core.recipe_spec import RecipeSpec
 from vf_orchestrator import cli as studio_cli
 from vf_orchestrator import mcp_server
 from vf_orchestrator.models import StudioRunReport, StudioRunSpec
@@ -1210,3 +1211,245 @@ def test_planned_broll_query_only_and_fallback_flags(
     off_spec = studio_cli._spec_from_args(off_args, mode="single")
     assert off_spec.allow_external_fallback is False
     assert off_spec.audio_allow_external_fallback is True
+
+
+def test_plan_translator_honors_recipe_flags_without_phantom_workers() -> None:
+    plan = EditPlan.model_validate(_plan_payload())
+    disabled = RecipeSpec.model_validate(
+        {
+            **RECIPE_SPEC,
+            "slug": "disabled_flags",
+            "name": "Disabled Flags",
+            "hide_v1": True,
+            "broll_enabled": False,
+            "mograph_enabled": False,
+            "camera_fx_enabled": False,
+            "sfx_enabled": False,
+            "music_enabled": False,
+            "captions_mode": "off",
+        }
+    )
+    broll = to_broll_payload(plan, recipe=disabled)
+    assert broll["enabled"] is False
+    assert broll["items"] == []
+    assert broll["count"] == 0
+    assert broll["hide_v1"] is True
+    assert broll["full_cover"] is True
+
+    mograph = to_mograph_payload(plan, recipe=disabled)
+    assert mograph["enabled"] is False
+    assert mograph["mograph_enabled"] is False
+    assert mograph["camera_fx_enabled"] is False
+    assert mograph["items"] == []
+    assert mograph["cards"] == []
+    assert mograph["camera_fx"] == []
+    assert mograph["count"] == 0
+
+    audio = to_audio_payload(plan, recipe=disabled)
+    assert audio["music"] == []
+    assert audio["sfx"] == []
+    assert audio["count"] == 0
+    assert audio["voice_only"] is True
+    assert audio["normalize_dialogue"] is True
+    assert audio["music_enabled"] is False
+    assert audio["sfx_enabled"] is False
+    assert audio["source_mode"] == "vault_only"
+
+    captions = to_captions_payload(plan, recipe=disabled)
+    assert captions["enabled"] is False
+    assert captions["mode"] == "off"
+
+    partial = disabled.model_copy(
+        update={
+            "mograph_enabled": True,
+            "allowed_mograph_templates": ["lower_third"],
+            "sfx_enabled": True,
+            "captions_mode": "full",
+        }
+    )
+    filtered_mograph = to_mograph_payload(plan, recipe=partial)
+    assert filtered_mograph["mograph_enabled"] is True
+    assert filtered_mograph["camera_fx_enabled"] is False
+    assert [item["template"] for item in filtered_mograph["items"]] == [
+        "lower_third",
+    ]
+    assert filtered_mograph["camera_fx"] == []
+    filtered_audio = to_audio_payload(plan, recipe=partial)
+    assert filtered_audio["music"] == []
+    assert len(filtered_audio["sfx"]) == 1
+    assert filtered_audio["voice_only"] is False
+    assert to_captions_payload(plan, recipe=partial)["mode"] == "full"
+
+
+def test_cli_render_mode_preview_validates_then_renders_with_melt(
+    plan_media: dict[str, Path],
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    media = _copy_media(plan_media, tmp_path)
+    recipe_path = _write_recipe(tmp_path)
+    plan_path = tmp_path / "render_plan.json"
+    write_json_atomic(plan_path, _plan_payload())
+    out = tmp_path / "render_preview_out"
+    studio, fake = _make_runner(media)
+    spec = StudioRunSpec(
+        mode="single",
+        inputs=[str(media["video"])],
+        output_dir=str(out),
+        channel_profile="default",
+        recipe_slug=str(recipe_path),
+        planner_mode="explicit_plan",
+        edit_plan_path=str(plan_path),
+        stages=["decup", "plan", "mograph", "audio", "captions", "finalize"],
+    )
+    report = studio.run(spec)
+    assert report.ok is True, report.errors
+    final_path = Path(report.final_kdenlive_path)
+    assert final_path.is_file()
+    assert not list(out.glob("*.mp4"))
+
+    parser = studio_cli.build_parser()
+    default_args = parser.parse_args(["run", str(media["video"])])
+    assert default_args.render_mode == "none"
+    assert studio_cli._spec_from_args(default_args, mode="single").render_melt is False
+
+    order: list[str] = []
+    melt_calls: list[tuple[Path, Path, str]] = []
+    original_validate = studio_cli.validate_final_project
+
+    def wrapped_validate(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        order.append("validate")
+        return original_validate(*args, **kwargs)
+
+    def fake_melt(
+        project_path: Path,
+        output_path: Path,
+        *,
+        mode: str = "final",
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        _ = kwargs
+        order.append(f"melt:{mode}")
+        melt_calls.append((Path(project_path), Path(output_path), mode))
+        Path(output_path).write_bytes(b"preview-bytes")
+        return {
+            "project_path": str(project_path),
+            "output_path": str(output_path),
+            "mode": mode,
+            "codec": "libx264",
+            "duration_sec": 1.0,
+            "total_frames": 30,
+            "nvenc": False,
+        }
+
+    monkeypatch.setattr(studio_cli, "validate_final_project", wrapped_validate)
+    monkeypatch.setattr(studio_cli, "render_kdenlive_mp4", fake_melt)
+    monkeypatch.setattr(
+        studio_cli,
+        "run_studio",
+        lambda spec, **kwargs: report.model_copy(deep=True),
+    )
+    rc = studio_cli.main(
+        [
+            "run",
+            str(media["video"]),
+            "--output-dir",
+            str(out),
+            "--recipe",
+            str(recipe_path),
+            "--planner-mode",
+            "explicit_plan",
+            "--edit-plan",
+            str(plan_path),
+            "--stages",
+            "decup,plan,mograph,audio,captions,finalize",
+            "--render-mode",
+            "preview",
+        ]
+    )
+    payload = json.loads(capsys.readouterr().out)
+    assert rc == 0
+    assert payload["ok"] is True
+    assert order == ["validate", "melt:preview"]
+    assert len(melt_calls) == 1
+    project_arg, output_arg, melt_mode = melt_calls[0]
+    assert project_arg.resolve() == final_path.resolve()
+    assert output_arg.name == "plan_video_preview.mp4"
+    assert melt_mode == "preview"
+    assert final_path.is_file()
+    assert payload["melt_render"]["mode"] == "preview"
+    assert payload["artifacts"]["melt_mp4"] == str(output_arg)
+    assert payload["artifacts"]["preview_mp4"] == str(output_arg)
+    assert payload["artifacts"]["render_mode"] == "preview"
+    assert not fake.calls_for("vf-shorts", "create")
+
+
+def test_cli_render_mode_preview_melt_missing_preserves_kdenlive(
+    plan_media: dict[str, Path],
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    media = _copy_media(plan_media, tmp_path)
+    recipe_path = _write_recipe(tmp_path)
+    plan_path = tmp_path / "melt_missing_plan.json"
+    write_json_atomic(plan_path, _plan_payload())
+    out = tmp_path / "melt_missing_out"
+    studio, _fake = _make_runner(media)
+    spec = StudioRunSpec(
+        mode="single",
+        inputs=[str(media["video"])],
+        output_dir=str(out),
+        channel_profile="default",
+        recipe_slug=str(recipe_path),
+        planner_mode="explicit_plan",
+        edit_plan_path=str(plan_path),
+        stages=["decup", "plan", "mograph", "audio", "captions", "finalize"],
+    )
+    report = studio.run(spec)
+    assert report.ok is True, report.errors
+    final_path = Path(report.final_kdenlive_path)
+    assert final_path.is_file()
+
+    def missing_melt(*args: Any, **kwargs: Any) -> Any:
+        _ = args, kwargs
+        raise CoreMediaError(
+            "melt executable not found; set VF_MELT_PATH or install Kdenlive",
+            code="melt_not_found",
+        )
+
+    monkeypatch.setattr(studio_cli, "render_kdenlive_mp4", missing_melt)
+    monkeypatch.setattr(
+        studio_cli,
+        "run_studio",
+        lambda spec, **kwargs: report.model_copy(deep=True),
+    )
+    rc = studio_cli.main(
+        [
+            "run",
+            str(media["video"]),
+            "--output-dir",
+            str(out),
+            "--recipe",
+            str(recipe_path),
+            "--planner-mode",
+            "explicit_plan",
+            "--edit-plan",
+            str(plan_path),
+            "--stages",
+            "decup,plan,mograph,audio,captions,finalize",
+            "--render-mode",
+            "preview",
+        ]
+    )
+    payload = json.loads(capsys.readouterr().out)
+    assert rc == 1
+    assert payload["ok"] is False
+    assert payload["error_code"] == "melt_not_found"
+    assert payload["errors"][0]["code"] == "melt_not_found"
+    assert payload["errors"][0]["fix_hint"]
+    assert "VF_MELT_PATH" in payload["errors"][0]["fix_hint"]
+    assert Path(payload["final_kdenlive_path"]).is_file()
+    assert not (out / "video_preview.mp4").exists()
+    assert "finalize" in payload["stages_failed"]

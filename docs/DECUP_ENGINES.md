@@ -19,6 +19,24 @@ perfil para o vocabulário de cada motor (sempre `cut_mode="hard"`):
 O perfil pode vir do `ChannelProfile` (`decup_engine`, `decup_profile`) ou ser
 sobrescrito no CLI (`--decup-engine`, `--decup-profile`).
 
+### Matriz exata do protocolo
+
+| `request.profile` | `aggressiveness` enviado ao motor | `cut_mode` | Uso editorial |
+| --- | --- | --- | --- |
+| `conservative` | `relaxed` | `hard` | Longos com preservação máxima de fala |
+| `balanced` | `balanced` | `hard` | Padrão geral equilibrado |
+| `aggressive` | `tight` | `hard` | Shorts/ritmo máximo com cortes secos |
+
+O `DecupRequest.profile` é obrigatoriamente um desses três valores
+(`DecupProfile`); o mesmo preset é aplicado por `vf-cut` e `vf-decup` via
+`DECUP_PROFILE_PRESETS`. `glossary`, `aspect_preset`, `targets` e
+`auto_approve_clean` são aplicados por ambos os CLIs sem branch específico nos
+workers downstream. O protocolo rejeita vídeo inexistente antes do subprocesso
+(`file_not_found`) e resultado `ok=true` com artefato obrigatório ausente ou
+quebrado (`job_state_path`, `base_timeline_path`, `edited_transcript_path`,
+`audio_envelope_path`, `kdenlive_path`; `aligned_words_path` quando preenchido)
+com `decup_artifact_missing`.
+
 ## Protocolo unificado
 
 Contrato em `packages/vf-core/src/vf_core/decup_protocol.py`:
@@ -90,7 +108,30 @@ result = dispatch_decup_cli(
 
 `dispatch_decup_cli` chama o worker via `vf_core.cli_bridge.run_worker_json`
 com `uv run --project packages/<pacote> <binário> protocol-run`, sem shell, e
-valida o JSON de resposta.
+valida o JSON de resposta. O alias `run_decup_engine` aponta para o mesmo
+dispatcher.
+
+Métricas obrigatórias no `DecupResult.metrics` (mesmo contrato para os dois
+motores e consumidas pelo `golden_benchmark`):
+
+- `source_duration_sec` — duração real do vídeo fonte;
+- `edited_duration_sec` — duração da timeline editada;
+- `removed_sec` — diferença `max(0, source_duration_sec - edited_duration_sec)`;
+- `cut_count` — quantidade de cortes/segmentos removidos;
+- `speech_ratio` — proporção de fala preservada (`0..1`).
+
+O CLI de cada motor também expõe `health` com saída validável por
+`DecupHealth` (`ok`, `engine`, `version`, `protocol_version`, `details`).
+
+Comandos de teste A/B e benchmark:
+
+```bash
+uv run --project packages/vf-cut pytest -q packages/vf-cut/tests/test_smoke.py \
+  packages/vf-cut/tests/test_v45_cli_parity_health_and_gates.py
+uv run --project packages/vf-decup pytest -q packages/vf-decup/tests/test_e2e_mcp_cli.py
+uv run --project packages/vf-core pytest -q packages/vf-core/tests/test_decup_protocol.py \
+  packages/vf-core/tests/test_golden_benchmark_and_html.py
+```
 
 ## `vf-cut` — Clip-first / Silence-first
 

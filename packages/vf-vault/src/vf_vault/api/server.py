@@ -2413,8 +2413,13 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    @app.post("/api/music/seed", response_model=list[AssetRecord])
+    @app.post(
+        "/api/music/seed",
+        response_model=list[AssetRecord],
+        include_in_schema=False,
+    )
     async def seed_music(auto_approve: bool = True) -> list[AssetRecord]:
+        """Test-only fixture route (explicit opt-in; never auto-run in production)."""
         try:
             return await asyncio.to_thread(
                 resolved_music_pipeline.seed_starter_pack, bool(auto_approve)
@@ -3233,8 +3238,13 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    @app.post("/api/sfx/seed", response_model=list[AssetRecord])
+    @app.post(
+        "/api/sfx/seed",
+        response_model=list[AssetRecord],
+        include_in_schema=False,
+    )
     async def seed_sfx(auto_approve: bool = True) -> list[AssetRecord]:
+        """Test-only fixture route (explicit opt-in; never auto-run in production)."""
         try:
             return await asyncio.to_thread(
                 resolved_sfx_pipeline.seed_starter_pack, bool(auto_approve)

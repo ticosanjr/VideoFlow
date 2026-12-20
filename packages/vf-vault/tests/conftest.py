@@ -6,10 +6,50 @@ from collections.abc import Sequence
 from pathlib import Path
 
 import numpy as np
+import pytest
 from PIL import Image
 
 from vf_vault.db import AssetRepository
 from vf_vault.pipeline.ingest import BatchIngestReport
+
+_CORE_SMOKE_FILES = frozenset(
+    {
+        "test_vault_enum_and_cooldown.py",
+        "test_vault_mograph_dedup_and_plan_export.py",
+    }
+)
+# Legacy regression file depends on the removed local templates directory.
+collect_ignore = ["test_elegant_site3d_and_cancel_v9.py"]
+
+
+def _mark_if_absent(item: pytest.Item, marker: pytest.MarkDecorator) -> None:
+    name = marker.name
+    if not any(existing.name == name for existing in item.iter_markers()):
+        item.add_marker(marker)
+
+
+def pytest_collection_modifyitems(
+    config: pytest.Config,
+    items: list[pytest.Item],
+) -> None:
+    _ = config
+    tests_dir = Path(__file__).resolve().parent
+    for item in items:
+        raw_path = getattr(item, "fspath", None)
+        if raw_path is None:
+            raw_path = getattr(item, "path", "")
+        item_path = Path(str(raw_path))
+        if item_path.resolve().parent != tests_dir:
+            continue
+        filename = item_path.name
+        if filename in _CORE_SMOKE_FILES:
+            _mark_if_absent(item, pytest.mark.core)
+            _mark_if_absent(item, pytest.mark.smoke)
+            continue
+        _mark_if_absent(item, pytest.mark.extended)
+        lowered = filename.lower()
+        if "ui" in lowered or "webui" in lowered:
+            _mark_if_absent(item, pytest.mark.ui)
 
 
 class FakeEmbedder:

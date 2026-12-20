@@ -64,6 +64,10 @@ testpaths = ["tests"]
 addopts = "-q"
 markers = [
     "integration: tests that download models or run long FFmpeg jobs",
+    "smoke: fast critical-path smoke tier",
+    "core: main functional core tier (non-extended/non-integration)",
+    "extended: historical regression and WebUI extended tier",
+    "ui: WebUI/UI tests",
 ]
 
 [tool.ruff]

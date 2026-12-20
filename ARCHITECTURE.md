@@ -19,13 +19,14 @@ JSON estrito em `stdout` e artefatos em disco.
 │ Editorial Core              │   │ Editorial Planner                  │
 │   vf-core (biblioteca)      │   │   vf-planner (brief_only/llm_api)  │
 │   contratos, EditPlan,      │   │   PlannerBrief + edit_plan.json    │
-│   RecipeSpec, Golden Set,   │   └────────────────────────────────────┘
-│   envelope, validador       │
-│                             │   ┌────────────────────────────────────┐
-│ Motores de decupagem        │   │ Asset Producers                    │
-│   vf-cut                    │   │   vf-vault      vf-mograph         │
-│   vf-decup                  │   │   vf-broll      vf-audio           │
-│                             │   │   vf-captions   vf-shorts          │
+│   RecipeSpec, Golden Set,   │   │   (Enum fechado + repair)          │
+│   envelope, validador,      │   └────────────────────────────────────┘
+│   vault_client,             │
+│   decup_protocol            │   ┌────────────────────────────────────┐
+│                             │   │ Asset Producers                    │
+│ Motores de decupagem        │   │   vf-vault ──CLI JSON──▶ vf-mograph│
+│   vf-cut  ◀─ mesma paridade │   │   vf-broll      vf-audio           │
+│   vf-decup                  │   │   vf-captions   vf-shorts          │
 │                             │   │ (cada worker é um processo com     │
 │                             │   │  CLI JSON e MCP individuais)       │
 └─────────────────────────────┘   └────────────────────────────────────┘
@@ -33,23 +34,30 @@ JSON estrito em `stdout` e artefatos em disco.
 
 - **Editorial Core (`vf-core`)**: contratos Pydantic v2 (`extra="forbid"`),
   compilador de envelope Kdenlive, validador final, perfis/temas, protocolo de
-  decupagem e `cli_bridge`.
-- **Motores de decupagem (`vf-cut`, `vf-decup`)**: implementam o mesmo
-  `DecupRequest`/`DecupResult` via `protocol-run`, com métricas e artefatos
-  equivalentes.
+  decupagem, `cli_bridge` e `vf_core.vault_client` (cliente único de
+  `catalog-enum`/`query-json`/`record-use` com lock + escrita atômica UUID).
+- **Motores de decupagem (`vf-cut`, `vf-decup`)**: `vf-cut` e `vf-decup`
+  implementam a mesma paridade de contrato `DecupRequest`/`DecupResult` via
+  `protocol-run` e `DecupHealth`, com métricas idênticas e validação
+  fail-closed dos artefatos obrigatórios antes de entregar o `JobState`.
 - **Asset Producers**: cada pacote gera/gerencia um tipo de ativo e compila
   seu estágio via `vf_core.envelope` (sem importar irmãos). O `vf-vault` usa
-  `render_bridge` CLI JSON para obter catálogo/schemas/templates do
-  `vf-mograph` (sem cópia local de templates; `default_alpha_format="webm"`) e
+  `render_bridge` via `vf_core.cli_bridge` para obter schemas/templates e
+  delegar renderização ao `vf-mograph` (fluxo `vf-vault` -> `vf-mograph` 100%
+  CLI JSON, `default_alpha_format="webm"`), sem cópia local de templates, e
   exporta planos JSON Kdenlive (`export-plan-json`) sem exportador FCPXML.
 - **Planejador (`vf-planner`)**: gera `PlannerBrief` compacto e `EditPlan`
-  validado fail-closed; consulta o Vault somente via CLI JSON e nunca importa
-  pacotes irmãos. Cada janela combina uma shortlist única `video`+`image`
-  mesclada por score, com `media_type` em cada `PlannerCandidate`, e o brief
-  expõe `broll_external_fallback_available`.
+  validado fail-closed por `validate_edit_plan` + `validate_plan_against_catalog`
+  contra `RecipeSpec` e `VaultEnumCatalog`, com até 2 retries determinísticos e
+  erro estruturado `plan_enum_violation`. Consulta o Vault somente via CLI
+  JSON e nunca importa pacotes irmãos. Cada janela combina uma shortlist única
+  `video`+`image` mesclada por score e o brief expõe
+  `broll_external_fallback_available`.
 - **Orquestrador (`vf-orchestrator`)**: compõe os workers em estágios
   (incluindo `plan`), controla cache, lote, multi-source, Shorts e MCP
-  agregado.
+  agregado. `--render-mode none` mantém o modo `2b` puro (só `.kdenlive`
+  validado); `preview`/`final` executam `validate_final_project` antes de
+  chamar `melt`.
 
 O teste `tests/test_import_boundaries.py` varre via AST `packages/*/src/**/*.py`
 e falha se qualquer pacote importar outro pacote irmão.
@@ -193,8 +201,11 @@ seed do Vault, `golden_reference.json` alinhado ao áudio sintético e
 <pasta> [--synthetic]` executa duas edições completas independentes — uma em
 `showcase_out/vf_cut/<stem>_vf_cut_final.kdenlive` e outra em
 `showcase_out/vf_decup/<stem>_vf_decup_final.kdenlive` — aplicando `edit_plan.json`
-e todos os efeitos (Camera FX, B-roll, PiP, MoGraph WebM VP9 Alpha, SFX
-peak-synced, música ducked e legendas), sem nunca chamar `melt`.
+e o catálogo completo de efeitos: Camera FX `zoom_in`, `zoom_out`, `drop_in`,
+`drop_out`, `pan_left` e `pan_right`; B-roll de vídeo + foto com Ken Burns +
+PiP do narrador; MoGraph HTML (cards + `site_3d` + overlay WebM VP9 Alpha);
+legendas karaoke/smart respeitando safe areas; SFX do Vault peak-synced por
+`peak_frame_ms` e música com ducking, sem nunca chamar `melt`.
 
 O comparativo `showcase_out/decup_comparison.json` + `decup_comparison.html`
 usa `vf_core.golden_benchmark.build_decup_comparison` e
@@ -203,12 +214,13 @@ vídeo real sem Golden manual, usa `golden_mode="auto_baseline"`. O runner gera
 ainda `showcase_out/shorts/short_derived_9x16.kdenlive`,
 `short_standalone_9x16.kdenlive`, `dashboard.html` e
 `showcase_report.json` (`ok`, `melt_executed: false`, `missing_effects`,
-`engines_validated`, `planner_mode_used`). Falha de um motor mantém o HTML com
-o erro e retorna exit code `1` (fail-closed). O runner tenta `vf-decup`
-nativamente primeiro; só em `error_code="aligner_unavailable"` executa o seed
-determinístico derivado do `vf-cut` e reexecuta planner/export reais, marcando
-`execution_mode` como `seeded_fallback_aligner_unavailable` (ou `native`) em
-`showcase_report.json` e no comparativo.
+`engines_validated`, `planner_mode_used`, `effects` com checks por motor e por
+efeito). Falha de um motor mantém o HTML com o erro e retorna exit code `1`
+(fail-closed). O runner tenta `vf-decup` nativamente primeiro; só em
+`error_code="aligner_unavailable"` executa o seed determinístico derivado do
+`vf-cut` e reexecuta planner/export reais, marcando `execution_mode` como
+`seeded_fallback_aligner_unavailable` (ou `native`) em `showcase_report.json` e
+no comparativo.
 
 ## Fronteiras de release e documentação local
 

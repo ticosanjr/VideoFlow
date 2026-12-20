@@ -13,7 +13,15 @@ members = ["packages/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["packages", "tests"]
-addopts = "-q"
+addopts = "-q --strict-markers"
+markers = [
+    "smoke: fast critical-path smoke tier",
+    "core: main functional core tier (non-extended/non-integration)",
+    "extended: historical regression and WebUI extended tier",
+    "integration: tests requiring melt or long media jobs",
+    "ui: WebUI/UI tests",
+    "real_media: golden smoke tests against real speech media and models",
+]
 
 [tool.ruff]
 line-length = 100

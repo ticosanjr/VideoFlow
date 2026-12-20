@@ -8,7 +8,7 @@ projeto Kdenlive e, opt-in, MP4 `preview`/`final` renderizado via melt.
 ## Instalação em 2 passos
 
 O fluxo oficial é o instalador unificado da raiz
-(`instalar_vf_studio.bat`), que instala `vf-core[asr]`, `vf-cut[align]` e
+(`instalar_videoflow.bat`), que instala `vf-core[asr]`, `vf-cut[align]` e
 `vf-captions[asr]`, valida os três e configura `TesteRapido/` com todos os
 MCPs. Os bats deste pacote são wrappers de compatibilidade.
 

@@ -38,6 +38,14 @@ ROOT = Path(__file__).resolve().parent.parent
 RECIPE_SLUG = "teste_completo"
 _MEDIA_EXTENSIONS = {".mp4", ".mkv", ".mov"}
 _SKIP_USER_DIRS = {"showcase_out", "showcase_fixtures", "showcase_vault", "_vf_cache"}
+_REQUIRED_CAMERA_FX: tuple[str, ...] = (
+    "zoom_in",
+    "zoom_out",
+    "drop_in",
+    "drop_out",
+    "pan_left",
+    "pan_right",
+)
 
 
 class ShowcaseError(RuntimeError):
@@ -515,6 +523,80 @@ def _engine_inputs(
     ]
 
 
+def _camera_fx_catalog_slots(
+    duration: float,
+    allowed_effects: Sequence[str],
+) -> list[dict[str, Any]]:
+    """Build non-overlapping Camera FX windows covering the required catalog."""
+    allowed = {str(effect) for effect in allowed_effects}
+    effects = [effect for effect in _REQUIRED_CAMERA_FX if effect in allowed]
+    if not effects:
+        return []
+    margin = 0.10
+    gap = 0.05
+    usable = float(duration) - (margin * 2.0) - (gap * (len(effects) - 1))
+    if usable <= 0.0:
+        return []
+    span = usable / len(effects)
+    if span < 0.05:
+        return []
+    slots: list[dict[str, Any]] = []
+    cursor = margin
+    for index, effect in enumerate(effects, start=1):
+        start = round(cursor, 3)
+        end = round(min(float(duration), cursor + span), 3)
+        if end <= start:
+            return []
+        slots.append(
+            {
+                "slot_id": f"fx_full_{index:02d}",
+                "start_sec": start,
+                "end_sec": end,
+                "effect": effect,
+                "intensity": 1.06,
+                "reason": f"catalogo showcase {effect}",
+            }
+        )
+        cursor = end + gap
+    return slots
+
+
+def _ensure_full_showcase_plan(
+    plan: Any,
+    *,
+    duration: float,
+    recipe: Any,
+    vault_enum: Any,
+) -> Any:
+    """Validate/replace Camera FX slots so every required effect is present."""
+    from vf_core import validate_edit_plan
+    from vf_core.edit_plan import CameraFxIntent
+
+    slots = _camera_fx_catalog_slots(duration, recipe.allowed_camera_fx)
+    if not slots:
+        return plan
+    candidate = plan.model_copy(
+        update={
+            "camera_fx": [
+                CameraFxIntent.model_validate(item) for item in slots
+            ]
+        }
+    )
+    violations = validate_edit_plan(
+        candidate,
+        recipe,
+        vault_enum,
+        float(duration),
+    )
+    if violations:
+        detail = "; ".join(
+            f"{item.code}@{item.field_path}: {item.message}"
+            for item in violations[:8]
+        )
+        raise ShowcaseError("showcase_camera_fx_plan_invalid", detail)
+    return candidate
+
+
 def _run_engine(
     *,
     workspace: Path,
@@ -630,6 +712,12 @@ def _run_engine(
             vault_info=vault_info,
             recipe_slug=RECIPE_SLUG,
             screenshot_path=screenshot_path,
+        )
+        plan = _ensure_full_showcase_plan(
+            plan,
+            duration=duration,
+            recipe=recipe,
+            vault_enum=vault_enum,
         )
         plan_path = showcase_out / f"{engine}_edit_plan.json"
         _write_json_atomic(plan_path, plan.model_dump(mode="json"))
@@ -792,6 +880,11 @@ def _audit_engine_effects(
         for item in plan.get("mographs") or []
         if isinstance(item, dict)
     }
+    plan_camera_effects = {
+        str(item.get("effect") or "").strip()
+        for item in plan.get("camera_fx") or []
+        if isinstance(item, Mapping) and str(item.get("effect") or "").strip()
+    }
     motion_meta = motion.meta if motion and isinstance(motion.meta, dict) else {}
     audio_meta = audio.meta if audio and isinstance(audio.meta, dict) else {}
     xml_text = ""
@@ -812,6 +905,13 @@ def _audit_engine_effects(
     ]
     broll_videos = [a for a in broll_assets if a.kind == "video"]
     broll_images = [a for a in broll_assets if a.kind == "image"]
+    broll_ken_burns = [
+        asset
+        for asset in broll_images
+        if bool((asset.meta or {}).get("transform_keyframes"))
+        or str((asset.meta or {}).get("motion") or "").strip()
+        not in {"", "static"}
+    ]
     pip_assets = [
         asset
         for asset in broll_assets
@@ -859,11 +959,27 @@ def _audit_engine_effects(
         )
     )
     camera_meta = motion_meta.get("v1_camera_fx")
+    camera_meta_effects: set[str] = set()
+    if isinstance(camera_meta, list):
+        for entry in camera_meta:
+            if isinstance(entry, Mapping):
+                effect = str(entry.get("effect") or "").strip()
+            else:
+                effect = str(entry or "").strip()
+            if effect:
+                camera_meta_effects.add(effect)
     v3_pip_entries = _count_v3_pip_entries(xml_text)
-    checks = {
-        "camera_fx_v1": bool(isinstance(camera_meta, list) and camera_meta),
+    checks: dict[str, bool] = {
+        "camera_fx_v1": bool(camera_meta_effects),
+        **{
+            f"camera_fx_{effect}": (
+                effect in camera_meta_effects
+                and effect in plan_camera_effects
+            )
+            for effect in _REQUIRED_CAMERA_FX
+        },
         "broll_video": bool(broll_videos),
-        "broll_image_ken_burns": bool(broll_images),
+        "broll_image_ken_burns": bool(broll_images) and bool(broll_ken_burns),
         "narrator_pip_v3": bool(pip_assets),
         "pip_v3_synthesized": v3_pip_entries >= 1,
         "multi_source_b_roll_source": (
@@ -887,9 +1003,12 @@ def _audit_engine_effects(
         "engine": engine,
         "ok": all(bool(value) for value in checks.values()),
         "checks": {key: bool(value) for key, value in checks.items()},
+        "camera_fx_effects": sorted(camera_meta_effects),
+        "plan_camera_fx_effects": sorted(plan_camera_effects),
         "counts": {
             "broll_video": len(broll_videos),
             "broll_image": len(broll_images),
+            "broll_image_ken_burns": len(broll_ken_burns),
             "motion_alpha": len(has_alpha_motion),
             "pip_v3_synthesized": v3_pip_entries,
             "audio_music": len(audio_music),
@@ -1351,7 +1470,7 @@ def run_showcase(
         for engine in ("vf_cut", "vf_decup"):
             detail = engine_effects.get(engine, {})
             checks = detail.get("checks") if isinstance(detail, dict) else None
-            expected_checks = (
+            base_expected_checks = (
                 "camera_fx_v1",
                 "broll_video",
                 "broll_image_ken_burns",
@@ -1365,6 +1484,10 @@ def run_showcase(
                 "audio_music_ducked",
                 "audio_sfx_peak_synced",
                 "captions_ass_safe_area",
+            )
+            expected_checks = (
+                *base_expected_checks,
+                *(f"camera_fx_{effect}" for effect in _REQUIRED_CAMERA_FX),
             )
             if not isinstance(checks, dict):
                 for item in expected_checks:
@@ -1409,6 +1532,7 @@ def run_showcase(
             "melt_executed": False,
             "melt_available": find_melt() is not None,
             "missing_effects": missing_effects,
+            "camera_fx_catalog": list(_REQUIRED_CAMERA_FX),
             "engines_validated": engines_validated,
             "comparison_html_path": str(html_path.resolve()),
             "comparison_json_path": str(json_path.resolve()),

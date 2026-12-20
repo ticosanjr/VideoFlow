@@ -7,10 +7,12 @@ package; it only composes ``vf_core`` contracts/helpers and worker CLIs.
 
 from __future__ import annotations
 
+import importlib.util
 import inspect
 import json
 import os
 import shutil
+import subprocess
 import time
 from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
@@ -34,7 +36,7 @@ from vf_core.contracts import (
     safe_area_for,
     write_json_atomic,
 )
-from vf_core.decup_protocol import DecupRequest, DecupResult
+from vf_core.decup_protocol import DecupHealth, DecupRequest, DecupResult
 from vf_core.edit_plan import EditPlan, validate_edit_plan
 from vf_core.env import load_workspace_env
 from vf_core.envelope import (
@@ -50,12 +52,14 @@ from vf_core.golden_benchmark import (
     render_decup_comparison_html,
 )
 from vf_core.kdenlive import KdenliveProfile, validate_kdenlive_file
+from vf_core.mcp_common import base_media_health
 from vf_core.melt import find_melt, render_kdenlive_mp4
 from vf_core.multi_source import build_multi_source_timeline, build_narrator_pip_entry
 from vf_core.profiles import ChannelProfile, load_channel_profile
 from vf_core.qa_sheet import generate_qa_contact_sheet
 from vf_core.recipe_spec import RecipeSpec, RecipeSpecError, load_recipe_spec
 from vf_core.validator import validate_final_project
+from vf_core.vault_client import VaultAdapter, resolve_vault_data_dir
 from vf_core.video_cache import (
     compute_video_fingerprint,
     is_shared_cache_disabled,
@@ -69,7 +73,13 @@ from vf_core.workspace import (
 )
 
 from . import __version__
-from .models import FIXED_STAGE_ORDER, StudioRunReport, StudioRunSpec
+from .models import (
+    FIXED_STAGE_ORDER,
+    RunSummary,
+    StudioDecupEngine,
+    StudioRunReport,
+    StudioRunSpec,
+)
 from .plan_translator import (
     resolve_mograph_template,
     to_audio_payload,
@@ -87,6 +97,18 @@ run_worker_json = _ORIGINAL_RUN_WORKER_JSON
 _ENGINE_WORKER: dict[DecupEngine, tuple[str, str]] = {
     "vf_cut": ("vf-cut", "vf-cut"),
     "vf_decup": ("vf-decup", "vf-decup"),
+}
+
+_WORKER_MODULES: dict[str, str] = {
+    "vf-cut": "vf_cut.cli",
+    "vf-decup": "vf_decup.cli",
+    "vf-vault": "vf_vault.cli",
+    "vf-planner": "vf_planner.cli",
+    "vf-mograph": "vf_mograph.cli",
+    "vf-broll": "vf_broll.cli",
+    "vf-audio": "vf_audio.cli",
+    "vf-captions": "vf_captions.cli",
+    "vf-shorts": "vf_shorts.cli",
 }
 
 _STAGE_MARKERS: dict[str, tuple[str, ...]] = {
@@ -145,6 +167,41 @@ _ASPECT_DIMENSIONS: dict[str, tuple[int, int]] = {
 
 _VIDEO_EXTENSIONS = {".mp4", ".mkv", ".mov", ".webm", ".avi", ".m4v"}
 
+_VAULT_PROVIDERS = frozenset({"vf_vault", "vault", "local", "approved"})
+_SUMMARY_COUNT_KEYS = (
+    "cuts",
+    "broll_vault",
+    "broll_external",
+    "mograph",
+    "captions_chunks",
+    "sfx",
+    "music",
+)
+_SUMMARY_ARTIFACT_KEYS = (
+    "kdenlive_path",
+    "preview_mp4_path",
+    "qa_contact_sheet_path",
+    "dashboard_path",
+    "ab_benchmark_html_path",
+)
+_VAULT_FIX_HINT = (
+    "Abra videoflow.bat vault-ui (http://127.0.0.1:64011) para importar/aprovar "
+    "mídia no Vault ou use uma pasta local aprovada."
+)
+_MELT_FIX_HINT = (
+    "Instale Kdenlive/melt ou defina VF_MELT_PATH; o .kdenlive validado "
+    "funciona sem melt (render e QA sheet ficam opcionais)."
+)
+_PLAYWRIGHT_FIX_HINT = (
+    "Instale Playwright/Chromium no ambiente do workspace "
+    "(uv run --project packages/vf-mograph playwright install chromium)."
+)
+_FFMPEG_FIX_HINT = "Instale FFmpeg/ffprobe e garanta ambos no PATH."
+_DECUP_ENGINE_FIX_HINT = (
+    "Verifique o pacote do motor e rode `uv run --project packages/vf-orchestrator "
+    "vf-studio doctor` para os detalhes."
+)
+
 
 def _default_worker_runner(
     command: Sequence[str],
@@ -173,7 +230,8 @@ def _call_runner(
     cwd: Path,
     timeout_sec: float,
     env_extra: Mapping[str, str] | None = None,
-) -> dict[str, Any]:
+    require_dict: bool = True,
+) -> Any:
     try:
         signature = inspect.signature(runner)
     except (TypeError, ValueError):
@@ -202,7 +260,7 @@ def _call_runner(
             )
         except TypeError:
             payload = runner(command)
-    if not isinstance(payload, dict):
+    if require_dict and not isinstance(payload, dict):
         raise _cli_bridge.WorkerBridgeError("invalid_worker_json")
     return payload
 
@@ -271,6 +329,314 @@ def _payload_warnings(payload: Mapping[str, Any]) -> list[str]:
     return [str(item) for item in raw if isinstance(item, (str, int, float))]
 
 
+def _playwright_available() -> bool:
+    try:
+        return importlib.util.find_spec("playwright") is not None
+    except (ImportError, ValueError):
+        return False
+
+
+def _dedupe_strings(values: Any) -> list[str]:
+    output: list[str] = []
+    seen: set[str] = set()
+    for value in values or []:
+        text = str(value).strip()
+        if text and text not in seen:
+            seen.add(text)
+            output.append(text)
+    return output
+
+
+def _read_json_list(path: Path) -> list[Any] | None:
+    if not path.is_file():
+        return None
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError, json.JSONDecodeError):
+        return None
+    return payload if isinstance(payload, list) else None
+
+
+def _load_run_summary(path: Path) -> RunSummary | None:
+    if not path.is_file():
+        return None
+    try:
+        return read_json_model(path, RunSummary)
+    except (OSError, ValueError, ValidationError):
+        return None
+
+
+def _report_error_fields(report: StudioRunReport) -> tuple[str, str]:
+    if report.ok:
+        return "", ""
+    failed_stage = (
+        str(report.stages_failed[0])
+        if report.stages_failed
+        else str((report.errors[0].get("stage") if report.errors else "") or "")
+    )
+    error_code = report.error_code or "failed"
+    return failed_stage, error_code
+
+
+def _report_validation_fields(report: StudioRunReport) -> tuple[bool, list[str]]:
+    validation = report.validation if isinstance(report.validation, Mapping) else {}
+    ok = validation.get("ok") is True
+    raw = validation.get("errors")
+    errors = (
+        [str(item) for item in raw if str(item).strip()]
+        if isinstance(raw, list)
+        else []
+    )
+    return ok, errors
+
+
+def _report_artifacts(report: StudioRunReport) -> dict[str, str]:
+    artifacts = report.artifacts if isinstance(report.artifacts, Mapping) else {}
+    kdenlive = str(report.final_kdenlive_path or "").strip()
+    if not kdenlive:
+        decup = artifacts.get("decup")
+        if isinstance(decup, Mapping):
+            kdenlive = str(decup.get("kdenlive_path") or "").strip()
+    preview = ""
+    melt_render = report.melt_render if isinstance(report.melt_render, Mapping) else {}
+    for candidate in (
+        artifacts.get("preview_mp4"),
+        artifacts.get("melt_mp4"),
+        melt_render.get("output_path"),
+    ):
+        if candidate:
+            preview = str(candidate)
+            break
+    qa = str(report.qa_sheet_path or "").strip()
+    if not qa:
+        qa_payload = artifacts.get("qa_sheet")
+        if isinstance(qa_payload, Mapping):
+            qa = str(qa_payload.get("qa_sheet_path") or "").strip()
+    dashboard = str(report.dashboard_path or artifacts.get("dashboard") or "").strip()
+    ab_html = str(artifacts.get("ab_benchmark_html_path") or "").strip()
+    if not ab_html:
+        benchmark = artifacts.get("ab_benchmark")
+        if isinstance(benchmark, Mapping):
+            ab_html = str(benchmark.get("html_path") or "").strip()
+    paths = {
+        "kdenlive_path": kdenlive,
+        "preview_mp4_path": preview,
+        "qa_contact_sheet_path": qa,
+        "dashboard_path": dashboard,
+        "ab_benchmark_html_path": ab_html,
+    }
+    return {key: str(paths.get(key) or "") for key in _SUMMARY_ARTIFACT_KEYS}
+
+
+def _build_run_summary(
+    report: StudioRunReport,
+    *,
+    counts: Mapping[str, Any],
+    timings: Mapping[str, Any],
+    validation_ok: bool | None = None,
+    validation_errors: Sequence[str] | None = None,
+    warnings: Sequence[str] | None = None,
+) -> RunSummary:
+    failed_stage, error_code = _report_error_fields(report)
+    val_ok, val_errors = _report_validation_fields(report)
+    timing_payload: dict[str, float] = {}
+    for name, raw_value in (timings or {}).items():
+        if isinstance(raw_value, bool) or not isinstance(raw_value, (int, float)):
+            continue
+        timing_payload[str(name)] = round(float(raw_value), 3)
+    total = float(report.elapsed_sec or 0.0)
+    if total > 0.0 or "total" not in timing_payload:
+        timing_payload["total"] = round(total, 3)
+    warning_list = _dedupe_strings(report.warnings if warnings is None else warnings)
+    return RunSummary(
+        schema_version=1,
+        ok=bool(report.ok),
+        mode=str(report.mode or ""),
+        recipe=str(report.recipe_slug or ""),
+        decup_engine=str(report.decup_engine or ""),
+        decup_profile=str(report.decup_profile or ""),
+        aspect_preset=str(report.aspect_preset or ""),
+        failed_stage=failed_stage,
+        error_code=error_code,
+        timings_sec=timing_payload,
+        counts={
+            key: max(0, int(counts.get(key) or 0))
+            for key in _SUMMARY_COUNT_KEYS
+        },
+        validation_ok=(
+            val_ok if validation_ok is None else bool(validation_ok)
+        ),
+        validation_errors=(
+            val_errors
+            if validation_errors is None
+            else _dedupe_strings(validation_errors)
+        ),
+        warnings=warning_list,
+        artifacts=_report_artifacts(report),
+    )
+
+
+def _aggregate_run_summaries(
+    summaries: Sequence[RunSummary],
+) -> tuple[dict[str, int], dict[str, float], bool, list[str], list[str]]:
+    counts = {key: 0 for key in _SUMMARY_COUNT_KEYS}
+    timings: dict[str, float] = {}
+    validation_errors: list[str] = []
+    warnings: list[str] = []
+    total = 0.0
+    for summary in summaries:
+        for key in _SUMMARY_COUNT_KEYS:
+            raw = summary.counts.get(key, 0)
+            if isinstance(raw, int) and not isinstance(raw, bool):
+                counts[key] += raw
+        for stage, raw_value in summary.timings_sec.items():
+            if isinstance(raw_value, bool) or not isinstance(
+                raw_value, (int, float)
+            ):
+                continue
+            if stage == "total":
+                total += float(raw_value)
+            else:
+                timings[stage] = round(
+                    timings.get(stage, 0.0) + float(raw_value),
+                    3,
+                )
+        validation_errors.extend(summary.validation_errors)
+        warnings.extend(summary.warnings)
+    timings["total"] = round(total, 3)
+    validation_ok = bool(summaries) and all(
+        item.validation_ok for item in summaries
+    )
+    return (
+        counts,
+        timings,
+        validation_ok,
+        _dedupe_strings(validation_errors),
+        _dedupe_strings(warnings),
+    )
+
+
+def refresh_run_summary(report: StudioRunReport) -> str:
+    """Persist updated artifacts/status after CLI render mode changes."""
+    if report.items:
+        item_paths: list[Path] = []
+        for item in report.items:
+            refreshed = refresh_run_summary(item)
+            if refreshed:
+                item_paths.append(Path(refreshed))
+        root = (
+            Path(report.output_dir).expanduser().resolve()
+            if report.output_dir
+            else (
+                Path(report.run_summary_path).parent
+                if report.run_summary_path
+                else None
+            )
+        )
+        if root is None:
+            return ""
+        path = root / "run_summary.json"
+        summaries = [
+            loaded
+            for summary_path in item_paths
+            if (loaded := _load_run_summary(summary_path)) is not None
+        ]
+        counts, timings, val_ok, val_errors, item_warnings = (
+            _aggregate_run_summaries(summaries)
+        )
+        timings["total"] = round(float(report.elapsed_sec), 3)
+        warnings = _dedupe_strings([*report.warnings, *item_warnings])
+        existing = _load_run_summary(path)
+        if existing is None:
+            summary = _build_run_summary(
+                report,
+                counts=counts,
+                timings=timings,
+                validation_ok=val_ok if summaries else False,
+                validation_errors=val_errors,
+                warnings=warnings,
+            )
+        else:
+            summary = existing.model_copy(
+                update={
+                    "ok": bool(report.ok),
+                    "failed_stage": _report_error_fields(report)[0],
+                    "error_code": _report_error_fields(report)[1],
+                    "timings_sec": {**existing.timings_sec, **timings},
+                    "counts": counts if summaries else existing.counts,
+                    "validation_ok": val_ok if summaries else False,
+                    "validation_errors": val_errors,
+                    "warnings": warnings,
+                    "artifacts": _report_artifacts(report),
+                }
+            )
+        try:
+            write_json_atomic(path, summary)
+        except OSError:
+            return ""
+        report.run_summary_path = str(path.resolve())
+        return report.run_summary_path
+    if not report.output_dir and not report.run_summary_path:
+        return ""
+    path = (
+        Path(report.run_summary_path)
+        if report.run_summary_path
+        else Path(report.output_dir) / "run_summary.json"
+    )
+    existing = _load_run_summary(path)
+    if existing is None:
+        summary = _build_run_summary(
+            report,
+            counts={},
+            timings=dict(report.timings_sec),
+        )
+    else:
+        failed_stage, error_code = _report_error_fields(report)
+        val_ok, val_errors = _report_validation_fields(report)
+        summary = existing.model_copy(
+            update={
+                "ok": bool(report.ok),
+                "failed_stage": failed_stage,
+                "error_code": error_code,
+                "recipe": str(report.recipe_slug or existing.recipe),
+                "aspect_preset": str(
+                    report.aspect_preset or existing.aspect_preset
+                ),
+                "timings_sec": {
+                    **existing.timings_sec,
+                    "total": round(float(report.elapsed_sec), 3),
+                },
+                "validation_ok": val_ok,
+                "validation_errors": val_errors,
+                "warnings": _dedupe_strings(report.warnings),
+                "artifacts": _report_artifacts(report),
+            }
+        )
+    try:
+        write_json_atomic(path, summary)
+    except OSError:
+        return ""
+    report.run_summary_path = str(path.resolve())
+    return report.run_summary_path
+
+
+def _summary_provider_is_vault(provider: object) -> bool:
+    return str(provider or "").strip().lower() in _VAULT_PROVIDERS
+
+
+def _placement_is_vault(entry: Mapping[str, Any]) -> bool:
+    if entry.get("use_vault_broll") is True:
+        return True
+    raw_id = entry.get("vault_asset_id")
+    if isinstance(raw_id, (int, float)) and not isinstance(raw_id, bool):
+        if int(raw_id) > 0:
+            return True
+    candidate_id = str(entry.get("candidate_id") or "")
+    if candidate_id.startswith(("vault-", "vault_")):
+        return True
+    return _summary_provider_is_vault(entry.get("provider"))
+
+
 class StudioRunner:
     """Coordinates all workers for single, batch and multi-source runs."""
 
@@ -291,6 +657,8 @@ class StudioRunner:
             worker_runner or runner or _default_worker_runner
         )
         self.timeout_sec = float(timeout_sec)
+        self._catalog_enum_cache: dict[str, dict[str, Any]] = {}
+        self._media_probe_cache: dict[tuple[str, int, int], Any] = {}
 
     # ------------------------------------------------------------------
     # Public API
@@ -312,12 +680,24 @@ class StudioRunner:
             )
         if spec.mode == "batch_independent":
             return active.run_batch(spec, output_dir=output_dir)
+        if spec.mode == "short_from_long":
+            return active._run_short_from_long(
+                spec,
+                output_dir=output_dir,
+            )
         if spec.mode == "multi_source":
             return active._run_job(
                 spec,
                 output_dir=output_dir,
                 inputs=list(spec.inputs),
                 mode="multi_source",
+            )
+        if spec.mode == "short_standalone":
+            return active._run_job(
+                spec,
+                output_dir=output_dir,
+                inputs=list(spec.inputs),
+                mode="short_standalone",
             )
         return active._run_job(
             spec,
@@ -375,6 +755,8 @@ class StudioRunner:
             decup_engine=spec.decup_engine,
             decup_profile=spec.decup_profile,
             channel_profile=spec.channel_profile,
+            recipe_slug=spec.recipe_slug,
+            aspect_preset=spec.aspect_preset,
             stages_requested=[stage for stage in spec.ordered_stages()],
         )
         if not spec.inputs:
@@ -386,16 +768,23 @@ class StudioRunner:
                     "message": "batch_independent requires at least one input",
                 }
             )
+            report.stages_failed.append("setup")
             report.elapsed_sec = round(time.perf_counter() - started, 3)
+            report.timings_sec["total"] = report.elapsed_sec
+            try:
+                active._write_batch_run_summary(report, root)
+            except OSError:
+                report.warnings.append("run_summary_write_failed")
             return report
         used_names: set[str] = set()
         for index, item in enumerate(spec.inputs):
             item_path = active._abs_input_path(item.path)
             stem = item_path.stem or f"video_{index + 1:02d}"
-            folder_name = stem
+            slug = _slug_asset_id(stem, f"video_{index + 1:02d}")
+            folder_name = slug
             suffix = 2
             while folder_name in used_names:
-                folder_name = f"{stem}_{suffix}"
+                folder_name = f"{slug}_{suffix}"
                 suffix += 1
             used_names.add(folder_name)
             child_spec = spec.model_copy(
@@ -480,6 +869,11 @@ class StudioRunner:
             ),
         )
         report.elapsed_sec = round(time.perf_counter() - started, 3)
+        report.timings_sec["total"] = report.elapsed_sec
+        try:
+            active._write_batch_run_summary(report, root)
+        except OSError:
+            report.warnings.append("run_summary_write_failed")
         try:
             write_json_atomic(root / "studio_batch_report.json", report)
         except OSError:
@@ -618,6 +1012,294 @@ class StudioRunner:
         write_json_atomic(root / "decup_comparison.json", payload)
         return payload
 
+    # ------------------------------------------------------------------
+    # Doctor: objective pre-flight (environment + engines + Vault)
+    # ------------------------------------------------------------------
+    def _invoke_json_any(
+        self,
+        command: Sequence[str],
+        *,
+        allow_nonzero: bool = False,
+    ) -> Any:
+        if self.worker_runner is _default_worker_runner:
+            env = dict(os.environ)
+            env["PYTHONUTF8"] = "1"
+            try:
+                completed = subprocess.run(
+                    [str(item) for item in command],
+                    cwd=self.workspace_root,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=min(self.timeout_sec, 60.0),
+                    check=False,
+                )
+            except subprocess.TimeoutExpired as exc:
+                raise _cli_bridge.WorkerBridgeError(
+                    "worker_timeout",
+                    stderr_tail=str(exc),
+                ) from exc
+            except OSError as exc:
+                raise _cli_bridge.WorkerBridgeError(
+                    "worker_launch_failed",
+                    stderr_tail=str(exc),
+                ) from exc
+            stderr_tail = (completed.stderr or "")[-2000:]
+            if completed.returncode != 0 and not allow_nonzero:
+                raise _cli_bridge.WorkerBridgeError(
+                    "worker_failed",
+                    returncode=completed.returncode,
+                    stderr_tail=stderr_tail,
+                )
+            try:
+                payload = json.loads(completed.stdout or "")
+            except json.JSONDecodeError as exc:
+                if allow_nonzero:
+                    raise _cli_bridge.WorkerBridgeError(
+                        "worker_failed",
+                        returncode=completed.returncode,
+                        stderr_tail=stderr_tail,
+                    ) from exc
+                raise _cli_bridge.WorkerBridgeError(
+                    "invalid_worker_json",
+                    returncode=completed.returncode,
+                    stderr_tail=stderr_tail,
+                ) from exc
+            if completed.returncode != 0 and not isinstance(
+                payload, (dict, list)
+            ):
+                raise _cli_bridge.WorkerBridgeError(
+                    "worker_failed",
+                    returncode=completed.returncode,
+                    stderr_tail=stderr_tail,
+                )
+            return payload
+        return _call_runner(
+            self.worker_runner,
+            command,
+            cwd=self.workspace_root,
+            timeout_sec=self.timeout_sec,
+            require_dict=False,
+        )
+
+    def _doctor_decup_engine(self, engine: DecupEngine) -> dict[str, Any]:
+        package, binary = _ENGINE_WORKER[engine]
+        command = self._worker_command(
+            package,
+            binary,
+            "health",
+            "--no-probe-aligner",
+        )
+        try:
+            payload = self._invoke_json_any(command, allow_nonzero=True)
+        except Exception as exc:  # noqa: BLE001 - doctor aggregates failures
+            code = (
+                exc.code
+                if isinstance(exc, _cli_bridge.WorkerBridgeError)
+                else type(exc).__name__
+            )
+            details: dict[str, Any] = {
+                "error_code": code,
+                "message": str(exc),
+            }
+            stderr_tail = str(getattr(exc, "stderr_tail", "") or "")
+            if stderr_tail:
+                details["stderr_tail"] = stderr_tail
+            return DecupHealth(
+                ok=False,
+                engine=engine,
+                details=details,
+            ).model_dump(mode="json")
+        raw = payload if isinstance(payload, Mapping) else {}
+        raw_details = raw.get("details")
+        details = (
+            dict(raw_details)
+            if isinstance(raw_details, Mapping)
+            else dict(raw)
+        )
+        ok = raw.get("ok") is True
+        if not ok:
+            details.setdefault(
+                "error_code",
+                str(raw.get("error_code") or "health_failed"),
+            )
+        return DecupHealth(
+            ok=ok,
+            engine=engine,
+            version=str(raw.get("version") or raw.get("package_version") or ""),
+            protocol_version=str(raw.get("protocol_version") or "1.0"),
+            details=details,
+        ).model_dump(mode="json")
+
+    def _doctor_vault(
+        self,
+        data_dir: str,
+    ) -> tuple[dict[str, Any], list[str], dict[str, str]]:
+        counts = {
+            "video": 0,
+            "image": 0,
+            "sfx": 0,
+            "music": 0,
+            "templates": 0,
+        }
+        resolved = resolve_vault_data_dir(
+            data_dir or None,
+            workspace_root=self.workspace_root,
+        )
+        info: dict[str, Any] = {
+            "available": False,
+            "data_dir": str(resolved),
+            "approved_counts": counts,
+        }
+        warnings: list[str] = []
+        fix_hints: dict[str, str] = {}
+        runner = (
+            None
+            if self.worker_runner is _default_worker_runner
+            else self.worker_runner
+        )
+        try:
+            adapter = VaultAdapter(
+                data_dir=resolved,
+                workspace_root=self.workspace_root,
+                runner=runner,
+            )
+            adapter.catalog_enum()
+        except Exception as exc:  # noqa: BLE001 - Vault unavailable is reported
+            code = str(getattr(exc, "code", "") or type(exc).__name__)
+            info["error_code"] = code
+            warnings.append("vault_unavailable")
+            fix_hints["vault_unavailable"] = _VAULT_FIX_HINT
+            return info, warnings, fix_hints
+        info["available"] = True
+        failed_counts: set[str] = set()
+        for media_type in ("video", "image", "sfx", "music"):
+            warning = f"vault_count_failed:{media_type}"
+            try:
+                payload = adapter.query_request(
+                    {
+                        "media_type": media_type,
+                        "query": "",
+                        "limit": 100000,
+                        "min_score": 0.0,
+                        "cooldown_window": 0,
+                        "recent_used_ids": [],
+                        "strict_enum": False,
+                        "no_embed": True,
+                    }
+                )
+                raw_results = payload.get("results")
+                if not isinstance(raw_results, list):
+                    raw_results = payload.get("items")
+                if not isinstance(raw_results, list):
+                    raw_results = payload.get("assets")
+                if isinstance(raw_results, list):
+                    counts[media_type] = len(raw_results)
+                elif isinstance(payload.get("count"), int) and not isinstance(
+                    payload.get("count"), bool
+                ):
+                    counts[media_type] = int(payload["count"])
+                else:
+                    raise ValueError("invalid_count_payload")
+            except Exception:  # noqa: BLE001 - partial Vault stays actionable
+                failed_counts.add(media_type)
+                warnings.append(warning)
+                fix_hints[warning] = _VAULT_FIX_HINT
+        try:
+            command = self._vault_command(
+                "templates",
+                "--json",
+                "--data-dir",
+                str(resolved),
+            )
+            raw_templates = self._invoke_json_any(command)
+            if isinstance(raw_templates, list):
+                counts["templates"] = len(raw_templates)
+            elif isinstance(raw_templates, Mapping) and isinstance(
+                raw_templates.get("templates"), list
+            ):
+                counts["templates"] = len(raw_templates["templates"])
+            else:
+                raise ValueError("invalid_templates_payload")
+        except Exception:  # noqa: BLE001 - optional template count
+            failed_counts.add("templates")
+            warnings.append("vault_templates_failed")
+            fix_hints["vault_templates_failed"] = _VAULT_FIX_HINT
+        for media_type, value in counts.items():
+            if value == 0 and media_type not in failed_counts:
+                warning = f"vault_no_approved_{media_type}"
+                warnings.append(warning)
+                fix_hints[warning] = _VAULT_FIX_HINT
+        return info, warnings, fix_hints
+
+    def doctor(self, *, data_dir: str = "") -> dict[str, Any]:
+        base = base_media_health()
+        ffmpeg_ok = bool(base.get("ffmpeg"))
+        ffprobe_ok = bool(base.get("ffprobe"))
+        melt_ok = bool(base.get("melt_ok"))
+        nvenc_raw = base.get("nvenc")
+        nvenc_available = (
+            bool(nvenc_raw.get("available"))
+            if isinstance(nvenc_raw, Mapping)
+            else False
+        )
+        playwright_ok = _playwright_available()
+        warnings: list[str] = []
+        fix_hints: dict[str, str] = {}
+        if not ffmpeg_ok:
+            warnings.append("ffmpeg_not_found")
+            fix_hints["ffmpeg_not_found"] = _FFMPEG_FIX_HINT
+        if not ffprobe_ok:
+            warnings.append("ffprobe_not_found")
+            fix_hints["ffprobe_not_found"] = _FFMPEG_FIX_HINT
+        if not melt_ok:
+            warnings.append("melt_not_found")
+            fix_hints["melt_not_found"] = _MELT_FIX_HINT
+        if not playwright_ok:
+            warnings.append("playwright_not_found")
+            fix_hints["playwright_not_found"] = _PLAYWRIGHT_FIX_HINT
+        engines = {
+            engine: self._doctor_decup_engine(engine)
+            for engine in ("vf_cut", "vf_decup")
+        }
+        for name, payload in engines.items():
+            if payload.get("ok") is not True:
+                warning = f"decup_engine_failed:{name}"
+                warnings.append(warning)
+                fix_hints[warning] = _DECUP_ENGINE_FIX_HINT
+        vault_info, vault_warnings, vault_hints = self._doctor_vault(
+            data_dir
+        )
+        warnings.extend(vault_warnings)
+        fix_hints.update(vault_hints)
+        engines_ok = all(
+            payload.get("ok") is True for payload in engines.values()
+        )
+        ok = bool(
+            ffmpeg_ok
+            and ffprobe_ok
+            and playwright_ok
+            and engines_ok
+            and vault_info.get("available") is True
+        )
+        return {
+            "ok": ok,
+            "version": __version__,
+            "vf_core_version": vf_core_version,
+            "workspace_root": str(self.workspace_root),
+            "ffmpeg_ok": ffmpeg_ok,
+            "ffprobe_ok": ffprobe_ok,
+            "melt_ok": melt_ok,
+            "nvenc_available": nvenc_available,
+            "playwright_ok": playwright_ok,
+            "decup_engines": engines,
+            "vault": vault_info,
+            "warnings": _dedupe_strings(warnings),
+            "fix_hints": fix_hints,
+        }
+
     def health(
         self,
         *,
@@ -729,7 +1411,13 @@ class StudioRunner:
             "workspace_root": str(self.workspace_root),
             "checks": static_checks,
             "workers": workers,
-            "modes": ["single", "batch_independent", "multi_source"],
+            "modes": [
+                "single",
+                "batch_independent",
+                "multi_source",
+                "short_from_long",
+                "short_standalone",
+            ],
             "stages": list(FIXED_STAGE_ORDER),
             "planner_modes": ["llm_api", "explicit_plan", "off"],
             "decup_engines": ["vf_cut", "vf_decup"],
@@ -747,7 +1435,15 @@ class StudioRunner:
             },
         }
 
-    def catalog_enum(self, *, data_dir: str = "") -> dict[str, Any]:
+    def catalog_enum(
+        self,
+        *,
+        data_dir: str = "",
+        force_refresh: bool = False,
+    ) -> dict[str, Any]:
+        cache_key = str(data_dir)
+        if not force_refresh and cache_key in self._catalog_enum_cache:
+            return json.loads(json.dumps(self._catalog_enum_cache[cache_key]))
         command = self._vault_command(
             "catalog-enum",
             *(["--data-dir", data_dir] if data_dir else []),
@@ -755,13 +1451,20 @@ class StudioRunner:
         payload = self._invoke(command)
         if "tags_by_type" not in payload:
             raise _cli_bridge.WorkerBridgeError("invalid_worker_json")
+        self._catalog_enum_cache[cache_key] = json.loads(json.dumps(payload))
         return payload
 
     def capabilities(self) -> dict[str, Any]:
         return {
             "name": "vf-orchestrator",
             "version": __version__,
-            "modes": ["single", "batch_independent", "multi_source"],
+            "modes": [
+                "single",
+                "batch_independent",
+                "multi_source",
+                "short_from_long",
+                "short_standalone",
+            ],
             "stages": list(FIXED_STAGE_ORDER),
             "planner_modes": ["llm_api", "explicit_plan", "off"],
             "decup_engines": ["vf_cut", "vf_decup"],
@@ -807,10 +1510,17 @@ class StudioRunner:
             decup_engine=spec.decup_engine,
             decup_profile=spec.decup_profile,
             channel_profile=spec.channel_profile,
+            recipe_slug=spec.recipe_slug,
+            aspect_preset=spec.aspect_preset,
             stages_requested=list(spec.ordered_stages()),
             item_index=item_index,
             input_paths=[str(item.path) for item in normalized_inputs],
         )
+        if mode == "multi_source" and not any(
+            item.role in {"a_roll", "audio_narrator"}
+            for item in normalized_inputs
+        ):
+            raise ValueError("multi_source_missing_audio_track")
         current_job_path: Path | None = None
         job: JobState | None = None
         layout = None
@@ -866,6 +1576,7 @@ class StudioRunner:
                     current_job_path = None
                     job = None
             for stage in spec.ordered_stages():
+                stage_started = time.perf_counter()
                 try:
                     if stage != "decup" and current_job_path is None:
                         raise StageFailure(
@@ -886,20 +1597,37 @@ class StudioRunner:
                             job,
                             current_job_path,
                         )
+                        report.timings_sec[stage] = round(
+                            time.perf_counter() - stage_started,
+                            3,
+                        )
                         continue
                     if stage == "decup":
-                        current_job_path = self._run_decup_stage(
-                            spec=spec,
-                            output_dir=resolved_output,
-                            layout=layout,
-                            stem=stem,
-                            primary=primary_path,
-                            inputs=normalized_inputs,
-                            profile=profile,
-                            engine=engine,
-                            decup_profile=decup_profile,
-                            report=report,
-                        )
+                        if engine == "ab":
+                            current_job_path = self._run_ab_decup_stage(
+                                spec=spec,
+                                output_dir=resolved_output,
+                                layout=layout,
+                                stem=stem,
+                                primary=primary_path,
+                                inputs=normalized_inputs,
+                                profile=profile,
+                                decup_profile=decup_profile,
+                                report=report,
+                            )
+                        else:
+                            current_job_path = self._run_decup_stage(
+                                spec=spec,
+                                output_dir=resolved_output,
+                                layout=layout,
+                                stem=stem,
+                                primary=primary_path,
+                                inputs=normalized_inputs,
+                                profile=profile,
+                                engine=engine,
+                                decup_profile=decup_profile,
+                                report=report,
+                            )
                         job = read_json_model(current_job_path, JobState)
                         report.job_state_path = str(current_job_path)
                         report.cache_hit = bool(
@@ -1004,7 +1732,15 @@ class StudioRunner:
                         report,
                         current_job_path,
                     )
+                    report.timings_sec[stage] = round(
+                        time.perf_counter() - stage_started,
+                        3,
+                    )
                 except Exception as exc:  # noqa: BLE001 - structured per stage
+                    report.timings_sec[stage] = round(
+                        time.perf_counter() - stage_started,
+                        3,
+                    )
                     error = self._stage_error(stage, exc)
                     if item_index is not None:
                         error.setdefault("item_index", item_index)
@@ -1039,7 +1775,17 @@ class StudioRunner:
             report.ok = False
         finally:
             report.elapsed_sec = round(time.perf_counter() - started, 3)
+            report.timings_sec["total"] = report.elapsed_sec
             if layout is not None:
+                try:
+                    self._write_run_summary(
+                        report,
+                        layout=layout,
+                        job=job,
+                        job_path=current_job_path,
+                    )
+                except OSError:
+                    report.warnings.append("run_summary_write_failed")
                 try:
                     self._persist_run_state(
                         Path(report.output_dir),
@@ -1231,6 +1977,218 @@ class StudioRunner:
             "kdenlive_path": result.kdenlive_path,
             "metrics": dict(result.metrics),
             "wall_elapsed_sec": round(wall_elapsed, 3),
+        }
+        if spec.mode == "multi_source":
+            report.artifacts["decup"]["multi_source"] = True
+        return job_path
+
+    def _run_ab_decup_stage(
+        self,
+        *,
+        spec: StudioRunSpec,
+        output_dir: Path,
+        layout: Any,
+        stem: str,
+        primary: Path,
+        inputs: Sequence[MediaInputSpec],
+        profile: ChannelProfile,
+        decup_profile: DecupProfile,
+        report: StudioRunReport,
+    ) -> Path:
+        if not primary.is_file():
+            raise StageFailure(
+                "decup",
+                "file_not_found",
+                f"video not found: {primary}",
+            )
+        ab_root = output_dir / "ab_benchmark"
+        ab_root.mkdir(parents=True, exist_ok=True)
+        started = time.perf_counter()
+        try:
+            payload = self.compare_decup(
+                primary,
+                ab_root,
+                decup_profile=decup_profile,
+                channel_profile=profile.name,
+                aspect_preset=spec.aspect_preset,
+                auto_approve_clean=bool(spec.auto_approve_clean),
+            )
+        except Exception as exc:  # noqa: BLE001 - structured benchmark failure
+            raise StageFailure(
+                "decup",
+                "ab_benchmark_failed",
+                f"{type(exc).__name__}: {exc}",
+            ) from exc
+        wall_elapsed = time.perf_counter() - started
+        raw_engines = payload.get("engines") if isinstance(payload, Mapping) else None
+        engines: dict[str, Mapping[str, Any]] = {}
+        for name in ("vf_cut", "vf_decup"):
+            raw_summary = (
+                raw_engines.get(name)
+                if isinstance(raw_engines, Mapping)
+                else None
+            )
+            engines[name] = (
+                dict(raw_summary) if isinstance(raw_summary, Mapping) else {}
+            )
+        primary_engine: DecupEngine = (
+            spec.ab_primary
+            if spec.ab_primary in {"vf_cut", "vf_decup"}
+            else "vf_cut"
+        )
+        html_path = str(payload.get("comparison_html_path") or "")
+        json_path = str(payload.get("comparison_path") or "")
+        report.artifacts["ab_benchmark_html_path"] = html_path
+        engine_status: dict[str, dict[str, Any]] = {}
+        for name, summary in engines.items():
+            elapsed_raw = summary.get("elapsed_sec")
+            duration_raw = summary.get("edited_duration_sec")
+            clip_raw = summary.get("clip_count")
+            engine_status[name] = {
+                "ok": summary.get("ok") is True,
+                "status": str(
+                    summary.get("status")
+                    or ("completed" if summary.get("ok") is True else "failed")
+                ),
+                "error_code": str(summary.get("error_code") or ""),
+                "elapsed_sec": (
+                    float(elapsed_raw)
+                    if isinstance(elapsed_raw, (int, float))
+                    and not isinstance(elapsed_raw, bool)
+                    else 0.0
+                ),
+                "edited_duration_sec": (
+                    float(duration_raw)
+                    if isinstance(duration_raw, (int, float))
+                    and not isinstance(duration_raw, bool)
+                    else 0.0
+                ),
+                "clip_count": (
+                    int(clip_raw)
+                    if isinstance(clip_raw, (int, float))
+                    and not isinstance(clip_raw, bool)
+                    else 0
+                ),
+            }
+        report.artifacts["ab_benchmark"] = {
+            "ok": bool(payload.get("ok")),
+            "primary": primary_engine,
+            "winner": str(payload.get("winner") or ""),
+            "html_path": html_path,
+            "json_path": json_path,
+            "wall_elapsed_sec": round(wall_elapsed, 3),
+            "engines": engine_status,
+        }
+        for name in ("vf_cut", "vf_decup"):
+            summary = engines[name]
+            if summary.get("ok") is not True:
+                code = str(summary.get("error_code") or "failed")
+                report.warnings.append(f"ab_engine_failed:{name}:{code}")
+        primary_summary = engines[primary_engine]
+        if primary_summary.get("ok") is not True:
+            code = str(primary_summary.get("error_code") or "ab_primary_failed")
+            raise StageFailure(
+                "decup",
+                code,
+                f"ab primary engine {primary_engine} failed: {code}",
+                details={
+                    "primary": primary_engine,
+                    "ab_benchmark_html_path": html_path,
+                },
+            )
+        result_payload = {
+            "ok": primary_summary.get("ok") is True,
+            "engine": primary_engine,
+            "status": str(primary_summary.get("status") or "completed"),
+            "job_state_path": str(primary_summary.get("job_state_path") or ""),
+            "base_timeline_path": str(
+                primary_summary.get("base_timeline_path") or ""
+            ),
+            "edited_transcript_path": str(
+                primary_summary.get("edited_transcript_path") or ""
+            ),
+            "aligned_words_path": str(
+                primary_summary.get("aligned_words_path") or ""
+            ),
+            "audio_envelope_path": str(
+                primary_summary.get("audio_envelope_path") or ""
+            ),
+            "kdenlive_path": str(primary_summary.get("kdenlive_path") or ""),
+            "metrics": (
+                dict(primary_summary.get("metrics"))
+                if isinstance(primary_summary.get("metrics"), Mapping)
+                else {}
+            ),
+            "error_code": str(primary_summary.get("error_code") or ""),
+        }
+        result = self._decup_result_from_payload(
+            result_payload,
+            primary_engine,
+        )
+        if result.status == "needs_review":
+            raise StageFailure(
+                "decup",
+                "decup_needs_review",
+                "decupagem precisa de revisão antes de continuar",
+                details={"job_state_path": result.job_state_path},
+            )
+        if not result.job_state_path:
+            raise StageFailure(
+                "decup",
+                "job_state_missing",
+                "ab primary result did not include job_state_path",
+            )
+        raw_output = str(primary_summary.get("output_dir") or "")
+        engine_out = (
+            Path(raw_output).expanduser()
+            if raw_output
+            else ab_root / ("cut" if primary_engine == "vf_cut" else "decup")
+        )
+        result_job = Path(result.job_state_path).expanduser()
+        if not result_job.is_absolute():
+            result_job = engine_out / result_job
+        if not result_job.is_file():
+            raise StageFailure(
+                "decup",
+                "job_state_missing",
+                f"job state not found: {result_job}",
+            )
+        job_path = resolve_or_copy_job_state(result_job.resolve(), output_dir)
+        updated = self._apply_decup_result_to_job(
+            job_path=job_path,
+            output_dir=output_dir,
+            primary=primary,
+            inputs=list(inputs),
+            profile=profile,
+            engine=primary_engine,
+            spec=spec,
+            result=result,
+            fingerprint=compute_video_fingerprint(primary),
+        )
+        write_json_atomic(job_path, updated)
+        if spec.mode == "multi_source":
+            self._apply_multi_source_timeline(
+                job_path=job_path,
+                layout=layout,
+                stem=stem,
+                inputs=list(inputs),
+                spec=spec,
+                report=report,
+            )
+        report.artifacts["decup"] = {
+            "ok": True,
+            "engine": primary_engine,
+            "selected_engine": primary_engine,
+            "requested_engine": "ab",
+            "status": result.status,
+            "cache_hit": False,
+            "cache_key": "",
+            "cache_dir": "",
+            "job_state_path": str(job_path),
+            "kdenlive_path": result.kdenlive_path,
+            "metrics": dict(result.metrics),
+            "wall_elapsed_sec": round(wall_elapsed, 3),
+            "ab_benchmark": True,
         }
         if spec.mode == "multi_source":
             report.artifacts["decup"]["multi_source"] = True
@@ -1587,6 +2545,7 @@ class StudioRunner:
         *,
         job_path: Path,
         plan_path: Path,
+        vault_enum_path: Path | None = None,
     ) -> dict[str, Any]:
         recipe_path = self._resolve_recipe_path(spec)
         command = self._worker_command(
@@ -1604,6 +2563,8 @@ class StudioRunner:
             "--workspace-root",
             str(self.workspace_root),
         )
+        if vault_enum_path is not None:
+            command.extend(["--vault-enum-json", str(vault_enum_path)])
         if spec.vault_data_dir:
             command.extend(["--vault-data-dir", spec.vault_data_dir])
         payload = self._invoke(command)
@@ -1708,6 +2669,7 @@ class StudioRunner:
         transcript: EditedTranscript,
         planner_payload: Mapping[str, Any],
         report: StudioRunReport,
+        vault_enum_path: Path | None = None,
     ) -> Path:
         _plan_path, brief_path = self._plan_state_paths(layout)
         raw_brief = planner_payload.get("brief")
@@ -1729,6 +2691,8 @@ class StudioRunner:
             "--workspace-root",
             str(self.workspace_root),
         )
+        if vault_enum_path is not None:
+            command.extend(["--vault-enum-json", str(vault_enum_path)])
         if spec.vault_data_dir:
             command.extend(["--vault-data-dir", spec.vault_data_dir])
         try:
@@ -1820,6 +2784,8 @@ class StudioRunner:
             )
         duration = float(transcript.edited_duration_sec)
         vault_enum = self._fetch_vault_enum(spec)
+        vault_enum_path = layout.state_dir / "vault_enum.json"
+        write_json_atomic(vault_enum_path, vault_enum)
         plan: EditPlan | None = None
         source = ""
         reused = False
@@ -1892,6 +2858,7 @@ class StudioRunner:
                     spec,
                     job_path=job_path,
                     plan_path=plan_path,
+                    vault_enum_path=vault_enum_path,
                 )
                 plan = self._edit_plan_from_planner_payload(
                     planner_payload,
@@ -1915,6 +2882,7 @@ class StudioRunner:
                     transcript=transcript,
                     planner_payload=planner_payload,
                     report=report,
+                    vault_enum_path=vault_enum_path,
                 )
         assert plan is not None
         if not brief_path.is_file():
@@ -2335,6 +3303,20 @@ class StudioRunner:
             stage="broll",
         )
 
+    def _probe_cached(self, path: Path) -> Any:
+        try:
+            resolved = path.expanduser().resolve()
+            stat = resolved.stat()
+        except OSError:
+            return probe_media(path)
+        cache_key = (str(resolved), int(stat.st_mtime_ns), int(stat.st_size))
+        cached = self._media_probe_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        probe = probe_media(resolved)
+        self._media_probe_cache[cache_key] = probe
+        return probe
+
     def _broll_source_windows(
         self,
         *,
@@ -2352,7 +3334,7 @@ class StudioRunner:
                 report.warnings.append(f"broll_source_missing:{label}")
                 continue
             try:
-                probe = probe_media(path)
+                probe = self._probe_cached(path)
             except (CoreMediaError, OSError) as exc:
                 report.warnings.append(
                     f"broll_source_probe_failed:{label}:{type(exc).__name__}"
@@ -4129,6 +5111,7 @@ class StudioRunner:
             "ass_path": str(payload.get("ass_path") or ""),
             "kdenlive_path": str(payload.get("kdenlive_path") or ""),
             "preset_used": str(payload.get("preset_used") or ""),
+            "chunk_count": int(payload.get("chunk_count") or 0),
             "reused_cut_alignments": int(
                 payload.get("reused_cut_alignments") or 0
             ),
@@ -4207,6 +5190,7 @@ class StudioRunner:
             "ass_path": str(payload_captions.get("ass_path") or ""),
             "kdenlive_path": str(payload_captions.get("kdenlive_path") or ""),
             "preset_used": str(payload_captions.get("preset_used") or ""),
+            "chunk_count": int(payload_captions.get("chunk_count") or 0),
             "reused_cut_alignments": int(
                 payload_captions.get("reused_cut_alignments") or 0
             ),
@@ -4285,7 +5269,14 @@ class StudioRunner:
             )
             short_dir = output_dir / short_name
             ensure_project_layout(short_dir)
-            source_mode = str(window.get("source_mode") or "from_long_job")
+            default_source_mode = (
+                "standalone_vertical"
+                if spec.mode == "short_standalone"
+                else "from_long_job"
+            )
+            source_mode = str(
+                window.get("source_mode") or default_source_mode
+            )
             layout_kind = str(window.get("layout") or "full_face")
             start_sec = float(window.get("start_sec") or 0.0)
             end_sec = float(window.get("end_sec") or 0.0)
@@ -4314,8 +5305,23 @@ class StudioRunner:
                 "--generate-qa-sheet",
             )
             video_path = window.get("video") or window.get("video_path")
-            if source_mode == "standalone_vertical" and video_path:
-                command.extend(["--video", str(self._abs_input_path(str(video_path)))])
+            if source_mode == "standalone_vertical":
+                if not video_path:
+                    video_path = next(
+                        (
+                            item.path
+                            for item in inputs
+                            if Path(str(item.path)).suffix.lower()
+                            in {".mp4", ".mkv", ".mov", ".webm", ".m4v"}
+                        ),
+                        None,
+                    )
+                if video_path:
+                    command.extend(
+                        ["--video", str(self._abs_input_path(str(video_path)))]
+                    )
+                else:
+                    command.extend(["--job-state", str(job_path)])
             else:
                 command.extend(["--job-state", str(job_path)])
             if window.get("bottom_media"):
@@ -4338,7 +5344,33 @@ class StudioRunner:
                 "upload_md_path": str(payload.get("upload_md_path") or ""),
                 "warnings": _payload_warnings(payload),
             }
-            if spec.shorts_captions and short_record["job_state_path"]:
+            if (
+                spec.mode in {"short_from_long", "short_standalone"}
+                and short_record["job_state_path"]
+            ):
+                short_job_path = Path(short_record["job_state_path"])
+                if short_job_path.is_file():
+                    short_job = read_json_model(short_job_path, JobState)
+                    short_updates: dict[str, Any] = {
+                        "aspect_preset": "portrait_9_16",
+                        "safe_area": safe_area_for("portrait_9_16"),
+                        "project_dir": str(short_dir.resolve()),
+                    }
+                    if not short_job.edited_transcript_path and job.edited_transcript_path:
+                        short_updates["edited_transcript_path"] = str(
+                            job.edited_transcript_path
+                        )
+                    if not short_job.base_timeline_path and job.base_timeline_path:
+                        short_updates["base_timeline_path"] = str(
+                            job.base_timeline_path
+                        )
+                    if not short_job.source_video:
+                        short_updates["source_video"] = str(job.source_video)
+                    short_job = short_job.model_copy(update=short_updates)
+                    write_json_atomic(short_job_path, short_job)
+            if (
+                spec.shorts_captions or spec.mode == "short_from_long"
+            ) and short_record["job_state_path"]:
                 short_job = Path(short_record["job_state_path"])
                 if short_job.is_file():
                     captions_cmd = self._worker_command(
@@ -4382,6 +5414,248 @@ class StudioRunner:
                         )
             created.append(short_record)
         report.artifacts["shorts"] = created
+
+    def _run_short_from_long(
+        self,
+        spec: StudioRunSpec,
+        *,
+        output_dir: Path | str | None = None,
+    ) -> StudioRunReport:
+        """Derive portrait Shorts from an existing long JobState without decup."""
+        started = time.perf_counter()
+        report = StudioRunReport(
+            ok=False,
+            mode="short_from_long",
+            run_id=uuid4().hex,
+            decup_engine=spec.decup_engine,
+            decup_profile=spec.decup_profile,
+            channel_profile=spec.channel_profile,
+            recipe_slug=spec.recipe_slug,
+            aspect_preset=spec.aspect_preset,
+            stages_requested=list(spec.ordered_stages()),
+        )
+        root: Path | None = None
+        layout: Any = None
+        source_job: JobState | None = None
+        source_job_path: Path | None = None
+        try:
+            explicit_root = output_dir or spec.output_dir
+            if explicit_root:
+                root = Path(explicit_root).expanduser().resolve()
+                root.mkdir(parents=True, exist_ok=True)
+                report.output_dir = str(root)
+                layout = ensure_project_layout(root)
+            raw_source = str(spec.source_job_state or "").strip()
+            if not raw_source:
+                for item in spec.inputs:
+                    candidate = Path(str(item.path)).expanduser()
+                    if candidate.suffix.lower() == ".json":
+                        raw_source = str(item.path)
+                        break
+            if not raw_source:
+                raise StageFailure(
+                    "shorts",
+                    "missing_source_job_state",
+                    "short_from_long requires source_job_state",
+                )
+            source_path = Path(raw_source).expanduser()
+            if not source_path.is_absolute():
+                cwd_candidate = Path.cwd() / source_path
+                if cwd_candidate.is_file():
+                    source_path = cwd_candidate
+                else:
+                    source_path = self.workspace_root / source_path
+            source_path = source_path.resolve()
+            if not source_path.is_file():
+                raise StageFailure(
+                    "shorts",
+                    "file_not_found",
+                    f"source_job_state not found: {source_path}",
+                    details={"source_job_state": str(source_path)},
+                )
+            source_job_path = source_path
+            source_job = read_json_model(source_path, JobState)
+            report.input_path = str(source_path)
+            report.input_paths = [str(source_path)]
+            report.job_state_path = str(source_path)
+            transcript_raw = str(source_job.edited_transcript_path or "").strip()
+            if not transcript_raw:
+                raise StageFailure(
+                    "shorts",
+                    "missing_source_transcript",
+                    "source_job_state não possui edited_transcript_path",
+                    details={"source_job_state": str(source_path)},
+                )
+            transcript_path = Path(transcript_raw).expanduser()
+            if not transcript_path.is_absolute():
+                transcript_path = source_path.parent / transcript_path
+            if not transcript_path.is_file():
+                raise StageFailure(
+                    "shorts",
+                    "missing_source_transcript",
+                    f"transcript do job longo não encontrado: {transcript_path}",
+                    details={
+                        "source_job_state": str(source_path),
+                        "edited_transcript_path": str(transcript_path),
+                    },
+                )
+            if root is None:
+                root = Path(
+                    source_path.parent / f"{source_path.stem}_shorts"
+                ).expanduser().resolve()
+                root.mkdir(parents=True, exist_ok=True)
+            report.output_dir = str(root)
+            if layout is None:
+                layout = ensure_project_layout(root)
+            profile = load_channel_profile(
+                spec.channel_profile,
+                search_from=self.workspace_root,
+            )
+            report.channel_profile = profile.name
+            shorts_started = time.perf_counter()
+            self._run_shorts_stage(
+                spec=spec,
+                job_path=source_path,
+                job=source_job,
+                output_dir=root,
+                layout=layout,
+                inputs=list(spec.inputs),
+                profile=profile,
+                report=report,
+            )
+            report.timings_sec["shorts"] = round(
+                time.perf_counter() - shorts_started,
+                3,
+            )
+            created = report.artifacts.get("shorts")
+            if not isinstance(created, list):
+                created = []
+            reused: dict[str, Any] = {}
+            short_spec = spec.model_copy(
+                update={
+                    "edit_plan_path": "",
+                    "planner_mode": "off",
+                }
+            )
+            for raw_record in created:
+                if not isinstance(raw_record, dict):
+                    continue
+                short_name = str(raw_record.get("short_name") or "")
+                short_job_raw = str(raw_record.get("job_state_path") or "")
+                short_job_path = Path(short_job_raw) if short_job_raw else None
+                if short_job_path is None or not short_job_path.is_file():
+                    continue
+                short_dir = Path(
+                    str(raw_record.get("output_dir") or short_job_path.parent)
+                ).expanduser().resolve()
+                short_job = read_json_model(short_job_path, JobState)
+                short_updates: dict[str, Any] = {
+                    "aspect_preset": "portrait_9_16",
+                    "safe_area": safe_area_for("portrait_9_16"),
+                    "project_dir": str(short_dir),
+                }
+                if not short_job.edited_transcript_path:
+                    short_updates["edited_transcript_path"] = str(
+                        transcript_path.resolve()
+                    )
+                if not short_job.base_timeline_path and source_job.base_timeline_path:
+                    short_updates["base_timeline_path"] = str(
+                        source_job.base_timeline_path
+                    )
+                short_job = short_job.model_copy(update=short_updates)
+                write_json_atomic(short_job_path, short_job)
+                raw_record["aspect_preset"] = "portrait_9_16"
+                raw_record["safe_area"] = safe_area_for(
+                    "portrait_9_16"
+                ).model_dump(mode="json")
+                reused[short_name or short_job_path.stem] = {
+                    "source_job_state": str(source_path),
+                    "source_transcript_path": str(transcript_path),
+                    "reused_decup": True,
+                    "aspect_preset": "portrait_9_16",
+                    "safe_area": safe_area_for("portrait_9_16").model_dump(
+                        mode="json"
+                    ),
+                }
+                short_layout = ensure_project_layout(short_dir)
+                mograph_started = time.perf_counter()
+                self._run_mograph_stage(
+                    spec=short_spec,
+                    job_path=short_job_path,
+                    job=short_job,
+                    output_dir=short_dir,
+                    layout=short_layout,
+                    profile=profile,
+                    report=report,
+                )
+                report.timings_sec["mograph"] = round(
+                    float(report.timings_sec.get("mograph", 0.0))
+                    + (time.perf_counter() - mograph_started),
+                    3,
+                )
+                if not report.final_kdenlive_path:
+                    report.final_kdenlive_path = str(
+                        raw_record.get("kdenlive_path") or ""
+                    )
+                report.job_state_path = str(short_job_path)
+            report.artifacts["short_from_long"] = {
+                "source_job_state": str(source_path),
+                "source_transcript_path": str(transcript_path),
+                "reused_decup": True,
+                "aspect_preset": "portrait_9_16",
+                "safe_area": safe_area_for("portrait_9_16").model_dump(
+                    mode="json"
+                ),
+                "shorts": reused,
+            }
+            report.stages_completed = ["shorts"]
+            if created:
+                report.stages_completed.append("mograph")
+                if any(
+                    str(item.get("captions_ass_path") or "")
+                    for item in created
+                    if isinstance(item, Mapping)
+                ):
+                    report.stages_completed.append("captions")
+            report.ok = not report.errors and bool(created)
+            if not created:
+                report.errors.append(
+                    {
+                        "stage": "shorts",
+                        "code": "shorts_not_created",
+                        "message": "nenhum Short foi criado a partir do job longo",
+                    }
+                )
+                report.stages_failed.append("shorts")
+        except StageFailure as exc:
+            report.errors.append(self._stage_error("shorts", exc))
+            if exc.stage not in report.stages_failed:
+                report.stages_failed.append(exc.stage)
+            report.ok = False
+        except Exception as exc:  # noqa: BLE001 - fail-closed setup boundary
+            report.errors.append(self._stage_error("shorts", exc))
+            report.stages_failed.append("shorts")
+            report.ok = False
+        finally:
+            report.elapsed_sec = round(time.perf_counter() - started, 3)
+            report.timings_sec["total"] = report.elapsed_sec
+            if root is not None and root.is_dir():
+                if layout is None:
+                    layout = ensure_project_layout(root)
+                try:
+                    self._write_run_summary(
+                        report,
+                        layout=layout,
+                        job=source_job,
+                        job_path=source_job_path,
+                    )
+                except OSError:
+                    report.warnings.append("run_summary_write_failed")
+                try:
+                    write_json_atomic(root / "studio_short_report.json", report)
+                except OSError:
+                    pass
+        return report
 
     # ------------------------------------------------------------------
     # Stage: finalize
@@ -4468,19 +5742,31 @@ class StudioRunner:
         report.youtube_upload_path = str(Path(youtube).resolve())
         report.artifacts["dashboard"] = report.dashboard_path
         report.artifacts["youtube_upload"] = report.youtube_upload_path
-        qa_result = generate_qa_contact_sheet(
-            final_path,
-            output_dir,
-            job_state_path=job_path,
-            timeout_sec=float(spec.qa_timeout_sec),
-        )
+        try:
+            qa_result = generate_qa_contact_sheet(
+                final_path,
+                output_dir,
+                job_state_path=job_path,
+                timeout_sec=float(spec.qa_timeout_sec),
+            )
+        except Exception as exc:  # noqa: BLE001 - QA sheet is best-effort
+            qa_code = str(
+                getattr(exc, "code", "") or type(exc).__name__
+            )
+            qa_result = {
+                "ok": False,
+                "error_code": qa_code,
+                "message": str(exc),
+            }
         report.artifacts["qa_sheet"] = qa_result
         if qa_result.get("ok") is True:
             report.qa_sheet_path = str(qa_result.get("qa_sheet_path") or "")
         else:
-            report.warnings.append(
-                f"qa_sheet_failed:{qa_result.get('error_code') or 'unknown'}"
-            )
+            qa_code = str(qa_result.get("error_code") or "unknown")
+            if qa_code == "melt_not_found":
+                report.warnings.append("qa_sheet_skipped_melt_missing")
+            else:
+                report.warnings.append(f"qa_sheet_failed:{qa_code}")
         if spec.render_melt:
             output_mp4 = output_dir / f"{stem}_final.mp4"
             try:
@@ -4766,14 +6052,27 @@ class StudioRunner:
         *args: str,
     ) -> list[str]:
         project = self.workspace_root / "packages" / package
-        return [
-            "uv",
-            "run",
-            "--project",
-            str(project),
+        worker_args = [str(arg) for arg in args]
+        module_name = _WORKER_MODULES.get(
+            package,
+            f"{package.replace('-', '_')}.cli",
+        )
+        fast_command = _cli_bridge.build_worker_command(
+            project,
             binary,
-            *args,
-        ]
+            module_name,
+            worker_args,
+        )
+        if self.worker_runner is not _default_worker_runner:
+            return [
+                "uv",
+                "run",
+                "--project",
+                str(project),
+                binary,
+                *worker_args,
+            ]
+        return fast_command
 
     def _vault_command(self, *args: str) -> list[str]:
         return self._worker_command("vf-vault", "vf-vault", *args)
@@ -4910,13 +6209,15 @@ class StudioRunner:
     def _effective_decup_selection(
         spec: StudioRunSpec,
         profile: ChannelProfile,
-    ) -> tuple[DecupEngine, DecupProfile]:
+    ) -> tuple[StudioDecupEngine, DecupProfile]:
         fields_set = spec.model_fields_set
-        engine = (
+        engine: StudioDecupEngine = (
             spec.decup_engine
             if "decup_engine" in fields_set
             else profile.decup_engine
         )
+        if spec.mode == "short_standalone" and "decup_profile" not in fields_set:
+            return engine, "aggressive"
         decup_profile = (
             spec.decup_profile
             if "decup_profile" in fields_set
@@ -5103,6 +6404,289 @@ class StudioRunner:
             return globbed[0].resolve()
         return None
 
+    # ------------------------------------------------------------------
+    # Run summary (strict compact artifact)
+    # ------------------------------------------------------------------
+    def _summary_counts(
+        self,
+        report: StudioRunReport,
+        *,
+        layout: Any = None,
+        job: JobState | None = None,
+        job_path: Path | None = None,
+    ) -> dict[str, int]:
+        artifacts = (
+            report.artifacts
+            if isinstance(report.artifacts, Mapping)
+            else {}
+        )
+        counts = {key: 0 for key in _SUMMARY_COUNT_KEYS}
+        state_dir = (
+            Path(layout.state_dir)
+            if layout is not None and getattr(layout, "state_dir", None)
+            else None
+        )
+        manifests_dir = (
+            Path(layout.manifests_dir)
+            if layout is not None
+            and getattr(layout, "manifests_dir", None)
+            else None
+        )
+        decup_payload = artifacts.get("decup")
+        metrics = (
+            decup_payload.get("metrics")
+            if isinstance(decup_payload, Mapping)
+            else None
+        )
+        cuts = 0
+        if isinstance(metrics, Mapping):
+            for key in ("clip_count", "segment_count", "cut_count"):
+                raw = metrics.get(key)
+                if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+                    cuts = int(raw)
+                    break
+        if cuts <= 0 and job is not None and job_path is not None:
+            transcript = self._load_transcript_from_job(job, job_path)
+            if transcript is not None:
+                cuts = len(transcript.sentences)
+        counts["cuts"] = max(0, cuts)
+
+        placements = (
+            _read_json_list(state_dir / "broll_items.json")
+            if state_dir is not None
+            else None
+        )
+        if placements is not None:
+            for entry in placements:
+                if not isinstance(entry, Mapping):
+                    continue
+                if _placement_is_vault(entry):
+                    counts["broll_vault"] += 1
+                else:
+                    counts["broll_external"] += 1
+        else:
+            manifest = (
+                self._manifest_for_job(job, job_path, "broll")
+                if job is not None and job_path is not None
+                else None
+            )
+            if manifest is None and manifests_dir is not None:
+                manifest = self._load_manifest(manifests_dir / "broll.json")
+            if manifest is not None:
+                for asset in manifest.assets:
+                    meta = asset.meta if isinstance(asset.meta, Mapping) else {}
+                    is_vault = meta.get("use_vault_broll") is True
+                    raw_id = meta.get("vault_asset_id")
+                    if (
+                        isinstance(raw_id, (int, float))
+                        and not isinstance(raw_id, bool)
+                        and int(raw_id) > 0
+                    ):
+                        is_vault = True
+                    if _summary_provider_is_vault(asset.provider):
+                        is_vault = True
+                    if is_vault:
+                        counts["broll_vault"] += 1
+                    else:
+                        counts["broll_external"] += 1
+            else:
+                broll_artifact = artifacts.get("broll")
+                if isinstance(broll_artifact, Mapping):
+                    raw_count = broll_artifact.get("placement_count")
+                    if isinstance(raw_count, (int, float)) and not isinstance(
+                        raw_count, bool
+                    ):
+                        counts["broll_vault"] = max(0, int(raw_count))
+
+        motion_items = (
+            _read_json_list(state_dir / "motion_items.json")
+            if state_dir is not None
+            else None
+        )
+        if motion_items is not None:
+            counts["mograph"] = len(motion_items)
+        else:
+            mograph_artifact = artifacts.get("mograph")
+            raw_count = (
+                mograph_artifact.get("placement_count")
+                if isinstance(mograph_artifact, Mapping)
+                else None
+            )
+            if isinstance(raw_count, (int, float)) and not isinstance(
+                raw_count, bool
+            ):
+                counts["mograph"] = max(0, int(raw_count))
+            else:
+                manifest = (
+                    self._manifest_for_job(job, job_path, "motion")
+                    if job is not None and job_path is not None
+                    else None
+                )
+                if manifest is None and manifests_dir is not None:
+                    manifest = self._load_manifest(manifests_dir / "motion.json")
+                if manifest is not None:
+                    counts["mograph"] = len(manifest.assets)
+
+        captions_artifact = artifacts.get("captions")
+        raw_chunks = (
+            captions_artifact.get("chunk_count")
+            if isinstance(captions_artifact, Mapping)
+            else None
+        )
+        chunks: int | None = None
+        if isinstance(raw_chunks, (int, float)) and not isinstance(
+            raw_chunks, bool
+        ):
+            chunks = max(0, int(raw_chunks))
+        if chunks is None and state_dir is not None:
+            metrics_path = state_dir / "run_metrics.json"
+            try:
+                metrics_payload = json.loads(
+                    metrics_path.read_text(encoding="utf-8-sig")
+                )
+            except (OSError, ValueError, json.JSONDecodeError):
+                metrics_payload = None
+            if isinstance(metrics_payload, Mapping):
+                stages = metrics_payload.get("stages")
+                caps = (
+                    stages.get("captions")
+                    if isinstance(stages, Mapping)
+                    else None
+                )
+                last_meta = (
+                    caps.get("last_meta") if isinstance(caps, Mapping) else None
+                )
+                raw = (
+                    last_meta.get("chunks")
+                    if isinstance(last_meta, Mapping)
+                    else None
+                )
+                if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+                    chunks = max(0, int(raw))
+        if chunks is None:
+            manifest = (
+                self._manifest_for_job(job, job_path, "captions")
+                if job is not None and job_path is not None
+                else None
+            )
+            if manifest is None and manifests_dir is not None:
+                manifest = self._load_manifest(manifests_dir / "captions.json")
+            chunks = len(manifest.assets) if manifest is not None else 0
+        counts["captions_chunks"] = chunks
+
+        audio_manifest: StageManifest | None = None
+        audio_manifest_loaded = False
+        for key, file_name, kind in (
+            ("sfx", "audio_sfx.json", "sfx"),
+            ("music", "audio_music.json", "music"),
+        ):
+            entries = (
+                _read_json_list(state_dir / file_name)
+                if state_dir is not None
+                else None
+            )
+            if entries is not None:
+                counts[key] = len(entries)
+                continue
+            audio_artifact = artifacts.get("audio")
+            raw_count = (
+                audio_artifact.get(f"{key}_count")
+                if isinstance(audio_artifact, Mapping)
+                else None
+            )
+            if isinstance(raw_count, (int, float)) and not isinstance(
+                raw_count, bool
+            ):
+                counts[key] = max(0, int(raw_count))
+                continue
+            if not audio_manifest_loaded:
+                audio_manifest = (
+                    self._manifest_for_job(job, job_path, "audio")
+                    if job is not None and job_path is not None
+                    else None
+                )
+                if audio_manifest is None and manifests_dir is not None:
+                    audio_manifest = self._load_manifest(
+                        manifests_dir / "audio.json"
+                    )
+                audio_manifest_loaded = True
+            if audio_manifest is not None:
+                counts[key] = sum(
+                    1 for asset in audio_manifest.assets if asset.kind == kind
+                )
+        return counts
+
+    def _write_run_summary(
+        self,
+        report: StudioRunReport,
+        *,
+        layout: Any = None,
+        job: JobState | None = None,
+        job_path: Path | None = None,
+    ) -> str:
+        if not report.output_dir:
+            return ""
+        counts = self._summary_counts(
+            report,
+            layout=layout,
+            job=job,
+            job_path=job_path,
+        )
+        summary = _build_run_summary(
+            report,
+            counts=counts,
+            timings=dict(report.timings_sec),
+        )
+        path = Path(report.output_dir).expanduser().resolve() / "run_summary.json"
+        write_json_atomic(path, summary)
+        report.run_summary_path = str(path.resolve())
+        return report.run_summary_path
+
+    def _write_batch_run_summary(
+        self,
+        report: StudioRunReport,
+        root: Path,
+    ) -> str:
+        summaries: list[RunSummary] = []
+        for item in report.items:
+            summary_path = (
+                Path(item.run_summary_path)
+                if item.run_summary_path
+                else (
+                    Path(item.output_dir) / "run_summary.json"
+                    if item.output_dir
+                    else None
+                )
+            )
+            if summary_path is None:
+                continue
+            loaded = _load_run_summary(summary_path)
+            if loaded is not None:
+                summaries.append(loaded)
+        counts, timings, validation_ok, validation_errors, item_warnings = (
+            _aggregate_run_summaries(summaries)
+        )
+        if not summaries:
+            counts = {key: 0 for key in _SUMMARY_COUNT_KEYS}
+            timings = {}
+            validation_ok = False
+            validation_errors = []
+            item_warnings = []
+        timings["total"] = round(float(report.elapsed_sec), 3)
+        warnings = _dedupe_strings([*report.warnings, *item_warnings])
+        summary = _build_run_summary(
+            report,
+            counts=counts,
+            timings=timings,
+            validation_ok=validation_ok if summaries else False,
+            validation_errors=validation_errors,
+            warnings=warnings,
+        )
+        path = Path(root).expanduser().resolve() / "run_summary.json"
+        write_json_atomic(path, summary)
+        report.run_summary_path = str(path.resolve())
+        return report.run_summary_path
+
     def _persist_run_state(
         self,
         output_dir: Path,
@@ -5146,7 +6730,8 @@ class StudioRunner:
     ) -> None:
         report.job_state_path = str(job_path)
         report.manifests = dict(job.manifests)
-        report.decup_engine = job.decup_engine
+        if report.decup_engine != "ab":
+            report.decup_engine = job.decup_engine
         report.channel_profile = job.channel_profile or report.channel_profile
         if job.kdenlive_path:
             report.final_kdenlive_path = job.kdenlive_path
@@ -5276,6 +6861,22 @@ def health(
     return studio.health(include_workers=include_workers)
 
 
+def run_doctor(
+    *,
+    workspace_root: Path | str | None = None,
+    runner: WorkerRunner | None = None,
+    data_dir: str = "",
+    timeout_sec: float = 60.0,
+) -> dict[str, Any]:
+    """Run the objective pre-flight doctor for environment, engines and Vault."""
+    studio = StudioRunner(
+        workspace_root=workspace_root,
+        worker_runner=runner,
+        timeout_sec=timeout_sec,
+    )
+    return studio.doctor(data_dir=data_dir)
+
+
 __all__ = [
     "StageFailure",
     "StudioRunner",
@@ -5283,7 +6884,9 @@ __all__ = [
     "compare_decup",
     "default_workspace_root",
     "health",
+    "refresh_run_summary",
     "run_batch",
+    "run_doctor",
     "run_studio",
     "run_studio_spec",
 ]

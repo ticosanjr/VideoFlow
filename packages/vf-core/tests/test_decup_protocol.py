@@ -34,24 +34,50 @@ def _request(
     return DecupRequest.model_validate(payload)
 
 
-def _result_payload(engine: str = "vf_cut") -> dict[str, object]:
-    return {
+def _result_payload(
+    engine: str = "vf_cut",
+    root: Path | None = None,
+) -> dict[str, object]:
+    out = root if root is not None else Path("/tmp/out")
+    work = root / "work" if root is not None else Path("/tmp/work")
+    state = out / "_dados" / "state"
+    payload: dict[str, object] = {
         "ok": True,
         "engine": engine,
         "status": "completed",
-        "job_state_path": "/tmp/out/_dados/state/video_job_state.json",
-        "base_timeline_path": "/tmp/out/_dados/state/video_base_timeline.json",
-        "edited_transcript_path": "/tmp/out/_dados/state/video_edited_transcript.json",
-        "aligned_words_path": "/tmp/work/aligned_words.json",
-        "audio_envelope_path": "/tmp/out/_dados/state/video_audio_envelope.json",
-        "kdenlive_path": "/tmp/out/video_final.kdenlive",
+        "job_state_path": str(state / "video_job_state.json"),
+        "base_timeline_path": str(state / "video_base_timeline.json"),
+        "edited_transcript_path": str(state / "video_edited_transcript.json"),
+        "aligned_words_path": str(work / "aligned_words.json"),
+        "audio_envelope_path": str(state / "video_audio_envelope.json"),
+        "kdenlive_path": str(out / "video_final.kdenlive"),
         "metrics": {
+            "source_duration_sec": 16.0,
             "edited_duration_sec": 12.5,
+            "removed_sec": 3.5,
+            "cut_count": 2,
+            "speech_ratio": 0.78125,
             "segment_count": 4,
             "kept_word_count": 42,
         },
         "error_code": "",
     }
+    if root is not None:
+        state.mkdir(parents=True, exist_ok=True)
+        work.mkdir(parents=True, exist_ok=True)
+        for key in (
+            "job_state_path",
+            "base_timeline_path",
+            "edited_transcript_path",
+            "aligned_words_path",
+            "audio_envelope_path",
+        ):
+            Path(str(payload[key])).write_text("{}", encoding="utf-8")
+        Path(str(payload["kdenlive_path"])).write_text(
+            "<mlt/>",
+            encoding="utf-8",
+        )
+    return payload
 
 
 def test_profile_presets_map_to_expected_engine_parameters() -> None:
@@ -153,7 +179,8 @@ def test_dispatch_decup_cli_builds_command_and_parses_result(
     video.write_bytes(b"fake video")
     request = _request(engine=engine, video_path=str(video))
     captured: dict[str, object] = {}
-    expected = DecupResult.model_validate(_result_payload(engine))
+    payload = _result_payload(engine, tmp_path)
+    expected = DecupResult.model_validate(payload)
 
     def fake_run_worker_json(command: list[str], **kwargs: object) -> dict[str, object]:
         captured["command"] = list(command)
@@ -163,7 +190,7 @@ def test_dispatch_decup_cli_builds_command_and_parses_result(
         captured["request"] = DecupRequest.model_validate_json(
             request_file.read_text(encoding="utf-8")
         )
-        return expected.model_dump(mode="json")
+        return payload
 
     monkeypatch.setattr(decup_protocol, "run_worker_json", fake_run_worker_json)
     result = dispatch_decup_cli(request, workspace_root=tmp_path)
@@ -191,8 +218,11 @@ def test_dispatch_decup_cli_maps_worker_errors_fail_closed(
     video = tmp_path / "video.mp4"
     video.write_bytes(b"fake video")
     request = _request(video_path=str(video))
+    calls = 0
 
     def fail_worker(command: list[str], **kwargs: object) -> dict[str, object]:
+        nonlocal calls
+        calls += 1
         del command, kwargs
         raise WorkerBridgeError("worker_failed", 2, "boom")
 
@@ -202,12 +232,14 @@ def test_dispatch_decup_cli_maps_worker_errors_fail_closed(
     assert result.status == "failed"
     assert result.error_code == "worker_failed"
     assert result.engine == "vf_cut"
+    assert calls == 1
 
     missing = _request(video_path=str(tmp_path / "missing.mp4"))
     missing_result = dispatch_decup_cli(missing, workspace_root=tmp_path)
     assert missing_result.ok is False
     assert missing_result.status == "failed"
     assert missing_result.error_code == "file_not_found"
+    assert calls == 1
 
 
 def test_dispatch_decup_cli_rejects_invalid_worker_payload(
@@ -248,7 +280,7 @@ def test_engine_output_schema_parity(
         return fake_worker
 
     for engine in ("vf_cut", "vf_decup"):
-        payload = _result_payload(engine)
+        payload = _result_payload(engine, tmp_path)
         raw_results.append(payload)
         monkeypatch.setattr(decup_protocol, "run_worker_json", make_worker(payload))
         result = dispatch_decup_cli(
@@ -263,3 +295,36 @@ def test_engine_output_schema_parity(
 
     assert set(raw_results[0]) == set(raw_results[1])
     assert json.loads(json.dumps(raw_results[0]))["metrics"] == raw_results[1]["metrics"]
+
+
+def test_dispatch_decup_cli_rejects_missing_artifacts(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    video = tmp_path / "video.mp4"
+    video.write_bytes(b"fake video")
+    request = _request(engine="vf_decup", video_path=str(video))
+    payload = _result_payload("vf_decup", tmp_path)
+    Path(str(payload["kdenlive_path"])).unlink()
+    monkeypatch.setattr(
+        decup_protocol,
+        "run_worker_json",
+        lambda command, **kwargs: payload,
+    )
+    result = dispatch_decup_cli(request, workspace_root=tmp_path)
+    assert result.ok is False
+    assert result.status == "failed"
+    assert result.error_code == "decup_artifact_missing"
+    assert result.engine == "vf_decup"
+
+    empty_envelope = _result_payload("vf_decup", tmp_path)
+    empty_envelope["audio_envelope_path"] = ""
+    monkeypatch.setattr(
+        decup_protocol,
+        "run_worker_json",
+        lambda command, **kwargs: empty_envelope,
+    )
+    envelope_result = dispatch_decup_cli(request, workspace_root=tmp_path)
+    assert envelope_result.ok is False
+    assert envelope_result.error_code == "decup_artifact_missing"
+    assert decup_protocol.run_decup_engine is dispatch_decup_cli
