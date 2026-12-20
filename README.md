@@ -236,9 +236,19 @@ uv run --project packages/vf-orchestrator pytest packages/vf-orchestrator/tests 
 # Gera os 4 repomixes versionados em releases/ (sem Legado/)
 uv run --project packages/vf-core python scripts/pack_repomix.py
 
-# Valida, empacota o ZIP Windows e verifica SHA-256
+# Valida, empacota o ZIP Windows, verifica SHA-256 e publica o GitHub Release
 uv run --project packages/vf-core python scripts/build_release.py --verify-zip
+
+# Uso offline (sem publicar no GitHub):
+uv run --project packages/vf-core python scripts/build_release.py \
+  --verify-zip --no-publish-github
 ```
+
+Por padrão o `scripts/build_release.py` publica/atualiza automaticamente o
+GitHub Release da tag `v<versão>` via `gh`, anexando o ZIP, os 4 Repomixes e
+`SHA256SUMS.txt` (e marca como **Latest**). A tag precisa já existir no remoto
+(`git push origin v<versão>`); em falha de `gh`/autenticação o comando retorna
+exit code `1` fail-closed.
 
 Os arquivos gerados usam a versão de `pyproject.toml` (`0.4.0`):
 

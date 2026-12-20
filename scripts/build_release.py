@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tomllib
@@ -466,6 +467,213 @@ def build_bundle(
     return report
 
 
+def _release_asset_paths(
+    releases_dir: Path,
+    version: str,
+    zip_path: Path,
+) -> list[Path]:
+    paths: list[Path] = [Path(zip_path)]
+    paths.extend(
+        sorted(Path(releases_dir).glob(f"repomix-videoflow-v{version}*.md"))
+    )
+    checksum_path = Path(releases_dir) / "SHA256SUMS.txt"
+    if checksum_path.is_file():
+        paths.append(checksum_path)
+    missing = [str(path) for path in paths if not path.is_file()]
+    if missing:
+        raise ReleaseError(
+            "github_release_asset_missing: " + ", ".join(missing)
+        )
+    return paths
+
+
+def default_release_notes(
+    version: str,
+    zip_path: Path,
+    *,
+    entry_count: int | None = None,
+) -> str:
+    """Build deterministic Markdown notes for the GitHub Release."""
+    if entry_count is None:
+        with zipfile.ZipFile(zip_path, "r") as archive:
+            entry_count = sum(
+                1 for info in archive.infolist() if not info.is_dir()
+            )
+    digest = _sha256_file(zip_path)
+    return (
+        f"## VideoFlow {version}\n\n"
+        "- Monorepo completo com 11 pacotes (`vf-core`, `vf-cut`, `vf-decup`, "
+        "`vf-vault`, `vf-planner`, `vf-mograph`, `vf-broll`, `vf-audio`, "
+        "`vf-captions`, `vf-shorts`, `vf-orchestrator`).\n"
+        "- B-roll Vault-first com fallback automático para APIs configuradas "
+        "(`~/.vf-studio/.env`/`.env`), `--import-legacy`, shortlist "
+        "`video`+`image` no `vf-planner` e planejamento fail-closed.\n"
+        "- PiP automático em V3 por slot (`pip_narrator`), fatiamento real de "
+        "`b_roll_source` multi-vídeo, roteamento completo dos 13 cards + "
+        "`site_3d` e sync 1:1 de SFX via `peak_frame_ms`.\n"
+        "- Showcase dual offline (`vf-cut` + `vf-decup`) com dois `.kdenlive` "
+        "finais, `decup_comparison.html`, Shorts `9:16`, `showcase_report.json` "
+        "e `melt_executed: false`.\n"
+        "- `Legado/` permanece somente leitura e fora de Git, Repomix e ZIP.\n"
+        f"- ZIP Windows: `{zip_path.name}` ({entry_count} entradas).\n"
+        f"- SHA-256 do ZIP: `{digest}`.\n"
+    )
+
+
+def _run_gh(
+    command: Sequence[str],
+    *,
+    cwd: Path,
+    runner: Runner | None,
+) -> subprocess.CompletedProcess[str]:
+    if runner is None:
+        try:
+            return subprocess.run(
+                list(command),
+                cwd=str(cwd),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+            )
+        except OSError as exc:
+            raise ReleaseError(
+                f"github_cli_launch_failed: {exc}"
+            ) from exc
+    try:
+        return runner(list(command), cwd=Path(cwd))
+    except OSError as exc:
+        raise ReleaseError(
+            f"github_cli_launch_failed: {exc}"
+        ) from exc
+
+
+def _resolve_gh_executable(runner: Runner | None) -> str:
+    if runner is not None:
+        return "gh"
+    found = shutil.which("gh")
+    if found is None:
+        raise ReleaseError(
+            "github_cli_not_found: instale o GitHub CLI (`gh`) e autentique"
+        )
+    return found
+
+
+def _gh_error(
+    action: str,
+    completed: subprocess.CompletedProcess[str],
+) -> ReleaseError:
+    detail = (
+        (completed.stderr or "").strip()
+        or (completed.stdout or "").strip()
+        or f"exit {completed.returncode}"
+    )
+    return ReleaseError(
+        f"github_release_failed: {action} (exit {completed.returncode}): "
+        f"{detail[-1000:]}"
+    )
+
+
+def publish_github_release(
+    *,
+    version: str,
+    releases_dir: Path | str,
+    zip_path: Path | str,
+    repo: str | None = None,
+    notes: str | None = None,
+    runner: Runner | None = None,
+) -> dict[str, Any]:
+    """Create or update the GitHub Release for ``version`` with all assets."""
+    releases_root = Path(releases_dir).expanduser().resolve()
+    target_zip = Path(zip_path).expanduser().resolve()
+    if not target_zip.is_file():
+        raise ReleaseError(f"github_release_zip_missing: {target_zip}")
+    tag = f"v{version}"
+    title = f"VideoFlow {version}"
+    body = notes if notes is not None else default_release_notes(
+        version,
+        target_zip,
+    )
+    gh = _resolve_gh_executable(runner)
+    repo_args = ["--repo", str(repo)] if repo else []
+    asset_paths = _release_asset_paths(releases_root, version, target_zip)
+    asset_args = [str(path) for path in asset_paths]
+
+    view_command = [
+        gh,
+        "release",
+        "view",
+        tag,
+        *repo_args,
+        "--json",
+        "tagName",
+    ]
+    view = _run_gh(view_command, cwd=releases_root, runner=runner)
+    if view.returncode == 0:
+        edit_command = [
+            gh,
+            "release",
+            "edit",
+            tag,
+            *repo_args,
+            "--title",
+            title,
+            "--notes",
+            body,
+            "--latest",
+        ]
+        edited = _run_gh(edit_command, cwd=releases_root, runner=runner)
+        if edited.returncode != 0:
+            raise _gh_error("edit", edited)
+        upload_command = [
+            gh,
+            "release",
+            "upload",
+            tag,
+            *asset_args,
+            *repo_args,
+            "--clobber",
+        ]
+        uploaded = _run_gh(
+            upload_command,
+            cwd=releases_root,
+            runner=runner,
+        )
+        if uploaded.returncode != 0:
+            raise _gh_error("upload", uploaded)
+        action = "updated"
+    else:
+        create_command = [
+            gh,
+            "release",
+            "create",
+            tag,
+            *asset_args,
+            *repo_args,
+            "--title",
+            title,
+            "--notes",
+            body,
+            "--latest",
+            "--verify-tag",
+        ]
+        created = _run_gh(create_command, cwd=releases_root, runner=runner)
+        if created.returncode != 0:
+            raise _gh_error("create", created)
+        action = "created"
+    return {
+        "ok": True,
+        "action": action,
+        "tag": tag,
+        "title": title,
+        "url": f"https://github.com/{repo}/releases/tag/{tag}"
+        if repo
+        else "",
+        "assets": [path.name for path in asset_paths],
+    }
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -473,13 +681,36 @@ def main(argv: Sequence[str] | None = None) -> int:
         action="store_true",
         help="verifica o ZIP e o SHA256SUMS após gerar o release",
     )
-    parser.add_argument("--root", default=str(ROOT), help="raiz do workspace")
+    parser.add_argument(
+        "--root",
+        default=str(ROOT),
+        help="raiz do workspace",
+    )
+    parser.add_argument(
+        "--publish-github",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="publica/atualiza o GitHub Release com os artefatos (default: sim)",
+    )
+    parser.add_argument(
+        "--github-repo",
+        default="",
+        help="repositório owner/name para o GitHub Release (default: origin)",
+    )
     args = parser.parse_args(list(argv) if argv is not None else None)
     try:
         report = build_bundle(
             Path(args.root),
             verify=bool(args.verify_zip),
         )
+        if args.publish_github:
+            releases_dir = Path(report["zip_path"]).parent
+            report["github_release"] = publish_github_release(
+                version=str(report["version"]),
+                releases_dir=releases_dir,
+                zip_path=Path(report["zip_path"]),
+                repo=str(args.github_repo or "").strip() or None,
+            )
     except ReleaseError as exc:
         print(f"erro: {exc}", file=sys.stderr)
         return 1

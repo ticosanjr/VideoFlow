@@ -227,4 +227,6 @@ determinístico derivado do `vf-cut` e reexecuta planner/export reais, marcando
   bloqueia `Legado/`, `.env`, caches, `TesteRapido/`, `releases/`,
   `packages/vf-vault/.../render/templates/` e `pipeline/export.py` (FCPXML),
   gera o ZIP Windows `videoflow-studio-v0.4.0-windows.zip` e
-  `SHA256SUMS.txt`, e verifica o pacote com `--verify-zip`.
+  `SHA256SUMS.txt`, verifica o pacote com `--verify-zip` e publica/atualiza o
+  GitHub Release `v<versão>` via `gh` (ZIP + 4 Repomixes + `SHA256SUMS.txt`,
+  marcado como Latest; use `--no-publish-github` para modo offline).

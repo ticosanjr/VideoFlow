@@ -134,6 +134,9 @@ uv run --project packages/vf-core pytest tests/ -q
 
 Para atualizar os pacotes de contexto:
 `videoflow.bat repomix` (gera os 4 arquivos em `releases/`, sem `Legado/`).
-Para empacotar: `videoflow.bat release --verify-zip` (ZIP Windows + SHA-256 em
-`releases/`). Garanta que os `.bat` preservem CRLF e que `Legado/` e `.env`
-reais nunca entrem no ZIP.
+Para empacotar e publicar: `videoflow.bat release --verify-zip` (ZIP Windows +
+`SHA256SUMS.txt` locais e GitHub Release `v<versão>` com ZIP/Repomixes/checksums
+via `gh`, marcado como Latest; `--no-publish-github` desliga a publicação).
+Garanta que os `.bat` preservem CRLF e que `Legado/` e `.env` reais nunca
+entrem no ZIP. A cada release, faça também o commit, a tag `v<versão>` e o push
+para o `origin` antes de publicar.

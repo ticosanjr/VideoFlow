@@ -534,6 +534,120 @@ def test_release_blocks_missing_vf_planner(tmp_path: Path) -> None:
         build_release.build_bundle(root, run_validation=False, verify=False)
 
 
+def test_publish_github_release_creates_and_updates_all_assets(
+    tmp_path: Path,
+) -> None:
+    root = _write_fake_workspace(tmp_path, "9.9.9")
+    report = build_release.build_bundle(
+        root,
+        run_validation=False,
+        verify=False,
+    )
+    releases = Path(report["zip_path"]).parent
+    (releases / "repomix-videoflow-v9.9.9.md").write_text(
+        "# repomix\n",
+        encoding="utf-8",
+    )
+    (releases / "repomix-videoflow-v9.9.9-src.md").write_text(
+        "# repomix src\n",
+        encoding="utf-8",
+    )
+    zip_path = Path(report["zip_path"])
+
+    created_commands: list[list[str]] = []
+
+    def create_runner(
+        command: list[str],
+        *,
+        cwd: Path,
+    ) -> subprocess.CompletedProcess[str]:
+        _ = cwd
+        created_commands.append(list(command))
+        if command[:3] == ["gh", "release", "view"]:
+            return subprocess.CompletedProcess(command, 1, "", "not found")
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    created = build_release.publish_github_release(
+        version="9.9.9",
+        releases_dir=releases,
+        zip_path=zip_path,
+        repo="owner/repo",
+        runner=create_runner,
+    )
+    assert created["ok"] is True
+    assert created["action"] == "created"
+    assert created["tag"] == "v9.9.9"
+    assert created["url"] == "https://github.com/owner/repo/releases/tag/v9.9.9"
+    create_cmd = created_commands[-1]
+    assert create_cmd[:4] == ["gh", "release", "create", "v9.9.9"]
+    assert "--verify-tag" in create_cmd
+    assert "--latest" in create_cmd
+    assert "--title" in create_cmd
+    assert "VideoFlow 9.9.9" in create_cmd
+    assert "--notes" in create_cmd
+    notes = create_cmd[create_cmd.index("--notes") + 1]
+    assert build_release._sha256_file(zip_path) in notes
+    assert "videoflow-studio-v9.9.9-windows.zip" in notes
+    for name in (
+        "videoflow-studio-v9.9.9-windows.zip",
+        "repomix-videoflow-v9.9.9.md",
+        "repomix-videoflow-v9.9.9-src.md",
+        "SHA256SUMS.txt",
+    ):
+        assert any(Path(part).name == name for part in create_cmd)
+        assert name in created["assets"]
+
+    updated_commands: list[list[str]] = []
+
+    def update_runner(
+        command: list[str],
+        *,
+        cwd: Path,
+    ) -> subprocess.CompletedProcess[str]:
+        _ = cwd
+        updated_commands.append(list(command))
+        return subprocess.CompletedProcess(command, 0, "{}", "")
+
+    updated = build_release.publish_github_release(
+        version="9.9.9",
+        releases_dir=releases,
+        zip_path=zip_path,
+        repo="owner/repo",
+        runner=update_runner,
+    )
+    assert updated["ok"] is True
+    assert updated["action"] == "updated"
+    assert updated_commands[0][:4] == ["gh", "release", "view", "v9.9.9"]
+    assert updated_commands[1][:4] == ["gh", "release", "edit", "v9.9.9"]
+    assert "--latest" in updated_commands[1]
+    upload_cmd = updated_commands[2]
+    assert upload_cmd[:4] == ["gh", "release", "upload", "v9.9.9"]
+    assert "--clobber" in upload_cmd
+    assert str(zip_path) in upload_cmd
+
+    def failing_runner(
+        command: list[str],
+        *,
+        cwd: Path,
+    ) -> subprocess.CompletedProcess[str]:
+        _ = cwd
+        if command[:3] == ["gh", "release", "view"]:
+            return subprocess.CompletedProcess(command, 1, "", "not found")
+        return subprocess.CompletedProcess(command, 1, "", "permission denied")
+
+    with pytest.raises(
+        build_release.ReleaseError,
+        match="github_release_failed: create",
+    ):
+        build_release.publish_github_release(
+            version="9.9.9",
+            releases_dir=releases,
+            zip_path=zip_path,
+            repo="owner/repo",
+            runner=failing_runner,
+        )
+
+
 def test_release_blocks_version_divergence_between_workspace_manifests(
     tmp_path: Path,
 ) -> None:
