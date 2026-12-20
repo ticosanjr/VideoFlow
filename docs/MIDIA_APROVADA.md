@@ -36,7 +36,9 @@ arquivos de 0 byte.
 - As pastas aprovadas locais entram conforme o `source_mode` da busca
   (`vault_first`/`vault_only`/`local`): em `vault-only`, nada fora do
   Vault é usado; em `vault-first`, o Vault é consultado primeiro e a
-  biblioteca local aprovada cobre lacunas quando permitida.
+  biblioteca local aprovada cobre lacunas quando permitida, com fallback
+  externo automático para APIs configuradas em `~/.vf-studio/.env`/`.env`
+  quando o Vault não atende (desligável com `--no-external-fallback`).
 - Em `vf-audio`, a pasta aprovada não-vazia evita HTTP e ranqueia por
   nome/subpasta (`provider="approved"`, `license="local_curated"`).
 - Em `vf-broll`, os aprovados locais entram como candidatos locais e

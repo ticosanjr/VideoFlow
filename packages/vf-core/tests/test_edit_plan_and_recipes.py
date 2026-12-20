@@ -737,3 +737,74 @@ def test_captions_safe_area_and_extra_fields_fail_closed() -> None:
                 "surprise": True,
             }
         )
+
+def test_broll_vault_tags_allows_query_only_with_empty_vault_enum() -> None:
+    empty_enum = _vault_enum(
+        tags_by_type={
+            "video": [],
+            "image": [],
+            "sfx": [],
+            "music": [],
+        },
+        labels=[],
+        audio_ids={"sfx": [], "music": []},
+    )
+    query_only = _plan(
+        brolls=[
+            BrollIntent(
+                slot_id="bq",
+                start_sec=5.0,
+                end_sec=10.0,
+                source="vault_tags",
+                required_tags=[],
+                query="city street at night",
+                motion="zoom_in",
+                reason="fallback externo",
+            )
+        ],
+        sfx=[],
+        music=[],
+    )
+    assert validate_edit_plan(query_only, _recipe(), empty_enum, 60.0) == []
+
+    empty_both = _plan(
+        brolls=[
+            BrollIntent(
+                slot_id="bq",
+                start_sec=5.0,
+                end_sec=10.0,
+                source="vault_tags",
+                required_tags=[],
+                query="",
+                motion="zoom_in",
+                reason="sem consulta",
+            )
+        ],
+        sfx=[],
+        music=[],
+    )
+    codes = _codes(
+        validate_edit_plan(empty_both, _recipe(), empty_enum, 60.0)
+    )
+    assert "empty_broll_query_and_tags" in codes
+
+    invented_tag = _plan(
+        brolls=[
+            BrollIntent(
+                slot_id="bq",
+                start_sec=5.0,
+                end_sec=10.0,
+                source="vault_tags",
+                required_tags=["tema:fantasma"],
+                query="city street at night",
+                motion="zoom_in",
+                reason="tag inventada",
+            )
+        ],
+        sfx=[],
+        music=[],
+    )
+    invented_codes = _codes(
+        validate_edit_plan(invented_tag, _recipe(), empty_enum, 60.0)
+    )
+    assert "tag_not_in_vault_enum" in invented_codes

@@ -286,6 +286,8 @@ def test_planner_brief_is_compact_deterministic_and_capped() -> None:
     assert len(brief.audio_ids["sfx"]) == 20
     assert len(brief.audio_ids["music"]) == 10
     assert "tema:tech" in brief.allowed_tags_by_type["video"]
+    assert brief.broll_external_fallback_available is True
+    assert brief.compact_dict()["broll_external_fallback_available"] is True
     for window in brief.windows:
         assert len(window.candidates) == 3
         assert [candidate.asset_id for candidate in window.candidates] == [
@@ -296,13 +298,20 @@ def test_planner_brief_is_compact_deterministic_and_capped() -> None:
         for candidate in window.candidates:
             assert set(candidate.model_dump()) == {
                 "asset_id",
+                "media_type",
                 "title",
                 "tags",
                 "duration_ms",
             }
-    assert len(runner.requests) == 5
+            assert candidate.media_type == "video"
+    assert len(runner.requests) == 10
     assert all(req["limit"] == 3 for req in runner.requests)
-    assert all(req["media_type"] == "video" for req in runner.requests)
+    assert {req["media_type"] for req in runner.requests} == {
+        "video",
+        "image",
+    }
+    assert sum(req["media_type"] == "video" for req in runner.requests) == 5
+    assert sum(req["media_type"] == "image" for req in runner.requests) == 5
     assert all(req["no_embed"] is True for req in runner.requests)
     assert build_planner_brief(
         _transcript(),
@@ -310,6 +319,84 @@ def test_planner_brief_is_compact_deterministic_and_capped() -> None:
         job_state=_job_state(),
         worker_runner=_FakeVaultRunner(),
     ) == brief
+
+
+def test_planner_brief_merges_video_and_image_shortlist_by_score() -> None:
+    class _MixedVaultRunner:
+        def __init__(self) -> None:
+            self.requests: list[dict[str, Any]] = []
+
+        def __call__(
+            self,
+            command: list[str],
+            **_kwargs: Any,
+        ) -> dict[str, Any]:
+            if "catalog-enum" in command:
+                return _catalog().model_dump(mode="json")
+            request_path = Path(
+                command[command.index("--request-json") + 1]
+            )
+            request = json.loads(request_path.read_text(encoding="utf-8"))
+            self.requests.append(request)
+            if request["media_type"] == "video":
+                items = [
+                    {
+                        "asset_id": 1,
+                        "title": "Vídeo principal",
+                        "media_type": "video",
+                        "score": 0.9,
+                        "tags": ["tema:tech"],
+                    },
+                    {
+                        "asset_id": 2,
+                        "title": "Vídeo reserva",
+                        "media_type": "video",
+                        "score": 0.4,
+                        "tags": ["tema:tech"],
+                    },
+                ]
+            else:
+                items = [
+                    {
+                        "asset_id": 3,
+                        "title": "Imagem principal",
+                        "media_type": "image",
+                        "score": 0.8,
+                        "tags": ["tema:tech"],
+                    },
+                    {
+                        "asset_id": 4,
+                        "title": "Imagem reserva",
+                        "media_type": "image",
+                        "score": 0.3,
+                        "tags": ["tema:tech"],
+                    },
+                ]
+            return {"ok": True, "results": items}
+
+    runner = _MixedVaultRunner()
+    brief = build_planner_brief(
+        _transcript(),
+        _recipe(),
+        vault_enum=_catalog(),
+        worker_runner=runner,
+    )
+    assert len(runner.requests) == 10
+    assert {req["media_type"] for req in runner.requests} == {
+        "video",
+        "image",
+    }
+    for window in brief.windows:
+        assert [candidate.asset_id for candidate in window.candidates] == [
+            1,
+            3,
+            2,
+        ]
+        assert [candidate.media_type for candidate in window.candidates] == [
+            "video",
+            "image",
+            "video",
+        ]
 
 
 def test_planner_brief_handles_zero_sentences_and_empty_vault() -> None:

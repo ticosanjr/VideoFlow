@@ -245,7 +245,7 @@ def test_logs_query_export_and_clear(tmp_path: Path) -> None:
 
     jsonl = client.get("/api/logs/export?format=jsonl")
     assert jsonl.status_code == 200
-    assert "broll-factory.jsonl" in jsonl.headers["content-disposition"]
+    assert "vf-vault.jsonl" in jsonl.headers["content-disposition"]
     assert "evento_info" in jsonl.text
     assert "segredo-real" not in jsonl.text
 
@@ -255,11 +255,11 @@ def test_logs_query_export_and_clear(tmp_path: Path) -> None:
 
     bundle = client.get("/api/logs/export?format=zip&include_doctor=true")
     assert bundle.status_code == 200
-    assert "broll-factory-debug.zip" in bundle.headers["content-disposition"]
+    assert "vf-vault-debug.zip" in bundle.headers["content-disposition"]
     with zipfile.ZipFile(BytesIO(bundle.content)) as archive:
         names = archive.namelist()
-        assert "broll-factory.jsonl" in names
-        assert "broll-factory.txt" in names
+        assert "vf-vault.jsonl" in names
+        assert "vf-vault.txt" in names
         assert "stats.json" in names
         assert "jobs.json" in names
         assert "doctor.json" in names

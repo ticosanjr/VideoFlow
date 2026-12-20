@@ -23,7 +23,7 @@ from vf_core.contracts import (
     StageManifest,
     read_json_model,
 )
-from vf_core.env import configure_clean_cli
+from vf_core.env import configure_clean_cli, load_workspace_env
 from vf_core.envelope import BaseTimeline, base_timeline_from_video
 from vf_core.ffmpeg import CoreMediaError, find_ffmpeg, find_ffprobe
 from vf_core.mcp_common import resolve_job_profile
@@ -441,6 +441,7 @@ def audio_search_impl(
     vault_data_dir: str = "",
 ) -> dict[str, Any]:
     """Search Vault-only (or explicitly opted-in online) audio."""
+    load_workspace_env()
     effective_min = min_duration_sec
     effective_local = local_audio_dir
     if job_state_path:
@@ -587,6 +588,7 @@ def audio_search_batch_impl(
     vault_data_dir: str = "",
 ) -> dict[str, Any]:
     """Search several music/SFX queries in parallel sharing one catalog."""
+    load_workspace_env()
     effective_min = min_duration_sec
     effective_local = local_audio_dir
     if job_state_path:
@@ -856,6 +858,7 @@ def audio_render(
 
 def main(argv: list[str] | None = None) -> int:
     configure_clean_cli()
+    load_workspace_env()
     parser = argparse.ArgumentParser(prog="vf-audio-mcp")
     parser.add_argument(
         "--check",

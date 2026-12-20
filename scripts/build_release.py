@@ -6,6 +6,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 import tomllib
@@ -77,6 +78,7 @@ _SKIP_PARTS = frozenset(
 _SKIP_NAMES = frozenset({"repomix-legado.md", ".env"})
 
 _ZIP_DATE_TIME = (2024, 1, 1, 0, 0, 0)
+_VERSION_BANNER_RE = re.compile(r"VideoFlow\s+([0-9]+\.[0-9]+\.[0-9]+)")
 
 
 class ReleaseError(RuntimeError):
@@ -245,6 +247,42 @@ def verify_bundle(zip_path: Path, root: Path = ROOT) -> dict[str, Any]:
     }
 
 
+def _validate_repository_versions(root: Path) -> str:
+    """Fail closed when pyproject, registry and launcher versions diverge."""
+    base = Path(root)
+    version = read_version(base)
+    registry_path = base / "mcp_registry.json"
+    try:
+        registry = json.loads(registry_path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        raise ReleaseError(
+            f"workspace_invalid_mcp_registry: {registry_path}: {exc}"
+        ) from exc
+    if not isinstance(registry, dict):
+        raise ReleaseError("workspace_invalid_mcp_registry: root_not_object")
+    registry_version = str(registry.get("workspace_version") or "").strip()
+    if registry_version != version:
+        raise ReleaseError(
+            "workspace_version_mismatch: mcp_registry.json="
+            f"{registry_version or '<missing>'} pyproject.toml={version}"
+        )
+    launcher_path = base / "videoflow.bat"
+    try:
+        launcher = launcher_path.read_text(encoding="utf-8-sig")
+    except OSError as exc:
+        raise ReleaseError(
+            f"workspace_version_mismatch: videoflow.bat unreadable: {exc}"
+        ) from exc
+    banners = set(_VERSION_BANNER_RE.findall(launcher))
+    if version not in launcher or (banners and banners != {version}):
+        raise ReleaseError(
+            "workspace_version_mismatch: videoflow.bat="
+            f"{sorted(banners) if banners else '<missing>'} "
+            f"pyproject.toml={version}"
+        )
+    return version
+
+
 def _repository_checks(root: Path) -> list[str]:
     missing = [
         item
@@ -258,6 +296,7 @@ def _repository_checks(root: Path) -> list[str]:
         raise ReleaseError(
             "workspace_missing_required_entries: " + ", ".join(sorted(missing))
         )
+    _validate_repository_versions(Path(root))
     forbidden_templates = (
         Path(root)
         / "packages"

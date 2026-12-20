@@ -553,11 +553,39 @@ def _validate_asset_ids(
     return violations
 
 
+def _validate_broll_queries(plan: EditPlan) -> list[EditPlanViolation]:
+    violations: list[EditPlanViolation] = []
+    for index, broll in enumerate(plan.brolls):
+        if broll.source != "vault_tags":
+            continue
+        tags = [
+            str(tag).strip()
+            for tag in broll.required_tags
+            if str(tag).strip()
+        ]
+        query = str(broll.query or "").strip()
+        if tags or query:
+            continue
+        violations.append(
+            _violation(
+                "empty_broll_query_and_tags",
+                f"brolls[{index}].query",
+                (
+                    "B-roll source='vault_tags' precisa de required_tags "
+                    "ou query concreta para consultar o Vault/fallback"
+                ),
+                "Informe required_tags do Enum ou uma query visual concreta.",
+            )
+        )
+    return violations
+
+
 def _validate_vault_enum(
     plan: EditPlan,
     vault_enum: VaultEnumCatalog,
 ) -> list[EditPlanViolation]:
     violations: list[EditPlanViolation] = []
+    violations.extend(_validate_broll_queries(plan))
     violations.extend(
         _validate_required_tags(
             items=plan.brolls,

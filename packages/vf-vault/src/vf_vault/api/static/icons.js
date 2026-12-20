@@ -1,4 +1,4 @@
-/* broll-factory UI icons v0.13 — biblioteca SVG inline 100% offline.
+/* vf-vault UI icons v0.13 — biblioteca SVG inline 100% offline.
    Todos os nós são criados via createElementNS (nenhum HTML dinâmico). */
 (function () {
   "use strict";

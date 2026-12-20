@@ -88,11 +88,11 @@ echo  VideoFlow 0.4.0 - instalacao unificada
 echo ============================================
 where uv >nul 2>nul
 if errorlevel 1 goto :install_install_uv
-echo [1/6] uv encontrado.
+echo [1/7] uv encontrado.
 goto :install_after_uv
 
 :install_install_uv
-echo [1/6] uv nao encontrado. Instalando...
+echo [1/7] uv nao encontrado. Instalando...
 powershell -NoProfile -ExecutionPolicy ByPass -Command "irm https://astral.sh/uv/install.ps1 | iex"
 if errorlevel 1 goto :install_uv_fail
 set "PATH=%USERPROFILE%\.local\bin;%PATH%"
@@ -100,7 +100,7 @@ where uv >nul 2>nul
 if errorlevel 1 goto :install_uv_fail
 
 :install_after_uv
-echo [2/6] Encerrando MCPs antigos...
+echo [2/7] Encerrando MCPs antigos...
 taskkill /F /IM vf-cut-mcp.exe >nul 2>nul
 taskkill /F /IM vf-decup-mcp.exe >nul 2>nul
 taskkill /F /IM vf-vault-mcp.exe >nul 2>nul
@@ -111,19 +111,22 @@ taskkill /F /IM vf-audio-mcp.exe >nul 2>nul
 taskkill /F /IM vf-captions-mcp.exe >nul 2>nul
 taskkill /F /IM vf-shorts-mcp.exe >nul 2>nul
 taskkill /F /IM vf-studio-mcp.exe >nul 2>nul
-echo [3/6] Liberando porta 64011 via scripts\free_port.py...
+echo [3/7] Liberando porta 64011 via scripts\free_port.py...
 uv run --no-project python "%ROOT%\scripts\free_port.py" --port 64011 --host 127.0.0.1 --wait 10
 if errorlevel 1 goto :install_port_fail
 
+echo [4/7] Importando chaves de API legadas (se existirem)...
+uv run --project "%ROOT%\packages\vf-core" python "%ROOT%\tools\configure_apis.py" --import-legacy
+if errorlevel 1 echo [AVISO] Importacao legada nao concluida; use videoflow.bat apis.
 where ffmpeg >nul 2>nul
 if errorlevel 1 goto :install_ffmpeg
 where ffprobe >nul 2>nul
 if errorlevel 1 goto :install_ffmpeg
-echo [4/6] FFmpeg e ffprobe encontrados.
+echo [5/7] FFmpeg e ffprobe encontrados.
 goto :install_ffmpeg_ready
 
 :install_ffmpeg
-echo [4/6] FFmpeg/ffprobe nao encontrados. Tentando instalar com winget...
+echo [5/7] FFmpeg/ffprobe nao encontrados. Tentando instalar com winget...
 where winget >nul 2>nul
 if errorlevel 1 goto :install_no_winget
 winget install Gyan.FFmpeg -e --accept-source-agreements --accept-package-agreements --silent
@@ -135,22 +138,24 @@ where ffprobe >nul 2>nul
 if errorlevel 1 goto :install_ffmpeg_fail
 
 :install_ffmpeg_ready
-echo [5/6] Sincronizando pacotes, extras, MCPs e TesteRapido...
+echo [6/7] Sincronizando pacotes, extras, MCPs e TesteRapido...
 uv run --no-project python "%ROOT%\tools\vf_studio_setup.py" install %LITE_FLAG% !INSTALL_EXTRA!
 if errorlevel 1 goto :install_setup_fail
-echo [6/6] Smoke health check dos pacotes...
+echo [7/7] Smoke health check dos pacotes...
 uv run --no-project python "%ROOT%\tools\vf_studio_setup.py" health
-if errorlevel 1 (
-  echo [FAIL] Health check reportou falhas. Veja o JSON acima.
-) else (
-  echo [PASS] Health check concluido.
-)
+if errorlevel 1 goto :install_health_fail
+echo [PASS] Health check concluido.
 echo.
 echo Instalacao concluida. TesteRapido criado/preparado na raiz.
 echo Abra o OpenCode em TesteRapido\ e digite /teste-completo.
 echo Chaves de API (opcional): videoflow.bat apis
 echo.
 set "RC=0"
+goto :finish
+
+:install_health_fail
+echo [FAIL] Health check reportou falhas. Veja o JSON acima. 1>&2
+set "RC=1"
 goto :finish
 
 :install_uv_fail

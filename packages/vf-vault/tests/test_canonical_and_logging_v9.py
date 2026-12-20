@@ -342,7 +342,7 @@ def test_logstore_exports_jsonl_txt_zip_redacted(tmp_path: Path) -> None:
             details={"twitterapi_io_key": "chave-real"},
         )
         jsonl_bytes, jsonl_media, jsonl_name = store.export_bytes("jsonl")
-        assert jsonl_name == "broll-factory.jsonl"
+        assert jsonl_name == "vf-vault.jsonl"
         assert "ndjson" in jsonl_media
         lines = [
             json.loads(line)
@@ -353,19 +353,19 @@ def test_logstore_exports_jsonl_txt_zip_redacted(tmp_path: Path) -> None:
         assert "chave-real" not in jsonl_bytes.decode("utf-8")
 
         txt_bytes, _txt_media, txt_name = store.export_bytes("txt")
-        assert txt_name == "broll-factory.txt"
+        assert txt_name == "vf-vault.txt"
         assert "exportavel" in txt_bytes.decode("utf-8")
 
         zip_bytes, zip_media, zip_name = store.export_bytes(
             "zip",
             extra_files={"stats.json": b'{"api_token": "nao-pode-vazar"}'},
         )
-        assert zip_name == "broll-factory-debug.zip"
+        assert zip_name == "vf-vault-debug.zip"
         assert "zip" in zip_media
         with zipfile.ZipFile(BytesIO(zip_bytes)) as archive:
             names = archive.namelist()
-            assert "broll-factory.jsonl" in names
-            assert "broll-factory.txt" in names
+            assert "vf-vault.jsonl" in names
+            assert "vf-vault.txt" in names
             assert "stats.json" in names
             stats_text = archive.read("stats.json").decode("utf-8")
             assert "nao-pode-vazar" not in stats_text
@@ -404,7 +404,7 @@ def test_log_helpers_without_store_configured(
     assert logging_module.log_event("INFO", "x", "y", "z") is None
     assert logging_module.query_logs() == []
     payload, _media, name = logging_module.export_debug_bundle("zip")
-    assert name == "broll-factory-debug.zip"
+    assert name == "vf-vault-debug.zip"
     with zipfile.ZipFile(BytesIO(payload)) as archive:
-        assert "broll-factory.jsonl" in archive.namelist()
+        assert "vf-vault.jsonl" in archive.namelist()
 

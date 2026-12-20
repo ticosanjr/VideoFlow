@@ -269,6 +269,9 @@ def test_install_dry_run_and_quick_test_creation(
     assert (target / "opencode.json").is_file()
     assert (target / "AGENTS.md").is_file()
     assert (target / ".opencode" / "commands" / "teste-completo.md").is_file()
+    assert (target / ".opencode" / "command" / "teste-completo.md").is_file()
+    assert (target / ".opencode" / "commands" / "testar-vf-decup.md").is_file()
+    assert (target / ".opencode" / "command" / "testar-vf-decup.md").is_file()
     assert (target / "MCP_GUIDES" / "teste-completo.md").is_file()
     assert (target / "vault_seed").is_dir()
     assert (target / "LEIA-ME.txt").is_file()
@@ -377,7 +380,10 @@ def test_prepare_merges_existing_opencode_with_bom_and_spaces(
     assert command_path.is_file()
     assert command_path.read_text(encoding="utf-8").startswith("---\ndescription: ")
     assert (target / "MCP_GUIDES" / "teste-completo.md").is_file()
+    assert (target / ".opencode" / "commands" / "teste-completo.md").is_file()
+    assert (target / ".opencode" / "command" / "teste-completo.md").is_file()
     assert (target / ".opencode" / "commands" / "testar-vf-decup.md").is_file()
+    assert (target / ".opencode" / "command" / "testar-vf-decup.md").is_file()
     assert (target / "MCP_GUIDES" / "testar-vf-decup.md").is_file()
     vault_guide = (target / "MCP_GUIDES" / "vf-vault-AGENTS.md").read_text(
         encoding="utf-8"
@@ -640,6 +646,8 @@ def test_bats_have_cli_contract_and_crlf() -> None:
         "vf-vault serve",
         "http://127.0.0.1:64011",
         "configure_apis.py",
+        "--import-legacy",
+        "install_health_fail",
         "pack_repomix.py",
         "run_full_showcase.py",
         "showcase_out\\vf_cut\\*_vf_cut_final.kdenlive",
@@ -654,6 +662,22 @@ def test_bats_have_cli_contract_and_crlf() -> None:
     ):
         assert token in lowered, token
     assert "TesteRapido" in launcher
+    health_invocation = lowered.index(
+        'tools\\vf_studio_setup.py" health'
+    )
+    health_block = lowered[health_invocation:health_invocation + 260]
+    assert "if errorlevel 1 goto :install_health_fail" in health_block
+    health_fail_start = lowered.index("\n:install_health_fail")
+    health_fail_end = lowered.index("\n:install_uv_fail", health_fail_start)
+    health_fail_block = lowered[health_fail_start:health_fail_end]
+    assert 'set "rc=1"' in health_fail_block
+    assert "instalacao concluida" not in health_fail_block
+    assert "goto :finish" in health_fail_block
+    legacy_invocation = lowered.index('configure_apis.py" --import-legacy')
+    setup_install = lowered.index(
+        'tools\\vf_studio_setup.py" install'
+    )
+    assert legacy_invocation < setup_install
     usage_start = lowered.index("\n:usage_error")
     next_label = lowered.index("\n:mode_install", usage_start)
     usage_block = lowered[usage_start:next_label]

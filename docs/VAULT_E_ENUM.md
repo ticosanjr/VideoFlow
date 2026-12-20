@@ -148,10 +148,22 @@ pico do áudio e alimenta o alinhamento de SFX no `vf-audio`.
 
 - `vf-broll search --source-mode vault_first|vault_only --vault-data-dir data`
   retorna candidatos `vault-<id>` com `local_path` e créditos; `apply` registra
-  uso.
+  uso. Em `vault_first`, `allow_external_fallback` resolve para `True` por
+  padrão e aciona a cascata externa quando o Vault está vazio/indisponível,
+  abaixo de `min_score` ou retorna menos que `limit`, emitindo
+  `broll_vault_fallback_to_external` ou
+  `broll_vault_unavailable_fallback_external`; `vault_only` ou
+  `allow_external_fallback=False` nunca fazem HTTP.
 - `vf-audio search --kind sfx|music --source-mode vault_only --vault-data-dir data`
   retorna candidatos com `peak_frame_ms`; `apply` usa esse pico para alinhar
-  `at_sec` ao evento visual e registra uso.
+  `at_sec` ao evento visual e registra uso. O áudio mantém `vault_only` e
+  `allow_external_fallback=False` por padrão; fallback externo é opt-in via
+  `--allow-external-fallback`/`--audio-allow-external-fallback`.
+- `vf-planner` consulta o Enum do Vault em `video` e `image`, mescla os
+  candidatos por score em cada janela com `PlannerCandidate.media_type` e
+  expõe `PlannerBrief.broll_external_fallback_available`. `BrollIntent` com
+  `source="vault_tags"` aceita `query` mesmo sem tags; ambos vazios falham com
+  `empty_broll_query_and_tags`.
 - `vf-mograph render-card`/`render-site3d` geram `AssetTimingMeta` com
   `peak_frame_ms` e `duration_ms` para sincronização dos SFX; o sidecar
   `<arquivo>.webm.manifest.json` é preservado por `vf-mograph apply` em

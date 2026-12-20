@@ -10,10 +10,11 @@ from pathlib import Path
 from typing import Any
 
 from vf_core.contracts import write_json_atomic
-from vf_core.env import configure_clean_cli
+from vf_core.env import configure_clean_cli, load_workspace_env
 from vf_core.recipe_spec import RecipeSpecError
 
 configure_clean_cli()
+load_workspace_env()
 
 from . import __version__  # noqa: E402
 from .context_builder import (  # noqa: E402
@@ -30,6 +31,7 @@ from .planner import generate_edit_plan, validate_plan_payload  # noqa: E402
 
 
 def health_payload() -> dict[str, Any]:
+    load_workspace_env()
     return {
         "ok": True,
         "name": "vf-planner",
@@ -330,6 +332,7 @@ def _cmd_validate(args: argparse.Namespace) -> int:
 # Typing helper removed: all inputs are validated via load_recipe/generate.
 
 def main(argv: Sequence[str] | None = None) -> int:
+    load_workspace_env()
     parser = _build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
     if args.command == "health":

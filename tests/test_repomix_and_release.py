@@ -77,7 +77,27 @@ def _write_fake_workspace(tmp_path: Path, version: str = "9.9.9") -> Path:
         target = root / relative
         target.parent.mkdir(parents=True, exist_ok=True)
         if relative.endswith(".bat"):
-            target.write_bytes(b"@echo off\nif \"%~1\"==\"\" goto :menu\n")
+            target.write_bytes(
+                (
+                    "@echo off\n"
+                    f"echo VideoFlow {version} - wrapper\n"
+                    'if "%~1"=="" goto :menu\n'
+                ).encode()
+            )
+        elif relative == "mcp_registry.json":
+            target.write_text(
+                json.dumps(
+                    {
+                        "schema_version": 2,
+                        "workspace_version": version,
+                        "packages": [],
+                        "mcps": [],
+                        "renders": [],
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
         elif relative.endswith(".json"):
             target.write_text('{"ok": true}\n', encoding="utf-8")
         else:
@@ -512,6 +532,35 @@ def test_release_blocks_missing_vf_planner(tmp_path: Path) -> None:
     shutil.rmtree(root / "packages" / "vf-planner")
     with pytest.raises(build_release.ReleaseError, match="workspace_missing_required"):
         build_release.build_bundle(root, run_validation=False, verify=False)
+
+
+def test_release_blocks_version_divergence_between_workspace_manifests(
+    tmp_path: Path,
+) -> None:
+    root = _write_fake_workspace(tmp_path / "registry_mismatch", "9.9.9")
+    registry_path = root / "mcp_registry.json"
+    registry = json.loads(registry_path.read_text(encoding="utf-8"))
+    registry["workspace_version"] = "9.9.8"
+    registry_path.write_text(
+        json.dumps(registry, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(
+        build_release.ReleaseError,
+        match="workspace_version_mismatch: mcp_registry.json=9.9.8",
+    ):
+        build_release.build_bundle(root, run_validation=False, verify=False)
+
+    bat_root = _write_fake_workspace(tmp_path / "bat_mismatch", "9.9.9")
+    launcher = bat_root / "videoflow.bat"
+    launcher.write_bytes(
+        b"@echo off\r\necho VideoFlow 9.9.8 - wrapper\r\nexit /b 0\r\n"
+    )
+    with pytest.raises(
+        build_release.ReleaseError,
+        match="workspace_version_mismatch: videoflow.bat=",
+    ):
+        build_release.build_bundle(bat_root, run_validation=False, verify=False)
 
 
 def test_verify_checksums_detects_tampering(tmp_path: Path) -> None:

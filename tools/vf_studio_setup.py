@@ -5,7 +5,8 @@ The script is intentionally stdlib-only so it can run directly with
 workspace has been synchronized. It resolves every package under
 ``packages/<name>``, supports ``--lite`` (drops heavy CUDA/SigLIP extras),
 merges local ``opencode.json`` without touching global configs, installs
-``.opencode/commands/*.md`` and creates ``TesteRapido/`` automatically.
+``.opencode/commands/*.md`` (com espelho ``.opencode/command/*.md``)
+and creates ``TesteRapido/`` automatically.
 """
 
 from __future__ import annotations
@@ -555,15 +556,20 @@ def register_mcps(
         commands_dir.mkdir(parents=True, exist_ok=True)
         command_dest = commands_dir / f"{name}.md"
         body = source.read_text(encoding="utf-8")
-        command_dest.write_text(
-            f"---\ndescription: {recipe['description']}\n---\n\n{body}",
-            encoding="utf-8",
+        command_body = (
+            f"---\ndescription: {recipe['description']}\n---\n\n{body}"
         )
+        command_dest.write_text(command_body, encoding="utf-8")
+        command_mirror_dir = target / ".opencode" / "command"
+        command_mirror_dir.mkdir(parents=True, exist_ok=True)
+        command_mirror = command_mirror_dir / f"{name}.md"
+        command_mirror.write_text(command_body, encoding="utf-8")
         installed_recipes.append(
             {
                 "name": name,
                 "guide": str(guide_dest.resolve()),
                 "command": str(command_dest.resolve()),
+                "command_mirror": str(command_mirror.resolve()),
             }
         )
 
@@ -644,6 +650,9 @@ def create_quick_test(
                     "digite /teste-completo (ou rode `videoflow.bat "
                     "test-quick`).",
                     "Comando instalado: .opencode/commands/teste-completo.md",
+                    "Também disponível: /testar-vf-decupp "
+                    "(.opencode/commands/testar-vf-decupp.md)",
+                    "Espelho compatível: .opencode/command/*.md",
                     "Seed local do Vault: vault_seed/",
                     "",
                     "Showcase dual (vf-cut + vf-decup):",

@@ -279,7 +279,7 @@ def _check_torch_cuda(settings: Settings) -> CheckResult:
             name="torch_cuda",
             status="warn",
             detail="torch não instalado (embeddings SigLIP indisponíveis)",
-            fix_hint="instale o extra: pip install \"broll-factory[ai]\"",
+            fix_hint="instale o extra: pip install \"vf-vault[ai]\"",
         )
     try:
         cuda_available = bool(torch.cuda.is_available())
@@ -332,7 +332,7 @@ def _check_sqlite_db(settings: Settings) -> CheckResult:
             name="sqlite_db",
             status="warn",
             detail="db_path não configurado",
-            fix_hint="rode: broll-factory init",
+            fix_hint="rode: vf-vault init",
         )
     path = Path(db_path)
     if not path.exists():
@@ -340,7 +340,7 @@ def _check_sqlite_db(settings: Settings) -> CheckResult:
             name="sqlite_db",
             status="warn",
             detail=f"banco ainda não existe: {path}",
-            fix_hint="rode: broll-factory init",
+            fix_hint="rode: vf-vault init",
         )
     try:
         with closing(sqlite3.connect(str(path))) as conn:
@@ -350,7 +350,7 @@ def _check_sqlite_db(settings: Settings) -> CheckResult:
             name="sqlite_db",
             status="fail",
             detail=f"falha ao abrir/verificar SQLite: {exc}",
-            fix_hint="restaure um backup ou rode: broll-factory init",
+            fix_hint="restaure um backup ou rode: vf-vault init",
         )
     value = str(row[0]) if row is not None and len(row) > 0 else ""
     if value == "ok":

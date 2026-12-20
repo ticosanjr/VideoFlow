@@ -1,4 +1,4 @@
-/* broll-factory UI helpers v0.7 — runtime compartilhado (DOM seguro, offline). */
+/* vf-vault UI helpers v0.7 — runtime compartilhado (DOM seguro, offline). */
 (function () {
   "use strict";
 

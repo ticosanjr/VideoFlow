@@ -36,6 +36,7 @@ from vf_core.contracts import (
 )
 from vf_core.decup_protocol import DecupRequest, DecupResult
 from vf_core.edit_plan import EditPlan, validate_edit_plan
+from vf_core.env import load_workspace_env
 from vf_core.envelope import (
     BaseTimeline,
     canonical_final_kdenlive_path,
@@ -301,6 +302,7 @@ class StudioRunner:
         output_dir: Path | str | None = None,
         runner: WorkerRunner | None = None,
     ) -> StudioRunReport:
+        load_workspace_env()
         active = self
         if runner is not None:
             active = StudioRunner(
@@ -349,6 +351,7 @@ class StudioRunner:
         output_dir: Path | str | None = None,
         runner: WorkerRunner | None = None,
     ) -> StudioRunReport:
+        load_workspace_env()
         active = self
         if runner is not None:
             active = StudioRunner(
@@ -495,6 +498,7 @@ class StudioRunner:
         runner: WorkerRunner | None = None,
         golden_json: str | Path | None = None,
     ) -> dict[str, Any]:
+        load_workspace_env()
         active = self
         if runner is not None:
             active = StudioRunner(
@@ -2086,8 +2090,11 @@ class StudioRunner:
                     search_cmd.extend(["--approved-dir", profile.local_broll_dir])
                 if spec.vault_data_dir:
                     search_cmd.extend(["--vault-data-dir", spec.vault_data_dir])
-                if spec.allow_external_fallback:
-                    search_cmd.append("--allow-external-fallback")
+                search_cmd.append(
+                    "--allow-external-fallback"
+                    if spec.allow_external_fallback
+                    else "--no-external-fallback"
+                )
                 try:
                     search_payload = self._invoke(search_cmd)
                 except _cli_bridge.WorkerBridgeError as exc:
@@ -2550,8 +2557,11 @@ class StudioRunner:
             command.extend(["--approved-dir", profile.local_broll_dir])
         if spec.vault_data_dir:
             command.extend(["--vault-data-dir", spec.vault_data_dir])
-        if allow_fallback:
-            command.append("--allow-external-fallback")
+        command.append(
+            "--allow-external-fallback"
+            if allow_fallback
+            else "--no-external-fallback"
+        )
         try:
             payload = self._invoke(command)
         except _cli_bridge.WorkerBridgeError as exc:
@@ -3340,6 +3350,7 @@ class StudioRunner:
                 local_dir = (
                     profile.local_music_dir if kind == "music" else profile.local_sfx_dir
                 )
+                audio_fallback = bool(spec.audio_allow_external_fallback)
                 search_cmd = self._worker_command(
                     "vf-audio",
                     "vf-audio",
@@ -3353,13 +3364,13 @@ class StudioRunner:
                     "--limit",
                     "2",
                     "--source-mode",
-                    "vault_only",
+                    "vault_first" if audio_fallback else "vault_only",
                 )
                 if local_dir:
                     search_cmd.extend(["--local-audio-dir", local_dir])
                 if spec.vault_data_dir:
                     search_cmd.extend(["--vault-data-dir", spec.vault_data_dir])
-                if spec.allow_external_fallback:
+                if audio_fallback:
                     search_cmd.append("--allow-external-fallback")
                 try:
                     search_payload = self._invoke(search_cmd)
@@ -3668,6 +3679,12 @@ class StudioRunner:
         local_dir = (
             profile.local_music_dir if kind == "music" else profile.local_sfx_dir
         )
+        audio_fallback = bool(spec.audio_allow_external_fallback)
+        effective_source_mode = (
+            "vault_first"
+            if audio_fallback
+            else (source_mode or "vault_only")
+        )
         command = self._worker_command(
             "vf-audio",
             "vf-audio",
@@ -3681,7 +3698,7 @@ class StudioRunner:
             "--limit",
             "2",
             "--source-mode",
-            source_mode or "vault_only",
+            effective_source_mode,
         )
         if vault_id > 0:
             command.extend(["--asset-id", str(vault_id)])
@@ -3691,7 +3708,7 @@ class StudioRunner:
             command.extend(["--local-audio-dir", local_dir])
         if spec.vault_data_dir:
             command.extend(["--vault-data-dir", spec.vault_data_dir])
-        if spec.allow_external_fallback:
+        if audio_fallback:
             command.append("--allow-external-fallback")
         try:
             payload = self._invoke(command)

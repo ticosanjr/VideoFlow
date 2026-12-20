@@ -9,6 +9,7 @@ masked forms (``abcd...wxyz``) ever reach stdout/stderr.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import urllib.error
 import urllib.parse
@@ -328,6 +329,44 @@ def _clear_key(
     if mirror_path.is_file() and _parse_env_file(mirror_path).get(key):
         upsert_env_key(mirror_path, key, "")
 
+def import_legacy_env(
+    legacy_path: Path | str,
+    *,
+    env_path: Path | None = None,
+) -> dict[str, Any]:
+    """Import non-empty legacy env keys without overwriting existing values."""
+    legacy = Path(legacy_path).expanduser()
+    target = Path(env_path).expanduser() if env_path is not None else user_env_path()
+    if not legacy.is_file():
+        return {
+            "ok": True,
+            "imported": [],
+            "skipped_reason": "legacy_env_not_found",
+        }
+    legacy_values = _parse_env_file(legacy)
+    existing_values = (
+        _parse_env_file(target) if target.is_file() else {}
+    )
+    imported: list[str] = []
+    skipped: list[str] = []
+    for key, value in legacy_values.items():
+        if not str(value or "").strip():
+            continue
+        if str(existing_values.get(key) or "").strip():
+            skipped.append(key)
+            continue
+        upsert_env_key(target, key, value)
+        existing_values[key] = value
+        imported.append(key)
+    return {
+        "ok": True,
+        "imported": imported,
+        "skipped": skipped,
+        "legacy_path": str(legacy),
+        "env_path": str(target),
+    }
+
+
 def interactive_menu(
     env_path: Path,
     *,
@@ -495,6 +534,14 @@ def main(
         default=None,
         help="caminho explícito do .env (default: resolvido)",
     )
+    parser.add_argument(
+        "--import-legacy",
+        nargs="?",
+        const="__default__",
+        default=None,
+        metavar="CAMINHO",
+        help="importa chaves não vazias de Legado/VF_Studio/.env sem sobrescrever",
+    )
     args = parser.parse_args(argv)
     load_workspace_env()
     mirror_path: Path | None = None
@@ -507,6 +554,20 @@ def main(
         if local_env.is_file() and local_env != env_path:
             mirror_path = local_env
             fallback_path = local_env
+
+    if args.import_legacy is not None:
+        if args.import_legacy == "__default__":
+            legacy_candidate = (
+                Path(__file__).resolve().parents[1]
+                / "Legado"
+                / "VF_Studio"
+                / ".env"
+            )
+        else:
+            legacy_candidate = Path(str(args.import_legacy)).expanduser()
+        payload = import_legacy_env(legacy_candidate, env_path=env_path)
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 0
 
     if args.set_value:
         key, separator, value = str(args.set_value).partition("=")

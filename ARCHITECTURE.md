@@ -44,7 +44,9 @@ JSON estrito em `stdout` e artefatos em disco.
   exporta planos JSON Kdenlive (`export-plan-json`) sem exportador FCPXML.
 - **Planejador (`vf-planner`)**: gera `PlannerBrief` compacto e `EditPlan`
   validado fail-closed; consulta o Vault somente via CLI JSON e nunca importa
-  pacotes irmãos.
+  pacotes irmãos. Cada janela combina uma shortlist única `video`+`image`
+  mesclada por score, com `media_type` em cada `PlannerCandidate`, e o brief
+  expõe `broll_external_fallback_available`.
 - **Orquestrador (`vf-orchestrator`)**: compõe os workers em estágios
   (incluindo `plan`), controla cache, lote, multi-source, Shorts e MCP
   agregado.
@@ -150,6 +152,11 @@ colisões entre faixas gráficas.
    `edit_plan.json` + `planner_brief.json`; violações falham fechadas.
 3. `broll` — `vf-broll` busca/aplica B-roll vídeo/imagem em V2; PiP do narrador
    em V3 quando solicitado (automático por slot via `pip_narrator`). Em
+   `vault_first` (default do orquestrador), o Vault é consultado primeiro e a
+   cascata externa com APIs configuradas em `~/.vf-studio/.env`/`.env` completa
+   lacunas, score baixo ou indisponibilidade do Vault, com warnings
+   `broll_vault_fallback_to_external`/`broll_vault_unavailable_fallback_external`;
+   `vault_only` ou `--no-external-fallback` permanecem estritamente offline. Em
    `multi_source`, entradas `b_roll_source` são probeadas por duração real e os
    `source_in_sec` são distribuídos em round-robin com passos determinísticos
    dentro de `[start_sec, end_sec]`; `pip_source_path`/`pip_face_box` são
@@ -160,7 +167,9 @@ colisões entre faixas gráficas.
    sidecar `<arquivo>.webm.manifest.json` preserva `timing`/`asset_timings`
    (`peak_frame_ms`, `duration_ms`, `content_hash`) para o sync de SFX.
 5. `audio` — `vf-audio` normaliza diálogo (`-16 LUFS` alvo), aplica música com
-   ducking e SFX alinhados (`peak_frame_ms`).
+   ducking e SFX alinhados (`peak_frame_ms`). O áudio usa `vault_only` e
+   `allow_external_fallback=False` por padrão; fallback externo só ocorre com
+   opt-in explícito (`--audio-allow-external-fallback`).
 6. `captions` — `vf-captions` gera `.ass` nativo respeitando safe area e
    anti-colisão; `smart` seleciona momentos.
 7. `shorts` (opcional) — `vf-shorts` cria projetos `9:16` derivados do longo
@@ -170,7 +179,11 @@ colisões entre faixas gráficas.
    `melt` (nunca no padrão).
 
 `tools/vf_studio_setup.py` sincroniza pacotes, registra MCPs em `opencode.json`
-locais (preservando BOM/outros MCPs; inclui `vf-planner`) e cria `TesteRapido/`.
+locais (preservando BOM/outros MCPs; inclui `vf-planner`) e cria `TesteRapido/`
+com receitas em `.opencode/commands/` e espelho `.opencode/command/`. O
+installer importa chaves legadas opcionalmente com
+`tools/configure_apis.py --import-legacy` (sem sobrescrever valores de
+`~/.vf-studio/.env`) e propaga o exit code real do health check.
 
 ### Teste completo dual e Golden Set
 
@@ -208,9 +221,10 @@ determinístico derivado do `vf-cut` e reexecuta planner/export reais, marcando
   `packages/vf-planner/AGENTS.md`.
 - `scripts/build_release.py` valida lint e testes transversais, exige
   `packages/vf-planner` (com README), `packages/vf-vault/AGENTS.md`,
-  `docs/MIDIA_APROVADA.md` e `recipes/testar_vf_decup.md` no ZIP, coleta os
-  arquivos permitidos, normaliza `.bat` em CRLF, bloqueia `Legado/`, `.env`,
-  caches, `TesteRapido/`, `releases/`, `packages/vf-vault/.../render/templates/`
-  e `pipeline/export.py` (FCPXML), gera o ZIP Windows
-  `videoflow-studio-v0.4.0-windows.zip` e `SHA256SUMS.txt`, e verifica o pacote
-  com `--verify-zip`.
+  `docs/MIDIA_APROVADA.md` e `recipes/testar_vf_decup.md` no ZIP, exige
+  coerência de versão entre `pyproject.toml`, `mcp_registry.json` e
+  `videoflow.bat`, coleta os arquivos permitidos, normaliza `.bat` em CRLF,
+  bloqueia `Legado/`, `.env`, caches, `TesteRapido/`, `releases/`,
+  `packages/vf-vault/.../render/templates/` e `pipeline/export.py` (FCPXML),
+  gera o ZIP Windows `videoflow-studio-v0.4.0-windows.zip` e
+  `SHA256SUMS.txt`, e verifica o pacote com `--verify-zip`.

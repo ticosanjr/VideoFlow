@@ -1260,6 +1260,7 @@ def _synthesize_broll_pip_entries(
                 _frame_at(seg_end, profile) - _frame_at(seg_start, profile),
             )
             pip_meta = dict(pip_entry.meta or {})
+            pip_meta["kind"] = "narrator_pip"
             pip_meta["source_in_frame"] = int(source_in_frame)
             pip_meta["asset_duration_frames"] = int(
                 source_in_frame + duration_frames

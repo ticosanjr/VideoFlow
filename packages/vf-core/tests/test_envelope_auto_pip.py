@@ -187,6 +187,7 @@ def test_synthesizes_v3_pip_across_decup_cut_and_preserves_v2(
     assert [pip.meta["source_in_frame"] for pip in pips] == [30, 90]
     for pip in pips:
         assert pip.z_hint == 20
+        assert pip.meta["kind"] == "narrator_pip"
         assert pip.meta["allow_broll_overlap"] is True
         assert pip.meta["pip_corner"] == "top_right"
         assert pip.meta["crop"]

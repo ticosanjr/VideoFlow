@@ -34,6 +34,23 @@ pastas do workspace/projeto e completa variáveis ausentes ou vazias com
 prioridade. O `.env` real está no `.gitignore` e nunca entra em Git, Repomix
 ou ZIP de release; `.env.example` serve de modelo.
 
+## Importação segura do legado
+
+Para reaproveitar chaves antigas de `Legado/VF_Studio/.env`:
+
+```bash
+uv run --project packages/vf-core python tools/configure_apis.py --import-legacy
+# ou um caminho explícito:
+uv run --project packages/vf-core python tools/configure_apis.py \
+  --import-legacy "Legado/VF_Studio/.env"
+```
+
+A importação grava apenas chaves ausentes ou vazias em `~/.vf-studio/.env`,
+nunca sobrescreve valores existentes e nunca imprime segredos. Se o arquivo
+legado não existir, retorna JSON `{"ok": true, "imported": [],
+"skipped_reason": "legacy_env_not_found"}`. O `videoflow.bat install` executa
+essa importação automaticamente antes de sincronizar os pacotes.
+
 ## Tabela das 6 APIs
 
 | API | Variável | Uso | Licença | Limite grátis | Onde obter |
@@ -51,7 +68,13 @@ Sem nenhuma chave configurada o fluxo continua funcionando:
 
 - `vf-broll`: provedores keyless (Openverse/Wikimedia), pastas locais
   aprovadas e `source_mode="vault_only"`/`"vault_first"` usando o `vf-vault`.
-- `vf-audio`: provedores keyless + pastas locais aprovadas + Vault.
+  Em `vault_first`, o fallback automático para APIs configuradas completa
+  lacunas do Vault (vazio, indisponível, score baixo ou menos itens que
+  `limit`) com warnings estruturados; `vault_only` ou
+  `--no-external-fallback` nunca fazem HTTP.
+- `vf-audio`: provedores keyless + pastas locais aprovadas + Vault, mantendo
+  `vault_only`/`allow_external_fallback=False` por padrão; fallback externo é
+  opt-in explícito (`--audio-allow-external-fallback`).
 - `vf-vault`: packs iniciais sintéticos (`seed-sfx`, `seed-music`) e mídia
   ingerida localmente (`ingest-image`, `ingest-json`) funcionam 100% offline
   com `--no-embed`.

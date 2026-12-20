@@ -7,7 +7,7 @@ import json
 from typing import Any
 
 from vf_core.cli_bridge import WorkerBridgeError
-from vf_core.env import configure_clean_cli
+from vf_core.env import configure_clean_cli, load_workspace_env
 
 from . import __version__
 from .models import StudioRunSpec
@@ -82,7 +82,32 @@ def _add_common_options(parser: argparse.ArgumentParser) -> None:
         default=True,
     )
     parser.add_argument("--vault-data-dir", default="")
-    parser.add_argument("--allow-external-fallback", action="store_true")
+    parser.add_argument(
+        "--allow-external-fallback",
+        dest="allow_external_fallback",
+        action="store_true",
+        default=None,
+        help="fallback externo automático para B-roll em vault_first (default: sim)",
+    )
+    parser.add_argument(
+        "--no-external-fallback",
+        dest="allow_external_fallback",
+        action="store_false",
+        help="desliga o fallback externo automático para B-roll",
+    )
+    parser.add_argument(
+        "--audio-allow-external-fallback",
+        dest="audio_allow_external_fallback",
+        action="store_true",
+        default=None,
+        help="opt-in de fallback externo para áudio (default: não)",
+    )
+    parser.add_argument(
+        "--no-audio-external-fallback",
+        dest="audio_allow_external_fallback",
+        action="store_false",
+        help="mantém áudio em vault_only (default)",
+    )
     parser.add_argument("--max-broll-slots", type=int, default=0)
     parser.add_argument("--max-motion-fx", type=int, default=0)
     parser.add_argument("--max-sfx", type=int, default=4)
@@ -149,9 +174,6 @@ def _spec_from_args(args: argparse.Namespace, *, mode: str | None = None) -> Stu
         "auto_approve_clean": bool(getattr(args, "auto_approve_clean", False)),
         "use_cache": bool(getattr(args, "use_cache", True)),
         "vault_data_dir": getattr(args, "vault_data_dir", ""),
-        "allow_external_fallback": bool(
-            getattr(args, "allow_external_fallback", False)
-        ),
         "max_broll_slots": int(getattr(args, "max_broll_slots", 0)),
         "max_motion_fx": int(getattr(args, "max_motion_fx", 0)),
         "max_sfx": int(getattr(args, "max_sfx", 4)),
@@ -166,6 +188,18 @@ def _spec_from_args(args: argparse.Namespace, *, mode: str | None = None) -> Stu
         "qa_timeout_sec": float(getattr(args, "qa_timeout", 0.0)),
         "worker_timeout_sec": float(getattr(args, "worker_timeout", 1800.0)),
     }
+    allow_external = getattr(args, "allow_external_fallback", None)
+    if allow_external is not None:
+        payload["allow_external_fallback"] = bool(allow_external)
+    audio_allow_external = getattr(
+        args,
+        "audio_allow_external_fallback",
+        None,
+    )
+    if audio_allow_external is not None:
+        payload["audio_allow_external_fallback"] = bool(
+            audio_allow_external
+        )
     if getattr(args, "output_dir", None):
         payload["output_dir"] = str(args.output_dir)
     if getattr(args, "workspace_root", None):
@@ -329,6 +363,7 @@ def _resolve_run_mode(args: argparse.Namespace) -> str:
 
 def main(argv: list[str] | None = None) -> int:
     configure_clean_cli()
+    load_workspace_env()
     parser = build_parser()
     args = parser.parse_args(argv)
     try:

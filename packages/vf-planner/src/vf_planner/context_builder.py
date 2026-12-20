@@ -17,6 +17,7 @@ from vf_core import cli_bridge as _cli_bridge
 from vf_core.cli_bridge import WorkerBridgeError
 from vf_core.contracts import EditedTranscript, JobState, VaultEnumCatalog
 from vf_core.edit_plan import EditPlanViolation
+from vf_core.env import load_workspace_env
 from vf_core.recipe_spec import RecipeSpec, load_recipe_spec
 
 WorkerRunner = Callable[..., dict[str, Any]]
@@ -82,6 +83,7 @@ class PlannerCandidate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     asset_id: int
+    media_type: Literal["video", "image"] = "video"
     title: str = ""
     tags: list[str] = Field(default_factory=list)
     duration_ms: int = Field(default=0, ge=0)
@@ -127,6 +129,7 @@ class PlannerBrief(BaseModel):
     audio_ids: dict[str, list[str]] = Field(default_factory=dict)
     allowed_tags_by_type: dict[str, list[str]] = Field(default_factory=dict)
     available_b_roll_sources: list[str] = Field(default_factory=list)
+    broll_external_fallback_available: bool = False
 
     @property
     def window_candidates(self) -> list[PlannerWindow]:
@@ -148,6 +151,9 @@ class PlannerBrief(BaseModel):
             "audio_ids": self.audio_ids,
             "vault_empty": self.vault_empty,
             "available_b_roll_sources": self.available_b_roll_sources,
+            "broll_external_fallback_available": (
+                self.broll_external_fallback_available
+            ),
             "windows": [
                 window.model_dump(mode="json") for window in self.windows
             ],
@@ -368,15 +374,24 @@ def _summarize_text(texts: Sequence[str]) -> str:
     return f"{cut}…"
 
 
-def _media_type_for_query(catalog: VaultEnumCatalog) -> str:
-    video_tags = catalog.tags_by_type.get("video", [])
-    image_tags = catalog.tags_by_type.get("image", [])
-    if video_tags or not image_tags:
-        return "video"
-    return "image"
+_BROLL_MEDIA_TYPES: tuple[Literal["video", "image"], ...] = (
+    "video",
+    "image",
+)
 
 
-def _candidate_from_item(item: Mapping[str, Any]) -> PlannerCandidate | None:
+def _candidate_score(item: Mapping[str, Any]) -> float:
+    raw = item.get("score")
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        return float(raw)
+    return 0.0
+
+
+def _candidate_from_item(
+    item: Mapping[str, Any],
+    *,
+    media_type: Literal["video", "image"] = "video",
+) -> PlannerCandidate | None:
     raw_id = item.get("asset_id", item.get("id"))
     if isinstance(raw_id, bool) or raw_id is None:
         return None
@@ -386,6 +401,12 @@ def _candidate_from_item(item: Mapping[str, Any]) -> PlannerCandidate | None:
         return None
     if asset_id <= 0:
         return None
+    raw_media = str(item.get("media_type") or "").strip().lower()
+    resolved_media: Literal["video", "image"] = (
+        raw_media
+        if raw_media in {"video", "image"}
+        else media_type
+    )  # type: ignore[assignment]
     raw_tags = item.get("tags")
     tags: list[str] = []
     if isinstance(raw_tags, Sequence) and not isinstance(raw_tags, (str, bytes)):
@@ -402,6 +423,7 @@ def _candidate_from_item(item: Mapping[str, Any]) -> PlannerCandidate | None:
             duration_ms = 0
     return PlannerCandidate(
         asset_id=asset_id,
+        media_type=resolved_media,
         title=str(item.get("title") or ""),
         tags=tags,
         duration_ms=duration_ms,
@@ -413,13 +435,13 @@ def _query_candidates(
     workspace: Path,
     vault_data_dir: str,
     runner: WorkerRunner | None,
-    media_type: str,
+    media_type: Literal["video", "image"],
     query: str,
     orientation: str,
     limit: int,
     request_dir: Path,
     request_index: int,
-) -> list[PlannerCandidate]:
+) -> list[tuple[float, PlannerCandidate]]:
     request = {
         "media_type": media_type,
         "query": query,
@@ -454,19 +476,27 @@ def _query_candidates(
         raw_items, (str, bytes)
     ):
         return []
-    candidates: list[PlannerCandidate] = []
+    scored: list[tuple[float, PlannerCandidate]] = []
     seen: set[int] = set()
     for raw_item in raw_items:
         if not isinstance(raw_item, Mapping):
             continue
-        candidate = _candidate_from_item(raw_item)
+        candidate = _candidate_from_item(
+            raw_item,
+            media_type=media_type,
+        )
         if candidate is None or candidate.asset_id in seen:
             continue
         seen.add(candidate.asset_id)
-        candidates.append(candidate)
-        if len(candidates) >= limit:
-            break
-    return candidates
+        scored.append((_candidate_score(raw_item), candidate))
+    scored.sort(
+        key=lambda pair: (
+            -pair[0],
+            pair[1].asset_id,
+            0 if pair[1].media_type == "video" else 1,
+        )
+    )
+    return scored[: max(0, int(limit))]
 
 
 def _build_windows(
@@ -527,6 +557,7 @@ def build_planner_brief(
     max_candidates_per_window: int = _MAX_CANDIDATES,
 ) -> PlannerBrief:
     """Build deterministic PlannerBrief (windows + closed Vault menus)."""
+    load_workspace_env()
     if recipe is None:
         raise PlannerError("missing_recipe", "RecipeSpec é obrigatório")
     resolved_recipe = load_recipe(recipe)
@@ -573,30 +604,49 @@ def build_planner_brief(
     )
     if orientation == "square":
         orientation = "any"
-    media_type = _media_type_for_query(catalog)
+    broll_external_fallback = bool(resolved_recipe.broll_enabled)
     windows: list[PlannerWindow] = []
     with tempfile.TemporaryDirectory(prefix="vf_planner_query_") as temp_dir:
         request_dir = Path(temp_dir)
-        for request_index, (window_id, start, end, text) in enumerate(
-            window_specs, start=1
-        ):
+        request_counter = 0
+        for window_id, start, end, text in window_specs:
             candidates: list[PlannerCandidate] = []
             if (
                 resolved_recipe.broll_enabled
                 and not vault_empty
                 and limit > 0
             ):
-                candidates = _query_candidates(
-                    workspace=workspace,
-                    vault_data_dir=vault_data_dir,
-                    runner=runner,
-                    media_type=media_type,
-                    query=text or resolved_recipe.name,
-                    orientation=orientation,
-                    limit=limit,
-                    request_dir=request_dir,
-                    request_index=request_index,
+                scored: list[tuple[float, PlannerCandidate]] = []
+                for media_type in _BROLL_MEDIA_TYPES:
+                    request_counter += 1
+                    scored.extend(
+                        _query_candidates(
+                            workspace=workspace,
+                            vault_data_dir=vault_data_dir,
+                            runner=runner,
+                            media_type=media_type,
+                            query=text or resolved_recipe.name,
+                            orientation=orientation,
+                            limit=limit,
+                            request_dir=request_dir,
+                            request_index=request_counter,
+                        )
+                    )
+                scored.sort(
+                    key=lambda pair: (
+                        -pair[0],
+                        pair[1].asset_id,
+                        0 if pair[1].media_type == "video" else 1,
+                    )
                 )
+                seen_assets: set[int] = set()
+                for _score, candidate in scored:
+                    if candidate.asset_id in seen_assets:
+                        continue
+                    seen_assets.add(candidate.asset_id)
+                    candidates.append(candidate)
+                    if len(candidates) >= limit:
+                        break
             windows.append(
                 PlannerWindow(
                     window_id=window_id,
@@ -623,6 +673,7 @@ def build_planner_brief(
             for key, value in catalog.tags_by_type.items()
         },
         available_b_roll_sources=available_b_roll_sources(resolved_job),
+        broll_external_fallback_available=broll_external_fallback,
     )
 
 

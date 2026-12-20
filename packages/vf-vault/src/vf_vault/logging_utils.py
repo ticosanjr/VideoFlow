@@ -156,28 +156,28 @@ def _render_export(
         return (
             jsonl_text.encode("utf-8"),
             "application/x-ndjson",
-            "broll-factory.jsonl",
+            "vf-vault.jsonl",
         )
     if normalized == "txt":
         return (
             txt_text.encode("utf-8"),
             "text/plain; charset=utf-8",
-            "broll-factory.txt",
+            "vf-vault.txt",
         )
     buffer = io.BytesIO()
     written: set[str] = set()
     with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
-        archive.writestr("broll-factory.jsonl", jsonl_text)
-        written.add("broll-factory.jsonl")
-        archive.writestr("broll-factory.txt", txt_text)
-        written.add("broll-factory.txt")
+        archive.writestr("vf-vault.jsonl", jsonl_text)
+        written.add("vf-vault.jsonl")
+        archive.writestr("vf-vault.txt", txt_text)
+        written.add("vf-vault.txt")
         for name, data in (extra_files or {}).items():
             safe_name = Path(str(name)).name
             if not safe_name or safe_name in written:
                 continue
             archive.writestr(safe_name, _redact_bytes(bytes(data)))
             written.add(safe_name)
-    return (buffer.getvalue(), "application/zip", "broll-factory-debug.zip")
+    return (buffer.getvalue(), "application/zip", "vf-vault-debug.zip")
 
 
 class LogStore:
@@ -192,7 +192,7 @@ class LogStore:
     ) -> None:
         self.log_dir = Path(log_dir)
         self.log_dir.mkdir(parents=True, exist_ok=True)
-        self._path = self.log_dir / "broll-factory.jsonl"
+        self._path = self.log_dir / "vf-vault.jsonl"
         self._backup_count = int(backup_count)
         self._max_bytes = int(max_bytes)
         self._memory: deque[LogEntry] = deque(maxlen=int(max_memory))

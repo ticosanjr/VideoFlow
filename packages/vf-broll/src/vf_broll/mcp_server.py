@@ -22,7 +22,7 @@ from vf_core.contracts import (
     JobState,
     read_json_model,
 )
-from vf_core.env import configure_clean_cli
+from vf_core.env import configure_clean_cli, load_workspace_env
 from vf_core.ffmpeg import CoreMediaError, find_ffmpeg, find_ffprobe
 from vf_core.mcp_common import load_job_transcript, resolve_job_profile
 from vf_core.melt import find_melt
@@ -462,7 +462,7 @@ def broll_search_impl(
     job_state_path: str = "",
     context_text: str = "",
     exclude_candidate_ids: list[str] | None = None,
-    allow_external_fallback: bool = False,
+    allow_external_fallback: bool | None = None,
     min_score: float = 0.22,
     required_tags: list[str] | None = None,
     prefer_tags: list[str] | None = None,
@@ -473,6 +473,7 @@ def broll_search_impl(
     use_vault_broll: bool = False,
 ) -> dict[str, Any]:
     """Search Vault-first (or online) and download valid media."""
+    load_workspace_env()
     effective_approved = approved_dir
     if not effective_approved and job_state_path:
         effective_approved = resolve_job_profile(job_state_path).local_broll_dir
@@ -539,7 +540,7 @@ def broll_search(
     job_state_path: str = "",
     context_text: str = "",
     exclude_candidate_ids: list[str] | None = None,
-    allow_external_fallback: bool = False,
+    allow_external_fallback: bool | None = None,
     min_score: float = 0.22,
     required_tags: list[str] | None = None,
     prefer_tags: list[str] | None = None,
@@ -605,7 +606,7 @@ def broll_search_batch_impl(
     job_state_path: str = "",
     context_text: str = "",
     exclude_candidate_ids: list[str] | None = None,
-    allow_external_fallback: bool = False,
+    allow_external_fallback: bool | None = None,
     min_score: float = 0.22,
     required_tags: list[str] | None = None,
     prefer_tags: list[str] | None = None,
@@ -622,6 +623,7 @@ def broll_search_batch_impl(
     "limit": int, "orientation": str}``; circuit-breaker 429 por
     provedor e warnings do lote deduplicados (máx. 25).
     """
+    load_workspace_env()
     effective_approved = approved_dir
     if not effective_approved and job_state_path:
         effective_approved = resolve_job_profile(job_state_path).local_broll_dir
@@ -717,7 +719,7 @@ def broll_search_batch(
     job_state_path: str = "",
     context_text: str = "",
     exclude_candidate_ids: list[str] | None = None,
-    allow_external_fallback: bool = False,
+    allow_external_fallback: bool | None = None,
     min_score: float = 0.22,
     required_tags: list[str] | None = None,
     prefer_tags: list[str] | None = None,
@@ -912,6 +914,7 @@ def broll_cleanup_unused(output_dir: str) -> dict[str, Any]:
 
 def main(argv: list[str] | None = None) -> int:
     configure_clean_cli()
+    load_workspace_env()
     parser = argparse.ArgumentParser(prog="vf-broll-mcp")
     parser.add_argument(
         "--check",

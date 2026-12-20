@@ -1349,6 +1349,18 @@ def build_decup_comparison(
         transcript_values.get("vf_cut"),
         transcript_values.get("vf_decup"),
     )
+    execution_notes: dict[str, str] = {}
+    for engine in ("vf_cut", "vf_decup"):
+        raw = normalized.get(engine)
+        if not isinstance(raw, Mapping):
+            continue
+        note = str(
+            raw.get("execution_mode")
+            or raw.get("decup_execution_mode")
+            or ""
+        ).strip()
+        if note:
+            execution_notes[engine] = note
     report = DecupComparisonReport(
         schema_version=1,
         video_name=resolved_video,
@@ -1361,6 +1373,7 @@ def build_decup_comparison(
         word_diff=word_diff[:200],
         word_diff_total=word_total,
         warnings=_unique(warnings),
+        execution_notes=execution_notes,
     )
     _ = decup_results, source_transcript
     return report

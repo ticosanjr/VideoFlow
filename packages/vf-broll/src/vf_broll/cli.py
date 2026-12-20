@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-from vf_core.env import configure_clean_cli
+from vf_core.env import configure_clean_cli, load_workspace_env
 
 configure_clean_cli()
 
@@ -41,6 +41,7 @@ def _read_items(raw: str) -> list[dict[str, Any]]:
 
 
 def main(argv: list[str] | None = None) -> int:
+    load_workspace_env()
     parser = argparse.ArgumentParser(prog="vf-broll")
     subparsers = parser.add_subparsers(dest="command", required=True)
 
@@ -124,8 +125,14 @@ def main(argv: list[str] | None = None) -> int:
     search_parser.add_argument("--exclude-candidate-id", action="append", default=[])
     search_parser.add_argument(
         "--allow-external-fallback",
-        action=argparse.BooleanOptionalAction,
-        default=False,
+        dest="allow_external_fallback",
+        action="store_true",
+        default=None,
+    )
+    search_parser.add_argument(
+        "--no-external-fallback",
+        dest="allow_external_fallback",
+        action="store_false",
     )
     search_parser.add_argument("--min-score", type=float, default=0.22)
     search_parser.add_argument("--required-tag", action="append", default=[])
@@ -172,8 +179,14 @@ def main(argv: list[str] | None = None) -> int:
     batch_parser.add_argument("--exclude-candidate-id", action="append", default=[])
     batch_parser.add_argument(
         "--allow-external-fallback",
-        action=argparse.BooleanOptionalAction,
-        default=False,
+        dest="allow_external_fallback",
+        action="store_true",
+        default=None,
+    )
+    batch_parser.add_argument(
+        "--no-external-fallback",
+        dest="allow_external_fallback",
+        action="store_false",
     )
     batch_parser.add_argument("--min-score", type=float, default=0.22)
     batch_parser.add_argument("--required-tag", action="append", default=[])

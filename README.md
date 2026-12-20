@@ -13,8 +13,9 @@ ducking/SFX, legendas nativas `.ass`, Shorts `9:16` e orquestração em CLI JSON
 2. Execute `instalar_videoflow.bat` (duplo clique) na raiz extraída:
    - instala/valida `uv`;
    - encerra MCPs antigos e libera a porta `64011`;
+   - importa chaves legadas de `Legado/VF_Studio/.env` para `~/.vf-studio/.env` sem sobrescrever chaves existentes;
    - verifica/instala FFmpeg e ffprobe via winget;
-   - sincroniza os 11 pacotes (incluindo `vf-planner`), instala Playwright Chromium e cria `TesteRapido/`.
+   - sincroniza os 11 pacotes (incluindo `vf-planner`), instala Playwright Chromium e cria `TesteRapido/` com MCPs e comandos `/teste-completo` e `/testar-vf-decupp` (`.opencode/commands/` + espelho `.opencode/command/`).
 3. Para preparar outra pasta de edição (com `opencode.json` local e guias):
 
 ```bat
@@ -148,6 +149,24 @@ uv run --project packages/vf-orchestrator vf-studio compare-decup video.mp4 \
   --output-dir cmp --decup-profile balanced --golden-json golden_reference.json
 ```
 
+**B-roll Vault-first com fallback de APIs:** o orquestrador usa
+`source_mode="vault_first"` e `allow_external_fallback=True` por padrão para
+B-roll. O Vault é consultado primeiro; se estiver vazio/indisponível, se o
+melhor score ficar abaixo de `min_score` ou se retornar menos que `limit`, a
+busca completa com as APIs configuradas em `~/.vf-studio/.env`/`.env`
+registrando `broll_vault_fallback_to_external` ou
+`broll_vault_unavailable_fallback_external`. `vault_only`,
+`--no-external-fallback` ou `allow_external_fallback=False` nunca fazem HTTP.
+O `vf-audio` permanece `vault_only`/`allow_external_fallback=False` por padrão,
+com fallback externo apenas opt-in via `--audio-allow-external-fallback`.
+
+**Planner com shortlist `video` + `image`:** o `vf-planner` consulta o Enum do
+Vault para os dois tipos de mídia, mescla os candidatos por score em cada
+janela e expõe `media_type` em `PlannerCandidate` e
+`broll_external_fallback_available` no `PlannerBrief`. Intenções
+`source="vault_tags"` aceitam `query` mesmo com `required_tags=[]`; query e
+tags vazias juntas falham com `empty_broll_query_and_tags`.
+
 **PiP automático e `b_roll_source` fatiado:** todo B-roll aprovado com
 `meta["pip_narrator"] = True` sintetiza automaticamente clipes V3 sincronizados
 em `vf_core.envelope.compile_envelope_kdenlive` via
@@ -191,8 +210,9 @@ exportador FCPXML). Documentação completa: [docs/VAULT_E_ENUM.md](docs/VAULT_E
 ## Teste rápido e receitas
 
 - `videoflow.bat test-quick` prepara `TesteRapido/` com `opencode.json`,
-  `AGENTS.md`, `MCP_GUIDES/`, `.opencode/commands/teste-completo.md` e
-  `vault_seed/`.
+  `AGENTS.md`, `MCP_GUIDES/`, `.opencode/commands/` (espelho em
+  `.opencode/command/`, incluindo `teste-completo.md` e `testar-vf-decup.md`)
+  e `vault_seed/`.
 - `videoflow.bat test-showcase --synthetic` roda o teste completo dual
   (`vf-cut` + `vf-decup`) com Golden Set, `decup_comparison.html` e Shorts,
   sem `melt`. Com um vídeo real na raiz e sem `golden_reference.json`, o
@@ -241,7 +261,10 @@ faltarem. Os `.bat` são normalizados em CRLF no empacotamento. Configs:
 ## Chaves de API e mídia local
 
 Copie `.env.example` para `.env` ou rode `videoflow.bat apis` (o assistente
-grava em `~/.vf-studio/.env` e espelha no `.env` local existente). Nenhuma
+grava em `~/.vf-studio/.env` e espelha no `.env` local existente). O install
+também pode importar chaves existentes de `Legado/VF_Studio/.env` via
+`configure_apis.py --import-legacy`: apenas chaves ausentes/vazias são
+copiadas, nunca há sobrescrita e nenhum valor completo é impresso. Nenhuma
 chave é impressa por completo. Sem chaves, os provedores keyless e as pastas
 locais aprovadas continuam funcionando. Guia completo:
 [docs/APIS_E_CHAVES.md](docs/APIS_E_CHAVES.md).

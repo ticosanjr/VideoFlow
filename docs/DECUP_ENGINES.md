@@ -170,4 +170,6 @@ reexecuta planner/export reais do `vf-decup`, marcando `execution_mode` como
 Outros erros (ex.: `validation_error`, `media_error`) falham fechados sem seed.
 O modo é gravado em `showcase_report.json`, `decup_comparison.json` e exibido
 no cabeçalho de `decup_comparison.html` via `execution_notes` (com destaque de
-aviso para fallback).
+aviso para fallback). O showcase também audita explicitamente
+`pip_v3_synthesized` no `.kdenlive` final, além dos demais efeitos (Camera FX,
+B-roll/Ken Burns, MoGraph alpha/cards/site 3D, áudio e legendas).

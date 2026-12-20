@@ -29,6 +29,12 @@ somente leitura.
 - `vf-core` compila PiP automático por slot (`pip_narrator` em B-roll gera V3
   sincronizado, mesmo com corte no meio do B-roll) e o orquestrador fatia
   `b_roll_source` multi-vídeo em `source_in_sec` distintos.
+- B-roll usa `vault_first` com fallback automático para APIs configuradas em
+  `~/.vf-studio/.env`/`.env`; `vault_only`/`--no-external-fallback` nunca fazem
+  HTTP. `vf-audio` permanece `vault_only` por padrão (fallback só opt-in via
+  `--audio-allow-external-fallback`). O `vf-planner` mescla shortlist
+  `video`+`image` por score; `configure_apis.py --import-legacy` importa chaves
+  legadas sem sobrescrever nem imprimir segredos.
 
 ## Regras invioláveis
 

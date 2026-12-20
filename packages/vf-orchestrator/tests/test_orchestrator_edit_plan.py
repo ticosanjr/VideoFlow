@@ -482,24 +482,25 @@ def test_llm_plan_stage_runs_between_decup_and_media_workers(
     assert broll_items[0]["pip_corner"] == "top_right"
     assert broll_items[0]["vault_asset_id"] == 101
     search_cmd = fake.calls_for("vf-broll", "search")[0]
-    assert search_cmd[search_cmd.index("--source-mode") + 1] == "vault_only"
+    assert search_cmd[search_cmd.index("--source-mode") + 1] == "vault_first"
     assert "--asset-id" in search_cmd
+    assert "--allow-external-fallback" in search_cmd
 
     motion_items = fake.mograph_items_seen[0]
     kinds = [item["kind"] for item in motion_items]
     assert kinds.count("graphic") == 2
     assert kinds.count("camera_fx") == 1
-    render_template = fake.calls_for("vf-mograph", "render-template")
-    assert render_template
-    assert render_template[0][render_template[0].index("--template") + 1] == (
-        "lower_third"
-    )
+    render_card = fake.render_card_calls
+    assert render_card
+    assert render_card[0][render_card[0].index("--kind") + 1] == "lower_third"
+    assert not fake.render_template_calls
     assert len(fake.site3d_calls) == 1
 
     audio_searches = fake.calls_for("vf-audio", "search")
     assert audio_searches
     for command in audio_searches:
         assert command[command.index("--source-mode") + 1] == "vault_only"
+        assert "--allow-external-fallback" not in command
     sfx_items = fake.audio_sfx_seen[0]
     assert sfx_items[0]["linked_slot_id"] == "m1"
     assert sfx_items[0]["event_asset_id"] == "m1"
@@ -847,7 +848,7 @@ def test_plan_translator_maps_all_cards_site3d_and_native_templates() -> None:
     assert CARD_KIND_MAP["tweet_card"] == "tweet"
     assert CARD_KIND_MAP["quote_card"] == "quote"
     assert CARD_KIND_MAP["lower_third_card"] == "lower_third"
-    for canonical in (
+    canonical_kinds = (
         "tweet",
         "headline",
         "quote",
@@ -858,11 +859,17 @@ def test_plan_translator_maps_all_cards_site3d_and_native_templates() -> None:
         "list_timeline",
         "social_comment",
         "news_brief",
+        "lower_third",
         "chapter_title",
         "metric_grid",
-    ):
+    )
+    for canonical in canonical_kinds:
         assert resolve_mograph_template(canonical) == ("card", canonical)
-    assert resolve_mograph_template("lower_third") == ("template", "lower_third")
+        assert resolve_mograph_template(f"{canonical}_card") == (
+            "card",
+            canonical,
+        )
+    assert resolve_mograph_template("site_3d") == ("site_3d", "site_3d")
     assert "quote_card" in NATIVE_TEMPLATE_NAMES
     for native in (
         "kpi_counter",
@@ -947,18 +954,22 @@ def test_plan_translator_maps_all_cards_site3d_and_native_templates() -> None:
     ]
     plan = EditPlan.model_validate(payload)
     mograph = to_mograph_payload(plan)
-    assert len(mograph["cards"]) == 13
-    assert [item["category"] for item in mograph["cards"]] == ["card"] * 13
+    assert len(mograph["cards"]) == 14
+    assert [item["category"] for item in mograph["cards"]] == ["card"] * 14
     assert [item["canonical_template"] for item in mograph["cards"]] == [
-        kind for _template, kind in CARD_TEMPLATE_KINDS
+        *(kind for _template, kind in CARD_TEMPLATE_KINDS),
+        "lower_third",
     ]
     assert [item["slot_id"] for item in mograph["site_3d"]] == ["site_01"]
     assert [item["template"] for item in mograph["lower_third"]] == [
-        "lower_third"
+        "lower_third_card",
+        "lower_third",
     ]
+    assert {
+        item["category"] for item in mograph["lower_third"]
+    } == {"card"}
     assert sorted(item["template"] for item in mograph["templates"]) == [
         "kpi_counter",
-        "lower_third",
     ]
     special_card = next(
         item for item in mograph["items"] if item["slot_id"] == "mograph:card 01"
@@ -1123,3 +1134,79 @@ def test_planned_mograph_unknown_template_fails_closed(
     assert not fake.render_template_calls
     assert not fake.site3d_calls
     assert not fake.calls_for("vf-mograph", "apply")
+
+
+def test_planned_broll_query_only_and_fallback_flags(
+    plan_media: dict[str, Path],
+    tmp_path: Path,
+) -> None:
+    media = _copy_media(plan_media, tmp_path)
+    recipe_path = _write_recipe(tmp_path)
+    payload = _plan_payload()
+    payload["brolls"] = [
+        {
+            "slot_id": "b1",
+            "start_sec": 0.2,
+            "end_sec": 2.4,
+            "source": "vault_tags",
+            "required_tags": [],
+            "query": "city street at night",
+            "motion": "zoom_in",
+            "reason": "fallback externo",
+        }
+    ]
+    payload["sfx"] = []
+    payload["music"] = []
+    plan_path = tmp_path / "query_only_plan.json"
+    write_json_atomic(plan_path, payload)
+    spec_default = StudioRunSpec(
+        mode="single",
+        inputs=[str(media["video"])],
+        output_dir=str(tmp_path / "fallback_default"),
+        channel_profile="default",
+        recipe_slug=str(recipe_path),
+        planner_mode="explicit_plan",
+        edit_plan_path=str(plan_path),
+        stages=["decup", "plan", "broll"],
+    )
+    assert spec_default.allow_external_fallback is True
+    assert spec_default.audio_allow_external_fallback is False
+    studio, fake = _make_runner(media)
+    report = studio.run(spec_default)
+    assert report.ok is True, report.errors
+    search_cmd = fake.calls_for("vf-broll", "search")[0]
+    assert search_cmd[search_cmd.index("--source-mode") + 1] == "vault_first"
+    assert "--allow-external-fallback" in search_cmd
+    assert "--no-external-fallback" not in search_cmd
+    assert "--required-tag" not in search_cmd
+
+    spec_disabled = spec_default.model_copy(
+        update={
+            "output_dir": str(tmp_path / "fallback_disabled"),
+            "allow_external_fallback": False,
+        }
+    )
+    studio_off, fake_off = _make_runner(media)
+    report_off = studio_off.run(spec_disabled)
+    assert report_off.ok is True, report_off.errors
+    search_off = fake_off.calls_for("vf-broll", "search")[0]
+    assert search_off[search_off.index("--source-mode") + 1] == "vault_only"
+    assert "--no-external-fallback" in search_off
+    assert "--allow-external-fallback" not in search_off
+
+    parser = studio_cli.build_parser()
+    default_args = parser.parse_args(["run", str(media["video"])])
+    default_spec = studio_cli._spec_from_args(default_args, mode="single")
+    assert default_spec.allow_external_fallback is True
+    assert default_spec.audio_allow_external_fallback is False
+    off_args = parser.parse_args(
+        [
+            "run",
+            str(media["video"]),
+            "--no-external-fallback",
+            "--audio-allow-external-fallback",
+        ]
+    )
+    off_spec = studio_cli._spec_from_args(off_args, mode="single")
+    assert off_spec.allow_external_fallback is False
+    assert off_spec.audio_allow_external_fallback is True

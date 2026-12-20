@@ -138,7 +138,7 @@ def _seed_log_file(tmp_path: Path) -> Settings:
             "job_id": "job-seed",
         },
     ]
-    (log_dir / "broll-factory.jsonl").write_text(
+    (log_dir / "vf-vault.jsonl").write_text(
         "".join(json.dumps(entry) + "\n" for entry in entries),
         encoding="utf-8",
     )
@@ -271,8 +271,8 @@ def test_export_logs_zip_jsonl_txt_and_invalid(
     capsys.readouterr()
     with zipfile.ZipFile(zip_out) as archive:
         names = archive.namelist()
-        assert "broll-factory.jsonl" in names
-        assert "broll-factory.txt" in names
+        assert "vf-vault.jsonl" in names
+        assert "vf-vault.txt" in names
         assert "stats.json" in names
         assert "doctor.json" in names
         for name in names:
@@ -544,7 +544,7 @@ def test_e2e_grouping_stop_button_and_logs(tmp_path: Path) -> None:
             download_info.value.save_as(str(download_path))
             with zipfile.ZipFile(download_path) as archive:
                 names = archive.namelist()
-                assert "broll-factory.jsonl" in names
+                assert "vf-vault.jsonl" in names
                 assert "stats.json" in names
                 assert "jobs.json" in names
                 assert "doctor.json" in names

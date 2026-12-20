@@ -88,6 +88,7 @@ CARD_KIND_MAP: dict[str, str] = {
     "chapter_title_card": "chapter_title",
     "metric_grid": "metric_grid",
     "metric_grid_card": "metric_grid",
+    "lower_third": "lower_third",
 }
 NATIVE_TEMPLATE_NAMES: frozenset[str] = frozenset(
     {
@@ -114,16 +115,16 @@ NATIVE_TEMPLATE_NAMES: frozenset[str] = frozenset(
 def resolve_mograph_template(template: str) -> tuple[str, str]:
     """Resolve a MoGraph template name to ``(route_kind, canonical_name)``.
 
-    ``lower_third`` remains a native template because that is the historic
-    render-template contract; ``lower_third_card`` maps to the card kind.
+    Explicit routing contract: all 13 ``CardKind`` names and their ``*_card``
+    aliases route to ``render-card`` even when the same cleaned name also
+    exists in ``NATIVE_TEMPLATE_NAMES`` (``lower_third``, ``quote_card``).
+    Remaining native templates route to ``render-template``.
     """
     cleaned = str(template or "").strip()
     if not cleaned:
         return "", ""
     if cleaned == "site_3d":
         return "site_3d", "site_3d"
-    if cleaned == "lower_third":
-        return "template", "lower_third"
     card_kind = CARD_KIND_MAP.get(cleaned)
     if card_kind is not None:
         return "card", card_kind
@@ -138,6 +139,9 @@ def _slug_id(raw: str, fallback: str) -> str:
         for character in str(raw or "").strip()
     ).strip("_")
     return (cleaned or fallback)[:64]
+
+
+_slug_asset_id = _slug_id
 
 
 def _normalize_motion(raw: str) -> str:
@@ -238,7 +242,7 @@ def _mograph_item(intent: MoGraphIntent, index: int) -> dict[str, Any]:
     elif route_kind == "card":
         category = "card"
     elif route_kind == "template":
-        category = "lower_third" if canonical == "lower_third" else "template"
+        category = "template"
     else:
         category = "unknown"
     return {
@@ -283,12 +287,12 @@ def to_mograph_payload(plan: EditPlan) -> dict[str, Any]:
     ]
     cards = [item for item in mograph_items if item["category"] == "card"]
     lower_thirds = [
-        item for item in mograph_items if item["category"] == "lower_third"
+        item
+        for item in cards
+        if item.get("canonical_template") == "lower_third"
     ]
     templates = [
-        item
-        for item in mograph_items
-        if item["category"] in {"lower_third", "template"}
+        item for item in mograph_items if item["category"] == "template"
     ]
     site_3d = [item for item in mograph_items if item["category"] == "site_3d"]
     items = [*mograph_items, *camera_items]
@@ -333,7 +337,7 @@ def _sfx_item(intent: SfxIntent, index: int) -> dict[str, Any]:
         or "sfx"
     )
     linked = str(intent.linked_slot_id or "")
-    linked_asset_id = _slug_id(linked, "") if linked else ""
+    linked_asset_id = _slug_asset_id(linked, "") if linked else ""
     return {
         "slot_id": intent.slot_id,
         "asset_id": _slug_id(intent.slot_id, f"sfx_{index:02d}"),

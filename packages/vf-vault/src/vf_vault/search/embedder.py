@@ -124,7 +124,7 @@ class SiglipEmbedder:
         except ImportError as exc:
             raise RuntimeError(
                 "transformers/torch não instalados para embeddings SigLIP; "
-                "instale o extra de IA com: pip install \"broll-factory[ai]\""
+                "instale o extra de IA com: pip install \"vf-vault[ai]\""
             ) from exc
         if self._requested_device == "cuda":
             if not bool(torch.cuda.is_available()):

@@ -1,4 +1,4 @@
-/* broll-factory Curation UI v0.14 — card compartilhado Curadoria/Collection.
+/* vf-vault Curation UI v0.14 — card compartilhado Curadoria/Collection.
    DOM 100% seguro via createElement/textContent (sem HTML dinâmico). */
 (function () {
   "use strict";

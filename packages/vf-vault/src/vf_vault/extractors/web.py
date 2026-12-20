@@ -81,7 +81,7 @@ class WebBlockedError(WebCaptureError):
         self.body_text = str(body_text)
         super().__init__(
             f"página bloqueada ({reason}) ao capturar {url}; "
-            f"faça login com 'broll-factory web-login {url}' ou configure "
+            f"faça login com 'vf-vault web-login {url}' ou configure "
             "WEB_CDP_URL/WEB_USER_DATA_DIR com uma sessão real"
         )
 

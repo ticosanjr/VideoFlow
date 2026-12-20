@@ -40,6 +40,7 @@ _ALL_EFFECT_CHECKS = (
     "broll_video",
     "broll_image_ken_burns",
     "narrator_pip_v3",
+    "pip_v3_synthesized",
     "multi_source_b_roll_source",
     "mograph_webm_alpha",
     "mograph_cards",
@@ -651,6 +652,23 @@ def _report(ok: bool, code: str = "") -> Any:
         else [{"code": code or "decup_failed", "message": code}]
     )
     return SimpleNamespace(ok=ok, errors=errors)
+
+
+def test_v3_pip_synthesis_is_detected_in_final_kdenlive_xml() -> None:
+    xml = (
+        "<mlt><playlist id='p1'>"
+        "<entry producer='chain0_t1' in='00:00:00.000' out='00:00:01.000'>"
+        "<filter id='f1'><property name='mlt_service'>avfilter.crop</property></filter>"
+        "<filter id='f2'><property name='mlt_service'>qtblend</property></filter>"
+        "</entry>"
+        "<entry producer='chain1_t1' in='00:00:00.000' out='00:00:01.000'>"
+        "<filter id='f3'><property name='mlt_service'>qtblend</property></filter>"
+        "</entry>"
+        "</playlist></mlt>"
+    )
+    assert showcase_runner._count_v3_pip_entries(xml) == 1
+    assert showcase_runner._count_v3_pip_entries("<mlt/>") == 0
+    assert showcase_runner._count_v3_pip_entries("not-xml") == 0
 
 
 def test_decup_fallback_only_on_aligner_unavailable() -> None:

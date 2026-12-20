@@ -2073,7 +2073,7 @@ def search_broll(
     rate_limit_state: _RateLimitBreaker | None = None,
     source_mode: VaultSourceMode = "vault_first",
     approved_dir: str | Path | None = None,
-    allow_external_fallback: bool = False,
+    allow_external_fallback: bool | None = None,
     min_score: float = 0.22,
     required_tags: Sequence[str] = (),
     prefer_tags: Sequence[str] = (),
@@ -2093,8 +2093,10 @@ def search_broll(
     min_relevance_score: float = 0.18,
     exclude_candidate_ids: Sequence[str] | None = None,
 ) -> tuple[list[BrollCandidate], list[str]]:
-    """Vault-first cascade with opt-in external fallback and safe downloads."""
+    """Vault-first cascade with automatic external fallback and safe downloads."""
     load_workspace_env()
+    if allow_external_fallback is None:
+        allow_external_fallback = source_mode == "vault_first"
     query = query.strip()
     if not query:
         raise ValueError("missing_broll_query")
@@ -2130,6 +2132,7 @@ def search_broll(
     if recent_used_ids is None:
         recent_used_ids = vault_recent_used_ids
     if source_mode in {"vault_first", "vault_only"}:
+        vault_unavailable_code = ""
         try:
             vault_candidates = _vault_search_candidates(
                 query,
@@ -2150,26 +2153,35 @@ def search_broll(
             if exc.code in {"invalid_enum_tag", "vault_invalid_request"}:
                 raise ValueError(str(exc)) from exc
             vault_candidates = []
-            warnings.append(f"vault_unavailable: {exc.code}")
+            vault_unavailable_code = str(exc.code or "vault_unavailable")
+            warnings.append(f"vault_unavailable: {vault_unavailable_code}")
         best_score = max(
             (item.relevance_score for item in vault_candidates),
             default=0.0,
         )
-        if vault_candidates and best_score >= float(min_score):
+        vault_sufficient = bool(vault_candidates) and best_score >= float(min_score)
+        if vault_sufficient:
             results = vault_candidates[:limit]
-            if persist_catalog:
-                _persist_catalog(output, results, excluded_queries)
-            return results, warnings
-        if not vault_candidates and source_mode == "vault_only":
-            if "vault_empty_no_fallback" not in warnings:
-                warnings.append("vault_empty_no_fallback")
-        if source_mode == "vault_only" or not allow_external_fallback:
-            if not results:
-                warnings.append("gap_unfilled")
+        if source_mode == "vault_only" or not bool(allow_external_fallback):
+            if source_mode == "vault_only" and not vault_candidates:
+                if "vault_empty_no_fallback" not in warnings:
+                    warnings.append("vault_empty_no_fallback")
+            if not vault_sufficient or len(results) < limit:
+                if "gap_unfilled" not in warnings:
+                    warnings.append("gap_unfilled")
             if persist_catalog and results:
                 _persist_catalog(output, results, excluded_queries)
             return results[:limit], warnings
-        # vault_first + explicit opt-in: external cascade may fill gaps.
+        if vault_sufficient and len(results) >= limit:
+            if persist_catalog:
+                _persist_catalog(output, results, excluded_queries)
+            return results[:limit], warnings
+        # vault_first + fallback permitted: fill gaps via external providers.
+        if vault_unavailable_code:
+            if "broll_vault_unavailable_fallback_external" not in warnings:
+                warnings.append("broll_vault_unavailable_fallback_external")
+        if "broll_vault_fallback_to_external" not in warnings:
+            warnings.append("broll_vault_fallback_to_external")
         legacy_source_mode = "online_only"
     if legacy_source_mode != "online_only":
         for _cand in _approved_candidates(
@@ -2254,9 +2266,22 @@ def search_broll(
                     continue
                 restored.append(restored_candidate)
             if cache_valid and restored:
+                if results:
+                    seen_ids = {item.candidate_id for item in results}
+                    for item in restored:
+                        if item.candidate_id in seen_ids:
+                            continue
+                        results.append(item)
+                        seen_ids.add(item.candidate_id)
+                        if len(results) >= limit:
+                            break
+                    merged = results[:limit]
+                    if persist_catalog:
+                        _persist_catalog(output, merged, excluded_queries)
+                    return merged, warnings
                 if persist_catalog:
-                    _persist_catalog(output, restored[:limit])
-                return restored[:limit], []
+                    _persist_catalog(output, restored[:limit], excluded_queries)
+                return restored[:limit], warnings
 
     def collect(
         effective_query: str,
@@ -2641,7 +2666,7 @@ def search_broll_batch(
     shared_cache_dir: str | Path | None = None,
     source_mode: VaultSourceMode = "vault_first",
     approved_dir: str | Path | None = None,
-    allow_external_fallback: bool = False,
+    allow_external_fallback: bool | None = None,
     min_score: float = 0.22,
     required_tags: Sequence[str] = (),
     prefer_tags: Sequence[str] = (),

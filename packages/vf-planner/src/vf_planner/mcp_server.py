@@ -11,7 +11,7 @@ from typing import Any
 
 from fastmcp import FastMCP
 
-from vf_core.env import configure_clean_cli
+from vf_core.env import configure_clean_cli, load_workspace_env
 
 from . import __version__
 from .context_builder import (
@@ -26,6 +26,7 @@ from .llm_client import LlmClientError, llm_env_configured
 from .planner import generate_edit_plan, validate_plan_payload
 
 configure_clean_cli()
+load_workspace_env()
 
 mcp = FastMCP("vf-planner", version=__version__)
 
@@ -41,6 +42,7 @@ def _error_payload(exc: BaseException) -> dict[str, Any]:
 
 
 def health_payload() -> dict[str, Any]:
+    load_workspace_env()
     return {
         "ok": True,
         "name": "vf-planner",
@@ -110,6 +112,7 @@ def planner_build_brief(
     worker_runner: Any = None,
 ) -> dict[str, Any]:
     """Build deterministic PlannerBrief from transcript + RecipeSpec + Vault."""
+    load_workspace_env()
     try:
         recipe_obj = _resolve_recipe(recipe, recipe_path)
         transcript_obj, job_obj = _resolve_transcript_and_job(
@@ -155,6 +158,7 @@ def planner_generate_edit_plan(
     worker_runner: Any = None,
 ) -> dict[str, Any]:
     """Generate (or repair) an EditPlan and return it as JSON."""
+    load_workspace_env()
     try:
         recipe_obj = None
         if recipe is not None or str(recipe_path).strip():
@@ -220,6 +224,7 @@ def planner_validate_edit_plan(
     worker_runner: Any = None,
 ) -> dict[str, Any]:
     """Validate a proposed EditPlan against RecipeSpec + closed Vault enum."""
+    load_workspace_env()
     try:
         plan_input = edit_plan if edit_plan is not None else edit_plan_path
         if plan_input is None or (
@@ -271,6 +276,7 @@ def run_self_check() -> dict[str, Any]:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    load_workspace_env()
     parser = argparse.ArgumentParser(prog="vf-planner-mcp")
     parser.add_argument(
         "--check",

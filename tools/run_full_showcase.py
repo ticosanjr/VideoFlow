@@ -23,6 +23,7 @@ import sys
 import tempfile
 import unicodedata
 import uuid
+import xml.etree.ElementTree as ET
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -581,8 +582,6 @@ def _run_engine(
         "decup_profile": "balanced",
         "aspect_preset": "landscape_16_9",
         "vault_data_dir": str(vault_data_dir),
-        "narrator_pip": True,
-        "narrator_pip_corner": "top_right",
         "use_cache": True,
     }
     decup_spec = StudioRunSpec(
@@ -634,12 +633,8 @@ def _run_engine(
         )
         plan_path = showcase_out / f"{engine}_edit_plan.json"
         _write_json_atomic(plan_path, plan.model_dump(mode="json"))
-    rest_kwargs = {
-        **base_kwargs,
-        "narrator_pip_end_sec": round(min(duration, 5.1), 6),
-    }
     rest_spec = StudioRunSpec(
-        **rest_kwargs,
+        **base_kwargs,
         stages=["plan", "broll", "mograph", "audio", "captions", "finalize"],
         planner_mode=planner_mode,
         edit_plan_path=str(plan_path) if plan_path is not None else "",
@@ -724,6 +719,27 @@ def _run_engine(
 def _resolve_relative(path_raw: str, base: Path) -> Path:
     path = Path(str(path_raw)).expanduser()
     return path if path.is_absolute() else base / path
+
+
+def _count_v3_pip_entries(xml_text: str) -> int:
+    """Count final Kdenlive entries carrying PiP crop+qtblend filters."""
+    if not str(xml_text or "").strip():
+        return 0
+    try:
+        root = ET.fromstring(xml_text)
+    except ET.ParseError:
+        return 0
+    count = 0
+    for entry in root.iter("entry"):
+        services = {
+            str(prop.text or "").strip()
+            for flt in entry.findall("filter")
+            for prop in flt.findall("property")
+            if prop.attrib.get("name") == "mlt_service"
+        }
+        if "avfilter.crop" in services and "qtblend" in services:
+            count += 1
+    return count
 
 
 def _audit_engine_effects(
@@ -843,11 +859,13 @@ def _audit_engine_effects(
         )
     )
     camera_meta = motion_meta.get("v1_camera_fx")
+    v3_pip_entries = _count_v3_pip_entries(xml_text)
     checks = {
         "camera_fx_v1": bool(isinstance(camera_meta, list) and camera_meta),
         "broll_video": bool(broll_videos),
         "broll_image_ken_burns": bool(broll_images),
         "narrator_pip_v3": bool(pip_assets),
+        "pip_v3_synthesized": v3_pip_entries >= 1,
         "multi_source_b_roll_source": (
             "b_roll_source" in input_roles
             and ((base is not None and base.multi_source) or base_has_pool)
@@ -873,6 +891,7 @@ def _audit_engine_effects(
             "broll_video": len(broll_videos),
             "broll_image": len(broll_images),
             "motion_alpha": len(has_alpha_motion),
+            "pip_v3_synthesized": v3_pip_entries,
             "audio_music": len(audio_music),
             "audio_sfx": len(audio_sfx),
             "audio_sfx_aligned": len(sfx_aligned),
@@ -1337,6 +1356,7 @@ def run_showcase(
                 "broll_video",
                 "broll_image_ken_burns",
                 "narrator_pip_v3",
+                "pip_v3_synthesized",
                 "multi_source_b_roll_source",
                 "mograph_webm_alpha",
                 "mograph_cards",

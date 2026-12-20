@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-from vf_core.env import configure_clean_cli
+from vf_core.env import configure_clean_cli, load_workspace_env
 
 configure_clean_cli()
 
@@ -42,6 +42,7 @@ def _read_items(raw: str) -> list[dict[str, Any]]:
 
 
 def main(argv: list[str] | None = None) -> int:
+    load_workspace_env()
     parser = argparse.ArgumentParser(prog="vf-audio")
     subparsers = parser.add_subparsers(dest="command", required=True)
 

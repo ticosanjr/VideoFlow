@@ -66,8 +66,15 @@ Sem `VF_LLM_BASE_URL`/`VF_LLM_MODEL`, `health` indica
 - `PlannerBrief` resume duração editada, receita, janelas de fala,
   enum do Vault (`tags_by_type`, `audio_ids`) e candidatos fechados
   por janela; o LLM só pode escolher IDs/tags presentes no brief.
+- A shortlist de cada janela combina consultas `media_type="video"` e
+  `media_type="image"`, mescladas por score e limitadas por janela; cada
+  `PlannerCandidate` carrega `media_type`. O brief inclui
+  `broll_external_fallback_available` (bool derivado da receita).
 - O `EditPlan` é validado com `vf_core.edit_plan.validate_edit_plan`;
   em violação, o planner envia uma mensagem de reparo determinística
   com as violações e tenta novamente até `max_retries` (default 1).
+  `BrollIntent(source="vault_tags")` pode usar apenas `query` com
+  `required_tags=[]`; query e tags vazias juntas retornam
+  `empty_broll_query_and_tags`.
 - Persistência em JSON atômico; nenhuma exceção de validação é
   silenciada (modo fail-closed).

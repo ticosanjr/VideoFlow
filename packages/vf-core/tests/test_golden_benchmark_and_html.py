@@ -428,6 +428,32 @@ def test_failed_engine_still_renders_html_with_error_code(tmp_path: Path) -> Non
     assert "worker crashed" not in content or "decup_worker_failed" in content
 
 
+def test_build_comparison_preserves_execution_notes_banner(tmp_path: Path) -> None:
+    engines = _winner_engines()
+    engines["vf_cut"]["execution_mode"] = "native"
+    engines["vf_decup"]["execution_mode"] = (
+        "seeded_fallback_aligner_unavailable"
+    )
+    report = build_decup_comparison(
+        engines=engines,
+        golden=_golden(),
+        profile="balanced",
+        video_name="video.mp4",
+    )
+    assert report.execution_notes == {
+        "vf_cut": "native",
+        "vf_decup": "seeded_fallback_aligner_unavailable",
+    }
+    html_path = render_decup_comparison_html(
+        report,
+        tmp_path / "execution_notes.html",
+    )
+    content = html_path.read_text(encoding="utf-8")
+    assert "execution-notes warning" in content
+    assert "Aviso de execução" in content
+    assert "seeded_fallback_aligner_unavailable" in content
+
+
 def test_golden_from_json_and_models_are_strict(tmp_path: Path) -> None:
     golden_path = tmp_path / "golden_reference.json"
     payload = _golden().model_dump(mode="json")

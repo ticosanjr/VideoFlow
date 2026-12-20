@@ -88,7 +88,8 @@ class StudioRunSpec(BaseModel):
     auto_approve_clean: bool = False
     use_cache: bool = True
     vault_data_dir: str = ""
-    allow_external_fallback: bool = False
+    allow_external_fallback: bool = True
+    audio_allow_external_fallback: bool = False
 
     # Stage tuning (all optional; sensible channel-profile defaults apply).
     max_broll_slots: int = Field(default=0, ge=0)
