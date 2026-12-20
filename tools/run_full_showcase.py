@@ -1247,11 +1247,11 @@ def _write_dashboard(
     )
     content = (
         "<!doctype html>\n<html lang=\"pt-BR\"><head><meta charset=\"utf-8\">"
-        "<title>VideoFlow 0.4.0 — Showcase Dual</title>"
+        "<title>VideoFlow 1.0.1 — Showcase Dual</title>"
         "<style>body{font-family:system-ui,sans-serif;margin:24px;"
         "background:#0f172a;color:#f8fafc;}a{color:#38bdf8;}"
         "ul{line-height:1.9;}</style></head><body>"
-        "<h1>VideoFlow 0.4.0 — Showcase Dual</h1>"
+        "<h1>VideoFlow 1.0.1 — Showcase Dual</h1>"
         f"<p>Status: <strong>{'PASS' if report.get('ok') else 'FAIL'}</strong>"
         f" · melt_executed: {_escape(report.get('melt_executed'))}"
         f" · missing_effects: {_escape(report.get('missing_effects'))}</p>"

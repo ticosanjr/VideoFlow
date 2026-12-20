@@ -1,4 +1,4 @@
-# VideoFlow 0.4.0
+# VideoFlow 1.0.1
 
 Monorepo modular para edição editorial automatizada com Kdenlive-first
 (`2b`, sem MP4 intermediário por padrão): decupagem por dois motores
@@ -9,7 +9,7 @@ ducking/SFX, legendas nativas `.ass`, Shorts `9:16` e orquestração em CLI JSON
 
 ## Instalação rápida (Windows)
 
-1. Extraia o ZIP de release (`releases/videoflow-studio-v0.4.0-windows.zip`).
+1. Extraia o ZIP de release (`releases/videoflow-studio-v1.0.1-windows.zip`).
 2. Execute `instalar_videoflow.bat` (duplo clique) na raiz extraída:
    - instala/valida `uv`;
    - encerra MCPs antigos e libera a porta `64011`;
@@ -278,13 +278,13 @@ releases existentes nunca são reutilizados; cada release sobe a versão. Em
 falha de validação, `git`, `repomix` ou `gh`, o comando retorna exit code `1`
 fail-closed.
 
-Os arquivos gerados usam a versão de `pyproject.toml` (`0.4.0`):
+Os arquivos gerados usam a versão de `pyproject.toml` (`1.0.1`):
 
-- `releases/repomix-videoflow-v0.4.0.md` (consolidado);
-- `releases/repomix-videoflow-v0.4.0-src.md` (src/docs/contratos);
-- `releases/repomix-videoflow-v0.4.0-src-core-decup.md` (inclui `vf-planner`);
-- `releases/repomix-videoflow-v0.4.0-src-media-vault.md`;
-- `releases/videoflow-studio-v0.4.0-windows.zip`;
+- `releases/repomix-videoflow-v1.0.1.md` (consolidado);
+- `releases/repomix-videoflow-v1.0.1-src.md` (src/docs/contratos);
+- `releases/repomix-videoflow-v1.0.1-src-core-decup.md` (inclui `vf-planner`);
+- `releases/repomix-videoflow-v1.0.1-src-media-vault.md`;
+- `releases/videoflow-studio-v1.0.1-windows.zip`;
 - `releases/SHA256SUMS.txt`.
 
 `Legado/`, `.venv/`, `.git/`, caches, `.env` real, `TesteRapido/`, artefatos de
