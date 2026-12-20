@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -132,7 +133,8 @@ def _write_fake_workspace(tmp_path: Path, version: str = "9.9.9") -> Path:
 
 def test_repomix_configs_are_valid_versioned_and_exclude_legado() -> None:
     version = pack_repomix.read_version(ROOT)
-    assert version == "0.4.0"
+    assert re.fullmatch(r"\d+\.\d+\.\d+", version)
+    assert version == build_release.read_version(ROOT)
     configs = sorted(ROOT.glob("repomix*.config.json"))
     assert {path.name for path in configs} == set(pack_repomix.CONFIG_OUTPUTS)
     for config_path in configs:
@@ -498,7 +500,7 @@ def test_build_release_verify_fails_closed_on_leaks_and_validation(
 
 def test_release_version_matches_pyproject_and_bats_keep_crlf() -> None:
     version = build_release.read_version(ROOT)
-    assert version == "0.4.0"
+    assert re.fullmatch(r"\d+\.\d+\.\d+", version)
     registry = json.loads(
         (ROOT / "mcp_registry.json").read_text(encoding="utf-8")
     )
@@ -509,7 +511,7 @@ def test_release_version_matches_pyproject_and_bats_keep_crlf() -> None:
     assert ":mode_release" in launcher
     assert ":mode_repomix" in launcher
     assert "vf-planner-mcp.exe" in launcher
-    assert "0.4.0" in launcher
+    assert version in launcher
     assert "0.3.0" not in launcher
     assert "run_full_showcase.py" in launcher
     assert "decup_comparison.html" in launcher
@@ -524,7 +526,7 @@ def test_release_version_matches_pyproject_and_bats_keep_crlf() -> None:
         assert (ROOT / name).is_file()
     for config_path in sorted(ROOT.glob("repomix*.config.json")):
         payload = json.loads(config_path.read_text(encoding="utf-8"))
-        assert "v0.4.0" in payload["output"]["filePath"]
+        assert f"v{version}" in payload["output"]["filePath"]
 
 
 def test_release_blocks_missing_vf_planner(tmp_path: Path) -> None:
@@ -675,6 +677,85 @@ def test_release_blocks_version_divergence_between_workspace_manifests(
         match="workspace_version_mismatch: videoflow.bat=",
     ):
         build_release.build_bundle(bat_root, run_validation=False, verify=False)
+
+
+def test_bump_workspace_version_updates_manifests_docs_bats_and_configs(
+    tmp_path: Path,
+) -> None:
+    root = _write_fake_workspace(tmp_path, "9.9.9")
+    (root / "ARCHITECTURE.md").write_text(
+        "# Arquitetura — VideoFlow 9.9.9\nrelease v9.9.9\n",
+        encoding="utf-8",
+    )
+    (root / "AGENTS.md").write_text(
+        "Opera o VideoFlow 9.9.9.\n",
+        encoding="utf-8",
+    )
+    (root / "README.md").write_text(
+        "# VideoFlow 9.9.9\nZIP videoflow-studio-v9.9.9-windows.zip\n",
+        encoding="utf-8",
+    )
+    (root / "docs" / "DECUP_ENGINES.md").write_text(
+        "VideoFlow 9.9.9 motores\n",
+        encoding="utf-8",
+    )
+    (root / "tools" / "vf_studio_setup.py").write_text(
+        '"""Unified VideoFlow 9.9.9 setup."""\n',
+        encoding="utf-8",
+    )
+    (root / "tools" / "run_full_showcase.py").write_text(
+        'TITLE = "VideoFlow 9.9.9 — Showcase Dual"\n',
+        encoding="utf-8",
+    )
+    (root / "uv.lock").write_text(
+        '[[package]]\nname = "videoflow-studio"\nversion = "9.9.9"\n',
+        encoding="utf-8",
+    )
+    launcher = root / "videoflow.bat"
+    launcher.write_bytes(
+        b"@echo off\r\necho ==== VideoFlow 9.9.9 - launcher ====\r\n"
+    )
+    for config_path in root.glob("repomix*.config.json"):
+        text = config_path.read_text(encoding="utf-8")
+        config_path.write_text(text.replace("0.0.1", "9.9.9"), encoding="utf-8")
+
+    assert build_release.next_version("1.2.3", "patch") == "1.2.4"
+    assert build_release.next_version("1.2.3", "minor") == "1.3.0"
+    assert build_release.next_version("1.2.3", "major") == "2.0.0"
+    with pytest.raises(build_release.ReleaseError, match="invalid_version"):
+        build_release.next_version("1.2", "patch")
+
+    result = build_release.bump_workspace_version(root, "patch")
+    assert result["ok"] is True
+    assert result["old_version"] == "9.9.9"
+    assert result["new_version"] == "9.9.10"
+    assert result["changed"]
+    assert build_release.read_version(root) == "9.9.10"
+    registry = json.loads(
+        (root / "mcp_registry.json").read_text(encoding="utf-8")
+    )
+    assert registry["workspace_version"] == "9.9.10"
+    raw_launcher = launcher.read_bytes()
+    assert b"VideoFlow 9.9.10" in raw_launcher
+    assert b"\r\n" in raw_launcher
+    assert b"\n" not in raw_launcher.replace(b"\r\n", b"")
+    for relative in (
+        "README.md",
+        "ARCHITECTURE.md",
+        "AGENTS.md",
+        "docs/DECUP_ENGINES.md",
+        "tools/vf_studio_setup.py",
+        "tools/run_full_showcase.py",
+        "uv.lock",
+    ):
+        content = (root / relative).read_text(encoding="utf-8")
+        assert "9.9.10" in content, relative
+        assert "9.9.9" not in content, relative
+    for config_path in root.glob("repomix*.config.json"):
+        payload = json.loads(config_path.read_text(encoding="utf-8"))
+        assert "v9.9.10" in payload["output"]["filePath"]
+    with pytest.raises(build_release.ReleaseError, match="version_not_bumped"):
+        build_release.bump_workspace_version(root, "patch", version="9.9.10")
 
 
 def test_verify_checksums_detects_tampering(tmp_path: Path) -> None:

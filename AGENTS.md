@@ -134,9 +134,22 @@ uv run --project packages/vf-core pytest tests/ -q
 
 Para atualizar os pacotes de contexto:
 `videoflow.bat repomix` (gera os 4 arquivos em `releases/`, sem `Legado/`).
-Para empacotar e publicar: `videoflow.bat release --verify-zip` (ZIP Windows +
-`SHA256SUMS.txt` locais e GitHub Release `v<versão>` com ZIP/Repomixes/checksums
-via `gh`, marcado como Latest; `--no-publish-github` desliga a publicação).
-Garanta que os `.bat` preservem CRLF e que `Legado/` e `.env` reais nunca
-entrem no ZIP. A cada release, faça também o commit, a tag `v<versão>` e o push
-para o `origin` antes de publicar.
+Para publicar um **release completo** quando o usuário pedir release:
+
+```bash
+uv run --project packages/vf-core python scripts/build_release.py --verify-zip
+# ou: videoflow.bat release --verify-zip
+# opcional: --bump minor|major (default: patch)
+```
+
+O fluxo é obrigatório e automático: incrementa a versão (patch por padrão),
+sincroniza `pyproject.toml`, `mcp_registry.json`, `.bat`, docs, tools e configs
+`repomix`, executa os 4 Repomix, valida lint/testes, gera ZIP + `SHA256SUMS.txt`,
+faz commit, cria tag anotada `v<versão>`, envia branch e tag para `origin` e
+publica um **novo** GitHub Release `v<versão>` (ZIP + 4 Repomixes +
+`SHA256SUMS.txt`, marcado como Latest). **Nunca reutilize tag/release
+existente**: cada release deve ter versão/tag maior que a anterior. Ao final,
+confirme com `gh release view v<versão>` e `git ls-remote --tags origin` que o
+release novo aparece. Garanta que os `.bat` preservem CRLF e que `Legado/` e
+`.env` reais nunca entrem no ZIP. Para build local sem publicar/push, use
+`--no-publish-github --no-git-push --bump none`.

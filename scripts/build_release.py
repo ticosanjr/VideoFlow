@@ -107,6 +107,16 @@ def _write_text_atomic(path: Path, content: str) -> None:
         temporary.unlink(missing_ok=True)
 
 
+def _write_bytes_atomic(path: Path, content: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        temporary.write_bytes(content)
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
 def read_version(root: Path = ROOT) -> str:
     pyproject = Path(root) / "pyproject.toml"
     try:
@@ -119,6 +129,279 @@ def read_version(root: Path = ROOT) -> str:
     if not version:
         raise ReleaseError("project_version_missing")
     return version
+
+
+def parse_version(version: str) -> tuple[int, int, int]:
+    match = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)", str(version).strip())
+    if match is None:
+        raise ReleaseError(f"invalid_version: {version}")
+    return (int(match.group(1)), int(match.group(2)), int(match.group(3)))
+
+
+def format_version(parts: tuple[int, int, int]) -> str:
+    return f"{parts[0]}.{parts[1]}.{parts[2]}"
+
+
+def next_version(version: str, bump: str = "patch") -> str:
+    major, minor, patch = parse_version(version)
+    if bump == "major":
+        return f"{major + 1}.0.0"
+    if bump == "minor":
+        return f"{major}.{minor + 1}.0"
+    if bump == "patch":
+        return f"{major}.{minor}.{patch + 1}"
+    raise ReleaseError(f"invalid_bump: {bump}")
+
+
+def _local_version_tags(root: Path) -> list[tuple[int, int, int]]:
+    try:
+        completed = subprocess.run(
+            ["git", "tag", "--list", "v*"],
+            cwd=str(Path(root)),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+    except OSError:
+        return []
+    if completed.returncode != 0:
+        return []
+    versions: list[tuple[int, int, int]] = []
+    for raw in completed.stdout.splitlines():
+        name = raw.strip()
+        if not name.startswith("v"):
+            continue
+        try:
+            versions.append(parse_version(name[1:]))
+        except ReleaseError:
+            continue
+    return versions
+
+
+def next_release_version(root: Path, bump: str = "patch") -> str:
+    current = read_version(root)
+    candidate = next_version(current, bump)
+    existing = _local_version_tags(root)
+    if existing:
+        highest = max(existing)
+        current_tuple = parse_version(current)
+        candidate_tuple = parse_version(candidate)
+        if bump == "patch" and candidate_tuple <= highest:
+            candidate = next_version(format_version(max(current_tuple, highest)), "patch")
+            candidate_tuple = parse_version(candidate)
+        while candidate_tuple in set(existing):
+            candidate = next_version(candidate, "patch")
+            candidate_tuple = parse_version(candidate)
+    return candidate
+
+
+def bump_workspace_version(
+    root: Path = ROOT,
+    bump: str = "patch",
+    *,
+    version: str | None = None,
+) -> dict[str, Any]:
+    """Incrementa a versão e sincroniza manifests, configs, docs e .bat."""
+    base = Path(root).expanduser().resolve()
+    old = read_version(base)
+    new = str(version).strip() if version is not None else next_release_version(base, bump)
+    parse_version(new)
+    if new == old:
+        raise ReleaseError(f"version_not_bumped: {old}")
+    changed: list[str] = []
+
+    pyproject = base / "pyproject.toml"
+    pyproject_text = pyproject.read_text(encoding="utf-8")
+    pyproject_new, count = re.subn(
+        r'(?m)^version\s*=\s*"' + re.escape(old) + r'"',
+        f'version = "{new}"',
+        pyproject_text,
+        count=1,
+    )
+    if count != 1:
+        raise ReleaseError("pyproject_version_update_failed")
+    _write_text_atomic(pyproject, pyproject_new)
+    changed.append("pyproject.toml")
+
+    registry_path = base / "mcp_registry.json"
+    try:
+        registry = json.loads(registry_path.read_text(encoding="utf-8-sig"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ReleaseError(f"registry_invalid: {exc}") from exc
+    if not isinstance(registry, dict):
+        raise ReleaseError("registry_invalid_root")
+    registry["workspace_version"] = new
+    _write_text_atomic(
+        registry_path,
+        json.dumps(registry, ensure_ascii=False, indent=2) + "\n",
+    )
+    changed.append("mcp_registry.json")
+
+    for relative in (
+        "README.md",
+        "ARCHITECTURE.md",
+        "AGENTS.md",
+        "docs/DECUP_ENGINES.md",
+        "tools/vf_studio_setup.py",
+        "tools/run_full_showcase.py",
+    ):
+        path = base / relative
+        if not path.is_file():
+            continue
+        content = path.read_text(encoding="utf-8")
+        if old not in content:
+            continue
+        _write_text_atomic(path, content.replace(old, new))
+        changed.append(relative)
+
+    for bat_path in sorted(base.glob("*.bat")):
+        content = bat_path.read_text(encoding="utf-8")
+        if old not in content:
+            continue
+        replaced = content.replace(old, new)
+        normalized = (
+            replaced.replace("\r\n", "\n")
+            .replace("\r", "\n")
+            .replace("\n", "\r\n")
+            .encode("utf-8")
+        )
+        _write_bytes_atomic(bat_path, normalized)
+        changed.append(bat_path.name)
+
+    for config_path in sorted(base.glob("repomix*.config.json")):
+        content = config_path.read_text(encoding="utf-8")
+        if old not in content:
+            continue
+        try:
+            json.loads(content)
+        except json.JSONDecodeError as exc:
+            raise ReleaseError(f"config_invalid_json: {config_path.name}: {exc}") from exc
+        _write_text_atomic(config_path, content.replace(old, new))
+        changed.append(config_path.name)
+
+    lock_path = base / "uv.lock"
+    if lock_path.is_file():
+        lock_text = lock_path.read_text(encoding="utf-8")
+        lock_pattern = re.compile(
+            r'(?m)(name = "videoflow-studio"\r?\nversion = ")'
+            + re.escape(old)
+            + r'"'
+        )
+        lock_new, lock_count = lock_pattern.subn(
+            lambda match: f'{match.group(1)}{new}"',
+            lock_text,
+            count=1,
+        )
+        if lock_count:
+            _write_text_atomic(lock_path, lock_new)
+            changed.append("uv.lock")
+
+    return {
+        "ok": True,
+        "bump": bump,
+        "old_version": old,
+        "new_version": new,
+        "changed": changed,
+    }
+
+
+def _git_command(
+    root: Path,
+    args: Sequence[str],
+) -> subprocess.CompletedProcess[str]:
+    try:
+        return subprocess.run(
+            ["git", *[str(item) for item in args]],
+            cwd=str(Path(root)),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+    except OSError as exc:
+        raise ReleaseError(f"git_launch_failed: {exc}") from exc
+
+
+def commit_tag_and_push_release(root: Path, version: str) -> dict[str, Any]:
+    """Commita a versão, cria a tag anotada e envia branch/tag ao origin."""
+    base = Path(root).expanduser().resolve()
+    probe = _git_command(base, ["rev-parse", "--is-inside-work-tree"])
+    if probe.returncode != 0 or probe.stdout.strip() != "true":
+        raise ReleaseError("git_repo_not_found")
+    added = _git_command(base, ["add", "-A"])
+    if added.returncode != 0:
+        raise ReleaseError(f"git_add_failed: {added.stderr.strip()}")
+    cached = _git_command(base, ["diff", "--cached", "--quiet"])
+    committed = False
+    if cached.returncode == 1:
+        commit = _git_command(
+            base,
+            ["commit", "-m", f"chore(release): publica v{version}"],
+        )
+        if commit.returncode != 0:
+            detail = (commit.stderr or commit.stdout or "").strip()
+            raise ReleaseError(f"git_commit_failed: {detail[-1000:]}")
+        committed = True
+    elif cached.returncode != 0:
+        raise ReleaseError(f"git_status_failed: {cached.stderr.strip()}")
+    tag = f"v{version}"
+    existing_tag = _git_command(base, ["rev-parse", "-q", "--verify", f"refs/tags/{tag}"])
+    if existing_tag.returncode == 0:
+        raise ReleaseError(f"release_tag_already_exists: {tag}")
+    tag_result = _git_command(base, ["tag", "-a", tag, "-m", f"VideoFlow {version}"])
+    if tag_result.returncode != 0:
+        detail = (tag_result.stderr or tag_result.stdout or "").strip()
+        raise ReleaseError(f"git_tag_failed: {detail[-1000:]}")
+    branch_result = _git_command(base, ["rev-parse", "--abbrev-ref", "HEAD"])
+    branch = branch_result.stdout.strip()
+    if branch_result.returncode != 0 or not branch or branch == "HEAD":
+        raise ReleaseError("git_branch_missing")
+    for push_args in (["push", "origin", branch], ["push", "origin", tag]):
+        pushed = _git_command(base, push_args)
+        if pushed.returncode != 0:
+            detail = (pushed.stderr or pushed.stdout or "").strip()
+            raise ReleaseError(
+                f"git_push_failed: {' '.join(push_args)}: {detail[-1000:]}"
+            )
+    return {
+        "ok": True,
+        "branch": branch,
+        "tag": tag,
+        "committed": committed,
+        "pushed": [branch, tag],
+    }
+
+
+def _run_repomix(root: Path) -> dict[str, Any]:
+    base = Path(root).expanduser().resolve()
+    script = base / "scripts" / "pack_repomix.py"
+    if not script.is_file():
+        raise ReleaseError(f"repomix_script_missing: {script}")
+    try:
+        completed = subprocess.run(
+            [sys.executable, str(script), "--root", str(base)],
+            cwd=str(base),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+    except OSError as exc:
+        raise ReleaseError(f"repomix_launch_failed: {exc}") from exc
+    if completed.returncode != 0:
+        detail = (completed.stderr or completed.stdout or "").strip()
+        raise ReleaseError(f"repomix_failed: {detail[-1000:]}")
+    try:
+        payload = json.loads(completed.stdout or "{}")
+    except json.JSONDecodeError as exc:
+        raise ReleaseError(f"repomix_invalid_json: {exc}") from exc
+    if not isinstance(payload, dict) or payload.get("ok") is not True:
+        raise ReleaseError("repomix_failed: invalid payload")
+    return payload
 
 
 def _is_excluded(relative_path: Path) -> bool:
@@ -704,20 +987,56 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="publica/atualiza o GitHub Release com os artefatos (default: sim)",
     )
     parser.add_argument(
+        "--bump",
+        choices=("patch", "minor", "major", "none"),
+        default="patch",
+        help="incrementa a versão automaticamente antes do release (default: patch)",
+    )
+    parser.add_argument(
+        "--repomix",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="regenera os quatro arquivos Repomix antes do release (default: sim)",
+    )
+    parser.add_argument(
+        "--git-push",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="faz commit, tag e push antes de publicar (default: igual a --publish-github)",
+    )
+    parser.add_argument(
         "--github-repo",
         default="",
         help="repositório owner/name para o GitHub Release (default: origin)",
     )
     args = parser.parse_args(list(argv) if argv is not None else None)
     try:
+        base = Path(args.root).expanduser().resolve()
+        publish_github = bool(args.publish_github)
+        git_push = publish_github if args.git_push is None else bool(args.git_push)
+        version = read_version(base)
+        bump_report: dict[str, Any] | None = None
+        if args.bump != "none":
+            bump_report = bump_workspace_version(base, str(args.bump))
+            version = str(bump_report["new_version"])
+        repomix_report: dict[str, Any] | None = None
+        if args.repomix:
+            repomix_report = _run_repomix(base)
         report = build_bundle(
-            Path(args.root),
-            verify=bool(args.verify_zip),
+            base,
+            version=version,
+            verify=True,
         )
-        if args.publish_github:
+        if bump_report is not None:
+            report["version_bump"] = bump_report
+        if repomix_report is not None:
+            report["repomix"] = repomix_report
+        if git_push:
+            report["git"] = commit_tag_and_push_release(base, version)
+        if publish_github:
             releases_dir = Path(report["zip_path"]).parent
             report["github_release"] = publish_github_release(
-                version=str(report["version"]),
+                version=version,
                 releases_dir=releases_dir,
                 zip_path=Path(report["zip_path"]),
                 repo=str(args.github_repo or "").strip() or None,

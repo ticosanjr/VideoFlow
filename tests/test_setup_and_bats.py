@@ -6,6 +6,7 @@ import importlib.util
 import json
 import shutil
 import subprocess
+import tomllib
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -122,7 +123,13 @@ def _clean_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 def test_mcp_registry_v2_is_complete_and_paths_exist() -> None:
     registry = setup.load_registry(ROOT)
     assert registry["schema_version"] == 2
-    assert registry.get("workspace_version") == "0.4.0"
+    pyproject = tomllib.loads(
+        (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    )
+    assert (
+        registry.get("workspace_version")
+        == pyproject["project"]["version"]
+    )
     package_names = {item["name"] for item in registry["packages"]}
     assert package_names == EXPECTED_PACKAGES
     for package in registry["packages"]:

@@ -239,6 +239,11 @@ no comparativo.
   bloqueia `Legado/`, `.env`, caches, `TesteRapido/`, `releases/`,
   `packages/vf-vault/.../render/templates/` e `pipeline/export.py` (FCPXML),
   gera o ZIP Windows `videoflow-studio-v0.4.0-windows.zip` e
-  `SHA256SUMS.txt`, verifica o pacote com `--verify-zip` e publica/atualiza o
-  GitHub Release `v<versão>` via `gh` (ZIP + 4 Repomixes + `SHA256SUMS.txt`,
-  marcado como Latest; use `--no-publish-github` para modo offline).
+  `SHA256SUMS.txt`, verifica o pacote com `--verify-zip` e publica o GitHub
+  Release `v<versão>` via `gh` (ZIP + 4 Repomixes + `SHA256SUMS.txt`, marcado
+  como Latest). No fluxo padrão de release, o script incrementa a versão
+  automaticamente (`--bump patch` padrão; `minor`/`major` opcionais), atualiza
+  todas as referências versionadas, executa os 4 Repomix, faz commit, cria a
+  tag anotada `v<versão>` e envia branch/tag ao `origin` antes de criar um novo
+  GitHub Release (nunca reutiliza release/tag existente); use
+  `--no-publish-github --no-git-push --bump none` para build local offline.

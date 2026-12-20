@@ -256,19 +256,27 @@ uv run --project packages/vf-orchestrator pytest packages/vf-orchestrator/tests 
 # Gera os 4 repomixes versionados em releases/ (sem Legado/)
 uv run --project packages/vf-core python scripts/pack_repomix.py
 
-# Valida, empacota o ZIP Windows, verifica SHA-256 e publica o GitHub Release
+# Fluxo completo de release: incrementa a versão automaticamente (patch),
+# sincroniza versões/manifests/docs, gera os 4 Repomixes, valida, empacota o
+# ZIP Windows, verifica SHA-256, faz commit/tag/push e publica um GitHub
+# Release NOVO (Latest) com ZIP + 4 Repomixes + SHA256SUMS.txt
 uv run --project packages/vf-core python scripts/build_release.py --verify-zip
+# Opcional: --bump minor|major para subir versão menor/maior
 
-# Uso offline (sem publicar no GitHub):
+# Build local sem publicar nem fazer push (não incrementa versão):
 uv run --project packages/vf-core python scripts/build_release.py \
-  --verify-zip --no-publish-github
+  --verify-zip --no-publish-github --no-git-push --bump none
 ```
 
-Por padrão o `scripts/build_release.py` publica/atualiza automaticamente o
-GitHub Release da tag `v<versão>` via `gh`, anexando o ZIP, os 4 Repomixes e
-`SHA256SUMS.txt` (e marca como **Latest**). A tag precisa já existir no remoto
-(`git push origin v<versão>`); em falha de `gh`/autenticação o comando retorna
-exit code `1` fail-closed.
+Por padrão o `scripts/build_release.py` executa o release completo: incrementa
+a versão (`patch` padrão; `--bump minor|major` sob demanda), atualiza todas as
+referências de versão, roda `pack_repomix.py`, valida lint/testes, gera o ZIP
+Windows e `SHA256SUMS.txt`, faz commit, cria a tag anotada `v<versão>`, envia
+branch e tag para `origin` e cria um **novo** GitHub Release `v<versão>` via
+`gh` (ZIP + 4 Repomixes + `SHA256SUMS.txt`, marcado como **Latest**). Tags e
+releases existentes nunca são reutilizados; cada release sobe a versão. Em
+falha de validação, `git`, `repomix` ou `gh`, o comando retorna exit code `1`
+fail-closed.
 
 Os arquivos gerados usam a versão de `pyproject.toml` (`0.4.0`):
 
