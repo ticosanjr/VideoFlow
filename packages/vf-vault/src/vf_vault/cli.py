@@ -54,7 +54,7 @@ from vf_vault.logging_utils import (
     LogLevel,
     configure_log_store,
 )
-from vf_vault.media.ffmpeg import compose_video_over_wallpaper
+from vf_vault.media.ffmpeg import compose_video_over_wallpaper, probe_media
 from vf_vault.pipeline.export_plan import export_match_plan_json
 from vf_vault.pipeline.ingest import (
     BatchIngestReport,
@@ -2563,39 +2563,44 @@ def _cmd_record_use(args: argparse.Namespace) -> int:
         return 2
     if not asset_ids:
         _emit_worker_json(
-            _worker_error_payload(
-                "invalid_request",
-                "informe ao menos um asset_id",
-            )
+            {
+                "ok": True,
+                "recorded_ids": [],
+                "recorded": [],
+                "missing_ids": [],
+                "missing": [],
+            }
         )
-        return 2
+        return 0
     settings = _settings_from_args(args)
     repo = _build_repo(settings)
-    recorded: list[int] = []
-    missing: list[int] = []
+    recorded_ids: list[int] = []
+    missing_ids: list[int] = []
     for asset_id in asset_ids:
         try:
             repo.mark_used(int(asset_id))
         except AssetNotFoundError:
-            missing.append(int(asset_id))
+            missing_ids.append(int(asset_id))
             continue
-        recorded.append(int(asset_id))
+        recorded_ids.append(int(asset_id))
+    ok = bool(recorded_ids) or not missing_ids
     payload_out: dict[str, object] = {
-        "ok": not missing,
-        "recorded_ids": recorded,
-        "recorded": recorded,
-        "missing": missing,
+        "ok": ok,
+        "recorded_ids": recorded_ids,
+        "recorded": recorded_ids,
+        "missing_ids": missing_ids,
+        "missing": missing_ids,
     }
-    if missing:
+    if missing_ids and not recorded_ids:
         payload_out.update(
             {
                 "error_code": "asset_not_found",
                 "error": "assets não encontrados: "
-                + ", ".join(str(item) for item in missing),
+                + ", ".join(str(item) for item in missing_ids),
             }
         )
     _emit_worker_json(payload_out)
-    return 0 if not missing else 1
+    return 0 if ok else 1
 
 
 def _cmd_ingest_json(args: argparse.Namespace) -> int:
@@ -2665,6 +2670,373 @@ def _cmd_ingest_json(args: argparse.Namespace) -> int:
         }
     )
     return 0
+
+
+_IMPORT_VIDEO_EXTENSIONS = frozenset({".mp4", ".mkv", ".mov", ".webm"})
+_IMPORT_IMAGE_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".webp"})
+_IMPORT_AUDIO_EXTENSIONS = frozenset(
+    {".wav", ".mp3", ".ogg", ".flac", ".m4a"}
+)
+_IMPORT_CATEGORY_KINDS = {
+    "videos": "video",
+    "images": "image",
+    "sfx": "sfx",
+    "music": "music",
+}
+
+
+def _import_is_eligible_file(candidate: Path, root: Path | None = None) -> bool:
+    if not candidate.is_file():
+        return False
+    if root is not None:
+        try:
+            relative = candidate.relative_to(root)
+        except ValueError:
+            relative = Path(candidate.name)
+        parts = relative.parts
+    else:
+        parts = (candidate.name,)
+    if any(part.startswith(".") for part in parts):
+        return False
+    if candidate.name.casefold().endswith(".tmp"):
+        return False
+    try:
+        return candidate.stat().st_size > 0
+    except OSError:
+        return False
+
+
+def _import_iter_files(root: Path) -> list[Path]:
+    if root.is_file():
+        return [root] if _import_is_eligible_file(root) else []
+    if not root.is_dir():
+        raise FileNotFoundError(f"diretório não encontrado: {root}")
+    return [
+        candidate
+        for candidate in sorted(root.rglob("*"), key=lambda item: str(item))
+        if _import_is_eligible_file(candidate, root)
+    ]
+
+
+def _import_audio_kind(path: Path) -> str:
+    joined = "/".join(part.casefold() for part in path.parts)
+    if any(
+        token in joined
+        for token in ("music", "musica", "música", "bgm", "trilha")
+    ):
+        return "music"
+    return "sfx"
+
+
+def _import_kind_for_path(path: Path) -> str | None:
+    suffix = path.suffix.casefold()
+    if suffix in _IMPORT_VIDEO_EXTENSIONS:
+        return "video"
+    if suffix in _IMPORT_IMAGE_EXTENSIONS:
+        return "image"
+    if suffix in _IMPORT_AUDIO_EXTENSIONS:
+        return _import_audio_kind(path)
+    return None
+
+
+def _import_kind_allowed_for_extension(kind: str, path: Path) -> bool:
+    suffix = path.suffix.casefold()
+    if kind == "video":
+        return suffix in _IMPORT_VIDEO_EXTENSIONS
+    if kind == "image":
+        return suffix in _IMPORT_IMAGE_EXTENSIONS
+    if kind in {"sfx", "music"}:
+        return suffix in _IMPORT_AUDIO_EXTENSIONS
+    return False
+
+
+def _cmd_import_dir(args: argparse.Namespace) -> int:
+    raw_dirs = [
+        str(item).strip()
+        for item in (getattr(args, "directories", None) or [])
+        if str(item).strip()
+    ]
+    raw_tags = [
+        part.strip()
+        for value in (getattr(args, "tags", None) or [])
+        for part in str(value).split(",")
+        if part.strip()
+    ]
+    raw_labels = [
+        part.strip()
+        for value in (getattr(args, "labels", None) or [])
+        for part in str(value).split(",")
+        if part.strip()
+    ]
+    labels = list(dict.fromkeys(raw_labels))
+    from_approved = bool(getattr(args, "from_approved", False))
+    approved_root_arg = getattr(args, "approved_root", None)
+    category_sources: dict[str, list[object]] = {
+        kind: list(getattr(args, f"{category}_source", None) or [])
+        for category, kind in _IMPORT_CATEGORY_KINDS.items()
+    }
+    enabled_kinds: set[str] = set()
+    forced_sources: list[tuple[Path, str]] = []
+    for kind, values in category_sources.items():
+        for value in values:
+            if value is True:
+                enabled_kinds.add(kind)
+            elif str(value).strip():
+                forced_sources.append((Path(str(value)).expanduser(), kind))
+    non_empty_categories = [
+        kind for kind, values in category_sources.items() if values
+    ]
+    if (
+        not raw_dirs
+        and len(forced_sources) == 1
+        and len(non_empty_categories) > 1
+    ):
+        forced_kind = forced_sources[0][1]
+        other_kinds = [
+            kind for kind in non_empty_categories if kind != forced_kind
+        ]
+        if other_kinds and all(
+            True in category_sources[kind] for kind in other_kinds
+        ):
+            candidate_dir = forced_sources[0][0]
+            if candidate_dir.is_dir():
+                raw_dirs.append(str(candidate_dir))
+                enabled_kinds.update(non_empty_categories)
+                forced_sources.clear()
+    has_source_arg = bool(
+        raw_dirs
+        or from_approved
+        or approved_root_arg
+        or forced_sources
+    )
+    if not has_source_arg:
+        _emit_worker_json(
+            {
+                "ok": False,
+                "error_code": "no_import_source",
+            }
+        )
+        return 2
+    try:
+        tags = _validate_tags(raw_tags)
+    except ValueError as exc:
+        _emit_worker_json(
+            {
+                "ok": False,
+                "error_code": "invalid_tags",
+                "errors": [["tags", "ValueError", str(exc)]],
+            }
+        )
+        return 2
+    errors: list[list[str]] = []
+    tasks: list[tuple[Path, str]] = []
+    seen_tasks: set[tuple[str, str]] = set()
+
+    def _add_task(path: Path, kind: str) -> None:
+        resolved = str(path.expanduser().resolve())
+        key = (resolved, kind)
+        if key in seen_tasks:
+            return
+        seen_tasks.add(key)
+        tasks.append((Path(resolved), kind))
+
+    for source_path, kind in forced_sources:
+        try:
+            files = _import_iter_files(source_path)
+        except OSError as exc:
+            errors.append([str(source_path), type(exc).__name__, str(exc)])
+            continue
+        for candidate in files:
+            if _import_kind_allowed_for_extension(kind, candidate):
+                _add_task(candidate, kind)
+    allowed_kinds = enabled_kinds or {
+        "video",
+        "image",
+        "sfx",
+        "music",
+    }
+    for raw_dir in raw_dirs:
+        source_path = Path(raw_dir).expanduser()
+        try:
+            files = _import_iter_files(source_path)
+        except OSError as exc:
+            errors.append([str(source_path), type(exc).__name__, str(exc)])
+            continue
+        for candidate in files:
+            kind = _import_kind_for_path(candidate)
+            if kind is not None and kind in allowed_kinds:
+                _add_task(candidate, kind)
+    if from_approved or approved_root_arg:
+        approved_root = (
+            Path(str(approved_root_arg)).expanduser()
+            if approved_root_arg
+            else Path.home() / ".vf-studio" / "approved"
+        )
+        try:
+            approved_files = _import_iter_files(approved_root)
+        except OSError as exc:
+            errors.append(
+                [str(approved_root), type(exc).__name__, str(exc)]
+            )
+            approved_files = []
+        for candidate in approved_files:
+            suffix = candidate.suffix.casefold()
+            relative = candidate.relative_to(approved_root)
+            top = (
+                relative.parts[0].casefold()
+                if len(relative.parts) > 1
+                else ""
+            )
+            kind: str | None
+            if suffix in _IMPORT_VIDEO_EXTENSIONS:
+                kind = "video"
+            elif suffix in _IMPORT_IMAGE_EXTENSIONS:
+                kind = "image"
+            elif suffix in _IMPORT_AUDIO_EXTENSIONS:
+                if top == "music":
+                    kind = "music"
+                elif top == "sfx":
+                    kind = "sfx"
+                else:
+                    kind = _import_audio_kind(candidate)
+            else:
+                kind = None
+            if kind is not None and kind in allowed_kinds:
+                _add_task(candidate, kind)
+
+    settings = _settings_from_args(args)
+    repo = _build_repo(settings)
+    no_embed = bool(getattr(args, "no_embed", False))
+    auto_approve = bool(getattr(args, "auto_approve", False))
+    pipelines: dict[str, object] = {}
+    tmp_root = Path(
+        settings.tmp_dir or (Path(settings.data_dir) / "tmp")
+    )
+    tmp_root.mkdir(parents=True, exist_ok=True)
+
+    def _pipeline_for(kind: str) -> object:
+        key = "ingest" if kind in {"video", "image"} else kind
+        cached = pipelines.get(key)
+        if cached is not None:
+            return cached
+        if key == "ingest":
+            pipeline: object = _build_pipeline(
+                settings, repo, no_embed=no_embed
+            )
+        elif key == "sfx":
+            pipeline = _build_sfx_pipeline(
+                settings, repo, no_embed=no_embed
+            )
+        else:
+            pipeline = _build_music_pipeline(
+                settings, repo, no_embed=no_embed
+            )
+        pipelines[key] = pipeline
+        return pipeline
+
+    def _extract_record(kind: str, source: Path) -> AssetRecord:
+        if kind == "video":
+            probe_media(source)
+            pipeline = cast(Any, _pipeline_for("video"))
+            work_dir = Path(
+                tempfile.mkdtemp(
+                    prefix="vault-import-video-",
+                    dir=str(tmp_root),
+                )
+            )
+            try:
+                temp_file = work_dir / source.name
+                shutil.copy2(source, temp_file)
+                return cast(
+                    AssetRecord,
+                    pipeline._register_file(
+                        temp_file=temp_file,
+                        stem_hint=source.stem,
+                        source_url=None,
+                        source_type="video",
+                        title=source.stem,
+                        tags=[
+                            "tipo:footage",
+                            "uso:fullscreen",
+                            *tags,
+                        ],
+                        labels=labels,
+                    ),
+                )
+            finally:
+                shutil.rmtree(work_dir, ignore_errors=True)
+        if kind == "image":
+            pipeline = cast(Any, _pipeline_for("image"))
+            records = cast(
+                list[AssetRecord],
+                pipeline.ingest_image_file(
+                    source,
+                    title=source.stem,
+                    extra_tags=tags,
+                    labels=labels,
+                    auto_approve=auto_approve,
+                ),
+            )
+            if not records:
+                raise RuntimeError(
+                    f"ingestão de imagem não retornou asset: {source}"
+                )
+            return records[0]
+        if kind == "sfx":
+            pipeline = cast(Any, _pipeline_for("sfx"))
+            return cast(
+                AssetRecord,
+                pipeline.ingest_file(
+                    source,
+                    title=source.stem,
+                    extra_tags=tags,
+                    auto_approve=auto_approve,
+                    source_url=None,
+                ),
+            )
+        pipeline = cast(Any, _pipeline_for("music"))
+        return cast(
+            AssetRecord,
+            pipeline.ingest_file(
+                source,
+                title=source.stem,
+                extra_tags=tags,
+                auto_approve=auto_approve,
+                source_url=None,
+            ),
+        )
+
+    imported = 0
+    reused = 0
+    for source, kind in tasks:
+        try:
+            before_total = repo.get_stats().total_assets
+            record = _extract_record(kind, source)
+            if auto_approve and record.status != "approved":
+                record = repo.set_status(record.id, "approved")
+            if labels:
+                merged_labels = list(
+                    dict.fromkeys([*record.labels, *labels])
+                )
+                if merged_labels != list(record.labels):
+                    record = repo.set_asset_labels(
+                        record.id, merged_labels
+                    )
+            after_total = repo.get_stats().total_assets
+            if after_total > before_total:
+                imported += 1
+            else:
+                reused += 1
+        except Exception as exc:  # noqa: BLE001 - item isolado no lote
+            errors.append([str(source), type(exc).__name__, str(exc)])
+    payload_out: dict[str, object] = {
+        "ok": not errors,
+        "imported": imported,
+        "reused": reused,
+        "errors": errors,
+    }
+    _emit_worker_json(payload_out)
+    return 0 if not errors else 2
 
 
 # -- parser ------------------------------------------------------------------
@@ -3287,6 +3659,47 @@ def build_parser() -> argparse.ArgumentParser:
     p_ingest_json.add_argument("request_file", nargs="?")
     p_ingest_json.add_argument("--request-json", default=None)
     p_ingest_json.set_defaults(handler=_cmd_ingest_json)
+
+    p_import_dir = subparsers.add_parser(
+        "import-dir",
+        parents=[common],
+        help="importar em lote pastas de vídeos, imagens, SFX e músicas",
+    )
+    p_import_dir.add_argument(
+        "directories",
+        nargs="*",
+        help="pastas (ou arquivos) locais para varredura genérica",
+    )
+    for category in _IMPORT_CATEGORY_KINDS:
+        p_import_dir.add_argument(
+            f"--{category}",
+            dest=f"{category}_source",
+            action="append",
+            nargs="?",
+            const=True,
+            default=None,
+            metavar="DIR",
+            help=(
+                f"pasta/arquivo de {category} (opcional; sem valor usa "
+                "como filtro de categoria)"
+            ),
+        )
+    p_import_dir.add_argument(
+        "--approved-root",
+        default=None,
+        help="raiz de mídia aprovada (default: ~/.vf-studio/approved)",
+    )
+    p_import_dir.add_argument(
+        "--from-approved",
+        action="store_true",
+        help="importar também a raiz de mídia aprovada",
+    )
+    p_import_dir.add_argument("--tags", action="append", default=[])
+    p_import_dir.add_argument("--labels", action="append", default=[])
+    p_import_dir.add_argument("--auto-approve", action="store_true")
+    p_import_dir.add_argument("--no-embed", action="store_true")
+    p_import_dir.add_argument("--json", action="store_true")
+    p_import_dir.set_defaults(handler=_cmd_import_dir)
 
     p_serve = subparsers.add_parser("serve", parents=[common], help="API + UI local")
     p_serve.add_argument("--host", default=None)

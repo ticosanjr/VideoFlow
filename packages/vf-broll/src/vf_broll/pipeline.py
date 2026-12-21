@@ -5,9 +5,10 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import tempfile
 import threading
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import UTC, datetime
 from pathlib import Path
@@ -15,6 +16,7 @@ from typing import Any, Literal
 from uuid import uuid4
 
 from PIL import Image, ImageEnhance, ImageFilter, ImageOps, UnidentifiedImageError
+from vf_core import cli_bridge as _cli_bridge
 from vf_core.contracts import (
     AspectPreset,
     AssetEntry,
@@ -179,15 +181,145 @@ def _sha256_file(path: Path) -> str:
         return ""
 
 
+_VAULT_RECORD_PROVIDERS = frozenset({"vf_vault", "vault"})
+
+
 def _vault_id_from_placement(placement: BrollPlacement) -> int:
-    if int(placement.vault_asset_id) > 0:
-        return int(placement.vault_asset_id)
-    candidate_id = str(placement.candidate_id or "")
-    if candidate_id.startswith("vault-"):
-        suffix = candidate_id[len("vault-") :]
-        if suffix.isdigit():
-            return int(suffix)
-    return 0
+    provider = str(placement.provider or "").strip().casefold()
+    if provider not in _VAULT_RECORD_PROVIDERS:
+        return 0
+    try:
+        vault_asset_id = int(placement.vault_asset_id)
+    except (TypeError, ValueError):
+        return 0
+    return vault_asset_id if vault_asset_id > 0 else 0
+
+
+_EXTERNAL_INGEST_PROVIDERS = frozenset(
+    {"pexels", "pixabay", "unsplash", "coverr"}
+)
+
+
+def _vault_ingest_command(
+    project_dir: Path,
+    args: Sequence[str],
+    *,
+    use_runner: bool,
+) -> list[str]:
+    if use_runner:
+        return [
+            "uv",
+            "run",
+            "--project",
+            str(project_dir),
+            "vf-vault",
+            *args,
+        ]
+    return _cli_bridge.build_worker_command(
+        project_dir,
+        "vf-vault",
+        "vf_vault.cli",
+        list(args),
+    )
+
+
+def _invoke_vault_ingest(
+    runner: object,
+    command: list[str],
+    *,
+    cwd: Path,
+) -> dict[str, Any]:
+    if not callable(runner):
+        raise ValueError("invalid_vault_runner")
+    try:
+        payload = runner(command, cwd=cwd, timeout_sec=60.0)
+    except TypeError:
+        payload = runner(command)
+    if not isinstance(payload, Mapping):
+        raise ValueError("invalid_vault_ingest_payload")
+    return dict(payload)
+
+
+def _ingest_external_placements_to_vault(
+    resolved: Sequence[tuple[BrollPlacement, Path]],
+    *,
+    vault_data_dir: str | Path | None,
+    vault_runner: object | None,
+    warnings_out: list[str],
+) -> None:
+    """Best-effort send validated external API files to the Vault inbox."""
+    project_dir = vault_adapter.vault_project_dir()
+    workspace_root = project_dir.parent.parent
+    data_dir = vault_adapter.resolve_vault_data_dir(vault_data_dir)
+    seen_paths: set[str] = set()
+    for placement, local_path in resolved:
+        provider = str(placement.provider or "").strip().casefold()
+        if provider not in _EXTERNAL_INGEST_PROVIDERS:
+            continue
+        resolved_local = str(local_path.expanduser().resolve())
+        if resolved_local in seen_paths:
+            continue
+        seen_paths.add(resolved_local)
+        request_payload: dict[str, Any] = {
+            "file_path": resolved_local,
+            "media_type": (
+                placement.kind
+                if placement.kind in {"video", "image"}
+                else "video"
+            ),
+            "source_type": provider,
+            "status": "inbox",
+            "title": str(placement.title or local_path.stem),
+            "description": str(placement.query or ""),
+            "creator": str(placement.creator or ""),
+            "license": str(placement.license or ""),
+            "license_version": str(placement.license_version or ""),
+            "source_url": str(placement.source_url or ""),
+            "tags": [str(tag) for tag in placement.tags],
+        }
+        request_path = (
+            Path(tempfile.gettempdir())
+            / f"vf_broll_vault_ingest_{uuid4().hex}.json"
+        )
+        label = str(placement.candidate_id or local_path.name)
+        try:
+            write_json_atomic(request_path, request_payload)
+            args = [
+                "ingest-json",
+                "--data-dir",
+                str(data_dir),
+                "--request-json",
+                str(request_path),
+            ]
+            command = _vault_ingest_command(
+                project_dir,
+                args,
+                use_runner=vault_runner is not None,
+            )
+            if vault_runner is not None:
+                payload = _invoke_vault_ingest(
+                    vault_runner,
+                    command,
+                    cwd=workspace_root,
+                )
+            else:
+                payload = _cli_bridge.run_worker_json(
+                    command,
+                    cwd=workspace_root,
+                    timeout_sec=60.0,
+                )
+            if payload.get("ok") is False:
+                code = str(payload.get("error_code") or "vault_ingest_failed")
+                warnings_out.append(
+                    f"vault_ingest_external_failed:{label}:{code}"
+                )
+        except Exception as exc:  # noqa: BLE001 - best-effort ingest warning
+            code = str(getattr(exc, "code", "") or type(exc).__name__)
+            warnings_out.append(
+                f"vault_ingest_external_failed:{label}:{code}"
+            )
+        finally:
+            request_path.unlink(missing_ok=True)
 
 
 def _prepare_cover_image(
@@ -1537,6 +1669,7 @@ def apply_broll_project(
     vault_data_dir: str | Path | None = None,
     vault_runner: object | None = None,
     record_vault_use: bool = True,
+    ingest_external_to_vault: bool = False,
 ) -> BrollApplyResult:
     """Compile B-roll placements into a cumulative Kdenlive project."""
     _apply_started = time.perf_counter()
@@ -1621,10 +1754,16 @@ def apply_broll_project(
         if not allow_ai_generated:
             from .providers import is_ai_generated_candidate
 
+            _provider_mode = str(placement.provider or "").strip().casefold()
+            _probe_provider = (
+                "vf_vault"
+                if _provider_mode in {"vf_vault", "vault"}
+                else placement.provider
+            )
             _probe = BrollCandidate(
                 candidate_id=placement.candidate_id or placement.asset_id,
                 kind=placement.kind,
-                provider=placement.provider,  # type: ignore[arg-type]
+                provider=_probe_provider,  # type: ignore[arg-type]
                 title=placement.title,
                 creator=placement.creator,
                 license=placement.license,
@@ -1933,14 +2072,28 @@ def apply_broll_project(
                 vault_asset_ids.append(vault_id)
     if record_vault_use and vault_asset_ids:
         try:
+            resolved_vault_data_dir = vault_adapter.resolve_vault_data_dir(
+                vault_data_dir,
+            )
             vault_adapter.record_use(
                 vault_asset_ids,
                 media_types=vault_media_types,
-                data_dir=vault_data_dir,
+                data_dir=resolved_vault_data_dir,
                 runner=vault_runner,  # type: ignore[arg-type]
             )
         except vault_adapter.VaultAdapterError as exc:
             warnings.append(f"vault_record_use_failed: {exc.code}")
+    if ingest_external_to_vault:
+        try:
+            _ingest_external_placements_to_vault(
+                resolved,
+                vault_data_dir=vault_data_dir,
+                vault_runner=vault_runner,
+                warnings_out=warnings,
+            )
+        except Exception as exc:  # noqa: BLE001 - best-effort ingest warning
+            code = str(getattr(exc, "code", "") or type(exc).__name__)
+            warnings.append(f"vault_ingest_external_failed:{code}")
     try:
         record_stage_metric(
             output,

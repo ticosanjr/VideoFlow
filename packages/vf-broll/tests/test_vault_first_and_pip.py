@@ -59,8 +59,10 @@ class FakeVaultRunner:
         self.results = results or []
         self.catalog = catalog
         self.calls: list[tuple[str, dict[str, Any] | None]] = []
+        self.commands: list[list[str]] = []
 
     def __call__(self, command: list[str], **kwargs: Any) -> dict[str, Any]:
+        self.commands.append(list(command))
         subcommand = command[command.index("vf-vault") + 1]
         request: dict[str, Any] | None = None
         if "--request-json" in command:
@@ -582,3 +584,95 @@ def test_apply_broll_real_vault_record_use_has_no_failed_warning(
             (asset_id,),
         ).fetchone()
     assert row is not None and int(row[0]) == 1
+
+
+def test_apply_broll_skips_local_and_zero_vault_ids_for_record_use(
+    tmp_path: Path,
+) -> None:
+    job_path = _broll_job(tmp_path)
+    local_image = _png(tmp_path / "local_candidate.png", 1280, 720)
+    zero_image = _png(tmp_path / "vault_zero.png", 1280, 720)
+    runner = FakeVaultRunner()
+    placements = [
+        BrollPlacement(
+            asset_id="local_candidate",
+            local_path=str(local_image),
+            kind="image",
+            start_sec=0.5,
+            end_sec=1.7,
+            provider="local",
+            candidate_id="42",
+        ),
+        BrollPlacement(
+            asset_id="local_with_positive_id",
+            local_path=str(local_image),
+            kind="image",
+            start_sec=1.9,
+            end_sec=3.0,
+            provider="local",
+            candidate_id="vault-88",
+            vault_asset_id=88,
+        ),
+        BrollPlacement(
+            asset_id="vf_vault_zero_id",
+            local_path=str(zero_image),
+            kind="image",
+            start_sec=3.2,
+            end_sec=3.9,
+            provider="vf_vault",
+            candidate_id="vault-77",
+            vault_asset_id=0,
+        ),
+    ]
+
+    result = apply_broll_project(
+        output_dir=tmp_path / "skip_record",
+        placements=placements,
+        job_state_path=job_path,
+        vault_runner=runner,
+    )
+
+    assert result.placement_count >= 3
+    assert runner.calls == []
+    assert not any(
+        warning.startswith("vault_record_use_failed")
+        for warning in result.warnings
+    )
+
+
+def test_apply_broll_records_vault_alias_with_env_data_dir(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    job_path = _broll_job(tmp_path)
+    image = _png(tmp_path / "vault_alias.png", 1280, 720)
+    data_dir = (tmp_path / "env-vault-data").resolve()
+    monkeypatch.setenv("VF_VAULT_DATA_DIR", str(data_dir))
+    runner = FakeVaultRunner()
+    placement = BrollPlacement(
+        asset_id="vault_alias",
+        local_path=str(image),
+        kind="image",
+        start_sec=0.5,
+        end_sec=2.0,
+        provider="vault",
+        candidate_id="vault-55",
+        vault_asset_id=55,
+    )
+
+    result = apply_broll_project(
+        output_dir=tmp_path / "alias_record",
+        placements=[placement],
+        job_state_path=job_path,
+        vault_runner=runner,
+    )
+
+    assert result.placement_count == 1
+    assert runner.calls[-1] == ("record-use", {"asset_ids": [55]})
+    command = runner.commands[-1]
+    assert "--data-dir" in command
+    assert command[command.index("--data-dir") + 1] == str(data_dir)
+    assert not any(
+        warning.startswith("vault_record_use_failed")
+        for warning in result.warnings
+    )

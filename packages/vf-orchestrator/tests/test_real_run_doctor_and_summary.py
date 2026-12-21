@@ -16,7 +16,14 @@ from test_orchestrator_modes import (
     _make_template_media,
 )
 from vf_core.cli_bridge import WorkerBridgeError
-from vf_core.contracts import MediaInputSpec, read_json_model
+from vf_core.contracts import (
+    JobState,
+    MediaInputSpec,
+    read_json_model,
+    write_json_atomic,
+)
+from vf_core.envelope import BaseTimeline
+from vf_core.video_cache import resolve_shared_media_pool
 from vf_orchestrator import cli as studio_cli
 from vf_orchestrator import runner as studio_runner
 from vf_orchestrator.models import RunSummary, StudioRunReport, StudioRunSpec
@@ -140,6 +147,89 @@ class SummaryFakeRunner(FakeWorkerRunner):
         return super()._handle_vault(args)
 
 
+class CooldownSummaryFakeRunner(SummaryFakeRunner):
+    """Fake worker simulating persistent Vault cooldown history in batch."""
+
+    def __init__(
+        self,
+        *,
+        cooldown_history: Path,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(**kwargs)
+        self.cooldown_history = cooldown_history
+        self.recent_history_seen: list[list[int]] = []
+        self.applied_vault_ids: list[int] = []
+
+    def _load_recent(self) -> list[int]:
+        if not self.cooldown_history.is_file():
+            return []
+        try:
+            raw = json.loads(
+                self.cooldown_history.read_text(encoding="utf-8")
+            )
+        except (OSError, ValueError):
+            return []
+        if not isinstance(raw, list):
+            return []
+        return [
+            int(item)
+            for item in raw
+            if isinstance(item, int) and not isinstance(item, bool)
+        ]
+
+    def _record_recent(self, ids: list[int]) -> None:
+        merged = self._load_recent()
+        for value in ids:
+            if value not in merged:
+                merged.append(value)
+        self.cooldown_history.parent.mkdir(parents=True, exist_ok=True)
+        write_json_atomic(self.cooldown_history, merged[-3:])
+
+    def _handle_broll(self, args: list[str]) -> dict[str, Any]:
+        subcommand = args[0] if args else ""
+        if subcommand == "search":
+            recent = self._load_recent()
+            self.recent_history_seen.append(list(recent))
+            asset_id = 102 if 101 in recent else 101
+            return {
+                "ok": True,
+                "query": self._arg(args, "--query"),
+                "kind": self._arg(args, "--kind") or "video",
+                "orientation": self._arg(args, "--orientation"),
+                "candidates": [
+                    {
+                        "candidate_id": f"vault-{asset_id}",
+                        "asset_id": asset_id,
+                        "kind": "video",
+                        "provider": "vf_vault",
+                        "title": f"Vault clip {asset_id}",
+                        "creator": "Vault",
+                        "license": "local_curated",
+                        "license_version": "",
+                        "source_url": "",
+                        "local_path": str(self.broll_asset),
+                        "relevance_score": 0.9,
+                        "query": self._arg(args, "--query"),
+                    }
+                ],
+                "count": 1,
+                "warnings": [],
+            }
+        if subcommand == "apply":
+            items_path = Path(self._arg(args, "--items"))
+            items = json.loads(items_path.read_text(encoding="utf-8"))
+            ids = [
+                int(item["vault_asset_id"])
+                for item in items
+                if isinstance(item, dict)
+                and int(item.get("vault_asset_id") or 0) > 0
+            ]
+            self.applied_vault_ids.extend(ids)
+            self._record_recent(ids)
+        return super()._handle_broll(args)
+
+
 def _make_summary_runner(
     media: dict[str, Path],
     **kwargs: Any,
@@ -189,6 +279,9 @@ def test_doctor_ok_reports_environment_engines_and_exact_vault_counts(
     real_media: dict[str, Path],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setenv("VF_LLM_BASE_URL", "http://llm.local/v1")
+    monkeypatch.setenv("VF_LLM_MODEL", "doctor-model")
+    monkeypatch.setenv("VF_LLM_API_KEY", "doctor-secret-key-123")
     _healthy_doctor_env(monkeypatch)
     fake = SummaryFakeRunner(
         broll_asset=real_media["video"],
@@ -204,6 +297,13 @@ def test_doctor_ok_reports_environment_engines_and_exact_vault_counts(
     assert payload["melt_ok"] is True
     assert payload["nvenc_available"] is True
     assert payload["playwright_ok"] is True
+    assert payload["llm"] == {
+        "configured": True,
+        "base_url": "http://llm.local/v1",
+        "model": "doctor-model",
+        "api_key_set": True,
+    }
+    assert "doctor-secret-key-123" not in json.dumps(payload)
     assert set(payload["decup_engines"]) == {"vf_cut", "vf_decup"}
     assert payload["decup_engines"]["vf_cut"]["ok"] is True
     assert payload["decup_engines"]["vf_decup"]["ok"] is True
@@ -220,10 +320,118 @@ def test_doctor_ok_reports_environment_engines_and_exact_vault_counts(
     assert payload["fix_hints"] == {}
 
 
+def test_doctor_reports_media_apis_without_leaking_keys(
+    real_media: dict[str, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _healthy_doctor_env(monkeypatch)
+    home = tmp_path / "home"
+    home.mkdir()
+    user_env = home / ".vf-studio" / ".env"
+    user_env.parent.mkdir(parents=True)
+    user_env.write_text("PEXELS_API_KEY=user-placeholder\n", encoding="utf-8")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.setattr(studio_runner, "load_workspace_env", lambda: [])
+    for key in (
+        "PEXELS_API_KEY",
+        "PIXABAY_API_KEY",
+        "UNSPLASH_ACCESS_KEY",
+        "COVERR_API_KEY",
+        "FREESOUND_API_KEY",
+        "JAMENDO_CLIENT_ID",
+    ):
+        monkeypatch.delenv(key, raising=False)
+    secrets = {
+        "PEXELS_API_KEY": "pexels-secret-111",
+        "PIXABAY_API_KEY": "pixabay-secret-222",
+        "COVERR_API_KEY": "coverr-secret-333",
+        "JAMENDO_CLIENT_ID": "jamendo-secret-444",
+    }
+    for key, value in secrets.items():
+        monkeypatch.setenv(key, value)
+    fake = SummaryFakeRunner(
+        broll_asset=real_media["video"],
+        music_asset=real_media["music"],
+        sfx_asset=real_media["sfx"],
+        vault_counts={"video": 1, "image": 1, "sfx": 1, "music": 1},
+        vault_templates=[{"slug": "tpl-a"}],
+    )
+    payload = run_doctor(workspace_root=ROOT, runner=fake)
+    assert payload["media_apis"] == {
+        "pexels": True,
+        "pixabay": True,
+        "unsplash": False,
+        "coverr": True,
+        "freesound": False,
+        "jamendo": True,
+        "user_env_exists": True,
+        "legacy_env_detected": False,
+    }
+    serialized = json.dumps(payload)
+    for value in secrets.values():
+        assert value not in serialized
+    assert "user-placeholder" not in serialized
+
+    temp_workspace = tmp_path / "workspace"
+    legacy_env = temp_workspace / "Legado" / "VF_Studio" / ".env"
+    legacy_env.parent.mkdir(parents=True)
+    legacy_env.write_text("PEXELS_API_KEY=legacy\n", encoding="utf-8")
+    legacy_runner = StudioRunner(workspace_root=temp_workspace)
+    legacy_media = legacy_runner._doctor_media_apis()
+    assert legacy_media["legacy_env_detected"] is True
+
+
+def test_cli_broll_flags_reach_search_and_apply_workers(
+    real_media: dict[str, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    media = _copy_media(real_media, tmp_path / "media")
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.setattr(studio_cli, "load_workspace_env", lambda: [])
+    parser = studio_cli.build_parser()
+    out = tmp_path / "broll_flags_out"
+    args = parser.parse_args(
+        [
+            "run",
+            str(media["video"]),
+            "--output-dir",
+            str(out),
+            "--stages",
+            "decup,broll",
+            "--no-external-broll",
+            "--ingest-external-to-vault",
+        ]
+    )
+    spec = studio_cli._spec_from_args(args, mode="single")
+    assert spec.allow_external_fallback is False
+    assert getattr(spec, "ingest_external_to_vault", False) is True
+    studio, fake = _make_summary_runner(media)
+    report = studio.run(spec)
+    assert report.ok is True, report.errors
+    search_calls = fake.calls_for("vf-broll", "search")
+    assert search_calls
+    search_cmd = search_calls[0]
+    assert search_cmd[search_cmd.index("--source-mode") + 1] == "vault_only"
+    assert "--no-external-fallback" in search_cmd
+    assert "--shared-cache-dir" in search_cmd
+    shared_dir = search_cmd[search_cmd.index("--shared-cache-dir") + 1]
+    assert shared_dir == str(resolve_shared_media_pool("broll"))
+    apply_cmd = fake.calls_for("vf-broll", "apply")[0]
+    assert "--ingest-external-to-vault" in apply_cmd
+
+
 def test_doctor_structured_failure_reports_missing_tools_and_engine(
     real_media: dict[str, Path],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    for key in ("VF_LLM_BASE_URL", "VF_LLM_MODEL", "VF_LLM_API_KEY"):
+        monkeypatch.delenv(key, raising=False)
     monkeypatch.setattr(
         studio_runner,
         "base_media_health",
@@ -251,6 +459,12 @@ def test_doctor_structured_failure_reports_missing_tools_and_engine(
     )
     payload = run_doctor(workspace_root=ROOT, runner=fake)
     assert payload["ok"] is False
+    assert payload["llm"] == {
+        "configured": False,
+        "base_url": "",
+        "model": "",
+        "api_key_set": False,
+    }
     assert payload["ffmpeg_ok"] is False
     assert payload["ffprobe_ok"] is False
     assert payload["melt_ok"] is False
@@ -898,3 +1112,220 @@ def test_batch_multi_and_short_modes_emit_run_summary(
     assert "mograph" in short_summary.timings_sec
     assert short_summary.counts["cuts"] == 2
     assert Path(short_summary.artifacts["kdenlive_path"]).is_file()
+
+
+def _clear_llm_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    for key in ("VF_LLM_BASE_URL", "VF_LLM_MODEL", "VF_LLM_API_KEY"):
+        monkeypatch.delenv(key, raising=False)
+
+
+def test_cli_planner_mode_modes_resolve_and_llm_requires_config(
+    real_media: dict[str, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(studio_cli, "load_workspace_env", lambda: [])
+    _clear_llm_env(monkeypatch)
+    parser = studio_cli.build_parser()
+    auto_off = studio_cli._spec_from_args(
+        parser.parse_args(["run", str(real_media["video"])]),
+        mode="single",
+    )
+    assert auto_off.planner_mode == "off"
+    explicit_arg = parser.parse_args(
+        [
+            "run",
+            str(real_media["video"]),
+            "--edit-plan",
+            str(tmp_path / "plan.json"),
+        ]
+    )
+    assert (
+        studio_cli._spec_from_args(explicit_arg, mode="single").planner_mode
+        == "explicit_plan"
+    )
+    monkeypatch.setenv("VF_LLM_BASE_URL", "http://llm.local/v1")
+    monkeypatch.setenv("VF_LLM_MODEL", "mock-model")
+    deterministic = parser.parse_args(
+        [
+            "run",
+            str(real_media["video"]),
+            "--planner-mode",
+            "deterministic",
+        ]
+    )
+    assert (
+        studio_cli._spec_from_args(deterministic, mode="single").planner_mode
+        == "off"
+    )
+    auto_llm = studio_cli._spec_from_args(
+        parser.parse_args(["run", str(real_media["video"])]),
+        mode="single",
+    )
+    assert auto_llm.planner_mode == "llm_api"
+
+    _clear_llm_env(monkeypatch)
+    rc = studio_cli.main(
+        [
+            "run",
+            str(real_media["video"]),
+            "--output-dir",
+            str(tmp_path / "llm_missing"),
+            "--planner-mode",
+            "llm",
+        ]
+    )
+    assert rc != 0
+    failure = json.loads(capsys.readouterr().out)
+    assert failure["ok"] is False
+    assert failure["error_code"] == "llm_not_configured"
+
+    captured: dict[str, Any] = {}
+
+    def fake_run_studio(
+        spec: StudioRunSpec,
+        **kwargs: Any,
+    ) -> StudioRunReport:
+        _ = kwargs
+        captured["spec"] = spec
+        report = StudioRunReport(ok=True, mode=spec.mode)
+        report.artifacts["plan"] = {"planner_mode_used": "llm_api"}
+        return report
+
+    monkeypatch.setattr(studio_cli, "run_studio", fake_run_studio)
+    monkeypatch.setattr(
+        studio_cli,
+        "refresh_run_summary",
+        lambda report: report.run_summary_path,
+    )
+    monkeypatch.setenv("VF_LLM_BASE_URL", "http://llm.local/v1")
+    monkeypatch.setenv("VF_LLM_MODEL", "mock-model")
+    monkeypatch.setenv("VF_LLM_API_KEY", "cli-secret-key-123")
+    rc_ok = studio_cli.main(
+        [
+            "run",
+            str(real_media["video"]),
+            "--output-dir",
+            str(tmp_path / "llm_ok"),
+            "--planner-mode",
+            "llm",
+        ]
+    )
+    assert rc_ok == 0
+    success = json.loads(capsys.readouterr().out)
+    assert success["ok"] is True
+    assert success["planner_mode_used"] == "llm_api"
+    assert "cli-secret-key-123" not in json.dumps(success)
+    assert captured["spec"].planner_mode == "llm_api"
+
+
+def test_batch_two_videos_update_vault_cooldown_between_items(
+    real_media: dict[str, Path],
+    tmp_path: Path,
+) -> None:
+    media = _copy_media(real_media, tmp_path / "media")
+    second_video = media["video"].with_name("video_dois.mp4")
+    shutil.copyfile(media["video"], second_video)
+    history_path = tmp_path / "vault_data" / "cooldown_history.json"
+    fake = CooldownSummaryFakeRunner(
+        cooldown_history=history_path,
+        broll_asset=media["broll"],
+        music_asset=media["music"],
+        sfx_asset=media["sfx"],
+    )
+    studio = StudioRunner(worker_runner=fake, timeout_sec=30.0)
+    out = tmp_path / "batch_cooldown_out"
+    report = studio.run(
+        StudioRunSpec(
+            mode="batch_independent",
+            inputs=[str(media["video"]), str(second_video)],
+            output_dir=str(out),
+            channel_profile="default",
+            vault_data_dir=str(history_path.parent),
+            decup_engine="vf_cut",
+            decup_profile="balanced",
+            stages=["decup", "broll"],
+        )
+    )
+    assert report.ok is True, report.errors
+    assert len(report.items) == 2
+    assert fake.recent_history_seen == [[], [101]]
+    assert fake.applied_vault_ids == [101, 102]
+    search_calls = fake.calls_for("vf-broll", "search")
+    assert len(search_calls) == 2
+    for command in search_calls:
+        assert (
+            command[command.index("--vault-data-dir") + 1]
+            == str(history_path.parent)
+        )
+    placements_by_item: list[int] = []
+    for item in report.items:
+        items_path = (
+            Path(item.output_dir) / "_dados" / "state" / "broll_items.json"
+        )
+        placements = json.loads(items_path.read_text(encoding="utf-8"))
+        placements_by_item.append(int(placements[0]["vault_asset_id"]))
+    assert placements_by_item == [101, 102]
+
+
+def test_multi_source_audio_narrator_without_a_roll_keeps_broll_pool_pool_only(
+    real_media: dict[str, Path],
+    tmp_path: Path,
+) -> None:
+    media = _copy_media(real_media, tmp_path / "media")
+    narrator = tmp_path / "audio_narrator.wav"
+    shutil.copyfile(media["music"], narrator)
+    pool = tmp_path / "b_roll_source.mp4"
+    shutil.copyfile(media["video"], pool)
+    studio, fake = _make_summary_runner(media)
+    out = tmp_path / "multi_narrator_only_out"
+    report = studio.run(
+        StudioRunSpec(
+            mode="multi_source",
+            inputs=[
+                MediaInputSpec(
+                    path=str(narrator),
+                    role="audio_narrator",
+                    label="narrator",
+                ),
+                MediaInputSpec(
+                    path=str(pool),
+                    role="b_roll_source",
+                    label="pool",
+                ),
+            ],
+            output_dir=str(out),
+            decup_engine="vf_cut",
+            decup_profile="balanced",
+            stages=["decup"],
+        )
+    )
+    assert report.ok is True, report.errors
+    assert fake.decup_requests
+    assert Path(fake.decup_requests[-1]["video_path"]).resolve() == pool.resolve()
+    job = read_json_model(Path(report.job_state_path), JobState)
+    base = read_json_model(Path(job.base_timeline_path), BaseTimeline)
+    assert base.multi_source is True
+    assert base.input_roles == ["audio_narrator", "b_roll_source"]
+    tracks = {track.name: track for track in base.tracks}
+    assert "A1" in tracks and tracks["A1"].clips
+    assets = {asset.asset_id: asset for asset in base.assets}
+    a1_asset = assets[tracks["A1"].clips[0].asset_id]
+    assert Path(a1_asset.path).resolve() == narrator.resolve()
+    pool_asset = next(
+        asset
+        for asset in base.assets
+        if Path(asset.path).resolve() == pool.resolve()
+    )
+    assert pool_asset.kind == "video"
+    assert not any(
+        clip.asset_id == pool_asset.asset_id
+        for track in base.tracks
+        for clip in track.clips
+    )
+    assert not tracks.get("V1") or not tracks["V1"].clips
+    assert report.artifacts["multi_source"]["input_roles"] == [
+        "audio_narrator",
+        "b_roll_source",
+    ]

@@ -4,16 +4,20 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import threading
 import time
+import wave
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
+from uuid import uuid4
 
+import numpy as np
 from pydantic import ValidationError
 from vf_core.contracts import (
     AspectPreset,
@@ -199,6 +203,126 @@ def _prepare_music_file(
         )
     except ValueError:
         return prepare_audio_wav(local, dest)
+
+
+def _tile_short_music_wav(
+    prepared_wav: Path,
+    dest_wav: Path,
+    min_tile_sec: float = 60.0,
+    crossfade_sec: float = 0.15,
+) -> Path:
+    """Repeat a short normalized music WAV into a >= min_tile_sec bed.
+
+    The source is expected to be PCM16 (normalized by prepare_audio_wav).
+    Copies overlap by a short equal-power crossfade and the result is
+    written atomically with a UUID temp file plus os.replace.
+    """
+    source = Path(prepared_wav)
+    dest = Path(dest_wav)
+    if not source.is_file():
+        raise FileNotFoundError("audio_asset_missing")
+    with wave.open(str(source), "rb") as reader:
+        channels = int(reader.getnchannels())
+        sample_width = int(reader.getsampwidth())
+        frame_rate = int(reader.getframerate())
+        frame_count = int(reader.getnframes())
+        raw = reader.readframes(frame_count)
+    if channels <= 0 or frame_rate <= 0 or frame_count <= 0:
+        raise ValueError("invalid_audio_asset")
+    if sample_width != 2:
+        raise ValueError("tiled_music_requires_pcm16")
+    pcm = np.frombuffer(raw, dtype="<i2")
+    expected = frame_count * channels
+    if pcm.size < expected:
+        raise ValueError("invalid_audio_asset")
+    pcm = pcm[:expected].reshape(frame_count, channels)
+    duration_sec = frame_count / float(frame_rate)
+    if duration_sec <= 0.0:
+        raise ValueError("invalid_audio_asset")
+    target_frames = max(
+        1,
+        int(math.ceil(max(0.0, float(min_tile_sec)) * frame_rate - 1e-9)),
+    )
+    fade_sec = max(0.0, float(crossfade_sec))
+    if fade_sec > duration_sec / 2.0:
+        fade_sec = min(0.15, max(0.0, duration_sec * 0.25))
+    crossfade_frames = min(
+        frame_count,
+        int(round(fade_sec * frame_rate)),
+    )
+    if target_frames <= frame_count:
+        repeats = 1
+        crossfade_frames = 0
+    elif crossfade_frames <= 0:
+        repeats = int(
+            math.ceil(target_frames / float(frame_count))
+        )
+    else:
+        stride = frame_count - crossfade_frames
+        if stride <= 0:
+            crossfade_frames = 0
+            repeats = int(
+                math.ceil(target_frames / float(frame_count))
+            )
+        else:
+            missing = target_frames - frame_count
+            repeats = 1 + max(
+                0,
+                int(math.ceil(missing / float(stride))),
+            )
+    if repeats <= 1:
+        tiled = pcm
+    else:
+        stride = frame_count - crossfade_frames
+        total_frames = (
+            repeats * frame_count
+            if crossfade_frames <= 0
+            else frame_count + (repeats - 1) * stride
+        )
+        base = pcm.astype(np.float32)
+        if crossfade_frames <= 0:
+            tiled = np.tile(base, (repeats, 1))
+        else:
+            positions = np.linspace(
+                0.0,
+                1.0,
+                crossfade_frames,
+                endpoint=False,
+                dtype=np.float32,
+            )
+            fade_out = np.cos(positions * (np.pi / 2.0))[:, None]
+            fade_in = np.sin(positions * (np.pi / 2.0))[:, None]
+            out = np.empty((total_frames, channels), dtype=np.float32)
+            out[:frame_count] = base
+            for index in range(1, repeats):
+                start = index * stride
+                overlap = out[
+                    start : start + crossfade_frames
+                ]
+                out[start : start + crossfade_frames] = (
+                    overlap * fade_out
+                    + base[:crossfade_frames] * fade_in
+                )
+                out[
+                    start + crossfade_frames : start + frame_count
+                ] = base[crossfade_frames:]
+            tiled = np.rint(
+                np.clip(out, -32768.0, 32767.0)
+            ).astype("<i2")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    temporary = dest.with_name(
+        f"{dest.stem}.tmp.{uuid4().hex}.wav"
+    )
+    try:
+        with wave.open(str(temporary), "wb") as writer:
+            writer.setnchannels(channels)
+            writer.setsampwidth(2)
+            writer.setframerate(frame_rate)
+            writer.writeframes(np.asarray(tiled, dtype="<i2").tobytes())
+        os.replace(temporary, dest)
+    finally:
+        temporary.unlink(missing_ok=True)
+    return dest
 
 
 def _load_audio_catalogs(
@@ -393,10 +517,6 @@ def compute_sfx_aligned_start(
     if raw < 0.0:
         return 0.0, round(-raw, 6)
     return raw, 0.0
-
-
-def _apply_audio_project_placeholder() -> None:
-    return None
 
 
 def apply_audio_project(
@@ -642,6 +762,31 @@ def apply_audio_project(
         start_sec = float(placement.start_sec)
         end_sec = float(placement.end_sec) if placement.end_sec != 0.0 else edited_duration
         end_sec = min(end_sec, edited_duration)
+        music_path = prepared
+        music_probe = probe
+        if (
+            music_index not in playlist_spans
+            and placement.loop
+            and float(probe.duration_sec) < 30.0
+            and end_sec - start_sec >= 60.0
+        ):
+            tiled_path = _tile_short_music_wav(
+                prepared,
+                assets_dir / f"{Path(prepared).stem}_tiled.wav",
+                min_tile_sec=60.0,
+                crossfade_sec=0.15,
+            )
+            with wave.open(str(tiled_path), "rb") as reader:
+                tiled_duration_sec = reader.getnframes() / float(
+                    reader.getframerate()
+                )
+            music_path = tiled_path
+            music_probe = probe.model_copy(
+                update={
+                    "path": str(tiled_path),
+                    "duration_sec": tiled_duration_sec,
+                }
+            )
         if music_index in playlist_spans:
             raw_segments = playlist_spans[music_index]
             segments = [(seg[1], seg[2], seg[3], seg[4]) for seg in raw_segments]
@@ -649,7 +794,7 @@ def apply_audio_project(
             segments = build_looped_music_segments(
                 start_sec,
                 end_sec,
-                float(probe.duration_sec),
+                float(music_probe.duration_sec),
                 loop=placement.loop,
                 loop_fade_sec=0.40,
                 fps_num=profile.fps_num,
@@ -693,7 +838,7 @@ def apply_audio_project(
                     asset_id=_segment_id(uid, index, len(segments)),
                     stage="audio",
                     kind="music",
-                    path=str(prepared),
+                    path=str(music_path),
                     start_sec=seg_start,
                     end_sec=seg_end,
                     duration_sec=seg_end - seg_start,
@@ -706,11 +851,11 @@ def apply_audio_project(
                     meta={
                         "source_in_frame": 0,
                         "asset_duration_frames": _asset_frames(
-                            float(probe.duration_sec),
+                            float(music_probe.duration_sec),
                             profile,
                         ),
-                        "sample_rate": probe.sample_rate,
-                        "channels": probe.channels,
+                        "sample_rate": music_probe.sample_rate,
+                        "channels": music_probe.channels,
                         "fade_in_frames": _frames(fade_in_sec, profile),
                         "fade_out_frames": _frames(
                             fade_out_sec,
@@ -728,7 +873,7 @@ def apply_audio_project(
             ReviewItem(
                 asset_id=uid,
                 kind="audio",
-                local_path=str(prepared),
+                local_path=str(music_path),
                 start_sec=start_sec,
                 end_sec=end_sec,
                 spoken_context="",

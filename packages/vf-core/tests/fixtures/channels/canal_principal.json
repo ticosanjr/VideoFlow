@@ -29,5 +29,7 @@
     "LLM"
   ],
   "caption_size": "media",
-  "caption_position": "bottom"
+  "caption_position": "bottom",
+  "decup_engine": "vf_cut",
+  "decup_profile": "balanced"
 }

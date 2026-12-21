@@ -55,6 +55,8 @@ DEAD_SILENCE_MIN_SEC = 0.45
 DEAD_RMS_MARGIN_DB = 4.5
 DEAD_HF_MARGIN_DB = 9.0
 VERIFY_FADE_SEC = 0.005
+VERIFY_LOW_CONFIDENCE_PROB = 0.45
+VERIFY_DUPLICATE_ENERGY_MARGIN_DB = 6.0
 _WORD_RE = re.compile(r"[^\W_]+", re.UNICODE)
 _LEADING_ARTICLES = frozenset({"o", "a", "os", "as", "um", "uma"})
 
@@ -446,13 +448,19 @@ def _cached_chunk_words(
             rel_end = float(raw["rel_end_sec"])
         except (KeyError, TypeError, ValueError):
             continue
-        words.append(
-            {
-                "word": str(raw["word"]),
-                "start_sec": round(chunk_start_sec + rel_start, 3),
-                "end_sec": round(chunk_start_sec + rel_end, 3),
-            }
-        )
+        entry = {
+            "word": str(raw["word"]),
+            "start_sec": round(chunk_start_sec + rel_start, 3),
+            "end_sec": round(chunk_start_sec + rel_end, 3),
+        }
+        probability = raw.get("probability")
+        if (
+            isinstance(probability, (int, float))
+            and not isinstance(probability, bool)
+        ):
+            entry["probability"] = float(probability)
+            entry["prob"] = float(probability)
+        words.append(entry)
     text = str(entry.get("text") or "")
     return words, text
 
@@ -595,20 +603,34 @@ def _transcribe_stitched(
                         end = float(
                             getattr(raw, "end", start) or start
                         )
-                        heard.append(
-                            {
-                                "word": word,
-                                "start_sec": round(chunk_offset + start, 3),
-                                "end_sec": round(chunk_offset + end, 3),
-                            }
+                        probability = getattr(
+                            raw,
+                            "probability",
+                            getattr(raw, "prob", None),
                         )
-                        rel_words.append(
-                            {
-                                "word": word,
-                                "rel_start_sec": round(start, 3),
-                                "rel_end_sec": round(end, 3),
-                            }
-                        )
+                        heard_entry: dict[str, object] = {
+                            "word": word,
+                            "start_sec": round(chunk_offset + start, 3),
+                            "end_sec": round(chunk_offset + end, 3),
+                        }
+                        rel_entry: dict[str, object] = {
+                            "word": word,
+                            "rel_start_sec": round(start, 3),
+                            "rel_end_sec": round(end, 3),
+                        }
+                        if (
+                            isinstance(probability, (int, float))
+                            and not isinstance(probability, bool)
+                        ):
+                            heard_entry["probability"] = float(
+                                probability
+                            )
+                            heard_entry["prob"] = float(probability)
+                            rel_entry["probability"] = float(
+                                probability
+                            )
+                        heard.append(heard_entry)
+                        rel_words.append(rel_entry)
                 elif text:
                     tokens = _WORD_RE.findall(text)
                     for token in tokens:
@@ -893,13 +915,175 @@ def _is_isolated_terminal_echo(
     return not (index >= 2 and tokens[index - 2] == token)
 
 
+def _heard_probability(item: dict[str, object]) -> float | None:
+    for key in ("probability", "prob"):
+        value = item.get(key)
+        if (
+            isinstance(value, (int, float))
+            and not isinstance(value, bool)
+        ):
+            return float(value)
+    return None
+
+
+def _heard_interval_sec(item: dict[str, object]) -> tuple[float, float]:
+    start = float(item.get("start_sec", 0.0) or 0.0)
+    raw_end = item.get("end_sec")
+    end = (
+        float(raw_end)
+        if isinstance(raw_end, (int, float))
+        and not isinstance(raw_end, bool)
+        else start + 0.1
+    )
+    if end <= start:
+        end = start + 0.1
+    return start, end
+
+
+def _indices_interval_sec(
+    heard: Sequence[dict[str, object]],
+    indices: Sequence[int],
+) -> tuple[float, float] | None:
+    valid = [index for index in indices if 0 <= index < len(heard)]
+    if not valid:
+        return None
+    start, _ = _heard_interval_sec(heard[valid[0]])
+    _, end = _heard_interval_sec(heard[valid[-1]])
+    if end <= start:
+        end = start + 0.1
+    return start, end
+
+
+def _interval_source_energy_db(
+    rms_db_10ms: np.ndarray,
+    mapping: Sequence[dict[str, object]],
+    start_edit_sec: float,
+    end_edit_sec: float,
+) -> float | None:
+    if rms_db_10ms.size == 0 or not mapping:
+        return None
+    start_located = _edit_sec_to_source(mapping, start_edit_sec)
+    end_located = _edit_sec_to_source(mapping, end_edit_sec)
+    if start_located is None or end_located is None:
+        return None
+    if start_located[1] == end_located[1]:
+        start_sec = min(start_located[0], end_located[0])
+        end_sec = max(start_located[0], end_located[0])
+    else:
+        start_sec = start_located[0]
+        end_sec = start_sec + max(0.02, end_edit_sec - start_edit_sec)
+    if end_sec <= start_sec:
+        end_sec = start_sec + 0.01
+    start_bin = max(0, int(start_sec * 100.0))
+    end_bin = min(int(rms_db_10ms.size), int(end_sec * 100.0) + 1)
+    if end_bin <= start_bin:
+        return None
+    window = np.asarray(rms_db_10ms[start_bin:end_bin], dtype=np.float64)
+    finite = window[np.isfinite(window)]
+    if finite.size == 0:
+        return None
+    return float(np.max(finite))
+
+
+def _is_false_echo_repetition(
+    *,
+    heard: Sequence[dict[str, object]],
+    first_indices: Sequence[int],
+    second_indices: Sequence[int],
+    low_confidence_indices: set[int],
+    mapping: Sequence[dict[str, object]],
+    rms_db: np.ndarray | None,
+    noise_floor_db: float | None,
+) -> bool:
+    if any(
+        index in low_confidence_indices
+        for index in (*first_indices, *second_indices)
+    ):
+        return True
+    if rms_db is None or rms_db.size == 0 or not mapping:
+        return False
+    first_interval = _indices_interval_sec(heard, first_indices)
+    second_interval = _indices_interval_sec(heard, second_indices)
+    if first_interval is None or second_interval is None:
+        return False
+    first_energy = _interval_source_energy_db(
+        rms_db,
+        mapping,
+        first_interval[0],
+        first_interval[1],
+    )
+    second_energy = _interval_source_energy_db(
+        rms_db,
+        mapping,
+        second_interval[0],
+        second_interval[1],
+    )
+    if first_energy is None or second_energy is None:
+        return False
+    floor = (
+        float(noise_floor_db)
+        if noise_floor_db is not None and np.isfinite(noise_floor_db)
+        else float(estimate_noise_floor_db(rms_db))
+    )
+    threshold = floor + VERIFY_DUPLICATE_ENERGY_MARGIN_DB
+    return bool(
+        first_energy > threshold
+        and second_energy <= threshold
+        and first_energy - second_energy
+        >= VERIFY_DUPLICATE_ENERGY_MARGIN_DB
+    )
+
+
+def _finalize_verify_repetition(
+    item: dict[str, object],
+) -> dict[str, object]:
+    item["safe"] = True
+    action = item.get("suggested_action")
+    if isinstance(action, dict):
+        safe_action = dict(action)
+        safe_action.setdefault("safe", True)
+        item["suggested_action"] = safe_action
+    return item
+
+
 def _heard_repetitions(
     heard: Sequence[dict[str, object]],
     mapping: Sequence[dict[str, object]],
     clips: Sequence[AtomicClip] = (),
+    *,
+    audio_16k: np.ndarray | None = None,
+    noise_floor_db: float | None = None,
 ) -> list[dict[str, object]]:
     repetitions: list[dict[str, object]] = []
     clips_by_id = {clip.clip_id: clip for clip in clips}
+    low_confidence_indices = {
+        index
+        for index, item in enumerate(heard)
+        if (
+            probability := _heard_probability(item)
+        ) is not None
+        and probability < VERIFY_LOW_CONFIDENCE_PROB
+    }
+    rms_db = (
+        _rms_db_10ms(np.asarray(audio_16k, dtype=np.float32))
+        if audio_16k is not None
+        else None
+    )
+
+    def _skip_false_echo(
+        first_indices: Sequence[int],
+        second_indices: Sequence[int],
+    ) -> bool:
+        return _is_false_echo_repetition(
+            heard=heard,
+            first_indices=first_indices,
+            second_indices=second_indices,
+            low_confidence_indices=low_confidence_indices,
+            mapping=mapping,
+            rms_db=rms_db,
+            noise_floor_db=noise_floor_db,
+        )
+
     tokens = [
         _accent_token(str(item.get("word", "")))
         for item in heard
@@ -925,6 +1109,8 @@ def _heard_repetitions(
                 str(heard[index - 1].get("word", "")),
                 str(heard[index].get("word", "")),
             ):
+                continue
+            if _skip_false_echo([index - 1], [index]):
                 continue
             previous_sec = float(
                 heard[index - 1].get("start_sec", 0.0) or 0.0
@@ -961,7 +1147,7 @@ def _heard_repetitions(
                 previous_sec,
                 edit_sec,
             )
-            repetitions.append(item)
+            repetitions.append(_finalize_verify_repetition(item))
 
     content_positions: list[
         tuple[tuple[str, ...], float, str, int]
@@ -1018,6 +1204,11 @@ def _heard_repetitions(
                 len(gram),
             ):
                 continue
+            if _skip_false_echo(
+                list(range(index, index + len(gram))),
+                list(range(right_index, right_index + len(gram))),
+            ):
+                continue
             key = (gram, int(round(right_sec * 10)))
             if key in seen:
                 continue
@@ -1059,7 +1250,7 @@ def _heard_repetitions(
                 right_index + len(gram),
             ):
                 item["autocorrection"] = True
-            repetitions.append(item)
+            repetitions.append(_finalize_verify_repetition(item))
             break
 
     starts = [
@@ -1101,6 +1292,8 @@ def _heard_repetitions(
                 <= 1.0
                 for item in repetitions
             ):
+                continue
+            if _skip_false_echo([index], [second]):
                 continue
             phrase = " ".join(
                 str(heard[offset].get("word", ""))
@@ -1144,7 +1337,7 @@ def _heard_repetitions(
                 second + 1,
             ):
                 item["autocorrection"] = True
-            repetitions.append(item)
+            repetitions.append(_finalize_verify_repetition(item))
             break
     return repetitions
 
@@ -1775,7 +1968,13 @@ def run_read_only_verify(
         force_verify=force_verify,
         stats_out=incremental_stats,
     )
-    repetitions = _heard_repetitions(heard, mapping, kept_clips)
+    repetitions = _heard_repetitions(
+        heard,
+        mapping,
+        kept_clips,
+        audio_16k=audio,
+        noise_floor_db=source_noise_floor_db,
+    )
     existing_pairs: set[tuple[int, ...]] = set()
     for item in repetitions:
         clip_ids = item.get("clip_ids")

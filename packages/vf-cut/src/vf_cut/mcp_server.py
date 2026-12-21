@@ -1103,6 +1103,7 @@ def _analyze_impl(
         glossary=glossary_terms,
         topic=topic,
         initial_prompt=resolved_prompt,
+        video_path=str(video),
     )
     clips_out = transcription.clips
     clips_payload = [

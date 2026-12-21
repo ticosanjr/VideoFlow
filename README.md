@@ -1,4 +1,4 @@
-# VideoFlow 1.0.2
+# VideoFlow 1.0.3
 
 Monorepo modular para edição editorial automatizada com Kdenlive-first
 (`2b`, sem MP4 intermediário por padrão): decupagem por dois motores
@@ -9,7 +9,7 @@ ducking/SFX, legendas nativas `.ass`, Shorts `9:16` e orquestração em CLI JSON
 
 ## Instalação rápida (Windows)
 
-1. Extraia o ZIP de release (`releases/videoflow-studio-v1.0.2-windows.zip`).
+1. Extraia o ZIP de release (`releases/videoflow-studio-v1.0.3-windows.zip`).
 2. Execute `instalar_videoflow.bat` (duplo clique) na raiz extraída:
    - instala/valida `uv`;
    - encerra MCPs antigos e libera a porta `64011`;
@@ -57,6 +57,8 @@ videoflow.bat run "C:\Edicao\video.mp4" --output-dir "C:\Edicao\saida"
 | `videoflow.bat run <video> [args]` | Executa o pipeline em 1 comando (`--output-dir`, `--decup-engine vf_cut\|vf_decup\|ab`, `--render-mode preview\|none`) |
 | `videoflow.bat doctor` | Diagnóstico consolidado de ambiente, Vault e ambos os motores de decupagem (JSON + `fix_hints`) |
 | `videoflow.bat apis` | Assistente de chaves de API (`tools/configure_apis.py`) |
+| `videoflow.bat configure-apis [args]` | Atalho CLI para `tools/configure_apis.py` (ex.: `--import-legacy-auto`) |
+| `videoflow.bat vault-import [args]` | Importa em lote pastas locais ou `~/.vf-studio/approved/` para o Vault (`vf-vault import-dir`) |
 | `videoflow.bat vault-ui` | Sobe a UI local do Vault em `http://127.0.0.1:64011` |
 | `videoflow.bat vault-stop` | Libera a porta `64011` |
 | `videoflow.bat repomix` | Gera os 4 arquivos Repomix versionados em `releases/` |
@@ -77,25 +79,52 @@ uv run --project packages/vf-orchestrator python tools/run_full_showcase.py \
 O showcase grava `TesteRapido/showcase_out/vf_cut/<stem>_vf_cut_final.kdenlive`,
 `TesteRapido/showcase_out/vf_decup/<stem>_vf_decup_final.kdenlive`,
 `decup_comparison.html`, `decup_comparison.json`, `showcase_report.json`,
-`showcase_edit_plan_seed.json`, `golden_reference.json`, `dashboard.html` e os
-Shorts `shorts/short_derived_9x16.kdenlive` e `short_standalone_9x16.kdenlive`.
-Os 4 projetos finais ficam publicados diretamente em
+`showcase_edit_plan_seed.json`, `golden_reference.json`, `dashboard.html`
+(topo e `_dados/relatorios/dashboard.html`), `YOUTUBE_UPLOAD.md`, `CREDITS.md`,
+`final_validation_report.json`, `thumbnails_sheet.png` e os Shorts atuais e
+legados. Os 7 projetos finais ficam publicados diretamente em
 `<showcase_out>/kdenlive/` com nomes autoexplicativos e sidecars `.ass`:
 `01_longo_vf_cut_completo_16x9.kdenlive`,
 `02_longo_vf_decup_completo_16x9.kdenlive`,
-`03_short_derivado_longo_9x16.kdenlive` e
-`04_short_standalone_9x16.kdenlive` (mais os `.kdenlive.ass`). Flags úteis:
+`03_short_derivado_longo_9x16.kdenlive`,
+`04_short_standalone_9x16.kdenlive`,
+`05_short_01_full_face_9x16.kdenlive`,
+`06_short_02_split_screen_9x16.kdenlive` e
+`07_short_03_screen_speaker_split_9x16.kdenlive` (mais os `.kdenlive.ass`). O
+Short derivado recebe múltiplos `bottom_media_paths` dos B-rolls 1080p do
+showcase; as fixtures sintéticas (`tools/generate_showcase_fixtures.py`) geram
+3 B-rolls de vídeo `1920x1080` com `>= 5.0 s`, 3 fotos distintas `1920x1080`
+e SFX/música, todos ingeridos no Vault como `approved` com o mesmo `data_dir`
+dos workers.
+
+O cache de decupagem fica **ativo por padrão** em
+`<showcase_out>/_decup_cache` (precedência: `--decup-cache-dir` >
+`VF_STUDIO_VIDEO_CACHE_DIR` > default) e é preservado entre execuções; o
+relatório registra `decup_origin` por motor (`native` | `cache` |
+`pre_revised`), sempre fora de `warnings`. Flags úteis:
 `--auto-approve-clean`, `--decup-cache-dir <dir>`, `--keep-out`,
-`--cut-job-state <path>` e `--decup-job-state <path>`. O `showcase_report.json`
-registra `pipeline_ok`, `golden_passed`, `all_gates_passed`, `ok`,
-`melt_executed: false`, `missing_effects: []`, `engines_validated`,
-`shorts_validation`, `planner_mode_used`, `outputs` (com `kdenlive_dir`,
-`kdenlive_files`, `golden_reference`, `edit_plan_seed`, `benchmark_html`) e
-`warnings` agregados por estágio (topo + aninhados); o `melt` nunca é chamado
-por padrão. O showcase tenta `vf-decup` nativamente primeiro e só usa o seed
-derivado do `vf-cut` quando o motor retorna `aligner_unavailable`, registrando
-`execution_mode` (`native` ou `seeded_fallback_aligner_unavailable`) no
-relatório e no comparativo.
+`--cut-job-state <path>` e `--decup-job-state <path>`.
+
+Transparência no `showcase_report.json`, nos dashboards HTML e no console:
+`composite_status` no topo é `PASS` (`pipeline_ok=True`,
+`all_gates_passed=True`), `PASS_COM_ALERTA_GOLDEN` (`pipeline_ok=True`,
+`all_gates_passed=False`, com `golden_failure_reasons` no topo) ou `FAIL`
+(`pipeline_ok=False`). Em `decup_needs_review`, console e JSON imprimem o
+`review_summary` acionável (contagens de pendências incluindo
+`dead_silences_count`, top clipes pendentes e caminhos de `cut_plan.json`,
+`verify_report.json` e `verify_script.md`). O relatório também traz
+`pipeline_ok`, `golden_passed`, `all_gates_passed`, `ok`, `melt_executed:
+false`, `missing_effects: []`, `engines_validated`, `shorts_validation`,
+`planner_mode_used` (`llm_api` ou `explicit_plan`) e `outputs` (com
+`kdenlive_dir`, `kdenlive_files`, `golden_reference`, `edit_plan_seed`,
+`benchmark_html` e entregáveis legados). O `melt` nunca é chamado por padrão:
+`thumbnails_sheet.png` é extraído via FFmpeg e `qa_contact_sheet.png` é
+best-effort quando `melt` existe; sem `melt`, o aviso explícito
+`qa_contact_sheet_skipped:melt_not_found` não quebra `.kdenlive`, thumbnails,
+`YOUTUBE_UPLOAD.md` nem dashboard. O showcase tenta `vf-decup` nativamente
+primeiro e só usa o seed derivado do `vf-cut` quando o motor retorna
+`aligner_unavailable`, registrando `execution_mode` (`native` ou
+`seeded_fallback_aligner_unavailable`) no relatório e no comparativo.
 
 ## Arquitetura de pastas
 
@@ -238,6 +267,47 @@ cards, schemas e templates built-in vêm do `vf-mograph` via CLI JSON
 compatível com Kdenlive (`export-plan-json` / `/api/export/kdenlive-plan`, sem
 exportador FCPXML). Documentação completa: [docs/VAULT_E_ENUM.md](docs/VAULT_E_ENUM.md).
 
+Para popular o Vault em lote a partir de pastas locais (vídeos, imagens, SFX e
+músicas) ou da mídia aprovada em `~/.vf-studio/approved/`:
+
+```bat
+videoflow.bat vault-import --from-approved --auto-approve
+videoflow.bat vault-import --videos "C:\midia\videos" --images "C:\midia\imagens" --sfx "C:\midia\sfx" --music "C:\midia\musicas" --tags tema:meu-canal --auto-approve
+```
+
+A importação é idempotente por SHA-256 (`imported`/`reused`/`errors`), ignora
+ocultos, `.tmp` e arquivos vazios e, com `--auto-approve`, publica os assets
+imediatamente no `catalog-enum`.
+
+### Revisão automática da decupagem (`review_checklist.md`)
+
+Ao persistir um plano com pendências (`residual_repetitions`,
+`heard_repetitions`/`verify_summary`, `destructive_drop_warnings` ou
+`broken_continuity_warnings`), `vf-cut` e `vf-decup` gravam atomicamente em
+`work_dir`:
+
+- `review_checklist.md`: tabela com `clip_id`/`segment_id`, tipo, relógios
+  `edit_sec` e `source_sec` em `MM:SS.ss`, texto e comando pronto (incluindo
+  `@arquivo.json`);
+- `review_patch_template.json` (`vf-cut`) ou `review_discard_template.json`
+  (`vf-decup`): JSON UTF-8 complementar para edição e passagem via
+  `'@arquivo.json'` no PowerShell.
+
+Planos limpos geram apenas o status limpo, sem template vazio. O caminho
+`review_checklist.md` também aparece em
+`DecupResult.review_summary["artifacts"]["review_checklist_path"]`.
+
+### Caches de desempenho
+
+- `probe_media` usa cache em memória por `(path, size, mtime)` (FIFO 512) e
+  `compute_video_fingerprint` combina cache em memória com sidecar atômico
+  `_fingerprints.json`, respeitando `VF_STUDIO_DISABLE_SHARED_CACHE=1`.
+- O `vf-mograph` reutiliza uma sessão Playwright compartilhada (`reuse_render_browser`/`current_render_browser`) sem abrir navegador em cache hits.
+- Camas musicais curtas (`< 30 s`, `loop=True`) em timelines `>= 60 s` são
+  pré-montadas em WAV tiled contínuo (`>= 60 s`, crossfade de 0.15 s) no
+  `vf-audio`, reduzindo drasticamente as entradas `<entry>`/`<filter>` no
+  `.kdenlive`.
+
 ## Teste rápido e receitas
 
 - `videoflow.bat test-quick` prepara `TesteRapido/` com `opencode.json`,
@@ -245,9 +315,15 @@ exportador FCPXML). Documentação completa: [docs/VAULT_E_ENUM.md](docs/VAULT_E
   `.opencode/command/`, incluindo `teste-completo.md` e `testar-vf-decup.md`)
   e `vault_seed/`.
 - `videoflow.bat test-showcase --synthetic` roda o teste completo dual
-  (`vf-cut` + `vf-decup`) com Golden Set, `decup_comparison.html` e Shorts,
-  sem `melt`. Com um vídeo real na raiz e sem `golden_reference.json`, o
-  comparativo usa `golden_mode="auto_baseline"`.
+  (`vf-cut` + `vf-decup`) com Golden Set, `decup_comparison.html`, 7
+  `.kdenlive` em `<showcase_out>/kdenlive/`, Shorts atuais/legados e
+  entregáveis de QA/release, sem `melt`. Com um vídeo real na raiz e sem
+  `golden_reference.json`, o comparativo usa `golden_mode="auto_baseline"`.
+- `docs/DECUP_ENGINES.md` documenta o cache ASR compartilhado
+  (`<video_cache>/asr_shared/asr_<model>_<lang>.json`), `update_mode="merge"`,
+  o loop de convergência pós-verify, `discard_range_suggestion` de
+  `dead_silences` e o status tripartido `ok` / `ok_with_advisories` /
+  `needs_review`.
 - As 15 receitas ficam em `recipes/` (por exemplo `recipes/teste_completo.md`,
   `recipes/youtube.md`, `recipes/shorts.md`, `recipes/testar_vf_decup.md`). No
   OpenCode, use os comandos `/teste-completo` ou `/testar-vf-decup` ou peça o
@@ -296,13 +372,13 @@ releases existentes nunca são reutilizados; cada release sobe a versão. Em
 falha de validação, `git`, `repomix` ou `gh`, o comando retorna exit code `1`
 fail-closed.
 
-Os arquivos gerados usam a versão de `pyproject.toml` (`1.0.2`):
+Os arquivos gerados usam a versão de `pyproject.toml` (`1.0.3`):
 
-- `releases/repomix-videoflow-v1.0.2.md` (consolidado);
-- `releases/repomix-videoflow-v1.0.2-src.md` (src/docs/contratos);
-- `releases/repomix-videoflow-v1.0.2-src-core-decup.md` (inclui `vf-planner`);
-- `releases/repomix-videoflow-v1.0.2-src-media-vault.md`;
-- `releases/videoflow-studio-v1.0.2-windows.zip`;
+- `releases/repomix-videoflow-v1.0.3.md` (consolidado);
+- `releases/repomix-videoflow-v1.0.3-src.md` (src/docs/contratos);
+- `releases/repomix-videoflow-v1.0.3-src-core-decup.md` (inclui `vf-planner`);
+- `releases/repomix-videoflow-v1.0.3-src-media-vault.md`;
+- `releases/videoflow-studio-v1.0.3-windows.zip`;
 - `releases/SHA256SUMS.txt`.
 
 `Legado/`, `.venv/`, `.git/`, caches, `.env` real, `TesteRapido/`, artefatos de
@@ -321,21 +397,25 @@ faltarem. Os `.bat` são normalizados em CRLF no empacotamento. Configs:
 | `VF_STUDIO_VIDEO_CACHE_DIR` | Raiz do cache compartilhado por fingerprint de vídeo (`vf-cut`/`vf-decup`/orquestrador); no showcase equivale a `--decup-cache-dir <dir>` |
 | `HF_HUB_DISABLE_SYMLINKS_WARNING=1` | Silencia avisos de symlink do cache Hugging Face no Windows (definido pelos `.bat` quando ausente) |
 | `UV_LINK_MODE=copy` | Evita avisos de hardlink/symlink do `uv` em volumes Windows (definido pelos `.bat` quando ausente) |
-| `VF_STUDIO_DISABLE_SHARED_CACHE=1` | Desliga o reuso de `_vf_cache` |
+| `VF_STUDIO_DISABLE_SHARED_CACHE=1` | Desliga o reuso de `_vf_cache` e do cache ASR compartilhado entre motores (`asr_shared/`) |
 
 No PowerShell: `$env:VF_STUDIO_VIDEO_CACHE_DIR = "C:\cache\videoflow"`; para
 JSON inline em CLI use `'@arquivo.json'` (aspas simples protegem o `@`).
 
 ## Chaves de API e mídia local
 
-Copie `.env.example` para `.env` ou rode `videoflow.bat apis` (o assistente
-grava em `~/.vf-studio/.env` e espelha no `.env` local existente). O install
-também pode importar chaves existentes de `Legado/VF_Studio/.env` via
-`configure_apis.py --import-legacy`: apenas chaves ausentes/vazias são
-copiadas, nunca há sobrescrita e nenhum valor completo é impresso. Nenhuma
-chave é impressa por completo. Sem chaves, os provedores keyless e as pastas
-locais aprovadas continuam funcionando. Guia completo:
-[docs/APIS_E_CHAVES.md](docs/APIS_E_CHAVES.md).
+Copie `.env.example` para `.env` ou rode `videoflow.bat apis` (ou
+`videoflow.bat configure-apis`) (o assistente grava em `~/.vf-studio/.env` e
+espelha no `.env` local existente). Use
+`configure_apis.py --import-legacy-auto` (ou
+`videoflow.bat configure-apis --import-legacy-auto`) para detectar
+`Legado/VF_Studio/.env` e `Legado/BRolling/.env` e importar apenas chaves
+conhecidas ausentes/vazias, nunca sobrescrevendo valores existentes e nunca
+imprimindo segredos. Nenhuma chave é impressa por completo. Sem chaves, os
+provedores keyless e as pastas locais aprovadas continuam funcionando; o
+B-roll usa `vault_first` com fallback às APIs configuradas (`--no-external-broll`
+desliga HTTP e `--ingest-external-to-vault` alimenta o Vault em best-effort).
+Guia completo: [docs/APIS_E_CHAVES.md](docs/APIS_E_CHAVES.md).
 
 ## Documentação
 

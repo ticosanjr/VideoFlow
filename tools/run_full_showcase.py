@@ -51,9 +51,25 @@ _REQUIRED_CAMERA_FX: tuple[str, ...] = (
 class ShowcaseError(RuntimeError):
     """Structured fail-closed showcase error."""
 
-    def __init__(self, code: str, message: str = "") -> None:
+    def __init__(
+        self,
+        code: str,
+        message: str = "",
+        *,
+        details: Mapping[str, Any] | None = None,
+        review_summary: Mapping[str, Any] | None = None,
+    ) -> None:
         self.code = str(code)
         self.message = str(message or code)
+        self.details = dict(details or {})
+        raw_review = review_summary
+        if raw_review is None:
+            candidate = self.details.get("review_summary")
+            if isinstance(candidate, Mapping):
+                raw_review = candidate
+        self.review_summary = (
+            dict(raw_review) if isinstance(raw_review, Mapping) else {}
+        )
         super().__init__(f"{self.code}: {self.message}")
 
 
@@ -71,6 +87,58 @@ def _write_text_atomic(path: Path, content: str) -> Path:
     finally:
         temporary.unlink(missing_ok=True)
     return target
+
+
+def find_melt() -> Any:
+    from vf_core.melt import find_melt as _find_melt
+
+    return _find_melt()
+
+
+def extract_thumbnail_candidates(*args: Any, **kwargs: Any) -> dict[str, Any]:
+    from vf_core.qa_sheet import (
+        extract_thumbnail_candidates as _extract_thumbnail_candidates,
+    )
+
+    return _extract_thumbnail_candidates(*args, **kwargs)
+
+
+def generate_qa_contact_sheet(*args: Any, **kwargs: Any) -> dict[str, Any]:
+    from vf_core.qa_sheet import (
+        generate_qa_contact_sheet as _generate_qa_contact_sheet,
+    )
+
+    return _generate_qa_contact_sheet(*args, **kwargs)
+
+
+def build_project_dashboard_html(
+    output_dir: Path,
+    *,
+    job_state_path: Path | None = None,
+) -> Path:
+    from vf_core.workspace import (
+        build_project_dashboard_html as _build_project_dashboard_html,
+    )
+
+    return _build_project_dashboard_html(
+        output_dir,
+        job_state_path=job_state_path,
+    )
+
+
+def build_youtube_upload_md(
+    output_dir: Path,
+    *,
+    job_state_path: Path | None = None,
+) -> Path:
+    from vf_core.workspace import (
+        build_youtube_upload_md as _build_youtube_upload_md,
+    )
+
+    return _build_youtube_upload_md(
+        output_dir,
+        job_state_path=job_state_path,
+    )
 
 
 def _structured_worker_runner(
@@ -182,6 +250,220 @@ def _decup_failure(report: Any) -> tuple[str, str]:
     return code, message
 
 
+def _decup_failure_details(report: Any) -> tuple[dict[str, Any], dict[str, Any]]:
+    errors = list(getattr(report, "errors", []) or [])
+    first = (
+        errors[0]
+        if errors and isinstance(errors[0], Mapping)
+        else {}
+    )
+    details: dict[str, Any] = {}
+    raw_details = first.get("details")
+    if isinstance(raw_details, Mapping):
+        details.update(dict(raw_details))
+    for key in (
+        "review_summary",
+        "blocking_reasons",
+        "plan_path",
+        "verify_report_path",
+        "verify_script_path",
+        "dead_silences_count",
+        "residual_repetitions_count",
+        "heard_repetitions_count",
+        "destructive_warnings_count",
+        "top_pending_clips",
+    ):
+        if key in first and key not in details:
+            details[key] = first[key]
+    review: dict[str, Any] = {}
+    raw_review = details.get("review_summary")
+    if isinstance(raw_review, Mapping):
+        review = dict(raw_review)
+    elif any(
+        key in details
+        for key in (
+            "blocking_reasons",
+            "residual_repetitions_count",
+            "heard_repetitions_count",
+            "artifacts",
+        )
+    ):
+        review = dict(details)
+    return details, review
+
+
+def _read_json_object_safe(path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        return {}
+    try:
+        payload = json.loads(Path(path).read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return {}
+    return dict(payload) if isinstance(payload, Mapping) else {}
+
+
+def _top_pending_clips_from_plan(
+    plan_payload: Mapping[str, Any],
+    limit: int = 5,
+) -> list[dict[str, Any]]:
+    entries: list[dict[str, Any]] = []
+    seen: set[str] = set()
+
+    def _add(clip_id: object, reason: str) -> None:
+        if len(entries) >= limit or clip_id is None:
+            return
+        key = str(clip_id)
+        if key in seen:
+            return
+        seen.add(key)
+        entries.append({"clip_id": clip_id, "reason": reason})
+
+    for item in plan_payload.get("residual_repetitions") or []:
+        if not isinstance(item, Mapping):
+            continue
+        sentence_ids = item.get("sentence_ids")
+        clip_id = (
+            sentence_ids[0]
+            if isinstance(sentence_ids, list) and sentence_ids
+            else None
+        )
+        _add(clip_id, str(item.get("kind") or "residual_repetition"))
+        if len(entries) >= limit:
+            break
+    for item in plan_payload.get("destructive_drop_warnings") or []:
+        if not isinstance(item, Mapping):
+            continue
+        _add(
+            item.get("clip_id"),
+            str(item.get("reason") or "destructive_drop_unconfirmed"),
+        )
+        if len(entries) >= limit:
+            break
+    for item in plan_payload.get("pending_heard_repetitions") or []:
+        if not isinstance(item, Mapping):
+            continue
+        clip_ids = item.get("clip_ids")
+        clip_id = (
+            clip_ids[0]
+            if isinstance(clip_ids, list) and clip_ids
+            else None
+        )
+        _add(clip_id, str(item.get("kind") or "verify_heard_repetition"))
+        if len(entries) >= limit:
+            break
+    return entries[:limit]
+
+
+def _review_summary_from_work_dir(work_dir: Path) -> dict[str, Any]:
+    """Build the same actionable review_summary vf-cut emits for needs_review."""
+    work = Path(work_dir).expanduser()
+    plan_path_candidate = work / "cut_plan.json"
+    verify_report_candidate = work / "verify_report.json"
+    verify_script_candidate = work / "verify_script.md"
+    plan = _read_json_object_safe(plan_path_candidate)
+    verify = _read_json_object_safe(verify_report_candidate)
+    raw_verify_summary = plan.get("verify_summary")
+    verify_summary = (
+        dict(raw_verify_summary)
+        if isinstance(raw_verify_summary, Mapping)
+        else {}
+    )
+    raw_blocking = plan.get("blocking_reasons")
+    if isinstance(raw_blocking, list):
+        blocking_reasons = [str(item) for item in raw_blocking if str(item)]
+    else:
+        explicit = verify.get("blocking_reasons") or verify_summary.get(
+            "blocking_reasons"
+        )
+        blocking_reasons = (
+            [str(item) for item in explicit if str(item)]
+            if isinstance(explicit, list)
+            else []
+        )
+    residual = plan.get("residual_repetitions")
+    pending_heard = plan.get("pending_heard_repetitions")
+    destructive = plan.get("destructive_drop_warnings")
+    if isinstance(pending_heard, list):
+        heard_count = len(pending_heard)
+    else:
+        raw_count = verify.get("heard_repetitions_count")
+        if not isinstance(raw_count, (int, float)) or isinstance(raw_count, bool):
+            raw_count = verify_summary.get("heard_repetitions_count")
+        heard_count = (
+            max(0, int(raw_count))
+            if isinstance(raw_count, (int, float))
+            and not isinstance(raw_count, bool)
+            else len(verify.get("heard_repetitions") or [])
+            if isinstance(verify.get("heard_repetitions"), list)
+            else 0
+        )
+    plan_path = str(plan.get("plan_path") or "").strip()
+    if not plan_path:
+        plan_path = str(plan_path_candidate.resolve())
+    verify_report_path = str(
+        verify_summary.get("verify_report_path")
+        or plan.get("verify_report_path")
+        or verify.get("verify_report_path")
+        or ""
+    ).strip()
+    if not verify_report_path:
+        verify_report_path = str(verify_report_candidate.resolve())
+    verify_script_path = str(
+        verify_summary.get("verify_script_path")
+        or plan.get("verify_script_path")
+        or verify.get("verify_script_path")
+        or ""
+    ).strip()
+    if not verify_script_path:
+        verify_script_path = str(verify_script_candidate.resolve())
+    dead_silences_count = verify.get("dead_silences_count")
+    if not isinstance(dead_silences_count, (int, float)) or isinstance(
+        dead_silences_count, bool
+    ):
+        dead_list = verify.get("dead_silences")
+        dead_silences_count = len(dead_list) if isinstance(dead_list, list) else 0
+    summary: dict[str, Any] = {
+        "blocking_reasons": blocking_reasons,
+        "residual_repetitions_count": (
+            len(residual) if isinstance(residual, list) else 0
+        ),
+        "heard_repetitions_count": heard_count,
+        "destructive_warnings_count": (
+            len(destructive) if isinstance(destructive, list) else 0
+        ),
+        "dead_silences_count": max(0, int(dead_silences_count)),
+        "top_pending_clips": _top_pending_clips_from_plan(plan),
+        "artifacts": {
+            "cut_plan_path": plan_path,
+            "verify_report_path": verify_report_path,
+            "verify_script_path": verify_script_path,
+        },
+    }
+    return summary
+
+
+def _review_summary_from_exception(exc: BaseException) -> dict[str, Any]:
+    direct = getattr(exc, "review_summary", None)
+    if isinstance(direct, Mapping) and direct:
+        return dict(direct)
+    details = getattr(exc, "details", None)
+    if isinstance(details, Mapping):
+        nested = details.get("review_summary")
+        if isinstance(nested, Mapping) and nested:
+            return dict(nested)
+        if any(
+            key in details
+            for key in (
+                "blocking_reasons",
+                "residual_repetitions_count",
+                "heard_repetitions_count",
+                "artifacts",
+            )
+        ):
+            return dict(details)
+    return {}
+
+
 def _run_decup_with_fallback(
     *,
     studio: Any,
@@ -195,6 +477,7 @@ def _run_decup_with_fallback(
     if getattr(report, "ok", False):
         return report, "native"
     code, message = _decup_failure(report)
+    details, review = _decup_failure_details(report)
     if (
         engine == "vf_decup"
         and allow_seed_fallback
@@ -205,8 +488,19 @@ def _run_decup_with_fallback(
             if getattr(retry, "ok", False):
                 return retry, "seeded_fallback_aligner_unavailable"
             retry_code, retry_message = _decup_failure(retry)
-            raise ShowcaseError(retry_code, retry_message)
-    raise ShowcaseError(code, message)
+            retry_details, retry_review = _decup_failure_details(retry)
+            raise ShowcaseError(
+                retry_code,
+                retry_message,
+                details=retry_details,
+                review_summary=retry_review,
+            )
+    raise ShowcaseError(
+        code,
+        message,
+        details=details,
+        review_summary=review,
+    )
 
 
 def _escape(value: Any) -> str:
@@ -600,8 +894,7 @@ def _install_pre_revised_job_state(
         write_json_atomic,
     )
     from vf_core.envelope import BaseTimeline
-    from vf_core.kdenlive import KdenliveProfile
-    from vf_core.multi_source import build_multi_source_timeline
+    from vf_core.multi_source import attach_auxiliary_inputs
     from vf_core.workspace import ensure_project_layout, resolve_or_copy_job_state
 
     layout = ensure_project_layout(engine_out)
@@ -623,20 +916,37 @@ def _install_pre_revised_job_state(
             "invalid_job_state",
             f"JobState sem edited_transcript_path válido: {source_path}",
         )
-    profile: KdenliveProfile | None = None
+    base: BaseTimeline | None = None
     if job.base_timeline_path:
         base_path = Path(job.base_timeline_path).expanduser()
+        if not base_path.is_absolute():
+            base_path = resolved.parent / base_path
         if base_path.is_file():
             try:
-                profile = read_json_model(base_path, BaseTimeline).profile
-            except Exception:  # noqa: BLE001 - rebuild from scratch below
-                profile = None
-    if profile is None:
-        profile = KdenliveProfile(width=1920, height=1080, fps_num=30, fps_den=1)
+                base = read_json_model(base_path, BaseTimeline)
+            except Exception:  # noqa: BLE001 - fail-closed below
+                base = None
+    if base is None:
+        raise ShowcaseError(
+            "invalid_job_state",
+            f"JobState sem base_timeline_path válido: {source_path}",
+        )
+    profile = base.profile
     try:
-        timeline = build_multi_source_timeline(list(inputs), profile)
+        timeline = attach_auxiliary_inputs(
+            base,
+            list(inputs),
+            profile,
+        )
     except Exception as exc:  # noqa: BLE001 - fail-closed multi-source
         raise ShowcaseError("multi_source_timeline_failed", str(exc)) from exc
+    if not timeline.multi_source_mode:
+        timeline = timeline.model_copy(
+            update={
+                "multi_source": True,
+                "multi_source_mode": "multi_source_single_project",
+            }
+        )
     timeline_path = layout.state_dir / f"{stem}_base_timeline.json"
     write_json_atomic(timeline_path, timeline)
     completed = ["cut", "decup"]
@@ -684,7 +994,9 @@ def _run_engine(
     seed_decup_from_cut: bool = False,
     auto_approve_clean: bool = False,
     pre_revised_job_state: Path | None = None,
+    decup_cache_dir: Path | str | None = None,
 ) -> dict[str, Any]:
+    _ = decup_cache_dir
     from vf_core.contracts import JobState, read_json_model
     from vf_core.validator import validate_final_project
 
@@ -769,15 +1081,29 @@ def _run_engine(
             vf_decup_video=engine_input,
         )
 
-    decup_report, execution_mode = _run_decup_with_fallback(
-        studio=studio,
-        decup_spec=decup_spec,
-        engine=engine,
-        allow_seed_fallback=bool(seed_decup_from_cut),
-        seed_fn=_seed_fallback,
-    )
+    decup_work_dir = engine_out / "_dados" / "intermediarios" / "decup_work"
+    try:
+        decup_report, execution_mode = _run_decup_with_fallback(
+            studio=studio,
+            decup_spec=decup_spec,
+            engine=engine,
+            allow_seed_fallback=bool(seed_decup_from_cut),
+            seed_fn=_seed_fallback,
+        )
+    except ShowcaseError as exc:
+        if exc.code == "decup_needs_review" and not exc.review_summary:
+            derived_review = _review_summary_from_work_dir(decup_work_dir)
+            exc.review_summary = derived_review
+            exc.details["review_summary"] = derived_review
+        raise
     if installed_pre_revised is not None:
         execution_mode = "pre_revised"
+    decup_cache_hit = bool(getattr(decup_report, "cache_hit", False))
+    decup_origin = (
+        "pre_revised"
+        if installed_pre_revised is not None
+        else ("cache" if decup_cache_hit else "native")
+    )
     job_path = Path(decup_report.job_state_path)
     job = read_json_model(job_path, JobState)
     transcript_path = Path(job.edited_transcript_path)
@@ -850,6 +1176,9 @@ def _run_engine(
         "status": "completed",
         "execution_mode": execution_mode,
         "decup_execution_mode": execution_mode,
+        "decup_origin": decup_origin,
+        "cache_hit": decup_cache_hit,
+        "decup_cache_hit": decup_cache_hit,
         "pre_revised_job_state": (
             str(installed_pre_revised) if installed_pre_revised is not None else ""
         ),
@@ -1185,6 +1514,21 @@ def _build_comparison(
         },
         "winner": report.winner,
         "winner_suggested": report.winner,
+        "composite_status": report.composite_status,
+        "golden_failure_reasons": {
+            engine_name: (
+                []
+                if metric.passed
+                else [str(item) for item in metric.failure_reasons]
+            )
+            for engine_name, metric in report.engines.items()
+        },
+        "decup_origin": {
+            engine_name: _decup_origin_for_summary(
+                engines.get(engine_name) or {}
+            )
+            for engine_name in ("vf_cut", "vf_decup")
+        },
         "word_diff": report.word_diff,
         "word_diff_total": report.word_diff_total,
         "warnings": report.warnings,
@@ -1192,6 +1536,586 @@ def _build_comparison(
     }
     _write_json_atomic(json_path, payload)
     return report.model_dump(mode="json"), html_path, json_path
+
+
+def _discover_applied_broll_paths(job_path: Path) -> list[str]:
+    try:
+        from vf_core.contracts import JobState, StageManifest, read_json_model
+
+        job = read_json_model(job_path, JobState)
+        raw_manifest = (job.manifests or {}).get("broll")
+        if not raw_manifest:
+            return []
+        manifest_path = Path(str(raw_manifest)).expanduser()
+        if not manifest_path.is_absolute():
+            candidates = [
+                job_path.parent / manifest_path,
+                Path(str(job.project_dir or "")).expanduser() / manifest_path,
+            ]
+            manifest_path = next(
+                (candidate for candidate in candidates if candidate.is_file()),
+                candidates[0],
+            )
+        if not manifest_path.is_file():
+            return []
+        manifest = read_json_model(manifest_path, StageManifest)
+    except Exception:  # noqa: BLE001 - fixture fallback handles absence
+        return []
+    found: list[str] = []
+    raw_applied = (manifest.meta or {}).get("applied_video_paths")
+    if isinstance(raw_applied, list):
+        for raw in raw_applied:
+            path = Path(str(raw)).expanduser()
+            if not path.is_absolute():
+                path = manifest_path.parent / path
+            if path.is_file() and str(path.resolve()) not in found:
+                found.append(str(path.resolve()))
+    for asset in manifest.assets:
+        if not asset.approved or asset.kind != "video":
+            continue
+        path = Path(str(asset.path)).expanduser()
+        if not path.is_absolute():
+            path = manifest_path.parent / path
+        if path.is_file() and str(path.resolve()) not in found:
+            found.append(str(path.resolve()))
+    return found
+
+
+def _showcase_bottom_media_paths(
+    vf_cut_job_path: Path,
+    shorts_media: Mapping[str, Any],
+    fallback: Path,
+) -> list[str]:
+    discovered = _discover_applied_broll_paths(vf_cut_job_path)
+    if len(discovered) < 2:
+        raw_clips = shorts_media.get("vault_clips")
+        if isinstance(raw_clips, (list, tuple)):
+            for raw in raw_clips:
+                path = Path(str(raw)).expanduser()
+                if path.is_file() and str(path.resolve()) not in discovered:
+                    discovered.append(str(path.resolve()))
+    if not discovered and fallback.is_file():
+        discovered.append(str(fallback.resolve()))
+    return discovered[:8]
+
+
+def _short_audio_media_files(
+    shorts_media: Mapping[str, Any],
+) -> tuple[list[Path], list[Path]]:
+    def _collect(raw: Any) -> None:
+        if isinstance(raw, (list, tuple)):
+            for item in raw:
+                _collect(item)
+            return
+        if isinstance(raw, (str, Path)) and str(raw).strip():
+            candidate = Path(str(raw)).expanduser()
+            if not candidate.is_absolute():
+                candidate = Path.cwd() / candidate
+            if candidate.is_file():
+                resolved = candidate.resolve()
+                if resolved not in collected:
+                    collected.append(resolved)
+
+    collected: list[Path] = []
+    for key in ("music_files", "music_01", "music_02", "music_tech", "music_ambient"):
+        _collect(shorts_media.get(key))
+    music_files = list(collected)
+    collected = []
+    for key in (
+        "sfx_files",
+        "sfx_whoosh",
+        "sfx_pop",
+        "sfx_impact",
+        "sfx_click",
+    ):
+        _collect(shorts_media.get(key))
+    return music_files, list(collected)
+
+
+def _short_state_duration_seconds(
+    job_state_path: Path,
+    job_payload: Mapping[str, Any],
+    *,
+    fallback: float,
+) -> float:
+    transcript_raw = str(job_payload.get("edited_transcript_path") or "").strip()
+    if transcript_raw:
+        transcript_path = Path(transcript_raw).expanduser()
+        if not transcript_path.is_absolute():
+            transcript_path = job_state_path.parent / transcript_path
+        if transcript_path.is_file():
+            try:
+                payload = _read_json(transcript_path)
+            except (OSError, ValueError):
+                payload = {}
+            raw_duration = payload.get("edited_duration_sec")
+            if isinstance(raw_duration, (int, float)) and not isinstance(
+                raw_duration, bool
+            ):
+                if float(raw_duration) > 0:
+                    return float(raw_duration)
+    base_raw = str(job_payload.get("base_timeline_path") or "").strip()
+    if base_raw:
+        base_path = Path(base_raw).expanduser()
+        if not base_path.is_absolute():
+            base_path = job_state_path.parent / base_path
+        if base_path.is_file():
+            try:
+                payload = _read_json(base_path)
+            except (OSError, ValueError):
+                payload = {}
+            raw_duration = payload.get("edited_duration_sec")
+            if isinstance(raw_duration, (int, float)) and not isinstance(
+                raw_duration, bool
+            ):
+                if float(raw_duration) > 0:
+                    return float(raw_duration)
+    reported = job_payload.get("duration_sec")
+    if isinstance(reported, (int, float)) and not isinstance(reported, bool):
+        if float(reported) > 0:
+            return float(reported)
+    return max(0.2, float(fallback))
+
+
+def _enrich_showcase_short(
+    *,
+    workspace: Path,
+    short_name: str,
+    job_state_path: Path,
+    payload: Mapping[str, Any] | None = None,
+    shorts_media: Mapping[str, Any] | None = None,
+    vault_data_dir: Path | str | None = None,
+    recipe: Any = None,
+    fallback_duration: float = 8.0,
+    fallback_source_video: str = "",
+) -> tuple[dict[str, Any], list[str], list[str]]:
+    """Attach 9:16 MoGraph, captions and ducked Vault audio to one Short."""
+    from vf_core.contracts import safe_area_for
+    from vf_core.profiles import load_channel_profile
+    from vf_core.workspace import ensure_project_layout
+
+    errors: list[str] = []
+    warnings: list[str] = []
+    info: dict[str, Any] = {}
+    payload_map = payload if isinstance(payload, Mapping) else {}
+    try:
+        raw_job = _read_json(job_state_path)
+    except (OSError, ValueError):
+        raw_job = {}
+    job_payload: Mapping[str, Any] = (
+        raw_job if isinstance(raw_job, Mapping) else {}
+    )
+    project_dir_raw = (
+        str(job_payload.get("project_dir") or "").strip()
+        or str(payload_map.get("output_dir") or "").strip()
+    )
+    if project_dir_raw:
+        project_dir = Path(project_dir_raw).expanduser()
+        if not project_dir.is_absolute():
+            project_dir = Path.cwd() / project_dir
+    else:
+        state_parent = job_state_path.parent
+        if (
+            state_parent.name == "state"
+            and state_parent.parent.name == "_dados"
+        ):
+            project_dir = state_parent.parent.parent
+        else:
+            project_dir = state_parent
+    project_dir = project_dir.resolve()
+    layout = ensure_project_layout(project_dir)
+    duration = _short_state_duration_seconds(
+        job_state_path,
+        job_payload,
+        fallback=fallback_duration,
+    )
+    source_video = (
+        str(job_payload.get("source_video") or "").strip()
+        or str(fallback_source_video or "").strip()
+    )
+    profile_name = str(
+        job_payload.get("channel_profile") or "bernardes_ai"
+    ).strip() or "bernardes_ai"
+    try:
+        profile = load_channel_profile(
+            profile_name,
+            search_from=workspace,
+        )
+    except ValueError:
+        profile = load_channel_profile(
+            "bernardes_ai",
+            search_from=workspace,
+        )
+
+    def _payload_warnings(payload: Mapping[str, Any]) -> list[str]:
+        raw = payload.get("warnings")
+        if not isinstance(raw, list):
+            return []
+        return [
+            str(item)
+            for item in raw
+            if isinstance(item, (str, int, float))
+        ]
+
+    mograph_enabled = (
+        True if recipe is None else bool(getattr(recipe, "mograph_enabled", True))
+    )
+    mograph_asset_id = f"{short_name}_lower_third"
+    if mograph_enabled:
+        template = "lower_third"
+        start_sec = min(0.15, max(0.0, duration * 0.1))
+        end_sec = min(
+            max(start_sec + 0.2, duration - 0.05),
+            start_sec + min(3.0, max(0.4, duration * 0.5)),
+        )
+        if end_sec <= start_sec:
+            end_sec = start_sec + 0.2
+        mograph_duration = round(max(0.2, end_sec - start_sec), 3)
+        webm_path = layout.motion_dir / f"{short_name}_lower_third.webm"
+        webm_path.parent.mkdir(parents=True, exist_ok=True)
+        params = {
+            "name": "VideoFlow Studio",
+            "role": profile.name,
+            "title": "VideoFlow Studio",
+            "subtitle": profile.name,
+            "kicker": "Short",
+            "position": "bottom_left",
+        }
+        render_args = [
+            "render-template",
+            "--template",
+            template,
+            "--params",
+            json.dumps(params, ensure_ascii=False),
+            "--out",
+            str(webm_path),
+            "--aspect-preset",
+            "portrait_9_16",
+            "--duration",
+            str(mograph_duration),
+            "--theme",
+            profile.theme,
+        ]
+        try:
+            render_payload = _run_worker_json(
+                workspace,
+                "vf-mograph",
+                "vf-mograph",
+                render_args,
+                timeout=300.0,
+            )
+        except Exception as exc:  # noqa: BLE001 - fail-closed report
+            render_payload = {
+                "ok": False,
+                "error_code": type(exc).__name__,
+                "message": str(exc),
+            }
+        warnings.extend(_payload_warnings(render_payload))
+        if render_payload.get("ok") is True and render_payload.get("has_alpha") is False:
+            errors.append(
+                f"short_{short_name}_mograph_alpha_missing:mograph_alpha_missing"
+            )
+        elif render_payload.get("ok") is not True:
+            code = str(
+                render_payload.get("error_code")
+                or render_payload.get("error")
+                or "render_failed"
+            )
+            errors.append(f"short_{short_name}_mograph_failed:{code}")
+        else:
+            raw_path = str(
+                render_payload.get("path")
+                or render_payload.get("output_path")
+                or webm_path
+            )
+            resolved_webm = Path(raw_path).expanduser()
+            if not resolved_webm.is_absolute():
+                resolved_webm = project_dir / resolved_webm
+            if (
+                render_payload.get("has_alpha") is not True
+                and resolved_webm.suffix.lower() == ".webm"
+                and resolved_webm.is_file()
+            ):
+                from vf_core.ffmpeg import probe_webm_has_alpha
+
+                if not probe_webm_has_alpha(resolved_webm):
+                    errors.append(
+                        f"short_{short_name}_mograph_alpha_missing:"
+                        "mograph_alpha_missing"
+                    )
+                    render_payload = {"ok": False}
+            if render_payload.get("ok") is True:
+                items_path = (
+                    layout.state_dir
+                    / f"short_{short_name}_motion_items.json"
+                )
+                items_path.parent.mkdir(parents=True, exist_ok=True)
+                motion_items = [
+                    {
+                        "asset_id": mograph_asset_id,
+                        "kind": "graphic",
+                        "template": template,
+                        "params": params,
+                        "local_path": str(resolved_webm.resolve()),
+                        "start_sec": round(start_sec, 3),
+                        "end_sec": round(end_sec, 3),
+                        "approved": True,
+                        "aspect_preset": "portrait_9_16",
+                        "safe_area": safe_area_for(
+                            "portrait_9_16"
+                        ).model_dump(mode="json"),
+                        "dock": "auto",
+                        "enforce_reading_time": False,
+                        "provider": "vf-mograph",
+                        "creator": "vf-mograph",
+                        "license": "generated",
+                    }
+                ]
+                _write_json_atomic(items_path, motion_items)
+                apply_args = [
+                    "apply",
+                    "--output-dir",
+                    str(project_dir),
+                    "--job-state",
+                    str(job_state_path),
+                    "--items",
+                    str(items_path),
+                    "--review",
+                    "--fallback-matte-error",
+                ]
+                if source_video:
+                    apply_args.extend(["--video", source_video])
+                try:
+                    apply_payload = _run_worker_json(
+                        workspace,
+                        "vf-mograph",
+                        "vf-mograph",
+                        apply_args,
+                        timeout=300.0,
+                    )
+                except Exception as exc:  # noqa: BLE001 - fail-closed report
+                    apply_payload = {
+                        "ok": False,
+                        "error_code": type(exc).__name__,
+                        "message": str(exc),
+                    }
+                warnings.extend(_payload_warnings(apply_payload))
+                if apply_payload.get("ok") is not True:
+                    code = str(
+                        apply_payload.get("error_code")
+                        or apply_payload.get("error")
+                        or "apply_failed"
+                    )
+                    errors.append(
+                        f"short_{short_name}_mograph_apply_failed:{code}"
+                    )
+                info["mograph_webm_path"] = str(resolved_webm.resolve())
+                info["mograph_manifest_path"] = str(
+                    apply_payload.get("manifest_path") or ""
+                )
+
+    captions_enabled = (
+        True
+        if recipe is None
+        else str(getattr(recipe, "captions_mode", "smart")) != "off"
+    )
+    if captions_enabled:
+        captions_args = [
+            "generate",
+            "--output-dir",
+            str(project_dir),
+            "--job-state",
+            str(job_state_path),
+            "--preset",
+            "opus_punch",
+            "--mode",
+            "full",
+            "--align-words",
+            "auto",
+            "--caption-size",
+            "grande",
+            "--caption-position",
+            "lower_third",
+            "--channel-profile",
+            profile.name,
+            "--theme",
+            profile.theme,
+        ]
+        try:
+            captions_payload = _run_worker_json(
+                workspace,
+                "vf-captions",
+                "vf-captions",
+                captions_args,
+                timeout=300.0,
+            )
+        except Exception as exc:  # noqa: BLE001 - fail-closed report
+            captions_payload = {
+                "ok": False,
+                "error_code": type(exc).__name__,
+                "message": str(exc),
+            }
+        warnings.extend(_payload_warnings(captions_payload))
+        if captions_payload.get("ok") is not True:
+            code = str(
+                captions_payload.get("error_code")
+                or captions_payload.get("error")
+                or "captions_failed"
+            )
+            errors.append(f"short_{short_name}_captions_failed:{code}")
+        else:
+            info["captions_ass_path"] = str(
+                captions_payload.get("ass_path") or ""
+            )
+            info["captions_manifest_path"] = str(
+                captions_payload.get("manifest_path") or ""
+            )
+
+    music_files, sfx_files = _short_audio_media_files(
+        shorts_media if isinstance(shorts_media, Mapping) else {}
+    )
+    music_enabled = (
+        True if recipe is None else bool(getattr(recipe, "music_enabled", True))
+    )
+    sfx_enabled = (
+        True if recipe is None else bool(getattr(recipe, "sfx_enabled", True))
+    )
+    music_placements: list[dict[str, Any]] = []
+    if music_enabled and music_files:
+        music_path = music_files[0]
+        music_placements.append(
+            {
+                "asset_id": f"{short_name}_music",
+                "local_path": str(music_path),
+                "start_sec": 0.0,
+                "end_sec": round(max(0.2, duration), 3),
+                "loop": False,
+                "base_gain_db": float(
+                    getattr(recipe, "music_base_gain_db", -18.0)
+                ),
+                "duck_gain_db": float(
+                    getattr(recipe, "music_duck_gain_db", -28.0)
+                ),
+                "fade_in_sec": 1.0,
+                "fade_out_sec": 1.5,
+                "approved": True,
+                "title": music_path.stem,
+                "provider": "local",
+                "license": "local_curated",
+            }
+        )
+    sfx_placements: list[dict[str, Any]] = []
+    if sfx_enabled and sfx_files:
+        for index, sfx_path in enumerate(sfx_files[:2]):
+            fraction = 0.08 if index == 0 else 0.55
+            at_sec = min(
+                max(0.1, duration * fraction),
+                max(0.0, duration - 0.1),
+            )
+            max_duration = round(
+                min(1.0, max(0.1, duration - at_sec)),
+                3,
+            )
+            stem = sfx_path.stem.casefold()
+            category = (
+                "pop"
+                if "pop" in stem
+                else "impact"
+                if "impact" in stem
+                else "click"
+                if "click" in stem
+                else "whoosh"
+            )
+            sfx_placements.append(
+                {
+                    "asset_id": f"{short_name}_sfx_{index + 1:02d}",
+                    "local_path": str(sfx_path),
+                    "at_sec": round(at_sec, 3),
+                    "max_duration_sec": max_duration,
+                    "category": category,
+                    "gain_db": -18.0,
+                    "align_peak": True,
+                    "sync_to_visual": True,
+                    "reason": "short_peak_sync",
+                    "title": sfx_path.stem,
+                    "provider": "local",
+                    "license": "local_curated",
+                    "approved": True,
+                    "event_asset_id": mograph_asset_id,
+                    "peak_frame_ms": 250,
+                }
+            )
+    music_json_path: Path | None = None
+    if music_placements:
+        music_json_path = (
+            layout.state_dir / f"short_{short_name}_music.json"
+        )
+        music_json_path.parent.mkdir(parents=True, exist_ok=True)
+        _write_json_atomic(music_json_path, music_placements)
+    sfx_json_path: Path | None = None
+    if sfx_placements:
+        sfx_json_path = layout.state_dir / f"short_{short_name}_sfx.json"
+        sfx_json_path.parent.mkdir(parents=True, exist_ok=True)
+        _write_json_atomic(sfx_json_path, sfx_placements)
+    audio_args = [
+        "apply",
+        "--output-dir",
+        str(project_dir),
+        "--job-state",
+        str(job_state_path),
+        "--normalize-dialogue",
+        "--dialogue-mode",
+        "auto",
+        "--target-lufs",
+        "-16.0",
+        "--voice-polish",
+        profile.voice_polish,
+        "--ducking-mode",
+        profile.ducking_mode,
+        "--review",
+    ]
+    if source_video:
+        audio_args.extend(["--video", source_video])
+    if music_json_path is not None:
+        audio_args.extend(["--music", str(music_json_path)])
+    if sfx_json_path is not None:
+        audio_args.extend(["--sfx", str(sfx_json_path)])
+    if vault_data_dir is not None and str(vault_data_dir).strip():
+        audio_args.extend(["--vault-data-dir", str(vault_data_dir)])
+    try:
+        audio_payload = _run_worker_json(
+            workspace,
+            "vf-audio",
+            "vf-audio",
+            audio_args,
+            timeout=300.0,
+        )
+    except Exception as exc:  # noqa: BLE001 - fail-closed report
+        audio_payload = {
+            "ok": False,
+            "error_code": type(exc).__name__,
+            "message": str(exc),
+        }
+    warnings.extend(_payload_warnings(audio_payload))
+    if audio_payload.get("ok") is not True:
+        code = str(
+            audio_payload.get("error_code")
+            or audio_payload.get("error")
+            or "audio_failed"
+        )
+        errors.append(f"short_{short_name}_audio_failed:{code}")
+    else:
+        info["audio_manifest_path"] = str(
+            audio_payload.get("manifest_path") or ""
+        )
+        info["dialogue_wav_path"] = str(
+            audio_payload.get("dialogue_wav_path") or ""
+        )
+        info["music_count"] = int(audio_payload.get("music_count") or 0)
+        info["sfx_count"] = int(audio_payload.get("sfx_count") or 0)
+    info["project_dir"] = str(project_dir)
+    info["duration_sec"] = round(duration, 3)
+    return info, errors, warnings
 
 
 def _create_shorts(
@@ -1203,16 +2127,17 @@ def _create_shorts(
     vf_cut_duration: float,
     b_roll_source: Path,
     vf_cut_kdenlive_path: str = "",
+    vault_data_dir: Path | str | None = None,
+    recipe: Any = None,
 ) -> tuple[dict[str, str], list[str]]:
     from vf_core.envelope import compile_envelope_kdenlive
 
-    _ = vf_cut_duration, vf_cut_kdenlive_path
     shorts_dir = showcase_out / "shorts"
     projects_dir = shorts_dir / "_projects"
     projects_dir.mkdir(parents=True, exist_ok=True)
     errors: list[str] = []
     outputs: dict[str, str] = {}
-    meta: dict[str, Any] = {"jobs": {}, "warnings": []}
+    meta: dict[str, Any] = {"jobs": {}, "warnings": [], "effects": {}}
 
     def _payload_warnings(payload: Mapping[str, Any]) -> list[str]:
         raw = payload.get("warnings")
@@ -1220,6 +2145,11 @@ def _create_shorts(
             return []
         return [str(item) for item in raw if isinstance(item, (str, int, float))]
 
+    bottom_paths = _showcase_bottom_media_paths(
+        vf_cut_job_path,
+        shorts_media,
+        b_roll_source,
+    )
     derived_command = [
         "create",
         "--output-dir",
@@ -1230,12 +2160,18 @@ def _create_shorts(
         "from_long_job",
         "--layout",
         "broll_with_face_pip",
-        "--bottom-media",
-        str(b_roll_source),
         "--short-name",
         "short_derived_9x16",
         "--no-track-face",
     ]
+    if len(bottom_paths) >= 2:
+        derived_command.extend(
+            ["--bottom-media-paths", ",".join(bottom_paths)]
+        )
+    else:
+        derived_command.extend(
+            ["--bottom-media", str(b_roll_source)]
+        )
     derived = _run_worker_json(
         workspace,
         "vf-shorts",
@@ -1256,27 +2192,54 @@ def _create_shorts(
             errors.append("short_derived_job_state_missing")
         else:
             meta["jobs"]["derived"] = str(nested_job.resolve())
+            derived_info, derived_errors, derived_warnings = (
+                _enrich_showcase_short(
+                    workspace=workspace,
+                    short_name="short_derived_9x16",
+                    job_state_path=nested_job,
+                    payload=derived,
+                    shorts_media=shorts_media,
+                    vault_data_dir=vault_data_dir,
+                    recipe=recipe,
+                    fallback_duration=min(
+                        60.0,
+                        max(0.2, float(vf_cut_duration or 9.0)),
+                    ),
+                    fallback_source_video=str(b_roll_source),
+                )
+            )
+            meta["warnings"].extend(derived_warnings)
+            errors.extend(derived_errors)
+            meta["effects"]["derived"] = derived_info
             try:
                 compile_envelope_kdenlive(nested_job, target)
                 outputs["derived"] = str(target.resolve())
             except Exception as exc:  # noqa: BLE001 - fail-closed report
                 errors.append(f"short_derived_compile_failed:{type(exc).__name__}")
+    short_vertical_path = str(
+        shorts_media.get("short_vertical") or b_roll_source
+    )
+    short_transcript_raw = str(shorts_media.get("short_transcript") or "")
     standalone_command = [
         "create",
         "--output-dir",
         str(projects_dir),
         "--video",
-        str(shorts_media["short_vertical"]),
-        "--transcript",
-        str(shorts_media["short_transcript"]),
-        "--source-mode",
-        "standalone_vertical",
-        "--layout",
-        "full_face",
-        "--short-name",
-        "short_standalone_9x16",
-        "--no-track-face",
+        short_vertical_path,
     ]
+    if short_transcript_raw.strip():
+        standalone_command.extend(["--transcript", short_transcript_raw])
+    standalone_command.extend(
+        [
+            "--source-mode",
+            "standalone_vertical",
+            "--layout",
+            "full_face",
+            "--short-name",
+            "short_standalone_9x16",
+            "--no-track-face",
+        ]
+    )
     standalone = _run_worker_json(
         workspace,
         "vf-shorts",
@@ -1301,6 +2264,38 @@ def _create_shorts(
             errors.append("short_standalone_job_state_missing")
         else:
             meta["jobs"]["standalone"] = str(nested_job.resolve())
+            standalone_fallback_duration = 8.0
+            if short_transcript_raw.strip():
+                transcript_candidate = Path(short_transcript_raw).expanduser()
+                if not transcript_candidate.is_absolute():
+                    transcript_candidate = Path.cwd() / transcript_candidate
+                if transcript_candidate.is_file():
+                    try:
+                        transcript_payload = _read_json(transcript_candidate)
+                    except (OSError, ValueError):
+                        transcript_payload = {}
+                    raw_duration = transcript_payload.get("edited_duration_sec")
+                    if isinstance(raw_duration, (int, float)) and not isinstance(
+                        raw_duration, bool
+                    ):
+                        if float(raw_duration) > 0:
+                            standalone_fallback_duration = float(raw_duration)
+            standalone_info, standalone_errors, standalone_warnings = (
+                _enrich_showcase_short(
+                    workspace=workspace,
+                    short_name="short_standalone_9x16",
+                    job_state_path=nested_job,
+                    payload=standalone,
+                    shorts_media=shorts_media,
+                    vault_data_dir=vault_data_dir,
+                    recipe=recipe,
+                    fallback_duration=standalone_fallback_duration,
+                    fallback_source_video=short_vertical_path,
+                )
+            )
+            meta["warnings"].extend(standalone_warnings)
+            errors.extend(standalone_errors)
+            meta["effects"]["standalone"] = standalone_info
             try:
                 compile_envelope_kdenlive(nested_job, target)
                 outputs["standalone"] = str(target.resolve())
@@ -1308,6 +2303,57 @@ def _create_shorts(
                 errors.append(
                     f"short_standalone_compile_failed:{type(exc).__name__}"
                 )
+    # Legacy superset: three distinct 9:16 Shorts (full_face,
+    # split_screen with auto Vault/broll bottom media, screen_speaker_split).
+    legacy_specs: tuple[tuple[str, str], ...] = (
+        ("short_01", "full_face"),
+        ("short_02", "split_screen"),
+        ("short_03", "screen_speaker_split"),
+    )
+    for short_name, legacy_layout in legacy_specs:
+        legacy_command = [
+            "create",
+            "--output-dir",
+            str(showcase_out),
+            "--job-state",
+            str(vf_cut_job_path),
+            "--source-mode",
+            "from_long_job",
+            "--layout",
+            legacy_layout,
+            "--short-name",
+            short_name,
+            "--no-track-face",
+        ]
+        legacy_payload = _run_worker_json(
+            workspace,
+            "vf-shorts",
+            "vf-shorts",
+            legacy_command,
+            timeout=300.0,
+        )
+        meta["warnings"].extend(_payload_warnings(legacy_payload))
+        if legacy_payload.get("ok") is not True:
+            errors.append(
+                f"{short_name}_failed:"
+                + str(
+                    legacy_payload.get("error_code")
+                    or legacy_payload.get("error")
+                    or "unknown"
+                )
+            )
+            continue
+        nested_job = Path(str(legacy_payload.get("job_state_path") or ""))
+        target = showcase_out / short_name / f"{short_name}.kdenlive"
+        if not nested_job.is_file():
+            errors.append(f"{short_name}_job_state_missing")
+            continue
+        meta["jobs"][short_name] = str(nested_job.resolve())
+        try:
+            compile_envelope_kdenlive(nested_job, target)
+            outputs[short_name] = str(target.resolve())
+        except Exception as exc:  # noqa: BLE001 - fail-closed report
+            errors.append(f"{short_name}_compile_failed:{type(exc).__name__}")
     _write_json_atomic(shorts_dir / "shorts_meta.json", meta)
     return outputs, errors
 
@@ -1317,6 +2363,11 @@ _PUBLISHED_KENLIVE_NAMES: tuple[tuple[str, str], ...] = (
     ("02_longo_vf_decup_completo_16x9", "vf_decup"),
     ("03_short_derivado_longo_9x16", "derived"),
     ("04_short_standalone_9x16", "standalone"),
+)
+_LEGACY_PUBLISHED_KENLIVE_NAMES: tuple[tuple[str, str], ...] = (
+    ("05_short_01_full_face_9x16", "short_01"),
+    ("06_short_02_split_screen_9x16", "short_02"),
+    ("07_short_03_screen_speaker_split_9x16", "short_03"),
 )
 _TRANSIENT_OUTPUT_DIRS: tuple[str, ...] = (
     "vf_cut",
@@ -1346,10 +2397,28 @@ def _prepare_showcase_out(
 ) -> None:
     """Clean output preserving user artifacts when keep_out/cache dir is active."""
     preserved = {str(name) for name in preserve_dirs}
-    preserve = bool(keep_out or decup_cache_dir is not None or preserved)
-    if not preserve:
+    preserve_cache_name = ""
+    if decup_cache_dir is not None:
+        try:
+            relative_cache = Path(decup_cache_dir).resolve().relative_to(
+                showcase_out.resolve()
+            )
+            if len(relative_cache.parts) == 1:
+                preserve_cache_name = relative_cache.name
+        except ValueError:
+            preserve_cache_name = ""
+    if not keep_out and not preserved:
         if showcase_out.exists():
-            shutil.rmtree(showcase_out)
+            if preserve_cache_name:
+                for child in list(showcase_out.iterdir()):
+                    if child.name == preserve_cache_name:
+                        continue
+                    if child.is_dir():
+                        shutil.rmtree(child)
+                    else:
+                        child.unlink(missing_ok=True)
+            else:
+                shutil.rmtree(showcase_out)
         showcase_out.mkdir(parents=True, exist_ok=True)
         return
     showcase_out.mkdir(parents=True, exist_ok=True)
@@ -1420,15 +2489,22 @@ def _publish_kdenlive_dir(
         "vf_decup": str((engines.get("vf_decup") or {}).get("kdenlive_path") or ""),
         "derived": str(shorts.get("derived") or ""),
         "standalone": str(shorts.get("standalone") or ""),
+        "short_01": str(shorts.get("short_01") or ""),
+        "short_02": str(shorts.get("short_02") or ""),
+        "short_03": str(shorts.get("short_03") or ""),
     }
     copies: dict[str, str] = {}
     missing: list[str] = []
-    for name, key in _PUBLISHED_KENLIVE_NAMES:
+    optional_legacy = {
+        key for _name, key in _LEGACY_PUBLISHED_KENLIVE_NAMES
+    }
+    for name, key in (*_PUBLISHED_KENLIVE_NAMES, *_LEGACY_PUBLISHED_KENLIVE_NAMES):
         raw_source = sources.get(key, "")
         target = dest_dir / f"{name}.kdenlive"
         source = Path(raw_source).expanduser() if raw_source else None
         if source is None or not source.is_file():
-            missing.append(name)
+            if key not in optional_legacy:
+                missing.append(name)
             continue
         source = source.resolve()
         if source == target.resolve():
@@ -1668,6 +2744,85 @@ def _validate_published_project(
         }
 
 
+def _decup_origin_for_summary(summary: Any) -> str:
+    if not isinstance(summary, Mapping):
+        return "native"
+    explicit = str(summary.get("decup_origin") or "").strip()
+    if explicit in {"native", "cache", "pre_revised"}:
+        return explicit
+    raw_mode = str(
+        summary.get("execution_mode")
+        or summary.get("decup_execution_mode")
+        or ""
+    ).strip()
+    if raw_mode == "pre_revised" or str(
+        summary.get("pre_revised_job_state") or ""
+    ).strip():
+        return "pre_revised"
+    if (
+        summary.get("cache_hit") is True
+        or summary.get("decup_cache_hit") is True
+        or raw_mode == "cache"
+    ):
+        return "cache"
+    return "native"
+
+
+def _dashboard_status_banner(report: Mapping[str, Any]) -> str:
+    status = str(
+        report.get("composite_status")
+        or ("PASS" if report.get("ok") else "FAIL")
+    )
+    css = {
+        "PASS": "pass",
+        "PASS_COM_ALERTA_GOLDEN": "warn",
+        "FAIL": "fail",
+    }.get(status, "fail")
+    reasons_map = report.get("golden_failure_reasons")
+    reason_items: list[str] = []
+    if isinstance(reasons_map, Mapping):
+        for engine in ("vf_cut", "vf_decup"):
+            raw = reasons_map.get(engine)
+            if isinstance(raw, (list, tuple)):
+                for reason in raw:
+                    if str(reason).strip():
+                        reason_items.append(
+                            f"<li><strong>{_escape(engine)}</strong>: "
+                            f"{_escape(reason)}</li>"
+                        )
+    reasons_html = (
+        f"<ul>{''.join(reason_items)}</ul>"
+        if reason_items
+        else ""
+    )
+    origins = report.get("decup_origin")
+    origin_text = (
+        json.dumps(dict(origins), ensure_ascii=False, sort_keys=True)
+        if isinstance(origins, Mapping)
+        else str(origins or "")
+    )
+    review = report.get("review_summary")
+    review_html = ""
+    if isinstance(review, Mapping) and review:
+        review_html = (
+            "<details open><summary>review_summary</summary><pre>"
+            f"{_escape(json.dumps(dict(review), ensure_ascii=False, indent=2, sort_keys=True))}"
+            "</pre></details>"
+        )
+    return (
+        f'<section class="composite-banner {css}" '
+        f'data-composite-status="{_escape(status)}">'
+        f"<p><strong>Status composto:</strong> "
+        f'<span class="composite-status {css}">{_escape(status)}</span></p>'
+        f"<p><strong>decup_origin:</strong> {_escape(origin_text)} · "
+        f"<strong>planner_mode_used:</strong> "
+        f"{_escape(report.get('planner_mode_used') or 'explicit_plan')} · "
+        f"<strong>melt_executed:</strong> "
+        f"{_escape(report.get('melt_executed'))}</p>"
+        f"{reasons_html}{review_html}</section>\n"
+    )
+
+
 def _write_dashboard(
     showcase_out: Path,
     report: dict[str, Any],
@@ -1677,11 +2832,33 @@ def _write_dashboard(
         ("Relatório do showcase", "showcase_report.json"),
         ("Comparativo Golden Set", "decup_comparison.html"),
     ]
+    outputs = report.get("outputs")
+    outputs_map = outputs if isinstance(outputs, Mapping) else {}
+    for key, label in (
+        ("dashboard_legacy", "Dashboard legado"),
+        ("youtube_upload", "YOUTUBE_UPLOAD.md"),
+        ("credits", "CREDITS.md"),
+        ("final_validation_report", "final_validation_report.json"),
+        ("thumbnails_sheet", "thumbnails_sheet.png"),
+        ("qa_contact_sheet", "qa_contact_sheet.png"),
+        ("review_broll", "review_broll.html"),
+        ("review_audio", "review_audio.html"),
+        ("review_motion", "review_motion.html"),
+        ("motion_apply_result", "motion_apply_result.json"),
+    ):
+        path_value = str(outputs_map.get(key) or "")
+        if not path_value:
+            continue
+        try:
+            href = os.path.relpath(path_value, showcase_out)
+        except ValueError:
+            href = Path(path_value).as_uri()
+        links.append((label, href))
     for key, label in (
         ("vf_cut_final", "Edição vf-cut"),
         ("vf_decup_final", "Edição vf_decup"),
     ):
-        path_value = str((report.get("outputs") or {}).get(key) or "")
+        path_value = str(outputs_map.get(key) or "")
         if path_value:
             try:
                 href = os.path.relpath(path_value, showcase_out)
@@ -1691,6 +2868,9 @@ def _write_dashboard(
     for key, label in (
         ("short_derived", "Short derivado 9:16"),
         ("short_standalone", "Short standalone 9:16"),
+        ("short_01", "Short legado short_01 full_face"),
+        ("short_02", "Short legado short_02 split_screen"),
+        ("short_03", "Short legado short_03 screen_speaker_split"),
     ):
         path_value = str((report.get("shorts") or {}).get(key) or "")
         if path_value:
@@ -1699,23 +2879,721 @@ def _write_dashboard(
             except ValueError:
                 href = Path(path_value).as_uri()
             links.append((label, href))
+    kdenlive_files = outputs_map.get("kdenlive_files")
+    if isinstance(kdenlive_files, Mapping):
+        for name, raw_path in sorted(kdenlive_files.items()):
+            path_value = str(raw_path or "")
+            if not path_value:
+                continue
+            try:
+                href = os.path.relpath(path_value, showcase_out)
+            except ValueError:
+                href = Path(path_value).as_uri()
+            links.append((str(name), href))
     items = "".join(
         f'<li><a href="{_escape(href)}">{_escape(label)}</a></li>'
         for label, href in links
     )
+    banner = _dashboard_status_banner(report)
+    composite_label = str(
+        report.get("composite_status")
+        or ("PASS" if report.get("ok") else "FAIL")
+    )
     content = (
         "<!doctype html>\n<html lang=\"pt-BR\"><head><meta charset=\"utf-8\">"
-        "<title>VideoFlow 1.0.2 — Showcase Dual</title>"
+        "<title>VideoFlow 1.0.3 — Showcase Dual</title>"
         "<style>body{font-family:system-ui,sans-serif;margin:24px;"
         "background:#0f172a;color:#f8fafc;}a{color:#38bdf8;}"
-        "ul{line-height:1.9;}</style></head><body>"
-        "<h1>VideoFlow 1.0.2 — Showcase Dual</h1>"
-        f"<p>Status: <strong>{'PASS' if report.get('ok') else 'FAIL'}</strong>"
+        "ul{line-height:1.9;}.composite-banner{padding:12px 16px;"
+        "border-radius:10px;margin:0 0 14px;color:#0f172a;}"
+        ".composite-banner.pass{background:#dcfce7;}"
+        ".composite-banner.warn{background:#fef3c7;}"
+        ".composite-banner.fail{background:#fee2e2;}pre{white-space:pre-wrap;}"
+        "</style></head><body>"
+        f"{banner}"
+        "<h1>VideoFlow 1.0.3 — Showcase Dual</h1>"
+        f"<p>Status composto: <strong>{_escape(composite_label)}</strong>"
         f" · melt_executed: {_escape(report.get('melt_executed'))}"
         f" · missing_effects: {_escape(report.get('missing_effects'))}</p>"
         f"<ul>{items}</ul></body></html>\n"
     )
     return _write_text_atomic(target, content)
+
+
+def _write_legacy_dashboard(
+    showcase_out: Path,
+    report: Mapping[str, Any],
+    primary_job_path: Path | None,
+) -> Path:
+    reports_dir = showcase_out / "_dados" / "relatorios"
+    reports_dir.mkdir(parents=True, exist_ok=True)
+    legacy_target = reports_dir / "dashboard.html"
+    banner = _dashboard_status_banner(report)
+    try:
+        generated = build_project_dashboard_html(
+            showcase_out,
+            job_state_path=primary_job_path,
+        )
+        target = Path(generated)
+        text = target.read_text(encoding="utf-8", errors="replace")
+        marker = "<body>"
+        if marker in text:
+            text = text.replace(marker, f"{marker}\n{banner}", 1)
+        else:
+            text = banner + text
+        _write_text_atomic(target, text)
+        if target.resolve() != legacy_target.resolve():
+            _write_text_atomic(legacy_target, text)
+        return target
+    except Exception:  # noqa: BLE001 - legacy dashboard fallback
+        fallback = (
+            "<!doctype html><html lang=\"pt-BR\"><head><meta charset=\"utf-8\">"
+            "<title>VF Studio — Dashboard</title></head><body>"
+            f"{banner}<h1>VF Studio — Dashboard do projeto</h1>"
+            "</body></html>\n"
+        )
+        _write_text_atomic(legacy_target, fallback)
+        return legacy_target
+
+
+def _collect_legacy_attributions(
+    validation_maps: Sequence[Mapping[str, Any]],
+    vault_info: Mapping[str, Any],
+) -> list[dict[str, str]]:
+    rows: list[dict[str, str]] = []
+    seen: set[tuple[str, str, str, str]] = set()
+
+    def _add(entry: Mapping[str, Any]) -> None:
+        raw_path = str(entry.get("path") or entry.get("file_path") or "")
+        asset_id = str(entry.get("asset_id") or entry.get("id") or "")
+        creator = str(entry.get("creator") or "VideoFlow Studio")
+        license_name = str(entry.get("license") or "local_curated")
+        license_version = str(entry.get("license_version") or "")
+        provider = str(entry.get("provider") or "vf_vault")
+        source_url = str(entry.get("source_url") or "")
+        key = (raw_path, asset_id, license_name, creator)
+        if key in seen:
+            return
+        seen.add(key)
+        rows.append(
+            {
+                "path": raw_path,
+                "asset_id": asset_id,
+                "creator": creator,
+                "license": license_name,
+                "license_version": license_version,
+                "provider": provider,
+                "source_url": source_url,
+            }
+        )
+
+    for mapping in validation_maps:
+        if not isinstance(mapping, Mapping):
+            continue
+        for value in mapping.values():
+            if not isinstance(value, Mapping):
+                continue
+            raw_attr = value.get("attributions")
+            if isinstance(raw_attr, list):
+                for item in raw_attr:
+                    if isinstance(item, Mapping):
+                        _add(item)
+    if not rows:
+        for key in (
+            "videos",
+            "images",
+            "sfx_items",
+            "music_items",
+            "music_beds",
+        ):
+            raw_list = vault_info.get(key)
+            if isinstance(raw_list, list):
+                for item in raw_list:
+                    if isinstance(item, Mapping):
+                        _add(item)
+                        if len(rows) >= 12:
+                            break
+            if len(rows) >= 12:
+                break
+    return rows
+
+
+def _write_credits_markdown(path: Path, rows: Sequence[Mapping[str, str]]) -> Path:
+    lines = [
+        "# Créditos — Showcase VideoFlow",
+        "",
+        "Gerado a partir dos manifestos/validações do showcase "
+        "(creator/license/license_version/source_url por asset).",
+        "",
+    ]
+    if not rows:
+        lines.append("_Nenhum asset registrado nos manifestos._")
+        lines.append("")
+    else:
+        lines.extend(
+            [
+                "| Arquivo | Asset | Criador | Licença | Versão | Provedor | Fonte |",
+                "|---|---|---|---|---|---|---|",
+            ]
+        )
+
+        def _cell(value: Any) -> str:
+            return str(value or "").replace("|", "\\|").replace("\n", " ")
+
+        for row in rows:
+            source = str(row.get("source_url") or "")
+            source_cell = f"[{_cell(source)}]({source})" if source else "—"
+            filename = Path(str(row.get("path") or "")).name or "—"
+            lines.append(
+                "| "
+                + " | ".join(
+                    [
+                        f"`{_cell(filename)}`",
+                        _cell(row.get("asset_id")),
+                        _cell(row.get("creator")),
+                        _cell(row.get("license")),
+                        _cell(row.get("license_version")),
+                        _cell(row.get("provider")),
+                        source_cell,
+                    ]
+                )
+                + " |"
+            )
+        lines.append("")
+    return _write_text_atomic(path, "\n".join(lines))
+
+
+def _copy_review_and_motion_artifacts(
+    *,
+    showcase_out: Path,
+    engine_name: str,
+    engines: Mapping[str, Mapping[str, Any]],
+    warnings_out: list[str],
+) -> dict[str, str]:
+    primary = engines.get(engine_name)
+    engine_out: Path | None = None
+    if isinstance(primary, Mapping):
+        raw_dir = str(primary.get("output_dir") or "").strip()
+        if raw_dir:
+            candidate = Path(raw_dir).expanduser()
+            if candidate.is_dir():
+                engine_out = candidate
+    if engine_out is None:
+        candidate = _engine_output_dir(showcase_out, engine_name)
+        if candidate.is_dir():
+            engine_out = candidate
+    reviews_dir = showcase_out / "_dados" / "revisao"
+    state_dir = showcase_out / "_dados" / "state"
+    reviews_dir.mkdir(parents=True, exist_ok=True)
+    state_dir.mkdir(parents=True, exist_ok=True)
+    paths: dict[str, str] = {}
+    for review_name, label in (
+        ("review_broll.html", "Revisão de B-roll"),
+        ("review_audio.html", "Revisão de áudio"),
+        ("review_motion.html", "Revisão de motion"),
+    ):
+        source: Path | None = None
+        if engine_out is not None:
+            for candidate in (
+                engine_out / "_dados" / "revisao" / review_name,
+                engine_out / "revisao" / review_name,
+                engine_out / review_name,
+            ):
+                if candidate.is_file():
+                    source = candidate
+                    break
+        target = reviews_dir / review_name
+        if source is not None:
+            shutil.copyfile(source, target)
+        else:
+            _write_text_atomic(
+                target,
+                "<!doctype html><html lang=\"pt-BR\"><head><meta charset=\"utf-8\">"
+                f"<title>{_escape(label)}</title></head><body>"
+                f"<h1>{_escape(label)}</h1>"
+                "<p>Artefato ausente nesta execução; consulte os manifestos do job.</p>"
+                "</body></html>\n",
+            )
+            warning = f"review_artifact_missing:{review_name}"
+            if warning not in warnings_out:
+                warnings_out.append(warning)
+        paths[review_name] = str(target.resolve())
+    motion_source: Path | None = None
+    if engine_out is not None:
+        for candidate in (
+            engine_out / "_dados" / "state" / "motion_apply_result.json",
+            engine_out / "motion_apply_result.json",
+        ):
+            if candidate.is_file():
+                motion_source = candidate
+                break
+    motion_target = state_dir / "motion_apply_result.json"
+    if motion_source is not None:
+        shutil.copyfile(motion_source, motion_target)
+    else:
+        _write_json_atomic(
+            motion_target,
+            {
+                "schema_version": 1,
+                "ok": False,
+                "status": "missing",
+                "items_status": {},
+                "warnings": ["motion_apply_result_missing"],
+            },
+        )
+        warning = "motion_apply_result_missing"
+        if warning not in warnings_out:
+            warnings_out.append(warning)
+    paths["motion_apply_result.json"] = str(motion_target.resolve())
+    return paths
+
+
+def _write_thumbnail_artifacts(
+    *,
+    a_roll: Path,
+    showcase_out: Path,
+    primary_job_path: Path | None,
+    warnings_out: list[str],
+) -> dict[str, Any]:
+    reports_dir = showcase_out / "_dados" / "relatorios"
+    thumbs_dir = reports_dir / "thumbnails"
+    thumbs_dir.mkdir(parents=True, exist_ok=True)
+    error_code = ""
+    try:
+        result = extract_thumbnail_candidates(
+            Path(a_roll),
+            showcase_out,
+            job_state_path=primary_job_path,
+            count=5,
+        )
+    except Exception as exc:  # noqa: BLE001 - thumbnails are best effort
+        result = {"ok": False, "error_code": type(exc).__name__}
+    if isinstance(result, Mapping) and result.get("ok") is True:
+        sheet_path = Path(str(result.get("sheet_path") or ""))
+        if sheet_path.is_file():
+            thumbnails = [
+                str(Path(str(item)).resolve())
+                for item in (result.get("thumbnails") or [])
+                if str(item).strip() and Path(str(item)).is_file()
+            ]
+            return {
+                "ok": True,
+                "sheet_path": str(sheet_path.resolve()),
+                "thumbnails": thumbnails,
+                "fallback": False,
+                "error_code": "",
+            }
+        error_code = "thumbnail_sheet_missing"
+    elif isinstance(result, Mapping):
+        error_code = str(result.get("error_code") or "thumbnail_failed")
+    else:
+        error_code = "thumbnail_failed"
+    sheet_path = thumbs_dir / "thumbnails_sheet.png"
+    try:
+        fixtures._create_labeled_png(
+            sheet_path,
+            label="THUMBNAILS",
+            subtitle=f"Fallback visual ({error_code})",
+            background="#0f172a",
+            accent="#38bdf8",
+            shape="bars",
+        )
+    except Exception as exc:  # noqa: BLE001 - never break showcase
+        warnings_out.append(
+            f"thumbnail_sheet_failed:{error_code}:{type(exc).__name__}"
+        )
+        return {
+            "ok": False,
+            "sheet_path": "",
+            "thumbnails": [],
+            "fallback": True,
+            "error_code": error_code,
+        }
+    warning = f"thumbnail_extraction_fallback:{error_code}"
+    if warning not in warnings_out:
+        warnings_out.append(warning)
+    return {
+        "ok": False,
+        "sheet_path": str(sheet_path.resolve()),
+        "thumbnails": [],
+        "fallback": True,
+        "error_code": error_code,
+    }
+
+
+def _write_qa_artifacts(
+    *,
+    showcase_out: Path,
+    kdenlive_dir: Path,
+    kdenlive_copies: Mapping[str, str],
+    shorts_state: Mapping[str, str],
+    short_jobs: Mapping[str, Any],
+    primary_job_path: Path | None,
+    warnings_out: list[str],
+) -> dict[str, Any]:
+    _ = kdenlive_dir
+    try:
+        melt = find_melt()
+    except Exception:  # noqa: BLE001 - melt is optional
+        melt = None
+    if melt is None:
+        warning = "qa_contact_sheet_skipped:melt_not_found"
+        if warning not in warnings_out:
+            warnings_out.append(warning)
+        return {
+            "ok": False,
+            "error_code": "melt_not_found",
+            "long": "",
+            "shorts": {},
+        }
+    def _run(target: Path, output_dir: Path, job: Path | None) -> str:
+        if not target.is_file():
+            return ""
+        try:
+            result = generate_qa_contact_sheet(
+                target,
+                output_dir,
+                max_frames=8,
+                timeout_sec=0.0,
+                job_state_path=job,
+                min_frames=6,
+            )
+        except Exception as exc:  # noqa: BLE001 - QA is best effort
+            result = {"ok": False, "error_code": type(exc).__name__}
+        if isinstance(result, Mapping) and result.get("ok") is True:
+            sheet = str(result.get("qa_sheet_path") or "")
+            return str(Path(sheet).resolve()) if sheet else ""
+        code = (
+            str(result.get("error_code") or "qa_sheet_failed")
+            if isinstance(result, Mapping)
+            else "qa_sheet_failed"
+        )
+        warning = f"qa_contact_sheet_skipped:{output_dir.name}:{code}"
+        if warning not in warnings_out:
+            warnings_out.append(warning)
+        return ""
+
+    long_published = ""
+    for engine_name in ("vf_cut", "vf_decup"):
+        published_name = next(
+            (
+                name
+                for name, key in _PUBLISHED_KENLIVE_NAMES
+                if key == engine_name
+            ),
+            "",
+        )
+        candidate = str(kdenlive_copies.get(published_name) or "")
+        if candidate and Path(candidate).is_file():
+            long_published = candidate
+            break
+    long_sheet = _run(
+        Path(long_published) if long_published else Path(""),
+        showcase_out,
+        primary_job_path,
+    )
+    short_sheets: dict[str, str] = {}
+    for key, job_raw in short_jobs.items():
+        job_path = Path(str(job_raw)).expanduser() if str(job_raw).strip() else None
+        if job_path is not None and not job_path.is_file():
+            job_path = None
+        target_raw = str(shorts_state.get(str(key)) or "")
+        if not target_raw:
+            published_name = next(
+                (
+                    name
+                    for name, map_key in _LEGACY_PUBLISHED_KENLIVE_NAMES
+                    if map_key == str(key)
+                ),
+                "",
+            )
+            if published_name:
+                target_raw = str(kdenlive_copies.get(published_name) or "")
+        target = Path(target_raw).expanduser() if target_raw else Path("")
+        if not target.is_file():
+            continue
+        output_dir = (
+            target.parent
+            if target.parent != showcase_out / "shorts"
+            else showcase_out / "shorts"
+        )
+        sheet = _run(target, output_dir, job_path)
+        if sheet:
+            short_sheets[str(key)] = sheet
+    return {
+        "ok": bool(long_sheet or short_sheets),
+        "error_code": "",
+        "long": long_sheet,
+        "shorts": short_sheets,
+    }
+
+
+def _write_youtube_upload_md(
+    showcase_out: Path,
+    *,
+    primary_job_path: Path | None,
+    warnings_out: list[str],
+) -> tuple[Path, Path]:
+    reports_dir = showcase_out / "_dados" / "relatorios"
+    reports_dir.mkdir(parents=True, exist_ok=True)
+    legacy_target = reports_dir / "YOUTUBE_UPLOAD.md"
+    root_target = showcase_out / "YOUTUBE_UPLOAD.md"
+    generated_path: Path | None = None
+    try:
+        generated = build_youtube_upload_md(
+            showcase_out,
+            job_state_path=primary_job_path,
+        )
+        candidate = Path(generated)
+        if candidate.is_file():
+            generated_path = candidate
+    except Exception as exc:  # noqa: BLE001 - fallback below
+        warning = f"youtube_upload_fallback:{type(exc).__name__}"
+        if warning not in warnings_out:
+            warnings_out.append(warning)
+    if generated_path is not None:
+        text = generated_path.read_text(encoding="utf-8", errors="replace")
+        _write_text_atomic(legacy_target, text)
+        _write_text_atomic(root_target, text)
+        return legacy_target, root_target
+    credits_path = reports_dir / "CREDITS.md"
+    credits_text = (
+        credits_path.read_text(encoding="utf-8", errors="replace").strip()
+        if credits_path.is_file()
+        else ""
+    )
+    lines = [
+        "# Upload — YouTube",
+        "",
+        "## Capítulos",
+        "",
+        "- 00:00 Início",
+        "",
+        "## Créditos",
+        "",
+        credits_text or "_Créditos não disponíveis._",
+        "",
+        "## Resumo técnico",
+        "",
+        "- Projeto: `showcase_out`",
+        "- Formato: Kdenlive (.kdenlive) — render via melt quando solicitado",
+        "",
+    ]
+    content = "\n".join(lines)
+    _write_text_atomic(legacy_target, content)
+    _write_text_atomic(root_target, content)
+    return legacy_target, root_target
+
+
+def _write_legacy_deliverables(
+    *,
+    showcase_out: Path,
+    engines: Mapping[str, Mapping[str, Any]],
+    kdenlive_dir: Path,
+    kdenlive_copies: Mapping[str, str],
+    published_validation: Mapping[str, Any],
+    shorts_validation: Mapping[str, Any],
+    shorts_state: Mapping[str, str],
+    short_jobs: Mapping[str, Any],
+    vault_info: Mapping[str, Any],
+    a_roll: Path,
+    primary_job_path: Path | None,
+    warnings_out: list[str],
+) -> tuple[dict[str, Any], list[dict[str, str]]]:
+    reports_dir = showcase_out / "_dados" / "relatorios"
+    reports_dir.mkdir(parents=True, exist_ok=True)
+    validation_maps: list[Mapping[str, Any]] = []
+    if isinstance(published_validation, Mapping):
+        validation_maps.append(published_validation)
+    if isinstance(shorts_validation, Mapping):
+        validation_maps.append(shorts_validation)
+    attributions = _collect_legacy_attributions(
+        validation_maps,
+        vault_info,
+    )
+    credits_legacy = _write_credits_markdown(
+        reports_dir / "CREDITS.md",
+        attributions,
+    )
+    credits_root = _write_credits_markdown(
+        showcase_out / "CREDITS.md",
+        attributions,
+    )
+    primary_engine = next(
+        (
+            engine
+            for engine in ("vf_cut", "vf_decup")
+            if (engines.get(engine) or {}).get("ok") is True
+        ),
+        "vf_cut",
+    )
+    review_paths = _copy_review_and_motion_artifacts(
+        showcase_out=showcase_out,
+        engine_name=primary_engine,
+        engines=engines,
+        warnings_out=warnings_out,
+    )
+    thumbnail_info = _write_thumbnail_artifacts(
+        a_roll=a_roll,
+        showcase_out=showcase_out,
+        primary_job_path=primary_job_path,
+        warnings_out=warnings_out,
+    )
+    qa_info = _write_qa_artifacts(
+        showcase_out=showcase_out,
+        kdenlive_dir=kdenlive_dir,
+        kdenlive_copies=kdenlive_copies,
+        shorts_state=shorts_state,
+        short_jobs=short_jobs,
+        primary_job_path=primary_job_path,
+        warnings_out=warnings_out,
+    )
+    youtube_legacy, youtube_root = _write_youtube_upload_md(
+        showcase_out,
+        primary_job_path=primary_job_path,
+        warnings_out=warnings_out,
+    )
+    paths: dict[str, Any] = {
+        "credits": str(credits_legacy.resolve()),
+        "credits_legacy": str(credits_legacy.resolve()),
+        "credits_root": str(credits_root.resolve()),
+        "review_broll": review_paths.get("review_broll.html", ""),
+        "review_audio": review_paths.get("review_audio.html", ""),
+        "review_motion": review_paths.get("review_motion.html", ""),
+        "motion_apply_result": review_paths.get(
+            "motion_apply_result.json",
+            "",
+        ),
+        "thumbnails_sheet": str(thumbnail_info.get("sheet_path") or ""),
+        "thumbnails": list(thumbnail_info.get("thumbnails") or []),
+        "thumbnail_fallback": bool(thumbnail_info.get("fallback", False)),
+        "qa_contact_sheet": str(qa_info.get("long") or ""),
+        "qa_sheets": dict(qa_info.get("shorts") or {}),
+        "qa_sheet_error_code": str(qa_info.get("error_code") or ""),
+        "youtube_upload": str(youtube_legacy.resolve()),
+        "youtube_upload_legacy": str(youtube_legacy.resolve()),
+        "youtube_upload_root": str(youtube_root.resolve()),
+    }
+    return paths, attributions
+
+
+def _write_final_validation_report(
+    *,
+    showcase_out: Path,
+    kdenlive_dir: Path,
+    published_validation: Mapping[str, Any],
+    shorts_validation: Mapping[str, Any],
+    attributions: Sequence[Mapping[str, str]],
+    credits_path: str,
+    errors: Sequence[str],
+    warnings: Sequence[str],
+    missing_effects: Sequence[str],
+    pipeline_ok: bool,
+    composite_status: str,
+) -> tuple[Path, Path, dict[str, Any]]:
+    reports_dir = showcase_out / "_dados" / "relatorios"
+    reports_dir.mkdir(parents=True, exist_ok=True)
+    editorial: dict[str, Any] = {
+        "motion_alpha_ok": True,
+        "motion_missing_alpha": [],
+        "v3_v4_graphic_overlaps": [],
+        "cross_stage_duplicate_sources": [],
+        "short_letterbox_crop_detected": False,
+        "short_double_crop_detected": False,
+    }
+    all_validations: list[Mapping[str, Any]] = []
+    for mapping in (published_validation, shorts_validation):
+        if not isinstance(mapping, Mapping):
+            continue
+        for value in mapping.values():
+            if isinstance(value, Mapping):
+                all_validations.append(value)
+    for validation in all_validations:
+        checks = validation.get("editorial_checks")
+        if not isinstance(checks, Mapping):
+            continue
+        for raw_key, raw_value in checks.items():
+            key = str(raw_key)
+            if isinstance(raw_value, bool):
+                if key not in editorial:
+                    editorial[key] = raw_value
+                elif key.endswith("_ok"):
+                    editorial[key] = bool(editorial[key]) and raw_value
+                elif key.endswith("detected"):
+                    editorial[key] = bool(editorial[key]) or raw_value
+                else:
+                    editorial[key] = raw_value
+            elif isinstance(raw_value, list):
+                existing = editorial.get(key)
+                merged = list(existing) if isinstance(existing, list) else []
+                for item in raw_value:
+                    if item not in merged:
+                        merged.append(item)
+                editorial[key] = merged
+            elif key not in editorial:
+                editorial[key] = raw_value
+    incomplete: list[Any] = []
+    for validation in all_validations:
+        raw_incomplete = validation.get("incomplete_attributions")
+        if isinstance(raw_incomplete, list):
+            for item in raw_incomplete:
+                if item not in incomplete:
+                    incomplete.append(item)
+    attributions_complete = bool(
+        not incomplete
+        and all(
+            validation.get("attributions_complete", True) is not False
+            for validation in all_validations
+        )
+    )
+    if all_validations:
+        ok = bool(
+            pipeline_ok
+            and not errors
+            and all(
+                validation.get("ok") is True
+                for validation in all_validations
+            )
+        )
+    else:
+        ok = bool(pipeline_ok and not errors)
+    payload: dict[str, Any] = {
+        "schema_version": 1,
+        "ok": ok,
+        "pipeline_ok": bool(pipeline_ok),
+        "composite_status": composite_status,
+        "kdenlive_dir": str(kdenlive_dir.resolve()),
+        "attributions_complete": attributions_complete,
+        "incomplete_attributions": incomplete,
+        "attributions": [dict(row) for row in attributions],
+        "editorial_checks": editorial,
+        "engines": {
+            str(key): value
+            for key, value in (
+                published_validation.items()
+                if isinstance(published_validation, Mapping)
+                else ()
+            )
+        },
+        "shorts": {
+            str(key): value
+            for key, value in (
+                shorts_validation.items()
+                if isinstance(shorts_validation, Mapping)
+                else ()
+            )
+        },
+        "errors": list(errors),
+        "warnings": sorted(dict.fromkeys(str(item) for item in warnings)),
+        "missing_effects": list(missing_effects),
+        "credits_path": str(Path(credits_path).resolve()) if credits_path else "",
+    }
+    legacy_target = reports_dir / "final_validation_report.json"
+    root_target = showcase_out / "final_validation_report.json"
+    payload["report_path"] = str(legacy_target.resolve())
+    _write_json_atomic(legacy_target, payload)
+    _write_json_atomic(root_target, payload)
+    return legacy_target, root_target, payload
 
 
 def run_showcase(
@@ -1731,8 +3609,10 @@ def run_showcase(
 ) -> dict[str, Any]:
     """Run the full dual showcase and write ``showcase_out/showcase_report.json``."""
     from vf_core.env import load_workspace_env
-    from vf_core.golden_benchmark import golden_from_value
-    from vf_core.melt import find_melt
+    from vf_core.golden_benchmark import (
+        compute_composite_status,
+        golden_from_value,
+    )
     from vf_core.recipe_spec import load_recipe_spec
 
     workspace = (
@@ -1766,14 +3646,32 @@ def run_showcase(
 
     cut_job_path = _validated_job_state(cut_job_state, "cut_job_state")
     decup_job_path = _validated_job_state(decup_job_state, "decup_job_state")
-    cache_dir: Path | None = None
+    showcase_out = target / "showcase_out"
+    cache_raw: Path | str | None
     if decup_cache_dir is not None and str(decup_cache_dir).strip():
-        cache_dir = Path(str(decup_cache_dir)).expanduser()
-        if not cache_dir.is_absolute():
-            cache_dir = (Path.cwd() / cache_dir).resolve()
-        else:
-            cache_dir = cache_dir.resolve()
-        cache_dir.mkdir(parents=True, exist_ok=True)
+        cache_raw = decup_cache_dir
+    else:
+        env_cache = os.environ.get("VF_STUDIO_VIDEO_CACHE_DIR", "").strip()
+        cache_raw = (
+            env_cache
+            if env_cache
+            else showcase_out / "_decup_cache"
+        )
+    cache_dir = Path(str(cache_raw)).expanduser()
+    if not cache_dir.is_absolute():
+        cache_dir = (Path.cwd() / cache_dir).resolve()
+    else:
+        cache_dir = cache_dir.resolve()
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    cache_mode = (
+        "explicit"
+        if decup_cache_dir is not None and str(decup_cache_dir).strip()
+        else (
+            "env"
+            if os.environ.get("VF_STUDIO_VIDEO_CACHE_DIR", "").strip()
+            else "default"
+        )
+    )
 
     user_video = None if synthetic else _find_user_video(target)
     use_synthetic = synthetic or user_video is None
@@ -1794,7 +3692,6 @@ def run_showcase(
     ).resolve()
     b_roll_source = Path(media["b_roll_source"]).resolve()
     stem = a_roll.stem or "showcase_video"
-    showcase_out = target / "showcase_out"
     preserved_dirs: set[str] = set()
     if cut_job_path is not None or decup_job_path is not None:
         try:
@@ -1858,8 +3755,8 @@ def run_showcase(
     errors: list[str] = []
     warnings: list[str] = []
     previous_cache_env = os.environ.get("VF_STUDIO_VIDEO_CACHE_DIR")
-    if cache_dir is not None:
-        os.environ["VF_STUDIO_VIDEO_CACHE_DIR"] = str(cache_dir)
+    os.environ["VF_STUDIO_VIDEO_CACHE_DIR"] = str(cache_dir)
+    decup_needs_review_state: dict[str, Any] = {}
     try:
         for engine in ("vf_cut", "vf_decup"):
             try:
@@ -1882,15 +3779,31 @@ def run_showcase(
                     pre_revised_job_state=(
                         cut_job_path if engine == "vf_cut" else decup_job_path
                     ),
+                    decup_cache_dir=str(cache_dir),
                 )
             except Exception as exc:  # noqa: BLE001 - per-engine isolation
                 code = str(getattr(exc, "code", "") or type(exc).__name__)
                 message = str(exc)
                 engine_out = _engine_output_dir(showcase_out, engine)
+                review_summary = _review_summary_from_exception(exc)
+                if code == "decup_needs_review" and not review_summary:
+                    review_summary = _review_summary_from_work_dir(
+                        engine_out
+                        / "_dados"
+                        / "intermediarios"
+                        / "decup_work"
+                    )
+                pre_revised = (
+                    cut_job_path if engine == "vf_cut" else decup_job_path
+                ) is not None
                 summary = {
                     "ok": False,
                     "engine": engine,
-                    "status": "failed",
+                    "status": (
+                        "needs_review"
+                        if code == "decup_needs_review"
+                        else "failed"
+                    ),
                     "error_code": code,
                     "message": message,
                     "output_dir": str(engine_out.resolve()),
@@ -1904,8 +3817,30 @@ def run_showcase(
                     "elapsed_sec": 0.0,
                     "kdenlive_valid": False,
                     "metrics": {},
+                    "decup_origin": (
+                        "pre_revised" if pre_revised else "native"
+                    ),
                 }
-                errors.append(f"{engine}:{code}: {message}")
+                error_text = f"{engine}:{code}: {message}"
+                if code == "decup_needs_review" and review_summary:
+                    summary["review_summary"] = review_summary
+                    if not decup_needs_review_state:
+                        decup_needs_review_state = {
+                            "engine": engine,
+                            "error_code": code,
+                            "message": message,
+                            "review_summary": review_summary,
+                            **review_summary,
+                        }
+                    error_text += (
+                        " | review_summary="
+                        + json.dumps(
+                            review_summary,
+                            ensure_ascii=False,
+                            sort_keys=True,
+                        )
+                    )
+                errors.append(error_text)
             engines[engine] = summary
             plan_path = Path(str(summary.get("plan_path") or ""))
             if not plan_path.is_file():
@@ -1921,6 +3856,41 @@ def run_showcase(
                 plan_path=plan_path,
                 b_roll_source=b_roll_source,
             )
+        decup_origin = {
+            engine_name: (
+                "pre_revised"
+                if (
+                    (cut_job_path if engine_name == "vf_cut" else decup_job_path)
+                    is not None
+                )
+                else _decup_origin_for_summary(
+                    engines.get(engine_name) or {}
+                )
+            )
+            for engine_name in ("vf_cut", "vf_decup")
+        }
+        for engine_name, origin_value in decup_origin.items():
+            summary = engines.get(engine_name)
+            if isinstance(summary, dict):
+                summary["decup_origin"] = origin_value
+                if (
+                    not decup_needs_review_state
+                    and (
+                        str(summary.get("error_code") or "")
+                        == "decup_needs_review"
+                        or str(summary.get("status") or "")
+                        == "needs_review"
+                    )
+                ):
+                    review = summary.get("review_summary")
+                    if isinstance(review, Mapping):
+                        decup_needs_review_state = {
+                            "engine": engine_name,
+                            "error_code": "decup_needs_review",
+                            "message": str(summary.get("message") or ""),
+                            "review_summary": dict(review),
+                            **dict(review),
+                        }
         execution_modes = {
             engine_name: str(
                 (engines.get(engine_name) or {}).get("execution_mode")
@@ -1932,7 +3902,7 @@ def run_showcase(
             for engine_name in ("vf_cut", "vf_decup")
         }
         for engine_name, mode in execution_modes.items():
-            if mode != "native":
+            if mode not in {"native", "cache", "pre_revised"}:
                 warnings.append(f"{engine_name}:{mode}")
         comparison_report: dict[str, Any] = {}
         html_path = showcase_out / "decup_comparison.html"
@@ -1959,6 +3929,7 @@ def run_showcase(
                 {"schema_version": 1, "ok": False, "error_code": code},
             )
         shorts_outputs: dict[str, str] = {}
+        shorts_outputs: dict[str, str] = {}
         if (
             engines.get("vf_cut", {}).get("ok") is True
             and engines["vf_cut"].get("job_state_path")
@@ -1976,6 +3947,8 @@ def run_showcase(
                     vf_cut_kdenlive_path=str(
                         engines["vf_cut"].get("kdenlive_path") or ""
                     ),
+                    vault_data_dir=vault_data_dir,
+                    recipe=recipe,
                 )
                 errors.extend(short_errors)
             except Exception as exc:  # noqa: BLE001 - shorts fail-closed
@@ -1983,9 +3956,20 @@ def run_showcase(
         else:
             errors.append("shorts:vf_cut_job_missing")
         shorts_state = {
-            "derived": str(shorts_outputs.get("derived") or ""),
-            "standalone": str(shorts_outputs.get("standalone") or ""),
+            str(key): str(value)
+            for key, value in shorts_outputs.items()
+            if str(value).strip()
         }
+        shorts_state.setdefault("derived", "")
+        shorts_state.setdefault("standalone", "")
+        shorts_state.setdefault(
+            "short_derived",
+            shorts_state["derived"],
+        )
+        shorts_state.setdefault(
+            "short_standalone",
+            shorts_state["standalone"],
+        )
         shorts_meta: dict[str, Any] = {}
         shorts_meta_path = showcase_out / "shorts" / "shorts_meta.json"
         if shorts_meta_path.is_file():
@@ -2051,11 +4035,10 @@ def run_showcase(
             candidates: list[Path] = []
             if raw_job:
                 candidates.append(Path(raw_job))
-            nested_name = (
-                "short_derived_9x16"
-                if key == "derived"
-                else "short_standalone_9x16"
-            )
+            nested_name = {
+                "derived": "short_derived_9x16",
+                "standalone": "short_standalone_9x16",
+            }.get(key, key)
             candidates.extend(
                 [
                     showcase_out
@@ -2071,6 +4054,11 @@ def run_showcase(
                     / "_dados"
                     / "state"
                     / f"{nested_name}_job_state.json",
+                    showcase_out
+                    / nested_name
+                    / "_dados"
+                    / "state"
+                    / f"{nested_name}_job_state.json",
                 ]
             )
             for candidate in candidates:
@@ -2079,10 +4067,16 @@ def run_showcase(
             return None
 
         shorts_validation: dict[str, Any] = {}
-        for key, published_name in (
+        short_validation_targets: list[tuple[str, str]] = [
             ("derived", "03_short_derivado_longo_9x16"),
             ("standalone", "04_short_standalone_9x16"),
-        ):
+        ]
+        for legacy_published, legacy_key in _LEGACY_PUBLISHED_KENLIVE_NAMES:
+            if legacy_published in kdenlive_copies:
+                short_validation_targets.append(
+                    (legacy_key, legacy_published)
+                )
+        for key, published_name in short_validation_targets:
             job_candidate = _short_job_state_path(key)
             result = _validate_published_project(
                 kdenlive_copies.get(published_name, ""),
@@ -2253,7 +4247,7 @@ def run_showcase(
                 golden_passed[engine] = False
                 golden_failure_reasons[engine] = ["comparison_metrics_missing"]
 
-        outputs = {
+        outputs: dict[str, Any] = {
             "vf_cut_final": str(engines.get("vf_cut", {}).get("kdenlive_path") or ""),
             "vf_decup_final": str(
                 engines.get("vf_decup", {}).get("kdenlive_path") or ""
@@ -2263,17 +4257,29 @@ def run_showcase(
             "benchmark_html": str(html_path.resolve()),
             "golden_reference": golden_reference_path,
             "edit_plan_seed": edit_plan_seed_path,
-            "short_derived": shorts_state["derived"],
-            "short_standalone": shorts_state["standalone"],
+            "short_derived": shorts_state.get("derived", ""),
+            "short_standalone": shorts_state.get("standalone", ""),
+            "short_01": shorts_state.get("short_01", ""),
+            "short_02": shorts_state.get("short_02", ""),
+            "short_03": shorts_state.get("short_03", ""),
             "kdenlive_dir": str(kdenlive_dir),
             "kdenlive_files": dict(kdenlive_copies),
             "showcase_report": str(
                 (showcase_out / "showcase_report.json").resolve()
             ),
         }
-        for name, _key in _PUBLISHED_KENLIVE_NAMES:
-            outputs[f"kdenlive_{name}"] = str(kdenlive_copies.get(name) or "")
+        for name, _key in (
+            *_PUBLISHED_KENLIVE_NAMES,
+            *_LEGACY_PUBLISHED_KENLIVE_NAMES,
+        ):
+            if name in kdenlive_copies:
+                outputs[f"kdenlive_{name}"] = str(kdenlive_copies.get(name) or "")
 
+        legacy_short_keys = [
+            key
+            for _published_name, key in _LEGACY_PUBLISHED_KENLIVE_NAMES
+            if key in shorts_state and bool(shorts_state.get(key))
+        ]
         pipeline_ok = bool(
             not missing_effects
             and not errors
@@ -2284,12 +4290,43 @@ def run_showcase(
             )
             and all(
                 shorts_validation.get(key, {}).get("ok") is True
-                for key in ("derived", "standalone")
+                for key in ("derived", "standalone", *legacy_short_keys)
             )
-            and bool(shorts_state["derived"])
-            and bool(shorts_state["standalone"])
+            and bool(shorts_state.get("derived"))
+            and bool(shorts_state.get("standalone"))
         )
-        all_gates_passed = bool(pipeline_ok and all(golden_passed.values()))
+        all_gates_passed = bool(
+            pipeline_ok and all(golden_passed.values())
+        )
+        composite_status = compute_composite_status(
+            pipeline_ok,
+            golden_passed,
+        )
+        primary_job_raw = str(
+            (engines.get("vf_cut") or {}).get("job_state_path")
+            or (engines.get("vf_decup") or {}).get("job_state_path")
+            or ""
+        ).strip()
+        primary_job_path = (
+            Path(primary_job_raw).expanduser()
+            if primary_job_raw
+            else None
+        )
+        legacy_warnings: list[str] = []
+        legacy_paths, legacy_attributions = _write_legacy_deliverables(
+            showcase_out=showcase_out,
+            engines=engines,
+            kdenlive_dir=kdenlive_dir,
+            kdenlive_copies=kdenlive_copies,
+            published_validation=published_validation,
+            shorts_validation=shorts_validation,
+            shorts_state=shorts_state,
+            short_jobs=short_jobs,
+            vault_info=vault_info,
+            a_roll=a_roll,
+            primary_job_path=primary_job_path,
+            warnings_out=legacy_warnings,
+        )
         nested_warning_sources = {
             "engines": engines,
             "shorts_validation": shorts_validation,
@@ -2300,20 +4337,70 @@ def run_showcase(
             dict.fromkeys(
                 [
                     *warnings,
+                    *legacy_warnings,
                     *_collect_nested_warnings(nested_warning_sources),
                 ]
             )
         )
+        final_warnings = [
+            item
+            for item in final_warnings
+            if "pre_revised" not in item.casefold()
+        ]
+        final_validation_legacy, final_validation_root, final_validation_payload = (
+            _write_final_validation_report(
+                showcase_out=showcase_out,
+                kdenlive_dir=kdenlive_dir,
+                published_validation=published_validation,
+                shorts_validation=shorts_validation,
+                attributions=legacy_attributions,
+                credits_path=str(legacy_paths.get("credits") or ""),
+                errors=errors,
+                warnings=final_warnings,
+                missing_effects=missing_effects,
+                pipeline_ok=pipeline_ok,
+                composite_status=composite_status,
+            )
+        )
+        legacy_paths["final_validation_report"] = str(
+            final_validation_legacy.resolve()
+        )
+        legacy_paths["final_validation_report_root"] = str(
+            final_validation_root.resolve()
+        )
+        for key, value in legacy_paths.items():
+            if key == "thumbnails":
+                outputs["thumbnails"] = value
+            elif key == "qa_sheets":
+                outputs["qa_sheets"] = value
+            elif key not in outputs:
+                outputs[key] = value
+        outputs["dashboard"] = str((showcase_out / "dashboard.html").resolve())
+        legacy_dashboard_target = (
+            showcase_out / "_dados" / "relatorios" / "dashboard.html"
+        ).resolve()
+        outputs["dashboard_legacy"] = str(legacy_dashboard_target)
+        outputs["legacy_dashboard"] = str(legacy_dashboard_target)
         reference_mode = str(
             comparison_report.get("reference_mode")
             or ("golden_file" if golden_source else "auto_baseline")
+        )
+        review_summary = (
+            dict(decup_needs_review_state.get("review_summary") or {})
+            if isinstance(decup_needs_review_state, Mapping)
+            else {}
         )
         report: dict[str, Any] = {
             "schema_version": 1,
             "ok": pipeline_ok,
             "pipeline_ok": pipeline_ok,
+            "composite_status": composite_status,
+            "decup_origin": dict(decup_origin),
+            "planner_mode_used": planner_mode_used,
             "golden_passed": golden_passed,
             "golden_failure_reasons": golden_failure_reasons,
+            "review_summary": review_summary,
+            "decup_needs_review": dict(decup_needs_review_state),
             "all_gates_passed": all_gates_passed,
             "melt_executed": False,
             "melt_available": find_melt() is not None,
@@ -2323,7 +4410,6 @@ def run_showcase(
             "comparison_html_path": str(html_path.resolve()),
             "comparison_json_path": str(json_path.resolve()),
             "benchmark_html_path": str(html_path.resolve()),
-            "planner_mode_used": planner_mode_used,
             "golden_mode": golden_mode,
             "reference_mode": reference_mode,
             "golden_reference_path": golden_reference_path,
@@ -2338,10 +4424,52 @@ def run_showcase(
                 "vf_decup",
                 "native",
             ),
+            "cache": {
+                "dir": str(cache_dir),
+                "mode": cache_mode,
+                "enabled": True,
+                "env_var": "VF_STUDIO_VIDEO_CACHE_DIR",
+            },
+            "final_validation": {
+                "ok": bool(final_validation_payload.get("ok")),
+                "attributions_complete": bool(
+                    final_validation_payload.get("attributions_complete")
+                ),
+                "editorial_checks": final_validation_payload.get(
+                    "editorial_checks",
+                    {},
+                ),
+                "report_path": str(final_validation_legacy.resolve()),
+                "credits_path": str(legacy_paths.get("credits") or ""),
+            },
             "effects": engine_effects,
             "shorts": shorts_state,
             "shorts_validation": shorts_validation,
             "long_validation": published_validation,
+            "legacy": {
+                "reviews": {
+                    "broll": str(legacy_paths.get("review_broll") or ""),
+                    "audio": str(legacy_paths.get("review_audio") or ""),
+                    "motion": str(legacy_paths.get("review_motion") or ""),
+                },
+                "motion_apply_result": str(
+                    legacy_paths.get("motion_apply_result") or ""
+                ),
+                "youtube_upload": str(
+                    legacy_paths.get("youtube_upload") or ""
+                ),
+                "credits": str(legacy_paths.get("credits") or ""),
+                "final_validation_report": str(
+                    final_validation_legacy.resolve()
+                ),
+                "thumbnails_sheet": str(
+                    legacy_paths.get("thumbnails_sheet") or ""
+                ),
+                "qa_contact_sheet": str(
+                    legacy_paths.get("qa_contact_sheet") or ""
+                ),
+                "qa_sheets": dict(legacy_paths.get("qa_sheets") or {}),
+            },
             "kdenlive": {
                 "dir": str(kdenlive_dir),
                 "files": kdenlive_copies,
@@ -2360,7 +4488,9 @@ def run_showcase(
                 "profile": "balanced",
                 "llm_configured": llm_configured,
                 "auto_approve_clean": bool(auto_approve_clean),
-                "decup_cache_dir": str(cache_dir) if cache_dir is not None else "",
+                "decup_cache_dir": str(cache_dir),
+                "decup_cache_mode": cache_mode,
+                "decup_cache_enabled": True,
                 "keep_out": bool(keep_out),
             },
             "validation": {
@@ -2368,18 +4498,76 @@ def run_showcase(
                 for engine in ("vf_cut", "vf_decup")
             },
         }
+        report["dashboard_path"] = str(
+            (showcase_out / "dashboard.html").resolve()
+        )
+        report["dashboard_legacy_path"] = str(legacy_dashboard_target)
+        report["final_validation_report_path"] = str(
+            final_validation_legacy.resolve()
+        )
+        report["credits_path"] = str(legacy_paths.get("credits") or "")
+        report["youtube_upload_path"] = str(
+            legacy_paths.get("youtube_upload") or ""
+        )
+        report["thumbnails_sheet_path"] = str(
+            legacy_paths.get("thumbnails_sheet") or ""
+        )
+        report["qa_contact_sheet_path"] = str(
+            legacy_paths.get("qa_contact_sheet") or ""
+        )
+        report["legacy_deliverables"] = {
+            "dashboard": report["dashboard_legacy_path"],
+            "youtube_upload": report["youtube_upload_path"],
+            "credits": report["credits_path"],
+            "final_validation_report": report["final_validation_report_path"],
+            "thumbnails_sheet": report["thumbnails_sheet_path"],
+            "qa_contact_sheet": report["qa_contact_sheet_path"],
+            "qa_sheets": dict(legacy_paths.get("qa_sheets") or {}),
+            "reviews": {
+                "broll": str(legacy_paths.get("review_broll") or ""),
+                "audio": str(legacy_paths.get("review_audio") or ""),
+                "motion": str(legacy_paths.get("review_motion") or ""),
+            },
+            "motion_apply_result": str(
+                legacy_paths.get("motion_apply_result") or ""
+            ),
+        }
+        report["outputs"]["dashboard"] = report["dashboard_path"]
+        report["outputs"]["dashboard_legacy"] = report["dashboard_legacy_path"]
+        report["outputs"]["legacy_dashboard"] = report[
+            "dashboard_legacy_path"
+        ]
+        report["outputs"]["final_validation_report_path"] = report[
+            "final_validation_report_path"
+        ]
         dashboard_path = _write_dashboard(showcase_out, report)
         report["dashboard_path"] = str(dashboard_path.resolve())
-        report["outputs"]["dashboard"] = str(dashboard_path.resolve())
+        report["outputs"]["dashboard"] = report["dashboard_path"]
+        legacy_dashboard_path = _write_legacy_dashboard(
+            showcase_out,
+            report,
+            primary_job_path,
+        )
+        report["dashboard_legacy_path"] = str(
+            legacy_dashboard_path.resolve()
+        )
+        report["legacy_deliverables"]["dashboard"] = report[
+            "dashboard_legacy_path"
+        ]
+        report["outputs"]["dashboard_legacy"] = report[
+            "dashboard_legacy_path"
+        ]
+        report["outputs"]["legacy_dashboard"] = report[
+            "dashboard_legacy_path"
+        ]
         _write_json_atomic(showcase_out / "showcase_report.json", report)
         return report
     finally:
         screenshot_path.unlink(missing_ok=True)
-        if cache_dir is not None:
-            if previous_cache_env is None:
-                os.environ.pop("VF_STUDIO_VIDEO_CACHE_DIR", None)
-            else:
-                os.environ["VF_STUDIO_VIDEO_CACHE_DIR"] = previous_cache_env
+        if previous_cache_env is None:
+            os.environ.pop("VF_STUDIO_VIDEO_CACHE_DIR", None)
+        else:
+            os.environ["VF_STUDIO_VIDEO_CACHE_DIR"] = previous_cache_env
 
 
 def main(argv: Sequence[str] | None = None) -> int:

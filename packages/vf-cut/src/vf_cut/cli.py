@@ -27,6 +27,7 @@ from vf_core.decup_protocol import (
 )
 from vf_core.env import configure_clean_cli, load_json_arg
 from vf_core.kdenlive import validate_kdenlive_file
+from vf_core.video_cache import compute_video_fingerprint
 
 # Suppress third-party import-time warnings (FastMCP/authlib below)
 # before they can reach stderr; main() re-applies the same setup.
@@ -363,6 +364,259 @@ def _export_error_code(export: Mapping[str, object]) -> str:
     return "export_failed"
 
 
+def _stored_video_fingerprints(
+    work: Path,
+    output_dir: str,
+) -> list[str]:
+    candidates: list[Path] = [
+        work / "job_state.json",
+        work / "manifest.json",
+    ]
+    if output_dir.strip():
+        output = Path(output_dir).expanduser().resolve()
+        state_dir = output / "_dados" / "state"
+        if state_dir.is_dir():
+            candidates.extend(sorted(state_dir.glob("*_job_state.json")))
+        candidates.append(output / "job_state.json")
+    fingerprints: list[str] = []
+    for candidate in candidates:
+        if not candidate.is_file():
+            continue
+        try:
+            payload = json.loads(
+                candidate.read_text(encoding="utf-8-sig")
+            )
+        except (OSError, ValueError):
+            continue
+        if not isinstance(payload, dict):
+            continue
+        raw = payload.get("video_fingerprint")
+        if isinstance(raw, str) and raw.strip():
+            fingerprints.append(raw.strip())
+    return fingerprints
+
+
+def _plan_matches_video_fingerprint(
+    work: Path,
+    video: Path,
+    output_dir: str,
+) -> bool:
+    plan_path = work / "cut_plan.json"
+    if not plan_path.is_file():
+        return False
+    try:
+        plan_payload = json.loads(
+            plan_path.read_text(encoding="utf-8-sig")
+        )
+    except (OSError, ValueError):
+        return False
+    if not isinstance(plan_payload, dict):
+        return False
+    media: dict[str, object] = {}
+    media_path = work / "media.json"
+    if media_path.is_file():
+        try:
+            loaded_media = json.loads(
+                media_path.read_text(encoding="utf-8-sig")
+            )
+            if isinstance(loaded_media, dict):
+                media = loaded_media
+        except (OSError, ValueError):
+            media = {}
+    expected_source = Path(
+        str(media.get("path") or video)
+    ).expanduser()
+    raw_source = str(plan_payload.get("source_path") or "")
+    if not raw_source:
+        return False
+    plan_source = Path(raw_source).expanduser()
+    try:
+        if plan_source.resolve() != expected_source.resolve():
+            return False
+    except OSError:
+        return False
+    plan_media = plan_payload.get("media")
+    if media and isinstance(plan_media, dict):
+        for key in ("width", "height", "fps_num", "fps_den", "total_frames"):
+            if plan_media.get(key) != media.get(key):
+                return False
+    source_file = plan_source if plan_source.is_file() else video
+    if not source_file.is_file():
+        return False
+    try:
+        current_fingerprint = compute_video_fingerprint(source_file)
+    except OSError:
+        return False
+    stored = _stored_video_fingerprints(work, output_dir)
+    if stored and any(item != current_fingerprint for item in stored):
+        return False
+    return True
+
+
+def _protocol_plan_details(
+    plan_payload: Mapping[str, object],
+    work: Path,
+) -> tuple[list[str], str, str, str]:
+    raw_blocking = plan_payload.get("blocking_reasons")
+    blocking_reasons = (
+        [str(item) for item in raw_blocking if str(item)]
+        if isinstance(raw_blocking, list)
+        else []
+    )
+    raw_plan_path = plan_payload.get("plan_path")
+    plan_path = (
+        raw_plan_path
+        if isinstance(raw_plan_path, str) and raw_plan_path
+        else str((work / "cut_plan.json").resolve())
+    )
+    verify_report_path = ""
+    verify_script_path = ""
+    summary = plan_payload.get("verify_summary")
+    if isinstance(summary, Mapping):
+        raw_report = summary.get("verify_report_path")
+        if isinstance(raw_report, str) and raw_report:
+            verify_report_path = raw_report
+        raw_script = summary.get("verify_script_path")
+        if isinstance(raw_script, str) and raw_script:
+            verify_script_path = raw_script
+    if not verify_report_path:
+        verify_report_path = str(
+            (work / "verify_report.json").resolve()
+        )
+    if not verify_script_path:
+        verify_script_path = str(
+            (work / "verify_script.md").resolve()
+        )
+    return (
+        blocking_reasons,
+        plan_path,
+        verify_report_path,
+        verify_script_path,
+    )
+
+
+def _top_pending_clips(
+    plan_payload: Mapping[str, object],
+    limit: int = 5,
+) -> list[dict[str, object]]:
+    entries: list[dict[str, object]] = []
+    seen: set[str] = set()
+
+    def _add(clip_id: object, reason: str) -> None:
+        if len(entries) >= limit or clip_id is None:
+            return
+        key = str(clip_id)
+        if key in seen:
+            return
+        seen.add(key)
+        entries.append({"clip_id": clip_id, "reason": reason})
+
+    residuals = plan_payload.get("residual_repetitions")
+    if isinstance(residuals, list):
+        for item in residuals:
+            if not isinstance(item, Mapping):
+                continue
+            sentence_ids = item.get("sentence_ids")
+            clip_id: object = None
+            if isinstance(sentence_ids, list) and sentence_ids:
+                clip_id = sentence_ids[0]
+            _add(
+                clip_id,
+                str(item.get("kind") or "residual_repetition"),
+            )
+            if len(entries) >= limit:
+                break
+    warnings = plan_payload.get("destructive_drop_warnings")
+    if isinstance(warnings, list):
+        for item in warnings:
+            if not isinstance(item, Mapping):
+                continue
+            reason = str(
+                item.get("reason")
+                or "destructive_drop_unconfirmed"
+            )
+            _add(item.get("clip_id"), reason)
+            if len(entries) >= limit:
+                break
+    pending_heard = plan_payload.get("pending_heard_repetitions")
+    if isinstance(pending_heard, list):
+        for item in pending_heard:
+            if not isinstance(item, Mapping):
+                continue
+            clip_ids = item.get("clip_ids")
+            clip_id = (
+                clip_ids[0]
+                if isinstance(clip_ids, list) and clip_ids
+                else None
+            )
+            _add(
+                clip_id,
+                str(item.get("kind") or "verify_heard_repetition"),
+            )
+            if len(entries) >= limit:
+                break
+    return entries[:limit]
+
+
+def _review_summary(
+    plan_payload: Mapping[str, object],
+    work: Path,
+) -> dict[str, object]:
+    (
+        blocking_reasons,
+        plan_path,
+        verify_report_path,
+        verify_script_path,
+    ) = _protocol_plan_details(plan_payload, work)
+    residual = plan_payload.get("residual_repetitions")
+    pending_heard = plan_payload.get("pending_heard_repetitions")
+    destructive = plan_payload.get("destructive_drop_warnings")
+    if isinstance(pending_heard, list):
+        heard_count = len(pending_heard)
+    else:
+        summary_payload = plan_payload.get("verify_summary")
+        raw_count = (
+            summary_payload.get("heard_repetitions_count")
+            if isinstance(summary_payload, Mapping)
+            else 0
+        )
+        heard_count = (
+            int(raw_count)
+            if isinstance(raw_count, (int, float))
+            and not isinstance(raw_count, bool)
+            and raw_count >= 0
+            else 0
+        )
+    artifacts: dict[str, str] = {
+        "cut_plan_path": plan_path,
+        "verify_report_path": verify_report_path,
+        "verify_script_path": verify_script_path,
+    }
+    checklist = work / "review_checklist.md"
+    raw_checklist = plan_payload.get("review_checklist_path")
+    report_paths = plan_payload.get("report_paths")
+    if not isinstance(raw_checklist, str) and isinstance(report_paths, Mapping):
+        nested = report_paths.get("review_checklist_path")
+        if isinstance(nested, str):
+            raw_checklist = nested
+    if isinstance(raw_checklist, str) and raw_checklist:
+        artifacts["review_checklist_path"] = raw_checklist
+    else:
+        artifacts["review_checklist_path"] = str(checklist.resolve())
+    return {
+        "blocking_reasons": blocking_reasons,
+        "residual_repetitions_count": (
+            len(residual) if isinstance(residual, list) else 0
+        ),
+        "heard_repetitions_count": heard_count,
+        "destructive_warnings_count": (
+            len(destructive) if isinstance(destructive, list) else 0
+        ),
+        "top_pending_clips": _top_pending_clips(plan_payload),
+        "artifacts": artifacts,
+    }
+
+
 def _run_protocol(request: DecupRequest) -> DecupResult:
     video = Path(request.video_path).expanduser()
     if not video.is_file():
@@ -379,6 +633,17 @@ def _run_protocol(request: DecupRequest) -> DecupResult:
             str(analyze.get("error_code") or "analysis_failed")
         )
     work = Path(str(analyze.get("work_dir") or request.work_dir)).resolve()
+    effective_update_mode = request.update_mode
+    if (
+        effective_update_mode == "merge"
+        and (work / "cut_plan.json").is_file()
+        and not _plan_matches_video_fingerprint(
+            work,
+            video,
+            request.output_dir,
+        )
+    ):
+        effective_update_mode = "replace"
     plan = _plan_impl(
         work_dir=str(work),
         aggressiveness=preset["aggressiveness"],
@@ -393,6 +658,10 @@ def _run_protocol(request: DecupRequest) -> DecupResult:
         auto_drop_retakes=False,
         dry_run=False,
         require_full_read=False,
+        update_mode=effective_update_mode,
+        discard_clip_ids=(
+            [] if effective_update_mode == "replace" else None
+        ),
         auto_apply_safe_actions=request.auto_approve_clean,
         verify_audio=True,
     )
@@ -400,6 +669,9 @@ def _run_protocol(request: DecupRequest) -> DecupResult:
         return _failed_protocol_result(
             str(plan.get("error_code") or "planner_error")
         )
+    blocking_reasons, plan_path, verify_report_path, _verify_script = (
+        _protocol_plan_details(plan, work)
+    )
     can_export = (
         plan.get("export_blocked") is False
         and plan.get("verify_passed") is True
@@ -423,6 +695,10 @@ def _run_protocol(request: DecupRequest) -> DecupResult:
             **paths,
             metrics=metrics,
             error_code="",
+            blocking_reasons=blocking_reasons,
+            plan_path=plan_path,
+            verify_report_path=verify_report_path,
+            review_summary=_review_summary(plan, work),
         )
     export = _export_impl(
         str(work),
@@ -449,6 +725,9 @@ def _run_protocol(request: DecupRequest) -> DecupResult:
             **paths,
             metrics=metrics,
             error_code=_export_error_code(export),
+            blocking_reasons=blocking_reasons,
+            plan_path=plan_path,
+            verify_report_path=verify_report_path,
         )
     return DecupResult(
         ok=True,
@@ -457,6 +736,9 @@ def _run_protocol(request: DecupRequest) -> DecupResult:
         **paths,
         metrics=metrics,
         error_code="",
+        blocking_reasons=blocking_reasons,
+        plan_path=plan_path,
+        verify_report_path=verify_report_path,
     )
 
 

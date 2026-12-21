@@ -1,6 +1,6 @@
 # Motores de decupagem: `vf-cut` vs `vf-decup`
 
-O VideoFlow 1.0.2 traz dois motores intercambiáveis atrás do mesmo
+O VideoFlow 1.0.3 traz dois motores intercambiáveis atrás do mesmo
 protocolo (`vf_core.decup_protocol`). Ambos recebem `DecupRequest`, produzem
 `DecupResult` e exportam para Kdenlive por padrão (`targets=["kdenlive"]`).
 MP4 `preview`/`final` são opt-in via `melt`.
@@ -51,9 +51,19 @@ Contrato em `packages/vf-core/src/vf_core/decup_protocol.py`:
   "aspect_preset": "landscape_16_9",
   "glossary": [],
   "targets": ["kdenlive"],
-  "auto_approve_clean": false
+  "auto_approve_clean": false,
+  "update_mode": "merge"
 }
 ```
+
+`update_mode` (`merge` padrão | `replace`) controla o reuso de um
+`cut_plan.json` já existente no `work_dir` durante o `protocol-run`: com
+`merge`, decisões/confirmações manuais (`drop`, `trim`,
+`confirm_drop_clip_ids`, `confirm_verify_clip_ids`) são preservadas somente
+quando o fingerprint do vídeo confere; fingerprint divergente ou `replace`
+reconstrói o plano do zero. No `vf-decup`, o `protocol-run` usa
+`update_mode="auto"` (vira `merge` quando o plano anterior pertence ao mesmo
+vídeo).
 
 Resposta (`DecupResult`, `extra="forbid"`):
 
@@ -75,12 +85,30 @@ Resposta (`DecupResult`, `extra="forbid"`):
     "kdenlive_valid": 1,
     "elapsed_sec": 35.2
   },
-  "error_code": ""
+  "error_code": "",
+  "blocking_reasons": [],
+  "plan_path": ".../cut_plan.json",
+  "verify_report_path": ".../verify_report.json",
+  "review_summary": {}
 }
 ```
 
 `status` pode ser `completed`, `needs_review` (gates editoriais/verify
-pendentes, com `job_state_path` para revisão) ou `failed`.
+pendentes, com `job_state_path`, `blocking_reasons`, `plan_path`,
+`verify_report_path` e `review_summary` acionável para revisão) ou `failed`.
+No `vf-decup`, o plano distingue `ok` (limpo), `ok_with_advisories` (sem
+bloqueios, mas com `review_flags`/`risky_cuts` consultivos — exporta e conclui
+com `ok=true, status="completed"`) e `needs_review` (`export_blocked` ou
+`blocking_reasons` não vazios). No `vf-cut`, `resolve_plan_status` promove
+planos revisados limpos (`export_blocked=false`, `verify_passed=true`, zero
+residuais e zero avisos destrutivos) para `ok`.
+
+`review_summary` (quando `needs_review`) traz contagens
+(`residual_repetitions_count`, `heard_repetitions_count`,
+`destructive_warnings_count`, `dead_silences_count`), `blocking_reasons`,
+`top_pending_clips` (até 5) e os caminhos `cut_plan_path`,
+`verify_report_path` e `verify_script_path`. O `JobState` exportado registra
+explicitamente `decup_engine` (`vf_cut` ou `vf_decup`).
 
 Invocação direta pelos workers:
 
@@ -145,7 +173,20 @@ uv run --project packages/vf-core pytest -q packages/vf-core/tests/test_decup_pr
 - O `build_cut_plan` lê `media.json`, `transcript.json`, `rms_10ms.npy` e
   produz `cut_plan.json` + auditoria/review; o export valida o plano e publica
   a base verificada no `_vf_cache` para reuso.
-- `EditedTranscript.origin = "vf_cut"`.
+- **Loop de convergência pós-verify:** com `auto_approve_clean=True` ou
+  `--auto-apply-safe-actions`/`--auto-drop-retakes`, após o `verify` inicial o
+  planner aplica sugestões seguras nascidas do próprio verify (repetições
+  ouvidas, ranges seguros) e re-verifica por até 3 iterações
+  (`max_iterations=3`), parando quando não há ação segura nova, o verify fica
+  limpo, o hash do plano repete (oscilação) ou o limite é atingido. Avisos
+  destrutivos (`destructive_drop_warnings`) continuam fail-closed e nunca são
+  auto-confirmados.
+- `verify_report.json` registra cada repetição ouvida com
+  `discard_range_suggestion` (`{"start_sec", "end_sec", "reason"}`), fixado nas
+  bordas exatas das palavras (sondagem local de ASR quando necessário); eco
+  ASR de baixa confiança/sem energia vocal duplicada é filtrado como falso
+  positivo.
+- `EditedTranscript.origin = "vf_cut"` e `JobState.decup_engine = "vf_cut"`.
 
 ## `vf-decup` — Word-Atomic
 
@@ -159,7 +200,22 @@ uv run --project packages/vf-core pytest -q packages/vf-core/tests/test_decup_pr
   gates editoriais (retakes, filler, hesitações) e verificação cirúrgica.
 - Se o extra `align` não estiver instalado, `analyze` falha explicitamente com
   `aligner_unavailable` (não há fallback silencioso).
-- `EditedTranscript.origin = "vf_decup"`.
+- **Status tripartido:** `ok` quando limpo; `ok_with_advisories` quando não há
+  bloqueios mas existem `review_flags`/`risky_cuts` consultivos; `needs_review`
+  apenas quando `export_blocked=True` ou `blocking_reasons` não está vazio.
+- **`dead_silences` com sugestão de descarte:** cada item de `dead_silences`
+  em `verify_report.json` inclui `edited_start_sec`, `edited_end_sec`,
+  `duration_sec`, `segment_id`, `source_start_sec`, `source_end_sec`,
+  `source_start_sample`, `source_end_sample` e
+  `discard_range_suggestion: [source_start_sec, source_end_sec]`. Um silêncio
+  morto que cruza segmentos adjacentes é mapeado para os intervalos exatos de
+  origem, sem extrapolar fronteiras. Com auto-clean, o loop pós-verify (até 2
+  ciclos) aplica automaticamente o descarte somente se o intervalo de origem
+  não intersectar palavra ativa de alta confiança e permanecer abaixo do piso
+  adaptativo + 6 dB (margem de 80 ms nas bordas e fade de 15 ms); caso
+  contrário, a sugestão fica pendente para revisão humana (fail-closed).
+- `EditedTranscript.origin = "vf_decup"` e
+  `JobState.decup_engine = "vf_decup"`.
 
 ## Comparação lado a lado
 
@@ -222,8 +278,18 @@ B-roll/Ken Burns, MoGraph alpha/cards/site 3D, áudio e legendas).
   pelo orquestrador. Quando não definida, o cache fica em
   `<pasta_do_video>/_vf_cache/`. Trocar motor ou perfil continua isolando o
   slot `engine_<engine>/profile_<profile>/cache_entry.json`; `--no-cache` ou
-  `VF_STUDIO_DISABLE_SHARED_CACHE=1` desabilitam o reuso. No showcase, use
-  `--decup-cache-dir <dir>` para apontar essa raiz explicitamente.
+  `VF_STUDIO_DISABLE_SHARED_CACHE=1` desabilitam o reuso. No showcase, o cache
+  fica ativo por padrão em `<showcase_out>/_decup_cache` (ou
+  `--decup-cache-dir <dir>` / `VF_STUDIO_VIDEO_CACHE_DIR`).
+- **Cache ASR compartilhado entre motores:**
+  `<video_cache>/asr_shared/asr_<model>_<lang>.json` é lido/gravado pelos dois
+  motores (JSON neutro com `words`/`segments` e `video_fingerprint`), chaveado
+  por fingerprint SHA-256 do vídeo + `model_name` + `language` +
+  `glossary_hash` (quando há glossário). Assim o segundo motor reutiliza a
+  transcrição do primeiro sem carregar o Whisper de novo (tipicamente <1 s).
+  Cache corrompido ou com fingerprint/glossário divergente é tratado como miss
+  limpo e sobrescrito atomicamente; `VF_STUDIO_DISABLE_SHARED_CACHE=1` desliga
+  leitura e gravação.
 - Áudio normalizado do diálogo em cache usa deduplicação por hardlink
   (`vf_core.video_cache.link_or_copy_file`, com fallback `shutil.copy2`): o
   arquivo `dialogue_a1_norm.wav` pode apontar para o mesmo inode do cache sem
@@ -235,8 +301,12 @@ B-roll/Ken Burns, MoGraph alpha/cards/site 3D, áudio e legendas).
   oficial (`source_job_state`/`resolve_or_copy_job_state`); caminho inexistente
   falha imediatamente com `file_not_found` antes de qualquer worker.
 - `--keep-out` preserva artefatos existentes de `<showcase_out>` fora dos
-  alvos da rodada atual; combinado com `--decup-cache-dir`, evita apagar o
-  cache e publica os 4 `.kdenlive` + `.ass` em `<showcase_out>/kdenlive/`.
+  alvos da rodada atual; o cache padrão `<showcase_out>/_decup_cache` também é
+  preservado entre execuções. Combinado com `--decup-cache-dir`, evita apagar
+  o cache e publica os 7 `.kdenlive` + `.ass` em `<showcase_out>/kdenlive/`
+  (`01`..`04` atuais + `05_short_01_full_face_9x16`,
+  `06_short_02_split_screen_9x16` e
+  `07_short_03_screen_speaker_split_9x16` legados).
 - Em CLIs que aceitam JSON inline (`--request-json`, `--params`,
   `--payload-json`, `--text-corrections`, `--items`, etc.), `@arquivo.json`
   lê o JSON de um arquivo UTF-8 (inclusive com BOM). No PowerShell, proteja o

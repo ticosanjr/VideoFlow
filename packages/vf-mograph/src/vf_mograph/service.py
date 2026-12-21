@@ -31,6 +31,8 @@ from .cards_engine.compat import HtmlTemplateRecord
 from .cards_engine.renderer import (
     RenderOptions,
     Site3DPayload,
+    current_render_browser,
+    reuse_render_browser,
 )
 from .cards_engine.renderer import render_html_template as _render_card_html
 from .cards_engine.renderer import render_site_3d as _render_site_3d
@@ -182,6 +184,22 @@ def _build_result(
 
 def _cache_dir_or_default(cache_dir: Path | str | None) -> Path:
     return Path(cache_dir).expanduser() if cache_dir is not None else default_cache_dir()
+
+
+def _render_alpha_with_shared_browser(
+    html_content: str,
+    output_path: Path,
+    **kwargs: Any,
+) -> Any:
+    browser = current_render_browser()
+    if browser is None:
+        return render_html_alpha_webm(html_content, output_path, **kwargs)
+    return render_html_alpha_webm(
+        html_content,
+        output_path,
+        browser=browser,
+        **kwargs,
+    )
 
 
 def render_card_asset(
@@ -472,7 +490,7 @@ def render_motion_template_asset(
         aspect_preset=aspect_preset,
     )
     try:
-        probe = render_html_alpha_webm(
+        probe = _render_alpha_with_shared_browser(
             html_content,
             final_path,
             width=spec.width,
@@ -606,7 +624,7 @@ def render_custom_template_asset(
                 height,
                 aspect_preset,
             )
-            media = render_html_alpha_webm(
+            media = _render_alpha_with_shared_browser(
                 html_content,
                 final_path,
                 width=width,
@@ -769,4 +787,5 @@ __all__ = [
     "render_custom_template_asset",
     "render_motion_template_asset",
     "render_site3d_asset",
+    "reuse_render_browser",
 ]

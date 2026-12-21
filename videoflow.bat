@@ -23,12 +23,14 @@ if /I "%CMD%"=="prepare" goto :mode_prepare
 if /I "%CMD%"=="run" goto :mode_run
 if /I "%CMD%"=="vault-ui" goto :mode_vault_ui
 if /I "%CMD%"=="vault-stop" goto :mode_vault_stop
+if /I "%CMD%"=="vault-import" goto :mode_vault_import
 if /I "%CMD%"=="test-quick" goto :mode_test_quick
 if /I "%CMD%"=="test-showcase" goto :mode_test_showcase
 if /I "%CMD%"=="showcase" goto :mode_test_showcase
 if /I "%CMD%"=="test" goto :mode_test
 if /I "%CMD%"=="doctor" goto :mode_doctor
 if /I "%CMD%"=="apis" goto :mode_apis
+if /I "%CMD%"=="configure-apis" goto :mode_apis
 if /I "%CMD%"=="repomix" goto :mode_repomix
 if /I "%CMD%"=="release" goto :mode_release
 goto :usage_error
@@ -36,7 +38,7 @@ goto :usage_error
 :menu
 set "INTERACTIVE=1"
 set "CMD="
-echo ==== VideoFlow 1.0.2 - videoflow.bat ====
+echo ==== VideoFlow 1.0.3 - videoflow.bat ====
 echo Pasta: %ROOT%
 echo [1] Instalar completo (extras + Playwright Chromium + TesteRapido)
 echo [2] Instalar leve (--lite, sem extras CUDA/SigLIP pesados)
@@ -68,7 +70,7 @@ echo Opcao invalida.
 goto :menu
 
 :usage_error
-echo Uso: videoflow.bat [install ^| install-lite ^| prepare ^<pasta^> ^| run ^<video^> [args] ^| vault-ui ^| vault-stop ^| test-quick ^| test-showcase ^| showcase ^| test ^| doctor ^| apis ^| repomix ^| release] 1>&2
+echo Uso: videoflow.bat [install ^| install-lite ^| prepare ^<pasta^> ^| run ^<video^> [args] ^| vault-ui ^| vault-stop ^| vault-import ^| test-quick ^| test-showcase ^| showcase ^| test ^| doctor ^| apis ^| repomix ^| release] 1>&2
 exit /b 2
 
 :mode_install
@@ -89,7 +91,7 @@ goto :install_collect
 
 :install_common
 echo ============================================
-echo  VideoFlow 1.0.2 - instalacao unificada
+echo  VideoFlow 1.0.3 - instalacao unificada
 echo ============================================
 where uv >nul 2>nul
 if errorlevel 1 goto :install_install_uv
@@ -260,6 +262,19 @@ goto :finish
 :vault_port_fail
 echo ERRO: nao foi possivel liberar a porta 64011 para o Vault. 1>&2
 set "RC=1"
+goto :finish
+
+:mode_vault_import
+set "VAULT_IMPORT_ARGS="
+:vault_import_collect
+if "%~1"=="" goto :vault_import_run
+set "VAULT_IMPORT_ARGS=!VAULT_IMPORT_ARGS! %1"
+shift
+goto :vault_import_collect
+
+:vault_import_run
+uv run --project "%ROOT%\packages\vf-vault" vf-vault import-dir !VAULT_IMPORT_ARGS!
+set "RC=%errorlevel%"
 goto :finish
 
 :mode_test_quick

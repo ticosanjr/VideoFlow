@@ -619,17 +619,17 @@ def build_cut_plan(
             raise PlannerError(
                 "analysis_16k.wav required for verify_audio=True"
             )
-        build = planner_build._verify_plan_cached(
-            build,
-            work,
-            rms,
-            loaded_clips,
-            force_verify=force_verify,
-            verify_language=verify_language,
+        build = planner_build._verify_and_converge(
+            build, _build_kwargs, work, rms, loaded_clips,
+            force_verify=force_verify, verify_language=verify_language,
             verify_model_size=verify_model_size,
             verify_asr_backend=verify_asr_backend,
             verify_hotwords=verify_hotwords,
             verify_model_factory=verify_model_factory,
+            converge=auto_apply_safe_actions or auto_drop_retakes,
+            base_drop=base_drop, base_trims=base_trims,
+            aligner_error=aligner_error,
+            skipped_tokenless=skipped_tokenless,
         )
     if not dry_run:
         _write_outputs(

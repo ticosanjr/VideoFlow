@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import csv
-from collections.abc import Sequence
+import json
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -603,6 +604,490 @@ def _manifest_glossary(work_dir: Path) -> list[str]:
     return [str(item) for item in raw if isinstance(item, str) and item]
 
 
+def _mmss_ss(seconds: float) -> str:
+    hundredths = max(0, int(round(float(seconds) * 100.0)))
+    minutes, remaining = divmod(hundredths, 6000)
+    return f"{minutes:02d}:{remaining / 100.0:05.2f}"
+
+
+def _source_to_edit_sec(plan: CutPlan, source_sample: int) -> float:
+    segments = sorted(
+        plan.segments,
+        key=lambda item: item.audio_timeline_in_sample,
+    )
+    for segment in segments:
+        source_in = int(segment.audio_source_in_sample)
+        source_out = int(segment.audio_source_out_sample)
+        if source_in <= source_sample <= source_out:
+            offset = source_sample - source_in
+            return max(
+                0.0,
+                (
+                    int(segment.audio_timeline_in_sample) + offset
+                )
+                / SAMPLE_RATE,
+            )
+    if not segments:
+        return 0.0
+    before = [
+        segment
+        for segment in segments
+        if int(segment.audio_source_in_sample) <= source_sample
+    ]
+    if before:
+        last = max(
+            before,
+            key=lambda item: int(item.audio_source_out_sample),
+        )
+        return max(
+            0.0,
+            int(last.audio_timeline_out_sample) / SAMPLE_RATE,
+        )
+    return max(
+        0.0,
+        int(segments[0].audio_timeline_in_sample) / SAMPLE_RATE,
+    )
+
+
+def _edit_to_source_sec(plan: CutPlan, edit_sec: float) -> float:
+    edit_sample = int(round(max(0.0, float(edit_sec)) * SAMPLE_RATE))
+    segments = sorted(
+        plan.segments,
+        key=lambda item: item.audio_timeline_in_sample,
+    )
+    for segment in segments:
+        timeline_in = int(segment.audio_timeline_in_sample)
+        timeline_out = int(segment.audio_timeline_out_sample)
+        if timeline_in <= edit_sample <= timeline_out:
+            source_sample = (
+                int(segment.audio_source_in_sample)
+                + edit_sample
+                - timeline_in
+            )
+            return max(0, source_sample) / SAMPLE_RATE
+    if not segments:
+        return max(0.0, float(edit_sec))
+    before = [
+        segment
+        for segment in segments
+        if int(segment.audio_timeline_in_sample) <= edit_sample
+    ]
+    if before:
+        last = max(
+            before,
+            key=lambda item: int(item.audio_timeline_out_sample),
+        )
+        return max(
+            0.0,
+            int(last.audio_source_out_sample) / SAMPLE_RATE,
+        )
+    return 0.0
+
+
+def _clip_label(value: object) -> str:
+    if isinstance(value, bool) or value is None:
+        return "-"
+    text = str(value).strip()
+    if not text:
+        return "-"
+    if text.startswith(("C", "c", "clip")):
+        return text
+    return f"C{text}"
+
+
+def _format_action(action: object) -> str:
+    if isinstance(action, Mapping):
+        if not action:
+            return ""
+        return json.dumps(
+            dict(action),
+            ensure_ascii=False,
+            sort_keys=True,
+        )
+    if action is None:
+        return ""
+    return str(action)
+
+
+def _review_checklist_entries(
+    plan: CutPlan,
+    clips: Sequence[AtomicClip],
+) -> list[dict[str, object]]:
+    entries: list[dict[str, object]] = []
+    clips_by_id = {clip.clip_id: clip for clip in clips}
+    for residual in plan.residual_repetitions:
+        clip_ids = list(residual.sentence_ids)
+        if not clip_ids:
+            for ref in residual.word_refs:
+                clip_id = ref.get("clip_id")
+                if isinstance(clip_id, int) and clip_id not in clip_ids:
+                    clip_ids.append(clip_id)
+        clip_label = (
+            ", ".join(_clip_label(item) for item in clip_ids)
+            if clip_ids
+            else "-"
+        )
+        source_sec = 0.0
+        clip = clips_by_id.get(clip_ids[0]) if clip_ids else None
+        if clip is not None:
+            source_sec = clip.start_sample / SAMPLE_RATE
+        edit_sec = (
+            _source_to_edit_sec(
+                plan, int(round(source_sec * SAMPLE_RATE))
+            )
+            if clip is not None
+            else 0.0
+        )
+        entries.append(
+            {
+                "clip_id": clip_label,
+                "kind": residual.kind,
+                "edit_sec": edit_sec,
+                "source_sec": source_sec,
+                "text": residual.snippet,
+                "action": _format_action(residual.suggested_action),
+                "suggested_action": residual.suggested_action,
+                "raw_text": residual.snippet,
+            }
+        )
+    summary = plan.verify_summary
+    if summary is not None:
+        confirmed = set(plan.confirm_verify_clip_ids)
+        for item in summary.heard_repetitions:
+            if not isinstance(item, Mapping):
+                continue
+            raw_clip_ids = item.get("clip_ids")
+            clip_ids = (
+                list(raw_clip_ids)
+                if isinstance(raw_clip_ids, list)
+                else []
+            )
+            autocorrection = (
+                item.get("autocorrection") is True
+                and item.get("discard_range_suggestion")
+            )
+            if not autocorrection and any(
+                clip_id in confirmed for clip_id in clip_ids
+            ):
+                continue
+            edit_sec = float(item.get("edit_sec", 0.0) or 0.0)
+            suggestion = item.get("discard_range_suggestion")
+            source_sec: float | None = None
+            if isinstance(suggestion, Mapping):
+                raw_start = suggestion.get("start_sec")
+                if isinstance(raw_start, (int, float)) and not isinstance(
+                    raw_start, bool
+                ):
+                    source_sec = float(raw_start)
+            elif isinstance(suggestion, (list, tuple)) and len(
+                suggestion
+            ) >= 2:
+                raw_start = suggestion[0]
+                if isinstance(raw_start, (int, float)) and not isinstance(
+                    raw_start, bool
+                ):
+                    source_sec = float(raw_start)
+            if source_sec is None:
+                source_sec = _edit_to_source_sec(plan, edit_sec)
+            text = str(
+                item.get("words")
+                or item.get("snippet")
+                or item.get("kind")
+                or "repetição ouvida"
+            )
+            action = _format_action(item.get("suggested_action"))
+            if suggestion is not None:
+                suggestion_text = _format_action(suggestion)
+                action = (
+                    f"{action}; discard_range={suggestion_text}"
+                    if action
+                    else f"discard_range={suggestion_text}"
+                )
+            clip_label = (
+                ", ".join(_clip_label(entry) for entry in clip_ids)
+                if clip_ids
+                else "-"
+            )
+            entries.append(
+                {
+                    "clip_id": clip_label,
+                    "kind": str(item.get("kind") or "heard_repetition"),
+                    "edit_sec": edit_sec,
+                    "source_sec": source_sec,
+                    "text": text,
+                    "action": action,
+                    "suggested_action": item.get("suggested_action"),
+                    "discard_suggestion": suggestion,
+                    "raw_text": text,
+                }
+            )
+        for item in summary.dead_silences:
+            if not isinstance(item, Mapping):
+                continue
+            edit_sec = float(item.get("edit_sec", 0.0) or 0.0)
+            duration_sec = float(item.get("duration_sec", 0.0) or 0.0)
+            source_sec = _edit_to_source_sec(plan, edit_sec)
+            nearby = item.get("nearby_clip_ids")
+            clip_label = "-"
+            if isinstance(nearby, list) and nearby:
+                clip_label = ", ".join(
+                    _clip_label(value) for value in nearby[:2]
+                )
+            entries.append(
+                {
+                    "clip_id": clip_label,
+                    "kind": "dead_silence",
+                    "edit_sec": edit_sec,
+                    "source_sec": source_sec,
+                    "text": f"silêncio morto ({duration_sec:.2f} s)",
+                    "action": "revisar silêncio morto",
+                    "discard_suggestion": {
+                        "start_sec": round(source_sec, 6),
+                        "end_sec": round(source_sec + duration_sec, 6),
+                        "reason": "dead_silence",
+                    },
+                    "raw_text": "silêncio morto",
+                }
+            )
+    for warning in plan.destructive_drop_warnings:
+        source_sec = float(warning.source_start_sec)
+        edit_sec = _source_to_edit_sec(
+            plan, int(round(source_sec * SAMPLE_RATE))
+        )
+        entries.append(
+            {
+                "clip_id": _clip_label(warning.clip_id),
+                "kind": "destructive_drop_warning",
+                "edit_sec": edit_sec,
+                "source_sec": source_sec,
+                "text": warning.text,
+                "action": warning.note,
+                "raw_text": warning.text,
+            }
+        )
+    for warning in plan.broken_continuity_warnings:
+        clip = clips_by_id.get(warning.clip_id)
+        source_sec = (
+            clip.start_sample / SAMPLE_RATE if clip is not None else 0.0
+        )
+        edit_sec = (
+            _source_to_edit_sec(
+                plan, int(round(source_sec * SAMPLE_RATE))
+            )
+            if clip is not None
+            else 0.0
+        )
+        text = (
+            f"começa com “{warning.starts_with}”; "
+            f"descartados {warning.dropped_between_ids}"
+        )
+        entries.append(
+            {
+                "clip_id": _clip_label(warning.clip_id),
+                "kind": "broken_continuity_warning",
+                "edit_sec": edit_sec,
+                "source_sec": source_sec,
+                "text": text,
+                "action": warning.note,
+                "raw_text": text,
+            }
+        )
+    return entries
+
+
+def _md_cell(value: object) -> str:
+    text = str(value if value is not None else "")
+    text = text.replace("\r", " ").replace("\n", " ")
+    return text.replace("|", "\\|")
+
+
+def _patch_template_from_entries(
+    work_dir: Path,
+    entries: Sequence[Mapping[str, object]],
+) -> dict[str, object]:
+    add_discard: list[int] = []
+    add_trims: list[dict[str, object]] = []
+    discard_ranges: list[dict[str, object]] = []
+    review_items: list[dict[str, object]] = []
+    trim_keys = {
+        "clip_id",
+        "trim_start_at_word_index",
+        "trim_end_before_word_index",
+        "excise_ranges",
+        "expected_start_word",
+        "expected_end_before_word",
+        "force",
+    }
+
+    def _add_unique(
+        bucket: list[dict[str, object]],
+        item: dict[str, object],
+    ) -> None:
+        if item not in bucket:
+            bucket.append(item)
+
+    for entry in entries:
+        action = entry.get("suggested_action")
+        if isinstance(action, Mapping):
+            drops = action.get("drop_clip_ids")
+            if isinstance(drops, list):
+                for clip_id in drops:
+                    if (
+                        isinstance(clip_id, int)
+                        and not isinstance(clip_id, bool)
+                        and clip_id not in add_discard
+                    ):
+                        add_discard.append(clip_id)
+            if any(
+                key in action
+                and key
+                in {
+                    "trim_start_at_word_index",
+                    "trim_end_before_word_index",
+                    "excise_ranges",
+                }
+                for key in action
+            ) and isinstance(action.get("clip_id"), (int, str)):
+                trim_payload = {
+                    str(key): value
+                    for key, value in action.items()
+                    if key in trim_keys
+                }
+                _add_unique(add_trims, trim_payload)
+        suggestion = entry.get("discard_suggestion")
+        if isinstance(suggestion, Mapping):
+            raw_start = suggestion.get("start_sec")
+            raw_end = suggestion.get("end_sec")
+            if (
+                isinstance(raw_start, (int, float))
+                and not isinstance(raw_start, bool)
+                and isinstance(raw_end, (int, float))
+                and not isinstance(raw_end, bool)
+                and float(raw_end) > float(raw_start) >= 0.0
+            ):
+                _add_unique(
+                    discard_ranges,
+                    {
+                        "start_sec": round(float(raw_start), 6),
+                        "end_sec": round(float(raw_end), 6),
+                        "reason": str(
+                            suggestion.get("reason")
+                            or "verify_heard_repetition"
+                        ),
+                    },
+                )
+        elif isinstance(suggestion, (list, tuple)) and len(suggestion) >= 2:
+            raw_start, raw_end = suggestion[0], suggestion[1]
+            if (
+                isinstance(raw_start, (int, float))
+                and not isinstance(raw_start, bool)
+                and isinstance(raw_end, (int, float))
+                and not isinstance(raw_end, bool)
+                and float(raw_end) > float(raw_start) >= 0.0
+            ):
+                _add_unique(
+                    discard_ranges,
+                    {
+                        "start_sec": round(float(raw_start), 6),
+                        "end_sec": round(float(raw_end), 6),
+                        "reason": "verify_heard_repetition",
+                    },
+                )
+        review_items.append(
+            {
+                "clip_id": entry.get("clip_id"),
+                "kind": entry.get("kind"),
+                "edit_sec": round(float(entry.get("edit_sec", 0.0)), 3),
+                "source_sec": round(
+                    float(entry.get("source_sec", 0.0)), 3
+                ),
+                "text": entry.get("raw_text", entry.get("text", "")),
+                "action": entry.get("action", ""),
+            }
+        )
+    return {
+        "version": 1,
+        "work_dir": str(Path(work_dir).resolve()),
+        "update_mode": "merge",
+        "add_discard_clip_ids": add_discard,
+        "add_trim_clips": add_trims,
+        "discard_ranges": discard_ranges,
+        "confirm_drop_clip_ids": [],
+        "confirm_verify_clip_ids": [],
+        "review_items": review_items,
+        "usage": (
+            "Edite este template e passe via '@review_patch_template.json' "
+            "nos flags --add-trim-clips / --discard-ranges do vf-cut."
+        ),
+    }
+
+
+def write_review_checklist(
+    work_dir: Path,
+    plan: CutPlan,
+    clips: Sequence[AtomicClip],
+) -> Path:
+    work = Path(work_dir)
+    entries = _review_checklist_entries(plan, clips)
+    lines = ["# Review Checklist", ""]
+    if not entries:
+        lines.extend(
+            [
+                "## Status",
+                "",
+                "Nenhuma pendência de revisão.",
+                "",
+            ]
+        )
+    else:
+        lines.extend(
+            [
+                "| clip_id | tipo | edit_sec | source_sec | texto | ação | comando |",
+                "| --- | --- | --- | --- | --- | --- | --- |",
+            ]
+        )
+        command = (
+            f'vf-cut plan "{work}" --update-mode merge '
+            "--add-trim-clips '@review_patch_template.json'"
+        )
+        for entry in entries:
+            lines.append(
+                "| "
+                + " | ".join(
+                    [
+                        _md_cell(entry.get("clip_id")),
+                        _md_cell(entry.get("kind")),
+                        _mmss_ss(float(entry.get("edit_sec", 0.0))),
+                        _mmss_ss(float(entry.get("source_sec", 0.0))),
+                        _md_cell(entry.get("text")),
+                        _md_cell(entry.get("action")),
+                        _md_cell(command),
+                    ]
+                )
+                + " |"
+            )
+        lines.extend(
+            [
+                "",
+                "Template JSON complementar: `review_patch_template.json`.",
+                "No PowerShell use aspas simples: "
+                "`'@review_patch_template.json'`.",
+                "",
+            ]
+        )
+    checklist_path = write_text_atomic(
+        work / "review_checklist.md",
+        "\n".join(lines),
+    )
+    if entries:
+        template = _patch_template_from_entries(work, entries)
+        write_json_atomic(
+            work / "review_patch_template.json",
+            template,
+        )
+    return checklist_path
+
+
 def _write_outputs(
     work_dir: Path,
     build: PlanBuild,
@@ -616,6 +1101,7 @@ def _write_outputs(
         build.plan.model_dump_json(indent=2) + "\n",
     )
     write_text_atomic(audit_path, _render_audit(build))
+    write_review_checklist(work_dir, build.plan, build.clips)
     write_edited_transcript(
         work_dir,
         build.plan,
@@ -862,6 +1348,7 @@ def _write_clip_review_artifacts(
         work_dir / "dropped_clips_diff.md",
         "\n".join(diff_lines) + "\n",
     )
+    write_review_checklist(work_dir, plan, clips)
 
 
 def _write_clip_csv(work_dir: Path, plan: CutPlan) -> None:

@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import subprocess
 import sys
+from collections.abc import Sequence
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -508,6 +510,13 @@ def test_run_showcase_report_contract_and_fail_closed(
 ) -> None:
     target = tmp_path / "TesteSintetico"
     target.mkdir()
+    import vf_core.melt as melt_module
+
+    monkeypatch.setattr(melt_module, "find_melt", lambda: None)
+    default_cache_root = target / "showcase_out" / "_decup_cache"
+    default_cache_root.mkdir(parents=True, exist_ok=True)
+    cache_sentinel = default_cache_root / "keep_cache.txt"
+    cache_sentinel.write_text("cache", encoding="utf-8")
 
     def fake_generate_fixtures(
         target_dir: Path | str,
@@ -635,6 +644,20 @@ def test_run_showcase_report_contract_and_fail_closed(
     )
     assert report["ok"] is True
     assert report["melt_executed"] is False
+    assert report["composite_status"] == "PASS"
+    assert report["decup_origin"] == {
+        "vf_cut": "native",
+        "vf_decup": "native",
+    }
+    assert report["final_validation"]["ok"] is True
+    assert report["final_validation"]["attributions_complete"] is True
+    assert report["final_validation"]["editorial_checks"]["motion_alpha_ok"] is True
+    assert report["final_validation"]["editorial_checks"][
+        "v3_v4_graphic_overlaps"
+    ] == []
+    assert report["final_validation"]["editorial_checks"][
+        "cross_stage_duplicate_sources"
+    ] == []
     assert report["missing_effects"] == []
     assert report["engines_validated"] == ["vf_cut", "vf_decup"]
     assert report["camera_fx_catalog"] == list(
@@ -662,6 +685,8 @@ def test_run_showcase_report_contract_and_fail_closed(
         )
     )
     assert saved["ok"] is True
+    assert saved["composite_status"] == "PASS"
+    assert saved["decup_origin"] == report["decup_origin"]
     assert saved["missing_effects"] == []
     assert report["decup_execution_modes"] == {
         "vf_cut": "native",
@@ -671,6 +696,59 @@ def test_run_showcase_report_contract_and_fail_closed(
         "vf_cut": "native",
         "vf_decup": "native",
     }
+    # Default decupagem cache is enabled, preserved and reported explicitly.
+    expected_cache = (target / "showcase_out" / "_decup_cache").resolve()
+    assert report["scenario"]["decup_cache_dir"] == str(expected_cache)
+    assert report["scenario"]["decup_cache_mode"] == "default"
+    assert report["cache"]["dir"] == str(expected_cache)
+    assert report["cache"]["enabled"] is True
+    assert cache_sentinel.read_text(encoding="utf-8") == "cache"
+    assert expected_cache.is_dir()
+    # Legacy superset deliverables exist even when melt is unavailable.
+    outputs = report["outputs"]
+    assert report["melt_available"] is False
+    assert any(
+        "qa_contact_sheet_skipped" in warning
+        and "melt_not_found" in warning
+        for warning in report["warnings"]
+    )
+    for key in (
+        "dashboard",
+        "dashboard_legacy",
+        "youtube_upload",
+        "credits",
+        "final_validation_report",
+        "thumbnails_sheet",
+        "review_broll",
+        "review_audio",
+        "review_motion",
+        "motion_apply_result",
+    ):
+        path = Path(str(outputs.get(key) or ""))
+        assert path.is_file(), key
+    assert (target / "showcase_out" / "dashboard.html").is_file()
+    assert (target / "showcase_out" / "_dados" / "relatorios" / "dashboard.html").is_file()
+    assert (target / "showcase_out" / "_dados" / "relatorios" / "YOUTUBE_UPLOAD.md").is_file()
+    assert (target / "showcase_out" / "_dados" / "relatorios" / "CREDITS.md").is_file()
+    assert (
+        target
+        / "showcase_out"
+        / "_dados"
+        / "relatorios"
+        / "final_validation_report.json"
+    ).is_file()
+    dashboard_text = (target / "showcase_out" / "dashboard.html").read_text(
+        encoding="utf-8"
+    )
+    assert "PASS" in dashboard_text
+    assert not any(
+        "vault_record_use_failed" in warning
+        for warning in report["warnings"]
+    )
+    assert not any(
+        "short_bottom_media_excessive_loop" in warning
+        for warning in report["warnings"]
+    )
 
     def fallback_engine(**kwargs: Any) -> dict[str, Any]:
         summary = fake_run_engine(**kwargs)
@@ -697,6 +775,28 @@ def test_run_showcase_report_contract_and_fail_closed(
     assert "vf_decup:seeded_fallback_aligner_unavailable" in (
         fallback_report["warnings"]
     )
+    assert fallback_report["composite_status"] == "PASS"
+
+    def cached_engine(**kwargs: Any) -> dict[str, Any]:
+        summary = fake_run_engine(**kwargs)
+        summary["cache_hit"] = True
+        return summary
+
+    monkeypatch.setattr(showcase_runner, "_run_engine", cached_engine)
+    cached_report = showcase_runner.run_showcase(
+        target,
+        synthetic=True,
+        workspace_root=ROOT,
+    )
+    assert cached_report["ok"] is True
+    assert cached_report["decup_origin"] == {
+        "vf_cut": "cache",
+        "vf_decup": "cache",
+    }
+    assert not any(
+        "cache" in warning and "decup" in warning
+        for warning in cached_report["warnings"]
+    )
 
     def failing_engine(**kwargs: Any) -> dict[str, Any]:
         if kwargs["engine"] == "vf_decup":
@@ -710,6 +810,7 @@ def test_run_showcase_report_contract_and_fail_closed(
         workspace_root=ROOT,
     )
     assert failed["ok"] is False
+    assert failed["composite_status"] == "FAIL"
     assert failed["melt_executed"] is False
     assert failed["engines_validated"] == ["vf_cut"]
     assert "dual_decup" in failed["missing_effects"]
@@ -1065,6 +1166,7 @@ def test_fixture_media_native_1080p_and_auto_approved_in_showcase_vault(
     for clip_path in clips:
         probe = probe_media(Path(clip_path))
         assert (probe.width, probe.height) == (1920, 1080)
+        assert probe.duration_sec >= 5.0
         clip_fps.add(int(probe.fps_num))
     assert {30, 60}.issubset(clip_fps)
     for photo_path in photos:
@@ -1072,7 +1174,20 @@ def test_fixture_media_native_1080p_and_auto_approved_in_showcase_vault(
             assert image.size == (1920, 1080)
     for music_path in media["music_files"]:
         probe = probe_media(Path(music_path))
-        assert probe.duration_sec >= 10.0
+        assert probe.duration_sec >= 60.0
+        assert Path(music_path).name in {"music_01.wav", "music_02.wav"}
+    short_vertical = probe_media(Path(media["short_vertical"]))
+    assert (short_vertical.width, short_vertical.height) == (1080, 1920)
+    assert int(short_vertical.fps_num) == 30
+    assert short_vertical.duration_sec >= 8.0
+    assert short_vertical.has_audio is True
+    short_transcript = json.loads(
+        Path(media["short_transcript"]).read_text(encoding="utf-8")
+    )
+    assert short_transcript["edited_duration_sec"] >= 8.0
+    assert (short_transcript["width"], short_transcript["height"]) == (1080, 1920)
+    assert len(short_transcript["sentences"]) == 2
+    assert showcase_fixtures.FIXTURE_VERSION >= 4
     fixture_result = showcase_fixtures.generate_fixtures(
         tmp_path,
         synthetic=True,
@@ -1084,6 +1199,26 @@ def test_fixture_media_native_1080p_and_auto_approved_in_showcase_vault(
     assert len(vault_info["images"]) == 3
     assert set(vault_info["sfx"]) >= {"whoosh", "pop", "impact", "click"}
     assert len(vault_info["music_items"]) == 2
+    assert all(
+        item.get("status") == "approved"
+        for group in (
+            vault_info["videos"],
+            vault_info["images"],
+            vault_info["sfx_items"],
+            vault_info["music_items"],
+        )
+        for item in group
+    )
+    vault_db = Path(fixture_result["vault_data_dir"]) / "broll.db"
+    assert vault_db.is_file()
+    with sqlite3.connect(vault_db) as connection:
+        statuses = {
+            str(row[0])
+            for row in connection.execute(
+                "SELECT DISTINCT status FROM assets"
+            ).fetchall()
+        }
+    assert statuses == {"approved"}
     catalog = VaultEnumCatalog.model_validate(vault_info["catalog"])
     assert len(catalog.audio_ids["sfx"]) >= 4
     assert len(catalog.audio_ids["music"]) >= 2
@@ -1132,8 +1267,19 @@ def test_keep_out_cache_and_central_kdenlive_plus_missing_job_state(
             "ok": True,
             "engine": engine,
             "status": "completed",
-            "execution_mode": "native",
-            "decup_execution_mode": "native",
+            "execution_mode": (
+                "pre_revised"
+                if kwargs.get("pre_revised_job_state") is not None
+                else "native"
+            ),
+            "decup_execution_mode": (
+                "pre_revised"
+                if kwargs.get("pre_revised_job_state") is not None
+                else "native"
+            ),
+            "pre_revised_job_state": str(
+                kwargs.get("pre_revised_job_state") or ""
+            ),
             "output_dir": str(engine_out),
             "job_state_path": str(job_state),
             "edited_transcript_path": "",
@@ -1170,7 +1316,18 @@ def test_keep_out_cache_and_central_kdenlive_plus_missing_job_state(
             json.dumps({"ok": all(item.get("ok") for item in engines.values())}),
             encoding="utf-8",
         )
-        return {"winner": "vf_cut", "engines": {}, "ok": True}, html_path, json_path
+        return (
+            {
+                "winner": "vf_cut",
+                "ok": True,
+                "engines": {
+                    "vf_cut": {"passed": True, "failure_reasons": []},
+                    "vf_decup": {"passed": True, "failure_reasons": []},
+                },
+            },
+            html_path,
+            json_path,
+        )
 
     def fake_shorts(
         *,
@@ -1185,6 +1342,16 @@ def test_keep_out_cache_and_central_kdenlive_plus_missing_job_state(
             ("standalone", "short_standalone_9x16"),
         ):
             target_file = shorts_dir / f"{name}.kdenlive"
+            target_file.write_text("<mlt/>", encoding="utf-8")
+            target_file.with_name(f"{target_file.name}.ass").write_text(
+                "[Script Info]\n[Events]\nDialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,ok\n",
+                encoding="utf-8",
+            )
+            outputs[key] = str(target_file)
+        for key in ("short_01", "short_02", "short_03"):
+            legacy_dir = showcase_out / key
+            legacy_dir.mkdir(parents=True, exist_ok=True)
+            target_file = legacy_dir / f"{key}.kdenlive"
             target_file.write_text("<mlt/>", encoding="utf-8")
             target_file.with_name(f"{target_file.name}.ass").write_text(
                 "[Script Info]\n[Events]\nDialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,ok\n",
@@ -1238,6 +1405,15 @@ def test_keep_out_cache_and_central_kdenlive_plus_missing_job_state(
         decup_job_state=job_state,
     )
     assert report["ok"] is True
+    assert report["composite_status"] == "PASS"
+    assert report["decup_origin"] == {
+        "vf_cut": "pre_revised",
+        "vf_decup": "pre_revised",
+    }
+    assert not any(
+        "pre_revised" in warning
+        for warning in report["warnings"]
+    )
     assert sentinel.read_text(encoding="utf-8") == "preserve"
     assert cache_sentinel.read_text(encoding="utf-8") == "cache"
     assert len(captured) == 2
@@ -1251,11 +1427,15 @@ def test_keep_out_cache_and_central_kdenlive_plus_missing_job_state(
         "02_longo_vf_decup_completo_16x9",
         "03_short_derivado_longo_9x16",
         "04_short_standalone_9x16",
+        "05_short_01_full_face_9x16",
+        "06_short_02_split_screen_9x16",
+        "07_short_03_screen_speaker_split_9x16",
     )
     for name in expected_names:
         kdenlive = Path(kdenlive_dir) / f"{name}.kdenlive"
         assert kdenlive.is_file()
         assert kdenlive.with_name(f"{kdenlive.name}.ass").is_file()
+    assert len(report["outputs"]["kdenlive_files"]) == 7
     # Missing pre-revised job state is fail-closed before any fixture worker.
     def fail_if_called(*_args: Any, **_kwargs: Any) -> Any:
         raise AssertionError("fixtures must not run for missing job state")
@@ -1494,6 +1674,11 @@ def test_run_showcase_reports_honest_gates_warnings_and_outputs(
     )
     assert report["pipeline_ok"] is True
     assert report["ok"] is True
+    assert report["composite_status"] == "PASS_COM_ALERTA_GOLDEN"
+    assert report["decup_origin"] == {
+        "vf_cut": "native",
+        "vf_decup": "native",
+    }
     assert report["golden_passed"] == {
         "vf_cut": True,
         "vf_decup": False,
@@ -1534,6 +1719,15 @@ def test_run_showcase_reports_honest_gates_warnings_and_outputs(
         Path(outputs["golden_reference"]).read_text(encoding="utf-8")
     ) == golden_model.model_dump(mode="json")
     assert report["golden_reference_path"] == outputs["golden_reference"]
+    dashboard_html = (target / "showcase_out" / "dashboard.html").read_text(
+        encoding="utf-8"
+    )
+    legacy_dashboard_html = (
+        target / "showcase_out" / "_dados" / "relatorios" / "dashboard.html"
+    ).read_text(encoding="utf-8")
+    for html_text in (dashboard_html, legacy_dashboard_html):
+        assert "PASS_COM_ALERTA_GOLDEN" in html_text
+        assert "lost_words=19" in html_text
 
     fail_derived["value"] = True
     failed = showcase_runner.run_showcase(
@@ -1543,6 +1737,7 @@ def test_run_showcase_reports_honest_gates_warnings_and_outputs(
     )
     assert failed["pipeline_ok"] is False
     assert failed["ok"] is False
+    assert failed["composite_status"] == "FAIL"
     assert failed["shorts_validation"]["derived"]["ok"] is False
     assert failed["shorts_validation"]["derived"]["editorial_checks"][
         "short_double_crop_detected"
@@ -1553,3 +1748,600 @@ def test_run_showcase_reports_honest_gates_warnings_and_outputs(
         for error in failed["errors"]
     )
     assert "short_derived_validation" in failed["missing_effects"]
+
+
+def test_create_shorts_passes_multiple_bottom_media_and_legacy_layouts(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import vf_core.envelope as envelope_module
+
+    showcase_out = tmp_path / "showcase_out"
+    showcase_out.mkdir()
+    clips = []
+    for index in range(3):
+        clip = tmp_path / f"bottom_{index}.mkv"
+        clip.write_bytes(b"fake-mkv")
+        clips.append(clip)
+    fallback = tmp_path / "fallback.mp4"
+    fallback.write_bytes(b"fake-fallback")
+    music = tmp_path / "music_01.wav"
+    music.write_bytes(b"fake-music")
+    sfx = tmp_path / "sfx_whoosh.wav"
+    sfx.write_bytes(b"fake-sfx")
+    job_path = tmp_path / "cut_job_state.json"
+    job_path.write_text("{}", encoding="utf-8")
+    captured: list[list[str]] = []
+
+    def fake_worker(
+        workspace: Path,
+        package: str,
+        binary: str,
+        args: Sequence[str],
+        *,
+        timeout: float = 0.0,
+    ) -> dict[str, Any]:
+        _ = workspace, package, timeout
+        command = [str(item) for item in args]
+        captured.append(command)
+        if binary == "vf-shorts":
+            short_name = command[command.index("--short-name") + 1]
+            job_state = tmp_path / f"{short_name}_job_state.json"
+            job_state.write_text("{}", encoding="utf-8")
+            return {
+                "ok": True,
+                "job_state_path": str(job_state),
+                "warnings": [],
+            }
+        if binary == "vf-mograph" and command and command[0] == "render-template":
+            out_path = (
+                command[command.index("--out") + 1]
+                if "--out" in command
+                else str(tmp_path / "mograph.webm")
+            )
+            return {
+                "ok": True,
+                "path": out_path,
+                "has_alpha": True,
+                "warnings": [],
+            }
+        if binary == "vf-mograph":
+            return {
+                "ok": True,
+                "manifest_path": str(tmp_path / "motion_manifest.json"),
+                "warnings": [],
+            }
+        if binary == "vf-captions":
+            return {
+                "ok": True,
+                "ass_path": str(tmp_path / "captions.ass"),
+                "manifest_path": str(tmp_path / "captions_manifest.json"),
+                "warnings": [],
+            }
+        if binary == "vf-audio":
+            return {
+                "ok": True,
+                "manifest_path": str(tmp_path / "audio_manifest.json"),
+                "music_count": 1,
+                "sfx_count": 1,
+                "warnings": [],
+            }
+        return {"ok": True, "warnings": []}
+
+    def fake_compile(job_state_path: Path, target: Path) -> Path:
+        _ = job_state_path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("<mlt/>", encoding="utf-8")
+        return target
+
+    monkeypatch.setattr(
+        showcase_runner,
+        "_run_worker_json",
+        fake_worker,
+    )
+    monkeypatch.setattr(
+        envelope_module,
+        "compile_envelope_kdenlive",
+        fake_compile,
+    )
+    outputs, errors = showcase_runner._create_shorts(
+        workspace=ROOT,
+        showcase_out=showcase_out,
+        shorts_media={
+            "vault_clips": [str(path) for path in clips],
+            "music_files": [str(music)],
+            "sfx_files": [str(sfx)],
+        },
+        vf_cut_job_path=job_path,
+        vf_cut_duration=9.0,
+        b_roll_source=fallback,
+    )
+    assert errors == []
+    assert set(outputs) >= {
+        "derived",
+        "standalone",
+        "short_01",
+        "short_02",
+        "short_03",
+    }
+    by_name = {
+        command[command.index("--short-name") + 1]: command
+        for command in captured
+        if "--short-name" in command
+    }
+    derived = by_name["short_derived_9x16"]
+    assert "--bottom-media-paths" in derived
+    joined = derived[derived.index("--bottom-media-paths") + 1]
+    assert joined.split(",") == [str(path.resolve()) for path in clips]
+    legacy_layouts = {
+        "short_01": "full_face",
+        "short_02": "split_screen",
+        "short_03": "screen_speaker_split",
+    }
+    for short_name, layout in legacy_layouts.items():
+        command = by_name[short_name]
+        assert command[command.index("--layout") + 1] == layout
+        assert command[command.index("--source-mode") + 1] == "from_long_job"
+    assert "--bottom-media-paths" not in by_name["short_02"]
+    assert "--bottom-media" not in by_name["short_02"]
+    assert (showcase_out / "short_01" / "short_01.kdenlive").is_file()
+    assert (showcase_out / "short_02" / "short_02.kdenlive").is_file()
+    assert (showcase_out / "short_03" / "short_03.kdenlive").is_file()
+    render_calls = [
+        command for command in captured
+        if command and command[0] == "render-template"
+    ]
+    assert len(render_calls) == 2
+    assert all(
+        command[command.index("--aspect-preset") + 1] == "portrait_9_16"
+        for command in render_calls
+    )
+    captions_calls = [
+        command for command in captured
+        if command and command[0] == "generate"
+    ]
+    assert len(captions_calls) == 2
+    assert all(
+        command[command.index("--caption-size") + 1] == "grande"
+        and command[command.index("--caption-position") + 1] == "lower_third"
+        for command in captions_calls
+    )
+    audio_calls = [
+        command for command in captured
+        if command and command[0] == "apply" and "--normalize-dialogue" in command
+    ]
+    assert len(audio_calls) == 2
+    assert all("--music" in command and "--sfx" in command for command in audio_calls)
+    meta = json.loads(
+        (showcase_out / "shorts" / "shorts_meta.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert set(meta["jobs"]) >= {
+        "derived",
+        "standalone",
+        "short_01",
+        "short_02",
+        "short_03",
+    }
+    assert set(meta["effects"]) == {"derived", "standalone"}
+
+
+def test_create_shorts_passes_bottom_media_fallback_single(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import vf_core.envelope as envelope_module
+
+    showcase_out = tmp_path / "showcase_out"
+    showcase_out.mkdir()
+    fallback = tmp_path / "fallback.mp4"
+    fallback.write_bytes(b"fake-fallback")
+    job_path = tmp_path / "cut_job_state.json"
+    job_path.write_text("{}", encoding="utf-8")
+    captured: list[list[str]] = []
+
+    def fake_worker(
+        workspace: Path,
+        package: str,
+        binary: str,
+        args: Sequence[str],
+        *,
+        timeout: float = 0.0,
+    ) -> dict[str, Any]:
+        _ = workspace, package, timeout
+        command = [str(item) for item in args]
+        captured.append(command)
+        if binary == "vf-shorts":
+            short_name = command[command.index("--short-name") + 1]
+            job_state = tmp_path / f"{short_name}_job_state.json"
+            job_state.write_text("{}", encoding="utf-8")
+            return {"ok": True, "job_state_path": str(job_state), "warnings": []}
+        if binary == "vf-mograph" and command and command[0] == "render-template":
+            return {
+                "ok": True,
+                "path": command[command.index("--out") + 1],
+                "has_alpha": True,
+                "warnings": [],
+            }
+        if binary == "vf-mograph":
+            return {
+                "ok": True,
+                "manifest_path": str(tmp_path / "motion_manifest.json"),
+                "warnings": [],
+            }
+        if binary == "vf-captions":
+            return {
+                "ok": True,
+                "ass_path": str(tmp_path / "captions.ass"),
+                "manifest_path": str(tmp_path / "captions_manifest.json"),
+                "warnings": [],
+            }
+        if binary == "vf-audio":
+            return {
+                "ok": True,
+                "manifest_path": str(tmp_path / "audio_manifest.json"),
+                "warnings": [],
+            }
+        return {"ok": True, "warnings": []}
+
+    def fake_compile(job_state_path: Path, target: Path) -> Path:
+        _ = job_state_path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("<mlt/>", encoding="utf-8")
+        return target
+
+    monkeypatch.setattr(showcase_runner, "_run_worker_json", fake_worker)
+    monkeypatch.setattr(
+        envelope_module,
+        "compile_envelope_kdenlive",
+        fake_compile,
+    )
+    outputs, errors = showcase_runner._create_shorts(
+        workspace=ROOT,
+        showcase_out=showcase_out,
+        shorts_media={},
+        vf_cut_job_path=job_path,
+        vf_cut_duration=9.0,
+        b_roll_source=fallback,
+    )
+    assert errors == []
+    assert outputs["derived"]
+    derived = next(
+        command
+        for command in captured
+        if "--short-name" in command
+        and command[command.index("--short-name") + 1]
+        == "short_derived_9x16"
+    )
+    assert "--bottom-media" in derived
+    assert derived[derived.index("--bottom-media") + 1] == str(
+        fallback.resolve()
+    )
+
+
+def test_recipe_teste_completo_is_superset_of_legacy_and_current() -> None:
+    recipe = load_recipe_spec(ROOT / "recipes" / "teste_completo.md")
+    body = recipe.editorial_instructions_md
+    required_tokens = (
+        "vf-cut",
+        "vf-decup",
+        "vf-planner",
+        "vf-broll",
+        "vf-audio",
+        "vf-captions",
+        "vf-shorts",
+        "short_derived_9x16",
+        "short_standalone_9x16",
+        "short_01",
+        "short_02",
+        "short_03",
+        "full_face",
+        "split_screen",
+        "screen_speaker_split",
+        "bottom_media_paths",
+        "short_bottom_media_excessive_loop",
+        "dashboard.html",
+        "YOUTUBE_UPLOAD.md",
+        "CREDITS.md",
+        "final_validation_report.json",
+        "thumbnails_sheet.png",
+        "qa_contact_sheet.png",
+        "review_broll.html",
+        "review_audio.html",
+        "review_motion.html",
+        "motion_apply_result.json",
+        "SHORTS_UPLOAD.md",
+        "aligned_words.json",
+        "scene_map.json",
+        "composite_status",
+        "PASS_COM_ALERTA_GOLDEN",
+        "decup_origin",
+        "pre_revised",
+        "planner_mode_used",
+        "review_summary",
+        "cut_plan.json",
+        "verify_report.json",
+        "verify_script.md",
+        "_decup_cache",
+        "VF_STUDIO_VIDEO_CACHE_DIR",
+        "dark_channel",
+        "tech_demo",
+        "canal_principal",
+        "melt_executed: false",
+    )
+    missing = [token for token in required_tokens if token not in body]
+    assert missing == []
+    assert recipe.slug == "teste_completo"
+    assert recipe.broll_enabled is True
+    assert recipe.mograph_enabled is True
+    assert recipe.allow_site_3d is True
+    assert len(body.splitlines()) <= 60
+
+
+def test_review_summary_from_work_dir_matches_actionable_contract(
+    tmp_path: Path,
+) -> None:
+    work = tmp_path / "decup_work"
+    work.mkdir()
+    verify_report = work / "verify_report.json"
+    verify_script = work / "verify_script.md"
+    cut_plan = work / "cut_plan.json"
+    verify_report.write_text(
+        json.dumps({"dead_silences_count": 2}),
+        encoding="utf-8",
+    )
+    verify_script.write_text("# verify\n", encoding="utf-8")
+    cut_plan.write_text(
+        json.dumps(
+            {
+                "blocking_reasons": [
+                    "verify_not_passed",
+                    "repetition_gate_failed",
+                ],
+                "residual_repetitions": [
+                    {
+                        "kind": "internal_restart",
+                        "sentence_ids": [index],
+                    }
+                    for index in range(3)
+                ],
+                "pending_heard_repetitions": [
+                    {"kind": "ngram_repeat", "clip_ids": [9]}
+                ],
+                "destructive_drop_warnings": [
+                    {"clip_id": 10, "reason": "conteudo_unico"}
+                ],
+                "verify_summary": {
+                    "verify_report_path": str(verify_report.resolve()),
+                    "verify_script_path": str(verify_script.resolve()),
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    summary = showcase_runner._review_summary_from_work_dir(work)
+    assert summary["blocking_reasons"] == [
+        "verify_not_passed",
+        "repetition_gate_failed",
+    ]
+    assert summary["residual_repetitions_count"] == 3
+    assert summary["heard_repetitions_count"] == 1
+    assert summary["destructive_warnings_count"] == 1
+    assert summary["dead_silences_count"] == 2
+    assert summary["top_pending_clips"] == [
+        {"clip_id": 0, "reason": "internal_restart"},
+        {"clip_id": 1, "reason": "internal_restart"},
+        {"clip_id": 2, "reason": "internal_restart"},
+        {"clip_id": 10, "reason": "conteudo_unico"},
+        {"clip_id": 9, "reason": "ngram_repeat"},
+    ]
+    assert summary["artifacts"] == {
+        "cut_plan_path": str(cut_plan.resolve()),
+        "verify_report_path": str(verify_report.resolve()),
+        "verify_script_path": str(verify_script.resolve()),
+    }
+
+
+def test_decup_fallback_preserves_review_summary_details() -> None:
+    review = {
+        "blocking_reasons": ["verify_not_passed"],
+        "residual_repetitions_count": 2,
+        "heard_repetitions_count": 1,
+        "destructive_warnings_count": 0,
+        "dead_silences_count": 1,
+        "top_pending_clips": [{"clip_id": 4, "reason": "ngram_repeat"}],
+        "artifacts": {
+            "cut_plan_path": "/tmp/work/cut_plan.json",
+            "verify_report_path": "/tmp/work/verify_report.json",
+            "verify_script_path": "/tmp/work/verify_script.md",
+        },
+    }
+    report = SimpleNamespace(
+        ok=False,
+        errors=[
+            {
+                "code": "decup_needs_review",
+                "message": "decupagem precisa de revisão",
+                "details": {
+                    "job_state_path": "/tmp/work/job.json",
+                    "review_summary": dict(review),
+                },
+            }
+        ],
+    )
+
+    spec = SimpleNamespace()
+    studio = _ScriptedStudio([report])
+    with pytest.raises(showcase_runner.ShowcaseError) as exc_info:
+        showcase_runner._run_decup_with_fallback(
+            studio=studio,
+            decup_spec=spec,
+            engine="vf_decup",
+            allow_seed_fallback=True,
+            seed_fn=lambda: True,
+        )
+    assert exc_info.value.code == "decup_needs_review"
+    assert exc_info.value.review_summary == review
+    assert exc_info.value.details["job_state_path"] == "/tmp/work/job.json"
+
+
+def test_decup_needs_review_report_dashboard_and_console_include_summary(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    target = tmp_path / "TesteReview"
+    target.mkdir()
+    golden_model = showcase_fixtures.build_golden_reference("showcase_video.mp4")
+    review = {
+        "blocking_reasons": ["verify_not_passed", "repetition_gate_failed"],
+        "residual_repetitions_count": 3,
+        "heard_repetitions_count": 1,
+        "destructive_warnings_count": 1,
+        "dead_silences_count": 2,
+        "top_pending_clips": [{"clip_id": 8, "reason": "ngram_repeat"}],
+        "artifacts": {
+            "cut_plan_path": str((target / "work" / "cut_plan.json").resolve()),
+            "verify_report_path": str(
+                (target / "work" / "verify_report.json").resolve()
+            ),
+            "verify_script_path": str(
+                (target / "work" / "verify_script.md").resolve()
+            ),
+        },
+    }
+
+    def fake_generate_fixtures(
+        target_dir: Path | str,
+        **_kwargs: Any,
+    ) -> dict[str, Any]:
+        return _fake_fixture_result(Path(target_dir))
+
+    def review_engine(**_kwargs: Any) -> dict[str, Any]:
+        raise showcase_runner.ShowcaseError(
+            "decup_needs_review",
+            "decupagem precisa de revisão antes de continuar",
+            review_summary=review,
+        )
+
+    def fake_audit(**kwargs: Any) -> dict[str, Any]:
+        return {
+            "engine": str(kwargs["engine"]),
+            "ok": False,
+            "checks": {},
+            "counts": {},
+        }
+
+    def fake_comparison(
+        *,
+        showcase_out: Path,
+        **_kwargs: Any,
+    ) -> tuple[dict[str, Any], Path, Path]:
+        html_path = showcase_out / "decup_comparison.html"
+        json_path = showcase_out / "decup_comparison.json"
+        html_path.write_text("<html>needs review</html>\n", encoding="utf-8")
+        json_path.write_text(
+            json.dumps({"ok": False, "engines": {}}),
+            encoding="utf-8",
+        )
+        return (
+            {
+                "winner": "",
+                "ok": False,
+                "golden_mode": "explicit_golden",
+                "reference_mode": "golden_file",
+                "golden": golden_model.model_dump(mode="json"),
+                "engines": {
+                    "vf_cut": {
+                        "passed": False,
+                        "failure_reasons": ["comparison_metrics_missing"],
+                    },
+                    "vf_decup": {
+                        "passed": False,
+                        "failure_reasons": ["comparison_metrics_missing"],
+                    },
+                },
+            },
+            html_path,
+            json_path,
+        )
+
+    def fake_validate(
+        kdenlive_path: Path | str,
+        job_state_path: Path | str,
+        output_dir: Path,
+    ) -> dict[str, Any]:
+        _ = kdenlive_path, job_state_path, output_dir
+        return {
+            "ok": False,
+            "errors": ["kdenlive_missing"],
+            "warnings": [],
+            "editorial_checks": {},
+        }
+
+    monkeypatch.setattr(
+        showcase_runner.fixtures,
+        "generate_fixtures",
+        fake_generate_fixtures,
+    )
+    monkeypatch.setattr(showcase_runner, "_run_engine", review_engine)
+    monkeypatch.setattr(showcase_runner, "_audit_engine_effects", fake_audit)
+    monkeypatch.setattr(showcase_runner, "_build_comparison", fake_comparison)
+    monkeypatch.setattr(
+        showcase_runner,
+        "_validate_published_project",
+        fake_validate,
+    )
+
+    report = showcase_runner.run_showcase(
+        target,
+        synthetic=True,
+        workspace_root=ROOT,
+    )
+    assert report["ok"] is False
+    assert report["composite_status"] == "FAIL"
+    assert report["review_summary"] == review
+    assert report["decup_needs_review"]["review_summary"] == review
+    assert report["decup_needs_review"]["residual_repetitions_count"] == 3
+    assert report["decup_needs_review"]["artifacts"] == review["artifacts"]
+    assert any(
+        "verify_not_passed" in error and "verify_script.md" in error
+        for error in report["errors"]
+    )
+    saved = json.loads(
+        (target / "showcase_out" / "showcase_report.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert saved["review_summary"] == review
+    assert saved["decup_needs_review"]["review_summary"] == review
+    assert sum(
+        1
+        for key in ("residual_repetitions_count", "heard_repetitions_count", "dead_silences_count")
+        if key in saved["decup_needs_review"]
+    ) == 3
+    top_dashboard = (target / "showcase_out" / "dashboard.html").read_text(
+        encoding="utf-8"
+    )
+    legacy_dashboard = (
+        target / "showcase_out" / "_dados" / "relatorios" / "dashboard.html"
+    ).read_text(encoding="utf-8")
+    for html_text in (top_dashboard, legacy_dashboard):
+        assert "FAIL" in html_text
+        assert "verify_not_passed" in html_text
+        assert "verify_script.md" in html_text
+        assert "residual_repetitions_count" in html_text
+
+    monkeypatch.setattr(
+        showcase_runner,
+        "run_showcase",
+        lambda *_args, **_kwargs: report,
+    )
+    capsys.readouterr()
+    exit_code = showcase_runner.main(["--dir", str(target), "--synthetic"])
+    output = capsys.readouterr().out
+    assert exit_code == 1
+    console_payload = json.loads(output)
+    assert console_payload["review_summary"] == review
+    assert "verify_script.md" in output

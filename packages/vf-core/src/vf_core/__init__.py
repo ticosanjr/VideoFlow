@@ -63,11 +63,13 @@ from .ffmpeg import (
     wrap_audio_to_black_mkv,
 )
 from .golden_benchmark import (
+    CompositeStatus,
     DecupComparisonReport,
     DecupEngineMetrics,
     GoldenMode,
     GoldenReferenceSpec,
     build_decup_comparison,
+    compute_composite_status,
     derive_baseline_golden,
     evaluate_decup_against_golden,
     golden_from_value,
@@ -83,9 +85,11 @@ from .kdenlive import (
 )
 from .melt import render_kdenlive_mp4
 from .multi_source import (
+    attach_auxiliary_inputs,
     build_multi_source_timeline,
     build_narrator_pip_entry,
     build_narrator_pip_track,
+    map_edited_window_to_source_clips,
 )
 from .profiles import (
     ChannelProfile,
@@ -265,8 +269,10 @@ __all__ = [
     "probe_webm_has_alpha",
     "wrap_audio_to_black_mkv",
     "build_multi_source_timeline",
+    "attach_auxiliary_inputs",
     "build_narrator_pip_entry",
     "build_narrator_pip_track",
+    "map_edited_window_to_source_clips",
     "map_edited_window_to_source",
     "render_kdenlive_mp4",
     "resolve_transcript",
@@ -313,11 +319,13 @@ __all__ = [
     "SfxIntent",
     "MusicIntent",
     "CaptionIntent",
+    "CompositeStatus",
     "DecupComparisonReport",
     "DecupEngineMetrics",
     "GoldenMode",
     "GoldenReferenceSpec",
     "build_decup_comparison",
+    "compute_composite_status",
     "derive_baseline_golden",
     "evaluate_decup_against_golden",
     "golden_from_value",

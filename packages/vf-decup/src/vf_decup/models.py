@@ -71,6 +71,13 @@ ResidualKind = Literal[
     "aborted_clip",
     "internal_restart",
 ]
+PlanStatus = Literal[
+    "ok",
+    "ok_with_advisories",
+    "needs_review",
+    "needs_confirmation",
+    "needs_cleanup",
+]
 
 
 def _round_fraction(value: Fraction) -> int:

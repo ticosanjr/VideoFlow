@@ -557,6 +557,70 @@ def test_cli_catalog_enum_ingest_json_and_record_use(
     assert queried["results"][0]["duration_ms"] == 750
 
 
+def test_cli_record_use_partial_all_missing_and_empty(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    data_dir = tmp_path / "record-data"
+    data_dir.mkdir()
+    repo = AssetRepository(data_dir / "broll.db")
+    repo.init_schema()
+    valid_id = _make_asset(
+        repo,
+        tmp_path,
+        "valid-use",
+        media_type="image",
+        tags=["tema:tech"],
+    )
+
+    code, partial = _run_cli(
+        capsys,
+        [
+            "record-use",
+            "--data-dir",
+            str(data_dir),
+            "--asset-id",
+            str(valid_id),
+            "--asset-id",
+            "999999",
+        ],
+    )
+    assert code == 0
+    assert partial["ok"] is True
+    assert partial["recorded_ids"] == [valid_id]
+    assert partial["recorded"] == [valid_id]
+    assert partial["missing_ids"] == [999999]
+    assert partial["missing"] == [999999]
+    assert "error_code" not in partial
+    record = repo.get_asset(valid_id)
+    assert record is not None and record.use_count == 1
+
+    code, all_missing = _run_cli(
+        capsys,
+        [
+            "record-use",
+            "--data-dir",
+            str(data_dir),
+            "--asset-id",
+            "999999",
+        ],
+    )
+    assert code == 1
+    assert all_missing["ok"] is False
+    assert all_missing["error_code"] == "asset_not_found"
+    assert all_missing["recorded_ids"] == []
+    assert all_missing["missing_ids"] == [999999]
+
+    code, empty = _run_cli(
+        capsys,
+        ["record-use", "--data-dir", str(data_dir)],
+    )
+    assert code == 0
+    assert empty["ok"] is True
+    assert empty["recorded_ids"] == []
+    assert empty["missing_ids"] == []
+
+
 def test_enum_and_query_ignore_orphan_assets_with_structured_warning(
     tmp_path: Path,
 ) -> None:

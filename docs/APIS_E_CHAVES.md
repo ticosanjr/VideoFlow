@@ -21,9 +21,12 @@ uv run --project packages/vf-core python tools/configure_apis.py --set PIXABAY_A
 uv run --project packages/vf-core python tools/configure_apis.py --test pixabay
 uv run --project packages/vf-core python tools/configure_apis.py --unset PIXABAY_API_KEY
 uv run --project packages/vf-core python tools/configure_apis.py --open unsplash
+uv run --project packages/vf-core python tools/configure_apis.py --import-legacy-auto
 ```
 
-Use `--env-file <caminho>` para operar estritamente em um arquivo isolado
+O atalho `videoflow.bat configure-apis [args]` (equivalente a
+`videoflow.bat apis [args]`) delega para esse CLI. Use
+`--env-file <caminho>` para operar estritamente em um arquivo isolado
 (testes/scripts), sem ler nem gravar o persistente.
 
 ## Precedência de leitura
@@ -51,6 +54,21 @@ legado não existir, retorna JSON `{"ok": true, "imported": [],
 "skipped_reason": "legacy_env_not_found"}`. O `videoflow.bat install` executa
 essa importação automaticamente antes de sincronizar os pacotes.
 
+Para detectar automaticamente os dois locais históricos
+(`Legado/VF_Studio/.env` e `Legado/BRolling/.env`) e importar somente a
+allowlist de chaves conhecidas, use:
+
+```bash
+uv run --project packages/vf-core python tools/configure_apis.py --import-legacy-auto
+# equivalente via atalho:
+videoflow.bat configure-apis --import-legacy-auto
+```
+
+O JSON de retorno traz `imported_keys`, `skipped_existing_keys`,
+`sources_checked`, `legacy_env_detected` e `env_path`, sem nunca expor os
+valores. Em instalação limpa sem `Legado/`, o comando retorna `ok: true`,
+`imported_keys: []` e `legacy_env_detected: false`.
+
 ## Tabela das 6 APIs
 
 | API | Variável | Uso | Licença | Limite grátis | Onde obter |
@@ -76,8 +94,32 @@ Sem nenhuma chave configurada o fluxo continua funcionando:
   `vault_only`/`allow_external_fallback=False` por padrão; fallback externo é
   opt-in explícito (`--audio-allow-external-fallback`).
 - `vf-vault`: packs iniciais sintéticos (`seed-sfx`, `seed-music`) e mídia
-  ingerida localmente (`ingest-image`, `ingest-json`) funcionam 100% offline
-  com `--no-embed`.
+  ingerida localmente (`ingest-image`, `ingest-json`, `import-dir`) funcionam
+  100% offline com `--no-embed`.
+
+### B-roll `vault_first` + APIs configuradas
+
+O orquestrador (`vf-studio run`/`batch`/`multi-source`) usa
+`source_mode="vault_first"` e `allow_external_fallback=True` por padrão para
+B-roll. A precedência é estrita:
+
+1. `vault_asset_id > 0` explícito resolve direto no Vault, sem HTTP.
+2. `--no-external-broll` (ou `--no-external-fallback`, ou
+   `source_mode="vault_only"`) consulta somente o Vault e nunca faz HTTP.
+3. `vault_first` consulta o Vault primeiro (Enum fechado + busca semântica) e
+   só aciona as APIs configuradas em `~/.vf-studio/.env`/`.env` quando o Vault
+   está vazio/indisponível, o melhor score fica abaixo de `min_score` ou
+   retorna menos itens que `limit`. O pool compartilhado fica em
+   `~/.vf-studio/pool/broll` (`shared_cache_dir`), evitando re-download.
+4. `--ingest-external-to-vault` encaminha candidatos externos validados
+   (`pexels`/`pixabay`/`unsplash`/`coverr`) para o inbox do `vf-vault` via CLI
+   JSON em modo best-effort; falha vira warning e não bloqueia o `.kdenlive`.
+
+O `vf-studio doctor` inclui o bloco `media_apis` com booleanos para as seis
+APIs (`pexels`, `pixabay`, `unsplash`, `coverr`, `freesound`, `jamendo`),
+`user_env_exists` e `legacy_env_detected`, sempre sem valores de chaves. O
+`vf-audio` continua `vault_only` por padrão, com fallback externo apenas
+opt-in via `--audio-allow-external-fallback`.
 
 ## Mídia aprovada local
 

@@ -273,10 +273,12 @@ def test_hide_v1_suppresses_pip_synthesis(tmp_path: Path) -> None:
         assets=[broll],
         hide_v1=True,
     )
-    entries = _synthesize_broll_pip_entries(base, job, [("broll", broll)])
+    with pytest.warns(RuntimeWarning, match="pip_skipped_hide_v1"):
+        entries = _synthesize_broll_pip_entries(base, job, [("broll", broll)])
     assert len(entries) == 1
-    output = tmp_path / "hidden.kdenlive"
-    compile_envelope_kdenlive(job_path, output)
+    with pytest.warns(RuntimeWarning, match="pip_skipped_hide_v1"):
+        output = tmp_path / "hidden.kdenlive"
+        compile_envelope_kdenlive(job_path, output)
     report = validate_kdenlive_file(output)
     assert report["ok"] is True
     xml = output.read_text(encoding="utf-8")
@@ -322,6 +324,115 @@ def test_existing_v3_overlap_prevents_duplicate(tmp_path: Path) -> None:
     assert report["ok"] is True
     assert report["video_tracks"] == 3
     assert report["video_clips"] == 4
+
+
+def test_pip_split_uses_exact_source_in_out_across_three_cuts(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "source.mp4"
+    source.write_bytes(b"source")
+    broll_path = tmp_path / "broll.mp4"
+    broll_path.write_bytes(b"broll")
+    profile = _profile()
+    clips = [
+        KdenliveClipItem(
+            asset_id="source",
+            timeline_in_frame=0,
+            source_in_frame=0,
+            duration_frames=60,
+        ),
+        KdenliveClipItem(
+            asset_id="source",
+            timeline_in_frame=60,
+            source_in_frame=300,
+            duration_frames=60,
+        ),
+        KdenliveClipItem(
+            asset_id="source",
+            timeline_in_frame=120,
+            source_in_frame=600,
+            duration_frames=60,
+        ),
+    ]
+    base = BaseTimeline(
+        source_video=str(source),
+        edited_duration_sec=6.0,
+        profile=profile,
+        assets=[
+            KdenliveAsset(
+                asset_id="source",
+                path=str(source),
+                kind="video",
+                duration_frames=1200,
+                width=1280,
+                height=720,
+                fps_num=30,
+                fps_den=1,
+            )
+        ],
+        tracks=[
+            KdenliveTrackSpec(name="A1", kind="audio", clips=clips),
+            KdenliveTrackSpec(name="V1", kind="video", clips=clips),
+        ],
+    )
+    base_path = tmp_path / "base_timeline.json"
+    write_json_atomic(base_path, base)
+    broll = _broll_entry(
+        broll_path,
+        start_sec=1.5,
+        end_sec=4.5,
+        meta={"pip_corner": "top_right"},
+    )
+    job, job_path = _job(
+        tmp_path,
+        source=source,
+        base_path=base_path,
+        assets=[broll],
+    )
+    entries = _synthesize_broll_pip_entries(
+        base,
+        job,
+        [("broll", broll)],
+    )
+    pips = [
+        entry
+        for stage, entry in entries
+        if stage == "broll" and entry.meta.get("narrator_pip") is True
+    ]
+    assert len(pips) == 3
+    assert [pip.meta["source_in_frame"] for pip in pips] == [45, 300, 600]
+    assert [pip.meta["asset_duration_frames"] for pip in pips] == [
+        60,
+        360,
+        615,
+    ]
+    assert [(pip.start_sec, pip.end_sec) for pip in pips] == [
+        (1.5, 2.0),
+        (2.0, 4.0),
+        (4.0, 4.5),
+    ]
+    output = tmp_path / "split_pip.kdenlive"
+    compile_envelope_kdenlive(job_path, output)
+    assert validate_kdenlive_file(output)["ok"] is True
+    root = ET.parse(output).getroot()
+    pip_playlists = [
+        playlist
+        for playlist in root.findall("playlist")
+        if playlist.get("id") != "main_bin"
+        and any(
+            entry.get("in") == "00:00:01.500"
+            for entry in playlist.findall("entry")
+        )
+    ]
+    assert len(pip_playlists) == 1
+    pip_entries = pip_playlists[0].findall("entry")
+    assert [
+        (entry.get("in"), entry.get("out")) for entry in pip_entries
+    ] == [
+        ("00:00:01.500", "00:00:01.967"),
+        ("00:00:10.000", "00:00:11.967"),
+        ("00:00:20.000", "00:00:20.467"),
+    ]
 
 
 def test_audio_only_pip_source_skips_pip_with_warning(tmp_path: Path) -> None:

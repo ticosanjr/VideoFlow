@@ -33,6 +33,26 @@ TRACKING_MOTION = "motion_centroid"
 TRACKING_MANUAL = "manual_hint"
 TRACKING_SKIN = "skin_region"
 TRACKING_CENTERED = "centered_fallback"
+TRACKING_SALIENCY = "saliency"
+TRACKING_MODE_FACE = "face"
+TRACKING_MODE_SALIENCY = "saliency"
+TRACKING_MODE_CENTER = "center"
+
+_TRACKING_MODE_BY_METHOD = {
+    TRACKING_FACE: TRACKING_MODE_FACE,
+    TRACKING_CORNER: TRACKING_MODE_FACE,
+    TRACKING_UPPERBODY: TRACKING_MODE_FACE,
+    TRACKING_MOTION: TRACKING_MODE_SALIENCY,
+    TRACKING_SKIN: TRACKING_MODE_SALIENCY,
+    TRACKING_CENTERED: TRACKING_MODE_CENTER,
+    TRACKING_MANUAL: "manual",
+    "scene_map": TRACKING_MODE_FACE,
+}
+
+
+def tracking_mode_for_method(method: str) -> str:
+    """Map legacy ``tracking_method`` names to canonical framing modes."""
+    return _TRACKING_MODE_BY_METHOD.get(str(method or ""), TRACKING_MODE_CENTER)
 
 _CASCADE_FILES = {
     "alt2": "haarcascade_frontalface_alt2.xml",
@@ -202,28 +222,62 @@ def _detect_corner_facecam(
     return None
 
 
+def _saliency_centroid(
+    previous_gray: Any,
+    gray: Any,
+) -> tuple[float, float] | None:
+    """Weighted centroid of inter-frame motion energy + horizontal edges."""
+    height, width = gray.shape[:2]
+    if width <= 0 or height <= 0:
+        return None
+    previous_arr = np.asarray(previous_gray)
+    current_arr = np.asarray(gray)
+    if previous_arr.shape != current_arr.shape or previous_arr.size == 0:
+        return None
+    if current_arr.dtype != np.uint8:
+        current_u8 = cv2.convertScaleAbs(current_arr)
+    else:
+        current_u8 = current_arr
+    if previous_arr.dtype != np.uint8:
+        previous_u8 = cv2.convertScaleAbs(previous_arr)
+    else:
+        previous_u8 = previous_arr
+    motion = cv2.absdiff(current_u8, previous_u8).astype(np.float32)
+    motion_mask = motion > 15.0
+    changed = int(np.count_nonzero(motion_mask))
+    minimum = max(30, int(height * width * 0.0005))
+    if changed < minimum:
+        return None
+    grad_x = np.abs(cv2.Sobel(current_u8, cv2.CV_32F, 1, 0, ksize=3))
+    edge_scale = float(np.percentile(grad_x, 99.0)) or float(grad_x.max()) or 1.0
+    edge_weight = np.clip(grad_x / max(edge_scale, 1.0), 0.0, 1.0)
+    weights = np.where(
+        motion_mask,
+        motion * (1.0 + 2.0 * edge_weight),
+        0.0,
+    )
+    total = float(weights.sum())
+    if not np.isfinite(total) or total <= 0.0:
+        return None
+    col_weights = weights.sum(axis=0)
+    row_weights = weights.sum(axis=1)
+    cx_px = float(
+        (col_weights * np.arange(width, dtype=np.float64)).sum() / total
+    )
+    cy_px = float(
+        (row_weights * np.arange(height, dtype=np.float64)).sum() / total
+    )
+    cx = min(0.80, max(0.20, cx_px / float(width)))
+    cy = min(1.0, max(0.0, cy_px / float(height)))
+    return cx, cy
+
+
 def _motion_centroid(
     previous_gray: Any,
     gray: Any,
 ) -> tuple[float, float] | None:
-    """Centroid of inter-frame motion in the upper 65% band."""
-    height, width = gray.shape[:2]
-    if width <= 0 or height <= 0:
-        return None
-    region_h = max(1, int(height * 0.65))
-    diff = cv2.absdiff(gray[:region_h], previous_gray[:region_h])
-    _threshold, mask = cv2.threshold(diff, 25, 255, cv2.THRESH_BINARY)
-    changed = cv2.countNonZero(mask)
-    minimum = max(50, int(region_h * width * 0.0005))
-    if changed < minimum:
-        return None
-    moments = cv2.moments(mask)
-    total = float(moments.get("m00", 0.0) or 0.0)
-    if total <= 0:
-        return None
-    cx = float(moments["m10"]) / total / width
-    cy = float(moments["m01"]) / total / height
-    return min(0.80, max(0.20, cx)), min(1.0, max(0.0, cy))
+    """Backward-compatible alias for the saliency motion centroid."""
+    return _saliency_centroid(previous_gray, gray)
 
 
 def _detect_skin_region(image: Any) -> tuple[float, float] | None:
@@ -384,6 +438,8 @@ def _read_frames_cv2(
 def _segment_reason(method: str, stats: dict[str, Any]) -> str:
     if int(stats.get("frames_decoded") or 0) <= 0:
         return "no_frames_decoded"
+    if method == TRACKING_MOTION:
+        return "saliency_fallback"
     if float(stats.get("mean_luma") or 0.0) < 12.0:
         return "dark_frame"
     if method == TRACKING_SKIN:
@@ -540,7 +596,7 @@ def _track_points_in_range(
                     )
                     counts[stage] += 1
             elif previous_gray is not None:
-                centroid = _motion_centroid(previous_gray, gray)
+                centroid = _saliency_centroid(previous_gray, gray)
                 if centroid is not None:
                     motion_cx, motion_cy = centroid
                     point = FaceTrackPoint(
@@ -705,9 +761,10 @@ def track_speaker_from_segments_detailed(
     """Per-segment tracking with a ``segment_tracking`` breakdown.
 
     Segment order of preference is haar_face -> corner_facecam ->
-    haar_upperbody -> motion_centroid -> centered_fallback, applied
-    independently per BaseTimeline segment so framing can change
-    between full-screen and PIP sources within one Short.
+    haar_upperbody -> saliency motion centroid -> skin_region ->
+    centered_fallback, applied independently per BaseTimeline segment
+    so framing can change between full-screen and PIP sources within
+    one Short.
     """
     hint = _validate_hint(speaker_x_hint)
     if sample_fps <= 0:
@@ -740,6 +797,9 @@ def track_speaker_from_segments_detailed(
                     "start_sec": round(float(edited_start), 6),
                     "end_sec": round(float(edited_start + seg_duration), 6),
                     "tracking_method": TRACKING_MANUAL,
+                    "tracking_mode": tracking_mode_for_method(
+                        TRACKING_MANUAL
+                    ),
                     "frames_decoded": len(seg_points),
                     "mean_luma": 0.0,
                     "reason": "manual_hint",
@@ -797,6 +857,7 @@ def track_speaker_from_segments_detailed(
                 "start_sec": round(float(edited_start), 6),
                 "end_sec": round(float(edited_start + seg_duration), 6),
                 "tracking_method": seg_method,
+                "tracking_mode": tracking_mode_for_method(seg_method),
                 "frames_decoded": int(seg_stats.get("frames_decoded") or 0),
                 "mean_luma": float(seg_stats.get("mean_luma") or 0.0),
                 "reason": _segment_reason(seg_method, seg_stats),

@@ -96,6 +96,7 @@ def test_decup_request_defaults_and_strict_validation() -> None:
     assert request.glossary == []
     assert request.targets == ["kdenlive"]
     assert request.auto_approve_clean is False
+    assert request.update_mode == "merge"
 
     custom = _request(
         engine="vf_decup",
@@ -104,6 +105,7 @@ def test_decup_request_defaults_and_strict_validation() -> None:
         glossary=["OpenCode"],
         targets=["kdenlive", "preview"],
         auto_approve_clean=True,
+        update_mode="replace",
     )
     assert custom.engine == "vf_decup"
     assert custom.profile == "aggressive"
@@ -111,6 +113,7 @@ def test_decup_request_defaults_and_strict_validation() -> None:
     assert custom.glossary == ["OpenCode"]
     assert custom.targets == ["kdenlive", "preview"]
     assert custom.auto_approve_clean is True
+    assert custom.update_mode == "replace"
 
     with pytest.raises(ValidationError):
         _request(engine="other")
@@ -121,6 +124,8 @@ def test_decup_request_defaults_and_strict_validation() -> None:
     with pytest.raises(ValidationError):
         _request(targets=["youtube"])
     with pytest.raises(ValidationError):
+        _request(update_mode="append")
+    with pytest.raises(ValidationError):
         _request(unexpected_field=True)
 
 
@@ -129,7 +134,35 @@ def test_decup_result_is_strict_and_roundtrips() -> None:
     assert result.ok is True
     assert result.status == "completed"
     assert result.engine == "vf_cut"
+    assert result.review_summary == {}
     assert DecupResult.model_validate_json(result.model_dump_json()) == result
+
+    reviewed = DecupResult.model_validate(
+        {
+            **_result_payload(),
+            "blocking_reasons": ["verify_not_passed"],
+            "plan_path": "/tmp/out/cut_plan.json",
+            "verify_report_path": "/tmp/out/verify_report.json",
+            "review_summary": {
+                "blocking_reasons": ["verify_not_passed"],
+                "residual_repetitions_count": 2,
+                "heard_repetitions_count": 1,
+                "destructive_warnings_count": 0,
+                "top_pending_clips": [
+                    {"clip_id": 7, "reason": "internal_restart"}
+                ],
+                "artifacts": {
+                    "cut_plan_path": "/tmp/out/cut_plan.json",
+                    "verify_report_path": "/tmp/out/verify_report.json",
+                    "verify_script_path": "/tmp/out/verify_script.md",
+                },
+            },
+        }
+    )
+    assert reviewed.review_summary["residual_repetitions_count"] == 2
+    assert DecupResult.model_validate_json(
+        reviewed.model_dump_json()
+    ) == reviewed
 
     failed = DecupResult.model_validate(
         {
@@ -148,6 +181,8 @@ def test_decup_result_is_strict_and_roundtrips() -> None:
         DecupResult.model_validate({**_result_payload(), "metrics": {"bad": "x"}})
     with pytest.raises(ValidationError):
         DecupResult.model_validate({**_result_payload(), "extra_field": 1})
+    with pytest.raises(ValidationError):
+        DecupResult.model_validate({**_result_payload(), "review_summary": "x"})
     with pytest.raises(ValidationError):
         DecupResult.model_validate({"ok": True, "engine": "vf_cut"})
 

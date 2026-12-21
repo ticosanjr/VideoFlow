@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import csv
 import io
-from collections.abc import Sequence
+import json
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 import numpy as np
@@ -613,6 +614,470 @@ def _render_dropped_diff(plan: CutPlan, graph: WordGraph) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _mmss_ss(seconds: float) -> str:
+    hundredths = max(0, int(round(float(seconds) * 100.0)))
+    minutes, remaining = divmod(hundredths, 6000)
+    return f"{minutes:02d}:{remaining / 100.0:05.2f}"
+
+
+def _source_to_edit_sec(plan: CutPlan, source_sample: int) -> float:
+    segments = sorted(
+        plan.segments,
+        key=lambda item: item.audio_timeline_in_sample,
+    )
+    for segment in segments:
+        source_in = int(segment.audio_source_in_sample)
+        source_out = int(segment.audio_source_out_sample)
+        if source_in <= source_sample <= source_out:
+            offset = source_sample - source_in
+            return max(
+                0.0,
+                (
+                    int(segment.audio_timeline_in_sample) + offset
+                )
+                / SAMPLE_RATE,
+            )
+    if not segments:
+        return 0.0
+    before = [
+        segment
+        for segment in segments
+        if int(segment.audio_source_in_sample) <= source_sample
+    ]
+    if before:
+        last = max(
+            before,
+            key=lambda item: int(item.audio_source_out_sample),
+        )
+        return max(
+            0.0,
+            int(last.audio_timeline_out_sample) / SAMPLE_RATE,
+        )
+    return max(
+        0.0,
+        int(segments[0].audio_timeline_in_sample) / SAMPLE_RATE,
+    )
+
+
+def _edit_to_source_sec(plan: CutPlan, edit_sec: float) -> float:
+    edit_sample = int(round(max(0.0, float(edit_sec)) * SAMPLE_RATE))
+    segments = sorted(
+        plan.segments,
+        key=lambda item: item.audio_timeline_in_sample,
+    )
+    for segment in segments:
+        timeline_in = int(segment.audio_timeline_in_sample)
+        timeline_out = int(segment.audio_timeline_out_sample)
+        if timeline_in <= edit_sample <= timeline_out:
+            source_sample = (
+                int(segment.audio_source_in_sample)
+                + edit_sample
+                - timeline_in
+            )
+            return max(0, source_sample) / SAMPLE_RATE
+    if not segments:
+        return max(0.0, float(edit_sec))
+    before = [
+        segment
+        for segment in segments
+        if int(segment.audio_timeline_in_sample) <= edit_sample
+    ]
+    if before:
+        last = max(
+            before,
+            key=lambda item: int(item.audio_timeline_out_sample),
+        )
+        return max(
+            0.0,
+            int(last.audio_source_out_sample) / SAMPLE_RATE,
+        )
+    return 0.0
+
+
+def _segment_id_at_source(plan: CutPlan, source_sample: int) -> str:
+    for segment in sorted(
+        plan.segments,
+        key=lambda item: item.audio_timeline_in_sample,
+    ):
+        if (
+            int(segment.audio_source_in_sample)
+            <= source_sample
+            <= int(segment.audio_source_out_sample)
+        ):
+            return str(segment.clip_id)
+    return str(plan.segments[0].clip_id) if plan.segments else "-"
+
+
+def _segment_id_at_edit(plan: CutPlan, edit_sec: float) -> str:
+    edit_sample = int(round(max(0.0, float(edit_sec)) * SAMPLE_RATE))
+    for segment in sorted(
+        plan.segments,
+        key=lambda item: item.audio_timeline_in_sample,
+    ):
+        if (
+            int(segment.audio_timeline_in_sample)
+            <= edit_sample
+            <= int(segment.audio_timeline_out_sample)
+        ):
+            return str(segment.clip_id)
+    return str(plan.segments[0].clip_id) if plan.segments else "-"
+
+
+def _format_action(action: object) -> str:
+    if isinstance(action, Mapping):
+        if not action:
+            return ""
+        return json.dumps(
+            dict(action),
+            ensure_ascii=False,
+            sort_keys=True,
+        )
+    if action is None:
+        return ""
+    return str(action)
+
+
+def _discard_suggestion_seconds(
+    suggestion: object,
+) -> tuple[float, float, str] | None:
+    if isinstance(suggestion, Mapping):
+        raw_start = suggestion.get("start_sec")
+        raw_end = suggestion.get("end_sec")
+        reason = str(suggestion.get("reason") or "verify_heard_repetition")
+    elif isinstance(suggestion, (list, tuple)) and len(suggestion) >= 2:
+        raw_start, raw_end = suggestion[0], suggestion[1]
+        reason = "verify_heard_repetition"
+    else:
+        return None
+    if (
+        isinstance(raw_start, (int, float))
+        and not isinstance(raw_start, bool)
+        and isinstance(raw_end, (int, float))
+        and not isinstance(raw_end, bool)
+        and float(raw_end) > float(raw_start) >= 0.0
+    ):
+        return float(raw_start), float(raw_end), reason
+    return None
+
+
+def _review_checklist_entries(
+    plan: CutPlan,
+    graph: WordGraph,
+) -> list[dict[str, object]]:
+    entries: list[dict[str, object]] = []
+    clips_by_id = {clip.clip_id: clip for clip in graph.clips}
+    for residual in plan.residual_repetitions:
+        clip_ids = list(residual.sentence_ids)
+        if not clip_ids:
+            for ref in residual.word_refs:
+                clip_id = ref.get("clip_id")
+                if isinstance(clip_id, int) and clip_id not in clip_ids:
+                    clip_ids.append(clip_id)
+        first_clip = (
+            clips_by_id.get(clip_ids[0]) if clip_ids else None
+        )
+        source_sec = (
+            first_clip.start_sample / SAMPLE_RATE
+            if first_clip is not None
+            else 0.0
+        )
+        source_sample = (
+            int(first_clip.start_sample)
+            if first_clip is not None
+            else 0
+        )
+        segment_id = (
+            _segment_id_at_source(plan, source_sample)
+            if first_clip is not None
+            else (
+                str(plan.segments[0].clip_id)
+                if plan.segments
+                else "-"
+            )
+        )
+        entries.append(
+            {
+                "segment_id": segment_id,
+                "kind": residual.kind,
+                "edit_sec": (
+                    _source_to_edit_sec(plan, source_sample)
+                    if first_clip is not None
+                    else 0.0
+                ),
+                "source_sec": source_sec,
+                "text": residual.snippet,
+                "action": _format_action(residual.suggested_action),
+                "suggested_action": residual.suggested_action,
+                "raw_text": residual.snippet,
+            }
+        )
+    summary = plan.verify_summary
+    if summary is not None:
+        confirmed = set(plan.confirm_verify_clip_ids)
+        for item in summary.heard_repetitions:
+            if not isinstance(item, Mapping):
+                continue
+            raw_clip_ids = item.get("clip_ids")
+            clip_ids = (
+                list(raw_clip_ids)
+                if isinstance(raw_clip_ids, list)
+                else []
+            )
+            autocorrection = (
+                item.get("autocorrection") is True
+                and item.get("discard_range_suggestion")
+            )
+            if not autocorrection and (
+                item.get("status") == "confirmed"
+                or any(clip_id in confirmed for clip_id in clip_ids)
+            ):
+                continue
+            edit_sec = float(item.get("edit_sec", 0.0) or 0.0)
+            suggestion = item.get("discard_range_suggestion")
+            parsed = _discard_suggestion_seconds(suggestion)
+            source_sec = (
+                parsed[0]
+                if parsed is not None
+                else _edit_to_source_sec(plan, edit_sec)
+            )
+            segment_id = (
+                str(clip_ids[0])
+                if clip_ids
+                else _segment_id_at_edit(plan, edit_sec)
+            )
+            text = str(
+                item.get("words")
+                or item.get("snippet")
+                or item.get("kind")
+                or "repetição ouvida"
+            )
+            action = _format_action(item.get("suggested_action"))
+            if suggestion is not None:
+                suggestion_text = _format_action(suggestion)
+                action = (
+                    f"{action}; discard_range={suggestion_text}"
+                    if action
+                    else f"discard_range={suggestion_text}"
+                )
+            entries.append(
+                {
+                    "segment_id": segment_id,
+                    "kind": str(item.get("kind") or "heard_repetition"),
+                    "edit_sec": edit_sec,
+                    "source_sec": source_sec,
+                    "text": text,
+                    "action": action,
+                    "suggested_action": item.get("suggested_action"),
+                    "discard_suggestion": suggestion,
+                    "raw_text": text,
+                }
+            )
+        for item in summary.dead_silences:
+            if not isinstance(item, Mapping):
+                continue
+            edit_sec = float(
+                item.get("edit_sec", item.get("edited_start_sec", 0.0))
+                or 0.0
+            )
+            duration_sec = float(item.get("duration_sec", 0.0) or 0.0)
+            raw_source = item.get("source_start_sec")
+            source_sec = (
+                float(raw_source)
+                if isinstance(raw_source, (int, float))
+                and not isinstance(raw_source, bool)
+                else _edit_to_source_sec(plan, edit_sec)
+            )
+            suggestion = item.get("discard_range_suggestion")
+            parsed = _discard_suggestion_seconds(suggestion)
+            if parsed is None:
+                raw_end = item.get("source_end_sec")
+                if (
+                    isinstance(raw_end, (int, float))
+                    and not isinstance(raw_end, bool)
+                    and float(raw_end) > source_sec
+                ):
+                    suggestion = {
+                        "start_sec": source_sec,
+                        "end_sec": float(raw_end),
+                        "reason": "dead_silence",
+                    }
+                else:
+                    suggestion = {
+                        "start_sec": source_sec,
+                        "end_sec": source_sec + duration_sec,
+                        "reason": "dead_silence",
+                    }
+            elif isinstance(suggestion, Mapping):
+                reason = parsed[2]
+                if reason == "verify_heard_repetition":
+                    suggestion = {
+                        "start_sec": parsed[0],
+                        "end_sec": parsed[1],
+                        "reason": "dead_silence",
+                    }
+            else:
+                suggestion = {
+                    "start_sec": parsed[0],
+                    "end_sec": parsed[1],
+                    "reason": "dead_silence",
+                }
+            segment_id = str(
+                item.get("segment_id")
+                or _segment_id_at_edit(plan, edit_sec)
+            )
+            entries.append(
+                {
+                    "segment_id": segment_id,
+                    "kind": "dead_silence",
+                    "edit_sec": edit_sec,
+                    "source_sec": source_sec,
+                    "text": f"silêncio morto ({duration_sec:.2f} s)",
+                    "action": "revisar silêncio morto",
+                    "discard_suggestion": suggestion,
+                    "raw_text": "silêncio morto",
+                }
+            )
+    for warning in plan.destructive_drop_warnings:
+        source_sec = float(warning.source_start_sec)
+        source_sample = int(round(source_sec * SAMPLE_RATE))
+        entries.append(
+            {
+                "segment_id": _segment_id_at_source(plan, source_sample),
+                "kind": "destructive_drop_warning",
+                "edit_sec": _source_to_edit_sec(plan, source_sample),
+                "source_sec": source_sec,
+                "text": warning.text,
+                "action": warning.note,
+                "raw_text": warning.text,
+            }
+        )
+    for warning in plan.broken_continuity_warnings:
+        clip = clips_by_id.get(warning.clip_id)
+        source_sample = int(clip.start_sample) if clip is not None else 0
+        source_sec = source_sample / SAMPLE_RATE
+        entries.append(
+            {
+                "segment_id": _segment_id_at_source(
+                    plan, source_sample
+                ),
+                "kind": "broken_continuity_warning",
+                "edit_sec": (
+                    _source_to_edit_sec(plan, source_sample)
+                    if clip is not None
+                    else 0.0
+                ),
+                "source_sec": source_sec,
+                "text": (
+                    f"começa com “{warning.starts_with}”; "
+                    f"descartados {warning.dropped_between_ids}"
+                ),
+                "action": warning.note,
+                "raw_text": (
+                    f"começa com “{warning.starts_with}”; "
+                    f"descartados {warning.dropped_between_ids}"
+                ),
+            }
+        )
+    return entries
+
+
+def _md_cell(value: object) -> str:
+    text = str(value if value is not None else "")
+    text = text.replace("\r", " ").replace("\n", " ")
+    return text.replace("|", "\\|")
+
+
+def _discard_template_entries(
+    entries: Sequence[Mapping[str, object]],
+) -> list[dict[str, object]]:
+    ranges: list[dict[str, object]] = []
+    for entry in entries:
+        parsed = _discard_suggestion_seconds(
+            entry.get("discard_suggestion")
+        )
+        if parsed is None:
+            continue
+        start_sec, end_sec, reason = parsed
+        if entry.get("kind") == "dead_silence":
+            reason = "dead_silence"
+        item = {
+            "start_sec": round(start_sec, 6),
+            "end_sec": round(end_sec, 6),
+            "reason": reason,
+        }
+        if item not in ranges:
+            ranges.append(item)
+    ranges.sort(key=lambda item: (item["start_sec"], item["end_sec"]))
+    return ranges
+
+
+def write_review_checklist(
+    work_dir: Path,
+    plan: CutPlan,
+    graph: WordGraph,
+) -> Path:
+    work = Path(work_dir)
+    entries = _review_checklist_entries(plan, graph)
+    lines = ["# Review Checklist", ""]
+    if not entries:
+        lines.extend(
+            [
+                "## Status",
+                "",
+                "Nenhuma pendência de revisão.",
+                "",
+            ]
+        )
+    else:
+        lines.extend(
+            [
+                "| segment_id | tipo | edit_sec | source_sec | texto | ação | comando |",
+                "| --- | --- | --- | --- | --- | --- | --- |",
+            ]
+        )
+        command = (
+            f'vf-decup plan "{work}" --update-mode merge '
+            "--discard-ranges '@review_discard_template.json'"
+        )
+        for entry in entries:
+            lines.append(
+                "| "
+                + " | ".join(
+                    [
+                        _md_cell(entry.get("segment_id")),
+                        _md_cell(entry.get("kind")),
+                        _mmss_ss(float(entry.get("edit_sec", 0.0))),
+                        _mmss_ss(float(entry.get("source_sec", 0.0))),
+                        _md_cell(entry.get("text")),
+                        _md_cell(entry.get("action")),
+                        _md_cell(command),
+                    ]
+                )
+                + " |"
+            )
+        lines.extend(
+            [
+                "",
+                "Template JSON complementar: `review_discard_template.json`.",
+                "No PowerShell use aspas simples: "
+                "`'@review_discard_template.json'`.",
+                "",
+            ]
+        )
+    checklist_path = write_text_atomic(
+        work / "review_checklist.md",
+        "\n".join(lines),
+    )
+    if entries:
+        ranges = _discard_template_entries(entries)
+        if ranges:
+            write_text_atomic(
+                work / "review_discard_template.json",
+                json.dumps(ranges, ensure_ascii=False, indent=2) + "\n",
+            )
+    return checklist_path
+
+
 def write_plan_reports(
     work: Path,
     plan: CutPlan,
@@ -635,3 +1100,4 @@ def write_plan_reports(
     )
     transcript = build_edited_transcript(plan, graph)
     write_json_atomic(work_path / "edited_transcript.json", transcript)
+    write_review_checklist(work_path, plan, graph)

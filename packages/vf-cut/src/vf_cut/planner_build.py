@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
-from collections.abc import Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from difflib import SequenceMatcher
 from pathlib import Path
@@ -33,6 +34,7 @@ from .models import (
     LongSilentGap,
     MediaInfo,
     RemovedSegment,
+    ResidualRepetition,
     VerifySummary,
     Word,
     frame_to_sample,
@@ -1055,19 +1057,23 @@ def _auto_apply_safe_actions(
     for residual in build.plan.residual_repetitions:
         action = residual.suggested_action
         if action:
-            issue = (
-                action.get("safe") is False
-                or _auto_apply_action_safety(
+            raw_issue = (
+                None
+                if action.get("safe") is False
+                else _auto_apply_action_safety(
                     dict(action),
                     list(build.clips or ()),
                     residual_kind=residual.kind,
                     sentence_ids=residual.sentence_ids,
                     similarity=residual.similarity,
                 )
-                is not None
             )
+            issue = action.get("safe") is False or raw_issue is not None
             if issue and action.get("safe") is not False:
-                action = {**action, "safe": False}
+                updated_action = {**action, "safe": False}
+                if raw_issue == "ungrammatical_seam":
+                    updated_action["reason"] = "ungrammatical_seam"
+                action = updated_action
                 residual = residual.model_copy(
                     update={"suggested_action": action}
                 )
@@ -1190,6 +1196,573 @@ def _auto_apply_and_realign(
         }
     )
     return rebuilt
+
+
+_VERIFY_RESIDUAL_KINDS: dict[str, str] = {
+    "consecutive_word": "consecutive_word",
+    "ngram_repeat": "ngram_repeat",
+    "fuzzy_restart": "internal_restart",
+    "junction_retake": "containment_retake",
+    "junction_echo": "short_boundary_echo",
+    "internal_restart": "internal_restart",
+    "boundary_overlap": "boundary_overlap",
+    "short_boundary_echo": "short_boundary_echo",
+    "aborted_clip": "aborted_clip",
+    "containment_retake": "containment_retake",
+    "fragmented_retake": "fragmented_retake",
+    "similar_sentence": "similar_sentence",
+    "bigram_stutter": "bigram_stutter",
+    "cross_cut_echo": "cross_cut_echo",
+}
+
+
+def _plan_state_hash(plan: CutPlan) -> str:
+    payload = {
+        "segments": [
+            segment.model_dump(mode="json") for segment in plan.segments
+        ],
+        "dropped_clip_ids": sorted(plan.dropped_clip_ids),
+        "applied_trims": [
+            trim.model_dump(mode="json") for trim in plan.applied_trims
+        ],
+        "removed_segments": [
+            {
+                "in": item.source_in_sample,
+                "out": item.source_out_sample,
+                "reason": item.reason,
+            }
+            for item in plan.removed_segments
+        ],
+    }
+    return hashlib.sha256(
+        json.dumps(
+            payload,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    ).hexdigest()
+
+
+def _verify_action_applyable(action: Mapping[str, object]) -> bool:
+    if action.get("safe") is False:
+        return False
+    drops = action.get("drop_clip_ids")
+    if isinstance(drops, list) and any(
+        isinstance(item, int) and not isinstance(item, bool)
+        for item in drops
+    ):
+        return True
+    clip_id = action.get("clip_id")
+    if not isinstance(clip_id, int) or isinstance(clip_id, bool):
+        return False
+    return any(
+        key in action
+        for key in (
+            "trim_start_at_word_index",
+            "trim_end_before_word_index",
+            "excise_ranges",
+        )
+    )
+
+
+def _verify_discard_range(
+    item: Mapping[str, object],
+) -> DiscardRange | None:
+    suggestion = item.get("discard_range_suggestion")
+    if isinstance(suggestion, Mapping):
+        raw_start = suggestion.get("start_sec")
+        raw_end = suggestion.get("end_sec")
+        if (
+            isinstance(raw_start, (int, float))
+            and not isinstance(raw_start, bool)
+            and isinstance(raw_end, (int, float))
+            and not isinstance(raw_end, bool)
+            and float(raw_end) > float(raw_start) >= 0.0
+        ):
+            return DiscardRange(
+                start_sec=float(raw_start),
+                end_sec=float(raw_end),
+                reason=str(
+                    suggestion.get("reason") or "verify_heard_repetition"
+                ),
+            )
+        raw_start = suggestion.get("start_sample")
+        raw_end = suggestion.get("end_sample")
+        if (
+            isinstance(raw_start, int)
+            and not isinstance(raw_start, bool)
+            and isinstance(raw_end, int)
+            and not isinstance(raw_end, bool)
+            and raw_end > raw_start >= 0
+        ):
+            return DiscardRange(
+                start_sample=raw_start,
+                end_sample=raw_end,
+                reason=str(
+                    suggestion.get("reason") or "verify_heard_repetition"
+                ),
+            )
+        return None
+    if isinstance(suggestion, (list, tuple)) and len(suggestion) == 2:
+        raw_start, raw_end = suggestion
+        if (
+            isinstance(raw_start, (int, float))
+            and not isinstance(raw_start, bool)
+            and isinstance(raw_end, (int, float))
+            and not isinstance(raw_end, bool)
+            and float(raw_end) > float(raw_start) >= 0.0
+        ):
+            return DiscardRange(
+                start_sec=float(raw_start),
+                end_sec=float(raw_end),
+                reason="verify_heard_repetition",
+            )
+    return None
+
+
+def _verify_keep_last_take_drops(
+    action: Mapping[str, object],
+    clips: Sequence[AtomicClip],
+) -> list[int]:
+    raw_keeper = action.get("keep_last_take_clip_id")
+    keeper_ids = (
+        [raw_keeper]
+        if isinstance(raw_keeper, int)
+        and not isinstance(raw_keeper, bool)
+        else list(raw_keeper)
+        if isinstance(raw_keeper, (list, tuple))
+        else []
+    )
+    keeper_ids = [
+        int(item)
+        for item in keeper_ids
+        if isinstance(item, int) and not isinstance(item, bool)
+    ]
+    if not keeper_ids:
+        grouped = [
+            clip for clip in clips if clip.retake_group is not None
+        ]
+        if not grouped:
+            return []
+        group = grouped[0].retake_group
+        members = [
+            clip for clip in grouped if clip.retake_group == group
+        ]
+        keeper = max(
+            members,
+            key=lambda clip: (clip.start_sample, clip.clip_id),
+        )
+        return sorted(
+            clip.clip_id
+            for clip in members
+            if clip.clip_id != keeper.clip_id
+            and clip.start_sample < keeper.start_sample
+        )
+    for keeper in clips:
+        if keeper_ids and keeper.clip_id not in keeper_ids:
+            continue
+        if not keeper_ids and keeper.retake_group is None:
+            continue
+        if keeper.retake_group is None:
+            continue
+        return sorted(
+            clip.clip_id
+            for clip in clips
+            if clip.clip_id != keeper.clip_id
+            and clip.retake_group == keeper.retake_group
+            and clip.start_sample < keeper.start_sample
+        )
+    return []
+
+
+def _verify_suggestions(
+    summary: VerifySummary | None,
+    clips: Sequence[AtomicClip] = (),
+) -> tuple[list[ResidualRepetition], list[DiscardRange]]:
+    if summary is None:
+        return [], []
+    residuals: list[ResidualRepetition] = []
+    ranges: list[DiscardRange] = []
+    for item in summary.heard_repetitions:
+        if not isinstance(item, Mapping):
+            continue
+        if item.get("status") == "confirmed":
+            continue
+        if item.get("safe") is False:
+            continue
+        clip_ids = [
+            int(value)
+            for value in (item.get("clip_ids") or [])
+            if isinstance(value, int) and not isinstance(value, bool)
+        ]
+        raw_action = item.get("suggested_action")
+        action = dict(raw_action) if isinstance(raw_action, Mapping) else None
+        if action is not None and not action.get("drop_clip_ids"):
+            if (
+                "clip_id" not in action
+                and any(
+                    key in action
+                    for key in (
+                        "trim_start_at_word_index",
+                        "trim_end_before_word_index",
+                        "excise_ranges",
+                    )
+                )
+                and clip_ids
+            ):
+                action["clip_id"] = clip_ids[0]
+        if action is not None and action.get("keep_last_take") and not any(
+            key in action
+            for key in (
+                "drop_clip_ids",
+                "trim_start_at_word_index",
+                "trim_end_before_word_index",
+                "excise_ranges",
+            )
+        ):
+            drop_ids = _verify_keep_last_take_drops(action, clips)
+            if drop_ids:
+                action["drop_clip_ids"] = drop_ids
+        if action is not None and _verify_action_applyable(action):
+            kind = _VERIFY_RESIDUAL_KINDS.get(
+                str(item.get("kind") or ""),
+                "similar_sentence",
+            )
+            try:
+                similarity = float(item.get("similarity", 1.0))
+            except (TypeError, ValueError):
+                similarity = 1.0
+            similarity = max(0.0, min(1.0, similarity))
+            residuals.append(
+                ResidualRepetition(
+                    kind=kind,  # type: ignore[arg-type]
+                    sentence_ids=sorted(set(clip_ids)),
+                    snippet=str(
+                        item.get("words")
+                        or item.get("snippet")
+                        or item.get("kind")
+                        or "verify_heard_repetition"
+                    ),
+                    similarity=similarity,
+                    suggested_action=action,
+                )
+            )
+            continue
+        discard_range = _verify_discard_range(item)
+        if discard_range is not None:
+            ranges.append(discard_range)
+    return residuals, ranges
+
+
+def _residual_identity(residual: ResidualRepetition) -> tuple[str, str]:
+    return (
+        residual.kind,
+        json.dumps(
+            residual.suggested_action or {},
+            ensure_ascii=False,
+            sort_keys=True,
+            default=str,
+        ),
+    )
+
+
+def _destructive_warning_keys(plan: CutPlan) -> set[tuple[int, str, str]]:
+    return {
+        (warning.clip_id, warning.text, warning.note)
+        for warning in plan.destructive_drop_warnings
+    }
+
+
+def _applied_action_signatures(
+    entries: Sequence[Mapping[str, object]],
+) -> list[str]:
+    signatures: list[str] = []
+    for entry in entries:
+        action = entry.get("action")
+        if isinstance(action, Mapping):
+            signatures.append(
+                json.dumps(
+                    dict(action),
+                    ensure_ascii=False,
+                    sort_keys=True,
+                    default=str,
+                )
+            )
+    return signatures
+
+
+def _new_applied_signatures(
+    baseline: Sequence[str],
+    current: Sequence[str],
+) -> list[str]:
+    remaining = list(baseline)
+    new: list[str] = []
+    for signature in current:
+        if signature in remaining:
+            remaining.remove(signature)
+        else:
+            new.append(signature)
+    return new
+
+
+def _verify_summary_clean(summary: VerifySummary | None) -> bool:
+    if summary is None:
+        return False
+    if summary.dead_silences_count or summary.dead_silences:
+        return False
+    return not any(
+        isinstance(item, Mapping)
+        and item.get("status", "pending") != "confirmed"
+        for item in summary.heard_repetitions
+    )
+
+
+def _converge_verify_actions(
+    build: Any,
+    *,
+    base_residuals: Sequence[ResidualRepetition],
+    build_kwargs: dict[str, Any],
+    base_drop: list[int],
+    base_trims: list[Any],
+    work: Path,
+    rms: np.ndarray,
+    loaded_clips: Sequence[AtomicClip],
+    force_verify: bool,
+    verify_language: str,
+    verify_model_size: str,
+    verify_asr_backend: Any,
+    verify_hotwords: Any,
+    verify_model_factory: Callable[..., object] | None,
+    aligner_error: str | None,
+    skipped_tokenless: list[int],
+    max_iterations: int = 3,
+) -> Any:
+    """Apply verify-borne safe actions and re-verify up to 3 times."""
+    base_residuals = [
+        residual.model_copy(deep=True) for residual in base_residuals
+    ]
+    base_ranges = list(build_kwargs.get("discard_ranges") or ())
+    accepted_residuals: list[ResidualRepetition] = []
+    accepted_ranges: list[DiscardRange] = []
+    attempted_residuals: set[tuple[str, str]] = set()
+    attempted_ranges: set[tuple[int, int]] = set()
+    seen_hashes = {_plan_state_hash(build.plan)}
+
+    def _run_trial(
+        residuals: Sequence[ResidualRepetition],
+        ranges: Sequence[DiscardRange],
+    ) -> Any:
+        trial_kwargs = {
+            **build_kwargs,
+            "discard_ranges": [*base_ranges, *ranges],
+        }
+        trial = _build_clip_plan(**trial_kwargs)
+        trial.plan = trial.plan.model_copy(
+            update={
+                "residual_repetitions": list(residuals),
+                "auto_applied_actions": [],
+                "aligner_error": aligner_error,
+                "skipped_tokenless_clip_ids": list(skipped_tokenless),
+            }
+        )
+        trial = _auto_apply_safe_actions(
+            trial,
+            build_kwargs=trial_kwargs,
+            base_drop=list(base_drop),
+            base_trims=list(base_trims),
+        )
+        trial.plan = trial.plan.model_copy(
+            update={
+                "aligner_error": aligner_error,
+                "skipped_tokenless_clip_ids": list(skipped_tokenless),
+            }
+        )
+        return trial
+
+    for iteration in range(1, max_iterations + 1):
+        summary = build.plan.verify_summary
+        candidates, candidate_ranges = _verify_suggestions(
+            summary,
+            build_kwargs.get("clips") or (),
+        )
+        fresh_residuals: list[ResidualRepetition] = []
+        for residual in candidates:
+            identity = _residual_identity(residual)
+            if identity in attempted_residuals:
+                continue
+            attempted_residuals.add(identity)
+            fresh_residuals.append(residual)
+        fresh_ranges: list[DiscardRange] = []
+        for discard_range in candidate_ranges:
+            identity = discard_range.to_samples()
+            if identity in attempted_ranges:
+                continue
+            attempted_ranges.add(identity)
+            fresh_ranges.append(discard_range)
+        if not fresh_residuals and not fresh_ranges:
+            break
+        baseline_trial = _run_trial(
+            [*base_residuals, *accepted_residuals],
+            accepted_ranges,
+        )
+        trial = _run_trial(
+            [*base_residuals, *accepted_residuals, *fresh_residuals],
+            [*accepted_ranges, *fresh_ranges],
+        )
+        baseline_warnings = _destructive_warning_keys(
+            baseline_trial.plan
+        )
+        if fresh_ranges and (
+            _destructive_warning_keys(trial.plan) - baseline_warnings
+        ):
+            fresh_ranges = []
+            trial = _run_trial(
+                [*base_residuals, *accepted_residuals, *fresh_residuals],
+                accepted_ranges,
+            )
+        baseline_hash = _plan_state_hash(baseline_trial.plan)
+        trial_hash = _plan_state_hash(trial.plan)
+        if trial_hash == baseline_hash:
+            break
+        new_signatures = _new_applied_signatures(
+            _applied_action_signatures(
+                baseline_trial.plan.auto_applied_actions
+            ),
+            _applied_action_signatures(
+                trial.plan.auto_applied_actions
+            ),
+        )
+        accepted_count = 0
+        for residual in fresh_residuals:
+            signature = json.dumps(
+                residual.suggested_action or {},
+                ensure_ascii=False,
+                sort_keys=True,
+                default=str,
+            )
+            if signature in new_signatures:
+                accepted_residuals.append(residual)
+                accepted_count += 1
+        accepted_range_entries: list[dict[str, object]] = []
+        if fresh_ranges:
+            warnings_before = _destructive_warning_keys(
+                baseline_trial.plan
+            )
+            if not (
+                _destructive_warning_keys(trial.plan) - warnings_before
+            ):
+                accepted_ranges.extend(fresh_ranges)
+                for discard_range in fresh_ranges:
+                    start, end = discard_range.to_samples()
+                    accepted_range_entries.append(
+                        {
+                            "action": {
+                                "action": "discard_range",
+                                "start_sec": round(
+                                    start / SAMPLE_RATE, 6
+                                ),
+                                "end_sec": round(
+                                    end / SAMPLE_RATE, 6
+                                ),
+                                "reason": discard_range.reason,
+                            },
+                            "pass": iteration,
+                        }
+                    )
+        if accepted_count == 0 and not accepted_range_entries:
+            break
+        if accepted_range_entries:
+            trial.plan = trial.plan.model_copy(
+                update={
+                    "auto_applied_actions": [
+                        *trial.plan.auto_applied_actions,
+                        *accepted_range_entries,
+                    ]
+                }
+            )
+        verified = _verify_plan_cached(
+            trial,
+            work,
+            rms,
+            loaded_clips,
+            force_verify=True,
+            verify_language=verify_language,
+            verify_model_size=verify_model_size,
+            verify_asr_backend=verify_asr_backend,
+            verify_hotwords=verify_hotwords,
+            verify_model_factory=verify_model_factory,
+        )
+        build = verified
+        new_hash = _plan_state_hash(build.plan)
+        if new_hash in seen_hashes:
+            break
+        seen_hashes.add(new_hash)
+        if _verify_summary_clean(build.plan.verify_summary):
+            break
+    return build
+
+
+
+def _verify_and_converge(
+    build: Any,
+    build_kwargs: dict[str, Any],
+    work: Path,
+    rms: Any,
+    loaded_clips: Any,
+    *,
+    force_verify: bool,
+    verify_language: str,
+    verify_model_size: str,
+    verify_asr_backend: Any,
+    verify_hotwords: Any,
+    verify_model_factory: Any,
+    converge: bool,
+    base_drop: Sequence[int],
+    base_trims: Sequence[Any],
+    aligner_error: str | None,
+    skipped_tokenless: Sequence[int],
+) -> Any:
+    build = _verify_plan_cached(
+        build,
+        work,
+        rms,
+        loaded_clips,
+        force_verify=force_verify,
+        verify_language=verify_language,
+        verify_model_size=verify_model_size,
+        verify_asr_backend=verify_asr_backend,
+        verify_hotwords=verify_hotwords,
+        verify_model_factory=verify_model_factory,
+    )
+    if not converge:
+        return build
+    base_build = _build_clip_plan(**build_kwargs)
+    return _converge_verify_actions(
+        build,
+        base_residuals=base_plan_residuals(base_build),
+        build_kwargs=build_kwargs,
+        base_drop=list(base_drop),
+        base_trims=list(base_trims),
+        work=work,
+        rms=rms,
+        loaded_clips=loaded_clips,
+        force_verify=force_verify,
+        verify_language=verify_language,
+        verify_model_size=verify_model_size,
+        verify_asr_backend=verify_asr_backend,
+        verify_hotwords=verify_hotwords,
+        verify_model_factory=verify_model_factory,
+        aligner_error=aligner_error,
+        skipped_tokenless=list(skipped_tokenless),
+    )
+
+
+def base_plan_residuals(build: Any) -> list[ResidualRepetition]:
+    return [
+        residual.model_copy(deep=True)
+        for residual in build.plan.residual_repetitions
+    ]
 
 
 def _verify_plan_cached(

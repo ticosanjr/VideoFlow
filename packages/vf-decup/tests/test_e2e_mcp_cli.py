@@ -65,9 +65,11 @@ def _fake_transcribe(
     vad_threshold: float = 0.5,
     non_speech_min_sec: float = 1.2,
     non_speech_min_db: float = -24.0,
+    video_path: object = None,
 ) -> asr.AsrTranscriptionResult:
     del glossary, topic, initial_prompt, vad_probs_fn, model_factory
     del rms, vad_threshold, non_speech_min_sec, non_speech_min_db
+    del video_path
     words = [
         asr.RawAsrWord("abertura", 12000, 26400, 0.9, 0.0, 1.0),
         asr.RawAsrWord("primeira.", 28800, 43200, 0.9, 0.0, 1.0),

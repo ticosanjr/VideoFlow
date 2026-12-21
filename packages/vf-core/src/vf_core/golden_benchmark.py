@@ -29,8 +29,66 @@ from .workspace import write_text_atomic
 
 GoldenMode = Literal["explicit_golden", "auto_baseline"]
 ReferenceMode = Literal["golden_file", "auto_baseline"]
+CompositeStatus = Literal["PASS", "PASS_COM_ALERTA_GOLDEN", "FAIL"]
+
+_AUTO_BASELINE_NOISE_TOKENS = frozenset(
+    {"hum", "uhm", "aham", "ahem", "eh", "ahn"}
+)
+_AUTO_BASELINE_EXCLUDED_FLAGS = frozenset(
+    {
+        "hallucination",
+        "aborted",
+        "stutter",
+        "internal_stutter",
+        "filler",
+    }
+)
+_AUTO_BASELINE_LOSS_RATES: dict[str, float] = {
+    "conservative": 0.02,
+    "balanced": 0.04,
+    "aggressive": 0.06,
+}
+_SILENCE_THRESHOLD_MIN_DB = -55.0
+_SILENCE_THRESHOLD_MAX_DB = -35.0
+_SILENCE_THRESHOLD_MARGIN_DB = 6.0
 
 _WORD_RE = re.compile(r"[^\W_]+", flags=re.UNICODE)
+
+
+def compute_composite_status(
+    pipeline_ok: bool,
+    golden_passed: Mapping[str, bool] | bool | Sequence[bool] = True,
+) -> CompositeStatus:
+    """Return PASS / PASS_COM_ALERTA_GOLDEN / FAIL for showcase gates."""
+    if not pipeline_ok:
+        return "FAIL"
+    if isinstance(golden_passed, Mapping):
+        gates_ok = all(bool(value) for value in golden_passed.values())
+    elif isinstance(golden_passed, (bool, int)):
+        gates_ok = bool(golden_passed)
+    else:
+        gates_ok = all(bool(value) for value in golden_passed)
+    return "PASS" if gates_ok else "PASS_COM_ALERTA_GOLDEN"
+
+
+def _adaptive_silence_threshold_db(
+    envelope: AudioEnvelope | None,
+) -> float:
+    noise_floor = (
+        float(envelope.noise_floor_db)
+        if envelope is not None
+        else -55.0
+    )
+    if not math.isfinite(noise_floor):
+        noise_floor = -55.0
+    threshold = max(
+        _SILENCE_THRESHOLD_MIN_DB,
+        min(
+            _SILENCE_THRESHOLD_MAX_DB,
+            noise_floor + _SILENCE_THRESHOLD_MARGIN_DB,
+        ),
+    )
+    return round(threshold, 3)
 
 _METRIC_ROWS: tuple[tuple[str, str, str], ...] = (
     ("edited_duration_sec", "Duração editada (s)", "neutral"),
@@ -103,6 +161,7 @@ class DecupEngineMetrics(BaseModel):
     warnings: list[str] = Field(default_factory=list)
     kept_intervals_sec: list[tuple[float, float]] = Field(default_factory=list)
     cut_intervals_sec: list[tuple[float, float]] = Field(default_factory=list)
+    silence_threshold_db: float | None = None
 
 
 class DecupComparisonReport(BaseModel):
@@ -125,6 +184,14 @@ class DecupComparisonReport(BaseModel):
     warnings: list[str] = Field(default_factory=list)
     execution_notes: dict[str, str] = Field(default_factory=dict)
     html_path: str = ""
+    pipeline_ok: bool = True
+    all_gates_passed: bool = True
+    golden_passed: dict[str, bool] = Field(default_factory=dict)
+    golden_failure_reasons: dict[str, list[str]] = Field(
+        default_factory=dict
+    )
+    silence_threshold_db: float | None = None
+    composite_status: CompositeStatus = "PASS"
 
     @property
     def winner_suggested(self) -> str:
@@ -499,7 +566,13 @@ def _kept_intervals_from_bundle(
 def _max_words_lost_for_profile(
     golden: GoldenReferenceSpec,
     profile: DecupProfile,
+    *,
+    reference_mode: ReferenceMode = "golden_file",
 ) -> int:
+    if reference_mode == "auto_baseline":
+        total_expected = len(normalize_words(golden.expected_words))
+        rate = _AUTO_BASELINE_LOSS_RATES.get(profile, 0.04)
+        return max(5, int(round(total_expected * rate)))
     if profile == "conservative":
         return int(golden.max_words_lost_conservative)
     if profile == "aggressive":
@@ -676,7 +749,11 @@ def _build_metrics(
             retakes_remaining=retakes,
         )
     )
-    max_lost = _max_words_lost_for_profile(golden, profile)
+    max_lost = _max_words_lost_for_profile(
+        golden,
+        profile,
+        reference_mode=reference_mode,
+    )
     failure_reasons: list[str] = []
     if not ok:
         failure_reasons.append(f"engine_error={error_code or 'failed'}")
@@ -737,6 +814,7 @@ def _build_metrics(
         warnings=warnings,
         kept_intervals_sec=kept_intervals,
         cut_intervals_sec=cut_intervals,
+        silence_threshold_db=float(golden.silence_threshold_db),
     )
 
 
@@ -957,73 +1035,410 @@ def evaluate_decup_against_golden(
     )
 
 
+def _flag_set(value: Any) -> set[str]:
+    if value is None:
+        return set()
+    if isinstance(value, str):
+        raw_items: Sequence[Any] = [value]
+    elif isinstance(value, (list, tuple, set, frozenset)):
+        raw_items = list(value)
+    else:
+        return set()
+    flags: set[str] = set()
+    for item in raw_items:
+        text = str(item or "").strip().casefold().replace("-", "_")
+        if text:
+            flags.add(text)
+    return flags
+
+
+def _has_auto_baseline_excluded_flag(value: Any) -> bool:
+    for flag in _flag_set(value):
+        if flag in _AUTO_BASELINE_EXCLUDED_FLAGS:
+            return True
+        if any(
+            fragment in flag
+            for fragment in ("abort", "stutter", "hallucin")
+        ):
+            return True
+    return False
+
+
+def _raw_item_flag_excluded(item: object) -> bool:
+    if isinstance(item, Mapping):
+        for key in ("flags", "flag"):
+            if _has_auto_baseline_excluded_flag(item.get(key)):
+                return True
+        for key in ("aborted", "stutter", "hallucination"):
+            if item.get(key) is True:
+                return True
+        return False
+    for key in ("flags", "flag"):
+        if _has_auto_baseline_excluded_flag(getattr(item, key, None)):
+            return True
+    return any(
+        getattr(item, key, False) is True
+        for key in ("aborted", "stutter", "hallucination")
+    )
+
+
+def _clean_auto_baseline_tokens(tokens: Sequence[str]) -> list[str]:
+    cleaned: list[str] = []
+    for token in tokens:
+        normalized = str(token or "").strip()
+        if (
+            not normalized
+            or normalized in _AUTO_BASELINE_NOISE_TOKENS
+            or normalized.isdigit()
+        ):
+            continue
+        cleaned.append(normalized)
+    return cleaned
+
+
+def _raw_word_text(word: object) -> str:
+    if isinstance(word, Mapping):
+        return str(word.get("word") or word.get("text") or "")
+    return str(
+        getattr(word, "word", None)
+        or getattr(word, "text", None)
+        or ""
+    )
+
+
+def _raw_words_tokens(
+    container: object,
+    *,
+    filter_noise: bool = True,
+) -> list[str] | None:
+    raw_words = (
+        container.get("words")
+        if isinstance(container, Mapping)
+        else getattr(container, "words", None)
+    )
+    if not isinstance(raw_words, Sequence) or isinstance(
+        raw_words, (str, bytes)
+    ):
+        return None
+    tokens: list[str] = []
+    saw_words = False
+    for word in raw_words:
+        if filter_noise and _raw_item_flag_excluded(word):
+            saw_words = True
+            continue
+        text = _raw_word_text(word)
+        if not text.strip():
+            continue
+        saw_words = True
+        tokens.extend(normalize_text_words(text))
+    return tokens if saw_words else None
+
+
+def _tokens_from_raw_transcript(
+    value: Any,
+    *,
+    filter_noise: bool = True,
+) -> list[str] | None:
+    def finish(tokens: Sequence[str]) -> list[str]:
+        return (
+            _clean_auto_baseline_tokens(tokens)
+            if filter_noise
+            else list(tokens)
+        )
+
+    if value is None:
+        return None
+    if isinstance(value, EditedTranscript):
+        bundle = _transcript_from_model(value)
+        return finish(bundle.tokens)
+    if isinstance(value, _TranscriptBundle):
+        return finish(value.tokens)
+    if isinstance(value, Mapping):
+        for key in (
+            "transcript",
+            "edited_transcript",
+            "edited_transcript_path",
+        ):
+            nested = value.get(key)
+            if nested is None:
+                continue
+            tokens = _tokens_from_raw_transcript(
+                nested,
+                filter_noise=filter_noise,
+            )
+            if tokens is not None:
+                return tokens
+        job_raw = value.get("job_state_path")
+        if job_raw:
+            job_path = Path(str(job_raw)).expanduser()
+            if job_path.is_file():
+                try:
+                    job = read_json_model(job_path, JobState)
+                except (OSError, ValueError, ValidationError):
+                    job = None
+                if job is not None and job.edited_transcript_path:
+                    tokens = _tokens_from_raw_transcript(
+                        job.edited_transcript_path,
+                        filter_noise=filter_noise,
+                    )
+                    if tokens is not None:
+                        return tokens
+        clips = value.get("clips")
+        if isinstance(clips, Sequence) and not isinstance(
+            clips, (str, bytes)
+        ):
+            tokens: list[str] = []
+            for clip in clips:
+                if filter_noise and _raw_item_flag_excluded(clip):
+                    continue
+                kind = (
+                    clip.get("kind")
+                    if isinstance(clip, Mapping)
+                    else getattr(clip, "kind", "speech")
+                )
+                if kind == "non_speech_audio":
+                    continue
+                word_tokens = _raw_words_tokens(
+                    clip,
+                    filter_noise=filter_noise,
+                )
+                if word_tokens is not None:
+                    tokens.extend(word_tokens)
+                    continue
+                clip_text = (
+                    clip.get("text")
+                    if isinstance(clip, Mapping)
+                    else getattr(clip, "text", "")
+                )
+                tokens.extend(normalize_text_words(str(clip_text or "")))
+            return finish(tokens)
+        sentences = value.get("sentences")
+        if isinstance(sentences, Sequence) and not isinstance(
+            sentences, (str, bytes)
+        ):
+            tokens = []
+            for sentence in sentences:
+                if filter_noise and _raw_item_flag_excluded(sentence):
+                    continue
+                word_tokens = _raw_words_tokens(
+                    sentence,
+                    filter_noise=filter_noise,
+                )
+                if word_tokens is not None:
+                    tokens.extend(word_tokens)
+                    continue
+                text = (
+                    sentence.get("text")
+                    if isinstance(sentence, Mapping)
+                    else getattr(sentence, "text", "")
+                )
+                tokens.extend(normalize_text_words(str(text or "")))
+            return finish(tokens)
+        word_tokens = _raw_words_tokens(
+            value,
+            filter_noise=filter_noise,
+        )
+        if word_tokens is not None:
+            return finish(word_tokens)
+        if isinstance(value.get("tokens"), Sequence) and not isinstance(
+            value.get("tokens"), (str, bytes)
+        ):
+            tokens = []
+            for item in value.get("tokens") or []:
+                if filter_noise and _raw_item_flag_excluded(item):
+                    continue
+                tokens.extend(
+                    normalize_text_words(_raw_word_text(item))
+                )
+            return finish(tokens)
+        if isinstance(value.get("text"), str):
+            return finish(
+                normalize_text_words(value.get("text") or "")
+            )
+        return None
+    if isinstance(value, (str, Path)):
+        candidate = Path(str(value)).expanduser()
+        if candidate.is_file():
+            try:
+                payload = _read_json_file(candidate)
+            except (OSError, ValueError, json.JSONDecodeError):
+                return None
+            return _tokens_from_raw_transcript(
+                payload,
+                filter_noise=filter_noise,
+            )
+        if isinstance(value, str):
+            return finish(normalize_text_words(value))
+        return None
+    if isinstance(value, Sequence) and not isinstance(
+        value, (bytes, bytearray)
+    ):
+        if all(isinstance(item, str) for item in value):
+            return finish(normalize_words(list(value)))
+        return None
+    word_tokens = _raw_words_tokens(
+        value,
+        filter_noise=filter_noise,
+    )
+    if word_tokens is not None:
+        return finish(word_tokens)
+    sentences = getattr(value, "sentences", None)
+    if isinstance(sentences, Sequence) and not isinstance(
+        sentences, (str, bytes)
+    ):
+        tokens = []
+        for sentence in sentences:
+            word_tokens = _raw_words_tokens(
+                sentence,
+                filter_noise=filter_noise,
+            )
+            if word_tokens is not None:
+                tokens.extend(word_tokens)
+                continue
+            tokens.extend(
+                normalize_text_words(
+                    str(getattr(sentence, "text", "") or "")
+                )
+            )
+        return finish(tokens)
+    return None
+
+
+def _source_video_hint(value: Any) -> str:
+    if isinstance(value, EditedTranscript):
+        return str(value.source_video or "")
+    if isinstance(value, _TranscriptBundle):
+        return str(value.source_video or "")
+    if isinstance(value, Mapping):
+        raw = value.get("source_video") or value.get("source_path")
+        if raw:
+            return str(raw)
+        for key in (
+            "transcript",
+            "edited_transcript",
+            "edited_transcript_path",
+        ):
+            if value.get(key) is not None:
+                hint = _source_video_hint(value.get(key))
+                if hint:
+                    return hint
+        return ""
+    if isinstance(value, (str, Path)):
+        candidate = Path(str(value)).expanduser()
+        if candidate.is_file():
+            try:
+                return _source_video_hint(_read_json_file(candidate))
+            except (OSError, ValueError, json.JSONDecodeError):
+                return ""
+        return ""
+    return ""
+
+
 def derive_baseline_golden(
     source_transcript_or_union: Any = None,
     *additional_transcripts: Any,
     video_name: str = "",
     envelope: Any = None,
     retake_phrases: Sequence[str] | None = None,
+    reference_transcript: Any = None,
 ) -> GoldenReferenceSpec:
     """Derive deterministic golden expectations from transcript word union."""
     sources: list[Any] = [source_transcript_or_union]
     sources.extend(additional_transcripts)
-    bundles: list[_TranscriptBundle] = []
-    for source in sources:
-        if source is None:
-            continue
-        if isinstance(source, Mapping) and _looks_engine_result(source):
-            bundle = _transcript_bundle_for_engine_mapping(source)
-            if bundle is not None:
-                bundles.append(bundle)
-            continue
-        if isinstance(source, Mapping) and {
-            "vf_cut",
-            "vf_decup",
-        }.intersection(source.keys()):
-            for engine in ("vf_cut", "vf_decup"):
-                raw = source.get(engine)
-                bundle = _transcript_bundle_for_engine_mapping(raw)
-                if bundle is not None:
-                    bundles.append(bundle)
-            continue
-        if isinstance(source, Sequence) and not isinstance(
-            source, (str, bytes, bytearray)
-        ) and not all(isinstance(item, str) for item in source):
-            for item in source:
-                bundle = _transcript_bundle(item)
-                if bundle is not None:
-                    bundles.append(bundle)
-            continue
-        bundle = _transcript_bundle(source)
-        if bundle is not None:
-            bundles.append(bundle)
+    video_hints: list[str] = []
+    reference_tokens = (
+        _tokens_from_raw_transcript(
+            reference_transcript,
+            filter_noise=False,
+        )
+        if reference_transcript is not None
+        else None
+    )
     unique_words: list[str] = []
-    seen: set[str] = set()
-    for bundle in bundles:
-        for token in bundle.tokens:
-            if token in seen:
+    if reference_tokens is not None:
+        unique_words = list(reference_tokens)
+        hint = _source_video_hint(reference_transcript)
+        if hint:
+            video_hints.append(hint)
+    if not unique_words:
+        token_sets: list[list[str]] = []
+        for source in sources:
+            if source is None:
                 continue
-            seen.add(token)
-            unique_words.append(token)
+            if isinstance(source, Mapping) and _looks_engine_result(source):
+                tokens = _tokens_from_raw_transcript(source)
+                if tokens is not None:
+                    token_sets.append(tokens)
+                hint = _source_video_hint(source)
+                if hint:
+                    video_hints.append(hint)
+                continue
+            if isinstance(source, Mapping) and {
+                "vf_cut",
+                "vf_decup",
+            }.intersection(source.keys()):
+                for engine in ("vf_cut", "vf_decup"):
+                    raw = source.get(engine)
+                    tokens = _tokens_from_raw_transcript(raw)
+                    if tokens is not None:
+                        token_sets.append(tokens)
+                    hint = _source_video_hint(raw)
+                    if hint:
+                        video_hints.append(hint)
+                continue
+            if isinstance(source, Sequence) and not isinstance(
+                source, (str, bytes, bytearray)
+            ) and not all(isinstance(item, str) for item in source):
+                for item in source:
+                    tokens = _tokens_from_raw_transcript(item)
+                    if tokens is not None:
+                        token_sets.append(tokens)
+                    hint = _source_video_hint(item)
+                    if hint:
+                        video_hints.append(hint)
+                continue
+            tokens = _tokens_from_raw_transcript(source)
+            if tokens is None:
+                bundle = _transcript_bundle(source)
+                if bundle is not None:
+                    tokens = _clean_auto_baseline_tokens(bundle.tokens)
+                    if bundle.source_video:
+                        video_hints.append(bundle.source_video)
+            if tokens is not None:
+                token_sets.append(tokens)
+        seen: set[str] = set()
+        for token_list in token_sets:
+            for token in token_list:
+                if token in seen:
+                    continue
+                seen.add(token)
+                unique_words.append(token)
     resolved_video = video_name.strip()
     if not resolved_video:
-        for bundle in bundles:
-            if bundle.source_video:
-                resolved_video = Path(bundle.source_video).name
+        for hint in video_hints:
+            if hint:
+                resolved_video = Path(hint).name
                 break
     resolved_video = resolved_video or "video"
     envelope_model = _envelope_model(envelope)
-    threshold = (
-        float(envelope_model.noise_floor_db) + 6.0
-        if envelope_model is not None
-        else -49.0
+    threshold = _adaptive_silence_threshold_db(envelope_model)
+    total_words = len(unique_words)
+    max_words_lost_conservative = max(
+        5,
+        int(round(total_words * _AUTO_BASELINE_LOSS_RATES["conservative"])),
+    )
+    max_words_lost_aggressive = max(
+        5,
+        int(round(total_words * _AUTO_BASELINE_LOSS_RATES["aggressive"])),
     )
     return GoldenReferenceSpec(
         schema_version=1,
         video_name=resolved_video,
         expected_words=unique_words,
         retake_phrases=[str(phrase) for phrase in (retake_phrases or [])],
-        silence_threshold_db=round(threshold, 3),
+        silence_threshold_db=threshold,
+        max_words_lost_conservative=max_words_lost_conservative,
+        max_words_lost_aggressive=max_words_lost_aggressive,
     )
 
 
@@ -1199,6 +1614,7 @@ def build_decup_comparison(
     golden_mode: str | None = None,
     output_dir: Path | str | None = None,
     source_transcript: Any = None,
+    reference_transcript: Any = None,
 ) -> DecupComparisonReport:
     """Build comparison metrics/report for ``vf_cut`` and ``vf_decup``."""
     resolved_golden = golden
@@ -1296,6 +1712,7 @@ def build_decup_comparison(
                 bases.append(Path(str(raw_value)).expanduser().parent)
     bases.append(Path.cwd())
     transcript_values: dict[str, _TranscriptBundle | None] = {}
+    raw_transcript_values: dict[str, Any] = {}
     envelope_values: dict[str, AudioEnvelope | None] = {}
     for engine in ("vf_cut", "vf_decup"):
         raw = normalized.get(engine, {})
@@ -1306,6 +1723,7 @@ def build_decup_comparison(
                     explicit_transcript = transcripts.get(key)
                     break
         transcript_raw = _engine_result_transcript(raw, explicit_transcript, bases)
+        raw_transcript_values[engine] = transcript_raw
         transcript_values[engine] = _transcript_bundle(transcript_raw)
         explicit_envelope = None
         if envelopes is not None:
@@ -1321,11 +1739,12 @@ def build_decup_comparison(
     if golden_model is None:
         golden_model = derive_baseline_golden(
             [
-                transcript_values.get("vf_cut"),
-                transcript_values.get("vf_decup"),
+                raw_transcript_values.get("vf_cut"),
+                raw_transcript_values.get("vf_decup"),
             ],
             video_name=video_name,
             envelope=envelope_values.get("vf_cut") or envelope_values.get("vf_decup"),
+            reference_transcript=reference_transcript,
         )
         resolved_mode: GoldenMode = "auto_baseline"
         reference_mode: ReferenceMode = "auto_baseline"
@@ -1405,6 +1824,33 @@ def build_decup_comparison(
         ).strip()
         if note:
             execution_notes[engine] = note
+    golden_passed = {
+        engine: bool(metrics[engine].passed)
+        for engine in ("vf_cut", "vf_decup")
+    }
+    golden_failure_reasons = {
+        engine: (
+            []
+            if metrics[engine].passed
+            else list(metrics[engine].failure_reasons)
+            or [
+                "engine_failed"
+                if not metrics[engine].ok
+                else "golden_failed"
+            ]
+        )
+        for engine in ("vf_cut", "vf_decup")
+    }
+    pipeline_ok = all(
+        metrics[engine].ok for engine in ("vf_cut", "vf_decup")
+    )
+    all_gates_passed = bool(
+        pipeline_ok and all(golden_passed.values())
+    )
+    composite_status = compute_composite_status(
+        pipeline_ok,
+        golden_passed,
+    )
     golden_reference_path = ""
     if output_root is not None:
         persisted = write_json_atomic(
@@ -1427,6 +1873,12 @@ def build_decup_comparison(
         word_diff_total=word_total,
         warnings=_unique(warnings),
         execution_notes=execution_notes,
+        pipeline_ok=pipeline_ok,
+        all_gates_passed=all_gates_passed,
+        golden_passed=golden_passed,
+        golden_failure_reasons=golden_failure_reasons,
+        silence_threshold_db=float(golden_model.silence_threshold_db),
+        composite_status=composite_status,
     )
     _ = decup_results, source_transcript
     return report
@@ -1552,7 +2004,11 @@ def _criterion_status(
         return "pass" if passed else "fail"
     if criterion == "recall":
         allowed = (
-            _max_words_lost_for_profile(golden, profile)
+            _max_words_lost_for_profile(
+                golden,
+                profile,
+                reference_mode=metrics.reference_mode,
+            )
             if golden is not None
             else 0
         )
@@ -1871,6 +2327,88 @@ def render_decup_comparison_html(
             + "</ul></section>"
         )
     golden_words = len(golden.expected_words) if golden is not None else 0
+    failure_reasons_map: dict[str, list[str]] = {
+        engine: [str(item) for item in reasons]
+        for engine, reasons in resolved_report.golden_failure_reasons.items()
+    }
+    if not any(failure_reasons_map.values()):
+        for engine in ("vf_cut", "vf_decup"):
+            metric = metrics.get(engine)
+            golden_flag = resolved_report.golden_passed.get(engine)
+            if metric is not None and not metric.passed:
+                failure_reasons_map[engine] = list(
+                    metric.failure_reasons
+                ) or ["golden_failed"]
+            elif golden_flag is False:
+                failure_reasons_map[engine] = ["golden_failed"]
+    composite_status = str(resolved_report.composite_status)
+    if not resolved_report.pipeline_ok:
+        composite_status = "FAIL"
+    elif composite_status == "PASS":
+        if resolved_report.golden_passed:
+            composite_status = compute_composite_status(
+                True,
+                resolved_report.golden_passed,
+            )
+        elif not resolved_report.all_gates_passed:
+            composite_status = "PASS_COM_ALERTA_GOLDEN"
+        elif any(
+            not metric.ok or not metric.passed
+            for metric in metrics.values()
+        ):
+            composite_status = compute_composite_status(
+                all(metric.ok for metric in metrics.values()),
+                {
+                    engine: bool(metrics[engine].passed)
+                    for engine in ("vf_cut", "vf_decup")
+                    if engine in metrics
+                },
+            )
+    composite_class = {
+        "PASS": "pass",
+        "PASS_COM_ALERTA_GOLDEN": "warn",
+        "FAIL": "fail",
+    }.get(composite_status, "fail")
+    composite_reason_items = [
+        f"<li><strong>{_escape(engine)}</strong>: "
+        f"{_escape(reason)}</li>"
+        for engine in ("vf_cut", "vf_decup")
+        for reason in failure_reasons_map.get(engine, [])
+    ]
+    composite_reasons_html = (
+        f"<ul>{''.join(composite_reason_items)}</ul>"
+        if composite_reason_items
+        else ""
+    )
+    composite_note = {
+        "PASS": "Todos os gates passaram.",
+        "PASS_COM_ALERTA_GOLDEN": (
+            "Pipeline concluído, mas o Golden falhou em pelo menos um motor."
+        ),
+        "FAIL": "Pipeline falhou.",
+    }.get(composite_status, "")
+    composite_banner = (
+        f'<section class="composite-banner {composite_class}">'
+        f'<p class="composite-label">Status composto: '
+        f'<strong class="composite-status {composite_class}">'
+        f"{_escape(composite_status)}</strong></p>"
+        f'<p class="composite-note">{_escape(composite_note)}</p>'
+        f"{composite_reasons_html}</section>\n"
+    )
+    threshold_value = (
+        resolved_report.silence_threshold_db
+        if resolved_report.silence_threshold_db is not None
+        else (
+            float(golden.silence_threshold_db)
+            if golden is not None
+            else None
+        )
+    )
+    threshold_label = (
+        f"{threshold_value:.3f}".rstrip("0").rstrip(".")
+        if threshold_value is not None
+        else "—"
+    )
     generated = (
         "<!doctype html>\n"
         '<html lang="pt-BR">\n<head>\n<meta charset="utf-8">\n'
@@ -1903,6 +2441,17 @@ def render_decup_comparison_html(
         ".timeline-caption,.timeline-empty{font-size:11px;fill:#475569;}\n"
         ".summary,.empty{color:#475569;}.warnings{background:#fff7ed;"
         "padding:12px 20px;border-radius:10px;border:1px solid #fdba74;}\n"
+        ".composite-banner{padding:12px 16px;border-radius:10px;"
+        "margin:0 0 14px;border:1px solid transparent;color:#0f172a;}\n"
+        ".composite-banner.pass{background:#dcfce7;border-color:#86efac;}\n"
+        ".composite-banner.warn{background:#fef3c7;border-color:#fbbf24;}\n"
+        ".composite-banner.fail{background:#fee2e2;border-color:#fca5a5;}\n"
+        ".composite-label{margin:0;font-size:1.05rem;}"
+        ".composite-note{margin:6px 0 0;}"
+        ".composite-banner ul{margin:8px 0 0 18px;padding:0;}\n"
+        ".composite-status.pass{color:#166534;}"
+        ".composite-status.warn{color:#92400e;}"
+        ".composite-status.fail{color:#991b1b;}\n"
         ".execution-notes{background:#eff6ff;border:1px solid #93c5fd;"
         "border-radius:10px;padding:12px 16px;margin:14px 0 0;color:#0f172a;}\n"
         ".execution-notes.warning{background:#fff7ed;"
@@ -1910,11 +2459,13 @@ def render_decup_comparison_html(
         ".execution-notes ul{margin:8px 0 0 18px;padding:0;}\n"
         "</style>\n</head>\n<body>\n"
         "<header>\n"
+        f"{composite_banner}"
         f"<h1>{_escape(title)}</h1>\n"
         f'<p class="meta">Vídeo: {_escape(video_name)} · Perfil: '
         f"{_escape(profile)} · Golden: "
         f"{_escape(resolved_report.golden_mode)} · "
-        f"Palavras de referência: {golden_words}</p>\n"
+        f"Palavras de referência: {golden_words} · "
+        f"Limiar de silêncio: {_escape(threshold_label)} dB</p>\n"
         f'<p class="winner">Vencedor sugerido: <strong>'
         f"{_escape(winner_text)}</strong></p>\n"
         f"{execution_notes_html}"
@@ -1941,12 +2492,14 @@ def render_decup_comparison_html(
 
 
 __all__ = [
+    "CompositeStatus",
     "DecupComparisonReport",
     "DecupEngineMetrics",
     "GoldenMode",
     "GoldenReferenceSpec",
     "ReferenceMode",
     "build_decup_comparison",
+    "compute_composite_status",
     "derive_baseline_golden",
     "evaluate_decup_against_golden",
     "golden_from_value",

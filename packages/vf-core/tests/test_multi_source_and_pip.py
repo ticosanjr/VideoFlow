@@ -16,18 +16,23 @@ from vf_core.contracts import (
     safe_area_for,
     write_json_atomic,
 )
-from vf_core.envelope import compile_envelope_kdenlive
+from vf_core.envelope import BaseTimeline, compile_envelope_kdenlive
 from vf_core.ffmpeg import find_ffmpeg, run_ffmpeg_safe
 from vf_core.kdenlive import (
+    KdenliveAsset,
+    KdenliveClipItem,
     KdenliveCropSpec,
     KdenliveProfile,
+    KdenliveTrackSpec,
     KdenliveTransformKeyframe,
     validate_kdenlive_file,
 )
 from vf_core.multi_source import (
+    attach_auxiliary_inputs,
     build_multi_source_timeline,
     build_narrator_pip_entry,
     build_narrator_pip_track,
+    map_edited_window_to_source_clips,
 )
 
 
@@ -160,21 +165,27 @@ def test_multi_source_narrator_swap_and_auxiliary_tracks(tmp_path: Path) -> None
     assert timeline.multi_source_mode == "multi_source_single_project"
     assert timeline.input_roles == ["a_roll", "b_roll_source", "screen", "audio_narrator"]
     tracks = {track.name: track for track in timeline.tracks}
-    assert {"A1", "V1", "V2", "V3"}.issubset(tracks)
+    assert {"A1", "V1", "V2"}.issubset(tracks)
+    assert "V3" not in tracks
     assets = {asset.asset_id: asset for asset in timeline.assets}
     a1_clip = tracks["A1"].clips[0]
     assert assets[a1_clip.asset_id].path == str(narrator.resolve())
     v1_clip = tracks["V1"].clips[0]
     assert assets[v1_clip.asset_id].path == str(a_roll.resolve())
-    # The screen input lands on V2 and b_roll_source on the next deterministic track.
+    # The screen input lands on V2; b_roll_source stays pool-only.
     v2_asset = assets[tracks["V2"].clips[0].asset_id]
     assert v2_asset.path == str(screen.resolve())
-    v3_clip = tracks["V3"].clips[0]
-    v3_asset = assets[v3_clip.asset_id]
-    assert v3_asset.path == str(b_roll.resolve())
-    # b_roll_source is sliced to its MediaInputSpec window without re-encoding.
-    assert v3_clip.source_in_frame == 6
-    assert v3_clip.duration_frames == 36
+    broll_asset = next(
+        asset
+        for asset in timeline.assets
+        if Path(asset.path).resolve() == b_roll.resolve()
+    )
+    assert broll_asset.kind == "video"
+    assert not any(
+        clip.asset_id == broll_asset.asset_id
+        for track in timeline.tracks
+        for clip in track.clips
+    )
 
 
 @pytest.mark.parametrize(
@@ -220,12 +231,8 @@ def test_multi_source_converts_auxiliary_fps_to_project_profile(
         for clip in track.clips
         if clip.asset_id == "aux"
     ]
-    assert aux_clips
-    for clip in aux_clips:
-        assert (
-            clip.source_in_frame + clip.duration_frames
-            <= assets["aux"].duration_frames
-        )
+    assert aux_clips == []
+    assert timeline.input_roles == ["a_roll", "b_roll_source"]
     base_path = tmp_path / "base_timeline.json"
     write_json_atomic(base_path, timeline)
     job_path = tmp_path / "job_state.json"
@@ -436,3 +443,218 @@ def test_compile_multi_source_envelope_canonical_tracks_and_safe_area(
     assert guides_prop is not None
     assert "safe_area portrait_9_16" in (guides_prop.text or "")
     assert pip_playlist
+
+
+def _decup_base_timeline(
+    tmp_path: Path,
+    *,
+    fps_num: int,
+    clips: list[KdenliveClipItem],
+    assets: list[KdenliveAsset] | None = None,
+) -> BaseTimeline:
+    source = tmp_path / "decup_source.mp4"
+    source.write_bytes(b"decup-source")
+    default_asset = KdenliveAsset(
+        asset_id="source",
+        path=str(source),
+        kind="video",
+        duration_frames=600,
+        width=1280,
+        height=720,
+        fps_num=fps_num,
+        fps_den=1,
+    )
+    duration_sec = sum(clip.duration_frames for clip in clips) / float(fps_num)
+    return BaseTimeline(
+        source_video=str(source),
+        edited_duration_sec=duration_sec,
+        profile=_profile(1280, 720, fps_num=fps_num),
+        assets=assets or [default_asset],
+        tracks=[
+            KdenliveTrackSpec(name="A1", kind="audio", clips=clips),
+            KdenliveTrackSpec(name="V1", kind="video", clips=clips),
+        ],
+        input_roles=["a_roll"],
+    )
+
+
+def test_attach_auxiliary_inputs_preserves_decup_and_avoids_v2_overlay(
+    tmp_path: Path,
+) -> None:
+    fps_num = 60
+    clips = [
+        KdenliveClipItem(
+            asset_id="source",
+            timeline_in_frame=index * 60,
+            source_in_frame=index * 120,
+            duration_frames=60,
+            av_group_key=f"cut-{index}",
+        )
+        for index in range(3)
+    ]
+    base = _decup_base_timeline(tmp_path, fps_num=fps_num, clips=clips)
+    base_before = base.model_dump(mode="json")
+    broll = _make_video(
+        tmp_path / "broll_pool.mp4",
+        size="320x180",
+        seconds=3.0,
+        audio=False,
+        fps="30",
+    )
+    inputs = [
+        MediaInputSpec(
+            path=str(broll),
+            role="b_roll_source",
+            label="pool",
+            start_sec=0.0,
+            end_sec=1.0,
+        ),
+    ]
+    attached = attach_auxiliary_inputs(base, inputs, base.profile)
+    assert base.model_dump(mode="json") == base_before
+    assert attached.multi_source is True
+    assert attached.multi_source_mode == "multi_source_single_project"
+    assert attached.input_roles == ["a_roll", "b_roll_source"]
+    original_tracks = {track.name: track for track in base.tracks}
+    attached_tracks = {track.name: track for track in attached.tracks}
+    for name in ("A1", "V1"):
+        assert [
+            clip.model_dump(mode="json")
+            for clip in attached_tracks[name].clips
+        ] == [
+            clip.model_dump(mode="json")
+            for clip in original_tracks[name].clips
+        ]
+    aux_asset = next(
+        asset
+        for asset in attached.assets
+        if Path(asset.path).resolve() == broll.resolve()
+    )
+    assert aux_asset.duration_frames == 180
+    assert not any(
+        clip.asset_id == aux_asset.asset_id
+        for track in attached.tracks
+        for clip in track.clips
+    )
+    v2_tracks = [
+        track
+        for track in attached.tracks
+        if track.name == "V2" and track.kind == "video"
+    ]
+    assert all(not track.clips for track in v2_tracks)
+    assert {track.name for track in attached.tracks} == {
+        track.name for track in base.tracks
+    }
+
+    screen = _make_video(
+        tmp_path / "screen.mp4",
+        size="320x180",
+        seconds=2.0,
+        audio=False,
+        fps="30",
+    )
+    with_screen = attach_auxiliary_inputs(
+        base,
+        [
+            MediaInputSpec(
+                path=str(screen),
+                role="screen",
+                label="screen",
+                start_sec=0.5,
+                end_sec=1.5,
+            )
+        ],
+        base.profile,
+    )
+    screen_track = next(
+        track for track in with_screen.tracks if track.name == "V2"
+    )
+    assert len(screen_track.clips) == 1
+    assert screen_track.clips[0].timeline_in_frame == 0
+    assert screen_track.clips[0].source_in_frame == 30
+    assert screen_track.clips[0].duration_frames == 60
+    assert [
+        clip.model_dump(mode="json")
+        for clip in next(
+            track for track in with_screen.tracks if track.name == "V1"
+        ).clips
+    ] == [clip.model_dump(mode="json") for clip in original_tracks["V1"].clips]
+
+
+def test_map_edited_window_to_source_clips_across_three_cuts(
+    tmp_path: Path,
+) -> None:
+    fps_num = 30
+    clips = [
+        KdenliveClipItem(
+            asset_id="source",
+            timeline_in_frame=0,
+            source_in_frame=0,
+            duration_frames=60,
+        ),
+        KdenliveClipItem(
+            asset_id="source",
+            timeline_in_frame=60,
+            source_in_frame=300,
+            duration_frames=60,
+        ),
+        KdenliveClipItem(
+            asset_id="source",
+            timeline_in_frame=120,
+            source_in_frame=600,
+            duration_frames=60,
+        ),
+    ]
+    source = tmp_path / "decup_source.mp4"
+    base = BaseTimeline(
+        source_video=str(source),
+        edited_duration_sec=6.0,
+        profile=_profile(1280, 720, fps_num=fps_num),
+        assets=[
+            KdenliveAsset(
+                asset_id="source",
+                path=str(source),
+                kind="video",
+                duration_frames=1200,
+                width=1280,
+                height=720,
+                fps_num=fps_num,
+                fps_den=1,
+            )
+        ],
+        tracks=[
+            KdenliveTrackSpec(name="A1", kind="audio", clips=clips),
+            KdenliveTrackSpec(name="V1", kind="video", clips=clips),
+        ],
+    )
+    segments = map_edited_window_to_source_clips(base, 1.0, 5.0)
+    assert [int(item["source_in_frame"]) for item in segments] == [
+        30,
+        300,
+        600,
+    ]
+    assert [int(item["duration_frames"]) for item in segments] == [
+        30,
+        60,
+        30,
+    ]
+    assert [item["edited_start_sec"] for item in segments] == [
+        pytest.approx(1.0),
+        pytest.approx(2.0),
+        pytest.approx(4.0),
+    ]
+    assert [item["edited_end_sec"] for item in segments] == [
+        pytest.approx(2.0),
+        pytest.approx(4.0),
+        pytest.approx(5.0),
+    ]
+    assert [item["source_start_sec"] for item in segments] == [
+        pytest.approx(1.0),
+        pytest.approx(10.0),
+        pytest.approx(20.0),
+    ]
+    assert map_edited_window_to_source_clips(base, 6.5, 7.0) == []
+    with pytest.raises(ValueError, match="end_sec must be > start_sec"):
+        map_edited_window_to_source_clips(base, 2.0, 2.0)
+    with pytest.raises(ValueError, match="start_sec must be >= 0"):
+        map_edited_window_to_source_clips(base, -1.0, 1.0)

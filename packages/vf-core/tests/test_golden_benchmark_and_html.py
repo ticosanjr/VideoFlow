@@ -15,6 +15,7 @@ from vf_core import (
     DecupEngineMetrics,
     GoldenReferenceSpec,
     build_decup_comparison,
+    compute_composite_status,
     derive_baseline_golden,
     evaluate_decup_against_golden,
     golden_from_value,
@@ -528,6 +529,19 @@ def test_failure_reasons_and_alias_metrics_for_silence_and_lost_words() -> None:
     assert metrics.max_residual_silence_ms == 700
     assert metrics.reference_mode == "auto_baseline"
     assert metrics.failure_reasons == [
+        "residual_silences_gt_600ms=2",
+        "max_silence_ms=700",
+    ]
+    strict_golden = evaluate_decup_against_golden(
+        transcript,
+        golden=golden,
+        envelope=envelope,
+        profile="conservative",
+        engine="vf_cut",
+        kdenlive_valid=True,
+        reference_mode="golden_file",
+    )
+    assert strict_golden.failure_reasons == [
         "lost_words=2",
         "residual_silences_gt_600ms=2",
         "max_silence_ms=700",
@@ -589,3 +603,219 @@ def test_auto_baseline_and_golden_file_persist_reference_json(tmp_path: Path) ->
         metric.reference_mode == "golden_file"
         for metric in explicit_report.engines.values()
     )
+
+
+def test_auto_baseline_filters_noise_flags_and_prefers_reference() -> None:
+    noisy_transcript = {
+        "clips": [
+            {
+                "kind": "speech",
+                "text": "Olá hum mundo 123",
+                "words": [
+                    {"word": "Olá"},
+                    {"word": "hum"},
+                    {"word": "mundo"},
+                    {"word": "123"},
+                ],
+            },
+            {
+                "kind": "speech",
+                "text": "teste",
+                "words": [{"word": "teste"}],
+            },
+            {
+                "kind": "speech",
+                "text": "abortado",
+                "flags": ["ABORTED"],
+            },
+            {
+                "kind": "speech",
+                "text": "alucinacao",
+                "flags": ["HALLUCINATION"],
+            },
+            {
+                "kind": "speech",
+                "text": "gagueira",
+                "flags": ["INTERNAL_STUTTER"],
+            },
+            {
+                "kind": "speech",
+                "text": "ruido",
+                "words": [{"word": "ruido", "flags": ["stutter"]}],
+            },
+            {
+                "kind": "speech",
+                "text": "preenchimento",
+                "flags": ["FILLER"],
+            },
+        ]
+    }
+    baseline = derive_baseline_golden(
+        noisy_transcript,
+        video_name="video.mp4",
+    )
+    assert baseline.expected_words == ["ola", "mundo", "teste"]
+
+    reference = _transcript(
+        ["Revisado", "texto", "2026"],
+        edited_duration=2.0,
+        source_video="video.mp4",
+    )
+    prioritized = derive_baseline_golden(
+        noisy_transcript,
+        video_name="video.mp4",
+        reference_transcript=reference,
+    )
+    assert prioritized.expected_words == ["revisado", "texto", "2026"]
+
+    report = build_decup_comparison(
+        engines=_winner_engines(),
+        profile="balanced",
+        video_name="video.mp4",
+        reference_transcript=reference,
+    )
+    assert report.golden is not None
+    assert report.golden.expected_words == [
+        "revisado",
+        "texto",
+        "2026",
+    ]
+
+    long_reference = _transcript(
+        [f"palavra{index}" for index in range(300)],
+        edited_duration=30.0,
+        source_video="video.mp4",
+    )
+    long_baseline = derive_baseline_golden(
+        None,
+        video_name="video.mp4",
+        reference_transcript=long_reference,
+    )
+    assert long_baseline.max_words_lost_conservative == 6
+    assert long_baseline.max_words_lost_aggressive == 18
+
+
+def test_auto_baseline_silence_threshold_adapts_and_clamps() -> None:
+    cases = [
+        (-55.0, -49.0),
+        (-70.0, -55.0),
+        (-30.0, -35.0),
+    ]
+    for floor, expected in cases:
+        baseline = derive_baseline_golden(
+            ["ola", "mundo"],
+            video_name="video.mp4",
+            envelope=_envelope(
+                [-20.0] * 10,
+                noise_floor_db=floor,
+            ),
+        )
+        assert baseline.silence_threshold_db == expected
+
+
+def test_composite_status_json_and_html_banner(tmp_path: Path) -> None:
+    assert compute_composite_status(True, True) == "PASS"
+    assert compute_composite_status(
+        True,
+        {"vf_cut": True, "vf_decup": False},
+    ) == "PASS_COM_ALERTA_GOLDEN"
+    assert compute_composite_status(False, {"vf_cut": True}) == "FAIL"
+
+    golden = GoldenReferenceSpec(
+        video_name="video.mp4",
+        expected_words=["um", "dois", "tres", "quatro", "cinco"],
+        max_words_lost_conservative=0,
+        max_words_lost_aggressive=2,
+    )
+    cut_transcript = _transcript(
+        ["um", "dois", "tres", "quatro", "cinco"],
+        edited_duration=5.0,
+        source_end=5.0,
+    )
+    decup_transcript = _transcript(
+        ["um", "dois", "tres"],
+        edited_duration=3.0,
+        source_end=3.0,
+        origin="vf_decup",
+    )
+    engines = {
+        "vf_cut": {
+            "ok": True,
+            "engine": "vf_cut",
+            "edited_duration_sec": 5.0,
+            "source_duration_sec": 5.0,
+            "clip_count": 1,
+            "words_kept": 5,
+            "elapsed_sec": 1.0,
+            "kdenlive_valid": True,
+            "kdenlive_path": "cut/video_final.kdenlive",
+            "transcript": cut_transcript,
+            "envelope": _envelope([-20.0] * 500),
+        },
+        "vf_decup": {
+            "ok": True,
+            "engine": "vf_decup",
+            "edited_duration_sec": 3.0,
+            "source_duration_sec": 5.0,
+            "clip_count": 1,
+            "words_kept": 3,
+            "elapsed_sec": 0.8,
+            "kdenlive_valid": True,
+            "kdenlive_path": "decup/video_final.kdenlive",
+            "transcript": decup_transcript,
+            "envelope": _envelope([-20.0] * 500),
+        },
+    }
+    report = build_decup_comparison(
+        engines=engines,
+        golden=golden,
+        profile="conservative",
+        video_name="video.mp4",
+        source_duration_sec=5.0,
+    )
+    assert report.pipeline_ok is True
+    assert report.all_gates_passed is False
+    assert report.golden_passed == {
+        "vf_cut": True,
+        "vf_decup": False,
+    }
+    assert report.golden_failure_reasons["vf_decup"] == ["lost_words=2"]
+    assert report.composite_status == "PASS_COM_ALERTA_GOLDEN"
+    payload = report.model_dump(mode="json")
+    assert payload["composite_status"] == "PASS_COM_ALERTA_GOLDEN"
+    assert payload["silence_threshold_db"] == -42.0
+    assert payload["golden_failure_reasons"]["vf_decup"] == [
+        "lost_words=2"
+    ]
+
+    html_path = render_decup_comparison_html(
+        report,
+        tmp_path / "golden_alert.html",
+    )
+    content = html_path.read_text(encoding="utf-8")
+    assert "PASS_COM_ALERTA_GOLDEN" in content
+    assert "composite-banner warn" in content
+    assert "lost_words=2" in content
+    assert "Limiar de silêncio" in content
+
+    failed_engines = _winner_engines()
+    failed_engines["vf_decup"] = {
+        "ok": False,
+        "engine": "vf_decup",
+        "error_code": "decup_worker_failed",
+        "kdenlive_valid": False,
+    }
+    failed_report = build_decup_comparison(
+        engines=failed_engines,
+        golden=_golden(),
+        profile="balanced",
+        video_name="video.mp4",
+    )
+    assert failed_report.pipeline_ok is False
+    assert failed_report.composite_status == "FAIL"
+    failed_html = render_decup_comparison_html(
+        failed_report,
+        tmp_path / "golden_fail.html",
+    ).read_text(encoding="utf-8")
+    assert "composite-banner fail" in failed_html
+    assert "FAIL" in failed_html

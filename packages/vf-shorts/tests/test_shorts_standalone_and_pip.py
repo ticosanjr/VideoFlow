@@ -3,23 +3,44 @@
 from __future__ import annotations
 
 import json
+import sys
+import wave
 from pathlib import Path
 
 import pytest
+from PIL import Image, ImageDraw
 from vf_core.contracts import (
+    AssetEntry,
     EditedSentence,
     EditedTranscript,
     EditedWord,
     JobState,
+    StageManifest,
     read_json_model,
     safe_area_for,
     write_json_atomic,
 )
-from vf_core.envelope import BaseTimeline, base_timeline_from_video
+from vf_core.envelope import (
+    BaseTimeline,
+    base_timeline_from_video,
+    compile_envelope_kdenlive,
+)
 from vf_core.ffmpeg import find_ffmpeg, run_ffmpeg_safe
-from vf_core.kdenlive import validate_kdenlive_file
+from vf_core.kdenlive import (
+    KdenliveAsset,
+    KdenliveClipItem,
+    KdenliveProfile,
+    KdenliveTrackSpec,
+    validate_kdenlive_file,
+)
 
+from vf_shorts import face_tracker
 from vf_shorts.pipeline import create_short_project, slice_base_timeline
+
+ROOT = Path(__file__).resolve().parents[3]
+TOOLS = ROOT / "tools"
+if str(TOOLS) not in sys.path:
+    sys.path.insert(0, str(TOOLS))
 
 
 def _make_video(
@@ -514,3 +535,471 @@ def test_from_long_job_short_fixture_auto_uses_available_duration(
         write_reports=False,
     )
     assert report["ok"] is True, report
+
+
+def test_full_face_saliency_tracks_moving_object_without_centered_warning(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    frames_dir = tmp_path / "saliency_frames"
+    frames_dir.mkdir()
+    for index in range(30):
+        x = 350 + (index % 15) * 4
+        image = Image.new("RGB", (640, 360), (0, 0, 0))
+        draw = ImageDraw.Draw(image)
+        draw.rectangle([x, 90, x + 90, 180], fill=(255, 255, 255))
+        image.save(frames_dir / f"frame{index:03d}.png")
+    video = tmp_path / "saliency.mp4"
+    run_ffmpeg_safe(
+        [
+            find_ffmpeg(),
+            "-y",
+            "-framerate",
+            "10",
+            "-i",
+            str(frames_dir / "frame%03d.png"),
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            str(video),
+        ],
+        timeout=120.0,
+        stage="shorts_saliency_video",
+    )
+    transcript = _vertical_transcript(video, width=640, height=360, duration=3.0)
+
+    class _EmptyCascade:
+        def empty(self) -> bool:
+            return False
+
+        def detectMultiScale(self, gray, **_kwargs):
+            del gray
+            return []
+
+    monkeypatch.setattr(
+        face_tracker.cv2,
+        "CascadeClassifier",
+        lambda _path: _EmptyCascade(),
+    )
+    result = create_short_project(
+        output_dir=tmp_path / "saliency_out",
+        start_sec=0.0,
+        end_sec=3.0,
+        video_path=video,
+        transcript_path=transcript,
+        layout="full_face",
+        track_face=True,
+        short_name="short_saliency",
+    )
+    assert result.tracking_method == "motion_centroid"
+    assert result.tracking_mode == "saliency"
+    assert result.face_points > 0
+    assert result.speaker_cx_median > 0.6
+    assert "face_tracking_fallback_centered" not in result.warnings
+    payload = json.loads(Path(result.base_timeline_path).read_text(encoding="utf-8"))
+    v1 = next(track for track in payload["tracks"] if track["name"] == "V1")
+    rect = v1["clips"][0]["transform_keyframes"][0]
+    cover_cx = (1080 / 2.0 - float(rect["x"])) / float(rect["width"])
+    assert cover_cx > 0.6
+
+
+def test_bottom_media_paths_rotates_three_brolls_with_capped_loops(
+    tmp_path: Path,
+) -> None:
+    video = _make_video(
+        tmp_path / "base30.mp4",
+        size="640x360",
+        seconds=30.0,
+        audio=False,
+    )
+    transcript = _vertical_transcript(
+        video,
+        width=640,
+        height=360,
+        duration=30.0,
+    )
+    brolls = [
+        _make_video(
+            tmp_path / f"broll_{index}.mp4",
+            size="640x360",
+            seconds=4.0,
+            color=color,
+            audio=False,
+        )
+        for index, color in enumerate(("green", "red", "yellow"))
+    ]
+    result = create_short_project(
+        output_dir=tmp_path / "out_rotating",
+        start_sec=0.0,
+        end_sec=30.0,
+        video_path=video,
+        transcript_path=transcript,
+        layout="split_screen",
+        bottom_media_paths=[str(path) for path in brolls],
+        track_face=False,
+        short_name="short_rotating30",
+    )
+    assert "short_bottom_media_excessive_loop" not in result.warnings
+    assert "short_bottom_media_loop_capped" not in result.warnings
+    payload = json.loads(Path(result.base_timeline_path).read_text(encoding="utf-8"))
+    v2 = next(track for track in payload["tracks"] if track["name"] == "V2")
+    clips = v2["clips"]
+    counts: dict[str, int] = {}
+    cursor = 0
+    for clip in clips:
+        asset_id = str(clip["asset_id"])
+        counts[asset_id] = counts.get(asset_id, 0) + 1
+        assert int(clip["timeline_in_frame"]) == cursor
+        cursor += int(clip["duration_frames"])
+    assert len(counts) == 3
+    assert max(counts.values()) <= 3
+    assert len(clips) <= 9
+    assert cursor == 900
+    report = validate_kdenlive_file(Path(result.kdenlive_path))
+    assert report["ok"] is True
+
+
+@pytest.mark.parametrize(
+    "short_name",
+    ["short_derived_9x16", "short_standalone_9x16"],
+)
+def test_short_enrichment_adds_portrait_mograph_captions_and_audio(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    short_name: str,
+) -> None:
+    import run_full_showcase as showcase_runner
+    from vf_core.workspace import ensure_project_layout
+
+    project_dir = tmp_path / short_name
+    layout = ensure_project_layout(project_dir)
+    source = tmp_path / "vertical_source.mp4"
+    source.write_bytes(b"source")
+    profile = KdenliveProfile(
+        width=1080,
+        height=1920,
+        fps_num=30,
+        fps_den=1,
+    )
+    clip = KdenliveClipItem(
+        asset_id="source",
+        timeline_in_frame=0,
+        source_in_frame=0,
+        duration_frames=240,
+        av_group_key="cut-1",
+    )
+    base = BaseTimeline(
+        source_video=str(source.resolve()),
+        edited_duration_sec=8.0,
+        profile=profile,
+        aspect_preset="portrait_9_16",
+        safe_area=safe_area_for("portrait_9_16"),
+        assets=[
+            KdenliveAsset(
+                asset_id="source",
+                path=str(source.resolve()),
+                kind="video",
+                duration_frames=240,
+                width=1080,
+                height=1920,
+                fps_num=30,
+                fps_den=1,
+            )
+        ],
+        tracks=[
+            KdenliveTrackSpec(name="A1", kind="audio", clips=[clip]),
+            KdenliveTrackSpec(name="V1", kind="video", clips=[clip]),
+        ],
+    )
+    base_path = layout.state_dir / f"{short_name}_base_timeline.json"
+    write_json_atomic(base_path, base)
+    transcript_path = layout.state_dir / f"{short_name}_edited_transcript.json"
+    write_json_atomic(
+        transcript_path,
+        {
+            "edited_duration_sec": 8.0,
+            "fps_num": 30,
+            "fps_den": 1,
+            "width": 1080,
+            "height": 1920,
+            "sentences": [],
+        },
+    )
+    job_path = layout.state_dir / f"{short_name}_job_state.json"
+    write_json_atomic(
+        job_path,
+        JobState(
+            job_id=short_name,
+            project_dir=str(project_dir.resolve()),
+            source_video=str(source.resolve()),
+            base_video=str(source.resolve()),
+            base_timeline_path=str(base_path.resolve()),
+            edited_transcript_path=str(transcript_path.resolve()),
+            aspect_preset="portrait_9_16",
+            safe_area=safe_area_for("portrait_9_16"),
+            layout_version=2,
+            completed_stages=["shorts"],
+        ),
+    )
+    music = tmp_path / "music_01.wav"
+    sfx = tmp_path / "sfx_whoosh.wav"
+    for path in (music, sfx):
+        with wave.open(str(path), "wb") as handle:
+            handle.setnchannels(1)
+            handle.setsampwidth(2)
+            handle.setframerate(16000)
+            handle.writeframes(b"\x01\x00" * 1600)
+    captured: list[tuple[str, list[str]]] = []
+
+    def fake_worker(
+        workspace: Path,
+        package: str,
+        binary: str,
+        args,
+        *,
+        timeout: float = 0.0,
+    ) -> dict[str, object]:
+        _ = workspace, package, timeout
+        command = [str(item) for item in args]
+        captured.append((binary, command))
+
+        def _register(stage: str, manifest: StageManifest) -> str:
+            manifest_path = layout.manifests_dir / f"{stage}.json"
+            write_json_atomic(manifest_path, manifest)
+            current_job = read_json_model(job_path, JobState)
+            manifests = dict(current_job.manifests)
+            manifests[stage] = str(manifest_path.resolve())
+            write_json_atomic(
+                job_path,
+                current_job.model_copy(update={"manifests": manifests}),
+            )
+            return str(manifest_path.resolve())
+
+        if binary == "vf-mograph" and command and command[0] == "render-template":
+            out = Path(command[command.index("--out") + 1])
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_bytes(b"fake-webm")
+            return {
+                "ok": True,
+                "path": str(out.resolve()),
+                "has_alpha": True,
+                "warnings": [],
+            }
+        if binary == "vf-mograph":
+            items_path = Path(command[command.index("--items") + 1])
+            items = json.loads(items_path.read_text(encoding="utf-8"))
+            item = items[0]
+            manifest = StageManifest(
+                stage="motion",
+                base_video=str(source.resolve()),
+                assets=[
+                    AssetEntry(
+                        asset_id=str(item["asset_id"]),
+                        stage="motion",
+                        kind="video",
+                        path=str(item["local_path"]),
+                        start_sec=float(item["start_sec"]),
+                        end_sec=float(item["end_sec"]),
+                        duration_sec=(
+                            float(item["end_sec"]) - float(item["start_sec"])
+                        ),
+                        z_hint=20,
+                        meta={
+                            "template": str(item.get("template") or ""),
+                            "aspect_preset": str(item.get("aspect_preset") or ""),
+                            "has_alpha": True,
+                        },
+                    )
+                ],
+                created_at_utc="2026-12-20T00:00:00Z",
+            )
+            return {
+                "ok": True,
+                "manifest_path": _register("motion", manifest),
+                "warnings": [],
+            }
+        if binary == "vf-captions":
+            ass_path = layout.legendas_dir / f"{short_name}.ass"
+            ass_path.parent.mkdir(parents=True, exist_ok=True)
+            ass_path.write_text(
+                "[Script Info]\nPlayResX: 1080\nPlayResY: 1920\n[Events]\n"
+                "Dialogue: 0,0:00:00.50,0:00:02.00,Default,,0,0,0,,Short\n",
+                encoding="utf-8",
+            )
+            manifest = StageManifest(
+                stage="captions",
+                base_video=str(source.resolve()),
+                assets=[
+                    AssetEntry(
+                        asset_id="captions_ass",
+                        stage="captions",
+                        kind="subtitle",
+                        path=str(ass_path.resolve()),
+                        start_sec=0.0,
+                        end_sec=8.0,
+                        duration_sec=8.0,
+                        z_hint=40,
+                        provider="generated",
+                        license="generated",
+                    )
+                ],
+                created_at_utc="2026-12-20T00:00:00Z",
+            )
+            return {
+                "ok": True,
+                "ass_path": str(ass_path.resolve()),
+                "manifest_path": _register("captions", manifest),
+                "warnings": [],
+            }
+        if binary == "vf-audio":
+            music_path = command[command.index("--music") + 1]
+            sfx_path = command[command.index("--sfx") + 1]
+            music_items = json.loads(Path(music_path).read_text(encoding="utf-8"))
+            sfx_items = json.loads(Path(sfx_path).read_text(encoding="utf-8"))
+            assets = [
+                AssetEntry(
+                    asset_id="music_01",
+                    stage="audio",
+                    kind="music",
+                    path=str(music_items[0]["local_path"]),
+                    start_sec=0.0,
+                    end_sec=8.0,
+                    duration_sec=8.0,
+                    z_hint=10,
+                ),
+                AssetEntry(
+                    asset_id="sfx_01",
+                    stage="audio",
+                    kind="sfx",
+                    path=str(sfx_items[0]["local_path"]),
+                    start_sec=float(sfx_items[0]["at_sec"]),
+                    end_sec=float(sfx_items[0]["at_sec"]) + 0.5,
+                    duration_sec=0.5,
+                    z_hint=10,
+                    meta={"peak_frame_ms": 250},
+                ),
+            ]
+            manifest = StageManifest(
+                stage="audio",
+                base_video=str(source.resolve()),
+                assets=assets,
+                created_at_utc="2026-12-20T00:00:00Z",
+                meta={"dialogue_mode_used": "track_gain"},
+            )
+            return {
+                "ok": True,
+                "manifest_path": _register("audio", manifest),
+                "music_count": 1,
+                "sfx_count": 1,
+                "warnings": [],
+            }
+        raise AssertionError(f"unexpected worker: {binary}: {command}")
+
+    monkeypatch.setattr(showcase_runner, "_run_worker_json", fake_worker)
+    info, errors, _warnings = showcase_runner._enrich_showcase_short(
+        workspace=ROOT,
+        short_name=short_name,
+        job_state_path=job_path,
+        shorts_media={
+            "music_files": [str(music)],
+            "sfx_files": [str(sfx)],
+        },
+        vault_data_dir=tmp_path / "vault",
+        recipe=None,
+        fallback_duration=8.0,
+        fallback_source_video=str(source),
+    )
+    assert errors == []
+    assert info["mograph_manifest_path"]
+    render_commands = [
+        command for binary, command in captured if binary == "vf-mograph"
+        and command and command[0] == "render-template"
+    ]
+    assert render_commands
+    assert (
+        render_commands[0][render_commands[0].index("--aspect-preset") + 1]
+        == "portrait_9_16"
+    )
+    caption_commands = [
+        command for binary, command in captured
+        if binary == "vf-captions"
+    ]
+    assert caption_commands
+    caption_command = caption_commands[0]
+    assert caption_command[caption_command.index("--caption-size") + 1] == "grande"
+    assert (
+        caption_command[caption_command.index("--caption-position") + 1]
+        == "lower_third"
+    )
+    audio_commands = [
+        command for binary, command in captured if binary == "vf-audio"
+    ]
+    assert audio_commands
+    assert "--music" in audio_commands[0] and "--sfx" in audio_commands[0]
+    target = project_dir / f"{short_name}.kdenlive"
+    compile_envelope_kdenlive(job_path, target)
+    xml = target.read_text(encoding="utf-8")
+    assert ".webm" in xml
+    assert ".ass" in xml
+    report = validate_kdenlive_file(target)
+    assert report["ok"] is True
+    assert report["audio_tracks"] >= 1
+    assert report["video_tracks"] >= 2
+
+
+def test_single_short_bottom_media_caps_loops_and_extends_tail(
+    tmp_path: Path,
+) -> None:
+    video = _make_video(
+        tmp_path / "single_base30.mp4",
+        size="640x360",
+        seconds=30.0,
+        audio=False,
+    )
+    transcript = _vertical_transcript(
+        video,
+        width=640,
+        height=360,
+        duration=30.0,
+    )
+    short_bottom = _make_video(
+        tmp_path / "single_bottom.mp4",
+        size="640x360",
+        seconds=1.5,
+        color="green",
+        audio=False,
+    )
+    result = create_short_project(
+        output_dir=tmp_path / "out_single",
+        start_sec=0.0,
+        end_sec=30.0,
+        video_path=video,
+        transcript_path=transcript,
+        layout="split_screen",
+        bottom_media_path=str(short_bottom),
+        track_face=False,
+        short_name="short_single30",
+    )
+    assert "short_bottom_media_loop_capped" in result.warnings
+    payload = json.loads(Path(result.base_timeline_path).read_text(encoding="utf-8"))
+    v2 = next(track for track in payload["tracks"] if track["name"] == "V2")
+    clips = v2["clips"]
+    assert 3 <= len(clips) <= 4
+    assert len(clips) < 10
+    asset_ids = {str(clip["asset_id"]) for clip in clips}
+    assert len(asset_ids) == 1
+    cursor = 0
+    full_loops = 0
+    for clip in clips:
+        assert int(clip["timeline_in_frame"]) == cursor
+        duration = int(clip["duration_frames"])
+        if duration <= 45:
+            full_loops += 1
+        cursor += duration
+    assert full_loops == 3
+    assert cursor == 900
+    report = validate_kdenlive_file(Path(result.kdenlive_path))
+    assert report["ok"] is True

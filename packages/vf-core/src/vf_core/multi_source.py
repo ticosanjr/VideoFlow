@@ -290,10 +290,15 @@ def build_multi_source_timeline(
             pair[0],
         ),
     )
-    for aux_index, (_position, entry) in enumerate(aux_sorted):
+    next_video_number = 2
+    for _position, entry in aux_sorted:
+        if entry["spec"].role == "b_roll_source":
+            # Pool/media asset only: raw b_roll_source never auto-overlays V2.
+            continue
         if not entry["probe"].has_video:
             continue
-        track_name = f"V{aux_index + 2}"
+        track_name = f"V{next_video_number}"
+        next_video_number += 1
         clip = _clip_for_input(
             asset_id=entry["asset_id"],
             spec=entry["spec"],
@@ -344,6 +349,221 @@ def build_multi_source_timeline(
         multi_source=True,
         multi_source_mode=mode,
     )
+
+
+def _resolve_input_path(raw: str) -> Path:
+    path = Path(raw).expanduser()
+    if not path.is_absolute():
+        path = Path.cwd() / path
+    return path.resolve()
+
+
+def _first_video_track(base: BaseTimeline) -> KdenliveTrackSpec | None:
+    for track in base.tracks:
+        if track.name == "V1" and track.kind == "video":
+            return track
+    for track in base.tracks:
+        if track.kind == "video":
+            return track
+    return None
+
+
+def _has_track_overlap(
+    track: KdenliveTrackSpec,
+    clip: KdenliveClipItem,
+) -> bool:
+    start = clip.timeline_in_frame
+    end = start + clip.duration_frames
+    for existing in track.clips:
+        other_start = existing.timeline_in_frame
+        other_end = other_start + existing.duration_frames
+        if start < other_end and end > other_start:
+            return True
+    return False
+
+
+def _next_video_track_name(tracks: Sequence[KdenliveTrackSpec]) -> str:
+    used = {track.name for track in tracks}
+    index = 2
+    while f"V{index}" in used:
+        index += 1
+    return f"V{index}"
+
+
+def attach_auxiliary_inputs(
+    base_timeline: BaseTimeline,
+    aux_inputs: Sequence[MediaInputSpec | Mapping[str, Any]],
+    profile: KdenliveProfile | None = None,
+) -> BaseTimeline:
+    """Attach auxiliary media inputs without touching decup V1/A1 clips.
+
+    ``b_roll_source`` media is registered in ``assets`` (project FPS) for pool
+    slicing/slots and never becomes an automatic ``t=0`` overlay. Explicit
+    ``screen`` inputs may populate ``V2``; all existing decup clips in
+    ``V1``/``A1`` are preserved byte-for-byte.
+    """
+    result = base_timeline.model_copy(deep=True)
+    specs = [
+        item if isinstance(item, MediaInputSpec) else MediaInputSpec.model_validate(item)
+        for item in aux_inputs
+    ]
+    if not specs:
+        return result
+    active_profile = profile if profile is not None else result.profile
+    used_ids = {asset.asset_id for asset in result.assets}
+    assets_by_path: dict[tuple[str, str], KdenliveAsset] = {}
+    for asset in result.assets:
+        try:
+            path_key = str(Path(asset.path).expanduser().resolve())
+        except OSError:
+            path_key = str(asset.path)
+        assets_by_path.setdefault((asset.kind, path_key), asset)
+    input_roles = list(result.input_roles)
+    for spec in specs:
+        if spec.role not in input_roles:
+            input_roles.append(spec.role)
+        if spec.role not in {"b_roll_source", "screen"}:
+            continue
+        path = _resolve_input_path(spec.path)
+        try:
+            probe = probe_media(path)
+        except CoreMediaError as exc:
+            raise ValueError(
+                f"auxiliary_input_probe_failed: {path}"
+            ) from exc
+        kind = "video" if probe.has_video else "audio"
+        asset = assets_by_path.get((kind, str(path)))
+        if asset is None:
+            asset_id = _sanitize_asset_id(
+                spec.label.strip() or spec.role,
+                used_ids,
+            )
+            asset = _input_asset(
+                spec,
+                asset_id=asset_id,
+                path=path,
+                probe=probe,
+                profile=active_profile,
+            )
+            result.assets.append(asset)
+            assets_by_path[(asset.kind, str(path))] = asset
+        if spec.role == "b_roll_source":
+            continue
+        if not probe.has_video:
+            continue
+        clip = _clip_for_input(
+            asset_id=asset.asset_id,
+            spec=spec,
+            probe=probe,
+            profile=active_profile,
+            max_duration_sec=max(0.01, float(result.edited_duration_sec)),
+        )
+        target = next(
+            (
+                track
+                for track in result.tracks
+                if track.name == "V2"
+                and track.kind == "video"
+                and not _has_track_overlap(track, clip)
+            ),
+            None,
+        )
+        if target is None:
+            target = next(
+                (
+                    track
+                    for track in result.tracks
+                    if track.kind == "video"
+                    and track.name.startswith("V")
+                    and track.name != "V1"
+                    and not _has_track_overlap(track, clip)
+                ),
+                None,
+            )
+        if target is None:
+            target = KdenliveTrackSpec(
+                name=(
+                    "V2"
+                    if not any(
+                        track.name == "V2" and track.kind == "video"
+                        for track in result.tracks
+                    )
+                    else _next_video_track_name(result.tracks)
+                ),
+                kind="video",
+                clips=[],
+            )
+            result.tracks.append(target)
+        target.clips.append(clip)
+    mode = result.multi_source_mode or "multi_source_single_project"
+    return result.model_copy(
+        update={
+            "input_roles": input_roles,
+            "multi_source": True,
+            "multi_source_mode": mode,
+        }
+    )
+
+
+def map_edited_window_to_source_clips(
+    base_timeline: BaseTimeline,
+    start_sec: float,
+    end_sec: float,
+) -> list[dict[str, Any]]:
+    """Map an edited window to exact V1 source clips (frame-accurate).
+
+    Returns one entry per non-empty intersection with a V1 clip, with
+    ``source_in_frame = clip.source_in_frame + (overlap_start - clip.timeline_in_frame)``
+    so narrator PiP lip-sync remains exact across decup cuts.
+    """
+    if start_sec < 0:
+        raise ValueError("start_sec must be >= 0")
+    if end_sec <= start_sec:
+        raise ValueError("end_sec must be > start_sec")
+    track = _first_video_track(base_timeline)
+    if track is None or not track.clips:
+        return []
+    profile = base_timeline.profile
+    fps = profile.fps_num / profile.fps_den
+    if fps <= 0:
+        return []
+    window_start = _frame_at(start_sec, profile)
+    window_end = _frame_at(end_sec, profile)
+    if window_end <= window_start:
+        return []
+    segments: list[dict[str, Any]] = []
+    ordered = sorted(track.clips, key=lambda clip: clip.timeline_in_frame)
+    for clip in ordered:
+        clip_start = clip.timeline_in_frame
+        clip_end = clip_start + clip.duration_frames
+        overlap_start = max(clip_start, window_start)
+        overlap_end = min(clip_end, window_end)
+        if overlap_end <= overlap_start:
+            continue
+        duration_frames = overlap_end - overlap_start
+        source_in_frame = (
+            clip.source_in_frame + (overlap_start - clip_start)
+        )
+        source_out_frame = source_in_frame + duration_frames
+        segments.append(
+            {
+                "edited_start_frame": overlap_start,
+                "edited_end_frame": overlap_end,
+                "edited_start_sec": round(overlap_start / fps, 6),
+                "edited_end_sec": round(overlap_end / fps, 6),
+                "timeline_in_frame": overlap_start,
+                "source_in_frame": source_in_frame,
+                "source_out_frame": source_out_frame,
+                "source_start_frame": source_in_frame,
+                "source_end_frame": source_out_frame,
+                "source_start_sec": round(source_in_frame / fps, 6),
+                "source_end_sec": round(source_out_frame / fps, 6),
+                "duration_frames": duration_frames,
+                "duration_sec": round(duration_frames / fps, 6),
+                "asset_id": clip.asset_id,
+            }
+        )
+    return segments
 
 
 def _normalize_corner(corner: str | None) -> str:
@@ -620,7 +840,9 @@ def build_narrator_pip_track(
 
 __all__ = [
     "aspect_preset_for_profile",
+    "attach_auxiliary_inputs",
     "build_multi_source_timeline",
     "build_narrator_pip_entry",
     "build_narrator_pip_track",
+    "map_edited_window_to_source_clips",
 ]

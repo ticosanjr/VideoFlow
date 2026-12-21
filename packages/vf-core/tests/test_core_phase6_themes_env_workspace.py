@@ -1524,6 +1524,21 @@ def test_prune_media_pool_and_cli_include_pool(
     assert cli_outside.exists()
 
 
+def test_channel_fixtures_match_repo_channels() -> None:
+    fixtures_root = Path(__file__).resolve().parent / "fixtures" / "channels"
+    repo_channels = Path(__file__).resolve().parents[3] / "channels"
+    fixture_files = sorted(fixtures_root.glob("*.json"))
+    assert fixture_files
+    for fixture_path in fixture_files:
+        reference_path = repo_channels / fixture_path.name
+        assert reference_path.is_file(), fixture_path.name
+        assert json.loads(
+            fixture_path.read_text(encoding="utf-8")
+        ) == json.loads(reference_path.read_text(encoding="utf-8")), (
+            fixture_path.name
+        )
+
+
 def test_legacy_profiles_glossary_parity() -> None:
     from vf_core.profiles import (
         _AI_TECH_GLOSSARY,
@@ -1880,28 +1895,168 @@ def test_cli_broken_pipe_returns_zero(
     assert cli_main(["health"]) == 0
 
 
-def test_copy_kdenlive_with_sidecar(tmp_path: Path) -> None:
+def test_copy_kdenlive_with_sidecar_updates_root_and_sidecar_refs(
+    tmp_path: Path,
+) -> None:
+    import xml.etree.ElementTree as _ET
+
+    from vf_core.kdenlive import (
+        KdenliveAsset,
+        KdenliveClipItem,
+        KdenliveProfile,
+        KdenliveProjectSpec,
+        KdenliveTrackSpec,
+        compile_kdenlive_project,
+        validate_kdenlive_file,
+    )
     from vf_core.workspace import copy_kdenlive_with_sidecar
 
     src_dir = tmp_path / "src"
     src_dir.mkdir()
+    video = src_dir / "source.mp4"
+    video.write_bytes(b"x")
+    profile = KdenliveProfile(
+        width=640,
+        height=360,
+        fps_num=30,
+        fps_den=1,
+    )
+    asset = KdenliveAsset(
+        asset_id="source",
+        path=str(video.resolve()),
+        kind="video",
+        duration_frames=180,
+        width=640,
+        height=360,
+        fps_num=30,
+        fps_den=1,
+    )
+    clip = KdenliveClipItem(
+        asset_id="source",
+        timeline_in_frame=0,
+        source_in_frame=0,
+        duration_frames=180,
+        av_group_key="cut-1",
+    )
+    spec = KdenliveProjectSpec(
+        profile=profile,
+        assets=[asset],
+        tracks=[
+            KdenliveTrackSpec(name="A1", kind="audio", clips=[clip]),
+            KdenliveTrackSpec(name="V1", kind="video", clips=[clip]),
+        ],
+    )
     src = src_dir / "proj_final.kdenlive"
-    src.write_text("<mlt/>", encoding="utf-8")
-    (src_dir / "proj_final.kdenlive.ass").write_text("[Script Info]\n", encoding="utf-8")
-    dst = tmp_path / "dst" / "snap.kdenlive"
-    copy_kdenlive_with_sidecar(src, dst)
-    assert dst.read_text(encoding="utf-8") == "<mlt/>"
-    assert dst.with_name("snap.kdenlive.ass").read_text(encoding="utf-8") == "[Script Info]\n"
+    compile_kdenlive_project(spec, src)
+    source_sidecar = src.with_name(f"{src.name}.ass")
+    source_sidecar.write_text(
+        "[Script Info]\nTitle: teste\n",
+        encoding="utf-8",
+    )
+    tree = _ET.parse(src)
+    root = tree.getroot()
+    sequence = next(
+        tractor
+        for tractor in root.findall("tractor")
+        if any(
+            prop.get("name") == "kdenlive:uuid"
+            for prop in tractor.findall("property")
+        )
+    )
+    subtitles_prop = _ET.SubElement(
+        sequence,
+        "property",
+        {"name": "kdenlive:sequenceproperties.subtitlesList"},
+    )
+    subtitles_prop.text = json.dumps(
+        [{"file": source_sidecar.name, "id": 0, "name": "Subtitles"}],
+        ensure_ascii=False,
+    )
+    subtitle_filter = _ET.SubElement(
+        sequence,
+        "filter",
+        {"id": "filter_subtitles_test"},
+    )
+    _ET.SubElement(
+        subtitle_filter,
+        "property",
+        {"name": "av.filename"},
+    ).text = source_sidecar.resolve().as_posix()
+    _ET.SubElement(
+        subtitle_filter,
+        "property",
+        {"name": "mlt_service"},
+    ).text = "avfilter.subtitles"
+    tree.write(src, encoding="utf-8", xml_declaration=True)
+    assert validate_kdenlive_file(src)["ok"] is True
+    source_before = src.read_bytes()
 
-    # Without sidecar: copies only the project, no error.
-    dst2 = tmp_path / "dst2" / "plain.kdenlive"
-    copy_kdenlive_with_sidecar(src, dst2)
-    assert dst2.is_file()
+    dst_dir = tmp_path / "dst"
+    dst_dir.mkdir()
+    dst = dst_dir / "snap.kdenlive"
+    dst.write_text("<old/>", encoding="utf-8")
+    copy_kdenlive_with_sidecar(src, dst)
+
+    assert src.read_bytes() == source_before
+    copied_root = _ET.parse(dst).getroot()
+    assert copied_root.get("root") == dst.parent.resolve().as_posix()
+    dst_sidecar = dst.with_name(f"{dst.name}.ass")
+    assert dst_sidecar.is_file()
+    assert dst_sidecar.read_bytes() == source_sidecar.read_bytes()
+    copied_sequence = next(
+        tractor
+        for tractor in copied_root.findall("tractor")
+        if any(
+            prop.get("name") == "kdenlive:uuid"
+            for prop in tractor.findall("property")
+        )
+    )
+    copied_subtitles = next(
+        prop
+        for prop in copied_sequence.findall("property")
+        if prop.get("name")
+        == "kdenlive:sequenceproperties.subtitlesList"
+    )
+    assert json.loads(copied_subtitles.text or "[]") == [
+        {"file": "snap.kdenlive.ass", "id": 0, "name": "Subtitles"}
+    ]
+    copied_filter = next(
+        item
+        for item in copied_sequence.findall("filter")
+        if any(
+            (prop.text or "") == "avfilter.subtitles"
+            for prop in item.findall("property")
+        )
+    )
+    copied_props = {
+        prop.get("name"): prop.text
+        for prop in copied_filter.findall("property")
+    }
+    assert copied_props["av.filename"] == dst_sidecar.resolve().as_posix()
+    report = validate_kdenlive_file(dst)
+    assert report["ok"] is True
+    assert report["subtitle_file"] == "snap.kdenlive.ass"
+    assert not list(dst_dir.glob("*.tmp"))
+    assert not list(dst_dir.glob(".*.tmp"))
+
+    # Without sidecar: update only root, never create an empty .ass file.
+    plain_src = src_dir / "plain.kdenlive"
+    compile_kdenlive_project(spec, plain_src)
+    plain_sidecar = plain_src.with_name(f"{plain_src.name}.ass")
+    assert not plain_sidecar.exists()
+    plain_dst = tmp_path / "dst_plain" / "plain_copy.kdenlive"
+    copy_kdenlive_with_sidecar(plain_src, plain_dst)
+    assert not plain_dst.with_name(f"{plain_dst.name}.ass").exists()
+    assert (
+        _ET.parse(plain_dst).getroot().get("root")
+        == plain_dst.parent.resolve().as_posix()
+    )
+    assert validate_kdenlive_file(plain_dst)["ok"] is True
 
     # Same file: early return leaves content untouched.
-    before = src.read_bytes()
-    copy_kdenlive_with_sidecar(src, src)
-    assert src.read_bytes() == before
+    before = plain_src.read_bytes()
+    copy_kdenlive_with_sidecar(plain_src, plain_src)
+    assert plain_src.read_bytes() == before
 
 
 def test_catalog_search_dirs_after_tidy(tmp_path: Path) -> None:

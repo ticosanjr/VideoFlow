@@ -57,6 +57,7 @@ class DecupRequest(BaseModel):
     glossary: list[str] = Field(default_factory=list)
     targets: list[DecupTarget] = Field(default_factory=lambda: ["kdenlive"])
     auto_approve_clean: bool = False
+    update_mode: Literal["merge", "replace"] = "merge"
 
 
 class DecupResult(BaseModel):
@@ -75,6 +76,10 @@ class DecupResult(BaseModel):
     kdenlive_path: str
     metrics: dict[str, float | int]
     error_code: str = ""
+    blocking_reasons: list[str] = Field(default_factory=list)
+    plan_path: str = ""
+    verify_report_path: str = ""
+    review_summary: dict[str, Any] = Field(default_factory=dict)
 
 
 class DecupHealth(BaseModel):

@@ -1135,6 +1135,7 @@ def _analyze_impl(
             vad_threshold=vad_threshold,
             non_speech_min_sec=non_speech_min_sec,
             non_speech_min_db=non_speech_min_db,
+            video_path=str(video),
         )
     finally:
         unload_asr_models()
@@ -2164,14 +2165,6 @@ def _plan_impl_core(
         next_steps.append(
             "Leia ## Continuidade Suspeita no review_script.md."
         )
-    if plan.destructive_drop_warnings:
-        status = "needs_confirmation"
-    elif plan.repetition_gate_passed and next_steps:
-        status = "needs_review"
-    elif plan.repetition_gate_passed:
-        status = "ok"
-    else:
-        status = "needs_cleanup"
     pending_heard, confirmed_heard = _split_verify_repetitions(plan)
     blocking_reasons: list[str] = []
     if plan.aligner_error:
@@ -2182,6 +2175,11 @@ def _plan_impl_core(
         blocking_reasons.append("destructive_drop_unconfirmed")
     if plan.verify_summary is not None and not _verify_passed(plan):
         blocking_reasons.append("verify_not_passed")
+    status = planner.resolve_plan_status(
+        blocking_reasons=blocking_reasons,
+        review_flags=plan.review_flags,
+        risky_cuts=plan.risky_cuts,
+    )
     advisory_warnings: list[str] = []
     if auto_apply_replaced_saved_plan:
         advisory_warnings.append("auto_apply_replaced_saved_plan")
@@ -2685,6 +2683,7 @@ def _run_impl(
     verify: bool = True,
     full_verify: bool = False,
     force: bool = False,
+    update_mode: Literal["replace", "merge", "auto"] = "auto",
 ) -> dict[str, object]:
     """Protocol v2: analyze -> plan -> optional export in one shot."""
     analyze = _analyze_impl(
@@ -2721,6 +2720,15 @@ def _run_impl(
         sorted(_clip_ids_from_transcript(transcript)),
         None,
     )
+    effective_update_mode: Literal["replace", "merge"] = "replace"
+    if update_mode == "merge":
+        effective_update_mode = "merge"
+    elif update_mode == "auto" and planner.previous_plan_matches_video(
+        actual_work,
+        video_path,
+        output_dir=output_dir,
+    ):
+        effective_update_mode = "merge"
     plan = _plan_impl(
         work_dir=str(actual_work),
         aggressiveness=aggressiveness,
@@ -2735,6 +2743,7 @@ def _run_impl(
         auto_drop_retakes=False,
         dry_run=False,
         require_full_read=False,
+        update_mode=effective_update_mode,
         auto_apply_safe_actions=auto_clean,
         verify_audio=verify,
         full_verify=full_verify,
@@ -3079,6 +3088,7 @@ def _bridge_export_artifacts(
             else ""
         ),
         kdenlive_path=kdenlive_path,
+        decup_engine="vf_decup",
         layout_version=2,
         video_fingerprint=(
             compute_video_fingerprint(

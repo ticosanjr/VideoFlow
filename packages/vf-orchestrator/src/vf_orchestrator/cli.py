@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 from typing import Any
 
@@ -27,6 +28,74 @@ _MELT_FIX_HINT = (
     "Instale o Kdenlive/melt ou defina VF_MELT_PATH; "
     "o .kdenlive validado foi preservado."
 )
+_PLANNER_MODE_CHOICES = (
+    "auto",
+    "llm",
+    "deterministic",
+    "llm_api",
+    "explicit_plan",
+    "off",
+)
+
+
+class _PlannerModeConfigError(ValueError):
+    """Fail-closed CLI configuration error for planner modes."""
+
+    def __init__(self, code: str, message: str) -> None:
+        self.code = str(code)
+        super().__init__(str(message))
+
+
+def _llm_env_configured() -> bool:
+    return bool(
+        str(os.environ.get("VF_LLM_BASE_URL", "")).strip()
+        and str(os.environ.get("VF_LLM_MODEL", "")).strip()
+    )
+
+
+def _resolve_planner_mode(
+    raw: str | None,
+    *,
+    edit_plan_path: str = "",
+) -> str:
+    requested = str(raw or "auto").strip().lower().replace("-", "_")
+    if requested in {"llm_api", "explicit_plan", "off"}:
+        return requested
+    has_explicit_plan = bool(str(edit_plan_path or "").strip())
+    if requested == "llm":
+        if not _llm_env_configured():
+            raise _PlannerModeConfigError(
+                "llm_not_configured",
+                "--planner-mode llm exige VF_LLM_BASE_URL e VF_LLM_MODEL",
+            )
+        return "llm_api"
+    if requested == "auto":
+        if _llm_env_configured():
+            return "llm_api"
+        return "explicit_plan" if has_explicit_plan else "off"
+    if requested == "deterministic":
+        return "explicit_plan" if has_explicit_plan else "off"
+    raise _PlannerModeConfigError(
+        "invalid_planner_mode",
+        f"planner_mode inválido: {raw}",
+    )
+
+
+def _planner_mode_used(report: StudioRunReport) -> str:
+    artifacts = report.artifacts if isinstance(report.artifacts, dict) else {}
+    plan_info = artifacts.get("plan")
+    if isinstance(plan_info, dict):
+        used = str(plan_info.get("planner_mode_used") or "").strip()
+        if used:
+            return used
+    used = str(artifacts.get("planner_mode_used") or "").strip()
+    if used:
+        return used
+    for item in report.items:
+        used = _planner_mode_used(item)
+        if used:
+            return used
+    return ""
 
 
 def _print(payload: dict[str, Any]) -> None:
@@ -35,6 +104,9 @@ def _print(payload: dict[str, Any]) -> None:
 
 def _report_payload(report: StudioRunReport) -> dict[str, Any]:
     payload = report.model_dump(mode="json")
+    used = _planner_mode_used(report)
+    if used:
+        payload.setdefault("planner_mode_used", used)
     if not report.ok and report.errors:
         first = report.errors[0]
         payload.setdefault(
@@ -72,8 +144,12 @@ def _add_common_options(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument(
         "--planner-mode",
-        choices=("llm_api", "explicit_plan", "off"),
-        default=None,
+        choices=_PLANNER_MODE_CHOICES,
+        default="auto",
+        help=(
+            "auto (llm se VF_LLM_BASE_URL+VF_LLM_MODEL configurados, senão "
+            "determinístico), llm (fail-closed) ou deterministic"
+        ),
     )
     parser.add_argument(
         "--reuse-plan",
@@ -140,7 +216,24 @@ def _add_common_options(parser: argparse.ArgumentParser) -> None:
         "--no-external-fallback",
         dest="allow_external_fallback",
         action="store_false",
+        default=None,
         help="desliga o fallback externo automático para B-roll",
+    )
+    parser.add_argument(
+        "--no-external-broll",
+        dest="allow_external_fallback",
+        action="store_false",
+        default=None,
+        help=(
+            "força B-roll em vault_only (equivalente a --no-external-fallback, "
+            "sem chamadas HTTP externas)"
+        ),
+    )
+    parser.add_argument(
+        "--ingest-external-to-vault",
+        action="store_true",
+        default=False,
+        help="envia best-effort B-roll externo aprovado para o inbox do Vault",
     )
     parser.add_argument(
         "--audio-allow-external-fallback",
@@ -272,10 +365,17 @@ def _spec_from_args(args: argparse.Namespace, *, mode: str | None = None) -> Stu
     edit_plan_path = getattr(args, "edit_plan_path", "")
     if edit_plan_path:
         payload["edit_plan_path"] = str(edit_plan_path)
-    planner_mode = getattr(args, "planner_mode", None)
-    if planner_mode:
-        payload["planner_mode"] = planner_mode
-    return StudioRunSpec.model_validate(payload)
+    payload["planner_mode"] = _resolve_planner_mode(
+        getattr(args, "planner_mode", None),
+        edit_plan_path=str(edit_plan_path or ""),
+    )
+    spec = StudioRunSpec.model_validate(payload)
+    object.__setattr__(
+        spec,
+        "ingest_external_to_vault",
+        bool(getattr(args, "ingest_external_to_vault", False)),
+    )
+    return spec
 
 
 def build_parser() -> argparse.ArgumentParser:

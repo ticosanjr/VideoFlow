@@ -152,6 +152,74 @@ def _paths_from_source(source: Mapping[str, object], work: Path) -> dict[str, st
     }
 
 
+def _plan_report_details(
+    plan_payload: Mapping[str, object],
+    work: Path,
+) -> tuple[list[str], str, str]:
+    raw_blocking = plan_payload.get("blocking_reasons")
+    blocking_reasons = (
+        [str(item) for item in raw_blocking if str(item)]
+        if isinstance(raw_blocking, list)
+        else []
+    )
+    raw_plan_path = plan_payload.get("plan_path")
+    if isinstance(raw_plan_path, str) and raw_plan_path:
+        plan_path = raw_plan_path
+    else:
+        plan_candidate = work / "cut_plan.json"
+        plan_path = (
+            str(plan_candidate.resolve()) if plan_candidate.is_file() else ""
+        )
+    verify_report_path = ""
+    summary = plan_payload.get("verify_summary")
+    if isinstance(summary, Mapping):
+        raw_verify_path = summary.get("verify_report_path")
+        if isinstance(raw_verify_path, str) and raw_verify_path:
+            verify_report_path = raw_verify_path
+    if not verify_report_path:
+        raw_verify_path = plan_payload.get("verify_report_path")
+        if isinstance(raw_verify_path, str) and raw_verify_path:
+            verify_report_path = raw_verify_path
+    if not verify_report_path:
+        verify_candidate = work / "verify_report.json"
+        if verify_candidate.is_file():
+            verify_report_path = str(verify_candidate.resolve())
+    return blocking_reasons, plan_path, verify_report_path
+
+
+def _review_summary(
+    plan_payload: Mapping[str, object],
+    work: Path,
+) -> dict[str, object]:
+    (
+        blocking_reasons,
+        plan_path,
+        verify_report_path,
+    ) = _plan_report_details(plan_payload, work)
+    artifacts: dict[str, str] = {
+        "cut_plan_path": plan_path,
+        "verify_report_path": verify_report_path,
+        "verify_script_path": str(
+            (work / "verify_script.md").resolve()
+        ),
+    }
+    checklist = work / "review_checklist.md"
+    raw_checklist = plan_payload.get("review_checklist_path")
+    report_paths = plan_payload.get("report_paths")
+    if not isinstance(raw_checklist, str) and isinstance(report_paths, Mapping):
+        nested = report_paths.get("review_checklist_path")
+        if isinstance(nested, str):
+            raw_checklist = nested
+    if isinstance(raw_checklist, str) and raw_checklist:
+        artifacts["review_checklist_path"] = raw_checklist
+    else:
+        artifacts["review_checklist_path"] = str(checklist.resolve())
+    return {
+        "blocking_reasons": blocking_reasons,
+        "artifacts": artifacts,
+    }
+
+
 def _review_bridge(work: Path, output_arg: str) -> dict[str, object]:
     output = Path(output_arg).expanduser().resolve() if output_arg.strip() else work / "exports"
     try:
@@ -375,6 +443,7 @@ def _run_protocol(request: DecupRequest) -> DecupResult:
         verify=True,
         full_verify=False,
         force=False,
+        update_mode="auto",
     )
     work = Path(
         str(payload.get("work_dir") or request.work_dir or ".")
@@ -386,6 +455,10 @@ def _run_protocol(request: DecupRequest) -> DecupResult:
         raw_export if isinstance(raw_export, dict) else {}
     )
     raw_status = str(payload.get("status") or "")
+    blocking_reasons, plan_path, verify_report_path = _plan_report_details(
+        plan_payload,
+        work,
+    )
     if raw_status == "needs_review":
         paths = _paths_from_source(_review_bridge(work, request.output_dir), work)
         if not paths["job_state_path"]:
@@ -405,8 +478,15 @@ def _run_protocol(request: DecupRequest) -> DecupResult:
             **paths,
             metrics=metrics,
             error_code="",
+            blocking_reasons=blocking_reasons,
+            plan_path=plan_path,
+            verify_report_path=verify_report_path,
+            review_summary=_review_summary(plan_payload, work),
         )
-    if payload.get("ok") is True and raw_status == "ok":
+    if payload.get("ok") is True and raw_status in {
+        "ok",
+        "ok_with_advisories",
+    }:
         paths = _paths_from_source(export_payload, work)
         if paths["job_state_path"]:
             _annotate_job_state(paths["job_state_path"], work, request)
@@ -424,6 +504,10 @@ def _run_protocol(request: DecupRequest) -> DecupResult:
             **paths,
             metrics=metrics,
             error_code="",
+            blocking_reasons=blocking_reasons,
+            plan_path=plan_path,
+            verify_report_path=verify_report_path,
+            review_summary=_review_summary(plan_payload, work),
         )
     paths = _paths_from_source(export_payload, work)
     if paths["job_state_path"]:
@@ -452,6 +536,10 @@ def _run_protocol(request: DecupRequest) -> DecupResult:
         **paths,
         metrics=metrics,
         error_code=error_code,
+        blocking_reasons=blocking_reasons,
+        plan_path=plan_path,
+        verify_report_path=verify_report_path,
+        review_summary=_review_summary(plan_payload, work),
     )
 
 

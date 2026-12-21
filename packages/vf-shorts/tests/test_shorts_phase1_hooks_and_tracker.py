@@ -531,9 +531,23 @@ def test_motion_centroid_displaced_speaker_when_haar_empty(
         lambda _path: _EmptyCascade(),
     )
 
-    points, method = track_speaker(video, 0.0, 3.0)
+    points, method, segment_tracking = track_speaker_from_segments_detailed(
+        video,
+        [
+            {
+                "source_start_sec": 0.0,
+                "source_end_sec": 3.0,
+                "edited_start_sec": 0.0,
+                "duration_sec": 3.0,
+            }
+        ],
+    )
 
     assert method == "motion_centroid"
+    assert segment_tracking[0]["tracking_method"] == "motion_centroid"
+    assert segment_tracking[0]["tracking_mode"] == "saliency"
+    assert segment_tracking[0]["reason"] == "saliency_fallback"
+    assert segment_tracking[0]["fallback_used"] is False
     assert points
     median_cx = statistics.median(point.cx for point in points)
     assert median_cx == pytest.approx(0.65, abs=0.06)
@@ -589,6 +603,23 @@ def test_static_video_without_face_is_centered_fallback(
 
     assert points == []
     assert method == "centered_fallback"
+    detail_points, detail_method, tracking = (
+        track_speaker_from_segments_detailed(
+            video,
+            [
+                {
+                    "source_start_sec": 0.0,
+                    "source_end_sec": 2.0,
+                    "edited_start_sec": 0.0,
+                    "duration_sec": 2.0,
+                }
+            ],
+        )
+    )
+    assert detail_points == []
+    assert detail_method == "centered_fallback"
+    assert tracking[0]["tracking_mode"] == "center"
+    assert tracking[0]["fallback_used"] is True
 
 
 class _CornerOnlyCascade:

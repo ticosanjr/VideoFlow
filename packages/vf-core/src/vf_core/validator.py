@@ -911,6 +911,484 @@ def _editorial_checks(
     }
 
 
+_MUSIC_COVERAGE_MIN_RATIO = 0.85
+_TRANSCRIPT_MIN_TOLERANCE_SEC = 1.5
+_TRANSCRIPT_TOLERANCE_RATIO = 0.02
+_DIALOGUE_DURATION_TOLERANCE_SEC = 2.0
+
+
+def _kdenlive_duration_seconds(
+    kdenlive_report: dict[str, Any] | None,
+    job: dict[str, Any],
+    job_path: Path,
+    bases: list[Path],
+) -> float | None:
+    if not isinstance(kdenlive_report, dict):
+        return None
+    direct = _float_or_none(
+        kdenlive_report.get("kdenlive_duration_sec")
+        if "kdenlive_duration_sec" in kdenlive_report
+        else kdenlive_report.get("duration_sec")
+    )
+    if direct is not None and direct >= 0:
+        return direct
+    frames_raw = kdenlive_report.get("total_frames")
+    if isinstance(frames_raw, bool) or not isinstance(frames_raw, (int, float)):
+        return None
+    total_frames = float(frames_raw)
+    if not math.isfinite(total_frames) or total_frames <= 0:
+        return None
+    fps_num: float | None = None
+    fps_den: float | None = None
+
+    def _fps_from_mapping(payload: Any) -> tuple[float | None, float | None]:
+        if not isinstance(payload, dict):
+            return None, None
+        raw_num = payload.get("fps_num")
+        raw_den = payload.get("fps_den")
+        if isinstance(raw_num, bool) or isinstance(raw_den, bool):
+            return None, None
+        try:
+            num = float(raw_num)
+            den = float(raw_den or 1)
+        except (TypeError, ValueError):
+            return None, None
+        if not math.isfinite(num) or not math.isfinite(den):
+            return None, None
+        if num <= 0 or den <= 0:
+            return None, None
+        return num, den
+
+    report_fps = _fps_from_mapping(kdenlive_report)
+    if report_fps[0] is not None:
+        fps_num, fps_den = report_fps
+    if fps_num is None:
+        report_profile = kdenlive_report.get("profile")
+        profile_fps = _fps_from_mapping(report_profile)
+        if profile_fps[0] is not None:
+            fps_num, fps_den = profile_fps
+    if fps_num is None:
+        raw_base = str(job.get("base_timeline_path") or "")
+        if raw_base:
+            base_path = _resolve(raw_base, bases)
+            if base_path.is_file():
+                try:
+                    base_payload = _load_json_object(base_path)
+                except (OSError, ValueError, json.JSONDecodeError):
+                    base_payload = {}
+                base_fps = _fps_from_mapping(base_payload.get("profile"))
+                if base_fps[0] is not None:
+                    fps_num, fps_den = base_fps
+    if fps_num is None:
+        raw_transcript = str(job.get("edited_transcript_path") or "")
+        if raw_transcript:
+            transcript_path = _resolve(raw_transcript, bases)
+            if transcript_path.is_file():
+                try:
+                    transcript_payload = _load_json_object(transcript_path)
+                except (OSError, ValueError, json.JSONDecodeError):
+                    transcript_payload = {}
+                transcript_fps = _fps_from_mapping(transcript_payload)
+                if transcript_fps[0] is not None:
+                    fps_num, fps_den = transcript_fps
+    if fps_num is None or fps_den is None:
+        fps_num, fps_den = 30.0, 1.0
+    return total_frames * fps_den / fps_num
+
+
+def _timeline_transcript_duration(
+    job: dict[str, Any],
+    bases: list[Path],
+) -> float | None:
+    raw = str(job.get("edited_transcript_path") or "").strip()
+    if not raw:
+        return None
+    transcript_path = _resolve(raw, bases)
+    if not transcript_path.is_file():
+        return None
+    try:
+        payload = _load_json_object(transcript_path)
+    except (OSError, ValueError, json.JSONDecodeError):
+        return None
+    return _float_or_none(payload.get("edited_duration_sec"))
+
+
+def _dialogue_a1_duration_seconds(
+    manifests: list[tuple[str, Path, dict[str, Any]]],
+    bases: list[Path],
+) -> float | None:
+    for stage, manifest_path, payload in manifests:
+        if stage != "audio" or not isinstance(payload, dict):
+            continue
+        candidates: list[str] = []
+        meta = payload.get("meta")
+        if isinstance(meta, dict):
+            for key in (
+                "dialogue_wav_path",
+                "dialogue_a1_norm_path",
+                "dialogue_a1_norm_wav_path",
+            ):
+                raw_value = meta.get(key)
+                if isinstance(raw_value, str) and raw_value.strip():
+                    candidates.append(raw_value.strip())
+        assets = payload.get("assets")
+        if isinstance(assets, list):
+            for asset in assets:
+                if not isinstance(asset, dict):
+                    continue
+                raw_path = asset.get("path")
+                if not isinstance(raw_path, str) or not raw_path.strip():
+                    continue
+                if Path(raw_path).name.casefold() == "dialogue_a1_norm.wav":
+                    candidates.append(raw_path.strip())
+        for raw in candidates:
+            candidate = _resolve(raw, [manifest_path.parent, *bases])
+            if not candidate.is_file():
+                continue
+            try:
+                duration = _float_or_none(probe_media(candidate).duration_sec)
+            except Exception:  # noqa: BLE001 - unreadable wav is a clean skip
+                duration = None
+            if duration is not None and duration > 0:
+                return duration
+    return None
+
+
+def _music_coverage_ratio(
+    manifests: list[tuple[str, Path, dict[str, Any]]],
+    kdenlive_duration_sec: float | None,
+) -> float | None:
+    if kdenlive_duration_sec is None or kdenlive_duration_sec <= 0:
+        return None
+    intervals: list[tuple[float, float]] = []
+    for stage, _manifest_path, payload in manifests:
+        if stage != "audio" or not isinstance(payload, dict):
+            continue
+        assets = payload.get("assets")
+        if not isinstance(assets, list):
+            continue
+        for asset in assets:
+            if not isinstance(asset, dict):
+                continue
+            if str(asset.get("kind") or "") != "music":
+                continue
+            if asset.get("approved") is False:
+                continue
+            try:
+                start = float(asset.get("start_sec") or 0.0)
+                end = float(asset.get("end_sec") or 0.0)
+            except (TypeError, ValueError):
+                continue
+            if not math.isfinite(start) or not math.isfinite(end):
+                continue
+            start = max(0.0, start)
+            end = min(kdenlive_duration_sec, end)
+            if end > start:
+                intervals.append((start, end))
+    if not intervals:
+        return None
+    intervals.sort()
+    merged: list[tuple[float, float]] = []
+    for start, end in intervals:
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    covered = sum(end - start for start, end in merged)
+    return max(0.0, min(1.0, covered / kdenlive_duration_sec))
+
+
+def _path_identity(raw: str, bases: list[Path]) -> str:
+    cleaned = str(raw or "").strip()
+    if not cleaned:
+        return ""
+    if cleaned.startswith("file://"):
+        local = _resource_local_path(cleaned, bases[0] if bases else Path("."))
+        if local is None:
+            return ""
+    elif cleaned.startswith(("/", "\\")):
+        local = Path(cleaned).expanduser()
+    else:
+        relative = Path(cleaned).expanduser()
+        if relative.is_absolute():
+            local = relative
+        else:
+            candidates = [
+                Path(base) / relative
+                for base in bases
+                if str(base).strip()
+            ]
+            local = next(
+                (candidate for candidate in candidates if candidate.is_file()),
+                candidates[0] if candidates else relative,
+            )
+    try:
+        resolved = local.resolve()
+    except OSError:
+        resolved = local
+    return os.path.normcase(str(resolved))
+
+
+def _playlist_entry_at_zero(playlist: ET.Element) -> ET.Element | None:
+    for child in list(playlist):
+        if child.tag == "property":
+            continue
+        if child.tag == "blank":
+            length = str(child.get("length") or "").strip()
+            if length and length not in {
+                "00:00:00.000",
+                "00:00:00.00",
+                "00:00:00",
+                "0",
+            }:
+                return None
+            continue
+        if child.tag == "entry":
+            return child
+    return None
+
+
+def _unplanned_v2_overlay_at_zero(
+    *,
+    root: ET.Element | None,
+    job: dict[str, Any],
+    manifests: list[tuple[str, Path, dict[str, Any]]],
+    bases: list[Path],
+) -> bool:
+    allowed_paths: set[str] = set()
+    for stage, manifest_path, payload in manifests:
+        if stage != "broll" or not isinstance(payload, dict):
+            continue
+        assets = payload.get("assets")
+        if not isinstance(assets, list):
+            continue
+        for asset in assets:
+            if not isinstance(asset, dict):
+                continue
+            raw_path = asset.get("path")
+            if isinstance(raw_path, str) and raw_path.strip():
+                identity = _path_identity(
+                    raw_path,
+                    [manifest_path.parent, *bases],
+                )
+                if identity:
+                    allowed_paths.add(identity)
+    raw_inputs = job.get("inputs")
+    if isinstance(raw_inputs, list):
+        for item in raw_inputs:
+            if not isinstance(item, dict):
+                continue
+            if str(item.get("role") or "") != "screen":
+                continue
+            raw_path = item.get("path")
+            if isinstance(raw_path, str) and raw_path.strip():
+                identity = _path_identity(raw_path, bases)
+                if identity:
+                    allowed_paths.add(identity)
+
+    def _allowed(raw: str, extra_bases: list[Path]) -> bool:
+        if not raw.strip():
+            return True
+        identity = _path_identity(raw, [*extra_bases, *bases])
+        return identity in allowed_paths
+
+    if root is not None:
+        resources = _producer_resources(root)
+        playlists = {
+            str(playlist.get("id") or ""): playlist
+            for playlist in root.findall("playlist")
+        }
+        video_track_tracks: list[list[ET.Element]] = []
+        for tractor in root.findall("tractor"):
+            track_elements = tractor.findall("track")
+            if not track_elements:
+                continue
+            if _property_text(tractor, "kdenlive:audio_track") == "1":
+                continue
+            if _property_text(tractor, "kdenlive:projectTractor") == "1":
+                continue
+            if not any(track.get("hide") for track in track_elements):
+                continue
+            video_track_tracks.append(track_elements)
+        for track_elements in video_track_tracks[1:]:
+            for track_element in track_elements:
+                playlist = playlists.get(track_element.get("producer") or "")
+                if playlist is None:
+                    continue
+                entry = _playlist_entry_at_zero(playlist)
+                if entry is None:
+                    continue
+                producer_id = entry.get("producer") or ""
+                resource = resources.get(producer_id) or ""
+                if not resource.strip():
+                    continue
+                if not _allowed(resource, []):
+                    return True
+
+    raw_base = str(job.get("base_timeline_path") or "")
+    if raw_base:
+        base_path = _resolve(raw_base, bases)
+        if base_path.is_file():
+            try:
+                base_payload = _load_json_object(base_path)
+            except (OSError, ValueError, json.JSONDecodeError):
+                base_payload = {}
+            base_assets = base_payload.get("assets")
+            asset_paths: dict[str, str] = {}
+            if isinstance(base_assets, list):
+                for asset in base_assets:
+                    if not isinstance(asset, dict):
+                        continue
+                    asset_id = str(asset.get("asset_id") or "")
+                    raw_path = str(asset.get("path") or "")
+                    if asset_id and raw_path:
+                        asset_paths[asset_id] = raw_path
+            tracks = base_payload.get("tracks")
+            if isinstance(tracks, list):
+                for track in tracks:
+                    if not isinstance(track, dict):
+                        continue
+                    if str(track.get("kind") or "") != "video":
+                        continue
+                    if str(track.get("name") or "") == "V1":
+                        continue
+                    clips = track.get("clips")
+                    if not isinstance(clips, list):
+                        continue
+                    for clip in clips:
+                        if not isinstance(clip, dict):
+                            continue
+                        try:
+                            timeline_in = int(
+                                clip.get("timeline_in_frame") or 0
+                            )
+                        except (TypeError, ValueError):
+                            continue
+                        if timeline_in != 0:
+                            continue
+                        raw_path = asset_paths.get(
+                            str(clip.get("asset_id") or ""),
+                            "",
+                        )
+                        if not raw_path:
+                            continue
+                        if not _allowed(raw_path, [base_path.parent]):
+                            return True
+    return False
+
+
+def _check_timeline_sync(
+    kdenlive_report: dict[str, Any] | None,
+    job: dict[str, Any],
+    job_path: Path,
+    manifests: list[tuple[str, Path, dict[str, Any]]],
+    *,
+    root: ET.Element | None = None,
+    kdenlive_path: Path | None = None,
+    bases: list[Path] | None = None,
+) -> dict[str, Any]:
+    """Deterministic sync gates for V1/A1, dialogue WAV and music beds."""
+    job_path = Path(job_path)
+    project_root = resolve_project_root(job_path)
+    resolved_bases = (
+        list(bases)
+        if bases is not None
+        else [
+            project_root,
+            job_path.parent,
+            *([kdenlive_path.parent] if kdenlive_path is not None else []),
+        ]
+    )
+    if kdenlive_path is not None and kdenlive_path.parent not in resolved_bases:
+        resolved_bases.append(kdenlive_path.parent)
+    job_dict = job if isinstance(job, dict) else {}
+    sync_errors: list[str] = []
+    sync_warnings: list[str] = []
+
+    kdenlive_duration_sec = _kdenlive_duration_seconds(
+        kdenlive_report,
+        job_dict,
+        job_path,
+        resolved_bases,
+    )
+    transcript_duration_sec = _timeline_transcript_duration(
+        job_dict,
+        resolved_bases,
+    )
+    timeline_transcript_sync_ok = True
+    if (
+        kdenlive_duration_sec is not None
+        and transcript_duration_sec is not None
+        and transcript_duration_sec > 0
+    ):
+        tolerance = max(
+            _TRANSCRIPT_MIN_TOLERANCE_SEC,
+            _TRANSCRIPT_TOLERANCE_RATIO * transcript_duration_sec,
+        )
+        if abs(kdenlive_duration_sec - transcript_duration_sec) > tolerance:
+            timeline_transcript_sync_ok = False
+            sync_errors.append("v1_transcript_duration_mismatch")
+
+    dialogue_duration_sec = _dialogue_a1_duration_seconds(
+        manifests,
+        resolved_bases,
+    )
+    dialogue_duration_sync_ok = True
+    if (
+        kdenlive_duration_sec is not None
+        and dialogue_duration_sec is not None
+        and abs(kdenlive_duration_sec - dialogue_duration_sec)
+        > _DIALOGUE_DURATION_TOLERANCE_SEC
+    ):
+        dialogue_duration_sync_ok = False
+        sync_errors.append("dialogue_duration_mismatch")
+
+    music_coverage_ratio = _music_coverage_ratio(
+        manifests,
+        kdenlive_duration_sec,
+    )
+    music_coverage_ok = True
+    if music_coverage_ratio is not None and (
+        music_coverage_ratio < _MUSIC_COVERAGE_MIN_RATIO
+    ):
+        music_coverage_ok = False
+        sync_warnings.append(
+            "music_coverage_incomplete:"
+            f"{music_coverage_ratio * 100:.1f}%"
+        )
+
+    unplanned_v2_at_zero = _unplanned_v2_overlay_at_zero(
+        root=root,
+        job=job_dict,
+        manifests=manifests,
+        bases=resolved_bases,
+    )
+    if unplanned_v2_at_zero:
+        sync_warnings.append("unplanned_v2_overlay_at_zero")
+
+    return {
+        "kdenlive_duration_sec": (
+            round(kdenlive_duration_sec, 6)
+            if kdenlive_duration_sec is not None
+            else None
+        ),
+        "transcript_duration_sec": transcript_duration_sec,
+        "dialogue_duration_sec": (
+            round(dialogue_duration_sec, 6)
+            if dialogue_duration_sec is not None
+            else None
+        ),
+        "music_coverage_ratio": music_coverage_ratio,
+        "timeline_transcript_sync_ok": timeline_transcript_sync_ok,
+        "dialogue_duration_sync_ok": dialogue_duration_sync_ok,
+        "music_coverage_ok": music_coverage_ok,
+        "unplanned_v2_overlay_at_zero": unplanned_v2_at_zero,
+        "unplanned_v2_at_zero": unplanned_v2_at_zero,
+        "sync_errors": sync_errors,
+        "sync_warnings": sync_warnings,
+    }
+
+
 def validate_final_project(
     kdenlive_path: Path,
     job_state_path: Path,
@@ -1141,6 +1619,17 @@ def validate_final_project(
         kdenlive.parent,
         out_dir,
     ]
+    timeline_sync = _check_timeline_sync(
+        kdenlive_report,
+        job,
+        job_path,
+        manifests,
+        root=root,
+        kdenlive_path=kdenlive,
+        bases=_editorial_bases,
+    )
+    errors.extend(timeline_sync["sync_errors"])
+    warnings.extend(timeline_sync["sync_warnings"])
     editorial_checks = _editorial_checks(
         manifests,
         _editorial_bases,
@@ -1184,6 +1673,7 @@ def validate_final_project(
         and not editorial_checks["short_double_crop_detected"]
         and not editorial_checks["short_letterbox_crop_detected"]
         and not _dark_blocked
+        and not timeline_sync["sync_errors"]
         and not (strict_editorial and editorial_checks["motion_missing_alpha"])
     )
 
@@ -1219,6 +1709,7 @@ def validate_final_project(
         "attributions": attributions,
         "incomplete_attributions": incomplete,
         "attributions_complete": not incomplete,
+        "timeline_sync": timeline_sync,
         "editorial_checks": editorial_checks,
         "errors": errors,
         "warnings": warnings,
@@ -1265,6 +1756,7 @@ def build_validation_summary(result: dict[str, Any]) -> dict[str, Any]:
         "attributions_complete": result.get("attributions_complete"),
         "incomplete_attributions": result.get("incomplete_attributions"),
         "audio_loudness": audio_loudness,
+        "timeline_sync": result.get("timeline_sync"),
         "editorial_checks": editorial,
         "motion_alpha_ok": checks.get("motion_alpha_ok"),
         "v3_v4_graphic_overlaps": checks.get("v3_v4_graphic_overlaps"),

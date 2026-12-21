@@ -18,6 +18,23 @@ _FENCE_RE = re.compile(
     r"^```(?:json)?[ \t]*\r?\n?(.*?)\r?\n?```$",
     re.DOTALL | re.IGNORECASE,
 )
+_REDACTED = "[REDACTED]"
+_BEARER_RE = re.compile(r"(?i)(bearer\s+)[A-Za-z0-9._~+/=-]+")
+_API_KEY_ASSIGN_RE = re.compile(
+    r"(?i)((?:api[_-]?key|authorization)\s*[=:]\s*)[^\s,;\"'}]+"
+)
+_KEY_TOKEN_RE = re.compile(r"\bsk-[A-Za-z0-9_\-]{8,}\b")
+
+
+def _redact_secrets(text: object, secret: str = "") -> str:
+    """Mask API keys, bearer tokens and authorization values in text."""
+    redacted = str(text or "")
+    secret_value = str(secret or "").strip()
+    if secret_value:
+        redacted = redacted.replace(secret_value, _REDACTED)
+    redacted = _BEARER_RE.sub(r"\1" + _REDACTED, redacted)
+    redacted = _API_KEY_ASSIGN_RE.sub(r"\1" + _REDACTED, redacted)
+    return _KEY_TOKEN_RE.sub(_REDACTED, redacted)
 
 
 class LlmClientError(RuntimeError):
@@ -128,6 +145,9 @@ class LlmClient:
         load_workspace_env()
         return cls(**kwargs)
 
+    def _redact(self, text: object) -> str:
+        return _redact_secrets(text, self.api_key)
+
     def _headers(self) -> dict[str, str]:
         headers = {"Content-Type": "application/json"}
         if self.api_key:
@@ -174,8 +194,7 @@ class LlmClient:
             return int(response.get("status_code", 200))
         return int(getattr(response, "status_code", 200))
 
-    @staticmethod
-    def _response_payload(response: Any) -> dict[str, Any]:
+    def _response_payload(self, response: Any) -> dict[str, Any]:
         if isinstance(response, Mapping):
             return dict(response)
         payload = getattr(response, "payload", None)
@@ -187,12 +206,15 @@ class LlmClient:
                 parsed = json_method()
             except (ValueError, json.JSONDecodeError) as exc:
                 raise LlmClientError(
-                    "invalid_llm_response",
-                    f"resposta HTTP sem JSON: {exc}",
+                    "llm_request_failed",
+                    self._redact(f"resposta HTTP sem JSON: {exc}"),
                 ) from exc
             if isinstance(parsed, Mapping):
                 return dict(parsed)
-        raise LlmClientError("invalid_llm_response", "resposta HTTP inválida")
+        raise LlmClientError(
+            "llm_request_failed",
+            "resposta HTTP inválida",
+        )
 
     @staticmethod
     def _response_text(response: Any) -> str:
@@ -201,8 +223,7 @@ class LlmClient:
             return text
         return str(text or "")
 
-    @staticmethod
-    def _content_from_payload(payload: Mapping[str, Any]) -> str:
+    def _content_from_payload(self, payload: Mapping[str, Any]) -> str:
         choices = payload.get("choices")
         if isinstance(choices, list) and choices:
             first = choices[0]
@@ -228,8 +249,8 @@ class LlmClient:
         if isinstance(content, str):
             return content
         raise LlmClientError(
-            "invalid_llm_response",
-            "resposta sem choices[0].message.content",
+            "llm_request_failed",
+            self._redact("resposta sem choices[0].message.content"),
         )
 
     def complete(
@@ -269,7 +290,7 @@ class LlmClient:
             except httpx.HTTPError as exc:
                 raise LlmClientError(
                     "llm_request_failed",
-                    str(exc),
+                    self._redact(str(exc)),
                 ) from exc
             status = self._status_code(response)
             last_status = status
@@ -279,16 +300,18 @@ class LlmClient:
                 time.sleep(self.retry_delay_sec * (attempt + 1))
                 continue
             if status >= 400:
-                raise LlmClientError(
-                    f"llm_http_{status}",
-                    last_text[-500:],
-                )
+                detail = self._redact(last_text[-500:]).strip()
+                message = f"HTTP {status}"
+                if detail:
+                    message = f"{message}: {detail}"
+                raise LlmClientError("llm_request_failed", message)
             parsed = self._response_payload(response)
             return self._content_from_payload(parsed)
-        raise LlmClientError(
-            f"llm_http_{last_status}",
-            last_text[-500:],
-        )
+        detail = self._redact(last_text[-500:]).strip()
+        message = f"HTTP {last_status}"
+        if detail:
+            message = f"{message}: {detail}"
+        raise LlmClientError("llm_request_failed", message)
 
     def generate(
         self,

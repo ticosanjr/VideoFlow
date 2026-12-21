@@ -75,6 +75,7 @@ class ShortCreateResult(BaseModel):
     face_points: int = Field(default=0, ge=0)
     subtitle_ass_path: str = ""
     tracking_method: str = ""
+    tracking_mode: str = ""
     speaker_cx_median: float = Field(default=0.5, ge=0.0, le=1.0)
     qa_sheet_path: str = ""
     upload_md_path: str = ""

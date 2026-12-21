@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import sys
 import warnings
+import wave
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -17,6 +18,7 @@ import vf_core
 from vf_core.contracts import (
     AssetEntry,
     JobState,
+    MediaInputSpec,
     ReviewItem,
     StageManifest,
     write_json_atomic,
@@ -2150,6 +2152,284 @@ def test_qa_sheet_min_frames_complements_directed_samples(
 
     assert result["ok"] is True, result
     assert result["frame_count"] >= 6
+
+
+def _write_sync_wav(path: Path, seconds: float) -> Path:
+    frames = max(1, int(round(seconds * 16000)))
+    with wave.open(str(path), "wb") as handle:
+        handle.setnchannels(1)
+        handle.setsampwidth(2)
+        handle.setframerate(16000)
+        handle.writeframes(b"\x01\x00" * frames)
+    return path
+
+
+def _sync_project(
+    project_dir: Path,
+    *,
+    video_seconds: float,
+    transcript_seconds: float | None = None,
+    music_seconds: float | None = None,
+    dialogue_seconds: float | None = None,
+    v2_overlay: Path | None = None,
+    screen_input: Path | None = None,
+) -> tuple[Path, Path, BaseTimeline]:
+    project_dir.mkdir(parents=True, exist_ok=True)
+    prof = _profile()
+    source = project_dir / "source.mp4"
+    source.write_bytes(b"source video")
+    frames = max(1, int(round(video_seconds * prof.fps_num / prof.fps_den)))
+    source_asset = KdenliveAsset(
+        asset_id="source",
+        path=str(source),
+        kind="video",
+        duration_frames=frames,
+        width=1280,
+        height=720,
+        fps_num=30,
+        fps_den=1,
+    )
+    clip = KdenliveClipItem(
+        asset_id="source",
+        timeline_in_frame=0,
+        source_in_frame=0,
+        duration_frames=frames,
+        av_group_key="cut-1",
+    )
+    tracks = [
+        KdenliveTrackSpec(name="A1", kind="audio", clips=[clip]),
+        KdenliveTrackSpec(name="V1", kind="video", clips=[clip]),
+    ]
+    assets = [source_asset]
+    if v2_overlay is not None:
+        overlay_asset = KdenliveAsset(
+            asset_id="v2_overlay",
+            path=str(v2_overlay.resolve()),
+            kind="video",
+            duration_frames=max(1, min(frames, 30)),
+            width=1280,
+            height=720,
+            fps_num=30,
+            fps_den=1,
+        )
+        overlay_clip = KdenliveClipItem(
+            asset_id="v2_overlay",
+            timeline_in_frame=0,
+            source_in_frame=0,
+            duration_frames=overlay_asset.duration_frames,
+        )
+        assets.append(overlay_asset)
+        tracks.append(
+            KdenliveTrackSpec(name="V2", kind="video", clips=[overlay_clip])
+        )
+    base = BaseTimeline(
+        source_video=str(source),
+        edited_duration_sec=video_seconds,
+        profile=prof,
+        assets=assets,
+        tracks=tracks,
+    )
+    base_path = project_dir / "base_timeline.json"
+    write_json_atomic(base_path, base)
+
+    manifests_dir = project_dir / "manifests"
+    manifests_dir.mkdir(exist_ok=True)
+    manifests: dict[str, str] = {}
+    transcript_path: Path | None = None
+    if transcript_seconds is not None:
+        transcript_path = project_dir / "edited_transcript.json"
+        write_json_atomic(
+            transcript_path,
+            {"edited_duration_sec": transcript_seconds},
+        )
+    audio_assets: list[AssetEntry] = []
+    audio_meta: dict[str, object] = {}
+    if music_seconds is not None:
+        music_file = project_dir / "music.wav"
+        music_file.write_bytes(b"music wav")
+        audio_assets.append(
+            AssetEntry(
+                asset_id="music",
+                stage="audio",
+                kind="music",
+                path=str(music_file),
+                start_sec=0.0,
+                end_sec=music_seconds,
+                duration_sec=music_seconds,
+            )
+        )
+    if dialogue_seconds is not None:
+        dialogue_file = _write_sync_wav(
+            project_dir / "dialogue_a1_norm.wav",
+            dialogue_seconds,
+        )
+        audio_meta["dialogue_wav_path"] = str(dialogue_file)
+    if audio_assets or audio_meta:
+        audio_manifest = StageManifest(
+            stage="audio",
+            base_video=str(source),
+            assets=audio_assets,
+            created_at_utc="2026-12-20T00:00:00Z",
+            meta=audio_meta,
+        )
+        audio_path = manifests_dir / "audio.json"
+        write_json_atomic(audio_path, audio_manifest)
+        manifests["audio"] = str(audio_path)
+    inputs = (
+        [MediaInputSpec(path=str(screen_input), role="screen", label="screen")]
+        if screen_input is not None
+        else []
+    )
+    job = JobState(
+        job_id="timeline-sync-job",
+        project_dir=str(project_dir),
+        source_video=str(source),
+        base_video=str(source),
+        base_timeline_path=str(base_path),
+        edited_transcript_path=(
+            str(transcript_path) if transcript_path is not None else ""
+        ),
+        completed_stages=["cut"],
+        manifests=manifests,
+        inputs=inputs,
+    )
+    job_path = project_dir / "job_state.json"
+    write_json_atomic(job_path, job)
+    out_dir = project_dir / "out"
+    out_dir.mkdir(exist_ok=True)
+    kdenlive = canonical_final_kdenlive_path(out_dir, "video")
+    compile_envelope_kdenlive(job_path, kdenlive)
+    return kdenlive, job_path, base
+
+
+def test_validator_timeline_sync_detects_v1_transcript_mismatch(
+    tmp_path: Path,
+) -> None:
+    kdenlive, job_path, _base = _sync_project(
+        tmp_path,
+        video_seconds=1064.65,
+        transcript_seconds=575.2,
+    )
+    result = validate_final_project(kdenlive, job_path, write_reports=False)
+    assert result["ok"] is False
+    assert "v1_transcript_duration_mismatch" in result["errors"]
+    sync = result["timeline_sync"]
+    assert sync["kdenlive_duration_sec"] == pytest.approx(1064.65, abs=0.05)
+    assert sync["transcript_duration_sec"] == pytest.approx(575.2)
+    assert sync["timeline_transcript_sync_ok"] is False
+    assert sync["sync_errors"] == ["v1_transcript_duration_mismatch"]
+    from vf_core.validator import build_validation_summary
+
+    summary = build_validation_summary(result)
+    assert summary["timeline_sync"]["transcript_duration_sec"] == pytest.approx(
+        575.2
+    )
+    assert summary["timeline_sync"]["timeline_transcript_sync_ok"] is False
+
+
+def test_validator_timeline_sync_without_transcript_has_no_false_positive(
+    tmp_path: Path,
+) -> None:
+    kdenlive, job_path, _base = _sync_project(
+        tmp_path,
+        video_seconds=60.0,
+    )
+    result = validate_final_project(kdenlive, job_path, write_reports=False)
+    assert result["ok"] is True, result["errors"]
+    sync = result["timeline_sync"]
+    assert sync["transcript_duration_sec"] is None
+    assert sync["timeline_transcript_sync_ok"] is True
+    assert "v1_transcript_duration_mismatch" not in result["errors"]
+
+
+def test_validator_timeline_sync_music_966_percent_passes_without_warning(
+    tmp_path: Path,
+) -> None:
+    kdenlive, job_path, _base = _sync_project(
+        tmp_path,
+        video_seconds=60.0,
+        music_seconds=58.0,
+    )
+    result = validate_final_project(kdenlive, job_path, write_reports=False)
+    assert result["ok"] is True, result["errors"]
+    sync = result["timeline_sync"]
+    assert sync["music_coverage_ratio"] == pytest.approx(58.0 / 60.0)
+    assert sync["music_coverage_ok"] is True
+    assert sync["kdenlive_duration_sec"] == pytest.approx(60.0)
+    assert not any(
+        warning.startswith("music_coverage_incomplete:")
+        for warning in result["warnings"]
+    )
+
+
+def test_validator_timeline_sync_music_54_percent_warns(
+    tmp_path: Path,
+) -> None:
+    kdenlive, job_path, _base = _sync_project(
+        tmp_path,
+        video_seconds=1064.0,
+        music_seconds=575.0,
+    )
+    result = validate_final_project(kdenlive, job_path, write_reports=False)
+    assert result["ok"] is True, result["errors"]
+    sync = result["timeline_sync"]
+    assert sync["music_coverage_ratio"] == pytest.approx(575.0 / 1064.0)
+    assert sync["music_coverage_ok"] is False
+    assert "music_coverage_incomplete:54.0%" in result["warnings"]
+    assert "music_coverage_incomplete:54.0%" in sync["sync_warnings"]
+
+
+def test_validator_timeline_sync_detects_dialogue_duration_mismatch(
+    tmp_path: Path,
+) -> None:
+    kdenlive, job_path, _base = _sync_project(
+        tmp_path,
+        video_seconds=60.0,
+        dialogue_seconds=30.0,
+    )
+    result = validate_final_project(kdenlive, job_path, write_reports=False)
+    assert result["ok"] is False
+    assert "dialogue_duration_mismatch" in result["errors"]
+    sync = result["timeline_sync"]
+    assert sync["dialogue_duration_sec"] == pytest.approx(30.0, abs=0.05)
+    assert sync["dialogue_duration_sync_ok"] is False
+    assert sync["sync_errors"] == ["dialogue_duration_mismatch"]
+
+
+def test_validator_timeline_sync_flags_unplanned_v2_overlay_at_zero(
+    tmp_path: Path,
+) -> None:
+    raw_overlay = tmp_path / "b_roll_source.mp4"
+    raw_overlay.write_bytes(b"raw overlay")
+    kdenlive, job_path, _base = _sync_project(
+        tmp_path / "overlay",
+        video_seconds=10.0,
+        v2_overlay=raw_overlay,
+    )
+    result = validate_final_project(kdenlive, job_path, write_reports=False)
+    assert result["ok"] is True, result["errors"]
+    sync = result["timeline_sync"]
+    assert sync["unplanned_v2_overlay_at_zero"] is True
+    assert sync["unplanned_v2_at_zero"] is True
+    assert "unplanned_v2_overlay_at_zero" in result["warnings"]
+    assert "unplanned_v2_overlay_at_zero" in sync["sync_warnings"]
+
+    screen = tmp_path / "screen.mp4"
+    screen.write_bytes(b"screen")
+    allowed_kdenlive, allowed_job, _allowed_base = _sync_project(
+        tmp_path / "screen_allowed",
+        video_seconds=10.0,
+        v2_overlay=screen,
+        screen_input=screen,
+    )
+    allowed = validate_final_project(
+        allowed_kdenlive,
+        allowed_job,
+        write_reports=False,
+    )
+    assert allowed["ok"] is True, allowed["errors"]
+    assert allowed["timeline_sync"]["unplanned_v2_overlay_at_zero"] is False
+    assert "unplanned_v2_overlay_at_zero" not in allowed["warnings"]
 
 
 def test_cli_qa_sheet_output_dir_defaults_to_project_parent(

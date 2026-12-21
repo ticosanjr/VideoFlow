@@ -465,8 +465,40 @@ def probe_webm_has_alpha(path: str | Path) -> bool:
         return False
 
 
+_PROBE_CACHE_LIMIT = 512
+_PROBE_CACHE: dict[tuple[str, int, int], MediaProbe] = {}
+_PROBE_CACHE_LOCK = threading.Lock()
+
+
+def clear_probe_cache() -> None:
+    """Clear the in-memory stat-keyed ``probe_media`` cache."""
+    with _PROBE_CACHE_LOCK:
+        _PROBE_CACHE.clear()
+
+
+def _probe_cache_key(
+    source: Path,
+    stat_result: os.stat_result | None = None,
+) -> tuple[str, int, int] | None:
+    try:
+        stat = stat_result if stat_result is not None else source.stat()
+    except OSError:
+        return None
+    return (
+        os.path.normcase(str(source)),
+        int(stat.st_mtime_ns),
+        int(stat.st_size),
+    )
+
+
 def probe_media(path: str | Path) -> MediaProbe:
     source = Path(path).resolve()
+    cache_key = _probe_cache_key(source)
+    if cache_key is not None:
+        with _PROBE_CACHE_LOCK:
+            cached = _PROBE_CACHE.get(cache_key)
+        if cached is not None:
+            return cached.model_copy(deep=True)
     if not source.is_file():
         raise CoreMediaError(
             f"media file not found: {source}",
@@ -600,7 +632,7 @@ def probe_media(path: str | Path) -> MediaProbe:
     else:
         display_width, display_height = width, height
 
-    return MediaProbe(
+    probe = MediaProbe(
         path=str(source),
         duration_sec=duration,
         width=width,
@@ -624,6 +656,13 @@ def probe_media(path: str | Path) -> MediaProbe:
         display_width=display_width,
         display_height=display_height,
     )
+    if cache_key is not None:
+        with _PROBE_CACHE_LOCK:
+            _PROBE_CACHE[cache_key] = probe.model_copy(deep=True)
+            if len(_PROBE_CACHE) > _PROBE_CACHE_LIMIT:
+                oldest = next(iter(_PROBE_CACHE))
+                _PROBE_CACHE.pop(oldest, None)
+    return probe
 
 
 def wrap_audio_to_black_mkv(

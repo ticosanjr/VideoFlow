@@ -39,23 +39,27 @@ from vf_core.contracts import (
 )
 from vf_core.decup_protocol import DecupHealth, DecupRequest, DecupResult
 from vf_core.edit_plan import EditPlan, validate_edit_plan
-from vf_core.env import load_workspace_env
+from vf_core.env import load_workspace_env, user_env_path
 from vf_core.envelope import (
     BaseTimeline,
     canonical_final_kdenlive_path,
     compile_envelope_kdenlive,
     strip_final_suffix,
 )
-from vf_core.ffmpeg import CoreMediaError, probe_media
+from vf_core.ffmpeg import CoreMediaError, probe_media, probe_webm_has_alpha
 from vf_core.golden_benchmark import (
     build_decup_comparison,
     golden_from_value,
     render_decup_comparison_html,
 )
-from vf_core.kdenlive import KdenliveProfile, validate_kdenlive_file
+from vf_core.kdenlive import KdenliveProfile, KdenliveTrackSpec, validate_kdenlive_file
 from vf_core.mcp_common import base_media_health
 from vf_core.melt import find_melt, render_kdenlive_mp4
-from vf_core.multi_source import build_multi_source_timeline, build_narrator_pip_entry
+from vf_core.multi_source import (
+    attach_auxiliary_inputs,
+    build_multi_source_timeline,
+    build_narrator_pip_entry,
+)
 from vf_core.profiles import ChannelProfile, load_channel_profile
 from vf_core.qa_sheet import generate_qa_contact_sheet
 from vf_core.recipe_spec import RecipeSpec, RecipeSpecError, load_recipe_spec
@@ -64,6 +68,7 @@ from vf_core.vault_client import VaultAdapter, resolve_vault_data_dir
 from vf_core.video_cache import (
     compute_video_fingerprint,
     is_shared_cache_disabled,
+    resolve_shared_media_pool,
     video_cache_dir_name,
 )
 from vf_core.workspace import (
@@ -706,6 +711,23 @@ class StudioRunner:
                 mode="multi_source",
             )
         if spec.mode == "short_standalone":
+            short_updates: dict[str, Any] = {
+                "aspect_preset": "portrait_9_16",
+                "auto_graphic": True,
+            }
+            if "stages" not in spec.model_fields_set:
+                short_updates["stages"] = [
+                    "decup",
+                    "mograph",
+                    "captions",
+                    "audio",
+                    "finalize",
+                ]
+            if "planner_mode" not in spec.model_fields_set:
+                short_updates["planner_mode"] = "off"
+            if not str(spec.motion_template or "").strip():
+                short_updates["motion_template"] = "lower_third"
+            spec = spec.model_copy(update=short_updates)
             return active._run_job(
                 spec,
                 output_dir=output_dir,
@@ -1247,6 +1269,50 @@ class StudioRunner:
                 fix_hints[warning] = _VAULT_FIX_HINT
         return info, warnings, fix_hints
 
+    @staticmethod
+    def _doctor_llm_info() -> dict[str, Any]:
+        base_url = str(os.environ.get("VF_LLM_BASE_URL", "")).strip()
+        model = str(os.environ.get("VF_LLM_MODEL", "")).strip()
+        return {
+            "configured": bool(base_url and model),
+            "base_url": base_url,
+            "model": model,
+            "api_key_set": bool(
+                str(os.environ.get("VF_LLM_API_KEY", "")).strip()
+            ),
+        }
+
+    def _doctor_media_apis(self) -> dict[str, Any]:
+        load_workspace_env()
+        legacy_paths = (
+            self.workspace_root / "Legado" / "VF_Studio" / ".env",
+            self.workspace_root / "Legado" / "BRolling" / ".env",
+        )
+        return {
+            "pexels": bool(str(os.environ.get("PEXELS_API_KEY", "")).strip()),
+            "pixabay": bool(str(os.environ.get("PIXABAY_API_KEY", "")).strip()),
+            "unsplash": bool(
+                str(os.environ.get("UNSPLASH_ACCESS_KEY", "")).strip()
+            ),
+            "coverr": bool(str(os.environ.get("COVERR_API_KEY", "")).strip()),
+            "freesound": bool(
+                str(os.environ.get("FREESOUND_API_KEY", "")).strip()
+            ),
+            "jamendo": bool(
+                str(os.environ.get("JAMENDO_CLIENT_ID", "")).strip()
+            ),
+            "user_env_exists": user_env_path().is_file(),
+            "legacy_env_detected": any(path.is_file() for path in legacy_paths),
+        }
+
+    @staticmethod
+    def _broll_ingest_external_requested(spec: StudioRunSpec) -> bool:
+        return bool(getattr(spec, "ingest_external_to_vault", False))
+
+    @staticmethod
+    def _broll_shared_cache_dir() -> str:
+        return str(resolve_shared_media_pool("broll"))
+
     def doctor(self, *, data_dir: str = "") -> dict[str, Any]:
         base = base_media_health()
         ffmpeg_ok = bool(base.get("ffmpeg"))
@@ -1307,6 +1373,8 @@ class StudioRunner:
             "melt_ok": melt_ok,
             "nvenc_available": nvenc_available,
             "playwright_ok": playwright_ok,
+            "llm": self._doctor_llm_info(),
+            "media_apis": self._doctor_media_apis(),
             "decup_engines": engines,
             "vault": vault_info,
             "warnings": _dedupe_strings(warnings),
@@ -2318,14 +2386,38 @@ class StudioRunner:
     ) -> None:
         job = read_json_model(job_path, JobState)
         base_profile = self._base_profile_for_job(job, job_path, spec.aspect_preset)
+        existing = self._load_base_timeline(job, job_path)
+        roles = {item.role for item in inputs}
+        rebuild_without_a_roll = bool(
+            "audio_narrator" in roles and "a_roll" not in roles
+        )
         try:
-            timeline = build_multi_source_timeline(inputs, base_profile)
+            if existing is not None and not rebuild_without_a_roll:
+                timeline = attach_auxiliary_inputs(
+                    existing,
+                    inputs,
+                    base_profile,
+                )
+            else:
+                timeline = build_multi_source_timeline(inputs, base_profile)
         except Exception as exc:  # noqa: BLE001 - fail-closed multi-source
             raise StageFailure(
                 "decup",
                 "multi_source_timeline_failed",
                 f"{type(exc).__name__}: {exc}",
             ) from exc
+        if not any(
+            track.name == "V2" and track.kind == "video"
+            for track in timeline.tracks
+        ):
+            timeline = timeline.model_copy(
+                update={
+                    "tracks": [
+                        *timeline.tracks,
+                        KdenliveTrackSpec(name="V2", kind="video", clips=[]),
+                    ]
+                }
+            )
         timeline_path = layout.state_dir / f"{stem}_base_timeline.json"
         write_json_atomic(timeline_path, timeline)
         updated = job.model_copy(
@@ -2584,6 +2676,9 @@ class StudioRunner:
         vault_enum_path: Path | None = None,
     ) -> dict[str, Any]:
         recipe_path = self._resolve_recipe_path(spec)
+        planner_cli_mode = (
+            "llm_api" if spec.planner_mode == "llm_api" else "brief_only"
+        )
         command = self._worker_command(
             "vf-planner",
             "vf-planner",
@@ -2595,7 +2690,7 @@ class StudioRunner:
             "--output",
             str(plan_path),
             "--mode",
-            "llm_api",
+            planner_cli_mode,
             "--workspace-root",
             str(self.workspace_root),
         )
@@ -2788,6 +2883,20 @@ class StudioRunner:
             },
         )
 
+    @staticmethod
+    def _planner_mode_used(spec: StudioRunSpec, source: str) -> str:
+        if source == "llm_api":
+            return "llm_api"
+        if source == "explicit_plan":
+            return "explicit_plan"
+        if source == "reused":
+            return (
+                "llm_api"
+                if spec.planner_mode == "llm_api"
+                else "explicit_plan"
+            )
+        return "deterministic"
+
     def _run_plan_stage(
         self,
         *,
@@ -2804,10 +2913,13 @@ class StudioRunner:
             report.artifacts["plan"] = {
                 "ok": True,
                 "source": "off",
+                "planner_mode": spec.planner_mode,
+                "planner_mode_used": "deterministic",
                 "skipped": True,
                 "edit_plan_path": "",
                 "planner_brief_path": "",
             }
+            report.artifacts["planner_mode_used"] = "deterministic"
             return
         recipe = self._load_recipe_for_spec(spec, stage="plan")
         job = read_json_model(job_path, JobState)
@@ -2932,11 +3044,13 @@ class StudioRunner:
                     transcript=transcript,
                 ),
             )
+        planner_mode_used = self._planner_mode_used(spec, source)
         report.artifacts["plan"] = {
             "ok": True,
             "source": source,
             "reused": reused,
             "planner_mode": spec.planner_mode,
+            "planner_mode_used": planner_mode_used,
             "recipe_slug": recipe.slug,
             "edited_duration_sec": float(plan.edited_duration_sec),
             "edit_plan_path": str(plan_path.resolve()),
@@ -2949,6 +3063,7 @@ class StudioRunner:
                 "music": len(plan.music),
             },
         }
+        report.artifacts["planner_mode_used"] = planner_mode_used
 
     def _active_plan(
         self,
@@ -3054,6 +3169,12 @@ class StudioRunner:
             orientation = (
                 "portrait" if spec.aspect_preset == "portrait_9_16" else "landscape"
             )
+            source_mode = (
+                "vault_first"
+                if spec.allow_external_fallback
+                else "vault_only"
+            )
+            shared_cache_dir = self._broll_shared_cache_dir()
             for slot_index, raw_slot in enumerate(slots[:cap]):
                 if not isinstance(raw_slot, Mapping):
                     continue
@@ -3082,7 +3203,9 @@ class StudioRunner:
                     "--limit",
                     str(int(spec.broll_limit)),
                     "--source-mode",
-                    "vault_first",
+                    source_mode,
+                    "--shared-cache-dir",
+                    shared_cache_dir,
                     "--job-state",
                     str(job_path),
                     "--context-text",
@@ -3157,6 +3280,8 @@ class StudioRunner:
             )
             if profile.hide_v1 or profile.broll_coverage_mode == "full_cover":
                 apply_cmd.append("--full-cover")
+            if self._broll_ingest_external_requested(spec):
+                apply_cmd.append("--ingest-external-to-vault")
             apply_payload = self._invoke(apply_cmd)
             self._check_worker_ok("broll", apply_payload)
             report.warnings.extend(_payload_warnings(apply_payload))
@@ -3301,6 +3426,8 @@ class StudioRunner:
             )
             if profile.hide_v1 or profile.broll_coverage_mode == "full_cover":
                 apply_cmd.append("--full-cover")
+            if self._broll_ingest_external_requested(spec):
+                apply_cmd.append("--ingest-external-to-vault")
             apply_payload = self._invoke(apply_cmd)
             self._check_worker_ok("broll", apply_payload)
             report.warnings.extend(_payload_warnings(apply_payload))
@@ -3539,13 +3666,8 @@ class StudioRunner:
             if str(tag).strip()
         ]
         vault_id = int(item.get("vault_asset_id") or 0)
-        source = str(item.get("source") or "vault_tags")
         allow_fallback = bool(spec.allow_external_fallback)
-        source_mode = (
-            "vault_first"
-            if allow_fallback or source == "b_roll_source"
-            else "vault_only"
-        )
+        source_mode = "vault_first" if allow_fallback else "vault_only"
         command = self._worker_command(
             "vf-broll",
             "vf-broll",
@@ -3562,6 +3684,8 @@ class StudioRunner:
             str(max(1, int(spec.broll_limit))),
             "--source-mode",
             source_mode,
+            "--shared-cache-dir",
+            self._broll_shared_cache_dir(),
             "--job-state",
             str(job_path),
         )
@@ -3878,7 +4002,7 @@ class StudioRunner:
             dict(item) for item in spec.motion_items
         ] + [dict(item) for item in spec.graphics]
         if (
-            spec.auto_graphic
+            (spec.auto_graphic or spec.mode in {"short_standalone", "short_from_long"})
             and profile.motion_graphics_enabled
             and not any(item.get("kind") == "graphic" for item in items)
         ):
@@ -4233,6 +4357,10 @@ class StudioRunner:
             params: dict[str, Any] = {
                 "name": "VideoFlow Studio",
                 "role": profile.name,
+                "title": "VideoFlow Studio",
+                "subtitle": profile.name,
+                "kicker": "Short",
+                "position": "bottom_left",
             }
         elif template == "news_card":
             params = {
@@ -4244,6 +4372,12 @@ class StudioRunner:
         else:
             params = {"text": stem.replace("_", " ").title()}
         graphic_path = layout.motion_dir / f"auto_{_slug_asset_id(template, 'graphic')}.webm"
+        aspect_preset = (
+            "portrait_9_16"
+            if spec.mode in {"short_standalone", "short_from_long"}
+            or str(getattr(job, "aspect_preset", "") or "") == "portrait_9_16"
+            else spec.aspect_preset
+        )
         command = self._worker_command(
             "vf-mograph",
             "vf-mograph",
@@ -4255,7 +4389,7 @@ class StudioRunner:
             "--out",
             str(graphic_path),
             "--aspect-preset",
-            spec.aspect_preset,
+            aspect_preset,
             "--duration",
             "3.5",
             "--theme",
@@ -4270,11 +4404,29 @@ class StudioRunner:
             code = str(payload.get("error_code") or "render_failed")
             report.warnings.append(f"mograph_auto_graphic_failed:{code}")
             return None
+        if payload.get("has_alpha") is False:
+            raise StageFailure(
+                "mograph",
+                "mograph_alpha_missing",
+                f"WebM sem alpha para template {template}",
+            )
         resolved = self._resolve_payload_path(
             str(payload.get("path") or payload.get("output_path") or graphic_path),
             job_path=job_path,
             output_dir=output_dir,
         )
+        if (
+            resolved is not None
+            and payload.get("has_alpha") is not True
+            and resolved.suffix.lower() == ".webm"
+            and resolved.is_file()
+            and not probe_webm_has_alpha(resolved)
+        ):
+            raise StageFailure(
+                "mograph",
+                "mograph_alpha_missing",
+                f"WebM sem alpha real para template {template}: {resolved}",
+            )
         if resolved is None:
             report.warnings.append("mograph_auto_graphic_path_missing")
             return None
@@ -4296,6 +4448,9 @@ class StudioRunner:
             "start_sec": start_sec,
             "end_sec": end_sec,
             "title": str(params.get("headline") or params.get("title") or params.get("name") or ""),
+            "aspect_preset": aspect_preset,
+            "safe_area": safe_area_for(aspect_preset).model_dump(mode="json"),
+            "enforce_reading_time": False,
         }
 
     # ------------------------------------------------------------------
@@ -5057,6 +5212,19 @@ class StudioRunner:
         cli_mode = "first_30s" if caption_mode == "first_seconds" else caption_mode
         if cli_mode == "ranges":
             cli_mode = "smart"
+        portrait_short = bool(
+            spec.mode in {"short_standalone", "short_from_long"}
+            or str(getattr(job, "aspect_preset", "") or "") == "portrait_9_16"
+        )
+        if portrait_short:
+            cli_mode = "full"
+        caption_size = "grande" if portrait_short else profile.caption_size
+        caption_position = (
+            "lower_third" if portrait_short else profile.caption_position
+        )
+        caption_preset = (
+            "opus_punch" if portrait_short else profile.caption_preset
+        )
         command = self._worker_command(
             "vf-captions",
             "vf-captions",
@@ -5068,13 +5236,13 @@ class StudioRunner:
             "--channel-profile",
             profile.name,
             "--preset",
-            profile.caption_preset,
+            caption_preset,
             "--mode",
             cli_mode,
             "--caption-size",
-            profile.caption_size,
+            caption_size,
             "--caption-position",
-            profile.caption_position,
+            caption_position,
             "--align-words",
             "auto",
             "--theme",
@@ -5332,9 +5500,15 @@ class StudioRunner:
             payload = self._invoke(command)
             self._check_worker_ok("shorts", payload)
             report.warnings.extend(_payload_warnings(payload))
+            project_dir_raw = str(payload.get("output_dir") or "").strip()
+            short_project_dir = (
+                Path(project_dir_raw).expanduser().resolve()
+                if project_dir_raw
+                else short_dir.resolve()
+            )
             short_record = {
                 "short_name": short_name,
-                "output_dir": str(short_dir),
+                "output_dir": str(short_project_dir),
                 "layout": layout_kind,
                 "source_mode": source_mode,
                 "start_sec": start_sec,
@@ -5355,7 +5529,7 @@ class StudioRunner:
                     short_updates: dict[str, Any] = {
                         "aspect_preset": "portrait_9_16",
                         "safe_area": safe_area_for("portrait_9_16"),
-                        "project_dir": str(short_dir.resolve()),
+                        "project_dir": str(short_project_dir),
                     }
                     if not short_job.edited_transcript_path and job.edited_transcript_path:
                         short_updates["edited_transcript_path"] = str(
@@ -5379,7 +5553,7 @@ class StudioRunner:
                         "vf-captions",
                         "generate",
                         "--output-dir",
-                        str(short_dir),
+                        str(short_project_dir),
                         "--job-state",
                         str(short_job),
                         "--preset",
@@ -5534,8 +5708,13 @@ class StudioRunner:
             reused: dict[str, Any] = {}
             short_spec = spec.model_copy(
                 update={
+                    "aspect_preset": "portrait_9_16",
                     "edit_plan_path": "",
                     "planner_mode": "off",
+                    "auto_graphic": True,
+                    "motion_template": str(
+                        spec.motion_template or "lower_third"
+                    ),
                 }
             )
             for raw_record in created:
@@ -5563,6 +5742,8 @@ class StudioRunner:
                     short_updates["base_timeline_path"] = str(
                         source_job.base_timeline_path
                     )
+                if not short_job.source_video:
+                    short_updates["source_video"] = str(source_job.source_video)
                 short_job = short_job.model_copy(update=short_updates)
                 write_json_atomic(short_job_path, short_job)
                 raw_record["aspect_preset"] = "portrait_9_16"
@@ -5594,9 +5775,145 @@ class StudioRunner:
                     + (time.perf_counter() - mograph_started),
                     3,
                 )
+                short_job = read_json_model(short_job_path, JobState)
+                if "captions" not in (short_job.manifests or {}):
+                    captions_started = time.perf_counter()
+                    self._run_captions_stage(
+                        spec=short_spec,
+                        job_path=short_job_path,
+                        job=short_job,
+                        output_dir=short_dir,
+                        layout=short_layout,
+                        profile=profile,
+                        report=report,
+                    )
+                    report.timings_sec["captions"] = round(
+                        float(report.timings_sec.get("captions", 0.0))
+                        + (time.perf_counter() - captions_started),
+                        3,
+                    )
+                audio_enabled = True
+                try:
+                    audio_recipe = self._load_recipe_for_spec(
+                        short_spec,
+                        stage="audio",
+                    )
+                    audio_enabled = bool(
+                        audio_recipe.music_enabled
+                        or audio_recipe.sfx_enabled
+                    )
+                except StageFailure:
+                    audio_enabled = True
+                if audio_enabled:
+                    audio_started = time.perf_counter()
+                    self._run_audio_stage(
+                        spec=short_spec,
+                        job_path=short_job_path,
+                        job=short_job,
+                        output_dir=short_dir,
+                        layout=short_layout,
+                        profile=profile,
+                        report=report,
+                    )
+                    report.timings_sec["audio"] = round(
+                        float(report.timings_sec.get("audio", 0.0))
+                        + (time.perf_counter() - audio_started),
+                        3,
+                    )
+                short_final_path = Path(
+                    str(
+                        raw_record.get("kdenlive_path")
+                        or (short_dir / f"{short_name}.kdenlive")
+                    )
+                ).expanduser()
+                if not short_final_path.is_absolute():
+                    short_final_path = short_dir / short_final_path
+                short_final_path.parent.mkdir(parents=True, exist_ok=True)
+                compile_envelope_kdenlive(
+                    short_job_path,
+                    short_final_path,
+                )
+                short_job = read_json_model(short_job_path, JobState)
+                short_job = short_job.model_copy(
+                    update={
+                        "kdenlive_path": str(short_final_path.resolve())
+                    }
+                )
+                write_json_atomic(short_job_path, short_job)
+                validation = validate_final_project(
+                    short_final_path,
+                    short_job_path,
+                    output_dir=short_dir,
+                    require_zero_mp4=True,
+                    write_reports=False,
+                    strict_editorial=False,
+                )
+                if validation.get("ok") is not True:
+                    validation_errors = [
+                        str(item)
+                        for item in (validation.get("errors") or [])
+                    ]
+                    raise StageFailure(
+                        "shorts",
+                        "short_validation_failed",
+                        "; ".join(validation_errors)
+                        or f"Short inválido: {short_name}",
+                        details={
+                            "short_name": short_name,
+                            "errors": validation_errors,
+                        },
+                    )
+                raw_record["kdenlive_path"] = str(
+                    short_final_path.resolve()
+                )
+                raw_record["validation"] = validation
+                raw_record["manifests"] = dict(short_job.manifests or {})
+                raw_record["mograph_manifest_path"] = str(
+                    (short_job.manifests or {}).get("motion") or ""
+                )
+                raw_record["audio_manifest_path"] = str(
+                    (short_job.manifests or {}).get("audio") or ""
+                )
+                raw_record["captions_manifest_path"] = str(
+                    (short_job.manifests or {}).get("captions") or ""
+                )
+                if not raw_record.get("captions_ass_path"):
+                    captions_manifest_raw = str(
+                        (short_job.manifests or {}).get("captions") or ""
+                    )
+                    captions_manifest_path = Path(captions_manifest_raw)
+                    if captions_manifest_path.is_file():
+                        try:
+                            captions_manifest = read_json_model(
+                                captions_manifest_path,
+                                StageManifest,
+                            )
+                            for asset in captions_manifest.assets:
+                                if asset.kind == "subtitle":
+                                    raw_record["captions_ass_path"] = str(
+                                        asset.path
+                                    )
+                                    break
+                        except (OSError, ValueError):
+                            pass
+                reused[short_name or short_job_path.stem].update(
+                    {
+                        "kdenlive_path": str(short_final_path.resolve()),
+                        "mograph_manifest_path": raw_record[
+                            "mograph_manifest_path"
+                        ],
+                        "audio_manifest_path": raw_record[
+                            "audio_manifest_path"
+                        ],
+                        "captions_manifest_path": raw_record[
+                            "captions_manifest_path"
+                        ],
+                        "validated": True,
+                    }
+                )
                 if not report.final_kdenlive_path:
                     report.final_kdenlive_path = str(
-                        raw_record.get("kdenlive_path") or ""
+                        short_final_path.resolve()
                     )
                 report.job_state_path = str(short_job_path)
             report.artifacts["short_from_long"] = {
@@ -5618,6 +5935,12 @@ class StudioRunner:
                     if isinstance(item, Mapping)
                 ):
                     report.stages_completed.append("captions")
+                if any(
+                    str(item.get("audio_manifest_path") or "")
+                    for item in created
+                    if isinstance(item, Mapping)
+                ):
+                    report.stages_completed.append("audio")
             report.ok = not report.errors and bool(created)
             if not created:
                 report.errors.append(
@@ -6228,7 +6551,18 @@ class StudioRunner:
 
     @staticmethod
     def _primary_input(inputs: Sequence[MediaInputSpec]) -> MediaInputSpec:
-        for role in ("a_roll", "audio_narrator", "screen", "b_roll_source"):
+        role_order = ("a_roll", "audio_narrator", "screen", "b_roll_source")
+        for role in role_order:
+            for item in inputs:
+                if item.role != role:
+                    continue
+                try:
+                    suffix = Path(str(item.path)).suffix.lower()
+                except (TypeError, ValueError):
+                    suffix = ""
+                if suffix in _VIDEO_EXTENSIONS:
+                    return item
+        for role in role_order:
             for item in inputs:
                 if item.role == role:
                     return item

@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any
 
 import numpy as np
+from vf_core.video_cache import compute_video_fingerprint
 
 from . import reports, verify
 from .acoustic import (
@@ -41,6 +42,7 @@ from .models import (
     DiscardRange,
     LongSilentGap,
     MediaInfo,
+    PlanStatus,
     RemovedSegment,
     ResidualRepetition,
     ReviewFlag,
@@ -54,6 +56,11 @@ from .models import (
 FRAME_THIRTY_MS_SAMPLES = 30 * (SAMPLE_RATE // 1000)
 COARTICULATION_FADE_MIN_MS = 10
 DEAD_TAIL_FADE_MS = 15
+DEAD_SILENCE_FADE_MS = 15
+DEAD_SILENCE_EDGE_MARGIN_MS = 80
+DEAD_SILENCE_RMS_MARGIN_DB = 6.0
+WORD_HIGH_CONFIDENCE_MIN = 0.5
+WORD_HIGH_CONFIDENCE_ALIGN_MIN = 0.15
 HOTWORD_ECHO_STOPWORDS = STOPWORDS | frozenset({"nao", "sem", "nem", "nunca"})
 ANAPHORIC_PRONOUNS = frozenset(
     {"ele", "ela", "eles", "elas", "isso", "isto", "esse", "essa", "este", "esta"}
@@ -68,6 +75,113 @@ REVIEW_FLAG_BY_CLIP_FLAG = {
 
 class PlannerError(RuntimeError):
     """Raised when a plan cannot be built from the work directory."""
+
+
+def resolve_plan_status(
+    *,
+    blocking_reasons: Sequence[str],
+    review_flags: Sequence[object],
+    risky_cuts: Sequence[object],
+) -> PlanStatus:
+    """Return the tripartite plan status contract for plan payloads."""
+    if blocking_reasons:
+        return "needs_review"
+    if review_flags or risky_cuts:
+        return "ok_with_advisories"
+    return "ok"
+
+
+def _plan_media_matches(planned: MediaInfo, current: MediaInfo) -> bool:
+    return (
+        planned.width == current.width
+        and planned.height == current.height
+        and planned.fps_num == current.fps_num
+        and planned.fps_den == current.fps_den
+        and planned.total_frames == current.total_frames
+        and planned.has_audio == current.has_audio
+        and abs(float(planned.duration_sec) - float(current.duration_sec))
+        <= 1e-3
+    )
+
+
+def _stored_plan_fingerprints(
+    work: Path,
+    output_dir: str | Path | None,
+) -> list[str]:
+    candidates: list[Path] = [
+        work / "job_state.json",
+        work / "manifest.json",
+    ]
+    if output_dir is not None and str(output_dir).strip():
+        output = Path(output_dir).expanduser().resolve()
+        state_dir = output / "_dados" / "state"
+        if state_dir.is_dir():
+            candidates.extend(sorted(state_dir.glob("*_job_state.json")))
+        candidates.append(output / "job_state.json")
+    fingerprints: list[str] = []
+    for candidate in candidates:
+        if not candidate.is_file():
+            continue
+        try:
+            payload = json.loads(candidate.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(payload, dict):
+            continue
+        raw = payload.get("video_fingerprint")
+        if isinstance(raw, str) and raw.strip():
+            fingerprints.append(raw.strip())
+    return fingerprints
+
+
+def previous_plan_matches_video(
+    work: Path,
+    video_path: str | Path,
+    *,
+    output_dir: str | Path | None = None,
+) -> bool:
+    """Return whether ``work/cut_plan.json`` belongs to this video and media."""
+    try:
+        previous = _load_previous_plan(work)
+    except PlannerError:
+        return False
+    if previous is None:
+        return False
+    media: MediaInfo | None = None
+    media_path = work / "media.json"
+    if media_path.is_file():
+        try:
+            media = MediaInfo.model_validate_json(
+                media_path.read_text(encoding="utf-8-sig")
+            )
+        except (OSError, ValueError):
+            return False
+    try:
+        plan_source = Path(previous.source_path).expanduser().resolve()
+        expected_source = (
+            Path(media.path).expanduser().resolve()
+            if media is not None
+            else Path(video_path).expanduser().resolve()
+        )
+    except OSError:
+        return False
+    if plan_source != expected_source:
+        return False
+    if media is not None and not _plan_media_matches(previous.media, media):
+        return False
+    source_file = Path(previous.source_path).expanduser()
+    if not source_file.is_file():
+        source_file = Path(video_path).expanduser()
+    if not source_file.is_file():
+        return False
+    try:
+        current_fingerprint = compute_video_fingerprint(source_file)
+    except OSError:
+        return False
+    stored = _stored_plan_fingerprints(work, output_dir)
+    if stored and any(item != current_fingerprint for item in stored):
+        return False
+    return True
 
 
 @dataclass
@@ -110,6 +224,27 @@ class _Span:
 
 
 @dataclass
+class _DroppedGapUnit:
+    start_sample: int
+    end_sample: int
+    clip_id: int = -1
+    dropped: bool = True
+    drop_reason: str = "range"
+
+    @property
+    def acoustic_start_sample(self) -> int:
+        return self.start_sample
+
+    @property
+    def acoustic_end_sample(self) -> int:
+        return self.end_sample
+
+    @property
+    def is_sentence_end(self) -> bool:
+        return False
+
+
+@dataclass
 class _PlannerState:
     manual_drop_ids: set[int] = field(default_factory=set)
     manual_drop_word_ids: set[int] = field(default_factory=set)
@@ -118,6 +253,7 @@ class _PlannerState:
     confirm_verify_clip_ids: set[int] = field(default_factory=set)
     trims: list[ClipTrim] = field(default_factory=list)
     discard_ranges: list[DiscardRange] = field(default_factory=list)
+    dead_silence_ranges: list[DiscardRange] = field(default_factory=list)
     extra_dropped_word_ids: set[int] = field(default_factory=set)
 
 
@@ -314,6 +450,25 @@ def _prepare_state(
             for item in previous.removed_segments
             if item.reason == "range"
         ]
+        for action in previous.auto_applied_actions:
+            if action.get("action") != "trim_dead_silence":
+                continue
+            start = action.get("source_start_sample")
+            end = action.get("source_end_sample")
+            if (
+                isinstance(start, int)
+                and not isinstance(start, bool)
+                and isinstance(end, int)
+                and not isinstance(end, bool)
+                and end > start >= 0
+            ):
+                state.dead_silence_ranges.append(
+                    DiscardRange(
+                        start_sample=start,
+                        end_sample=end,
+                        reason="dead_silence",
+                    )
+                )
     else:
         state.manual_drop_ids.update(int(item) for item in (discard_clip_ids or ()))
         state.manual_drop_word_ids.update(
@@ -363,6 +518,233 @@ def _prepare_state(
     state.discard_ranges = unique_ranges
     state.manual_drop_ids.difference_update(state.keep_clip_ids)
     return state
+
+
+def _valid_sample_pair(start: object, end: object) -> tuple[int, int] | None:
+    if (
+        isinstance(start, int)
+        and not isinstance(start, bool)
+        and isinstance(end, int)
+        and not isinstance(end, bool)
+        and end > start >= 0
+    ):
+        return start, end
+    return None
+
+
+def _dead_silence_source_samples(
+    item: Mapping[str, object],
+    media_samples: int,
+) -> tuple[int, int] | None:
+    pair = _valid_sample_pair(
+        item.get("source_start_sample"),
+        item.get("source_end_sample"),
+    )
+    if pair is None:
+        suggestion = item.get("discard_range_suggestion")
+        if isinstance(suggestion, (list, tuple)) and len(suggestion) == 2:
+            start_sec, end_sec = suggestion
+            if (
+                isinstance(start_sec, (int, float))
+                and not isinstance(start_sec, bool)
+                and isinstance(end_sec, (int, float))
+                and not isinstance(end_sec, bool)
+                and float(end_sec) > float(start_sec) >= 0.0
+            ):
+                pair = (
+                    int(round(float(start_sec) * SAMPLE_RATE)),
+                    int(round(float(end_sec) * SAMPLE_RATE)),
+                )
+        elif isinstance(suggestion, Mapping):
+            pair = _valid_sample_pair(
+                suggestion.get("start_sample"),
+                suggestion.get("end_sample"),
+            )
+            if pair is None:
+                raw_start = suggestion.get("start_sec")
+                raw_end = suggestion.get("end_sec")
+                if (
+                    isinstance(raw_start, (int, float))
+                    and not isinstance(raw_start, bool)
+                    and isinstance(raw_end, (int, float))
+                    and not isinstance(raw_end, bool)
+                    and float(raw_end) > float(raw_start) >= 0.0
+                ):
+                    pair = (
+                        int(round(float(raw_start) * SAMPLE_RATE)),
+                        int(round(float(raw_end) * SAMPLE_RATE)),
+                    )
+    if pair is None:
+        raw_start = item.get("source_start_sec")
+        raw_end = item.get("source_end_sec")
+        if (
+            isinstance(raw_start, (int, float))
+            and not isinstance(raw_start, bool)
+            and isinstance(raw_end, (int, float))
+            and not isinstance(raw_end, bool)
+            and float(raw_end) > float(raw_start) >= 0.0
+        ):
+            pair = (
+                int(round(float(raw_start) * SAMPLE_RATE)),
+                int(round(float(raw_end) * SAMPLE_RATE)),
+            )
+    if pair is None:
+        return None
+    start = max(0, min(pair[0], media_samples))
+    end = max(0, min(pair[1], media_samples))
+    if end <= start:
+        return None
+    return start, end
+
+
+def _active_high_confidence_word_intersects(
+    words: Sequence[WordNode],
+    start_sample: int,
+    end_sample: int,
+) -> bool:
+    for word in words:
+        if word.dropped:
+            continue
+        if (
+            word.asr_prob is not None
+            and word.asr_prob < WORD_HIGH_CONFIDENCE_MIN
+        ):
+            continue
+        if word.align_score < WORD_HIGH_CONFIDENCE_ALIGN_MIN:
+            continue
+        if (
+            word.acoustic_end_sample > start_sample
+            and word.acoustic_start_sample < end_sample
+        ):
+            return True
+    return False
+
+
+def _rms_range_is_silent(
+    rms: np.ndarray,
+    start_sample: int,
+    end_sample: int,
+    noise_floor_db: float,
+) -> bool:
+    values = np.asarray(rms, dtype=np.float64)
+    if values.size == 0 or not np.isfinite(noise_floor_db):
+        return False
+    start_bin = max(0, int(start_sample) // BIN_SAMPLES_48K)
+    end_bin = (int(end_sample) + BIN_SAMPLES_48K - 1) // BIN_SAMPLES_48K
+    if start_bin >= int(values.size) or end_bin > int(values.size):
+        return False
+    if end_bin <= start_bin:
+        return False
+    window = values[start_bin:end_bin]
+    if window.size == 0 or not bool(np.all(np.isfinite(window))):
+        return False
+    threshold = float(noise_floor_db) + DEAD_SILENCE_RMS_MARGIN_DB
+    return bool(np.all(window <= threshold))
+
+
+def _safe_dead_silence_ranges(
+    dead_silences: Sequence[Mapping[str, object]],
+    *,
+    active_words: Sequence[WordNode],
+    rms: np.ndarray,
+    noise_floor_db: float,
+    media_samples: int,
+    already_applied: Sequence[DiscardRange] = (),
+) -> list[tuple[int, int]]:
+    """Return fail-closed source ranges safe for automatic dead-silence trim."""
+    margin = _ms_to_samples(DEAD_SILENCE_EDGE_MARGIN_MS)
+    applied_samples = [
+        discard_range.to_samples(SAMPLE_RATE)
+        for discard_range in already_applied
+    ]
+    safe: list[tuple[int, int]] = []
+    for item in dead_silences:
+        source_range = _dead_silence_source_samples(item, media_samples)
+        if source_range is None:
+            continue
+        start, end = source_range
+        if any(
+            applied_start < end and applied_end > start
+            for applied_start, applied_end in applied_samples
+        ):
+            continue
+        check_start = max(0, start - margin)
+        check_end = min(media_samples, end + margin)
+        if check_end <= check_start:
+            continue
+        if _active_high_confidence_word_intersects(
+            active_words,
+            check_start,
+            check_end,
+        ):
+            continue
+        if not _rms_range_is_silent(
+            rms,
+            check_start,
+            check_end,
+            noise_floor_db,
+        ):
+            continue
+        if any(
+            existing_start < end and existing_end > start
+            for existing_start, existing_end in safe
+        ):
+            continue
+        safe.append((start, end))
+    return safe
+
+
+def _apply_dead_silence_fades(
+    segments: list[CutSegment],
+    ranges: Sequence[DiscardRange],
+) -> None:
+    if not segments or not ranges:
+        return
+    minimum_fade = _ms_to_samples(DEAD_SILENCE_FADE_MS)
+    for discard_range in ranges:
+        start, end = discard_range.to_samples(SAMPLE_RATE)
+        if end <= start:
+            continue
+        before = [
+            (index, segment)
+            for index, segment in enumerate(segments)
+            if segment.audio_source_out_sample <= start
+        ]
+        if before:
+            index, segment = max(
+                before,
+                key=lambda pair: pair[1].audio_source_out_sample,
+            )
+            duration = (
+                segment.audio_source_out_sample
+                - segment.audio_source_in_sample
+            )
+            limit = max(0, duration - 1 - segment.fade_in_samples)
+            fade_out = min(max(segment.fade_out_samples, minimum_fade), limit)
+            if fade_out != segment.fade_out_samples:
+                segments[index] = segment.model_copy(
+                    update={"fade_out_samples": fade_out}
+                )
+        after = [
+            (index, segment)
+            for index, segment in enumerate(segments)
+            if segment.audio_source_in_sample >= end
+        ]
+        if after:
+            index, segment = min(
+                after,
+                key=lambda pair: pair[1].audio_source_in_sample,
+            )
+            duration = (
+                segment.audio_source_out_sample
+                - segment.audio_source_in_sample
+            )
+            limit = max(0, duration - 1 - segment.fade_out_samples)
+            fade_in = min(max(segment.fade_in_samples, minimum_fade), limit)
+            if fade_in != segment.fade_in_samples:
+                segments[index] = segment.model_copy(
+                    update={"fade_in_samples": fade_in}
+                )
 
 
 def _clip_words(
@@ -1833,7 +2215,7 @@ def _build_once(
         state.trims,
     )
 
-    for discard_range in state.discard_ranges:
+    for discard_range in (*state.discard_ranges, *state.dead_silence_ranges):
         range_start, range_end = discard_range.to_samples(SAMPLE_RATE)
         for word in word_nodes:
             if word.dropped:
@@ -1856,7 +2238,14 @@ def _build_once(
             word.dropped = True
             word.drop_reason = "auto_action"
 
-    units: list[Any] = [*word_nodes, *non_speech_units]
+    dead_gap_units: list[_DroppedGapUnit] = []
+    for discard_range in state.dead_silence_ranges:
+        range_start, range_end = discard_range.to_samples(SAMPLE_RATE)
+        if range_end > range_start:
+            dead_gap_units.append(
+                _DroppedGapUnit(start_sample=range_start, end_sample=range_end)
+            )
+    units: list[Any] = [*word_nodes, *non_speech_units, *dead_gap_units]
     units.sort(
         key=lambda unit: (
             int(unit.acoustic_start_sample),
@@ -1882,6 +2271,7 @@ def _build_once(
         cut_offset_ms=cut_offset_ms,
         handle_check=handle_check,
     )
+    _apply_dead_silence_fades(segments, state.dead_silence_ranges)
     total_timeline_samples = frame_to_sample(
         segments[-1].timeline_out_frame,
         media.fps_num,
@@ -2261,6 +2651,100 @@ def build_cut_plan(
             raise PlannerError("analysis_16k.wav required for verify_audio=True")
         audio_16k = load_wav_16k_float32(wav_path)
         language, model_size, hotwords = _verify_settings(work)
+        media_samples = graph.duration_samples or media.duration_samples
+        noise_floor_db = (
+            graph.noise_floor_db
+            if np.isfinite(graph.noise_floor_db)
+            else estimate_noise_floor_db(rms)
+        )
+
+        def _converge_dead_silences(
+            current_plan: CutPlan,
+            current_graph: WordGraph,
+            current_summary: verify.VerifySummary,
+        ) -> tuple[CutPlan, WordGraph, verify.VerifySummary]:
+            for cycle in range(1, 3):
+                safe = _safe_dead_silence_ranges(
+                    current_summary.dead_silences,
+                    active_words=current_graph.words,
+                    rms=rms,
+                    noise_floor_db=noise_floor_db,
+                    media_samples=media_samples,
+                    already_applied=state.dead_silence_ranges,
+                )
+                if not safe:
+                    break
+                previous_ranges = state.dead_silence_ranges
+                next_ranges = [*previous_ranges]
+                next_actions = [*current_plan.auto_applied_actions]
+                for start_sample, end_sample in safe:
+                    next_ranges.append(
+                        DiscardRange(
+                            start_sample=start_sample,
+                            end_sample=end_sample,
+                            reason="dead_silence",
+                        )
+                    )
+                    next_actions.append(
+                        {
+                            "pass": cycle,
+                            "action": "trim_dead_silence",
+                            "source_start_sample": start_sample,
+                            "source_end_sample": end_sample,
+                            "source_start_sec": round(
+                                start_sample / SAMPLE_RATE, 6
+                            ),
+                            "source_end_sec": round(
+                                end_sample / SAMPLE_RATE, 6
+                            ),
+                            "fade_ms": DEAD_SILENCE_FADE_MS,
+                        }
+                    )
+                state.dead_silence_ranges = next_ranges
+                try:
+                    candidate_plan, candidate_graph = _build_once(
+                        media=media,
+                        graph=graph,
+                        rms=rms,
+                        aggressiveness=aggressiveness,
+                        spacing=spacing,
+                        cut_mode=cut_mode,
+                        cut_offset_ms=cut_offset_ms,
+                        handle_check=handle_check,
+                        auto_drop_hallucinations=auto_drop_hallucinations,
+                        auto_drop_retakes=auto_drop_retakes,
+                        state=state,
+                        inspect_long_gaps=inspect_long_gaps,
+                        dry_run=dry_run,
+                        auto_applied_actions=next_actions,
+                    )
+                except PlannerError:
+                    state.dead_silence_ranges = previous_ranges
+                    break
+                candidate_summary = verify.run_read_only_verify(
+                    candidate_plan,
+                    candidate_graph,
+                    audio_16k,
+                    work,
+                    language=language,
+                    model_size=model_size,
+                    hotwords=hotwords,
+                    force_verify=True,
+                    full_verify=full_verify,
+                    model_factory=verify_model_factory,
+                )
+                current_plan = candidate_plan.model_copy(
+                    update={
+                        "verify_summary": candidate_summary,
+                        "verify_cached": False,
+                    }
+                )
+                current_graph = candidate_graph
+                current_summary = candidate_summary
+                if not candidate_summary.dead_silences:
+                    break
+            return current_plan, current_graph, current_summary
+
         signature = verify.compute_plan_signature(plan)
         cached_hit = _verify_cached_hit(
             work,
@@ -2285,6 +2769,12 @@ def build_cut_plan(
                 "verify_cached": cached_hit,
             }
         )
+        if auto_apply_safe_actions:
+            plan, updated_graph, _ = _converge_dead_silences(
+                plan,
+                updated_graph,
+                summary,
+            )
     CutPlan.model_validate(plan.model_dump())
     if not dry_run:
         reports.write_plan_reports(work, plan, updated_graph, rms)

@@ -40,5 +40,7 @@
   "motion_graphics_enabled": true,
   "music_enabled": false,
   "sfx_enabled": false,
-  "hide_v1": false
+  "hide_v1": false,
+  "decup_engine": "vf_cut",
+  "decup_profile": "balanced"
 }

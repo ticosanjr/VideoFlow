@@ -367,6 +367,91 @@ def import_legacy_env(
     }
 
 
+LEGACY_AUTO_KEYS: tuple[str, ...] = (
+    "PEXELS_API_KEY",
+    "PIXABAY_API_KEY",
+    "UNSPLASH_ACCESS_KEY",
+    "COVERR_API_KEY",
+    "FREESOUND_API_KEY",
+    "JAMENDO_CLIENT_ID",
+    "VF_LLM_BASE_URL",
+    "VF_LLM_MODEL",
+    "VF_LLM_API_KEY",
+)
+_LEGACY_ENV_RELATIVE_PATHS: tuple[tuple[str, ...], ...] = (
+    ("Legado", "VF_Studio", ".env"),
+    ("Legado", "BRolling", ".env"),
+)
+
+
+def legacy_env_candidates(root: Path | str | None = None) -> list[Path]:
+    """Locate known legacy ``.env`` files under the workspace/cwd root."""
+    if root is not None:
+        roots = [Path(root).expanduser().resolve()]
+    else:
+        roots = [
+            Path.cwd().resolve(),
+            Path(__file__).resolve().parents[1],
+        ]
+    ordered: list[Path] = []
+    seen: set[str] = set()
+    for base in roots:
+        for parts in _LEGACY_ENV_RELATIVE_PATHS:
+            candidate = base.joinpath(*parts)
+            key = str(candidate)
+            if key in seen:
+                continue
+            seen.add(key)
+            ordered.append(candidate)
+    return ordered
+
+
+def import_legacy_auto(
+    env_path: Path | str | None = None,
+    *,
+    root: Path | str | None = None,
+) -> dict[str, Any]:
+    """Import allowlisted legacy keys without overwriting existing values."""
+    target = (
+        Path(env_path).expanduser()
+        if env_path is not None
+        else user_env_path()
+    )
+    existing = _parse_env_file(target) if target.is_file() else {}
+    imported_keys: list[str] = []
+    skipped_existing_keys: list[str] = []
+    sources_checked: list[str] = []
+    for candidate in legacy_env_candidates(root):
+        if not candidate.is_file():
+            continue
+        resolved_source = str(candidate.expanduser().resolve())
+        sources_checked.append(resolved_source)
+        try:
+            values = _parse_env_file(candidate)
+        except OSError:
+            continue
+        for key in LEGACY_AUTO_KEYS:
+            value = str(values.get(key) or "").strip()
+            if not value:
+                continue
+            if str(existing.get(key) or "").strip():
+                if key not in skipped_existing_keys:
+                    skipped_existing_keys.append(key)
+                continue
+            upsert_env_key(target, key, value)
+            existing[key] = value
+            if key not in imported_keys:
+                imported_keys.append(key)
+    return {
+        "ok": True,
+        "imported_keys": imported_keys,
+        "skipped_existing_keys": skipped_existing_keys,
+        "sources_checked": sources_checked,
+        "legacy_env_detected": bool(sources_checked),
+        "env_path": str(target),
+    }
+
+
 def interactive_menu(
     env_path: Path,
     *,
@@ -542,6 +627,14 @@ def main(
         metavar="CAMINHO",
         help="importa chaves não vazias de Legado/VF_Studio/.env sem sobrescrever",
     )
+    parser.add_argument(
+        "--import-legacy-auto",
+        action="store_true",
+        help=(
+            "detecta Legado/VF_Studio/.env e Legado/BRolling/.env e importa "
+            "apenas chaves conhecidas ausentes/vazias"
+        ),
+    )
     args = parser.parse_args(argv)
     load_workspace_env()
     mirror_path: Path | None = None
@@ -554,6 +647,11 @@ def main(
         if local_env.is_file() and local_env != env_path:
             mirror_path = local_env
             fallback_path = local_env
+
+    if args.import_legacy_auto:
+        payload = import_legacy_auto(env_path=env_path)
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 0
 
     if args.import_legacy is not None:
         if args.import_legacy == "__default__":

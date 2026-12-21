@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import threading
 import time
+import xml.etree.ElementTree as ET
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -147,19 +148,155 @@ def uses_dados_layout(
     return (resolve_project_root(root) / "_dados").is_dir()
 
 
+def _rewrite_sidecar_ref(
+    value: str,
+    old_sidecar: Path,
+    new_sidecar: Path,
+) -> str:
+    if not value or old_sidecar.name not in value:
+        return value
+    old_resolved = old_sidecar.expanduser().resolve()
+    old_variants = {
+        str(old_resolved),
+        old_resolved.as_posix(),
+        old_resolved.as_posix().replace("/", "\\"),
+        str(old_sidecar.expanduser()),
+        old_sidecar.expanduser().as_posix(),
+        old_sidecar.expanduser().as_posix().replace("/", "\\"),
+    }
+    new_abs = new_sidecar.expanduser().resolve().as_posix()
+    updated = value
+    for token in sorted(
+        (item for item in old_variants if item),
+        key=len,
+        reverse=True,
+    ):
+        if token in updated:
+            updated = updated.replace(token, new_abs)
+    if old_sidecar.name in updated:
+        stripped = updated.strip()
+        if stripped == old_sidecar.name:
+            updated = updated.replace(old_sidecar.name, new_sidecar.name)
+        else:
+            updated = new_abs
+    return updated
+
+
+def _rewrite_subtitles_list(
+    text: str,
+    old_sidecar: Path,
+    new_sidecar: Path,
+) -> str:
+    try:
+        payload = json.loads(text)
+    except (ValueError, json.JSONDecodeError):
+        return _rewrite_sidecar_ref(text, old_sidecar, new_sidecar)
+    old_name = old_sidecar.name
+    new_abs = new_sidecar.expanduser().resolve().as_posix()
+    new_name = new_sidecar.name
+
+    def rewrite_value(value: Any) -> Any:
+        if isinstance(value, dict):
+            updated = {key: rewrite_value(item) for key, item in value.items()}
+            file_value = updated.get("file")
+            if isinstance(file_value, str) and old_name in file_value:
+                updated["file"] = (
+                    new_abs
+                    if "/" in file_value.replace("\\", "/")
+                    else new_name
+                )
+            return updated
+        if isinstance(value, list):
+            return [rewrite_value(item) for item in value]
+        if isinstance(value, str) and old_name in value:
+            return new_abs if "/" in value.replace("\\", "/") else new_name
+        return value
+
+    rewritten = rewrite_value(payload)
+    if rewritten == payload and old_name in text:
+        return _rewrite_sidecar_ref(text, old_sidecar, new_sidecar)
+    return json.dumps(rewritten, ensure_ascii=False)
+
+
+def _rewrite_kdenlive_xml(
+    source: Path,
+    *,
+    dest_root: Path,
+    old_sidecar: Path | None,
+    new_sidecar: Path | None,
+) -> bytes:
+    tree = ET.parse(source)
+    root = tree.getroot()
+    root.set("root", dest_root.expanduser().resolve().as_posix())
+    if old_sidecar is not None and new_sidecar is not None:
+        old_name = old_sidecar.name
+        new_abs = new_sidecar.expanduser().resolve().as_posix()
+        for element in root.iter():
+            if element.tag != "property" or not isinstance(element.text, str):
+                continue
+            name = element.get("name") or ""
+            text = element.text
+            if name == "kdenlive:sequenceproperties.subtitlesList":
+                element.text = _rewrite_subtitles_list(
+                    text,
+                    old_sidecar,
+                    new_sidecar,
+                )
+                continue
+            if old_name not in text:
+                continue
+            if name == "av.filename":
+                element.text = new_abs
+            else:
+                element.text = _rewrite_sidecar_ref(
+                    text,
+                    old_sidecar,
+                    new_sidecar,
+                )
+    return ET.tostring(root, encoding="utf-8", xml_declaration=True)
+
+
 def copy_kdenlive_with_sidecar(src: Path, dst: Path) -> None:
-    """Copy a ``.kdenlive`` project together with its ``.ass`` sidecar."""
+    """Copy a ``.kdenlive`` project with sidecar and rewritten root/paths."""
     source = Path(src).expanduser()
     dest = Path(dst).expanduser()
     if source.resolve() == dest.resolve():
         return
     dest.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(source, dest)
-    sidecar = source.with_name(f"{source.name}.ass")
-    if sidecar.is_file():
-        dest_sidecar = dest.with_name(f"{dest.name}.ass")
-        if sidecar.resolve() != dest_sidecar.resolve():
-            shutil.copyfile(sidecar, dest_sidecar)
+    source_sidecar = source.with_name(f"{source.name}.ass")
+    dest_sidecar = dest.with_name(f"{dest.name}.ass")
+    has_sidecar = source_sidecar.is_file()
+    project_root = resolve_project_root(source)
+    try:
+        relative_dest = dest.resolve().relative_to(project_root.resolve())
+    except ValueError:
+        relative_dest = None
+    if relative_dest is not None and "stages" in relative_dest.parts:
+        # Stage snapshots remain byte-identical to the final project.
+        xml_bytes = source.read_bytes()
+        sidecar_bytes = (
+            source_sidecar.read_bytes() if has_sidecar else None
+        )
+        if sidecar_bytes is not None:
+            _write_bytes_atomic(dest_sidecar, sidecar_bytes)
+            alias = dest.parent / source_sidecar.name
+            if (
+                alias.resolve() != dest_sidecar.resolve()
+                and alias.resolve() != source_sidecar.resolve()
+            ):
+                _write_bytes_atomic(alias, sidecar_bytes)
+        _write_bytes_atomic(dest, xml_bytes)
+        return
+    xml_bytes = _rewrite_kdenlive_xml(
+        source,
+        dest_root=dest.parent,
+        old_sidecar=source_sidecar if has_sidecar else None,
+        new_sidecar=dest_sidecar if has_sidecar else None,
+    )
+    sidecar_bytes = source_sidecar.read_bytes() if has_sidecar else None
+    if sidecar_bytes is not None:
+        _write_bytes_atomic(dest_sidecar, sidecar_bytes)
+    _write_bytes_atomic(dest, xml_bytes)
 
 
 def catalog_search_dirs(bases: Sequence[Path]) -> list[Path]:

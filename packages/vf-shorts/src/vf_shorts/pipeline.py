@@ -63,8 +63,10 @@ from vf_core.workspace import (
 )
 
 from .face_tracker import (
+    TRACKING_MODE_CENTER,
     compute_safe_face_crop,
     track_speaker_from_segments_detailed,
+    tracking_mode_for_method,
 )
 from .hook_selector import suggest_short_hooks
 from .models import (
@@ -847,6 +849,7 @@ def _prepare_bottom_cover_clip(
     fps: float,
     motion_index: int,
     source_in_sec: float = 0.0,
+    max_loops: int | None = None,
 ) -> Path:
     """Prepare a cover + Ken Burns bottom clip at exact target geometry."""
     width = int(target_width)
@@ -861,6 +864,9 @@ def _prepare_bottom_cover_clip(
     motion = ("zoom_in", "zoom_out", "pan_left", "pan_right")[int(motion_index) % 4]
     total_frames = 1
     source_in = 0.0
+    loop_count = max(1, int(max_loops)) if max_loops is not None else 1
+    tpad_filter = ""
+    available_duration = 0.0
     if suffix in _IMAGE_EXTENSIONS:
         try:
             with Image.open(source_media) as image:
@@ -887,7 +893,15 @@ def _prepare_bottom_cover_clip(
         available_duration = float(probe.duration_sec) - source_in
         if source_in > 0.0 and available_duration <= 0.0:
             raise ValueError("invalid_bottom_media")
-        motion_duration = min(prepare_sec, max(0.1, available_duration))
+        if max_loops is not None:
+            motion_duration = prepare_sec
+            looped_capacity = max(0.05, available_duration) * loop_count
+            if looped_capacity < prepare_sec - 1e-6:
+                tpad_filter = (
+                    f"tpad=stop_mode=clone:stop_duration={prepare_sec:.6f}"
+                )
+        else:
+            motion_duration = min(prepare_sec, max(0.1, available_duration))
         scale_factor = 1.10
     else:
         raise ValueError("invalid_bottom_media")
@@ -905,8 +919,11 @@ def _prepare_bottom_cover_clip(
             zoom_expr = f"1+0.10*on/{motion_denom}"
         else:
             zoom_expr = f"max(1.0,1.10-0.10*on/{motion_denom})"
+        zoom_prefix = f"{scale_prefix},crop={pre_w}:{pre_h}"
+        if tpad_filter:
+            zoom_prefix += f",{tpad_filter}"
         graph = (
-            f"{scale_prefix},crop={pre_w}:{pre_h},"
+            f"{zoom_prefix},"
             f"zoompan=z='{zoom_expr}':"
             "x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
             f"d=1:s={width}x{height}:fps={frame_rate:.6f},"
@@ -926,9 +943,14 @@ def _prepare_bottom_cover_clip(
         else:
             pan_x = "(in_w-out_w)/2"
             pan_y = f"(in_h-out_h)*t/{duration_expr}"
-        graph = (
+        pan_prefix = (
             f"{scale_prefix},"
-            f"crop={width}:{height}:x='{pan_x}':y='{pan_y}',"
+            f"crop={width}:{height}:x='{pan_x}':y='{pan_y}'"
+        )
+        if tpad_filter:
+            pan_prefix += f",{tpad_filter}"
+        graph = (
+            f"{pan_prefix},"
             f"fps={frame_rate:.6f},format=yuv420p"
         )
 
@@ -951,6 +973,8 @@ def _prepare_bottom_cover_clip(
             str(total_frames),
         ]
     else:
+        if max_loops is not None and loop_count > 1:
+            args += ["-stream_loop", str(loop_count - 1)]
         if source_in > 0.0:
             args += ["-ss", f"{source_in:.6f}"]
         args += [
@@ -1430,6 +1454,7 @@ def _points_from_scene_map(
                 "start_sec": round(overlap_start - float(start_sec), 6),
                 "end_sec": round(overlap_end - float(start_sec), 6),
                 "tracking_method": "scene_map",
+                "tracking_mode": "face" if segment.has_face else "center",
                 "reason": "scene_map_reuse",
                 "frames_decoded": 1 if segment.has_face else 0,
                 "mean_luma": 0.0,
@@ -1509,14 +1534,17 @@ def _rotating_bottom_clips(
     bottom_media_start_sec: float,
     warnings_out: list[str] | None = None,
 ) -> tuple[list[Any], list[KdenliveClipItem], list[Path]]:
-    """Rotate bottom media items every ``window_sec`` (cover/blur).
+    """Rotate bottom media items round-robin with at most 3 loops each.
 
     ``window_sec=None`` picks a proportional window
     (``min(6, max(4, duration / len(paths)))``). Each path is
-    prepared at most once and reused across loops; paths never
+    prepared at most once; after every path reaches 3 occurrences a
+    single extended/frozen tail clip fills the remainder. Paths never
     shown are returned as ``unused_paths``.
     """
     fps = profile.fps_num / max(1, profile.fps_den)
+    if not paths:
+        return [], [], []
     if window_sec is None:
         duration_sec = short_frames / max(1.0, fps)
         window_sec = min(
@@ -1525,18 +1553,83 @@ def _rotating_bottom_clips(
         )
     window_frames = max(1, int(round(float(window_sec) * fps)))
     prepared: dict[Path, dict[str, Any]] = {}
+    occurrences: dict[Path, int] = {path: 0 for path in paths}
+    extension_assets: list[Any] = []
     rect = _static_rect(0, int(top_h), int(target_width), int(bottom_h))
     clips: list[KdenliveClipItem] = []
     cursor = 0
-    window_index = 0
+    next_index = 0
+    max_occurrences = 3
+
+    def _append_clip(entry: dict[str, Any], take: int) -> None:
+        clips.append(
+            KdenliveClipItem(
+                asset_id=entry["asset_id"],
+                timeline_in_frame=cursor,
+                source_in_frame=(
+                    0
+                    if entry["kind"] == "image"
+                    else int(entry.get("source_in_frame", 0))
+                ),
+                duration_frames=take,
+                av_group_key=f"{clean_name}_bottom",
+                crop=entry.get("crop"),
+                transform_keyframes=[
+                    KdenliveTransformKeyframe.model_validate(
+                        dict(entry.get("rect") or rect)
+                    )
+                ],
+            )
+        )
+
     while cursor < short_frames:
-        take_window = min(window_frames, short_frames - cursor)
-        path_idx = window_index % len(paths)
-        path = paths[path_idx]
+        remaining = int(short_frames) - cursor
+        chosen: int | None = None
+        for offset in range(len(paths)):
+            candidate = (next_index + offset) % len(paths)
+            if occurrences.get(paths[candidate], 0) < max_occurrences:
+                chosen = candidate
+                next_index = (candidate + 1) % len(paths)
+                break
+        if chosen is None:
+            if (
+                warnings_out is not None
+                and "short_bottom_media_loop_capped" not in warnings_out
+            ):
+                warnings_out.append("short_bottom_media_loop_capped")
+            last_path = paths[(next_index - 1) % len(paths)]
+            extension_index = (
+                len(paths) + len(prepared) + len(extension_assets) + 1
+            )
+            extension_entry = _prepare_rotating_asset(
+                last_path,
+                index=extension_index,
+                clean_name=clean_name,
+                output=output,
+                profile=profile,
+                target_width=int(target_width),
+                bottom_h=int(bottom_h),
+                fit_mode=fit_mode,
+                short_frames=short_frames,
+                duration_sec=remaining / max(1e-6, fps),
+                warnings_out=warnings_out,
+                max_loops=3,
+            )
+            extension_assets.append(extension_entry["asset"])
+            usable = remaining
+            if extension_entry["kind"] != "image":
+                usable = int(extension_entry.get("usable_frames") or remaining)
+            take = max(1, min(usable, remaining))
+            _append_clip(extension_entry, take)
+            cursor += take
+            if cursor >= int(short_frames):
+                break
+            continue
+        path = paths[chosen]
         if path not in prepared:
             prepared[path] = _prepare_rotating_asset(
                 path,
-                index=path_idx,
+                index=chosen,
                 clean_name=clean_name,
                 output=output,
                 profile=profile,
@@ -1548,48 +1641,19 @@ def _rotating_bottom_clips(
                 warnings_out=warnings_out,
             )
         entry = prepared[path]
-        asset_id = entry["asset_id"]
         if entry["kind"] == "image":
-            clips.append(
-                KdenliveClipItem(
-                    asset_id=asset_id,
-                    timeline_in_frame=cursor,
-                    source_in_frame=0,
-                    duration_frames=take_window,
-                    av_group_key=f"{clean_name}_bottom",
-                    crop=entry.get("crop"),
-                    transform_keyframes=[
-                        KdenliveTransformKeyframe.model_validate(dict(entry.get("rect") or rect))
-                    ],
-                )
-            )
+            take = min(window_frames, remaining)
         else:
-            usable = entry["usable_frames"]
-            source_in = entry["source_in_frame"]
-            remaining = take_window
-            position = cursor
-            while remaining > 0:
-                take = min(usable, remaining)
-                clips.append(
-                    KdenliveClipItem(
-                        asset_id=asset_id,
-                        timeline_in_frame=position,
-                        source_in_frame=source_in,
-                        duration_frames=take,
-                        av_group_key=f"{clean_name}_bottom",
-                        crop=entry.get("crop"),
-                        transform_keyframes=[
-                            KdenliveTransformKeyframe.model_validate(
-                                dict(entry.get("rect") or rect)
-                            )
-                        ],
-                    )
-                )
-                position += take
-                remaining -= take
-        cursor += take_window
-        window_index += 1
-    final_assets = [item["asset"] for item in prepared.values()]
+            usable = int(entry.get("usable_frames") or window_frames)
+            take = min(window_frames, usable, remaining)
+        if take <= 0:
+            break
+        _append_clip(entry, take)
+        cursor += take
+        occurrences[path] = occurrences.get(path, 0) + 1
+    final_assets = [
+        item["asset"] for item in prepared.values()
+    ] + extension_assets
     unused_paths = [path for path in paths if path not in prepared]
     return final_assets, clips, unused_paths
 
@@ -1717,6 +1781,7 @@ def _prepare_rotating_asset(
     short_frames: int,
     duration_sec: float,
     warnings_out: list[str] | None = None,
+    max_loops: int | None = None,
 ) -> dict[str, Any]:
     """Prepare one rotating bottom item (cover MKV or blur proxy)."""
     asset_id = f"{clean_name}_bottom{index}"
@@ -1751,6 +1816,7 @@ def _prepare_rotating_asset(
             duration_sec=float(duration_sec),
             fps=fps,
             motion_index=int(index),
+            max_loops=max_loops,
         )
         try:
             prepared_probe = probe_media(prepared)
@@ -1896,6 +1962,7 @@ def _prepare_single_bottom_cover(
         raise ValueError("invalid_bottom_media")
     broll_dir = output / clean_name / "_dados" / "assets" / "broll"
     prepared_path = bottom_path
+    source_duration_sec = 0.0
     if suffix in _VIDEO_EXTENSIONS:
         try:
             probe = probe_media(bottom_path)
@@ -1921,6 +1988,10 @@ def _prepare_single_bottom_cover(
                 raise ValueError("invalid_bottom_media") from exc
             if not probe.has_video:
                 raise ValueError("invalid_bottom_media")
+        source_duration_sec = max(
+            0.05,
+            float(probe.duration_sec) - float(source_in_sec or 0.0),
+        )
     prepared = _prepare_bottom_cover_clip(
         prepared_path,
         broll_dir / f"{clean_name}_bottom.mkv",
@@ -1930,6 +2001,7 @@ def _prepare_single_bottom_cover(
         fps=float(fps),
         motion_index=0,
         source_in_sec=(float(source_in_sec) if source_in_sec else 0.0),
+        max_loops=3 if suffix in _VIDEO_EXTENSIONS else None,
     )
     try:
         prepared_probe = probe_media(prepared)
@@ -1958,22 +2030,69 @@ def _prepare_single_bottom_cover(
         audio_index=-1,
     )
     rect = _static_rect(0, int(top_h), int(target_width), int(bottom_h))
+    transform = [KdenliveTransformKeyframe.model_validate(dict(rect))]
     clips: list[KdenliveClipItem] = []
     cursor = 0
-    while cursor < int(short_frames):
-        take = min(usable, int(short_frames) - cursor)
+    total_frames_target = int(short_frames)
+    loop_frames = 0
+    if suffix in _VIDEO_EXTENSIONS:
+        loop_frames = max(
+            1,
+            min(
+                total_frames_target,
+                int(round(source_duration_sec * float(fps))),
+            ),
+        )
+    if loop_frames > 0:
+        source_cursor = 0
+        for _loop_index in range(3):
+            if cursor >= total_frames_target:
+                break
+            take = min(loop_frames, total_frames_target - cursor)
+            clips.append(
+                KdenliveClipItem(
+                    asset_id=asset.asset_id,
+                    timeline_in_frame=cursor,
+                    source_in_frame=source_cursor,
+                    duration_frames=take,
+                    av_group_key=f"{clean_name}_bottom",
+                    crop=None,
+                    transform_keyframes=transform,
+                )
+            )
+            cursor += take
+            source_cursor += take
+        if cursor < total_frames_target:
+            if (
+                warnings_out is not None
+                and "short_bottom_media_loop_capped" not in warnings_out
+            ):
+                warnings_out.append("short_bottom_media_loop_capped")
+            remaining = total_frames_target - cursor
+            clips.append(
+                KdenliveClipItem(
+                    asset_id=asset.asset_id,
+                    timeline_in_frame=cursor,
+                    source_in_frame=cursor,
+                    duration_frames=remaining,
+                    av_group_key=f"{clean_name}_bottom",
+                    crop=None,
+                    transform_keyframes=transform,
+                )
+            )
+            cursor = total_frames_target
+    else:
         clips.append(
             KdenliveClipItem(
                 asset_id=asset.asset_id,
-                timeline_in_frame=cursor,
+                timeline_in_frame=0,
                 source_in_frame=0,
-                duration_frames=take,
+                duration_frames=total_frames_target,
                 av_group_key=f"{clean_name}_bottom",
                 crop=None,
-                transform_keyframes=[KdenliveTransformKeyframe.model_validate(dict(rect))],
+                transform_keyframes=transform,
             )
         )
-        cursor += take
     return asset, clips
 
 
@@ -2185,6 +2304,7 @@ def create_short_project(
     clean_name_early = _sanitize_name(short_name)
     points: list[FaceTrackPoint] = []
     tracking_method = "centered_fallback"
+    tracking_mode = TRACKING_MODE_CENTER
     segment_tracking: list[dict[str, Any]] = []
     short_warnings: list[str] = []
     bottom_media_repeat_factor = 0.0
@@ -2243,7 +2363,8 @@ def create_short_project(
                 source_segments,
                 progress_dir=output / clean_name_early / "work",
             )
-    if tracking_method == "centered_fallback":
+    tracking_mode = tracking_mode_for_method(tracking_method)
+    if tracking_mode == TRACKING_MODE_CENTER:
         short_warnings.append("face_tracking_fallback_centered")
     pip_face_box: tuple[float, float, float, float] = (
         0.5,
@@ -2252,7 +2373,7 @@ def create_short_project(
         0.30,
     )
     if layout == "broll_with_face_pip":
-        if points and tracking_method != "centered_fallback":
+        if points and tracking_mode != TRACKING_MODE_CENTER:
             pip_face_box = _segment_face_box(
                 points,
                 clip_start=0.0,
@@ -2375,7 +2496,7 @@ def create_short_project(
         pip_clips: list[KdenliveClipItem] = []
         source_clips = list(source_video_track.clips) if source_video_track is not None else []
         for pip_index, source_clip in enumerate(source_clips, start=1):
-            if points and tracking_method != "centered_fallback":
+            if points and tracking_mode != TRACKING_MODE_CENTER:
                 _seg_cx, _seg_cy, _seg_bw, _seg_bh = _segment_face_box(
                     points,
                     clip_start=source_clip.timeline_in_frame / _fps_pip,
@@ -3202,6 +3323,7 @@ def create_short_project(
         face_points=len(points),
         subtitle_ass_path=(str(subtitle_path) if subtitle_path is not None else ""),
         tracking_method=tracking_method,
+        tracking_mode=tracking_mode,
         speaker_cx_median=speaker_cx_median,
         qa_sheet_path=qa_sheet_path_str,
         upload_md_path=str(upload_md_path.resolve()),

@@ -1180,13 +1180,28 @@ def _synthesize_broll_pip_entries(
     """Synthesize synchronized V3 narrator PiPs for B-roll PiP slots."""
     entries = list(video_entries)
     if job.hide_v1:
+        has_requested_pip = any(
+            stage == "broll"
+            and entry.approved
+            and (entry.meta or {}).get("pip_narrator") is True
+            for stage, entry in video_entries
+        )
+        if has_requested_pip:
+            warnings.warn(
+                "pip_skipped_hide_v1",
+                RuntimeWarning,
+                stacklevel=2,
+            )
         return entries
     existing_v3: list[tuple[float, float]] = [
         (float(entry.start_sec), float(entry.end_sec))
         for _stage, entry in entries
         if entry.approved and _is_pip_v3_entry(entry)
     ]
-    from .multi_source import build_narrator_pip_entry
+    from .multi_source import (
+        build_narrator_pip_entry,
+        map_edited_window_to_source_clips,
+    )
 
     profile = base.profile
     base_source = Path(base.source_video).expanduser()
@@ -1234,7 +1249,11 @@ def _synthesize_broll_pip_entries(
                     )
                     continue
                 source_video = candidate.resolve()
-        segments = map_edited_window_to_source(base, entry_start, entry_end)
+        segments = map_edited_window_to_source_clips(
+            base,
+            entry_start,
+            entry_end,
+        )
         corner = str(meta.get("pip_corner") or "bottom_right")
         face_box = meta.get("pip_face_box")
         for segment in segments:
@@ -1242,7 +1261,10 @@ def _synthesize_broll_pip_entries(
             seg_end = float(segment["edited_end_sec"])
             if seg_end <= seg_start:
                 continue
-            source_start = float(segment["source_start_sec"])
+            source_in_frame = int(segment["source_in_frame"])
+            duration_frames = int(segment["duration_frames"])
+            if duration_frames <= 0:
+                continue
             try:
                 pip_entry = build_narrator_pip_entry(
                     source_path=source_video,
@@ -1254,14 +1276,9 @@ def _synthesize_broll_pip_entries(
                 )
             except ValueError:
                 continue
-            source_in_frame = _frame_at(source_start, profile)
-            duration_frames = max(
-                1,
-                _frame_at(seg_end, profile) - _frame_at(seg_start, profile),
-            )
             pip_meta = dict(pip_entry.meta or {})
             pip_meta["kind"] = "narrator_pip"
-            pip_meta["source_in_frame"] = int(source_in_frame)
+            pip_meta["source_in_frame"] = source_in_frame
             pip_meta["asset_duration_frames"] = int(
                 source_in_frame + duration_frames
             )
@@ -1344,6 +1361,13 @@ def compile_envelope_kdenlive(
     base = _load_base_timeline(job, job_path)
     assets = [asset.model_copy(deep=True) for asset in base.assets]
     tracks = [track.model_copy(deep=True) for track in base.tracks]
+    # Drop empty auxiliary placeholder tracks (e.g. reserved V2 before any
+    # approved B-roll slot) so allocation never shifts V2 to V3.
+    tracks = [
+        track
+        for track in tracks
+        if track.clips or track.name in {"A1", "V1"}
+    ]
     if job.hide_v1:
         tracks = [
             track.model_copy(update={"clips": []})

@@ -652,6 +652,8 @@ def _batch_sync(
 ) -> tuple[dict[str, MediaProbe], dict[str, BaseException]]:
     probes: dict[str, MediaProbe] = {}
     errors: dict[str, BaseException] = {}
+    if not jobs:
+        return probes, errors
     session: MotionBrowserSession | None = None
     browser = shared_browser
     if browser is None:

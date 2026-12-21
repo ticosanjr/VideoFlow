@@ -7,11 +7,16 @@ import inspect
 import re
 import threading
 import unicodedata
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import numpy as np
+from vf_core.video_cache import (
+    load_shared_asr_cache,
+    save_shared_asr_cache,
+)
 
 from .acoustic import BIN_SAMPLES_16K, BIN_SAMPLES_48K, estimate_noise_floor_db
 from .media import register_windows_cuda_dlls
@@ -1015,6 +1020,228 @@ def _run_transcriber(
     return words, detected_language, language_probability
 
 
+def _shared_decup_word_payload(
+    word: RawAsrWord,
+) -> dict[str, object]:
+    return {
+        "text": word.text,
+        "start_sample": int(word.start_sample),
+        "end_sample": int(word.end_sample),
+        "probability": word.probability,
+        "no_speech_prob": float(word.no_speech_prob),
+        "vad_prob": float(word.vad_prob),
+    }
+
+
+def _shared_decup_segments(
+    words: Sequence[RawAsrWord],
+    non_speech_spans: Sequence[tuple[int, int, float]],
+) -> list[dict[str, object]]:
+    segments: list[dict[str, object]] = []
+    ordered = sorted(words, key=lambda word: int(word.start_sample))
+    if ordered:
+        groups: list[list[RawAsrWord]] = [[ordered[0]]]
+        max_gap = int(round(0.75 * SAMPLE_RATE))
+        for word in ordered[1:]:
+            if (
+                int(word.start_sample)
+                - int(groups[-1][-1].end_sample)
+                > max_gap
+            ):
+                groups.append([word])
+            else:
+                groups[-1].append(word)
+        for index, group in enumerate(groups):
+            start_sample = int(group[0].start_sample)
+            end_sample = max(
+                int(group[-1].end_sample),
+                start_sample + 1,
+            )
+            segments.append(
+                {
+                    "clip_id": index,
+                    "kind": "speech",
+                    "start_sample": start_sample,
+                    "end_sample": end_sample,
+                    "text": " ".join(word.text for word in group),
+                    "flags": [],
+                    "peak_db": -20.0,
+                    "retake_group": None,
+                    "no_speech_prob": float(group[0].no_speech_prob),
+                    "vad_speech_prob": float(group[0].vad_prob),
+                    "protected_left": False,
+                    "protected_right": False,
+                    "trimmed_left": False,
+                    "trimmed_right": False,
+                }
+            )
+    offset = len(segments)
+    for index, (start_sample, end_sample, peak_db) in enumerate(
+        non_speech_spans
+    ):
+        segments.append(
+            {
+                "clip_id": offset + index,
+                "kind": "non_speech_audio",
+                "start_sample": int(start_sample),
+                "end_sample": int(max(end_sample, start_sample + 1)),
+                "text": "",
+                "flags": ["NON_SPEECH_AUDIO"],
+                "peak_db": float(peak_db),
+                "retake_group": None,
+                "no_speech_prob": 0.0,
+                "vad_speech_prob": 0.0,
+                "protected_left": False,
+                "protected_right": False,
+                "trimmed_left": False,
+                "trimmed_right": False,
+            }
+        )
+    return segments
+
+
+def _shared_decup_cache_payload(
+    result: AsrTranscriptionResult,
+) -> dict[str, object]:
+    return {
+        "engine": "vf_decup",
+        "language": result.language,
+        "language_probability": float(result.language_probability),
+        "duration_sec": float(result.duration_sec),
+        "model_size": result.model_size,
+        "device": result.device_used,
+        "device_used": result.device_used,
+        "device_requested": result.device_requested,
+        "cuda_fallback_reason": result.cuda_fallback_reason,
+        "compute_type": result.compute_type,
+        "chunk_count": int(result.chunk_count),
+        "batch_count": int(result.chunk_count),
+        "vad_probs_10ms": [
+            round(float(value), 6)
+            for value in np.asarray(
+                result.vad_probs_10ms,
+                dtype=np.float64,
+            ).ravel().tolist()
+        ],
+        "words": [
+            _shared_decup_word_payload(word) for word in result.words
+        ],
+        "segments": _shared_decup_segments(
+            result.words,
+            result.non_speech_spans,
+        ),
+    }
+
+
+def _restore_shared_decup_result(
+    payload: Mapping[str, object],
+    *,
+    model_size: str,
+    language: str = "pt",
+    audio_duration_sec: float,
+) -> AsrTranscriptionResult | None:
+    raw_words = payload.get("words")
+    if not isinstance(raw_words, list):
+        return None
+    total_samples = max(
+        0,
+        int(round(audio_duration_sec * SAMPLE_RATE)),
+    )
+    words: list[RawAsrWord] = []
+    for item in raw_words:
+        if not isinstance(item, Mapping):
+            continue
+        text = str(item.get("text") or item.get("word") or "").strip()
+        if not text:
+            continue
+        try:
+            start = max(0, int(item.get("start_sample", 0)))
+            end = max(start + 1, int(item.get("end_sample", start)))
+        except (TypeError, ValueError):
+            continue
+        if total_samples > 0:
+            start = min(start, max(0, total_samples - 1))
+            end = min(max(end, start + 1), total_samples)
+        words.append(
+            RawAsrWord(
+                text=text,
+                start_sample=start,
+                end_sample=end,
+                probability=_sanitize_probability(
+                    item.get("probability")
+                ),
+                no_speech_prob=_clamp_prob(
+                    item.get("no_speech_prob", 0.0)
+                ),
+                vad_prob=_clamp_prob(item.get("vad_prob", 1.0), 1.0),
+            )
+        )
+    raw_vad = payload.get("vad_probs_10ms")
+    if isinstance(raw_vad, list):
+        vad_probs = np.asarray(raw_vad, dtype=np.float64)
+        if vad_probs.ndim != 1:
+            vad_probs = np.asarray([], dtype=np.float64)
+    else:
+        expected_bins = max(
+            0,
+            int(int(audio_duration_sec * ASR_SAMPLE_RATE) // BIN_SAMPLES_16K),
+        )
+        vad_probs = np.zeros(expected_bins, dtype=np.float64)
+    raw_segments = payload.get("segments")
+    non_speech_spans: list[tuple[int, int, float]] = []
+    if isinstance(raw_segments, list):
+        for item in raw_segments:
+            if not isinstance(item, Mapping):
+                continue
+            if str(item.get("kind") or "") != "non_speech_audio":
+                continue
+            try:
+                start = max(0, int(item.get("start_sample", 0)))
+                end = max(start + 1, int(item.get("end_sample", start)))
+                peak = float(item.get("peak_db", -20.0) or -20.0)
+            except (TypeError, ValueError):
+                continue
+            non_speech_spans.append((start, end, peak))
+    try:
+        language_probability = float(
+            payload.get("language_probability", 0.0) or 0.0
+        )
+    except (TypeError, ValueError):
+        language_probability = 0.0
+    try:
+        duration_sec = float(
+            payload.get("duration_sec", audio_duration_sec)
+            or audio_duration_sec
+        )
+    except (TypeError, ValueError):
+        duration_sec = audio_duration_sec
+    device_used = str(payload.get("device_used") or "cpu")
+    device_requested = str(
+        payload.get("device_requested") or device_used
+    )
+    fallback_reason = payload.get("cuda_fallback_reason")
+    return AsrTranscriptionResult(
+        words=words,
+        vad_probs_10ms=vad_probs,
+        non_speech_spans=non_speech_spans,
+        language=str(payload.get("language") or language or ""),
+        language_probability=language_probability,
+        duration_sec=duration_sec,
+        model_size=str(payload.get("model_size") or model_size),
+        device_used=device_used,
+        device_requested=device_requested,
+        compute_type=str(payload.get("compute_type") or "int8"),
+        cuda_fallback_reason=(
+            str(fallback_reason) if fallback_reason else None
+        ),
+        chunk_count=int(
+            payload.get("chunk_count")
+            or payload.get("batch_count")
+            or 0
+        ),
+    )
+
+
 def transcribe_audio_batched(
     audio_16k: np.ndarray,
     rms_db_10ms: np.ndarray,
@@ -1029,6 +1256,7 @@ def transcribe_audio_batched(
     vad_threshold: float = VAD_THRESHOLD,
     non_speech_min_sec: float = NON_SPEECH_MIN_DURATION_SEC,
     non_speech_min_db: float = NON_SPEECH_MIN_PEAK_DB,
+    video_path: str | Path | None = None,
 ) -> AsrTranscriptionResult:
     """Transcribe VAD macro-chunks with Whisper batched on GPU when possible."""
     audio = np.asarray(audio_16k, dtype=np.float32)
@@ -1036,6 +1264,22 @@ def transcribe_audio_batched(
         raise ValueError("audio_16k must be a one-dimensional array")
     rms = np.asarray(rms_db_10ms, dtype=np.float64)
     duration_sec = audio.size / ASR_SAMPLE_RATE
+    if video_path is not None:
+        cached_payload = load_shared_asr_cache(
+            Path(str(video_path)),
+            model_size,
+            language or "",
+            glossary=glossary,
+        )
+        if cached_payload is not None:
+            restored = _restore_shared_decup_result(
+                cached_payload,
+                model_size=model_size,
+                language=language,
+                audio_duration_sec=duration_sec,
+            )
+            if restored is not None:
+                return restored
     vad_probs = compute_vad_probs_10ms(audio, vad_probs_fn=vad_probs_fn)
     noise_floor_db = estimate_noise_floor_db(rms)
     chunks, non_speech_spans = build_macro_chunks(
@@ -1103,7 +1347,7 @@ def transcribe_audio_batched(
             "int8",
         )
 
-    return AsrTranscriptionResult(
+    result = AsrTranscriptionResult(
         words=words,
         vad_probs_10ms=vad_probs,
         non_speech_spans=non_speech_spans,
@@ -1117,6 +1361,15 @@ def transcribe_audio_batched(
         cuda_fallback_reason=fallback_reason,
         chunk_count=len(chunks),
     )
+    if video_path is not None:
+        save_shared_asr_cache(
+            Path(str(video_path)),
+            model_size,
+            language or "",
+            _shared_decup_cache_payload(result),
+            glossary=glossary,
+        )
+    return result
 
 
 def sample_audio_for_glossary(

@@ -24,6 +24,8 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
+import numpy as np
+
 from vf_core import (
     EditPlan,
     GoldenReferenceSpec,
@@ -37,7 +39,7 @@ from vf_core import (
 ROOT = Path(__file__).resolve().parent.parent
 RECIPE_SLUG = "teste_completo"
 SAMPLE_RATE = 48000
-FIXTURE_VERSION = 2
+FIXTURE_VERSION = 4
 BROLL_WIDTH = 1920
 BROLL_HEIGHT = 1080
 SHOWCASE_CAPTION_STYLE_ROTATION: tuple[str, ...] = (
@@ -72,7 +74,7 @@ BROLL_VIDEO_SPECS: tuple[dict[str, Any], ...] = (
         "key": "vault_clip",
         "filename": "vault_clip.mp4",
         "fps": 30,
-        "duration_sec": 3.0,
+        "duration_sec": 5.0,
         "title": "Vault Showcase Clip 1",
         "label": "B-ROLL 1 · TECH",
         "subtitle": "1920x1080 · 30fps",
@@ -85,7 +87,7 @@ BROLL_VIDEO_SPECS: tuple[dict[str, Any], ...] = (
         "key": "vault_clip_2",
         "filename": "vault_clip_2.mp4",
         "fps": 60,
-        "duration_sec": 3.0,
+        "duration_sec": 5.0,
         "title": "Vault Showcase Clip 2",
         "label": "B-ROLL 2 · 60FPS",
         "subtitle": "Mixed FPS stress",
@@ -98,7 +100,7 @@ BROLL_VIDEO_SPECS: tuple[dict[str, Any], ...] = (
         "key": "vault_clip_3",
         "filename": "vault_clip_3.mp4",
         "fps": 30,
-        "duration_sec": 3.0,
+        "duration_sec": 5.0,
         "title": "Vault Showcase Clip 3",
         "label": "B-ROLL 3 · STUDIO",
         "subtitle": "Fechamento editorial",
@@ -188,20 +190,20 @@ SFX_SPECS: tuple[dict[str, Any], ...] = (
 MUSIC_SPECS: tuple[dict[str, Any], ...] = (
     {
         "key": "music_tech",
-        "filename": "music_tech.wav",
+        "filename": "music_01.wav",
         "title": "Showcase Music Tech",
         "tag": "music:tech",
-        "duration_sec": 11.5,
+        "duration_sec": 60.0,
         "bpm": 120.0,
         "musical_key": "C",
         "chords": ((261.63, 329.63, 392.0), (293.66, 369.99, 440.0)),
     },
     {
         "key": "music_ambient",
-        "filename": "music_ambient.wav",
+        "filename": "music_02.wav",
         "title": "Showcase Music Ambient",
         "tag": "music:ambient",
-        "duration_sec": 11.5,
+        "duration_sec": 60.0,
         "bpm": 70.0,
         "musical_key": "Am",
         "chords": ((220.0, 261.63, 329.63), (196.0, 246.94, 293.66)),
@@ -581,39 +583,83 @@ def _generate_sfx_wave(path: Path, spec: dict[str, Any], index: int) -> Path:
 
 
 def _generate_music_wave(path: Path, spec: dict[str, Any], index: int) -> Path:
+    _ = index
     duration = float(spec["duration_sec"])
     total = max(1, int(round(duration * SAMPLE_RATE)))
     chords = tuple(spec.get("chords") or ((261.63, 329.63, 392.0),))
     bpm = float(spec.get("bpm") or 90.0)
     beat_sec = 60.0 / max(30.0, bpm)
     is_tech = "tech" in str(spec.get("tag") or "").lower()
-    left = array("h")
-    right = array("h")
+    t = np.arange(total, dtype=np.float64) / float(SAMPLE_RATE)
+    chord_span = max(0.5, beat_sec * 4.0)
+    chord_indices = (
+        (t / chord_span).astype(np.int64) % max(1, len(chords))
+    )
+    max_voices = max(len(chord) for chord in chords)
+    value_l = np.zeros(total, dtype=np.float64)
+    value_r = np.zeros(total, dtype=np.float64)
     two_pi = 2.0 * math.pi
-    for sample_index in range(total):
-        t = sample_index / SAMPLE_RATE
-        chord = chords[int(t / max(0.5, beat_sec * 4.0)) % len(chords)]
-        value_l = 0.0
-        value_r = 0.0
-        for voice_index, freq in enumerate(chord):
-            phase = two_pi * freq * t
-            slow = 0.72 + 0.28 * math.sin(two_pi * (0.22 + 0.03 * voice_index) * t)
-            value_l += math.sin(phase + 0.25 * voice_index) * slow
-            value_r += math.sin(phase + 0.55 + 0.35 * voice_index) * slow
-        if is_tech:
-            pulse = (t % beat_sec) / beat_sec
-            beat = math.exp(-pulse * 9.0)
-            bass = math.sin(two_pi * 65.41 * t) * beat * 0.7
-            value_l += bass
-            value_r += bass
-        value_l *= 0.21
-        value_r *= 0.21
-        edge = min(1.0, t / 0.08, max(0.0, duration - t) / 0.12)
-        value_l *= max(0.0, edge)
-        value_r *= max(0.0, edge)
-        left.append(int(value_l * 32767.0))
-        right.append(int(value_r * 32767.0))
-    return _write_pcm_wave(path, left, right)
+    for voice_index in range(max_voices):
+        frequencies = np.asarray(
+            [
+                float(chord[voice_index])
+                if voice_index < len(chord)
+                else 0.0
+                for chord in chords
+            ],
+            dtype=np.float64,
+        )
+        freq = frequencies[chord_indices]
+        voice_mask = freq > 0.0
+        phase = two_pi * freq * t
+        slow = 0.72 + 0.28 * np.sin(
+            two_pi * (0.22 + 0.03 * voice_index) * t
+        )
+        value_l += np.where(
+            voice_mask,
+            np.sin(phase + 0.25 * voice_index) * slow,
+            0.0,
+        )
+        value_r += np.where(
+            voice_mask,
+            np.sin(phase + 0.55 + 0.35 * voice_index) * slow,
+            0.0,
+        )
+    if is_tech:
+        pulse = (t % beat_sec) / beat_sec
+        beat = np.exp(-pulse * 9.0)
+        bass = np.sin(two_pi * 65.41 * t) * beat * 0.7
+        value_l += bass
+        value_r += bass
+    value_l *= 0.21
+    value_r *= 0.21
+    edge = np.minimum(
+        1.0,
+        np.minimum(
+            t / 0.08,
+            np.maximum(0.0, duration - t) / 0.12,
+        ),
+    )
+    edge = np.maximum(0.0, edge)
+    left = np.clip(
+        np.rint(value_l * edge * 32767.0),
+        -32768,
+        32767,
+    ).astype(np.int16)
+    right = np.clip(
+        np.rint(value_r * edge * 32767.0),
+        -32768,
+        32767,
+    ).astype(np.int16)
+    stereo = np.empty(total * 2, dtype=np.int16)
+    stereo[0::2] = left
+    stereo[1::2] = right
+    with wave.open(str(path), "wb") as handle:
+        handle.setnchannels(2)
+        handle.setsampwidth(2)
+        handle.setframerate(SAMPLE_RATE)
+        handle.writeframes(stereo.tobytes())
+    return path
 
 
 def _media_paths(fixtures_dir: Path) -> dict[str, Any]:
@@ -645,9 +691,10 @@ def _media_paths(fixtures_dir: Path) -> dict[str, Any]:
         sfx_paths.append(path)
     paths["sfx_files"] = sfx_paths
     music_paths: list[Path] = []
-    for spec in MUSIC_SPECS:
+    for index, spec in enumerate(MUSIC_SPECS, start=1):
         path = fixtures_dir / str(spec["filename"])
         paths[str(spec["key"])] = path
+        paths[f"music_{index:02d}"] = path
         music_paths.append(path)
     paths["music_files"] = music_paths
     return paths
@@ -715,7 +762,7 @@ def _ffmpeg_media(
         image_path=pool_still,
         dest=b_roll_source,
         fps=30,
-        duration=3.0,
+        duration=5.0,
         tone_hz=330.0,
     )
     # Three distinct 1920x1080 B-roll videos, mixing 30 and 60 fps.
@@ -760,7 +807,7 @@ def _ffmpeg_media(
         _generate_sfx_wave(paths[str(spec["key"])], spec, index)
     for index, spec in enumerate(MUSIC_SPECS):
         _generate_music_wave(paths[str(spec["key"])], spec, index)
-    # Vertical short fixture (kept light; not a B-roll asset).
+    # Vertical short fixture: 8 s, 1080x1920, two visual/audio scenes.
     short_vertical = paths["short_vertical"]
     _run(
         [
@@ -772,13 +819,30 @@ def _ffmpeg_media(
             "-f",
             "lavfi",
             "-i",
-            "testsrc2=size=360x640:rate=30:duration=3.0",
+            "testsrc2=size=1080x1920:rate=30:duration=4.0",
             "-f",
             "lavfi",
             "-i",
-            "sine=frequency=440:sample_rate=48000:duration=3.0",
+            "testsrc=size=1080x1920:rate=30:duration=4.0",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=330:sample_rate=48000:duration=4.0",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=660:sample_rate=48000:duration=4.0",
+            "-filter_complex",
+            (
+                "[0:v][1:v]concat=n=2:v=1:a=0[v];"
+                "[2:a][3:a]concat=n=2:v=0:a=1[a]"
+            ),
+            "-map",
+            "[v]",
+            "-map",
+            "[a]",
             "-t",
-            "3.0",
+            "8.0",
             "-c:v",
             "libx264",
             "-preset",
@@ -788,7 +852,7 @@ def _ffmpeg_media(
             "-c:a",
             "aac",
             "-b:a",
-            "96k",
+            "128k",
             "-ar",
             str(SAMPLE_RATE),
             "-ac",
@@ -797,26 +861,38 @@ def _ffmpeg_media(
         ]
     )
     short_transcript = paths["short_transcript"]
-    words = [
-        "Short",
-        "vertical",
-        "de",
-        "demonstracao",
-        "VideoFlow",
-        "Studio",
-    ]
-    step = 3.0 / len(words)
-    edited_words = [
-        {
-            "word": word,
-            "edited_start_sec": round(index * step, 4),
-            "edited_end_sec": round((index + 1) * step, 4),
-            "source_start_sec": round(index * step, 4),
-            "source_end_sec": round((index + 1) * step, 4),
-            "clip_id": "short_clip_0",
-        }
-        for index, word in enumerate(words)
-    ]
+    scene_texts = (
+        ("Cena", "um", "short", "vertical", "com", "movimento"),
+        ("Cena", "dois", "audio", "modulado", "VideoFlow", "Studio"),
+    )
+    sentences: list[dict[str, Any]] = []
+    for scene_index, words in enumerate(scene_texts):
+        start_sec = float(scene_index * 4.0)
+        end_sec = float((scene_index + 1) * 4.0)
+        step = (end_sec - start_sec) / len(words)
+        edited_words = [
+            {
+                "word": word,
+                "edited_start_sec": round(start_sec + index * step, 4),
+                "edited_end_sec": round(start_sec + (index + 1) * step, 4),
+                "source_start_sec": round(start_sec + index * step, 4),
+                "source_end_sec": round(start_sec + (index + 1) * step, 4),
+                "clip_id": f"short_clip_{scene_index}",
+            }
+            for index, word in enumerate(words)
+        ]
+        sentences.append(
+            {
+                "id": scene_index,
+                "clip_id": f"short_clip_{scene_index}",
+                "edited_start_sec": start_sec,
+                "edited_end_sec": end_sec,
+                "source_start_sec": start_sec,
+                "source_end_sec": end_sec,
+                "text": " ".join(words),
+                "words": edited_words,
+            }
+        )
     _write_json_atomic(
         short_transcript,
         {
@@ -826,21 +902,10 @@ def _ffmpeg_media(
             "source_video": str(short_vertical.resolve()),
             "fps_num": 30,
             "fps_den": 1,
-            "width": 360,
-            "height": 640,
-            "edited_duration_sec": 3.0,
-            "sentences": [
-                {
-                    "id": 0,
-                    "clip_id": "short_clip_0",
-                    "edited_start_sec": 0.0,
-                    "edited_end_sec": 3.0,
-                    "source_start_sec": 0.0,
-                    "source_end_sec": 3.0,
-                    "text": " ".join(words),
-                    "words": edited_words,
-                }
-            ],
+            "width": 1080,
+            "height": 1920,
+            "edited_duration_sec": 8.0,
+            "sentences": sentences,
         },
     )
     return {**paths, "speech_wav_duration": duration}
@@ -1189,6 +1254,7 @@ def _finalize_vault_info(
             "title": str(record.get("title") or ""),
             "tags": tags,
             "required_tag": required,
+            "status": "approved",
         }
 
     video_items = [

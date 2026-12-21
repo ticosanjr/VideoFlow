@@ -13,7 +13,9 @@ import json
 import os
 import re
 import shutil
+import threading
 import time
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, Literal
 
@@ -32,21 +34,141 @@ def is_shared_cache_disabled() -> bool:
     return value in _SHARED_CACHE_DISABLED_VALUES
 
 
+_FINGERPRINT_CACHE_LIMIT = 512
+_FINGERPRINT_MEMORY_CACHE: dict[tuple[str, int, int], str] = {}
+_FINGERPRINT_CACHE_LOCK = threading.Lock()
+
+
+def clear_fingerprint_cache() -> None:
+    """Clear the in-memory stat-keyed video fingerprint cache."""
+    with _FINGERPRINT_CACHE_LOCK:
+        _FINGERPRINT_MEMORY_CACHE.clear()
+
+
+def _fingerprint_cache_path(video_path: Path) -> Path:
+    env_value = os.environ.get("VF_STUDIO_VIDEO_CACHE_DIR", "").strip()
+    if env_value:
+        return Path(env_value).expanduser() / "_fingerprints.json"
+    return (
+        Path(video_path).expanduser().resolve().parent
+        / "_vf_cache"
+        / "_fingerprints.json"
+    )
+
+
+def _fingerprint_disk_key(path_key: str, mtime_ns: int, size: int) -> str:
+    return f"{path_key}|{int(mtime_ns)}|{int(size)}"
+
+
+def _read_persistent_fingerprints(path: Path) -> dict[str, str]:
+    try:
+        if not path.is_file():
+            return {}
+        payload = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError, json.JSONDecodeError):
+        return {}
+    if not isinstance(payload, dict):
+        return {}
+    raw_entries = (
+        payload.get("entries")
+        if isinstance(payload.get("entries"), dict)
+        else payload
+    )
+    if not isinstance(raw_entries, dict):
+        return {}
+    entries: dict[str, str] = {}
+    for key, value in raw_entries.items():
+        if not isinstance(key, str) or not isinstance(value, str):
+            continue
+        candidate = value.strip().lower()
+        if len(candidate) != 64:
+            continue
+        try:
+            int(candidate, 16)
+        except ValueError:
+            continue
+        entries[key] = candidate
+    return entries
+
+
+def _remember_fingerprint_locked(
+    memory_key: tuple[str, int, int],
+    fingerprint: str,
+) -> None:
+    _FINGERPRINT_MEMORY_CACHE[memory_key] = fingerprint
+    if len(_FINGERPRINT_MEMORY_CACHE) > _FINGERPRINT_CACHE_LIMIT:
+        oldest = next(iter(_FINGERPRINT_MEMORY_CACHE))
+        _FINGERPRINT_MEMORY_CACHE.pop(oldest, None)
+
+
+def _store_persistent_fingerprint(
+    cache_path: Path,
+    disk_key: str,
+    fingerprint: str,
+) -> None:
+    entries = _read_persistent_fingerprints(cache_path)
+    entries[disk_key] = fingerprint
+    try:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        write_json_atomic(cache_path, entries)
+    except OSError:
+        return
+
+
 def compute_video_fingerprint(video_path: Path) -> str:
     """SHA-256 streaming of the whole ``video_path`` file (1 MiB blocks).
 
     Independent of ``mtime_ns``, path or file name: the same bytes
     copied elsewhere hash identically, and flipping a single byte
-    anywhere in the file changes the fingerprint.
+    anywhere in the file changes the fingerprint. Repeated calls for
+    the same path/mtime/size reuse memory or the lightweight
+    ``_fingerprints.json`` sidecar; disabled shared cache never reads
+    or writes that sidecar.
     """
     path = Path(video_path).expanduser()
     if not path.is_file():
         raise FileNotFoundError(f"video_not_found: {path}")
+    try:
+        stat = path.stat()
+    except OSError as exc:
+        raise FileNotFoundError(f"video_not_found: {path}") from exc
+    resolved = path.resolve()
+    path_key = os.path.normcase(str(resolved))
+    mtime_ns = int(stat.st_mtime_ns)
+    size = int(stat.st_size)
+    memory_key = (path_key, mtime_ns, size)
+    with _FINGERPRINT_CACHE_LOCK:
+        cached = _FINGERPRINT_MEMORY_CACHE.get(memory_key)
+    if cached is not None:
+        return cached
+    disk_enabled = not is_shared_cache_disabled()
+    persisted = ""
+    cache_path = _fingerprint_cache_path(resolved)
+    disk_key = _fingerprint_disk_key(path_key, mtime_ns, size)
+    if disk_enabled:
+        with _FINGERPRINT_CACHE_LOCK:
+            persisted = _read_persistent_fingerprints(cache_path).get(
+                disk_key,
+                "",
+            )
+            if persisted:
+                _remember_fingerprint_locked(memory_key, persisted)
+        if persisted:
+            return persisted
     digest = hashlib.sha256()
     with path.open("rb") as handle:
         while chunk := handle.read(_FINGERPRINT_CHUNK):
             digest.update(chunk)
-    return digest.hexdigest()
+    fingerprint = digest.hexdigest()
+    with _FINGERPRINT_CACHE_LOCK:
+        _remember_fingerprint_locked(memory_key, fingerprint)
+        if disk_enabled:
+            _store_persistent_fingerprint(
+                cache_path,
+                disk_key,
+                fingerprint,
+            )
+    return fingerprint
 
 
 def video_cache_dir_name(video_path: Path, fingerprint: str) -> str:
@@ -419,6 +541,216 @@ def _find_verified_base(
         ).is_file():
             return base_export
     return None
+
+
+_SHARED_ASR_CACHE_SCHEMA_VERSION = 1
+_SHARED_ASR_CACHE_DIR = "asr_shared"
+
+
+def _safe_asr_cache_component(value: object, fallback: str) -> str:
+    cleaned = re.sub(
+        r"[^A-Za-z0-9._-]+",
+        "_",
+        str(value or "").strip(),
+    ).strip("._")
+    return cleaned[:80] or fallback
+
+
+def shared_asr_cache_path(
+    video_path: Path | str,
+    model_name: str,
+    language: str,
+) -> Path:
+    """Return ``<video_cache>/asr_shared/asr_<model>_<lang>.json``."""
+    video = Path(video_path).expanduser()
+    model_part = _safe_asr_cache_component(model_name, "model")
+    language_part = _safe_asr_cache_component(language, "auto")
+    return (
+        resolve_video_cache_dir(video)
+        / _SHARED_ASR_CACHE_DIR
+        / f"asr_{model_part}_{language_part}.json"
+    )
+
+
+def shared_asr_glossary_hash(
+    glossary: Sequence[str] | str | None = None,
+    *,
+    glossary_hash: str | None = None,
+) -> str:
+    """Return a deterministic hash for the auto-baseline glossary key."""
+    if glossary_hash is not None:
+        return str(glossary_hash).strip().casefold()
+    if glossary is None:
+        return ""
+    raw_items: Sequence[object]
+    if isinstance(glossary, str):
+        raw_items = [glossary]
+    else:
+        raw_items = list(glossary)
+    normalized = sorted(
+        {
+            " ".join(str(item).strip().casefold().split())
+            for item in raw_items
+            if str(item or "").strip()
+        }
+    )
+    if not normalized:
+        return ""
+    return hashlib.sha256(
+        "|".join(normalized).encode("utf-8")
+    ).hexdigest()
+
+
+def load_shared_asr_cache(
+    video_path: Path | str,
+    model_name: str = "",
+    language: str = "",
+    *,
+    model_size: str | None = None,
+    glossary: Sequence[str] | str | None = None,
+    glossary_hash: str | None = None,
+) -> dict[str, Any] | None:
+    """Load a validated shared ASR cache payload, else fail-closed miss."""
+    if is_shared_cache_disabled():
+        return None
+    if not model_name and model_size:
+        model_name = model_size
+    first_path = Path(str(video_path)).expanduser()
+    direct_json = (
+        not model_name
+        and not language
+        and first_path.suffix.casefold() == ".json"
+    )
+    if direct_json:
+        try:
+            payload = json.loads(
+                first_path.read_text(encoding="utf-8-sig")
+            )
+        except (OSError, ValueError, json.JSONDecodeError):
+            return None
+        if not isinstance(payload, dict):
+            return None
+        words = payload.get("words")
+        segments = payload.get("segments")
+        if not isinstance(words, list) or not isinstance(segments, list):
+            return None
+        if not str(payload.get("video_fingerprint") or "").strip():
+            return None
+        return payload
+    video = Path(video_path).expanduser()
+    if not video.is_file():
+        return None
+    try:
+        current_fingerprint = compute_video_fingerprint(video)
+    except OSError:
+        return None
+    path = shared_asr_cache_path(video, model_name, language)
+    if not path.is_file():
+        return None
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError, json.JSONDecodeError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    if str(payload.get("video_fingerprint") or "") != current_fingerprint:
+        return None
+    stored_model = str(payload.get("model_name") or "")
+    if stored_model and stored_model != str(model_name):
+        return None
+    stored_language = str(payload.get("language") or "")
+    if stored_language and stored_language != str(language or ""):
+        return None
+    expected_glossary = shared_asr_glossary_hash(
+        glossary,
+        glossary_hash=glossary_hash,
+    )
+    stored_glossary = str(payload.get("glossary_hash") or "")
+    if stored_glossary != expected_glossary:
+        return None
+    words = payload.get("words")
+    segments = payload.get("segments")
+    if not isinstance(words, list) or not isinstance(segments, list):
+        return None
+    return payload
+
+
+def save_shared_asr_cache(
+    video_path: Path | str,
+    model_name: str = "",
+    language: str = "",
+    payload: Mapping[str, Any] | None = None,
+    *,
+    model_size: str | None = None,
+    words: Sequence[Mapping[str, Any]] | None = None,
+    segments: Sequence[Mapping[str, Any]] | None = None,
+    glossary: Sequence[str] | str | None = None,
+    glossary_hash: str | None = None,
+    **extra: Any,
+) -> Path | None:
+    """Atomically persist a neutral ``words``/``segments`` ASR cache."""
+    if is_shared_cache_disabled():
+        return None
+    if (
+        isinstance(model_name, Mapping)
+        and not language
+        and payload is None
+    ):
+        # Support ``save_shared_asr_cache(cache_path, payload)``.
+        candidate = Path(str(video_path)).expanduser()
+        if candidate.suffix.casefold() == ".json":
+            stored = dict(model_name)
+            stored.setdefault("schema_version", 1)
+            stored.setdefault("words", [])
+            stored.setdefault("segments", [])
+            return write_json_atomic(candidate, stored)
+    if not model_name and model_size:
+        model_name = model_size
+    video = Path(video_path).expanduser()
+    try:
+        fingerprint = compute_video_fingerprint(video)
+    except OSError:
+        return None
+    path = shared_asr_cache_path(video, model_name, language)
+    stored_payload: dict[str, Any] = (
+        dict(payload) if isinstance(payload, Mapping) else {}
+    )
+    for key, value in extra.items():
+        if key not in stored_payload and value is not None:
+            stored_payload[key] = value
+    if words is not None:
+        stored_payload["words"] = [dict(item) for item in words]
+    else:
+        raw_words = stored_payload.get("words")
+        stored_payload["words"] = (
+            list(raw_words) if isinstance(raw_words, list) else []
+        )
+    if segments is not None:
+        stored_payload["segments"] = [dict(item) for item in segments]
+    else:
+        raw_segments = stored_payload.get("segments")
+        stored_payload["segments"] = (
+            list(raw_segments) if isinstance(raw_segments, list) else []
+        )
+    stored_payload["schema_version"] = (
+        _SHARED_ASR_CACHE_SCHEMA_VERSION
+    )
+    stored_payload["video_fingerprint"] = fingerprint
+    stored_payload["model_name"] = str(model_name)
+    stored_payload["model_size"] = str(
+        model_size or stored_payload.get("model_size") or model_name
+    )
+    stored_payload["language"] = str(language or "")
+    if glossary_hash is not None or glossary is not None:
+        stored_payload["glossary_hash"] = shared_asr_glossary_hash(
+            glossary,
+            glossary_hash=glossary_hash,
+        )
+    else:
+        stored_payload["glossary_hash"] = str(
+            stored_payload.get("glossary_hash") or ""
+        )
+    return write_json_atomic(path, stored_payload)
 
 
 def clone_cached_base_job(

@@ -1,14 +1,19 @@
 from __future__ import annotations
 
+import json
+import re
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
+from vf_core.contracts import JobState
+from vf_core.decup_protocol import DecupRequest
 from vf_core.envelope import BaseTimeline
+from vf_core.video_cache import compute_video_fingerprint
 
-from vf_decup import acoustic, mcp_server, models, nle, planner, verify
+from vf_decup import acoustic, cli, mcp_server, models, nle, planner, reports, verify
 
 
 def _media(
@@ -1160,3 +1165,505 @@ def test_planner_clamps_stretched_word_and_trims_dead_tail_with_fade(
     assert plan.segments[0].fade_out_samples >= int(
         0.015 * models.SAMPLE_RATE
     )
+
+
+def _plan_core_payload(work: Path) -> dict[str, object]:
+    return mcp_server._plan_impl_core(
+        str(work),
+        "tight",
+        "hard",
+        120,
+        True,
+        None,
+        None,
+        None,
+        None,
+        False,
+        False,
+        False,
+        inspect_long_gaps=False,
+    )
+
+
+def test_plan_status_tripartite_ok_advisories_and_needs_review(
+    tmp_path: Path,
+) -> None:
+    _media_clean, _graph_clean, clean_work = _verify_planner_work(tmp_path / "ok")
+    clean = _plan_core_payload(clean_work)
+    assert clean["status"] == "ok"
+    assert clean["export_blocked"] is False
+    assert clean["blocking_reasons"] == []
+
+    _media_advisory, _graph_advisory, advisory_work = _verify_planner_work(
+        tmp_path / "advisory"
+    )
+    graph_path = advisory_work / "word_graph.json"
+    advisory_graph = json.loads(graph_path.read_text(encoding="utf-8"))
+    advisory_graph["clips"][0]["flags"] = ["INTERNAL_STUTTER"]
+    graph_path.write_text(
+        json.dumps(advisory_graph, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    advisory = _plan_core_payload(advisory_work)
+    assert advisory["status"] == "ok_with_advisories"
+    assert advisory["export_blocked"] is False
+    assert advisory["blocking_reasons"] == []
+    assert advisory["review_flags"]
+
+    _media_review, _graph_review, review_work = _verify_planner_work(
+        tmp_path / "review"
+    )
+    review_path = review_work / "word_graph.json"
+    review_graph = json.loads(review_path.read_text(encoding="utf-8"))
+    for word in review_graph["words"]:
+        word["text"] = "casa"
+        word["norm_text"] = "casa"
+    review_path.write_text(
+        json.dumps(review_graph, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    review = _plan_core_payload(review_work)
+    assert review["status"] == "needs_review"
+    assert review["export_blocked"] is True
+    assert "repetition_gate_failed" in review["blocking_reasons"]
+
+
+def test_export_job_state_persists_vf_decup_decup_engine(
+    tmp_path: Path,
+) -> None:
+    _media_info, _graph, work = _verify_planner_work(tmp_path)
+    plan = planner.build_cut_plan(
+        work,
+        inspect_long_gaps=False,
+        auto_drop_hallucinations=False,
+    )
+    assert plan.segments
+    output = tmp_path / "export_out"
+    exported = mcp_server._export_impl(
+        str(work),
+        str(output),
+        ["kdenlive"],
+        False,
+        require_verify=False,
+    )
+    assert exported["ok"] is True
+    job_path = Path(str(exported["job_state_path"]))
+    assert job_path.is_file()
+    job = JobState.model_validate_json(job_path.read_text(encoding="utf-8"))
+    assert job.decup_engine == "vf_decup"
+    work_job_path = work / "job_state.json"
+    assert work_job_path.is_file()
+    work_job = JobState.model_validate_json(
+        work_job_path.read_text(encoding="utf-8")
+    )
+    assert work_job.decup_engine == "vf_decup"
+
+
+def test_dead_silence_maps_to_source_across_two_segments(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    plan = _make_plan(tmp_path, [(0, 300), (600, 900)])
+    graph = _empty_graph(plan)
+    sample_rate = verify.VERIFY_SAMPLE_RATE
+    audio = np.zeros(30 * sample_rate, dtype=np.float32)
+    rng = np.random.default_rng(7)
+    noise = rng.normal(0.0, 0.08, size=audio.size).astype(np.float32)
+    active_end = int(9.5 * sample_rate)
+    active_resume = int(20.75 * sample_rate)
+    audio[:active_end] = noise[:active_end]
+    audio[active_resume:] = noise[active_resume:]
+    monkeypatch.setattr(verify.asr, "unload_asr_models", lambda: None)
+    verify_dir = tmp_path / "verify"
+    summary = verify.run_read_only_verify(
+        plan,
+        graph,
+        audio,
+        verify_dir,
+    )
+    assert summary.dead_silences_count == len(summary.dead_silences)
+    assert summary.dead_silences
+    assert {item["segment_id"] for item in summary.dead_silences} == {
+        "s1",
+        "s2",
+    }
+    required_keys = {
+        "edited_start_sec",
+        "edited_end_sec",
+        "duration_sec",
+        "segment_id",
+        "source_start_sec",
+        "source_end_sec",
+        "source_start_sample",
+        "source_end_sample",
+        "discard_range_suggestion",
+    }
+    for item in summary.dead_silences:
+        assert required_keys <= set(item)
+        assert item["discard_range_suggestion"] == [
+            item["source_start_sec"],
+            item["source_end_sec"],
+        ]
+        assert int(item["source_end_sample"]) > int(item["source_start_sample"])
+        assert float(item["duration_sec"]) > 0.0
+    first = next(item for item in summary.dead_silences if item["segment_id"] == "s1")
+    second = next(item for item in summary.dead_silences if item["segment_id"] == "s2")
+    assert int(first["source_start_sample"]) >= 0
+    assert int(first["source_end_sample"]) <= 480_000
+    assert int(second["source_start_sample"]) >= 960_000
+    assert int(second["source_end_sample"]) <= 1_440_000
+    report = json.loads(
+        (verify_dir / "verify_report.json").read_text(encoding="utf-8")
+    )
+    assert report["dead_silences"] == summary.dead_silences
+
+
+def test_safe_dead_silence_ranges_is_fail_closed() -> None:
+    sample_rate = models.SAMPLE_RATE
+    word = models.WordNode(
+        word_id=0,
+        clip_id=0,
+        index_in_clip=0,
+        text="fala",
+        norm_text="fala",
+        phonetic_start_sample=0,
+        phonetic_end_sample=48000,
+        acoustic_start_sample=0,
+        acoustic_end_sample=48000,
+    )
+    dead = [
+        {
+            "source_start_sample": 2 * sample_rate,
+            "source_end_sample": 3 * sample_rate,
+            "discard_range_suggestion": [2.0, 3.0],
+        }
+    ]
+    silent_rms = np.full(3000, -80.0, dtype=np.float64)
+    safe = planner._safe_dead_silence_ranges(
+        dead,
+        active_words=[word],
+        rms=silent_rms,
+        noise_floor_db=-60.0,
+        media_samples=10 * sample_rate,
+    )
+    assert safe == [(2 * sample_rate, 3 * sample_rate)]
+
+    loud_rms = silent_rms.copy()
+    loud_rms[200:300] = -20.0
+    assert (
+        planner._safe_dead_silence_ranges(
+            dead,
+            active_words=[word],
+            rms=loud_rms,
+            noise_floor_db=-60.0,
+            media_samples=10 * sample_rate,
+        )
+        == []
+    )
+
+    nearby_word = word.model_copy(
+        update={
+            "acoustic_start_sample": int(2.95 * sample_rate),
+            "acoustic_end_sample": int(3.05 * sample_rate),
+        }
+    )
+    assert (
+        planner._safe_dead_silence_ranges(
+            dead,
+            active_words=[nearby_word],
+            rms=silent_rms,
+            noise_floor_db=-60.0,
+            media_samples=10 * sample_rate,
+        )
+        == []
+    )
+
+
+def test_planner_auto_trims_safe_dead_silence_after_verify(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _media_info, _graph, work = _verify_planner_work(tmp_path)
+    calls: list[bool] = []
+    dead_item = {
+        "edited_start_sec": 1.08,
+        "edited_end_sec": 1.32,
+        "duration_sec": 0.24,
+        "segment_id": "s1",
+        "source_start_sec": 1.08,
+        "source_end_sec": 1.32,
+        "source_start_sample": int(1.08 * models.SAMPLE_RATE),
+        "source_end_sample": int(1.32 * models.SAMPLE_RATE),
+        "discard_range_suggestion": [1.08, 1.32],
+    }
+
+    def fake_verify(
+        plan: models.CutPlan,
+        graph: models.WordGraph,
+        audio_16k: np.ndarray,
+        work_dir: Path,
+        **kwargs: object,
+    ) -> models.VerifySummary:
+        del graph, audio_16k
+        signature = verify.compute_plan_signature(plan)
+        calls.append(bool(kwargs.get("force_verify")))
+        dead = [dead_item] if len(calls) == 1 else []
+        return models.VerifySummary(
+            dead_silences_count=len(dead),
+            dead_silences=dead,
+            plan_signature=signature,
+            verify_report_path=str(work_dir / "verify_report.json"),
+            verify_script_path=str(work_dir / "verify_script.md"),
+        )
+
+    monkeypatch.setattr(verify, "run_read_only_verify", fake_verify)
+    plan = planner.build_cut_plan(
+        work,
+        verify_audio=True,
+        auto_apply_safe_actions=True,
+        inspect_long_gaps=False,
+        auto_drop_hallucinations=False,
+    )
+    assert len(calls) == 2
+    assert calls[1] is True
+    assert any(
+        action.get("action") == "trim_dead_silence"
+        for action in plan.auto_applied_actions
+    )
+    assert plan.verify_summary is not None
+    assert plan.verify_summary.dead_silences_count == 0
+
+
+def test_planner_preserves_unsafe_dead_silence_suggestion(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _media_info, _graph, work = _verify_planner_work(tmp_path)
+    rms = np.full(600, -60.0, dtype=np.float64)
+    rms[300:340] = -20.0
+    np.save(work / "rms_10ms.npy", rms)
+    dead_item = {
+        "edited_start_sec": 3.0,
+        "edited_end_sec": 3.4,
+        "duration_sec": 0.4,
+        "segment_id": "s1",
+        "source_start_sec": 3.0,
+        "source_end_sec": 3.4,
+        "source_start_sample": 3 * models.SAMPLE_RATE,
+        "source_end_sample": int(3.4 * models.SAMPLE_RATE),
+        "discard_range_suggestion": [3.0, 3.4],
+    }
+    calls = 0
+
+    def fake_verify(
+        plan: models.CutPlan,
+        graph: models.WordGraph,
+        audio_16k: np.ndarray,
+        work_dir: Path,
+        **kwargs: object,
+    ) -> models.VerifySummary:
+        nonlocal calls
+        del graph, audio_16k, kwargs
+        calls += 1
+        signature = verify.compute_plan_signature(plan)
+        return models.VerifySummary(
+            dead_silences_count=1,
+            dead_silences=[dead_item],
+            plan_signature=signature,
+            verify_report_path=str(work_dir / "verify_report.json"),
+            verify_script_path=str(work_dir / "verify_script.md"),
+        )
+
+    monkeypatch.setattr(verify, "run_read_only_verify", fake_verify)
+    plan = planner.build_cut_plan(
+        work,
+        verify_audio=True,
+        auto_apply_safe_actions=True,
+        inspect_long_gaps=False,
+        auto_drop_hallucinations=False,
+    )
+    assert calls == 1
+    assert not any(
+        action.get("action") == "trim_dead_silence"
+        for action in plan.auto_applied_actions
+    )
+    assert plan.verify_summary is not None
+    assert plan.verify_summary.dead_silences[0]["discard_range_suggestion"] == [
+        3.0,
+        3.4,
+    ]
+
+
+def test_protocol_run_reports_review_details_and_uses_auto_merge(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    video = tmp_path / "video.mp4"
+    video.write_bytes(b"fake video bytes")
+    work = tmp_path / "protocol_work"
+    work.mkdir()
+    output = tmp_path / "protocol_output"
+    plan_path = work / "cut_plan.json"
+    verify_report_path = work / "verify_report.json"
+    plan_path.write_text("{}", encoding="utf-8")
+    verify_report_path.write_text("{}", encoding="utf-8")
+    captured: dict[str, object] = {}
+
+    def fake_run_impl(
+        video_path: str,
+        work_dir: str,
+        output_dir: str,
+        **kwargs: object,
+    ) -> dict[str, object]:
+        captured["video_path"] = video_path
+        captured["work_dir"] = work_dir
+        captured["output_dir"] = output_dir
+        captured["kwargs"] = dict(kwargs)
+        return {
+            "ok": True,
+            "protocol_version": "2.0",
+            "status": "needs_review",
+            "work_dir": str(work),
+            "plan": {
+                "ok": True,
+                "status": "needs_review",
+                "export_blocked": True,
+                "blocking_reasons": ["verify_not_passed"],
+                "plan_path": str(plan_path),
+                "verify_summary": {
+                    "verify_report_path": str(verify_report_path),
+                },
+            },
+            "export": None,
+        }
+
+    monkeypatch.setattr(cli, "_run_impl", fake_run_impl)
+    request = DecupRequest(
+        engine="vf_decup",
+        video_path=str(video),
+        work_dir=str(work),
+        output_dir=str(output),
+        profile="balanced",
+        targets=["kdenlive"],
+    )
+    result = cli._run_protocol(request)
+    assert result.ok is True
+    assert result.status == "needs_review"
+    assert captured["kwargs"]["update_mode"] == "auto"  # type: ignore[index]
+    assert result.blocking_reasons == ["verify_not_passed"]
+    assert result.plan_path == str(plan_path)
+    assert result.verify_report_path == str(verify_report_path)
+    assert result.job_state_path
+    fallback_job = JobState.model_validate_json(
+        Path(result.job_state_path).read_text(encoding="utf-8")
+    )
+    assert fallback_job.decup_engine == "vf_decup"
+
+
+def test_previous_plan_compatibility_uses_video_fingerprint(
+    tmp_path: Path,
+) -> None:
+    media, _graph, work = _verify_planner_work(tmp_path)
+    plan = planner.build_cut_plan(
+        work,
+        inspect_long_gaps=False,
+        auto_drop_hallucinations=False,
+    )
+    assert plan.segments
+    video = Path(media.path)
+    assert planner.previous_plan_matches_video(work, video) is True
+    fingerprint = compute_video_fingerprint(video)
+    (work / "job_state.json").write_text(
+        json.dumps({"video_fingerprint": fingerprint}),
+        encoding="utf-8",
+    )
+    assert planner.previous_plan_matches_video(work, video) is True
+    (work / "job_state.json").write_text(
+        json.dumps({"video_fingerprint": "0" * 64}),
+        encoding="utf-8",
+    )
+    assert planner.previous_plan_matches_video(work, video) is False
+
+
+def test_review_checklist_and_discard_template_with_dead_silences(
+    tmp_path: Path,
+) -> None:
+    plan = _make_plan(tmp_path, [(0, 300), (600, 900)])
+    graph = _empty_graph(plan)
+    dead = {
+        "edit_sec": 1.0,
+        "start_sec": 1.0,
+        "end_sec": 1.5,
+        "edited_start_sec": 1.0,
+        "edited_end_sec": 1.5,
+        "duration_sec": 0.5,
+        "segment_id": "s2",
+        "source_start_sec": 12.5,
+        "source_end_sec": 13.0,
+        "source_start_sample": 600000,
+        "source_end_sample": 624000,
+        "discard_range_suggestion": [12.5, 13.0],
+    }
+    heard = {
+        "kind": "ngram_repeat",
+        "words": "teste teste",
+        "snippet": "teste teste",
+        "edit_sec": 2.0,
+        "clip_ids": ["s2"],
+        "suggested_action": {"inspect_edit_sec": 2.0},
+        "discard_range_suggestion": [12.6, 12.9],
+    }
+    plan = plan.model_copy(
+        update={
+            "verify_summary": models.VerifySummary(
+                dead_silences_count=1,
+                dead_silences=[dead],
+                heard_repetitions_count=1,
+                heard_repetitions=[heard],
+            )
+        }
+    )
+    work = tmp_path / "work_review"
+    reports.write_plan_reports(
+        work,
+        plan,
+        graph,
+        np.full(1000, -20.0, dtype=np.float64),
+    )
+    checklist_path = work / "review_checklist.md"
+    assert checklist_path.is_file()
+    raw = checklist_path.read_bytes()
+    assert not raw.startswith(b"\xef\xbb\xbf")
+    text = raw.decode("utf-8")
+    assert "| segment_id |" in text
+    assert "edit_sec" in text and "source_sec" in text
+    assert re.search(r"\b\d{2}:\d{2}\.\d{2}\b", text)
+    assert "s2" in text
+    assert "silêncio morto" in text
+    assert "teste teste" in text
+    assert "@review_discard_template.json" in text
+    template_path = work / "review_discard_template.json"
+    assert template_path.is_file()
+    template = json.loads(template_path.read_text(encoding="utf-8"))
+    assert template == [
+        {"start_sec": 12.5, "end_sec": 13.0, "reason": "dead_silence"},
+        {
+            "start_sec": 12.6,
+            "end_sec": 12.9,
+            "reason": "verify_heard_repetition",
+        },
+    ]
+    clean_work = tmp_path / "work_clean"
+    clean_plan = plan.model_copy(update={"verify_summary": None})
+    reports.write_plan_reports(
+        clean_work,
+        clean_plan,
+        graph,
+        np.full(1000, -20.0, dtype=np.float64),
+    )
+    clean_text = (clean_work / "review_checklist.md").read_text(
+        encoding="utf-8"
+    )
+    assert "Nenhuma pendência" in clean_text
+    assert not (clean_work / "review_discard_template.json").exists()
+    assert "| segment_id |" not in clean_text

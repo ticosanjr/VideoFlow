@@ -360,13 +360,17 @@ def _close_render_browser_session(state: Any) -> None:
 
 @contextlib.contextmanager
 def reuse_render_browser() -> Iterator[Any]:
-    """Mantém um único Chromium por thread durante renders em lote."""
+    """Mantém um único Chromium lazy por thread durante renders em lote.
+
+    O browser só é aberto no primeiro render que realmente precisar dele;
+    lotes 100% cache-hit não iniciam Chromium. O fechamento ocorre sempre
+    no ``finally`` do escopo externo, inclusive em exceção.
+    """
     state = _REUSE_BROWSER_LOCAL
     depth = int(getattr(state, "depth", 0))
     if depth == 0:
-        stack, browser = _open_render_browser_session()
-        state.stack = stack
-        state.browser = browser
+        state.stack = None
+        state.browser = None
     state.depth = depth + 1
     try:
         yield getattr(state, "browser", None)
@@ -397,11 +401,21 @@ def _active_reused_browser() -> Any | None:
     return fresh_browser
 
 
+def current_render_browser() -> Any | None:
+    """Return/open the shared browser inside an active reuse scope."""
+    if int(getattr(_REUSE_BROWSER_LOCAL, "depth", 0)) <= 0:
+        return None
+    return _active_reused_browser()
+
+
 @contextlib.contextmanager
-def _render_browser_scope() -> Iterator[Any]:
-    browser = _active_reused_browser()
+def _render_browser_scope(browser: Any = None) -> Iterator[Any]:
     if browser is not None:
         yield browser
+        return
+    active = _active_reused_browser()
+    if active is not None:
+        yield active
         return
     stack, standalone_browser = _open_render_browser_session()
     try:
@@ -491,6 +505,8 @@ def render_html_template(
     output_path: Path,
     options: RenderOptions,
     cancel_event: threading.Event | None = None,
+    *,
+    browser: Any = None,
 ) -> MediaInfo:
     """Renderiza um template HTML para vídeo, frame a frame, via Chromium."""
     template = Path(template_path)
@@ -523,8 +539,8 @@ def render_html_template(
 
     destination.parent.mkdir(parents=True, exist_ok=True)
     try:
-        with _render_browser_scope() as browser, _open_template_page(
-            browser,
+        with _render_browser_scope(browser) as active_browser, _open_template_page(
+            active_browser,
             template,
             payload_for_template,
             options.width,
@@ -617,6 +633,8 @@ def render_tweet_card(
     payload: TweetCardPayload,
     output_path: Path,
     options: RenderOptions | None = None,
+    *,
+    browser: Any = None,
 ) -> MediaInfo:
     """Renderiza um card de Tweet (MP4 ou WebM/MOV com alpha)."""
     resolved, effective_alpha = _effective_options(
@@ -627,7 +645,13 @@ def render_tweet_card(
     data["media_data_uri"] = _ensure_data_uri(payload.media_data_uri)
     data["alpha"] = effective_alpha
     encode_options = resolved.model_copy(update={"alpha": effective_alpha})
-    return render_html_template(_TWEET_TEMPLATE, data, Path(output_path), encode_options)
+    return render_html_template(
+        _TWEET_TEMPLATE,
+        data,
+        Path(output_path),
+        encode_options,
+        browser=browser,
+    )
 
 
 def resolve_site_wallpaper_payload(
@@ -660,6 +684,8 @@ def render_site_3d(
     options: RenderOptions | None = None,
     cancel_event: threading.Event | None = None,
     wallpapers_dir: Path | None = None,
+    *,
+    browser: Any = None,
 ) -> MediaInfo:
     """Renderiza uma página web em perspectiva 3D com scroll suave."""
     screenshot = Path(payload.screenshot_path)
@@ -739,7 +765,12 @@ def render_site_3d(
     }
     encode_options = resolved.model_copy(update={"alpha": effective_alpha})
     return render_html_template(
-        _SITE_TEMPLATE, data, Path(output_path), encode_options, cancel_event
+        _SITE_TEMPLATE,
+        data,
+        Path(output_path),
+        encode_options,
+        cancel_event,
+        browser=browser,
     )
 
 
@@ -747,6 +778,8 @@ def render_headline_card(
     payload: HeadlineCardPayload,
     output_path: Path,
     options: RenderOptions | None = None,
+    *,
+    browser: Any = None,
 ) -> MediaInfo:
     """Renderiza um card de manchete (MP4 ou WebM/MOV com alpha)."""
     resolved, effective_alpha = _effective_options(
@@ -757,7 +790,11 @@ def render_headline_card(
     data["alpha"] = effective_alpha
     encode_options = resolved.model_copy(update={"alpha": effective_alpha})
     return render_html_template(
-        _HEADLINE_TEMPLATE, data, Path(output_path), encode_options
+        _HEADLINE_TEMPLATE,
+        data,
+        Path(output_path),
+        encode_options,
+        browser=browser,
     )
 
 
@@ -765,6 +802,8 @@ def render_quote_card(
     payload: QuoteCardPayload,
     output_path: Path,
     options: RenderOptions | None = None,
+    *,
+    browser: Any = None,
 ) -> MediaInfo:
     """Renderiza um card de citação (MP4 ou WebM/MOV com alpha)."""
     resolved, effective_alpha = _effective_options(
@@ -774,7 +813,11 @@ def render_quote_card(
     data["alpha"] = effective_alpha
     encode_options = resolved.model_copy(update={"alpha": effective_alpha})
     return render_html_template(
-        _QUOTE_TEMPLATE, data, Path(output_path), encode_options
+        _QUOTE_TEMPLATE,
+        data,
+        Path(output_path),
+        encode_options,
+        browser=browser,
     )
 
 
@@ -1038,6 +1081,7 @@ __all__ = [
     "TweetCameraPreset",
     "TweetCardPayload",
     "TweetTheme",
+    "current_render_browser",
     "render_batch_parallel",
     "render_headline_card",
     "render_html_template",

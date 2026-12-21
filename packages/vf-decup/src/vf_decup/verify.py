@@ -226,6 +226,167 @@ def detect_dead_silences(
     return dead
 
 
+def _segment_edit_windows(
+    plan: CutPlan,
+    audio_size_16k: int,
+) -> list[tuple[Any, float, float]]:
+    windows: list[tuple[Any, float, float]] = []
+    cursor = 0
+    for segment in plan.segments:
+        start = _sample_16k(segment.audio_source_in_sample, audio_size_16k)
+        end = _sample_16k(segment.audio_source_out_sample, audio_size_16k)
+        if end <= start:
+            continue
+        window_start_sec = cursor / VERIFY_SAMPLE_RATE
+        cursor += end - start
+        windows.append(
+            (segment, window_start_sec, cursor / VERIFY_SAMPLE_RATE)
+        )
+    return windows
+
+
+def _source_sample_for_edit_sec(
+    segment: Any,
+    window_start_sec: float,
+    edit_sec: float,
+) -> int:
+    local_sec = max(0.0, float(edit_sec) - window_start_sec)
+    source_start = int(segment.audio_source_in_sample)
+    source_end = int(segment.audio_source_out_sample)
+    due = int(round(source_start + local_sec * SAMPLE_RATE))
+    if source_end > source_start:
+        return max(source_start, min(due, source_end))
+    return max(0, due)
+
+
+def _dead_silence_payload(
+    *,
+    segment: Any,
+    edit_start_sec: float,
+    edit_end_sec: float,
+    source_start_sample: int,
+    source_end_sample: int,
+) -> dict[str, object]:
+    source_start_sec = round(source_start_sample / SAMPLE_RATE, 6)
+    source_end_sec = round(source_end_sample / SAMPLE_RATE, 6)
+    edited_start_sec = round(edit_start_sec, 3)
+    edited_end_sec = round(edit_end_sec, 3)
+    return {
+        "edit_sec": edited_start_sec,
+        "start_sec": edited_start_sec,
+        "end_sec": edited_end_sec,
+        "edited_start_sec": edited_start_sec,
+        "edited_end_sec": edited_end_sec,
+        "duration_sec": round(max(0.0, edit_end_sec - edit_start_sec), 3),
+        "segment_id": str(segment.clip_id),
+        "source_start_sec": source_start_sec,
+        "source_end_sec": source_end_sec,
+        "source_start_sample": int(source_start_sample),
+        "source_end_sample": int(source_end_sample),
+        "discard_range_suggestion": [source_start_sec, source_end_sec],
+    }
+
+
+def _split_dead_silence_segment(
+    *,
+    segment: Any,
+    window_start_sec: float,
+    window_end_sec: float,
+    edit_start_sec: float,
+    edit_end_sec: float,
+) -> dict[str, object] | None:
+    overlap_start = max(edit_start_sec, window_start_sec)
+    overlap_end = min(edit_end_sec, window_end_sec)
+    if overlap_end <= overlap_start:
+        return None
+    source_start = _source_sample_for_edit_sec(
+        segment,
+        window_start_sec,
+        overlap_start,
+    )
+    source_end = _source_sample_for_edit_sec(
+        segment,
+        window_start_sec,
+        overlap_end,
+    )
+    source_limit = int(segment.audio_source_out_sample)
+    if source_end <= source_start and source_start < source_limit:
+        source_end = min(source_limit, source_start + 1)
+    if source_end <= source_start:
+        return None
+    return _dead_silence_payload(
+        segment=segment,
+        edit_start_sec=overlap_start,
+        edit_end_sec=overlap_end,
+        source_start_sample=source_start,
+        source_end_sample=source_end,
+    )
+
+
+def map_dead_silences_to_source(
+    dead_silences: Sequence[dict[str, object]],
+    plan: CutPlan,
+    audio_size_16k: int,
+) -> list[dict[str, object]]:
+    """Map edited-timeline dead silences back to exact source intervals."""
+    windows = _segment_edit_windows(plan, audio_size_16k)
+    mapped: list[dict[str, object]] = []
+    for item in dead_silences:
+        start_sec = float(
+            item.get("edited_start_sec", item.get("start_sec", 0.0)) or 0.0
+        )
+        end_sec = float(
+            item.get("edited_end_sec", item.get("end_sec", 0.0)) or 0.0
+        )
+        if end_sec <= start_sec:
+            start_sec = float(item.get("edit_sec", start_sec) or 0.0)
+            end_sec = start_sec + max(
+                0.0, float(item.get("duration_sec", 0.0) or 0.0)
+            )
+        if end_sec <= start_sec:
+            continue
+        pieces: list[dict[str, object]] = []
+        for segment, window_start_sec, window_end_sec in windows:
+            piece = _split_dead_silence_segment(
+                segment=segment,
+                window_start_sec=window_start_sec,
+                window_end_sec=window_end_sec,
+                edit_start_sec=start_sec,
+                edit_end_sec=end_sec,
+            )
+            if piece is not None:
+                pieces.append(piece)
+        if pieces:
+            mapped.extend(pieces)
+            continue
+        source_start = max(0, int(round(start_sec * SAMPLE_RATE)))
+        source_end = max(source_start + 1, int(round(end_sec * SAMPLE_RATE)))
+        fallback_segment = plan.segments[0] if plan.segments else None
+        source_start_sec = round(source_start / SAMPLE_RATE, 6)
+        source_end_sec = round(source_end / SAMPLE_RATE, 6)
+        mapped.append(
+            {
+                "edit_sec": round(start_sec, 3),
+                "start_sec": round(start_sec, 3),
+                "end_sec": round(end_sec, 3),
+                "edited_start_sec": round(start_sec, 3),
+                "edited_end_sec": round(end_sec, 3),
+                "duration_sec": round(end_sec - start_sec, 3),
+                "segment_id": (
+                    str(fallback_segment.clip_id)
+                    if fallback_segment is not None
+                    else ""
+                ),
+                "source_start_sec": source_start_sec,
+                "source_end_sec": source_end_sec,
+                "source_start_sample": source_start,
+                "source_end_sample": source_end,
+                "discard_range_suggestion": [source_start_sec, source_end_sec],
+            }
+        )
+    return mapped
+
+
 def _risky_seams(
     plan: CutPlan,
     graph: WordGraph,
@@ -839,6 +1000,11 @@ def run_read_only_verify(
             noise_floor_db=noise_floor_db,
             hf_floor_db=hf_floor_db,
             max_allowed_silence_ms=max_allowed_ms,
+        )
+        dead = map_dead_silences_to_source(
+            dead,
+            plan,
+            audio.size,
         )
         windows = _select_windows(
             plan,

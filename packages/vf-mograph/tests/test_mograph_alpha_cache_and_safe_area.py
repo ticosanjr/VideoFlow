@@ -537,3 +537,161 @@ def test_real_card_render_webm_alpha_and_cache(
     assert second["cache_hit"] is True
     assert second["cache_key"] == first["cache_key"]
     assert probe_webm_has_alpha(out) is True
+
+
+def test_lazy_shared_browser_batch_opens_once_and_zero_on_cache_hits(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vf_mograph.cards_engine import renderer as cards_renderer
+
+    fixture = _make_alpha_webm(tmp_path / "shared_fixture.webm")
+    fixture_bytes = fixture.read_bytes()
+    launches = {"open": 0, "close": 0}
+
+    class _FakeStack:
+        def close(self) -> None:
+            pass
+
+    class _FakeBrowser:
+        def is_connected(self) -> bool:
+            return True
+
+        def close(self) -> None:
+            launches["close"] += 1
+
+    def fake_open_session() -> tuple[_FakeStack, _FakeBrowser]:
+        launches["open"] += 1
+        return _FakeStack(), _FakeBrowser()
+
+    monkeypatch.setattr(
+        cards_renderer,
+        "_open_render_browser_session",
+        fake_open_session,
+    )
+    card_calls = {"count": 0}
+    template_calls = {"count": 0}
+
+    def fake_card_render(
+        _kind: str,
+        _payload: object,
+        output: Path,
+        _options: object,
+        **_kwargs: object,
+    ) -> dict[str, object]:
+        card_calls["count"] += 1
+        with cards_renderer._render_browser_scope() as browser:
+            assert browser is not None
+        Path(output).write_bytes(fixture_bytes)
+        return {"ok": True}
+
+    def fake_template_render(
+        _html: str,
+        output: Path,
+        **kwargs: object,
+    ) -> SimpleNamespace:
+        template_calls["count"] += 1
+        assert kwargs.get("browser") is not None
+        Path(output).write_bytes(fixture_bytes)
+        return SimpleNamespace(pix_fmt="yuva420p", video_codec="vp9")
+
+    monkeypatch.setattr(service_module, "_render_card", fake_card_render)
+    monkeypatch.setattr(
+        service_module,
+        "render_html_alpha_webm",
+        fake_template_render,
+    )
+    cache_dir = tmp_path / "cache"
+    payload_one = dict(CARD_EXAMPLES["stat"])
+    payload_two = dict(CARD_EXAMPLES["stat"])
+    payload_two["value"] = int(payload_two.get("value") or 0) + 1
+
+    def render_three(tag: str) -> list[dict[str, object]]:
+        return [
+            render_card_asset(
+                "stat",
+                payload_one,
+                tmp_path / f"card_one_{tag}.webm",
+                aspect_preset="landscape_16_9",
+                duration_sec=0.5,
+                fps=2,
+                alpha=True,
+                cache_dir=cache_dir,
+            ),
+            render_card_asset(
+                "stat",
+                payload_two,
+                tmp_path / f"card_two_{tag}.webm",
+                aspect_preset="landscape_16_9",
+                duration_sec=0.5,
+                fps=2,
+                alpha=True,
+                cache_dir=cache_dir,
+            ),
+            render_motion_template_asset(
+                "lower_third",
+                {"name": "Ana"},
+                tmp_path / f"motion_{tag}.webm",
+                aspect_preset="portrait_9_16",
+                duration_sec=0.5,
+                fps=2,
+                cache_dir=cache_dir,
+            ),
+        ]
+
+    with service_module.reuse_render_browser():
+        first_results = render_three("first")
+    assert all(item["cache_hit"] is False for item in first_results)
+    assert launches["open"] == 1
+    assert launches["close"] == 1
+    assert card_calls["count"] == 2
+    assert template_calls["count"] == 1
+
+    card_calls["count"] = 0
+    template_calls["count"] = 0
+    with service_module.reuse_render_browser() as browser_at_enter:
+        assert browser_at_enter is None
+        cached_results = render_three("cached")
+    assert all(item["cache_hit"] is True for item in cached_results)
+    assert launches["open"] == 1
+    assert launches["close"] == 1
+    assert card_calls["count"] == 0
+    assert template_calls["count"] == 0
+
+
+def test_reuse_render_browser_lazy_and_closes_on_exception(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vf_mograph.cards_engine import renderer as cards_renderer
+
+    launches = {"open": 0, "close": 0}
+
+    class _FakeStack:
+        def close(self) -> None:
+            pass
+
+    class _FakeBrowser:
+        def is_connected(self) -> bool:
+            return True
+
+        def close(self) -> None:
+            launches["close"] += 1
+
+    def fake_open_session() -> tuple[_FakeStack, _FakeBrowser]:
+        launches["open"] += 1
+        return _FakeStack(), _FakeBrowser()
+
+    monkeypatch.setattr(
+        cards_renderer,
+        "_open_render_browser_session",
+        fake_open_session,
+    )
+    with cards_renderer.reuse_render_browser() as browser:
+        assert browser is None
+    assert launches == {"open": 0, "close": 0}
+    with pytest.raises(RuntimeError, match="boom"):
+        with cards_renderer.reuse_render_browser():
+            with cards_renderer._render_browser_scope() as active:
+                assert active is not None
+                raise RuntimeError("boom")
+    assert launches == {"open": 1, "close": 1}

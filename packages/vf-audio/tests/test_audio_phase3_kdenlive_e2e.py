@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import math
 import subprocess
+import wave
 import xml.etree.ElementTree as ET
 from datetime import UTC, datetime
 from pathlib import Path
@@ -1424,3 +1425,91 @@ def test_replay_sfx_remap_rotates_files_per_category() -> None:
     assert files[1] == "b.wav"
     assert files[2] == "a.wav"
     assert [item.at_sec for item in remapped] == [0.0, 2.0, 4.0, 6.0]
+
+
+def test_short_music_bed_is_tiled_on_long_timeline(
+    tmp_path: Path,
+) -> None:
+    video = _make_video(tmp_path / "base.mp4", speech=True)
+    bed = _make_tone_wav(tmp_path / "bed.wav", seconds=8.0, freq=220)
+    job_path, _ass = _job(tmp_path, video, with_layers=False)
+    job = read_json_model(job_path, JobState)
+    base_path = Path(job.base_timeline_path)
+    base = read_json_model(base_path, BaseTimeline)
+    duration_sec = 180.0
+    frames = int(round(duration_sec * FPS))
+    updated_tracks = [
+        track.model_copy(
+            update={
+                "clips": [
+                    clip.model_copy(
+                        update={"duration_frames": frames}
+                    )
+                    for clip in track.clips
+                ]
+            }
+        )
+        for track in base.tracks
+    ]
+    updated_assets = [
+        asset.model_copy(update={"duration_frames": frames})
+        for asset in base.assets
+    ]
+    base = base.model_copy(
+        update={
+            "edited_duration_sec": duration_sec,
+            "tracks": updated_tracks,
+            "assets": updated_assets,
+        }
+    )
+    write_json_atomic(base_path, base)
+    transcript_path = Path(job.edited_transcript_path)
+    transcript = read_json_model(transcript_path, EditedTranscript)
+    transcript = transcript.model_copy(
+        update={"edited_duration_sec": duration_sec}
+    )
+    write_json_atomic(transcript_path, transcript)
+
+    output = tmp_path / "tiled out"
+    result = apply_audio_project(
+        output_dir=output,
+        job_state_path=job_path,
+        music=[
+            {
+                "asset_id": "music_bed",
+                "local_path": str(bed),
+                "loop": True,
+                "base_gain_db": -18.0,
+                "duck_gain_db": -30.0,
+                "fade_in_sec": 0.05,
+                "fade_out_sec": 0.05,
+            }
+        ],
+        normalize_dialogue=False,
+        generate_review_html=False,
+    )
+    manifest = read_json_model(Path(result.manifest_path), StageManifest)
+    music_assets = [
+        asset for asset in manifest.assets if asset.kind == "music"
+    ]
+    assert 1 <= len(music_assets) <= 4
+    assert len({asset.path for asset in music_assets}) == 1
+    tiled_path = Path(music_assets[0].path)
+    assert tiled_path.name.endswith("_tiled.wav")
+    assert tiled_path.is_file()
+    with wave.open(str(tiled_path), "rb") as reader:
+        assert reader.getnchannels() == 2
+        assert reader.getsampwidth() == 2
+        assert reader.getframerate() == 48000
+        tiled_duration = reader.getnframes() / float(
+            reader.getframerate()
+        )
+    assert tiled_duration >= 60.0
+    all_dbs = [
+        float(frame["db"])
+        for asset in music_assets
+        for frame in asset.meta["volume_keyframes"]
+    ]
+    assert all_dbs
+    assert all(-30.0 <= db <= -18.0 for db in all_dbs)
+    assert not list(tiled_path.parent.glob("*.tmp.*.wav"))

@@ -232,6 +232,12 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         dest="full_cover",
     )
+    apply_parser.add_argument(
+        "--ingest-external-to-vault",
+        action="store_true",
+        dest="ingest_external_to_vault",
+        help="envia best-effort B-roll externo aprovado ao inbox do Vault",
+    )
 
     locate_parser = subparsers.add_parser("locate-phrase")
     locate_parser.add_argument("job_state")
@@ -407,6 +413,43 @@ def main(argv: list[str] | None = None) -> int:
                     "fix_hint": "Use um arquivo JSON com uma lista.",
                 }
             )
+        if bool(getattr(args, "ingest_external_to_vault", False)):
+            from .pipeline import apply_broll_project
+
+            try:
+                result = apply_broll_project(
+                    output_dir=Path(args.output_dir),
+                    placements=items,
+                    job_state_path=(
+                        Path(args.job_state) if args.job_state else None
+                    ),
+                    video_path=Path(args.video) if args.video else None,
+                    transcript_path=(
+                        Path(args.transcript) if args.transcript else None
+                    ),
+                    generate_review_html=args.generate_review_html,
+                    project_name=args.project_name,
+                    overrides_path=(
+                        Path(args.overrides) if args.overrides else None
+                    ),
+                    background_image_path=args.background_image,
+                    default_fit_mode=args.default_fit_mode,
+                    avoid_screen_recording=args.avoid_screen_recording,
+                    full_cover=args.full_cover,
+                    ingest_external_to_vault=True,
+                )
+            except Exception as exc:  # noqa: BLE001 - structured CLI failure
+                code = str(
+                    getattr(exc, "code", "") or type(exc).__name__
+                )
+                return _print(
+                    {
+                        "ok": False,
+                        "error_code": code,
+                        "message": str(exc),
+                    }
+                )
+            return _print({"ok": True, **result.model_dump()})
         return _print(
             broll_apply_impl(
                 output_dir=args.output_dir,

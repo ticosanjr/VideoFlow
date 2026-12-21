@@ -56,6 +56,43 @@ uv run --project packages/vf-vault vf-vault record-use --data-dir data --asset-i
 
 Também existe o MCP `vf-vault-mcp` com as mesmas operações.
 
+## Importação em lote (`import-dir` / `vault-import`)
+
+Popule o Vault a partir de pastas locais ou da mídia aprovada do usuário:
+
+```bash
+# Pastas por tipo (ou pastas posicionais com detecção por extensão)
+uv run --project packages/vf-vault vf-vault import-dir \
+  --videos "C:\midia\videos" --images "C:\midia\imagens" \
+  --sfx "C:\midia\sfx" --music "C:\midia\musicas" \
+  --tags tema:meu-canal --labels pasta-aprovada \
+  --auto-approve --no-embed --data-dir data
+
+# Mídia aprovada local (~/.vf-studio/approved/{sfx,music,broll})
+uv run --project packages/vf-vault vf-vault import-dir \
+  --from-approved --auto-approve --no-embed --data-dir data
+
+# Atalho Windows equivalente
+videoflow.bat vault-import --from-approved --auto-approve --data-dir data
+```
+
+Flags: `--videos`, `--images`, `--sfx`, `--music` (pasta/arquivo por tipo ou
+filtro de categoria), `--from-approved`, `--approved-root`
+(default `~/.vf-studio/approved` com `--from-approved`), `--tags`, `--labels`,
+`--auto-approve`, `--no-embed` e `--json`. São aceitas as extensões
+`.mp4/.mkv/.mov/.webm` (vídeos), `.png/.jpg/.jpeg/.webp` (imagens) e
+`.wav/.mp3/.ogg/.flac/.m4a` (SFX/música); arquivos ocultos, `.tmp` e 0 bytes são
+ignorados.
+
+O comando reutiliza os pipelines de ingestão (normalização de áudio, thumbnail,
+dHash e embedding quando habilitado), é idempotente por SHA-256 e devolve JSON
+resumido com `imported`, `reused` e `errors`. Um arquivo corrompido é registrado
+em `errors` sem abortar o lote; rodar de novo reutiliza os assets existentes
+(`reused`) sem duplicar registros. Com `--auto-approve`, os assets entram com
+`status="approved"` e aparecem imediatamente em `catalog-enum`. Sem nenhuma
+pasta/fonte nem `--from-approved`, retorna exit code `2` e JSON
+`{"ok": false, "error_code": "no_import_source"}`.
+
 ## `query-json`
 
 Requisição (`VaultQueryRequest`, `extra="forbid"`):

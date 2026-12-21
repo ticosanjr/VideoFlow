@@ -7,7 +7,7 @@ import inspect
 import re
 import threading
 import unicodedata
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from difflib import SequenceMatcher
 from pathlib import Path
@@ -15,6 +15,10 @@ from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
+from vf_core.video_cache import (
+    load_shared_asr_cache,
+    save_shared_asr_cache,
+)
 
 from .acoustic import find_valley_midpoint
 from .media import register_windows_cuda_dlls
@@ -2451,6 +2455,283 @@ suggest_post_glossary_candidates = (
 )
 
 
+def _shared_word_payload(
+    word: Word,
+    clip: AtomicClip,
+) -> dict[str, object]:
+    return {
+        "text": word.text,
+        "start_sample": int(word.start_sample),
+        "end_sample": int(word.end_sample),
+        "probability": word.probability,
+        "low_confidence": bool(word.low_confidence),
+        "clip_id": int(clip.clip_id),
+        "index_in_clip": int(word.index),
+        "no_speech_prob": float(clip.no_speech_prob),
+        "vad_prob": float(clip.vad_speech_prob),
+    }
+
+
+def _shared_segment_payload(clip: AtomicClip) -> dict[str, object]:
+    return {
+        "clip_id": int(clip.clip_id),
+        "kind": clip.kind,
+        "start_sample": int(clip.start_sample),
+        "end_sample": int(clip.end_sample),
+        "text": clip.text,
+        "flags": list(clip.flags),
+        "peak_db": float(clip.peak_db),
+        "retake_group": clip.retake_group,
+        "no_speech_prob": float(clip.no_speech_prob),
+        "vad_speech_prob": float(clip.vad_speech_prob),
+        "protected_left": bool(clip.protected_left),
+        "protected_right": bool(clip.protected_right),
+        "trimmed_left": bool(clip.trimmed_left),
+        "trimmed_right": bool(clip.trimmed_right),
+    }
+
+
+def _clip_vad_probs(
+    clips: Sequence[AtomicClip],
+    duration_sec: float,
+) -> list[float]:
+    bins = max(0, int(round(float(duration_sec) * 100.0)))
+    if bins <= 0:
+        return []
+    values = np.zeros(bins, dtype=np.float64)
+    for clip in clips:
+        if clip.kind != "speech":
+            continue
+        start_bin = max(0, int(round(clip.start_sample / SAMPLE_RATE * 100.0)))
+        end_bin = min(
+            bins,
+            int(round(clip.end_sample / SAMPLE_RATE * 100.0)),
+        )
+        if end_bin > start_bin:
+            values[start_bin:end_bin] = max(
+                float(values[start_bin:end_bin].max()),
+                float(clip.vad_speech_prob),
+            )
+    return [round(float(value), 6) for value in values]
+
+
+def _shared_clip_cache_payload(
+    result: ClipTranscriptionResult,
+) -> dict[str, object]:
+    words: list[dict[str, object]] = []
+    segments: list[dict[str, object]] = []
+    for clip in result.clips:
+        segments.append(_shared_segment_payload(clip))
+        for word in clip.words:
+            words.append(_shared_word_payload(word, clip))
+    return {
+        "engine": "vf_cut",
+        "language": result.language,
+        "language_probability": float(result.language_probability),
+        "duration_sec": float(result.duration_sec),
+        "model_size": result.model_size,
+        "device": result.device,
+        "device_used": result.device_used,
+        "device_requested": result.device_requested,
+        "cuda_fallback_reason": result.cuda_fallback_reason,
+        "compute_type": result.compute_type,
+        "batch_count": int(result.batch_count),
+        "chunk_count": int(result.batch_count),
+        "editorial_counts": dict(result.editorial_counts),
+        "vad_probs_10ms": _clip_vad_probs(
+            result.clips,
+            result.duration_sec,
+        ),
+        "words": words,
+        "segments": segments,
+    }
+
+
+def _restore_shared_clip_words(
+    clip: AtomicClip,
+    raw_words: Sequence[Mapping[str, object]],
+) -> list[Word]:
+    words: list[Word] = []
+    for index, raw in enumerate(raw_words):
+        text = str(raw.get("text") or raw.get("word") or "").strip()
+        if not text:
+            continue
+        start_raw = raw.get("start_sample", 0)
+        end_raw = raw.get("end_sample", start_raw)
+        try:
+            start = max(0, int(start_raw))
+            end = max(start + 1, int(end_raw))
+        except (TypeError, ValueError):
+            continue
+        probability_raw = raw.get("probability")
+        probability = (
+            max(0.0, min(1.0, float(probability_raw)))
+            if isinstance(probability_raw, (int, float))
+            and not isinstance(probability_raw, bool)
+            else None
+        )
+        words.append(
+            Word(
+                index=index,
+                text=text,
+                start_sample=start,
+                end_sample=end,
+                probability=probability,
+                low_confidence=bool(
+                    raw.get("low_confidence")
+                    or (
+                        probability is not None and probability < 0.5
+                    )
+                ),
+            )
+        )
+    return words
+
+
+def _restore_cached_clip_transcription(
+    clips: Sequence[AtomicClip],
+    payload: Mapping[str, object],
+    *,
+    model_size: str,
+    language: str | None,
+    hotwords: str | None,
+    audio_duration_sec: float,
+) -> ClipTranscriptionResult | None:
+    raw_words = payload.get("words")
+    if not isinstance(raw_words, list):
+        return None
+    raw_segments = payload.get("segments")
+    segments_by_id: dict[int, Mapping[str, object]] = {}
+    if isinstance(raw_segments, list):
+        for item in raw_segments:
+            if isinstance(item, Mapping):
+                raw_id = item.get("clip_id")
+                if isinstance(raw_id, int) and not isinstance(raw_id, bool):
+                    segments_by_id[raw_id] = item
+    copies = [clip.model_copy(deep=True) for clip in clips]
+    speech_clips = [clip for clip in copies if clip.kind == "speech"]
+    words_by_clip: dict[int, list[Mapping[str, object]]] = {}
+    for item in raw_words:
+        if not isinstance(item, Mapping):
+            continue
+        raw_clip_id = item.get("clip_id")
+        clip_id = (
+            raw_clip_id
+            if isinstance(raw_clip_id, int)
+            and not isinstance(raw_clip_id, bool)
+            and any(clip.clip_id == raw_clip_id for clip in speech_clips)
+            else None
+        )
+        if clip_id is None and speech_clips:
+            try:
+                midpoint = (
+                    int(item.get("start_sample", 0))
+                    + max(
+                        int(item.get("start_sample", 0)),
+                        int(
+                            item.get(
+                                "end_sample",
+                                item.get("start_sample", 0),
+                            )
+                        ),
+                    )
+                ) / 2.0
+            except (TypeError, ValueError):
+                midpoint = 0.0
+            containing = next(
+                (
+                    clip
+                    for clip in speech_clips
+                    if clip.start_sample <= midpoint <= clip.end_sample
+                ),
+                None,
+            )
+            if containing is None:
+                containing = min(
+                    speech_clips,
+                    key=lambda clip: abs(
+                        clip.start_sample - midpoint
+                    ),
+                )
+            clip_id = containing.clip_id
+        if clip_id is not None:
+            words_by_clip.setdefault(clip_id, []).append(item)
+    for clip in copies:
+        cached_segment = segments_by_id.get(clip.clip_id)
+        if cached_segment is not None:
+            if isinstance(cached_segment.get("text"), str):
+                clip.text = str(cached_segment.get("text") or "")
+            flags = cached_segment.get("flags")
+            if isinstance(flags, list):
+                clip.flags = [
+                    str(flag)  # type: ignore[list-item]
+                    for flag in flags
+                    if isinstance(flag, str)
+                ]
+            for key in (
+                "no_speech_prob",
+                "vad_speech_prob",
+                "peak_db",
+            ):
+                value = cached_segment.get(key)
+                if isinstance(value, (int, float)) and not isinstance(
+                    value, bool
+                ):
+                    setattr(clip, key, float(value))
+        if clip.kind == "speech":
+            clip_words = _restore_shared_clip_words(
+                clip,
+                words_by_clip.get(clip.clip_id, []),
+            )
+            clip.words = clip_words
+            clip.text = " ".join(word.text for word in clip_words)
+    _mark_clip_flags(copies, hotwords=hotwords)
+    language_value = str(
+        payload.get("language") or language or ""
+    )
+    try:
+        language_probability = float(
+            payload.get("language_probability", 0.0) or 0.0
+        )
+    except (TypeError, ValueError):
+        language_probability = 0.0
+    try:
+        duration_sec = float(
+            payload.get("duration_sec", audio_duration_sec)
+            or audio_duration_sec
+        )
+    except (TypeError, ValueError):
+        duration_sec = audio_duration_sec
+    counts = _flag_counts(copies)
+    device = str(payload.get("device") or "")
+    device_used = str(payload.get("device_used") or device)
+    device_requested = str(
+        payload.get("device_requested") or device_used
+    )
+    return ClipTranscriptionResult(
+        clips=copies,
+        language=language_value,
+        language_probability=language_probability,
+        duration_sec=duration_sec,
+        model_size=str(payload.get("model_size") or model_size),
+        device=device or device_used,
+        compute_type=str(payload.get("compute_type") or "int8"),
+        device_used=device_used,
+        device_requested=device_requested,
+        cuda_fallback_reason=(
+            str(payload["cuda_fallback_reason"])
+            if payload.get("cuda_fallback_reason")
+            else None
+        ),
+        batch_count=int(
+            payload.get("batch_count")
+            or payload.get("chunk_count")
+            or 0
+        ),
+        editorial_counts=counts,
+    )
+
+
 def transcribe_clips(
     clips: Sequence[AtomicClip],
     audio_16k: np.ndarray,
@@ -2463,6 +2744,7 @@ def transcribe_clips(
     initial_prompt: str = "",
     isolate_clips: bool = True,
     model_factory: Callable[..., Any] | None = None,
+    video_path: str | Path | None = None,
 ) -> ClipTranscriptionResult:
     """Transcribe only speech clips, one clip per call by default."""
     audio = np.asarray(audio_16k, dtype=np.float32)
@@ -2482,6 +2764,25 @@ def transcribe_clips(
     )
     compute_type = "float16" if requested_device == "cuda" else "int8"
     hotwords = build_hotwords(glossary, topic)
+
+    if video_path is not None and speech_clips:
+        cached_payload = load_shared_asr_cache(
+            Path(str(video_path)),
+            model_size,
+            language or "",
+            glossary=glossary,
+        )
+        if cached_payload is not None:
+            restored = _restore_cached_clip_transcription(
+                clips,
+                cached_payload,
+                model_size=model_size,
+                language=language,
+                hotwords=hotwords,
+                audio_duration_sec=duration,
+            )
+            if restored is not None:
+                return restored
 
     if not speech_clips or (not isolate_clips and not batches):
         copies = [clip.model_copy(deep=True) for clip in clips]
@@ -2543,10 +2844,21 @@ def transcribe_clips(
         compute_type,
         attempt,
     )
-    if fallback_reason is None:
-        return result
-    return replace(
-        result,
-        device_requested="cuda",
-        cuda_fallback_reason=fallback_reason,
+    final_result = (
+        result
+        if fallback_reason is None
+        else replace(
+            result,
+            device_requested="cuda",
+            cuda_fallback_reason=fallback_reason,
+        )
     )
+    if video_path is not None:
+        save_shared_asr_cache(
+            Path(str(video_path)),
+            model_size,
+            language or "",
+            _shared_clip_cache_payload(final_result),
+            glossary=glossary,
+        )
+    return final_result
