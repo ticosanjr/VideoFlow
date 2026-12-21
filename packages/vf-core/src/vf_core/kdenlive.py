@@ -7,6 +7,7 @@ import json
 import math
 import os
 import shutil
+import threading
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any, Literal
@@ -224,19 +225,53 @@ def frames_to_mlt_timecode(
     return f"{hours:02d}:{minutes:02d}:{seconds:02d}.{milliseconds:03d}"
 
 
+_KDENLIVE_HASH_CACHE_LIMIT = 1024
+_KDENLIVE_HASH_CACHE: dict[tuple[str, int, int], str] = {}
+_KDENLIVE_HASH_LOCK = threading.Lock()
+
+
+def clear_kdenlive_hash_cache() -> None:
+    """Clear the stat-keyed Kdenlive referenced-file hash cache."""
+    with _KDENLIVE_HASH_LOCK:
+        _KDENLIVE_HASH_CACHE.clear()
+
+
 def compute_kdenlive_file_hash(path: Path) -> str:
     """Hash a Kdenlive referenced file using the edge rule for large files."""
     file_path = Path(path)
-    if file_path.is_file():
-        size = file_path.stat().st_size
-        if size > HASH_FULL_LIMIT:
-            with file_path.open("rb") as handle:
-                first = handle.read(HASH_EDGE_BYTES)
-                handle.seek(-HASH_EDGE_BYTES, os.SEEK_END)
-                last = handle.read(HASH_EDGE_BYTES)
-            return hashlib.md5(first + last).hexdigest()
-        return hashlib.md5(file_path.read_bytes()).hexdigest()
-    return hashlib.md5(file_path.as_posix().encode("utf-8")).hexdigest()
+    try:
+        resolved = file_path.expanduser().resolve()
+        is_file = resolved.is_file()
+    except OSError:
+        resolved = file_path.expanduser()
+        is_file = False
+    if not is_file:
+        return hashlib.md5(file_path.as_posix().encode("utf-8")).hexdigest()
+    stat = resolved.stat()
+    cache_key = (
+        os.path.normcase(str(resolved)),
+        int(stat.st_mtime_ns),
+        int(stat.st_size),
+    )
+    with _KDENLIVE_HASH_LOCK:
+        cached = _KDENLIVE_HASH_CACHE.pop(cache_key, None)
+        if cached is not None:
+            _KDENLIVE_HASH_CACHE[cache_key] = cached
+            return cached
+    size = int(stat.st_size)
+    if size > HASH_FULL_LIMIT:
+        with resolved.open("rb") as handle:
+            first = handle.read(HASH_EDGE_BYTES)
+            handle.seek(-HASH_EDGE_BYTES, os.SEEK_END)
+            last = handle.read(HASH_EDGE_BYTES)
+        digest = hashlib.md5(first + last).hexdigest()
+    else:
+        digest = hashlib.md5(resolved.read_bytes()).hexdigest()
+    with _KDENLIVE_HASH_LOCK:
+        _KDENLIVE_HASH_CACHE[cache_key] = digest
+        if len(_KDENLIVE_HASH_CACHE) > _KDENLIVE_HASH_CACHE_LIMIT:
+            _KDENLIVE_HASH_CACHE.pop(next(iter(_KDENLIVE_HASH_CACHE)))
+    return digest
 
 
 def _property(parent: ET.Element, name: str, value: object) -> None:
@@ -359,6 +394,18 @@ def _source_range(
     return source_in, source_out
 
 
+def _effective_audio_fade_frames(
+    clip: KdenliveClipItem,
+    *,
+    fade_in: bool,
+) -> int:
+    requested = clip.fade_in_frames if fade_in else clip.fade_out_frames
+    if requested <= 0 or clip.duration_frames < 2:
+        return 0
+    effective = min(requested, clip.duration_frames)
+    return effective if effective >= 2 else 0
+
+
 def _append_audio_fade(
     entry: ET.Element,
     clip: KdenliveClipItem,
@@ -367,8 +414,8 @@ def _append_audio_fade(
     filter_id: int,
     fade_in: bool,
 ) -> None:
-    duration = clip.fade_in_frames if fade_in else clip.fade_out_frames
-    if duration <= 0:
+    duration = _effective_audio_fade_frames(clip, fade_in=fade_in)
+    if duration < 2:
         return
     source_in = clip.source_in_frame
     source_out = source_in + clip.duration_frames - 1
@@ -378,7 +425,7 @@ def _append_audio_fade(
         level = (
             f"{frames_to_mlt_timecode(start, profile.fps_num, profile.fps_den)}"
             "=-60;"
-            f"{frames_to_mlt_timecode(start + duration, profile.fps_num, profile.fps_den)}"
+            f"{frames_to_mlt_timecode(end, profile.fps_num, profile.fps_den)}"
             "=0"
         )
         kdenlive_id = "fadein"
@@ -390,7 +437,7 @@ def _append_audio_fade(
         level = (
             f"{frames_to_mlt_timecode(start, profile.fps_num, profile.fps_den)}"
             "=0;"
-            f"{frames_to_mlt_timecode(end + 1, profile.fps_num, profile.fps_den)}"
+            f"{frames_to_mlt_timecode(end, profile.fps_num, profile.fps_den)}"
             "=-60"
         )
         kdenlive_id = "fadeout"
@@ -681,7 +728,7 @@ def _append_clip_filters(
     asset: KdenliveAsset | None = None,
 ) -> None:
     if kind == "audio":
-        if clip.fade_in_frames > 0:
+        if _effective_audio_fade_frames(clip, fade_in=True) >= 2:
             filter_ids[0] += 1
             _append_audio_fade(
                 entry,
@@ -690,7 +737,7 @@ def _append_clip_filters(
                 filter_id=filter_ids[0],
                 fade_in=True,
             )
-        if clip.fade_out_frames > 0:
+        if _effective_audio_fade_frames(clip, fade_in=False) >= 2:
             filter_ids[0] += 1
             _append_audio_fade(
                 entry,
@@ -987,6 +1034,19 @@ def _append_profile(root: ET.Element, profile: KdenliveProfile) -> None:
     )
 
 
+def _referenced_assets(
+    spec: KdenliveProjectSpec,
+) -> list[KdenliveAsset]:
+    referenced = {
+        clip.asset_id
+        for track in spec.tracks
+        for clip in track.clips
+    }
+    return [
+        asset for asset in spec.assets if asset.asset_id in referenced
+    ]
+
+
 def _append_bin_assets(
     root: ET.Element,
     spec: KdenliveProjectSpec,
@@ -995,7 +1055,8 @@ def _append_bin_assets(
     use_relative_inside_root: bool,
 ) -> dict[str, tuple[str, int, str]]:
     bin_info: dict[str, tuple[str, int, str]] = {}
-    for index, asset in enumerate(spec.assets):
+    active_assets = _referenced_assets(spec)
+    for index, asset in enumerate(active_assets):
         mlt_id = f"chain{index}" if asset.kind != "image" else f"qimage{index}"
         kdenlive_id = index + 4
         control_uuid = f"{{{uuid4()}}}"
@@ -1358,7 +1419,7 @@ def _append_main_bin(
         },
     )
     _property(sequence_entry, "kdenlive:id", 3)
-    for asset in spec.assets:
+    for asset in _referenced_assets(spec):
         mlt_id, kdenlive_id, _ = bin_info[asset.asset_id]
         asset_entry = ET.SubElement(
             main_bin,

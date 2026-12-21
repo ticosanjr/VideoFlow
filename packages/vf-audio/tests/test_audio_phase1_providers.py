@@ -589,6 +589,70 @@ def test_prepare_audio_wav_converts_and_rejects_corrupt(
         prepare_audio_wav(tmp_path / "missing.mp3", tmp_path / "x.wav")
 
 
+def test_prepare_audio_wav_cache_hit_and_disable(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vf_audio import providers as audio_providers
+
+    monkeypatch.delenv("VF_STUDIO_DISABLE_SHARED_CACHE", raising=False)
+    monkeypatch.delenv("VF_STUDIO_CACHE_DIR", raising=False)
+    pool = tmp_path / "pool"
+    monkeypatch.setenv("VF_STUDIO_MEDIA_POOL_DIR", str(pool))
+    source = _make_tone(
+        tmp_path / "prepared_source.mp3",
+        seconds=2.0,
+        freq=440,
+        sample_rate=22050,
+        channels=1,
+    )
+    commands: list[list[str]] = []
+    real_run = audio_providers.run_ffmpeg_safe
+
+    def counting_run(command, **kwargs):
+        commands.append([str(part) for part in command])
+        return real_run(command, **kwargs)
+
+    monkeypatch.setattr(audio_providers, "run_ffmpeg_safe", counting_run)
+    dest_one = tmp_path / "out_one" / "prepared.wav"
+    dest_two = tmp_path / "out_two" / "prepared.wav"
+    first_path, first_probe = prepare_audio_wav(
+        source,
+        dest_one,
+        kind="sfx",
+    )
+    assert first_path == dest_one.resolve()
+    assert first_probe.sample_rate == 48000
+    first_count = len(commands)
+    assert first_count > 0
+    second_path, second_probe = prepare_audio_wav(
+        source,
+        dest_two,
+        kind="sfx",
+    )
+    assert second_path == dest_two.resolve()
+    assert second_probe.sample_rate == 48000
+    assert len(commands) == first_count
+    sidecars = list((pool / "audio" / "prepared_audio").glob("*.json"))
+    assert len(sidecars) == 1
+    sidecar_payload = json.loads(sidecars[0].read_text(encoding="utf-8"))
+    assert "leading_silence_sec" in sidecar_payload
+    assert "peak_offset_sec" in sidecar_payload
+
+    disabled_pool = tmp_path / "pool_disabled"
+    monkeypatch.setenv("VF_STUDIO_MEDIA_POOL_DIR", str(disabled_pool))
+    monkeypatch.setenv("VF_STUDIO_DISABLE_SHARED_CACHE", "1")
+    disabled_one = tmp_path / "disabled_one" / "prepared.wav"
+    disabled_two = tmp_path / "disabled_two" / "prepared.wav"
+    before = len(commands)
+    prepare_audio_wav(source, disabled_one, kind="sfx")
+    after_first = len(commands)
+    assert after_first > before
+    prepare_audio_wav(source, disabled_two, kind="sfx")
+    assert len(commands) > after_first
+    assert not disabled_pool.exists()
+
+
 def test_wikimedia_user_agent_headers(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

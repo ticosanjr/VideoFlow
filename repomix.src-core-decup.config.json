@@ -4,7 +4,7 @@
     "maxFileSize": 1048576
   },
   "output": {
-    "filePath": "releases/repomix-videoflow-v1.0.3-src-core-decup.md",
+    "filePath": "releases/repomix-videoflow-v1.0.4-src-core-decup.md",
     "style": "markdown",
     "compress": false,
     "headerText": "# VideoFlow Studio — repomix core + decup engines + orchestrator (sem Legado/)",
@@ -52,7 +52,31 @@
       "PLANO_*.md",
       "uv.lock",
       ".env",
-      "**/.env"
+      "**/.env",
+      "**/_dados/**",
+      "**/_vf_cache/**",
+      "**/prepared_broll/**",
+      "**/_catalog_enum_cache.json",
+      "**/*.mp4",
+      "**/*.mkv",
+      "**/*.mov",
+      "**/*.webm",
+      "**/*.avi",
+      "**/*.m4v",
+      "**/*.wav",
+      "**/*.mp3",
+      "**/*.ogg",
+      "**/*.flac",
+      "**/*.m4a",
+      "**/*.aac",
+      "**/*.png",
+      "**/*.jpg",
+      "**/*.jpeg",
+      "**/*.webp",
+      "**/*.gif",
+      "**/*.bmp",
+      "**/*.ico",
+      "**/*.pdf"
     ]
   },
   "security": {

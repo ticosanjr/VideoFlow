@@ -278,6 +278,51 @@ def _tokens_match(left: str, right: str) -> bool:
     return SequenceMatcher(None, left, right).ratio() >= 0.80
 
 
+_ASR_RETAKE_CONTRACTIONS = {
+    "pra": "para",
+    "pro": "para",
+    "pa": "para",
+    "ta": "esta",
+    "tava": "estava",
+    "tamo": "estamos",
+    "to": "estou",
+    "tou": "estou",
+    "ne": "nao",
+    "ce": "voce",
+    "vc": "voce",
+    "cê": "voce",
+}
+
+
+def _normalized_retake_tokens(tokens: Sequence[str]) -> list[str]:
+    return [_ASR_RETAKE_CONTRACTIONS.get(token, token) for token in tokens]
+
+
+def _asr_fuzzy_retake_similarity(
+    left_tokens: Sequence[str],
+    right_tokens: Sequence[str],
+) -> float:
+    left = _normalized_retake_tokens(left_tokens)
+    right = _normalized_retake_tokens(right_tokens)
+    if not left or not right:
+        return 0.0
+    if left == right:
+        return 1.0
+    score = SequenceMatcher(
+        None,
+        " ".join(left),
+        " ".join(right),
+        autojunk=False,
+    ).ratio()
+    if len(left) == len(right):
+        matched = sum(
+            1 for left_token, right_token in zip(left, right, strict=False)
+            if _tokens_match(left_token, right_token)
+        )
+        score = max(score, matched / max(1, len(left)))
+    return score
+
+
 def _clip_content_tokens(tokens: Sequence[str]) -> list[str]:
     return [token for token in tokens if _is_content_token(token)]
 
@@ -998,6 +1043,32 @@ _VALID_PT_TRAILING_SHORT = frozenset(
 )
 
 
+_BOUNDARY_GUARD_TOKENS = frozenset(
+    {
+        "o",
+        "a",
+        "os",
+        "as",
+        "um",
+        "uma",
+        "e",
+        "ou",
+        "de",
+        "do",
+        "da",
+        "em",
+        "no",
+        "na",
+        "para",
+        "pra",
+        "com",
+        "por",
+        "que",
+        "varias",
+    }
+)
+
+
 _SPONSOR_KEYWORDS = (
     "patrocin",
     "apoiador",
@@ -1109,6 +1180,34 @@ def _trim_end_action_for_token(
     }
 
 
+def _is_logical_clip_junction(
+    clip: AtomicClip,
+    next_clip: AtomicClip | None,
+) -> bool:
+    if next_clip is None:
+        return False
+    gap_sec = (
+        next_clip.start_sample - clip.end_sample
+    ) / SAMPLE_RATE
+    if gap_sec > 0.45:
+        return False
+    left_tokens = _clip_text_tokens(clip.text)
+    right_tokens = _clip_text_tokens(next_clip.text)
+    if not left_tokens or not right_tokens:
+        return False
+    left_ends_subordinator = (
+        left_tokens[-1] in {"porque", "quando", "entao"}
+        or left_tokens[-2:] == ["por", "isso"]
+    )
+    if not left_ends_subordinator:
+        return False
+    right_starts_continuation = (
+        right_tokens[0] == "que"
+        or right_tokens[:2] == ["a", "gente"]
+    )
+    return right_starts_continuation
+
+
 def _aborted_tail_residual(
     clip: AtomicClip,
     next_clip: AtomicClip | None,
@@ -1155,6 +1254,8 @@ def _aborted_clip_residuals(
             if next_clip is not None
             else None
         )
+        if _is_logical_clip_junction(clip, next_clip):
+            continue
         comma_abort = False
         if (
             not ellipsis
@@ -1771,6 +1872,26 @@ def _trim_start_inversions(
     return warnings
 
 
+def _earlier_complete_take_covers(
+    earlier: AtomicClip,
+    later: AtomicClip,
+) -> bool:
+    earlier_tokens = _clip_text_tokens(earlier.text)
+    later_tokens = _clip_text_tokens(later.text)
+    earlier_content = _clip_content_tokens(earlier_tokens)
+    later_content = _clip_content_tokens(later_tokens)
+    if not earlier_content or not later_content:
+        return False
+    if len(earlier_content) < 1.5 * len(later_content):
+        return False
+    containment = _containment_ratio(later_tokens, earlier_tokens)
+    if containment < 0.85:
+        return False
+    terminal = bool(re.search(r"[.!?]\s*$", earlier.text.strip()))
+    complete_clause = terminal or len(earlier_content) >= len(later_content) + 3
+    return complete_clause
+
+
 def _destructive_drop_warnings(
     clips: Sequence[AtomicClip],
     dropped_ids: set[int],
@@ -1900,6 +2021,8 @@ def _destructive_drop_warnings(
             continue
         score, previous = inversion
         warned_ids.add(clip.clip_id)
+        if _earlier_complete_take_covers(previous, clip):
+            continue
         warnings.append(
             DestructiveDropWarning(
                 clip_id=clip.clip_id,
@@ -2651,6 +2774,83 @@ def _is_rhetorical_parallel_sequence(
     )
 
 
+_FLUENT_EMPHASIS_MARKERS = frozenset(
+    {
+        "muito",
+        "mais",
+        "bem",
+        "tanto",
+        "tanta",
+        "tantos",
+        "tantas",
+        "todo",
+        "toda",
+        "todos",
+        "todas",
+        "cada",
+        "outro",
+        "outra",
+    }
+)
+
+
+def _is_fluent_emphatic_repetition(
+    left_tokens: Sequence[str],
+    right_tokens: Sequence[str],
+) -> bool:
+    if len(left_tokens) < 2 or len(right_tokens) < 2:
+        return False
+    allowed_prefix = (
+        _RHETORICAL_PREFIX_TOKENS
+        | _PARALLEL_RHETORICAL_MARKERS
+        | _FLUENT_EMPHASIS_MARKERS
+        | _STOPWORDS
+    )
+    max_prefix = min(len(left_tokens), len(right_tokens)) - 1
+    for prefix_len in range(max_prefix, 1, -1):
+        prefix = right_tokens[:prefix_len]
+        if not any(token in _FLUENT_EMPHASIS_MARKERS for token in prefix):
+            continue
+        if any(token not in allowed_prefix for token in prefix):
+            continue
+        right_tail = _parallel_tail_tokens(right_tokens, prefix_len)
+        if not right_tail:
+            continue
+        for position in range(0, len(left_tokens) - prefix_len + 1):
+            if list(left_tokens[position : position + prefix_len]) != list(prefix):
+                continue
+            left_tail = _parallel_tail_tokens(
+                left_tokens[position:], prefix_len
+            )
+            if not left_tail:
+                continue
+            if left_tail == right_tail:
+                continue
+            overlap = len(left_tail & right_tail) / max(
+                1, min(len(left_tail), len(right_tail))
+            )
+            if overlap < 0.5:
+                return True
+    return False
+
+
+def _is_rhetorical_or_parallel_sequence(
+    segments: Sequence[Sequence[str]],
+) -> bool:
+    non_empty = [list(segment) for segment in segments if segment]
+    if len(non_empty) < 2:
+        return False
+    if _is_rhetorical_parallel_sequence(non_empty):
+        return True
+    if all(
+        _is_fluent_emphatic_repetition(left, right)
+        for left, right in zip(non_empty, non_empty[1:], strict=False)
+    ):
+        return True
+    texts = [" ".join(segment) for segment in non_empty]
+    return _is_auto_apply_enumeration(texts)
+
+
 def _internal_restart_residuals(
     kept: Sequence[AtomicClip],
     confirmed: set[int],
@@ -2676,7 +2876,7 @@ def _internal_restart_residuals(
         segment_tokens = [
             tokens for _cursor, tokens in offsets if tokens
         ]
-        if len(segment_tokens) >= 2 and _is_rhetorical_parallel_sequence(
+        if len(segment_tokens) >= 2 and _is_rhetorical_or_parallel_sequence(
             segment_tokens
         ):
             continue
@@ -2686,7 +2886,9 @@ def _internal_restart_residuals(
             right_tokens = offsets[index + 1][1]
             if len(left_tokens) < 2 or len(right_tokens) < 2:
                 continue
-            if _is_rhetorical_parallelism(left_tokens, right_tokens):
+            if _is_rhetorical_parallelism(
+                left_tokens, right_tokens
+            ) or _is_fluent_emphatic_repetition(left_tokens, right_tokens):
                 continue
             span = _find_internal_restart_span(left_tokens, right_tokens)
             if span is None:
@@ -2771,12 +2973,29 @@ def _internal_restart_residuals(
             if span is not None:
                 span_start, span_end = span
                 span_len = span_end - span_start
-                is_enumeration = _is_rhetorical_parallelism(
-                    all_tokens[:span_start],
-                    all_tokens[span_start:],
-                ) or _is_rhetorical_parallelism(
-                    all_tokens[span_start:span_end],
-                    all_tokens[span_end : span_end + span_len],
+                is_enumeration = (
+                    _is_rhetorical_parallelism(
+                        all_tokens[:span_start],
+                        all_tokens[span_start:],
+                    )
+                    or _is_rhetorical_parallelism(
+                        all_tokens[span_start:span_end],
+                        all_tokens[span_end : span_end + span_len],
+                    )
+                    or _is_fluent_emphatic_repetition(
+                        all_tokens[:span_start],
+                        all_tokens[span_start:],
+                    )
+                    or _is_fluent_emphatic_repetition(
+                        all_tokens[span_start:span_end],
+                        all_tokens[span_end : span_end + span_len],
+                    )
+                    or _is_auto_apply_enumeration(
+                        [
+                            " ".join(all_tokens[:span_start]),
+                            " ".join(all_tokens[span_start:]),
+                        ]
+                    )
                 )
                 if not is_enumeration:
                     candidates.append(span)
@@ -2949,6 +3168,295 @@ def _mark_ungrammatical_action(
         action["safe"] = False
         action["reason"] = "ungrammatical_seam"
     return action
+
+
+def _word_is_boundary_guard(word: Word) -> bool:
+    tokens = _clip_text_tokens(word.text)
+    return bool(tokens) and tokens[0] in _BOUNDARY_GUARD_TOKENS
+
+
+def _trim_boundary_position(
+    words: Sequence[Word],
+    value: object,
+    *,
+    use_original: bool,
+    allow_end: bool = False,
+) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    if use_original:
+        for position, word in enumerate(words):
+            if int(getattr(word, "index", position)) == value:
+                return position
+        if allow_end and value == len(words):
+            return len(words)
+        return None
+    if allow_end:
+        return value if 0 <= value <= len(words) else None
+    return value if 0 <= value < len(words) else None
+
+
+def _trim_boundary_index(
+    words: Sequence[Word],
+    position: int,
+    *,
+    use_original: bool,
+) -> int:
+    if 0 <= position < len(words):
+        return (
+            int(getattr(words[position], "index", position))
+            if use_original
+            else position
+        )
+    return position
+
+
+def _kept_positions(
+    total: int,
+    start_pos: int | None,
+    end_pos: int | None,
+    ranges: Sequence[tuple[int, int, dict[str, object]]],
+) -> list[int]:
+    kept: list[int] = []
+    for position in range(total):
+        if start_pos is not None and position < start_pos:
+            continue
+        if end_pos is not None and position >= end_pos:
+            continue
+        if any(
+            range_start <= position < range_end
+            for range_start, range_end, _raw in ranges
+        ):
+            continue
+        kept.append(position)
+    return kept
+
+
+def _guard_drop_action(
+    clip: AtomicClip,
+    action: dict[str, object],
+) -> dict[str, object]:
+    drop_ids = [
+        int(item)
+        for item in (action.get("drop_clip_ids") or [])
+        if isinstance(item, int) and not isinstance(item, bool)
+    ]
+    if clip.clip_id not in drop_ids:
+        drop_ids.append(clip.clip_id)
+    result: dict[str, object] = {"drop_clip_ids": drop_ids}
+    if action.get("reason"):
+        result["reason"] = action["reason"]
+    return result
+
+
+def _repair_trim_boundaries(
+    action: dict[str, object],
+    clip: AtomicClip,
+    *,
+    use_original: bool,
+) -> dict[str, object] | None:
+    """Repair trim boundaries that would leave dangling function words."""
+    words = list(clip.words)
+    if not words:
+        return action
+    result = dict(action)
+    start_pos = (
+        _trim_boundary_position(
+            words,
+            result.get("trim_start_at_word_index"),
+            use_original=use_original,
+        )
+        if "trim_start_at_word_index" in result
+        else None
+    )
+    end_pos = (
+        _trim_boundary_position(
+            words,
+            result.get("trim_end_before_word_index"),
+            use_original=use_original,
+        )
+        if "trim_end_before_word_index" in result
+        else None
+    )
+    ranges: list[tuple[int, int, dict[str, object]]] = []
+    raw_ranges = result.get("excise_ranges")
+    if isinstance(raw_ranges, list):
+        for raw in raw_ranges:
+            if not isinstance(raw, dict):
+                continue
+            range_start = _trim_boundary_position(
+                words,
+                raw.get("start_word_index"),
+                use_original=use_original,
+            )
+            range_end = _trim_boundary_position(
+                words,
+                raw.get("end_before_word_index"),
+                use_original=use_original,
+                allow_end=True,
+            )
+            if (
+                range_start is not None
+                and range_end is not None
+                and range_end > range_start
+            ):
+                ranges.append((range_start, range_end, raw))
+
+    original_end_pos = end_pos
+    guard_unresolved = False
+    if start_pos is not None:
+        while (
+            start_pos > 0
+            and _word_is_boundary_guard(words[start_pos - 1])
+        ):
+            start_pos -= 1
+    if end_pos is not None:
+        while end_pos > 0 and _word_is_boundary_guard(words[end_pos - 1]):
+            end_pos -= 1
+        if end_pos == 0:
+            end_pos = original_end_pos
+            guard_unresolved = True
+
+    adjusted_ranges: list[tuple[int, int, dict[str, object]]] = []
+    for range_start, range_end, raw in ranges:
+        low = start_pos if start_pos is not None else 0
+        while (
+            range_start > low
+            and _word_is_boundary_guard(words[range_start - 1])
+        ):
+            range_start -= 1
+        if range_end <= range_start:
+            continue
+        if adjusted_ranges and range_start <= adjusted_ranges[-1][1]:
+            previous_start, previous_end, previous_raw = adjusted_ranges[-1]
+            adjusted_ranges[-1] = (
+                min(previous_start, range_start),
+                max(previous_end, range_end),
+                previous_raw,
+            )
+        else:
+            adjusted_ranges.append((range_start, range_end, raw))
+    ranges = adjusted_ranges
+
+    drop_all = False
+    while True:
+        kept = _kept_positions(
+            len(words), start_pos, end_pos, ranges
+        )
+        if not kept:
+            drop_all = True
+            break
+        if guard_unresolved or not _word_is_boundary_guard(words[kept[-1]]):
+            break
+        if end_pos is None and start_pos is None and not ranges:
+            result["safe"] = False
+            result["reason"] = "dangling_boundary_token"
+            return result
+        new_end = kept[-1]
+        if new_end <= 0:
+            if original_end_pos is not None:
+                end_pos = original_end_pos
+                guard_unresolved = True
+                break
+            drop_all = True
+            break
+        if end_pos is not None and new_end >= end_pos:
+            result["safe"] = False
+            result["reason"] = "dangling_boundary_token"
+            return result
+        end_pos = new_end
+
+    if drop_all:
+        return _guard_drop_action(clip, result)
+    kept = _kept_positions(len(words), start_pos, end_pos, ranges)
+    if (
+        guard_unresolved
+        or (kept and _word_is_boundary_guard(words[kept[-1]]))
+        or (
+            len(kept) == 1
+            and _word_is_boundary_guard(words[kept[0]])
+        )
+    ):
+        result["safe"] = False
+        result["reason"] = "dangling_boundary_token"
+
+    if start_pos is not None:
+        if 0 < start_pos < len(words):
+            result["trim_start_at_word_index"] = _trim_boundary_index(
+                words, start_pos, use_original=use_original
+            )
+            result["expected_start_word"] = words[start_pos].text
+        else:
+            result.pop("trim_start_at_word_index", None)
+            result.pop("expected_start_word", None)
+    if end_pos is not None:
+        if 0 < end_pos < len(words):
+            result["trim_end_before_word_index"] = _trim_boundary_index(
+                words, end_pos, use_original=use_original
+            )
+            result["expected_end_before_word"] = words[end_pos].text
+        else:
+            result.pop("trim_end_before_word_index", None)
+            result.pop("expected_end_before_word", None)
+    if ranges:
+        cleaned_ranges: list[dict[str, object]] = []
+        for range_start, range_end, raw in ranges:
+            cleaned = dict(raw)
+            cleaned["start_word_index"] = _trim_boundary_index(
+                words, range_start, use_original=use_original
+            )
+            if range_end < len(words):
+                cleaned["end_before_word_index"] = _trim_boundary_index(
+                    words, range_end, use_original=use_original
+                )
+            else:
+                cleaned["end_before_word_index"] = (
+                    len(words) if use_original else range_end
+                )
+            cleaned["expected_start_word"] = words[range_start].text
+            cleaned["expected_end_before_word"] = words[
+                min(range_end, len(words) - 1)
+            ].text
+            cleaned_ranges.append(cleaned)
+        result["excise_ranges"] = cleaned_ranges
+    else:
+        result.pop("excise_ranges", None)
+    return result
+
+
+def _trim_action_signature(
+    action: object,
+) -> tuple[object, ...] | None:
+    if not isinstance(action, dict):
+        return None
+    clip_id = action.get("clip_id")
+    if isinstance(clip_id, bool) or not isinstance(clip_id, int):
+        return None
+    start = action.get("trim_start_at_word_index")
+    end = action.get("trim_end_before_word_index")
+    raw_excises = action.get("excise_ranges")
+    excises: list[tuple[object, object]] = []
+    if isinstance(raw_excises, list):
+        for item in raw_excises:
+            if not isinstance(item, dict):
+                continue
+            excises.append(
+                (
+                    item.get("start_word_index"),
+                    item.get("end_before_word_index"),
+                )
+            )
+    if start is None and end is None and not excises:
+        return None
+    return (clip_id, start, end, tuple(excises))
+
+
+def _tokens_leave_dangling_boundary(tokens: Sequence[str]) -> bool:
+    if not tokens:
+        return False
+    if tokens[-1] in _BOUNDARY_GUARD_TOKENS:
+        return True
+    return len(tokens) == 1 and tokens[0] in _BOUNDARY_GUARD_TOKENS
 
 
 def _validate_suggested_action(
@@ -3189,12 +3697,29 @@ def _validate_suggested_action(
             "excise_ranges",
         )
     )
+    target_clip = (
+        original
+        if use_original and original is not None
+        else clip
+    )
     if still_has_trim:
-        target_clip = (
-            original
-            if use_original and original is not None
-            else clip
+        repaired = _repair_trim_boundaries(
+            validated,
+            target_clip,
+            use_original=use_original,
         )
+        if repaired is None:
+            return None
+        validated = repaired
+        still_has_trim = any(
+            key in validated
+            for key in (
+                "trim_start_at_word_index",
+                "trim_end_before_word_index",
+                "excise_ranges",
+            )
+        )
+    if still_has_trim:
         _mark_ungrammatical_action(target_clip, validated)
     if not still_has_trim:
         for key in ("clip_id", "expected_start_word", "expected_end_before_word"):
@@ -3605,6 +4130,8 @@ def _auto_apply_action_safety(
             return f"orphan_connector_start:{clip.clip_id}"
         if tokens[-1] in _AUTO_APPLY_ORPHAN_CONNECTORS:
             return f"orphan_connector_end:{clip.clip_id}"
+        if _tokens_leave_dangling_boundary(tokens):
+            return f"dangling_boundary_token:{clip.clip_id}"
         if _ungrammatical_seam_reason(tokens) is not None:
             return "ungrammatical_seam"
     if _is_auto_apply_enumeration([clip.text for clip in scope_clips]):
@@ -3635,6 +4162,8 @@ def _auto_apply_action_safety(
 def _annotate_keep_last_take_action(
     action: dict[str, object] | None,
     clips_by_id: dict[int, AtomicClip],
+    *,
+    kept_ids: set[int] | None = None,
 ) -> dict[str, object] | None:
     if not action:
         return action
@@ -3651,6 +4180,9 @@ def _annotate_keep_last_take_action(
         targets.add(raw_clip)
     if not targets:
         return action
+    available_ids = (
+        set(kept_ids) if kept_ids is not None else set(clips_by_id)
+    )
     groups = {
         clips_by_id[clip_id].retake_group
         for clip_id in targets
@@ -3663,6 +4195,7 @@ def _annotate_keep_last_take_action(
             clip
             for clip in clips_by_id.values()
             if clip.retake_group == group
+            and clip.clip_id in available_ids
         ]
         if len(group_clips) < 2:
             continue
@@ -3672,9 +4205,30 @@ def _annotate_keep_last_take_action(
         )
         if keeper.clip_id not in targets:
             keeper_ids.append(keeper.clip_id)
-    if not keeper_ids:
-        return action
     annotated = dict(action)
+    raw_existing = annotated.get("keep_last_take_clip_id")
+    existing_values = (
+        list(raw_existing)
+        if isinstance(raw_existing, (list, tuple))
+        else [raw_existing]
+        if raw_existing is not None
+        else []
+    )
+    invalid_existing = any(
+        isinstance(item, int)
+        and not isinstance(item, bool)
+        and item not in available_ids
+        for item in existing_values
+    )
+    if invalid_existing:
+        annotated.pop("keep_last_take_clip_id", None)
+    if not keeper_ids:
+        if invalid_existing:
+            annotated.pop("keep_last_take", None)
+            if annotated.get("reason") == "keep_last_take":
+                annotated.pop("reason", None)
+            return annotated
+        return action
     annotated["keep_last_take"] = True
     annotated["keep_last_take_clip_id"] = (
         keeper_ids[0] if len(keeper_ids) == 1 else keeper_ids
@@ -3722,16 +4276,20 @@ def _clip_gate(
                 continue
             if not _clip_ordinals_match(left_tokens, right_tokens):
                 continue
-            score = SequenceMatcher(
+            base_score = SequenceMatcher(
                 None,
                 " ".join(left_tokens),
                 " ".join(right_tokens),
                 autojunk=False,
             ).ratio()
+            fuzzy_score = _asr_fuzzy_retake_similarity(
+                left_tokens, right_tokens
+            )
+            score = fuzzy_score if fuzzy_score >= 0.78 else base_score
             snippet = f"{left.text} | {right.text}"
             if score < 0.65:
                 continue
-            if score < 0.85:
+            if score < 0.85 and fuzzy_score < 0.78:
                 warnings.append(
                     ReviewFlag(
                         kind="paraphrase_warning",
@@ -3782,6 +4340,7 @@ def _clip_gate(
     clips_by_id = {clip.clip_id: clip for clip in clips}
     unique: list[ResidualRepetition] = []
     seen: set[tuple[str, tuple[int, ...]]] = set()
+    seen_trim_signatures: set[tuple[object, ...]] = set()
     suggested_drops: set[int] = set()
     for residual in residuals:
         validated_action = _validate_suggested_action(
@@ -3793,7 +4352,9 @@ def _clip_gate(
             validated_action, clips_by_id, kept
         )
         validated_action = _annotate_keep_last_take_action(
-            validated_action, clips_by_id
+            validated_action,
+            clips_by_id,
+            kept_ids=kept_ids,
         )
         if validated_action != residual.suggested_action:
             residual = residual.model_copy(
@@ -3841,6 +4402,11 @@ def _clip_gate(
                 converted.append(item)
             unique = converted
             suggested_drops |= _drops
+        trim_signature = _trim_action_signature(_action)
+        if trim_signature is not None:
+            if trim_signature in seen_trim_signatures:
+                continue
+            seen_trim_signatures.add(trim_signature)
         key = (residual.kind, tuple(residual.sentence_ids))
         if key in seen:
             continue

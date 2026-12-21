@@ -1563,6 +1563,234 @@ def test_embedded_ctc_words_reused_without_model(
     assert aligned.sentences[0].words[1].edited_start_sec == 0.5
 
 
+def test_aligner_five_sentences_single_ffmpeg_extraction(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vf_captions import aligner as aligner_module
+
+    source = _make_mp4(tmp_path / "five_sentences.mp4")
+    sentences = []
+    for index in range(5):
+        start = index * 0.32
+        end = start + 0.28
+        sentences.append(
+            EditedSentence(
+                id=index,
+                edited_start_sec=start,
+                edited_end_sec=end,
+                source_start_sec=start,
+                source_end_sec=end,
+                text=f"frase {index} aqui",
+                words=[
+                    EditedWord(
+                        word="frase",
+                        edited_start_sec=start,
+                        edited_end_sec=start + 0.14,
+                        source_start_sec=start,
+                        source_end_sec=start + 0.14,
+                    ),
+                    EditedWord(
+                        word="aqui",
+                        edited_start_sec=start + 0.14,
+                        edited_end_sec=end,
+                        source_start_sec=start + 0.14,
+                        source_end_sec=end,
+                    ),
+                ],
+            )
+        )
+    transcript = EditedTranscript(
+        source_video=str(source.resolve()),
+        width=320,
+        height=180,
+        fps_num=30,
+        fps_den=1,
+        edited_duration_sec=2.0,
+        sentences=sentences,
+    )
+    commands: list[list[str]] = []
+    real_run = aligner_module.run_ffmpeg_safe
+
+    def counting_run(command, **kwargs):
+        commands.append([str(part) for part in command])
+        return real_run(command, **kwargs)
+
+    monkeypatch.setattr(aligner_module, "run_ffmpeg_safe", counting_run)
+
+    class FakeAligner:
+        def align_words(self, audio, sample_rate, words):
+            return [(0.05, 0.12), (0.12, 0.2)]
+
+    aligned, info = align_transcript_ranges(
+        transcript,
+        source,
+        [(0.0, 2.0)],
+        mode="ctc",
+        model_loader=lambda model_id, *, device: FakeAligner(),
+        cache_dir=tmp_path / "five-cache",
+    )
+    assert info["applied"] is True
+    assert info["aligned_sentences"] == 5
+    assert len(commands) == 1
+    assert aligned.sentences[-1].words
+
+
+def test_aligner_all_disk_cached_skips_ffmpeg_and_model(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vf_captions import aligner as aligner_module
+
+    source = _make_mp4(tmp_path / "cached_source.mp4")
+    transcript = _transcript(
+        [("um", 1.0, 1.2), ("dois", 1.2, 1.4)],
+        sentence_start=1.0,
+        sentence_end=1.6,
+        duration=2.0,
+    )
+
+    class FakeAligner:
+        def align_words(self, audio, sample_rate, words):
+            return [(0.15, 0.25), (0.25, 0.35)]
+
+    cache_dir = tmp_path / "cached-aligner"
+    align_transcript_ranges(
+        transcript,
+        source,
+        [(0.0, 2.0)],
+        mode="ctc",
+        model_loader=lambda model_id, *, device: FakeAligner(),
+        cache_dir=cache_dir,
+    )
+
+    def fail_ffmpeg(*args, **kwargs):
+        _ = args, kwargs
+        raise AssertionError("FFmpeg must not run for fully cached CTC")
+
+    def fail_loader(*args, **kwargs):
+        _ = args, kwargs
+        raise AssertionError("model must not load for fully cached CTC")
+
+    monkeypatch.setattr(aligner_module, "run_ffmpeg_safe", fail_ffmpeg)
+    cached, info = align_transcript_ranges(
+        transcript,
+        source,
+        [(0.0, 2.0)],
+        mode="ctc",
+        model_loader=fail_loader,
+        cache_dir=cache_dir,
+    )
+    assert info["applied"] is True
+    assert cached.sentences[0].words
+
+
+def test_load_edited_audio_16k_single_ffmpeg_for_eight_clips(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vf_core.contracts import JobState
+    from vf_core.envelope import BaseTimeline
+    from vf_core.kdenlive import (
+        KdenliveAsset,
+        KdenliveClipItem,
+        KdenliveProfile,
+        KdenliveTrackSpec,
+    )
+
+    from vf_captions import pipeline as captions_pipeline
+
+    video = _make_mp4(tmp_path / "eight_clips.mp4")
+    clips = [
+        KdenliveClipItem(
+            asset_id="source",
+            timeline_in_frame=index * 5,
+            source_in_frame=index * 5,
+            duration_frames=4,
+            av_group_key=f"cut-{index}",
+        )
+        for index in range(8)
+    ]
+    base = BaseTimeline(
+        source_video=str(video.resolve()),
+        edited_duration_sec=2.0,
+        profile=KdenliveProfile(width=320, height=180, fps_num=30, fps_den=1),
+        assets=[
+            KdenliveAsset(
+                asset_id="source",
+                path=str(video.resolve()),
+                kind="video",
+                duration_frames=60,
+                width=320,
+                height=180,
+                fps_num=30,
+                fps_den=1,
+            )
+        ],
+        tracks=[
+            KdenliveTrackSpec(name="A1", kind="audio", clips=clips),
+            KdenliveTrackSpec(name="V1", kind="video", clips=clips),
+        ],
+    )
+    base_path = tmp_path / "base_timeline.json"
+    write_json_atomic(base_path, base)
+    job = JobState(
+        job_id="captions-audio",
+        project_dir=str(tmp_path),
+        source_video=str(video.resolve()),
+        base_timeline_path=str(base_path.resolve()),
+        edited_transcript_path="",
+        completed_stages=[],
+        manifests={},
+    )
+    job_path = tmp_path / "job_state.json"
+    write_json_atomic(job_path, job)
+    calls: list[tuple[float, float]] = []
+    original_extract = captions_pipeline._extract_window
+
+    def counting_extract(source, start_sec, end_sec, output):
+        calls.append((float(start_sec), float(end_sec)))
+        return original_extract(source, start_sec, end_sec, output)
+
+    monkeypatch.setattr(captions_pipeline, "_extract_window", counting_extract)
+    loaded = captions_pipeline._load_edited_audio_16k(
+        job,
+        job_path,
+        tmp_path / "out",
+    )
+    assert loaded is not None
+    audio, sample_rate = loaded
+    assert sample_rate == 16000
+    assert audio.size > 0
+    assert len(calls) == 1
+
+
+def test_clear_aligner_model_cache_rebuilds_model(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vf_captions import aligner as aligner_module
+
+    created: list[tuple[str, str]] = []
+
+    class FakeCtc:
+        def __init__(self, model_id: str, *, device: str) -> None:
+            created.append((model_id, device))
+
+    monkeypatch.setattr(aligner_module, "_CtcWordAligner", FakeCtc)
+    aligner_module.clear_aligner_model_cache()
+    try:
+        first = aligner_module._load_default_aligner("model-x", device="cpu")
+        second = aligner_module._load_default_aligner("model-x", device="cpu")
+        assert first is second
+        assert created == [("model-x", "cpu")]
+        aligner_module.clear_aligner_model_cache()
+        third = aligner_module._load_default_aligner("model-x", device="cpu")
+        assert third is not first
+        assert len(created) == 2
+    finally:
+        aligner_module.clear_aligner_model_cache()
+
+
 def test_clamp_chunks_with_envelope_db() -> None:
     from vf_captions.aligner import clamp_chunks_to_edited_audio
     from vf_captions.models import CaptionChunk, CaptionWordTiming
@@ -1785,3 +2013,101 @@ def test_chunker_applies_range_caption_size_and_position() -> None:
         for word in chunk.words:
             lines[word.line_index] = lines.get(word.line_index, 0) + 1
         assert all(count <= 3 for count in lines.values())
+
+
+def test_aligner_reuses_vf_decup_exported_aligned_words(
+    tmp_path: Path,
+) -> None:
+    source = _make_mp4(tmp_path / "source_decup.mp4")
+    transcript = _transcript(
+        [
+            ("um", 1.0, 1.2),
+            ("dois", 1.2, 1.4),
+        ],
+        sentence_start=1.0,
+        sentence_end=1.6,
+        duration=2.0,
+    )
+    calls: list[str] = []
+
+    def exploding_loader(model_id: str, *, device: str):
+        calls.append(model_id)
+        raise AssertionError("CTC model must not load on vf-decoup reuse")
+
+    exported = tmp_path / "aligned_words_decup.json"
+    exported.write_text(
+        json.dumps(
+            {
+                "version": "0.5.0",
+                "entries": {
+                    "0": [
+                        {
+                            "index": 0,
+                            "text": "um",
+                            "start_sample": 50400,
+                            "end_sample": 60000,
+                        },
+                        {
+                            "index": 1,
+                            "text": "dois",
+                            "start_sample": 60000,
+                            "end_sample": 69600,
+                        },
+                    ]
+                },
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    aligned, info = align_transcript_ranges(
+        transcript,
+        source,
+        [(0.0, 2.0)],
+        mode="ctc",
+        model_loader=exploding_loader,
+        cache_dir=tmp_path / "decup-aligner-cache",
+        cut_aligned_words_path=exported,
+    )
+    assert calls == []
+    assert info["reused_cut_alignments"] == len(transcript.sentences)
+    assert info["reused_cut_alignments"] > 0
+    assert info["reason"] == "reused_cut_alignments"
+    assert aligned.sentences[0].words[0].source_start_sec == pytest.approx(1.05)
+    assert aligned.sentences[0].words[-1].source_end_sec == pytest.approx(1.45)
+
+    list_exported = tmp_path / "aligned_words_decup_list.json"
+    list_exported.write_text(
+        json.dumps(
+            {
+                "version": "1.0",
+                "sample_rate": 48000,
+                "entries": [
+                    {
+                        "text": "um",
+                        "start_sample": 50400,
+                        "end_sample": 60000,
+                    },
+                    {
+                        "text": "dois",
+                        "start_sample": 60000,
+                        "end_sample": 69600,
+                    },
+                ],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    aligned_list, info_list = align_transcript_ranges(
+        transcript,
+        source,
+        [(0.0, 2.0)],
+        mode="ctc",
+        model_loader=exploding_loader,
+        cache_dir=tmp_path / "decup-aligner-cache-list",
+        cut_aligned_words_path=list_exported,
+    )
+    assert calls == []
+    assert info_list["reused_cut_alignments"] == len(transcript.sentences)
+    assert aligned_list.sentences[0].words[-1].source_end_sec == pytest.approx(1.45)

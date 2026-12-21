@@ -546,6 +546,7 @@ def test_motion_centroid_displaced_speaker_when_haar_empty(
     assert method == "motion_centroid"
     assert segment_tracking[0]["tracking_method"] == "motion_centroid"
     assert segment_tracking[0]["tracking_mode"] == "saliency"
+    assert segment_tracking[0]["tracking_reason"] == "motion_saliency"
     assert segment_tracking[0]["reason"] == "saliency_fallback"
     assert segment_tracking[0]["fallback_used"] is False
     assert points
@@ -619,6 +620,7 @@ def test_static_video_without_face_is_centered_fallback(
     assert detail_points == []
     assert detail_method == "centered_fallback"
     assert tracking[0]["tracking_mode"] == "center"
+    assert tracking[0]["tracking_reason"] == "static_frame_center"
     assert tracking[0]["fallback_used"] is True
 
 
@@ -1253,3 +1255,151 @@ def test_suggest_short_hooks_screen_open_face_bonus() -> None:
     )
     assert plain.recommended_layout == "full_face"
     assert "screen_open_face_bonus" not in plain.signals
+
+
+def test_profileface_clahe_detection_uses_face_mode_haar_profile(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    video = _make_black_then_white(tmp_path / "profile.mp4")
+
+    class _EmptyCascade:
+        def empty(self) -> bool:
+            return False
+
+        def detectMultiScale(self, gray, **_kwargs):
+            return []
+
+    class _ProfileCascade:
+        def empty(self) -> bool:
+            return False
+
+        def detectMultiScale(self, gray, **_kwargs):
+            return [(120, 80, 120, 120)]
+
+    clahe_calls = {"count": 0}
+    original_clahe = face_tracker.cv2.createCLAHE
+
+    def counting_clahe(*args, **kwargs):
+        real = original_clahe(*args, **kwargs)
+
+        class _Wrapper:
+            def apply(self, gray):
+                clahe_calls["count"] += 1
+                return real.apply(gray)
+
+        return _Wrapper()
+
+    monkeypatch.setattr(face_tracker.cv2, "createCLAHE", counting_clahe)
+    monkeypatch.setattr(
+        face_tracker,
+        "_load_detectors",
+        lambda: (
+            {
+                "alt2": _EmptyCascade(),
+                "default": _EmptyCascade(),
+                "profile": _ProfileCascade(),
+                "upperbody": _EmptyCascade(),
+            },
+            find_ffmpeg(),
+        ),
+    )
+    points, method, tracking = track_speaker_from_segments_detailed(
+        video,
+        [
+            {
+                "source_start_sec": 0.0,
+                "source_end_sec": 2.0,
+                "edited_start_sec": 0.0,
+                "duration_sec": 2.0,
+            }
+        ],
+    )
+    assert points
+    assert method == "haar_face"
+    assert tracking[0]["tracking_mode"] == "face"
+    assert tracking[0]["tracking_reason"] == "haar_profile"
+    assert clahe_calls["count"] > 0
+
+
+def test_saliency_short_does_not_emit_centered_fallback_warning(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vf_core.contracts import (
+        JobState,
+        StageManifest,
+        read_json_model,
+        write_json_atomic,
+    )
+
+    from vf_shorts.pipeline import create_short_project
+
+    frames_dir = tmp_path / "frames_saliency"
+    frames_dir.mkdir()
+    for index in range(30):
+        tsec = index / 10.0
+        x = 360 + int(40 * math.sin(2 * math.pi * tsec / 2.0))
+        image = Image.new("RGB", (640, 360), (0, 0, 0))
+        draw = ImageDraw.Draw(image)
+        draw.rectangle([x, 60, x + 90, 150], fill=(255, 255, 255))
+        image.save(frames_dir / f"frame{index:03d}.png")
+    video = tmp_path / "moving_short.mp4"
+    run_ffmpeg_safe(
+        [
+            find_ffmpeg(),
+            "-y",
+            "-framerate",
+            "10",
+            "-i",
+            str(frames_dir / "frame%03d.png"),
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            str(video),
+        ],
+        timeout=120.0,
+        stage="shorts_saliency_short_video",
+    )
+    transcript = _transcript(
+        [
+            _sentence(0, 0.0, 1.4, "movimento real na cena"),
+            _sentence(1, 1.5, 3.0, "saliência sem rosto"),
+        ],
+        duration=3.0,
+    )
+    transcript_path = tmp_path / "moving_short_transcript.json"
+    write_json_atomic(transcript_path, transcript)
+
+    class _EmptyCascade:
+        def empty(self) -> bool:
+            return False
+
+        def detectMultiScale(self, gray, **_kwargs):
+            return []
+
+    monkeypatch.setattr(
+        face_tracker.cv2,
+        "CascadeClassifier",
+        lambda _path: _EmptyCascade(),
+    )
+    result = create_short_project(
+        output_dir=tmp_path / "moving_short_out",
+        start_sec=0.0,
+        end_sec=3.0,
+        video_path=video,
+        transcript_path=transcript_path,
+        layout="full_face",
+        track_face=True,
+        short_name="short_saliency_pipeline",
+    )
+    assert result.tracking_mode == "saliency"
+    assert "face_tracking_fallback_centered" not in result.warnings
+    job = read_json_model(Path(result.job_state_path), JobState)
+    shorts_manifest_path = Path(job.manifests["shorts"])
+    shorts_manifest = read_json_model(shorts_manifest_path, StageManifest)
+    assert shorts_manifest.meta["tracking_mode"] == "saliency"
+    assert shorts_manifest.meta["tracking_reason"] == "motion_saliency"

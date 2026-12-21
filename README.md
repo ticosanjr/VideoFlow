@@ -1,4 +1,4 @@
-# VideoFlow 1.0.3
+# VideoFlow 1.0.4
 
 Monorepo modular para edição editorial automatizada com Kdenlive-first
 (`2b`, sem MP4 intermediário por padrão): decupagem por dois motores
@@ -9,7 +9,7 @@ ducking/SFX, legendas nativas `.ass`, Shorts `9:16` e orquestração em CLI JSON
 
 ## Instalação rápida (Windows)
 
-1. Extraia o ZIP de release (`releases/videoflow-studio-v1.0.3-windows.zip`).
+1. Extraia o ZIP de release (`releases/videoflow-studio-v1.0.4-windows.zip`).
 2. Execute `instalar_videoflow.bat` (duplo clique) na raiz extraída:
    - instala/valida `uv`;
    - encerra MCPs antigos e libera a porta `64011`;
@@ -63,6 +63,7 @@ videoflow.bat run "C:\Edicao\video.mp4" --output-dir "C:\Edicao\saida"
 | `videoflow.bat vault-stop` | Libera a porta `64011` |
 | `videoflow.bat repomix` | Gera os 4 arquivos Repomix versionados em `releases/` |
 | `videoflow.bat release [--verify-zip]` | Gera o ZIP Windows + `releases/SHA256SUMS.txt` |
+| `videoflow.bat clean [args]` | Higiene de disco fail-closed (`tools/clean_workspace.py`): dry-run por padrão com MB por área; `--apply`, `--max-age-days`, `--max-gb` e `--include-showcase` |
 
 Também é possível executar os fluxos diretamente:
 
@@ -105,19 +106,39 @@ relatório registra `decup_origin` por motor (`native` | `cache` |
 `--auto-approve-clean`, `--decup-cache-dir <dir>`, `--keep-out`,
 `--cut-job-state <path>` e `--decup-job-state <path>`.
 
+**Retomada automática e proteção de revisão:** sem flags manuais, o showcase
+auto-detecta um `JobState` revisado válido em `<showcase_out>` ou no
+`<decup_cache_dir>` (inclusive snapshots de cache com `base_timeline.json` e
+`edited_transcript.json` irmãos) e o retoma como `decup_origin="pre_revised"`.
+A limpeza de `<showcase_out>` nunca apaga diretórios que contenham ou sejam
+ancestrais de `--cut-job-state`, `--decup-job-state`, `<decup_cache_dir>` ou
+`decup_work`/`job_state*.json`; apenas os alvos transitórios fora do caminho
+protegido são removidos. Em `decup_needs_review`, o showcase aborta
+imediatamente com exit code 1, `stage_aborted="decup"`,
+`composite_status="NEEDS_REVIEW"`, `review_summary`, `blocking_reasons` e
+`review_checklist_path`, sem rodar validações vazias nem gerar erros sintéticos
+em cascata (`shorts:vf_cut_job_missing`, `kdenlive_missing`,
+`review_artifact_missing`).
+
 Transparência no `showcase_report.json`, nos dashboards HTML e no console:
-`composite_status` no topo é `PASS` (`pipeline_ok=True`,
-`all_gates_passed=True`), `PASS_COM_ALERTA_GOLDEN` (`pipeline_ok=True`,
-`all_gates_passed=False`, com `golden_failure_reasons` no topo) ou `FAIL`
-(`pipeline_ok=False`). Em `decup_needs_review`, console e JSON imprimem o
-`review_summary` acionável (contagens de pendências incluindo
-`dead_silences_count`, top clipes pendentes e caminhos de `cut_plan.json`,
-`verify_report.json` e `verify_script.md`). O relatório também traz
-`pipeline_ok`, `golden_passed`, `all_gates_passed`, `ok`, `melt_executed:
-false`, `missing_effects: []`, `engines_validated`, `shorts_validation`,
-`planner_mode_used` (`llm_api` ou `explicit_plan`) e `outputs` (com
-`kdenlive_dir`, `kdenlive_files`, `golden_reference`, `edit_plan_seed`,
-`benchmark_html` e entregáveis legados). O `melt` nunca é chamado por padrão:
+`ok = bool(pipeline_ok and all_gates_passed)` e `composite_status` no topo é
+`PASS` (`pipeline_ok=True`, `all_gates_passed=True`),
+`PASS_COM_ALERTA_GOLDEN` (`pipeline_ok=True`, `all_gates_passed=False`, com
+`golden_failure_reasons` no topo), `NEEDS_REVIEW` (decupagem parada para
+revisão manual) ou `FAIL` (`pipeline_ok=False`). Em `decup_needs_review`,
+console e JSON imprimem o `review_summary` acionável (contagens de pendências
+incluindo `dead_silences_count`, top clipes pendentes e caminhos de
+`cut_plan.json`, `verify_report.json`, `verify_script.md` e
+`review_checklist.md`). O relatório também traz `pipeline_ok`,
+`golden_passed`, `all_gates_passed`, `ok`, `manual_decisions` por motor
+(`origin`, contagens de drops/trims/confirmações/discard ranges e
+`review_patch_path`), `melt_executed: false`, `missing_effects: []`,
+`engines_validated`, `shorts_validation`, `planner_mode_used` (`llm_api` ou
+`explicit_plan`) e `outputs` (com `kdenlive_dir`, `kdenlive_files`,
+`golden_reference`, `edit_plan_seed`, `benchmark_html` e entregáveis legados).
+No Golden, `golden_file` mantém o limite estrito de 600 ms por padrão; o
+`auto_baseline` ignora pausas naturais `<= 850 ms` e tokens de retakes
+descartados/abortados. O `melt` nunca é chamado por padrão:
 `thumbnails_sheet.png` é extraído via FFmpeg e `qa_contact_sheet.png` é
 best-effort quando `melt` existe; sem `melt`, o aviso explícito
 `qa_contact_sheet_skipped:melt_not_found` não quebra `.kdenlive`, thumbnails,
@@ -201,8 +222,16 @@ uv run --project packages/vf-orchestrator vf-studio run alvo.mp4 --mode multi_so
 # Planejamento validado (edit_plan.json) com receita estruturada
 uv run --project packages/vf-orchestrator vf-studio run video.mp4 --output-dir out \
   --recipe-slug teste_completo --planner-mode explicit_plan --edit-plan plan.json
+
+# Inspeção pré-render: roda decupagem/cache + scene_map + vf-planner e salva
+# out/_dados/state/edit_plan.json sem renderizar MoGraph/B-roll/áudio
+uv run --project packages/vf-orchestrator vf-studio plan-only video.mp4 --output-dir out \
+  --recipe-slug teste_completo
+
+# Depois de revisar/editar livremente o edit_plan.json, execute o pipeline
+# completo reaproveitando o plano revisado (validação fail-closed imediata)
 uv run --project packages/vf-orchestrator vf-studio run video.mp4 --output-dir out \
-  --recipe-slug teste_completo --plan-only
+  --recipe-slug teste_completo --edit-plan out/_dados/state/edit_plan.json
 
 # Comparação lado a lado dos dois motores de decupagem (Golden Set opcional)
 uv run --project packages/vf-orchestrator vf-studio compare-decup video.mp4 \
@@ -232,8 +261,13 @@ tags vazias juntas falham com `empty_broll_query_and_tags`.
 em `vf_core.envelope.compile_envelope_kdenlive` via
 `map_edited_window_to_source` (inclusive quando há corte de decupagem no meio
 do B-roll), com `source_in_frame` exato, `pip_source_path` auxiliar opcional e
-supressão em `hide_v1`. Em `multi_source` com vários arquivos `b_roll_source`,
-o orquestrador probeia a duração real, alterna as fontes em round-robin e
+supressão em `hide_v1`. Em `multi_source` com arquivos `b_roll_source`, o
+`vf-broll` (`source_slicer.py`) recorta automaticamente cada fonte em subclipes
+determinísticos de `3.0–6.0 s` com FFmpeg + Pillow/NumPy, descartando trechos
+pretos, estáticos ou duplicados e devolvendo candidatos `provider="local"` com
+`license="local_curated"`; `search_broll` aceita `source_broll_paths` com
+prioridade logo após `vault_asset_id` explícito e antes de APIs externas. O
+orquestrador probeia a duração real, alterna as fontes em round-robin e
 distribui `source_in_sec` distintos dentro da janela configurada; o envelope
 de SFX sincroniza 1:1 por `event_asset_id`/`peak_frame_ms`.
 
@@ -254,13 +288,18 @@ uv run --project packages/vf-vault vf-vault ingest-image foto.png --approve --no
 uv run --project packages/vf-vault vf-vault catalog-enum --data-dir data
 uv run --project packages/vf-vault vf-vault query-json --data-dir data \
   --request-json request.json --no-embed
+uv run --project packages/vf-vault vf-vault query-batch-json --data-dir data \
+  --request-json batch.json --no-embed
 ```
 
 `catalog-enum` devolve `VaultEnumCatalog` (`tags_by_type`, `labels`,
-`audio_ids`, `updated_at_utc`). `query-json` valida tags/IDs contra esse Enum
+`audio_ids`, `updated_at_utc`) e usa cache em disco atômico
+`<data-dir>/_catalog_enum_cache.json`, invalidado por `mtime/size` do SQLite e
+do `-wal`. `query-json` valida tags/IDs contra esse Enum
 (`strict_enum=true` por padrão), aplica cooldown sobre `recent_used_ids` e
-retorna `peak_frame_ms` para alinhamento de SFX. O uso é registrado com
-`record-use`. O `vf-vault` não mantém cópia local de templates HTML: catálogo de
+retorna `peak_frame_ms` para alinhamento de SFX; `query-batch-json` recebe
+`{"queries": [...]}` e resolve o lote em 1 processo/embedder, isolando erros
+por item. O uso é registrado com `record-use`. O `vf-vault` não mantém cópia local de templates HTML: catálogo de
 cards, schemas e templates built-in vêm do `vf-mograph` via CLI JSON
 (`render_bridge`, fail-closed `mograph_unavailable`), o alpha padrão é WebM VP9
 (`default_alpha_format="webm"`) e a exportação de roteiro é o plano JSON
@@ -293,20 +332,130 @@ Ao persistir um plano com pendências (`residual_repetitions`,
   (`vf-decup`): JSON UTF-8 complementar para edição e passagem via
   `'@arquivo.json'` no PowerShell.
 
+O `vf-cut` expõe `--review-patch '@arquivo.json'` com `--dry-run`: o patch é
+aplicado em passo atômico (snapshot/rollback de `cut_plan.json` em erro),
+aceitando `drop_clip_ids`, `trim_clips`, `discard_ranges`,
+`confirm_drop_clip_ids`, `confirm_verify_clip_ids` e `confirm_keep_clip_ids`.
+O template contém apenas ações ativas de clipes `kept`, no máximo 1 ação
+não-conflitante por `clip_id` (drop vence trim) e zero sugestões obsoletas;
+`review_discard_template.json` do `vf-decup` contém apenas `discard_ranges`
+ativos e deduplicados. Exemplo no PowerShell:
+
+```powershell
+videoflow.bat run video.mp4 --output-dir saida
+# em caso de decup_needs_review, edite review_patch_template.json e valide:
+uv run --project packages/vf-cut vf-cut plan "<work_dir>" --update-mode merge --review-patch '@review_patch_template.json' --dry-run
+uv run --project packages/vf-cut vf-cut plan "<work_dir>" --update-mode merge --review-patch '@review_patch_template.json'
+```
+
 Planos limpos geram apenas o status limpo, sem template vazio. O caminho
 `review_checklist.md` também aparece em
 `DecupResult.review_summary["artifacts"]["review_checklist_path"]`.
+
+### Decupagem: flags e cache de verificação
+
+- `--aggressiveness`/`--profile` tem default `balanced`; em
+  `update_mode="merge"` com plano compatível, o `profile_used` existente é
+  preservado quando o perfil não é informado.
+- `vf-cut plan` aceita `--align-scope {all_kept,risky,none}` (default
+  `all_kept`); `vf-decup plan` aceita `--crossfade-ms` (0..50 ms) e
+  `--align-scope` repassado ao alinhador.
+- `cut_plan.json` persiste `verify_passed`, `export_blocked`,
+  `blocking_reasons` (sempre não vazio quando bloqueado) e `profile_used`.
+- O `verify_audio` do `vf-cut` reutiliza `verify_window_cache.json` (atômico,
+  chaveado por bytes PCM da janela + intervalo + modelo); cache corrompido é
+  ignorado e regravado, e só janelas alteradas são re-transcritas após patches.
+- No `vf-decup`, `auto_approve_clean=True` converge `dead_silences` seguros via
+  `discard_range_suggestion` em até 3 iterações; casos dúbios permanecem
+  fail-closed com `blocking_reasons` explícito.
+
+### Encoding UTF-8 no Windows
+
+Os três `.bat` (`videoflow.bat`, `instalar_videoflow.bat` e
+`preparar_pasta_videoflow.bat`) definem no topo `chcp 65001 >nul`,
+`PYTHONUTF8=1` e `PYTHONIOENCODING=utf-8:replace`, preservando CRLF. Os CLIs
+usam `vf_core.configure_clean_cli()` (stdout/stderr UTF-8 com `errors=replace`)
+para exibir acentos PT-BR (`Inversão`, `revisão`, etc.) sem mojibake.
 
 ### Caches de desempenho
 
 - `probe_media` usa cache em memória por `(path, size, mtime)` (FIFO 512) e
   `compute_video_fingerprint` combina cache em memória com sidecar atômico
   `_fingerprints.json`, respeitando `VF_STUDIO_DISABLE_SHARED_CACHE=1`.
+- `compute_kdenlive_file_hash` usa cache thread-safe stat-keyed
+  `(path normalizado, st_mtime_ns, st_size)` (limite 1024 entradas, com
+  `clear_kdenlive_hash_cache()`), evitando reler assets a cada compile.
 - O `vf-mograph` reutiliza uma sessão Playwright compartilhada (`reuse_render_browser`/`current_render_browser`) sem abrir navegador em cache hits.
+- Com `EditPlan` fixo, o orquestrador prepara `vf-mograph` e `vf-broll` em
+  paralelo com `--defer-compile`, grava os manifestos próprios de cada worker e
+  consolida `job_state.json` uma única vez (`motion` e depois `broll`); o
+  `.kdenlive` final é compilado/validado no `finalize`. Sem `EditPlan` fixo, a
+  execução permanece sequencial (`motion` -> `broll`) para preservar ocupação.
+  `run_summary.json` inclui `cache_stats` (`decup`, `mograph`, `vault`).
+- O `vf-audio` costura a A1 em 1 única extração PCM16 48 kHz + fatiamento e
+  rampa cosine anti-click de 6 ms em NumPy (precisão de sample), grava
+  `dialogue_a1_norm.wav` e mantém cache SHA-256 de SFX/música preparados com
+  sidecar de envelope (`leading_silence_sec`/`peak_offset_sec`). O `vf-decup`
+  exporta `aligned_words.json` a 48 kHz reaproveitado pelo `vf-captions` sem
+  rodar CTC novamente.
+- O `vf-captions` extrai a fonte 16 kHz uma única vez para alinhamento CTC e
+  `_load_edited_audio_16k`, fatia janelas via `wave.setpos()`/NumPy, usa
+  `torch.inference_mode()` com cache de modelo por `(model_id, device)` e
+  registra `caption_font_fallback_used:<pedida>-><resolvida>` quando a fonte
+  primária não existe no SO.
+- O `vf-vault` expõe `query-batch-json` (1 processo/embedder para N queries) e
+  cache em disco WAL-safe de `catalog-enum` (`_catalog_enum_cache.json`,
+  invalidado por `mtime/size` do SQLite e do `-wal`); `vf-broll` e `vf-audio`
+  pré-resolvem lotes Vault em 1 único spawn.
+- `probe_webm_has_alpha` ganhou cache stat-keyed (`_ALPHA_CACHE`, limite 512,
+  limpo por `clear_probe_cache()`), `scene_map` analisa frames em `<= 640px`
+  expondo `dominant_speaker_x`/`screen_recording_ratio`, e o `qa_sheet`
+  compartilha 1 MKV de fallback por chamada, adiciona telemetria `visual_qa`
+  (frames pretos/baixo contraste) no JSON/HTML e usa seek OpenCV no
+  `extract_thumbnail_candidates` com fallback FFmpeg.
+- B-rolls preparados (`.mkv`/`.png`/`.webm`) são cacheados em
+  `<shared_cache>/prepared_broll/<sha256>.<ext>` por hash da origem + geometria/
+  fps/recorte/fit_mode, materializados por `link_or_copy_file` e desligados por
+  `VF_STUDIO_DISABLE_SHARED_CACHE=1`.
+- PiP do narrador com `pip_corner="auto"` escolhe o canto seguro via
+  `choose_safe_pip_corner(SceneMap)`; o `dashboard.html` exibe a seção
+  **"Tempo por Estágio"** lendo `_dados/state/run_metrics.json` quando presente.
 - Camas musicais curtas (`< 30 s`, `loop=True`) em timelines `>= 60 s` são
   pré-montadas em WAV tiled contínuo (`>= 60 s`, crossfade de 0.15 s) no
   `vf-audio`, reduzindo drasticamente as entradas `<entry>`/`<filter>` no
   `.kdenlive`.
+
+`videoflow.bat clean` executa `tools/clean_workspace.py` em dry-run por padrão
+e reporta o uso em MB por área (`_vf_cache/`, pool `~/.vf-studio/pool/`,
+`data/tmp/` e `TesteRapido/showcase_out/`). Use `--apply` para remover apenas
+caches/temporários elegíveis (via `prune_video_cache`/`prune_media_pool`),
+`--include-showcase` para incluir o showcase e `--max-age-days`/`--max-gb` para
+ajustar os limites. `Legado/`, `packages/`, `data/*.db`, mídia aprovada e
+`.env` são protegidos e nunca removidos.
+
+### Portabilidade Windows ↔ Linux (`vf-core export-portable`)
+
+Para enviar um projeto Kdenlive a outra máquina/editor sem relink manual:
+
+```bash
+uv run --project packages/vf-core vf-core export-portable \
+  saida/video_final.kdenlive --out bundle_portatil
+```
+
+O comando copia todos os recursos referenciados para `bundle_portatil/media/`
+(colisões de basename viram `<hash6>_<nome>`), copia o sidecar
+`video_final.kdenlive.ass`, reescreve `root="."`, recursos, `subtitlesList` e
+`av.filename` para caminhos relativos POSIX e valida o `.kdenlive` resultante
+com `validate_kdenlive_file`; a pasta movida abre no Windows e no Linux sem
+relink. Use `--hardlink` quando origem e destino estiverem no mesmo volume.
+Recurso ausente falha fechado com `missing_resource:<path>` sem deixar projeto
+quebrado.
+
+O `dashboard.html` gerado pelo `vf-core dashboard`/finalize inclui a tabela
+**"Tempo por Estágio"** quando `_dados/state/run_metrics.json` existe
+(`record_stage_metric`), com tempo acumulado e número de execuções por estágio;
+se o arquivo faltar ou estiver corrompido, a seção é omitida sem quebrar o
+dashboard.
 
 ## Teste rápido e receitas
 
@@ -322,8 +471,9 @@ Planos limpos geram apenas o status limpo, sem template vazio. O caminho
 - `docs/DECUP_ENGINES.md` documenta o cache ASR compartilhado
   (`<video_cache>/asr_shared/asr_<model>_<lang>.json`), `update_mode="merge"`,
   o loop de convergência pós-verify, `discard_range_suggestion` de
-  `dead_silences` e o status tripartido `ok` / `ok_with_advisories` /
-  `needs_review`.
+  `dead_silences`, `verify_window_cache.json`, `--review-patch`,
+  `--crossfade-ms`, `--align-scope`, a retomada automática do showcase e o
+  status tripartido `ok` / `ok_with_advisories` / `needs_review`.
 - As 15 receitas ficam em `recipes/` (por exemplo `recipes/teste_completo.md`,
   `recipes/youtube.md`, `recipes/shorts.md`, `recipes/testar_vf_decup.md`). No
   OpenCode, use os comandos `/teste-completo` ou `/testar-vf-decup` ou peça o
@@ -350,6 +500,10 @@ uv run --project packages/vf-orchestrator pytest packages/vf-orchestrator/tests 
 # Gera os 4 repomixes versionados em releases/ (sem Legado/)
 uv run --project packages/vf-core python scripts/pack_repomix.py
 
+# Exporta um bundle portátil com caminhos relativos (Windows <-> Linux sem relink)
+uv run --project packages/vf-core vf-core export-portable \
+  saida/video_final.kdenlive --out bundle_portatil
+
 # Fluxo completo de release: incrementa a versão automaticamente (patch),
 # sincroniza versões/manifests/docs, gera os 4 Repomixes, valida, empacota o
 # ZIP Windows, verifica SHA-256, faz commit/tag/push e publica um GitHub
@@ -372,13 +526,13 @@ releases existentes nunca são reutilizados; cada release sobe a versão. Em
 falha de validação, `git`, `repomix` ou `gh`, o comando retorna exit code `1`
 fail-closed.
 
-Os arquivos gerados usam a versão de `pyproject.toml` (`1.0.3`):
+Os arquivos gerados usam a versão de `pyproject.toml` (`1.0.4`):
 
-- `releases/repomix-videoflow-v1.0.3.md` (consolidado);
-- `releases/repomix-videoflow-v1.0.3-src.md` (src/docs/contratos);
-- `releases/repomix-videoflow-v1.0.3-src-core-decup.md` (inclui `vf-planner`);
-- `releases/repomix-videoflow-v1.0.3-src-media-vault.md`;
-- `releases/videoflow-studio-v1.0.3-windows.zip`;
+- `releases/repomix-videoflow-v1.0.4.md` (consolidado);
+- `releases/repomix-videoflow-v1.0.4-src.md` (src/docs/contratos);
+- `releases/repomix-videoflow-v1.0.4-src-core-decup.md` (inclui `vf-planner`);
+- `releases/repomix-videoflow-v1.0.4-src-media-vault.md`;
+- `releases/videoflow-studio-v1.0.4-windows.zip`;
 - `releases/SHA256SUMS.txt`.
 
 `Legado/`, `.venv/`, `.git/`, caches, `.env` real, `TesteRapido/`, artefatos de

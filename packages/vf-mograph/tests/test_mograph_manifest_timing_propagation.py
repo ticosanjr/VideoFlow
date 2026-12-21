@@ -284,3 +284,74 @@ def test_apply_motion_project_corrupt_sidecar_falls_back_with_warning(
     assert timing["peak_frame_ms"] == 320
     assert timing["duration_ms"] == 2000
     assert manifest.meta["asset_timings"]["card_corrupt"] == timing
+
+
+def test_lower_third_manifest_records_screen_zone_for_caption_anticollision(
+    tmp_path: Path,
+) -> None:
+    from vf_mograph.service import resolve_motion_screen_zone
+
+    assert (
+        resolve_motion_screen_zone(
+            "lower_third",
+            {"position": "bottom_left"},
+        )
+        == "bottom"
+    )
+    assert (
+        resolve_motion_screen_zone(
+            "lower_third",
+            {"position": "top_left"},
+        )
+        == "top"
+    )
+    assert resolve_motion_screen_zone("kpi_counter", {}) == "center"
+    assert resolve_motion_screen_zone("site_3d", {}) == "fullscreen"
+
+    job_path = _job_path(tmp_path)
+    webm = _make_alpha_webm(tmp_path / "lower_source.webm")
+    result = apply_motion_project(
+        output_dir=tmp_path / "out_screen_zone",
+        job_state_path=job_path,
+        items=[
+            {
+                "asset_id": "lt_bottom",
+                "kind": "graphic",
+                "template": "lower_third",
+                "params": {
+                    "name": "Teste",
+                    "position": "bottom_left",
+                },
+                "start_sec": 0.2,
+                "end_sec": 1.2,
+                "local_path": str(webm),
+                "enforce_reading_time": False,
+            },
+            {
+                "asset_id": "lt_top",
+                "kind": "graphic",
+                "template": "lower_third",
+                "params": {
+                    "name": "Teste",
+                    "position": "top_left",
+                },
+                "start_sec": 2.0,
+                "end_sec": 3.0,
+                "local_path": str(webm),
+                "enforce_reading_time": False,
+            },
+        ],
+        generate_review_html=False,
+    )
+    assert result.status == "completed"
+    manifest = read_json_model(Path(result.manifest_path), StageManifest)
+    bottom_asset = _graphic_asset(manifest, "lt_bottom")
+    top_asset = _graphic_asset(manifest, "lt_top")
+    assert bottom_asset.screen_zone == "bottom"
+    assert top_asset.screen_zone == "top"
+    bottom_windows = [
+        (asset.start_sec, asset.end_sec)
+        for asset in manifest.assets
+        if asset.screen_zone == "bottom"
+    ]
+    assert bottom_windows == [(0.2, 1.2)]

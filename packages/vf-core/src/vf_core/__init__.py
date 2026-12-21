@@ -89,6 +89,7 @@ from .multi_source import (
     build_multi_source_timeline,
     build_narrator_pip_entry,
     build_narrator_pip_track,
+    choose_safe_pip_corner,
     map_edited_window_to_source_clips,
 )
 from .profiles import (
@@ -177,6 +178,7 @@ from .workspace import (
     collect_referenced_media_paths,
     copy_kdenlive_with_sidecar,
     ensure_project_layout,
+    export_portable_kdenlive,
     find_project_file,
     record_stage_metric,
     refresh_downstream_stages,
@@ -249,6 +251,7 @@ __all__ = [
     "build_project_dashboard_html",
     "catalog_search_dirs",
     "copy_kdenlive_with_sidecar",
+    "export_portable_kdenlive",
     "SearchCache",
     "collect_referenced_media_paths",
     "BrandTheme",
@@ -272,6 +275,7 @@ __all__ = [
     "attach_auxiliary_inputs",
     "build_narrator_pip_entry",
     "build_narrator_pip_track",
+    "choose_safe_pip_corner",
     "map_edited_window_to_source_clips",
     "map_edited_window_to_source",
     "render_kdenlive_mp4",

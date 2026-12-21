@@ -1,9 +1,9 @@
 @echo off
 setlocal enabledelayedexpansion
 chcp 65001 >nul
-cd /d "%~dp0"
 set "PYTHONUTF8=1"
-set "PYTHONIOENCODING=utf-8"
+set "PYTHONIOENCODING=utf-8:replace"
+cd /d "%~dp0"
 if not defined HF_HUB_DISABLE_SYMLINKS_WARNING set "HF_HUB_DISABLE_SYMLINKS_WARNING=1"
 if not defined UV_LINK_MODE set "UV_LINK_MODE=copy"
 rem Wrapper 1-clique: delega para videoflow.bat install.

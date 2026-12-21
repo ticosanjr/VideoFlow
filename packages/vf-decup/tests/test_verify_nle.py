@@ -1432,6 +1432,15 @@ def test_planner_auto_trims_safe_dead_silence_after_verify(
     )
     assert plan.verify_summary is not None
     assert plan.verify_summary.dead_silences_count == 0
+    assert plan.verify_passed is True
+    assert plan.export_blocked is False
+    assert plan.blocking_reasons == []
+    saved = json.loads(
+        (work / "cut_plan.json").read_text(encoding="utf-8")
+    )
+    assert saved["verify_passed"] is True
+    assert saved["export_blocked"] is False
+    assert saved["blocking_reasons"] == []
 
 
 def test_planner_preserves_unsafe_dead_silence_suggestion(
@@ -1492,6 +1501,16 @@ def test_planner_preserves_unsafe_dead_silence_suggestion(
         3.0,
         3.4,
     ]
+    assert plan.verify_passed is False
+    assert plan.export_blocked is True
+    assert any(
+        item == "dead_silences=1" for item in plan.blocking_reasons
+    )
+    saved = json.loads(
+        (work / "cut_plan.json").read_text(encoding="utf-8")
+    )
+    assert saved["export_blocked"] is True
+    assert "dead_silences=1" in saved["blocking_reasons"]
 
 
 def test_protocol_run_reports_review_details_and_uses_auto_merge(
@@ -1667,3 +1686,143 @@ def test_review_checklist_and_discard_template_with_dead_silences(
     assert "Nenhuma pendência" in clean_text
     assert not (clean_work / "review_discard_template.json").exists()
     assert "| segment_id |" not in clean_text
+
+
+def test_cli_plan_crossfade_merge_profile_and_saved_gate_fields(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _media_info, _graph, work = _verify_planner_work(tmp_path / "base")
+    assert (
+        cli.main(
+            [
+                "plan",
+                str(work),
+                "--aggressiveness",
+                "balanced",
+                "--no-inspect-long-gaps",
+            ]
+        )
+        == 0
+    )
+    first = json.loads(capsys.readouterr().out)
+    assert first["ok"] is True
+    assert first["profile_used"] == "balanced"
+    assert first["spacing_applied"]["word_gap_ms"] == 70
+    assert first["spacing_applied"]["sentence_gap_ms"] == 170
+    assert first["spacing_applied"]["min_cut_silence_ms"] == 260
+    assert first["spacing_applied"]["edge_guard_ms"] == 18
+    saved = json.loads((work / "cut_plan.json").read_text(encoding="utf-8"))
+    for key in (
+        "profile_used",
+        "verify_passed",
+        "export_blocked",
+        "blocking_reasons",
+    ):
+        assert key in saved
+        assert saved[key] == first[key]
+
+    assert (
+        cli.main(
+            [
+                "plan",
+                str(work),
+                "--update-mode",
+                "merge",
+                "--crossfade-ms",
+                "12",
+                "--no-inspect-long-gaps",
+            ]
+        )
+        == 0
+    )
+    merged = json.loads(capsys.readouterr().out)
+    assert merged["ok"] is True
+    assert merged["profile_used"] == "balanced"
+    assert merged["spacing_applied"]["word_gap_ms"] == 70
+    assert merged["spacing_applied"]["sentence_gap_ms"] == 170
+    assert merged["spacing_applied"]["crossfade_ms"] == 12
+    saved_after = json.loads(
+        (work / "cut_plan.json").read_text(encoding="utf-8")
+    )
+    assert saved_after["aggressiveness"] == "balanced"
+    assert saved_after["profile_used"] == "balanced"
+    assert saved_after["spacing"]["crossfade_ms"] == 12
+    assert saved_after["blocking_reasons"] == merged["blocking_reasons"]
+
+    _media_fresh, _graph_fresh, fresh = _verify_planner_work(
+        tmp_path / "fresh"
+    )
+    assert (
+        cli.main(
+            [
+                "plan",
+                str(fresh),
+                "--no-inspect-long-gaps",
+            ]
+        )
+        == 0
+    )
+    defaulted = json.loads(capsys.readouterr().out)
+    assert defaulted["profile_used"] == "balanced"
+    assert defaulted["spacing_applied"]["word_gap_ms"] == 70
+
+
+def test_cli_plan_forwards_align_scope_crossfade_and_fallback_reasons(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    captured: dict[str, object] = {}
+
+    def fake_plan(*args, **kwargs):
+        captured["args"] = args
+        captured["kwargs"] = kwargs
+        return {"ok": True, "dry_run": True}
+
+    monkeypatch.setattr(cli, "_plan_impl", fake_plan)
+    assert cli.main(["plan", str(tmp_path), "--dry-run"]) == 0
+    capsys.readouterr()
+    assert captured["args"][1] == "balanced"
+    assert captured["kwargs"]["align_scope"] == "all_kept"
+    assert captured["kwargs"]["crossfade_ms"] is None
+    assert (
+        cli.main(
+            [
+                "plan",
+                str(tmp_path),
+                "--dry-run",
+                "--aggressiveness",
+                "relaxed",
+                "--align-scope",
+                "risky",
+                "--crossfade-ms",
+                "12",
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+    assert captured["args"][1] == "relaxed"
+    assert captured["kwargs"]["align_scope"] == "risky"
+    assert captured["kwargs"]["crossfade_ms"] == 12
+
+    reasons, _plan_path, _verify_report = cli._plan_report_details(
+        {
+            "ok": True,
+            "status": "needs_review",
+            "export_blocked": True,
+            "blocking_reasons": [],
+            "verify_passed": False,
+            "residual_repetitions": [{"kind": "internal_restart"}],
+            "verify_summary": {
+                "dead_silences_count": 2,
+                "dead_silences": [{}, {}],
+            },
+        },
+        tmp_path,
+    )
+    assert any(
+        item == "residual_repetitions=1" for item in reasons
+    )
+    assert any(item == "dead_silences=2" for item in reasons)

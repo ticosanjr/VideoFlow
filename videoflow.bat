@@ -1,9 +1,9 @@
 @echo off
 setlocal enabledelayedexpansion
 chcp 65001 >nul
-cd /d "%~dp0"
 set "PYTHONUTF8=1"
-set "PYTHONIOENCODING=utf-8"
+set "PYTHONIOENCODING=utf-8:replace"
+cd /d "%~dp0"
 if not defined HF_HUB_DISABLE_SYMLINKS_WARNING set "HF_HUB_DISABLE_SYMLINKS_WARNING=1"
 if not defined UV_LINK_MODE set "UV_LINK_MODE=copy"
 set "UV_HTTP_TIMEOUT=120"
@@ -33,12 +33,13 @@ if /I "%CMD%"=="apis" goto :mode_apis
 if /I "%CMD%"=="configure-apis" goto :mode_apis
 if /I "%CMD%"=="repomix" goto :mode_repomix
 if /I "%CMD%"=="release" goto :mode_release
+if /I "%CMD%"=="clean" goto :mode_clean
 goto :usage_error
 
 :menu
 set "INTERACTIVE=1"
 set "CMD="
-echo ==== VideoFlow 1.0.3 - videoflow.bat ====
+echo ==== VideoFlow 1.0.4 - videoflow.bat ====
 echo Pasta: %ROOT%
 echo [1] Instalar completo (extras + Playwright Chromium + TesteRapido)
 echo [2] Instalar leve (--lite, sem extras CUDA/SigLIP pesados)
@@ -70,7 +71,7 @@ echo Opcao invalida.
 goto :menu
 
 :usage_error
-echo Uso: videoflow.bat [install ^| install-lite ^| prepare ^<pasta^> ^| run ^<video^> [args] ^| vault-ui ^| vault-stop ^| vault-import ^| test-quick ^| test-showcase ^| showcase ^| test ^| doctor ^| apis ^| repomix ^| release] 1>&2
+echo Uso: videoflow.bat [install ^| install-lite ^| prepare ^<pasta^> ^| run ^<video^> [args] ^| vault-ui ^| vault-stop ^| vault-import ^| test-quick ^| test-showcase ^| showcase ^| test ^| doctor ^| apis ^| repomix ^| release ^| clean] 1>&2
 exit /b 2
 
 :mode_install
@@ -91,7 +92,7 @@ goto :install_collect
 
 :install_common
 echo ============================================
-echo  VideoFlow 1.0.3 - instalacao unificada
+echo  VideoFlow 1.0.4 - instalacao unificada
 echo ============================================
 where uv >nul 2>nul
 if errorlevel 1 goto :install_install_uv
@@ -392,6 +393,19 @@ goto :release_collect
 
 :release_run
 uv run --project "%ROOT%\packages\vf-core" python "%ROOT%\scripts\build_release.py" !RELEASE_ARGS!
+set "RC=%errorlevel%"
+goto :finish
+
+:mode_clean
+set "CLEAN_ARGS="
+:clean_collect
+if "%~1"=="" goto :clean_run
+set "CLEAN_ARGS=!CLEAN_ARGS! %1"
+shift
+goto :clean_collect
+
+:clean_run
+uv run python "%ROOT%\tools\clean_workspace.py" !CLEAN_ARGS!
 set "RC=%errorlevel%"
 goto :finish
 

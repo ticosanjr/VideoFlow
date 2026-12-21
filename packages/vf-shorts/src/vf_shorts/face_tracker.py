@@ -26,6 +26,7 @@ from .models import FaceTrackPoint
 DEADZONE_FRAC = 0.09
 EMA_ALPHA = 0.25
 MAX_KEYFRAMES = 25
+SALIENCY_VARIANCE_THRESHOLD = 30.0
 TRACKING_FACE = "haar_face"
 TRACKING_CORNER = "corner_facecam"
 TRACKING_UPPERBODY = "haar_upperbody"
@@ -45,7 +46,7 @@ _TRACKING_MODE_BY_METHOD = {
     TRACKING_MOTION: TRACKING_MODE_SALIENCY,
     TRACKING_SKIN: TRACKING_MODE_SALIENCY,
     TRACKING_CENTERED: TRACKING_MODE_CENTER,
-    TRACKING_MANUAL: "manual",
+    TRACKING_MANUAL: TRACKING_MODE_FACE,
     "scene_map": TRACKING_MODE_FACE,
 }
 
@@ -154,6 +155,87 @@ def _detect_largest(cascade: Any, gray: Any) -> tuple[int, int, int, int] | None
         minSize=(40, 40),
     )
     return _largest_rect(faces)
+
+
+def _detect_largest_two_scales(
+    cascade: Any,
+    gray: Any,
+) -> tuple[int, int, int, int] | None:
+    """Run a cascade on the original frame and one upscaled scale.
+
+    Upscaling recovers smaller/partial faces (profile or shadowed
+    lighting) that disappear at the native sampled resolution.
+    """
+    if cascade is None:
+        return None
+    direct = _detect_largest(cascade, gray)
+    if direct is not None:
+        return direct
+    height, width = gray.shape[:2]
+    if width <= 0 or height <= 0:
+        return None
+    scale = 1.5
+    upscaled = cv2.resize(
+        gray,
+        None,
+        fx=scale,
+        fy=scale,
+        interpolation=cv2.INTER_CUBIC,
+    )
+    rect = _detect_largest(cascade, upscaled)
+    if rect is None:
+        return None
+    rect_x, rect_y, rect_w, rect_h = rect
+    return (
+        int(round(rect_x / scale)),
+        int(round(rect_y / scale)),
+        max(1, int(round(rect_w / scale))),
+        max(1, int(round(rect_h / scale))),
+    )
+
+
+def _frame_saliency_variance(gray: Any) -> float:
+    try:
+        laplacian = cv2.Laplacian(gray, cv2.CV_64F)
+        lap_var = float(laplacian.var())
+    except Exception:  # noqa: BLE001 - synthetic test frames may be odd
+        lap_var = 0.0
+    try:
+        gray_var = float(np.var(np.asarray(gray, dtype=np.float32)))
+    except Exception:  # noqa: BLE001
+        gray_var = 0.0
+    return max(lap_var, gray_var)
+
+
+def _static_saliency_centroid(gray: Any) -> tuple[float, float] | None:
+    """Centroid of local contrast/brightness for a static salient frame."""
+    height, width = gray.shape[:2]
+    if width <= 0 or height <= 0:
+        return None
+    try:
+        grad_x = np.abs(
+            cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
+        )
+        grad_y = np.abs(
+            cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
+        )
+        weights = (grad_x + grad_y).astype(np.float32)
+    except Exception:  # noqa: BLE001
+        return None
+    total = float(weights.sum())
+    if not np.isfinite(total) or total <= 0.0:
+        return None
+    col_weights = weights.sum(axis=0)
+    row_weights = weights.sum(axis=1)
+    cx_px = float(
+        (col_weights * np.arange(width, dtype=np.float64)).sum() / total
+    )
+    cy_px = float(
+        (row_weights * np.arange(height, dtype=np.float64)).sum() / total
+    )
+    cx = min(0.80, max(0.20, cx_px / float(width)))
+    cy = min(1.0, max(0.0, cy_px / float(height)))
+    return cx, cy
 
 
 def _is_corner_position(
@@ -449,6 +531,29 @@ def _segment_reason(method: str, stats: dict[str, Any]) -> str:
     return "detected"
 
 
+def tracking_reason_for_method(
+    method: str,
+    stats: dict[str, Any] | None = None,
+) -> str:
+    """Objective reason matching the canonical tracking modes."""
+    data = stats or {}
+    if method == TRACKING_FACE:
+        profile_hits = int(data.get("profile_hits") or 0)
+        frontal_hits = int(data.get("frontal_hits") or 0)
+        if profile_hits > 0 and profile_hits >= frontal_hits:
+            return "haar_profile"
+        return "haar_frontal"
+    if method in {TRACKING_CORNER, TRACKING_UPPERBODY}:
+        return "haar_frontal"
+    if method in {TRACKING_MOTION, TRACKING_SKIN}:
+        return "motion_saliency"
+    if method == TRACKING_CENTERED:
+        return "static_frame_center"
+    if method == TRACKING_MANUAL:
+        return "manual_hint"
+    return "static_frame_center"
+
+
 def _track_points_in_range(
     source: Path,
     detectors: dict[str, Any],
@@ -473,6 +578,13 @@ def _track_points_in_range(
         "frames_decoded": 0,
         "mean_luma": 0.0,
         "fallback_used": False,
+        "frontal_hits": 0,
+        "profile_hits": 0,
+        "corner_hits": 0,
+        "upperbody_hits": 0,
+        "motion_hits": 0,
+        "skin_hits": 0,
+        "variance": 0.0,
     }
     range_duration = max(
         0.0,
@@ -538,30 +650,51 @@ def _track_points_in_range(
             raw_gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
             luma_total += float(raw_gray.mean())
             gray = clahe.apply(raw_gray)
-            rect = _detect_largest(detectors.get("alt2"), gray)
+            variance = _frame_saliency_variance(gray)
+            stats["variance"] = max(
+                float(stats.get("variance") or 0.0), variance
+            )
+            rect = _detect_largest_two_scales(
+                detectors.get("alt2"), gray
+            )
             stage = TRACKING_FACE
+            detection_reason = "frontal"
             if rect is None:
-                rect = _detect_largest(detectors.get("default"), gray)
-            if rect is None and detectors.get("profile") is not None:
-                rect = _detect_largest(
-                    detectors.get("profile"),
-                    cv2.flip(gray, 1),
+                rect = _detect_largest_two_scales(
+                    detectors.get("default"), gray
                 )
-                if rect is not None:
-                    rect_x, rect_y, rect_w, rect_h = rect
-                    rect = (
-                        width - rect_x - rect_w,
-                        rect_y,
-                        rect_w,
-                        rect_h,
+            if rect is None and detectors.get("profile") is not None:
+                profile_cascade = detectors.get("profile")
+                profile_rect = _detect_largest_two_scales(
+                    profile_cascade, gray
+                )
+                if profile_rect is not None:
+                    rect = profile_rect
+                    detection_reason = "profile"
+                else:
+                    profile_rect = _detect_largest_two_scales(
+                        profile_cascade,
+                        cv2.flip(gray, 1),
                     )
+                    if profile_rect is not None:
+                        rect_x, rect_y, rect_w, rect_h = profile_rect
+                        rect = (
+                            width - rect_x - rect_w,
+                            rect_y,
+                            rect_w,
+                            rect_h,
+                        )
+                        detection_reason = "profile"
             corner_center: tuple[float, float, float, float] | None = None
             if rect is None:
                 corner_center = _detect_corner_facecam(gray, detectors)
                 if corner_center is not None:
                     stage = TRACKING_CORNER
+                    detection_reason = "frontal"
             if rect is None and corner_center is None:
-                rect = _detect_largest(detectors.get("upperbody"), gray)
+                rect = _detect_largest_two_scales(
+                    detectors.get("upperbody"), gray
+                )
                 stage = TRACKING_UPPERBODY
             point: FaceTrackPoint | None = None
             if corner_center is not None:
@@ -575,6 +708,7 @@ def _track_points_in_range(
                     detected=True,
                 )
                 counts[TRACKING_CORNER] += 1
+                stats["corner_hits"] += 1
             elif rect is not None:
                 rect_x, rect_y, rect_w, rect_h = rect
                 point_cx = min(1.0, max(0.0, (rect_x + rect_w / 2.0) / width))
@@ -595,6 +729,13 @@ def _track_points_in_range(
                         detected=True,
                     )
                     counts[stage] += 1
+                    if stage == TRACKING_FACE:
+                        if detection_reason == "profile":
+                            stats["profile_hits"] += 1
+                        else:
+                            stats["frontal_hits"] += 1
+                    elif stage == TRACKING_UPPERBODY:
+                        stats["upperbody_hits"] += 1
             elif previous_gray is not None:
                 centroid = _saliency_centroid(previous_gray, gray)
                 if centroid is not None:
@@ -606,6 +747,7 @@ def _track_points_in_range(
                         detected=True,
                     )
                     counts[TRACKING_MOTION] += 1
+                    stats["motion_hits"] += 1
             if point is None:
                 skin_center = _detect_skin_region(image)
                 if skin_center is not None:
@@ -616,6 +758,21 @@ def _track_points_in_range(
                         detected=True,
                     )
                     counts[TRACKING_SKIN] += 1
+                    stats["skin_hits"] += 1
+            if (
+                point is None
+                and variance >= SALIENCY_VARIANCE_THRESHOLD
+            ):
+                static_centroid = _static_saliency_centroid(gray)
+                if static_centroid is not None:
+                    point = FaceTrackPoint(
+                        time_sec=edited_start_sec + index / sample_fps,
+                        cx=static_centroid[0],
+                        cy=static_centroid[1],
+                        detected=True,
+                    )
+                    counts[TRACKING_MOTION] += 1
+                    stats["motion_hits"] += 1
             previous_gray = gray
             if point is not None:
                 points.append(point)
@@ -800,6 +957,7 @@ def track_speaker_from_segments_detailed(
                     "tracking_mode": tracking_mode_for_method(
                         TRACKING_MANUAL
                     ),
+                    "tracking_reason": "manual_hint",
                     "frames_decoded": len(seg_points),
                     "mean_luma": 0.0,
                     "reason": "manual_hint",
@@ -858,6 +1016,9 @@ def track_speaker_from_segments_detailed(
                 "end_sec": round(float(edited_start + seg_duration), 6),
                 "tracking_method": seg_method,
                 "tracking_mode": tracking_mode_for_method(seg_method),
+                "tracking_reason": tracking_reason_for_method(
+                    seg_method, seg_stats
+                ),
                 "frames_decoded": int(seg_stats.get("frames_decoded") or 0),
                 "mean_luma": float(seg_stats.get("mean_luma") or 0.0),
                 "reason": _segment_reason(seg_method, seg_stats),

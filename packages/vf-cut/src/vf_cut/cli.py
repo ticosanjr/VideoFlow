@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import time
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from pydantic import ValidationError
 from vf_core.contracts import (
@@ -70,6 +72,220 @@ def _parse_json_items(value: str, label: str) -> list[Any]:
     if isinstance(parsed, list):
         return parsed
     return [parsed]
+
+
+def _patch_int_list(value: object, label: str) -> list[int]:
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        raise ValueError(f"invalid_review_patch:{label}")
+    result: list[int] = []
+    for item in value:
+        if isinstance(item, bool) or not isinstance(item, int) or item < 0:
+            raise ValueError(f"invalid_review_patch:{label}")
+        if item not in result:
+            result.append(item)
+    return result
+
+
+def _patch_dict_list(value: object, label: str) -> list[dict[str, object]]:
+    if value is None:
+        return []
+    if isinstance(value, dict):
+        return [dict(value)]
+    if not isinstance(value, list) or any(
+        not isinstance(item, dict) for item in value
+    ):
+        raise ValueError(f"invalid_review_patch:{label}")
+    return [dict(item) for item in value]
+
+
+def _known_clip_ids(work: Path) -> set[int]:
+    for name in ("clips.json", "transcript.json"):
+        path = work / name
+        if not path.is_file():
+            continue
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            continue
+        raw = payload.get("clips") if isinstance(payload, dict) else payload
+        if not isinstance(raw, list):
+            continue
+        ids: set[int] = set()
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            clip_id = item.get("clip_id")
+            if (
+                isinstance(clip_id, int)
+                and not isinstance(clip_id, bool)
+                and clip_id >= 0
+            ):
+                ids.add(clip_id)
+        if ids:
+            return ids
+    plan_path = work / "cut_plan.json"
+    if plan_path.is_file():
+        try:
+            payload = json.loads(plan_path.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            return set()
+        if isinstance(payload, dict):
+            ids = set()
+            dropped = payload.get("dropped_clip_ids")
+            if isinstance(dropped, list):
+                ids.update(
+                    item for item in dropped
+                    if isinstance(item, int) and not isinstance(item, bool)
+                )
+            segments = payload.get("segments")
+            if isinstance(segments, list):
+                for item in segments:
+                    if not isinstance(item, dict):
+                        continue
+                    try:
+                        ids.add(int(str(item.get("clip_id"))))
+                    except (TypeError, ValueError):
+                        continue
+            return ids
+    return set()
+
+
+def _parse_review_patch(
+    raw: str,
+    work_dir: str | Path,
+) -> dict[str, object]:
+    payload = _parse_json(raw, "--review-patch")
+    if not isinstance(payload, dict):
+        raise ValueError("invalid_review_patch:not_object")
+    drop_ids = _patch_int_list(
+        payload.get("drop_clip_ids"), "drop_clip_ids"
+    )
+    for alias in ("add_discard_clip_ids",):
+        for item in _patch_int_list(payload.get(alias), alias):
+            if item not in drop_ids:
+                drop_ids.append(item)
+    trim_clips = _patch_dict_list(
+        payload.get("trim_clips"), "trim_clips"
+    )
+    for alias in ("add_trim_clips",):
+        trim_clips.extend(
+            _patch_dict_list(payload.get(alias), alias)
+        )
+    discard_ranges = _patch_dict_list(
+        payload.get("discard_ranges"), "discard_ranges"
+    )
+    confirm_drop = _patch_int_list(
+        payload.get("confirm_drop_clip_ids"), "confirm_drop_clip_ids"
+    )
+    for alias in ("add_confirm_drop_clip_ids",):
+        for item in _patch_int_list(payload.get(alias), alias):
+            if item not in confirm_drop:
+                confirm_drop.append(item)
+    confirm_verify = _patch_int_list(
+        payload.get("confirm_verify_clip_ids"),
+        "confirm_verify_clip_ids",
+    )
+    for alias in ("add_confirm_verify_clip_ids",):
+        for item in _patch_int_list(payload.get(alias), alias):
+            if item not in confirm_verify:
+                confirm_verify.append(item)
+    confirm_keep = _patch_int_list(
+        payload.get("confirm_keep_clip_ids"), "confirm_keep_clip_ids"
+    )
+    for alias in ("add_confirm_keep_clip_ids",):
+        for item in _patch_int_list(payload.get(alias), alias):
+            if item not in confirm_keep:
+                confirm_keep.append(item)
+    known_ids = _known_clip_ids(Path(work_dir))
+    for label, values in (
+        ("drop_clip_ids", drop_ids),
+        ("confirm_drop_clip_ids", confirm_drop),
+        ("confirm_verify_clip_ids", confirm_verify),
+        ("confirm_keep_clip_ids", confirm_keep),
+    ):
+        del label
+        for clip_id in values:
+            if known_ids and clip_id not in known_ids:
+                raise ValueError(f"invalid_clip_id:{clip_id}")
+    drop_set = set(drop_ids)
+    trim_ids: list[int] = []
+    for item in trim_clips:
+        clip_id = item.get("clip_id")
+        if (
+            isinstance(clip_id, bool)
+            or not isinstance(clip_id, int)
+            or clip_id < 0
+        ):
+            raise ValueError("invalid_review_patch:trim_clip_id")
+        if known_ids and clip_id not in known_ids:
+            raise ValueError(f"invalid_clip_id:{clip_id}")
+        if clip_id in drop_set:
+            raise ValueError(f"conflicting_clip_action:{clip_id}")
+        trim_ids.append(clip_id)
+    update_mode = payload.get("update_mode")
+    return {
+        "drop_clip_ids": drop_ids,
+        "trim_clips": trim_clips,
+        "discard_ranges": discard_ranges,
+        "confirm_drop_clip_ids": confirm_drop,
+        "confirm_verify_clip_ids": confirm_verify,
+        "confirm_keep_clip_ids": confirm_keep,
+        "update_mode": (
+            update_mode if update_mode in {"merge", "replace"} else None
+        ),
+        "trim_clip_ids": trim_ids,
+    }
+
+
+def _restore_plan_snapshot(
+    plan_path: Path,
+    snapshot: bytes | None,
+) -> None:
+    if snapshot is None:
+        plan_path.unlink(missing_ok=True)
+        return
+    plan_path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = plan_path.with_name(
+        f".{plan_path.name}.{uuid4().hex}.tmp"
+    )
+    try:
+        temporary.write_bytes(snapshot)
+        os.replace(temporary, plan_path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _review_patch_diff(
+    work: Path,
+    patch: Mapping[str, object],
+    before: Mapping[str, object],
+    after: Mapping[str, object],
+) -> dict[str, object]:
+    keys = (
+        "dropped_clip_ids",
+        "applied_trims",
+        "confirmed_keep_clip_ids",
+        "confirm_drop_clip_ids",
+        "confirm_verify_clip_ids",
+        "removed_segments",
+    )
+    before_subset = {key: before.get(key) for key in keys}
+    after_subset = {key: after.get(key) for key in keys}
+    changed = {
+        key: {"before": before_subset[key], "after": after_subset[key]}
+        for key in keys
+        if before_subset[key] != after_subset[key]
+    }
+    return {
+        "work_dir": str(work.resolve()),
+        "dry_run": True,
+        "patch": dict(patch),
+        "before": before_subset,
+        "after": after_subset,
+        "changed": changed,
+    }
 
 
 def _parse_output_names(values: list[str]) -> dict[str, str]:
@@ -453,6 +669,99 @@ def _plan_matches_video_fingerprint(
     return True
 
 
+_PROFILE_CHOICES = ("relaxed", "balanced", "tight")
+
+
+def _existing_plan_profile(work_dir: str | Path) -> str | None:
+    plan_path = Path(work_dir) / "cut_plan.json"
+    if not plan_path.is_file():
+        return None
+    try:
+        payload = json.loads(plan_path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError, json.JSONDecodeError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    raw = payload.get("profile_used") or payload.get("aggressiveness")
+    return str(raw) if raw in _PROFILE_CHOICES else None
+
+
+def _resolve_plan_aggressiveness(
+    work_dir: str | Path,
+    requested: str | None,
+    update_mode: str,
+) -> str:
+    if requested in _PROFILE_CHOICES:
+        return str(requested)
+    if update_mode == "merge":
+        existing = _existing_plan_profile(work_dir)
+        if existing is not None:
+            return existing
+    return "balanced"
+
+
+def _fallback_blocking_reasons(
+    plan_payload: Mapping[str, object],
+) -> list[str]:
+    reasons: list[str] = []
+    if plan_payload.get("aligner_error"):
+        reasons.append("aligner_error")
+    if plan_payload.get("repetition_gate_passed") is False:
+        reasons.append("repetition_gate_failed")
+    residual = plan_payload.get("residual_repetitions")
+    if isinstance(residual, list) and residual:
+        reasons.append(f"residual_repetitions={len(residual)}")
+    destructive = plan_payload.get("destructive_drop_warnings")
+    if isinstance(destructive, list) and destructive:
+        reasons.append("destructive_drop_unconfirmed")
+    pending_heard = plan_payload.get("pending_heard_repetitions")
+    if isinstance(pending_heard, list) and pending_heard:
+        reasons.append(f"heard_repetitions={len(pending_heard)}")
+    summary = plan_payload.get("verify_summary")
+    if isinstance(summary, Mapping):
+        dead_count = summary.get("dead_silences_count")
+        dead_list = summary.get("dead_silences")
+        if (
+            isinstance(dead_count, (int, float))
+            and not isinstance(dead_count, bool)
+            and dead_count > 0
+        ) or (isinstance(dead_list, list) and dead_list):
+            count = (
+                int(dead_count)
+                if isinstance(dead_count, (int, float))
+                and not isinstance(dead_count, bool)
+                and dead_count > 0
+                else len(dead_list) if isinstance(dead_list, list) else 0
+            )
+            reasons.append(f"dead_silences={count}")
+        heard_count = summary.get("heard_repetitions_count")
+        heard_list = summary.get("heard_repetitions")
+        if (
+            isinstance(heard_count, (int, float))
+            and not isinstance(heard_count, bool)
+            and heard_count > 0
+        ) or (isinstance(heard_list, list) and heard_list):
+            count = (
+                int(heard_count)
+                if isinstance(heard_count, (int, float))
+                and not isinstance(heard_count, bool)
+                and heard_count > 0
+                else len(heard_list) if isinstance(heard_list, list) else 0
+            )
+            if not any(
+                item.startswith("heard_repetitions=") for item in reasons
+            ):
+                reasons.append(f"heard_repetitions={count}")
+    if not reasons:
+        if plan_payload.get("verify_passed") is False:
+            reasons.append("verify_not_passed")
+        elif plan_payload.get("export_blocked") is True or str(
+            plan_payload.get("status") or ""
+        ) in {"needs_review", "needs_confirmation", "needs_cleanup"}:
+            reasons.append("needs_review")
+    return reasons
+
+
 def _protocol_plan_details(
     plan_payload: Mapping[str, object],
     work: Path,
@@ -463,6 +772,13 @@ def _protocol_plan_details(
         if isinstance(raw_blocking, list)
         else []
     )
+    if not blocking_reasons and (
+        plan_payload.get("export_blocked") is True
+        or plan_payload.get("verify_passed") is False
+        or str(plan_payload.get("status") or "")
+        in {"needs_review", "needs_confirmation", "needs_cleanup"}
+    ):
+        blocking_reasons = _fallback_blocking_reasons(plan_payload)
     raw_plan_path = plan_payload.get("plan_path")
     plan_path = (
         raw_plan_path
@@ -644,9 +960,17 @@ def _run_protocol(request: DecupRequest) -> DecupResult:
         )
     ):
         effective_update_mode = "replace"
+    requested_profile = str(preset["aggressiveness"])
+    if (
+        effective_update_mode == "merge"
+        and request.profile == "balanced"
+    ):
+        existing_profile = _existing_plan_profile(work)
+        if existing_profile is not None:
+            requested_profile = existing_profile
     plan = _plan_impl(
         work_dir=str(work),
-        aggressiveness=preset["aggressiveness"],
+        aggressiveness=requested_profile,
         cut_mode=preset["cut_mode"],
         cut_offset_ms=120,
         handle_check=True,
@@ -816,7 +1140,12 @@ def _build_parser() -> argparse.ArgumentParser:
     plan.add_argument(
         "--aggressiveness",
         choices=["relaxed", "balanced", "tight"],
-        default="tight",
+        default=None,
+    )
+    plan.add_argument(
+        "--align-scope",
+        choices=["all_kept", "risky", "none"],
+        default="all_kept",
     )
     plan.add_argument(
         "--cut-mode",
@@ -878,6 +1207,11 @@ def _build_parser() -> argparse.ArgumentParser:
         "--require-full-read",
         action=argparse.BooleanOptionalAction,
         default=False,
+    )
+    plan.add_argument(
+        "--review-patch",
+        default="",
+        help="Review patch JSON object or @arquivo.json (UTF-8/UTF-16).",
     )
 
     export = subparsers.add_parser("export")
@@ -989,61 +1323,264 @@ def main(argv: list[str] | None = None) -> int:
                 max_matches=args.max_matches,
             )
         elif args.command == "plan":
-            payload = _plan_impl(
+            review_patch: dict[str, object] | None = None
+            if args.review_patch:
+                try:
+                    review_patch = _parse_review_patch(
+                        args.review_patch,
+                        args.work_dir,
+                    )
+                except (ValueError, OSError) as exc:
+                    message = str(exc)
+                    error_code = (
+                        message
+                        if message.startswith(
+                            ("invalid_clip_id:", "conflicting_clip_action:")
+                        )
+                        else "invalid_review_patch"
+                    )
+                    payload = {
+                        "ok": False,
+                        "error_code": error_code,
+                        "error": message,
+                    }
+                    print(_json(payload))
+                    return 1
+            effective_update_mode = args.update_mode
+            if review_patch is not None:
+                patch_mode = review_patch.get("update_mode")
+                if (
+                    patch_mode in {"merge", "replace"}
+                    and args.update_mode == "replace"
+                ):
+                    effective_update_mode = str(patch_mode)
+                elif args.update_mode == "replace":
+                    effective_update_mode = "merge"
+            resolved_aggressiveness = _resolve_plan_aggressiveness(
                 args.work_dir,
                 args.aggressiveness,
-                args.cut_mode,
-                args.cut_offset_ms,
-                not args.no_handle_check,
-                args.max_pause_ms,
-                args.min_silence_ms,
-                args.pad_before_ms,
-                args.pad_after_ms,
-                not args.no_auto_drop_hallucinations,
-                args.auto_drop_retakes,
-                args.dry_run,
-                discard_ranges=[
-                    item
-                    for value in [
-                        *args.discard_range,
-                        *args.discard_ranges,
-                    ]
-                    for item in _parse_json_items(value, "--discard-ranges")
-                ],
-                discard_clip_ids=args.discard_clip_id,
-                confirm_keep_clip_ids=args.confirm_keep_clip_id,
-                update_mode=args.update_mode,
-                add_discard_clip_ids=args.add_discard_clip_id,
-                remove_discard_clip_ids=args.remove_discard_clip_id,
-                add_confirm_keep_clip_ids=args.add_confirm_keep_clip_id,
-                confirm_drop_clip_ids=args.confirm_drop_clip_id,
-                add_confirm_drop_clip_ids=args.add_confirm_drop_clip_id,
-                confirm_verify_clip_ids=args.confirm_verify_clip_id,
-                add_confirm_verify_clip_ids=args.add_confirm_verify_clip_id,
-                inspect_long_gaps=not args.no_inspect_long_gaps,
-                require_full_read=args.require_full_read,
-                trim_clips=(
-                    [
-                        item
-                        for value in args.trim_clips
-                        for item in _parse_json_items(value, "--trim-clips")
-                    ]
-                    if args.trim_clips
-                    else None
-                ),
-                add_trim_clips=[
-                    item
-                    for value in args.add_trim_clips
-                    for item in _parse_json_items(
-                        value, "--add-trim-clips"
-                    )
-                ],
-                remove_trim_clip_ids=args.remove_trim_clip_id,
-                verify_audio=args.verify_audio,
-                auto_apply_safe_actions=args.auto_apply_safe_actions,
-                force_verify=args.force_verify,
+                effective_update_mode,
             )
+            cli_discard_ranges = [
+                item
+                for value in [
+                    *args.discard_range,
+                    *args.discard_ranges,
+                ]
+                for item in _parse_json_items(value, "--discard-ranges")
+            ]
+            cli_trim_clips = (
+                [
+                    item
+                    for value in args.trim_clips
+                    for item in _parse_json_items(value, "--trim-clips")
+                ]
+                if args.trim_clips
+                else None
+            )
+            cli_add_trim_clips = [
+                item
+                for value in args.add_trim_clips
+                for item in _parse_json_items(
+                    value, "--add-trim-clips"
+                )
+            ]
+            patch_drop = (
+                list(review_patch["drop_clip_ids"])
+                if review_patch is not None
+                else []
+            )
+            patch_trim = (
+                list(review_patch["trim_clips"])
+                if review_patch is not None
+                else []
+            )
+            patch_ranges = (
+                list(review_patch["discard_ranges"])
+                if review_patch is not None
+                else []
+            )
+            patch_confirm_drop = (
+                list(review_patch["confirm_drop_clip_ids"])
+                if review_patch is not None
+                else []
+            )
+            patch_confirm_verify = (
+                list(review_patch["confirm_verify_clip_ids"])
+                if review_patch is not None
+                else []
+            )
+            patch_confirm_keep = (
+                list(review_patch["confirm_keep_clip_ids"])
+                if review_patch is not None
+                else []
+            )
+            if effective_update_mode == "merge":
+                discard_clip_ids_arg: list[int] | None = (
+                    args.discard_clip_id if args.discard_clip_id else None
+                )
+                add_discard_arg = [*args.add_discard_clip_id, *patch_drop]
+                trim_clips_arg = cli_trim_clips
+                add_trim_arg = [*cli_add_trim_clips, *patch_trim]
+                confirm_drop_arg: list[int] | None = (
+                    args.confirm_drop_clip_id
+                    if args.confirm_drop_clip_id
+                    else None
+                )
+                add_confirm_drop_arg = [
+                    *args.add_confirm_drop_clip_id,
+                    *patch_confirm_drop,
+                ]
+                confirm_verify_arg: list[int] | None = (
+                    args.confirm_verify_clip_id
+                    if args.confirm_verify_clip_id
+                    else None
+                )
+                add_confirm_verify_arg = [
+                    *args.add_confirm_verify_clip_id,
+                    *patch_confirm_verify,
+                ]
+                confirm_keep_arg: list[int] | None = (
+                    args.confirm_keep_clip_id
+                    if args.confirm_keep_clip_id
+                    else None
+                )
+                add_confirm_keep_arg = [
+                    *args.add_confirm_keep_clip_id,
+                    *patch_confirm_keep,
+                ]
+            else:
+                discard_clip_ids_arg = [
+                    *args.discard_clip_id,
+                    *patch_drop,
+                ]
+                add_discard_arg = args.add_discard_clip_id
+                trim_clips_arg = (
+                    [*(cli_trim_clips or []), *patch_trim]
+                    if (cli_trim_clips or patch_trim)
+                    else None
+                )
+                add_trim_arg = cli_add_trim_clips
+                confirm_drop_arg = [
+                    *args.confirm_drop_clip_id,
+                    *patch_confirm_drop,
+                ]
+                add_confirm_drop_arg = args.add_confirm_drop_clip_id
+                confirm_verify_arg = [
+                    *args.confirm_verify_clip_id,
+                    *patch_confirm_verify,
+                ]
+                add_confirm_verify_arg = args.add_confirm_verify_clip_id
+                confirm_keep_arg = [
+                    *args.confirm_keep_clip_id,
+                    *patch_confirm_keep,
+                ]
+                add_confirm_keep_arg = args.add_confirm_keep_clip_id
+
+            plan_path = Path(args.work_dir) / "cut_plan.json"
+            snapshot: bytes | None = None
+            before_plan: dict[str, object] = {}
+            if review_patch is not None and plan_path.is_file():
+                snapshot = plan_path.read_bytes()
+                try:
+                    loaded_before = json.loads(
+                        snapshot.decode("utf-8-sig")
+                    )
+                except (UnicodeDecodeError, ValueError):
+                    loaded_before = {}
+                if isinstance(loaded_before, dict):
+                    before_plan = loaded_before
+            try:
+                payload = _plan_impl(
+                    args.work_dir,
+                    resolved_aggressiveness,
+                    args.cut_mode,
+                    args.cut_offset_ms,
+                    not args.no_handle_check,
+                    args.max_pause_ms,
+                    args.min_silence_ms,
+                    args.pad_before_ms,
+                    args.pad_after_ms,
+                    not args.no_auto_drop_hallucinations,
+                    args.auto_drop_retakes,
+                    args.dry_run,
+                    discard_ranges=[
+                        *cli_discard_ranges,
+                        *patch_ranges,
+                    ],
+                    discard_clip_ids=discard_clip_ids_arg,
+                    confirm_keep_clip_ids=confirm_keep_arg,
+                    update_mode=effective_update_mode,
+                    add_discard_clip_ids=add_discard_arg,
+                    remove_discard_clip_ids=args.remove_discard_clip_id,
+                    add_confirm_keep_clip_ids=add_confirm_keep_arg,
+                    confirm_drop_clip_ids=confirm_drop_arg,
+                    add_confirm_drop_clip_ids=add_confirm_drop_arg,
+                    confirm_verify_clip_ids=confirm_verify_arg,
+                    add_confirm_verify_clip_ids=add_confirm_verify_arg,
+                    inspect_long_gaps=not args.no_inspect_long_gaps,
+                    require_full_read=args.require_full_read,
+                    align_scope=args.align_scope,
+                    trim_clips=trim_clips_arg,
+                    add_trim_clips=add_trim_arg,
+                    remove_trim_clip_ids=args.remove_trim_clip_id,
+                    verify_audio=args.verify_audio,
+                    auto_apply_safe_actions=args.auto_apply_safe_actions,
+                    force_verify=args.force_verify,
+                )
+            except Exception as exc:
+                if review_patch is None:
+                    raise
+                _restore_plan_snapshot(plan_path, snapshot)
+                message = str(exc)
+                error_code = (
+                    message
+                    if message.startswith(
+                        ("invalid_clip_id:", "conflicting_clip_action:")
+                    )
+                    else "review_patch_failed"
+                )
+                payload = {
+                    "ok": False,
+                    "error_code": error_code,
+                    "error": f"{type(exc).__name__}: {message}",
+                }
+            if review_patch is not None and payload.get("ok") is not True:
+                _restore_plan_snapshot(plan_path, snapshot)
             payload = _plan_cli_payload(payload)
+            if (
+                review_patch is not None
+                and args.dry_run
+                and payload.get("ok") is True
+            ):
+                payload["review_patch_diff"] = _review_patch_diff(
+                    Path(args.work_dir),
+                    review_patch,
+                    before_plan,
+                    payload,
+                )
+            if (
+                payload.get("ok") is True
+                and not args.dry_run
+            ):
+                if plan_path.is_file():
+                    try:
+                        saved_plan = json.loads(
+                            plan_path.read_text(
+                                encoding="utf-8-sig"
+                            )
+                        )
+                    except (OSError, ValueError):
+                        saved_plan = None
+                    if isinstance(saved_plan, dict):
+                        for key in (
+                            "profile_used",
+                            "verify_passed",
+                            "export_blocked",
+                            "blocking_reasons",
+                        ):
+                            if key in saved_plan:
+                                payload[key] = saved_plan[key]
         else:
             targets: list[ExportTarget] | None = (
                 list(args.target) if args.target else None

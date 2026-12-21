@@ -21,6 +21,7 @@ from .runner import (
     compare_decup,
     refresh_run_summary,
     run_doctor,
+    run_plan_only,
     run_studio,
 )
 
@@ -729,12 +730,11 @@ def main(argv: list[str] | None = None) -> int:
                     }
                 )
                 return 2
-            report = run_studio(
+            report = run_plan_only(
                 spec,
                 output_dir=args.output_dir,
                 workspace_root=args.workspace_root,
             )
-            report = _apply_render_mode(report, str(args.render_mode))
             refresh_run_summary(report)
             _print(_report_payload(report))
             return 0 if report.ok else 1

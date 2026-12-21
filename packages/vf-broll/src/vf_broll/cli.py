@@ -238,6 +238,12 @@ def main(argv: list[str] | None = None) -> int:
         dest="ingest_external_to_vault",
         help="envia best-effort B-roll externo aprovado ao inbox do Vault",
     )
+    apply_parser.add_argument(
+        "--defer-compile",
+        action="store_true",
+        dest="defer_compile",
+        help="prepara mídia e grava manifests/broll.json sem compilar .kdenlive",
+    )
 
     locate_parser = subparsers.add_parser("locate-phrase")
     locate_parser.add_argument("job_state")
@@ -413,7 +419,9 @@ def main(argv: list[str] | None = None) -> int:
                     "fix_hint": "Use um arquivo JSON com uma lista.",
                 }
             )
-        if bool(getattr(args, "ingest_external_to_vault", False)):
+        if bool(getattr(args, "ingest_external_to_vault", False)) or bool(
+            getattr(args, "defer_compile", False)
+        ):
             from .pipeline import apply_broll_project
 
             try:
@@ -436,7 +444,12 @@ def main(argv: list[str] | None = None) -> int:
                     default_fit_mode=args.default_fit_mode,
                     avoid_screen_recording=args.avoid_screen_recording,
                     full_cover=args.full_cover,
-                    ingest_external_to_vault=True,
+                    ingest_external_to_vault=bool(
+                        getattr(args, "ingest_external_to_vault", False)
+                    ),
+                    defer_compile=bool(
+                        getattr(args, "defer_compile", False)
+                    ),
                 )
             except Exception as exc:  # noqa: BLE001 - structured CLI failure
                 code = str(

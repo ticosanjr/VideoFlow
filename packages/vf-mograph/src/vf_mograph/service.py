@@ -55,9 +55,55 @@ from .templates import render_template
 
 DEFAULT_PEAK_FRAME_RATIO = 0.16
 RenderAlphaFormat = Literal["webm", "mov"]
+_SCREEN_ZONE_VALUES = frozenset(
+    {"bottom", "top", "left", "right", "center", "fullscreen"}
+)
 
 # Backwards-compatible alias used by older call domains.
 CARD_PEAK_FRAME_RATIO = DEFAULT_PEAK_FRAME_RATIO
+
+
+def resolve_motion_screen_zone(
+    template: str,
+    params: Mapping[str, Any] | None = None,
+    *,
+    explicit: str | None = None,
+) -> str:
+    """Derive the screen zone deterministically from template + params."""
+    values = params or {}
+    raw_explicit = explicit if explicit is not None else values.get(
+        "screen_zone"
+    )
+    explicit_text = str(raw_explicit or "").strip().casefold()
+    if explicit_text in _SCREEN_ZONE_VALUES:
+        return explicit_text
+    name = str(template or "").strip()
+    if name == "site_3d":
+        return "fullscreen"
+    position = str(values.get("position") or "").strip().casefold()
+    if name == "lower_third":
+        if position.startswith("top"):
+            return "top"
+        if position.startswith("bottom"):
+            return "bottom"
+        if position.startswith("left"):
+            return "left"
+        if position.startswith("right"):
+            return "right"
+        if position == "center":
+            return "center"
+        return "bottom"
+    if name == "callout_box":
+        return "bottom" if "bottom" in position else "top"
+    if name == "bullet_checklist":
+        return "left" if "left" in position else "right"
+    if position.startswith("top"):
+        return "top"
+    if position.startswith("bottom"):
+        return "bottom"
+    if position in {"left", "right", "fullscreen"}:
+        return position
+    return "center"
 
 
 def _jsonable_params(params: Any) -> dict[str, Any]:
@@ -125,6 +171,7 @@ def _build_result(
     width: int,
     height: int,
     media: Any = None,
+    screen_zone: str = "",
     extra: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     safe = safe_area_for(aspect_preset)
@@ -176,6 +223,7 @@ def _build_result(
         "timing": timing.model_dump(mode="json"),
         "manifest_path": str(manifest_path),
         "media": media_payload,
+        "screen_zone": str(screen_zone or "center"),
     }
     if extra:
         result.update(extra)
@@ -217,9 +265,15 @@ def render_card_asset(
     wallpapers_dir: Path | str | None = None,
     width: int | None = None,
     height: int | None = None,
+    screen_zone: str | None = None,
 ) -> dict[str, Any]:
     """Render a unified card to verified WebM alpha with deterministic cache."""
     params = _jsonable_params(payload)
+    resolved_screen_zone = resolve_motion_screen_zone(
+        f"card:{kind}",
+        params,
+        explicit=screen_zone,
+    )
     style_value = style_preset if style_preset is not None else params.get("style")
     key = compute_cache_key(
         template=f"card:{kind}",
@@ -266,6 +320,7 @@ def render_card_asset(
                 width=width,
                 height=height,
                 media=None,
+                screen_zone=resolved_screen_zone,
                 extra={"kind": kind},
             )
     options = RenderOptions(
@@ -307,6 +362,7 @@ def render_card_asset(
         width=width,
         height=height,
         media=media,
+        screen_zone=resolved_screen_zone,
         extra={"kind": kind},
     )
 
@@ -324,8 +380,19 @@ def render_site3d_asset(
     wallpapers_dir: Path | str | None = None,
     width: int | None = None,
     height: int | None = None,
+    screen_zone: str | None = None,
 ) -> dict[str, Any]:
     """Render a 3D website card to verified WebM alpha with cache."""
+    raw_site_params = (
+        payload.model_dump(mode="json")
+        if isinstance(payload, BaseModel)
+        else dict(payload)
+    )
+    resolved_screen_zone = resolve_motion_screen_zone(
+        "site_3d",
+        raw_site_params,
+        explicit=screen_zone,
+    )
     site = (
         payload
         if isinstance(payload, Site3DPayload)
@@ -378,6 +445,7 @@ def render_site3d_asset(
                 width=width,
                 height=height,
                 media=None,
+                screen_zone=resolved_screen_zone,
             )
     options = RenderOptions(
         width=width,
@@ -415,6 +483,7 @@ def render_site3d_asset(
         width=width,
         height=height,
         media=media,
+        screen_zone=resolved_screen_zone,
     )
 
 
@@ -431,9 +500,15 @@ def render_motion_template_asset(
     dock: str = "auto",
     cache_dir: Path | str | None = None,
     use_cache: bool = True,
+    screen_zone: str | None = None,
 ) -> dict[str, Any]:
     """Render one of the 16 MoGraph templates with safe area + cache."""
     values = _jsonable_params(params)
+    resolved_screen_zone = resolve_motion_screen_zone(
+        str(template),
+        values,
+        explicit=screen_zone,
+    )
     spec = MotionGraphicSpec(
         template=template,  # type: ignore[arg-type]
         params=values,
@@ -476,6 +551,7 @@ def render_motion_template_asset(
                 width=spec.width,
                 height=spec.height,
                 media=None,
+                screen_zone=resolved_screen_zone,
                 extra={"safe_area_css": True},
             )
     html_content = render_template(
@@ -519,6 +595,7 @@ def render_motion_template_asset(
         width=spec.width,
         height=spec.height,
         media=probe,
+        screen_zone=resolved_screen_zone,
         extra={"pix_fmt": probe.pix_fmt, "codec": probe.video_codec},
     )
 
@@ -539,6 +616,7 @@ def render_custom_template_asset(
     wallpapers_dir: Path | str | None = None,
     width: int | None = None,
     height: int | None = None,
+    screen_zone: str | None = None,
 ) -> dict[str, Any]:
     """Render a managed/custom HTML template to verified WebM alpha."""
     source = Path(template_path).expanduser().resolve()
@@ -546,6 +624,11 @@ def render_custom_template_asset(
         raise FileNotFoundError(f"template não encontrado: {source}")
     raw_html = source.read_text(encoding="utf-8-sig")
     values = _jsonable_params(payload)
+    resolved_screen_zone = resolve_motion_screen_zone(
+        source.stem,
+        values,
+        explicit=screen_zone,
+    )
     key = compute_cache_key(
         template=f"template:{source.name}",
         version=CACHE_SCHEMA_VERSION,
@@ -589,6 +672,7 @@ def render_custom_template_asset(
                 width=width,
                 height=height,
                 media=None,
+                screen_zone=resolved_screen_zone,
             )
     try:
         if "__initTemplate" in raw_html and "__renderFrame" in raw_html:
@@ -674,6 +758,7 @@ def render_custom_template_asset(
         width=width,
         height=height,
         media=media,
+        screen_zone=resolved_screen_zone,
         extra={"motion_theme": theme},
     )
 
@@ -787,5 +872,6 @@ __all__ = [
     "render_custom_template_asset",
     "render_motion_template_asset",
     "render_site3d_asset",
+    "resolve_motion_screen_zone",
     "reuse_render_browser",
 ]

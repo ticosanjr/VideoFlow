@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import html
 import json
 import os
@@ -18,6 +19,7 @@ from typing import Any
 from uuid import uuid4
 
 from .contracts import JobState, read_json_model, write_json_atomic
+from .kdenlive import validate_kdenlive_file
 
 
 def write_text_atomic(
@@ -297,6 +299,270 @@ def copy_kdenlive_with_sidecar(src: Path, dst: Path) -> None:
     if sidecar_bytes is not None:
         _write_bytes_atomic(dest_sidecar, sidecar_bytes)
     _write_bytes_atomic(dest, xml_bytes)
+
+
+_KDENLIVE_SPECIAL_RESOURCE_PREFIXES = (
+    "color:",
+    "colour:",
+    "pango:",
+    "qtext:",
+    "noise:",
+    "tone:",
+    "crop:",
+    "xml:",
+    "avformat-novalidate:",
+    "frei0r.",
+    "movit.",
+    "opencv.",
+    "sox.",
+    "ladspa.",
+    "lv2.",
+    "kdenlive:",
+)
+
+
+def _is_special_kdenlive_resource(raw: str) -> bool:
+    cleaned = raw.strip()
+    if not cleaned:
+        return True
+    lowered = cleaned.casefold()
+    if lowered in {"black", "white", "none"}:
+        return True
+    return lowered.startswith(_KDENLIVE_SPECIAL_RESOURCE_PREFIXES)
+
+
+def _resolve_kdenlive_reference(
+    raw: str,
+    source_project: Path,
+) -> Path:
+    cleaned = raw.strip()
+    if cleaned.casefold().startswith("file://"):
+        cleaned = cleaned[len("file://") :]
+    cleaned = cleaned.replace("\\", "/")
+    candidate = Path(cleaned).expanduser()
+    if candidate.is_absolute():
+        return candidate.resolve()
+    root = resolve_project_root(source_project)
+    for base in (source_project.parent, root):
+        resolved = (base / candidate).resolve()
+        if resolved.is_file():
+            return resolved
+    return (source_project.parent / candidate).resolve()
+
+
+def _copy_export_file(
+    source: Path,
+    destination: Path,
+    *,
+    hardlink: bool = False,
+) -> Path:
+    if source.resolve() == destination.resolve():
+        return destination
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    temporary = destination.with_name(
+        f".{destination.name}.{uuid4().hex}.tmp"
+    )
+    try:
+        if hardlink:
+            try:
+                os.link(source, temporary)
+            except OSError:
+                shutil.copy2(source, temporary)
+        else:
+            shutil.copy2(source, temporary)
+        os.replace(temporary, destination)
+    finally:
+        temporary.unlink(missing_ok=True)
+    return destination
+
+
+def export_portable_kdenlive(
+    kdenlive_path: Path | str,
+    out_dir: Path | str,
+    *,
+    hardlink: bool = False,
+) -> dict[str, Any]:
+    """Export a self-contained portable Kdenlive bundle with relative paths."""
+    source_project = Path(kdenlive_path).expanduser().resolve()
+    if not source_project.is_file():
+        raise FileNotFoundError(f"project_not_found: {source_project}")
+    output_root = Path(out_dir).expanduser().resolve()
+    try:
+        tree = ET.parse(source_project)
+    except (ET.ParseError, OSError) as exc:
+        raise ValueError(f"invalid_kdenlive_file: {exc}") from exc
+    root = tree.getroot()
+    if root.tag != "mlt":
+        raise ValueError("invalid_kdenlive_file: mlt root missing")
+
+    resource_elements: list[tuple[ET.Element, str, Path]] = []
+    for element in root.iter():
+        if element.tag != "property" or not isinstance(element.text, str):
+            continue
+        if element.get("name") != "resource":
+            continue
+        raw = element.text.strip()
+        if _is_special_kdenlive_resource(raw):
+            continue
+        resolved = _resolve_kdenlive_reference(raw, source_project)
+        if not resolved.is_file():
+            raise FileNotFoundError(f"missing_resource:{raw}")
+        resource_elements.append((element, raw, resolved))
+
+    sidecar_references: list[tuple[str, Path]] = []
+    for element in root.iter():
+        if element.tag != "property" or not isinstance(element.text, str):
+            continue
+        name = element.get("name") or ""
+        raw = element.text.strip()
+        if not raw:
+            continue
+        if name == "av.filename":
+            resolved = _resolve_kdenlive_reference(raw, source_project)
+            if not resolved.is_file():
+                raise FileNotFoundError(f"missing_resource:{raw}")
+            sidecar_references.append((raw, resolved))
+        elif name == "kdenlive:sequenceproperties.subtitlesList":
+            try:
+                payload = json.loads(raw)
+            except (ValueError, json.JSONDecodeError):
+                payload = None
+            entries = payload if isinstance(payload, list) else []
+            for entry in entries:
+                if not isinstance(entry, dict):
+                    continue
+                file_value = entry.get("file")
+                if not isinstance(file_value, str) or not file_value.strip():
+                    continue
+                resolved = _resolve_kdenlive_reference(
+                    file_value,
+                    source_project,
+                )
+                if not resolved.is_file():
+                    raise FileNotFoundError(
+                        f"missing_resource:{file_value}"
+                    )
+                sidecar_references.append((file_value, resolved))
+
+    default_sidecar = source_project.with_name(
+        f"{source_project.name}.ass"
+    )
+    sidecar_source: Path | None = None
+    if default_sidecar.is_file():
+        sidecar_source = default_sidecar
+    elif sidecar_references:
+        sidecar_source = sidecar_references[0][1]
+
+    distinct_sources = {
+        str(resolved): resolved
+        for _element, _raw, resolved in resource_elements
+    }
+    basename_counts: dict[str, set[str]] = {}
+    for key, resolved in distinct_sources.items():
+        basename_counts.setdefault(resolved.name, set()).add(key)
+    export_names: dict[str, str] = {}
+    used_names: set[str] = set()
+    for key, resolved in distinct_sources.items():
+        basename = resolved.name
+        digest = hashlib.sha1(key.encode("utf-8")).hexdigest()[:6]
+        if len(basename_counts.get(basename, set())) > 1:
+            candidate = f"{digest}_{basename}"
+        else:
+            candidate = basename
+        counter = 2
+        while candidate.casefold() in used_names:
+            stem = Path(basename).stem
+            suffix = Path(basename).suffix
+            candidate = f"{digest}_{stem}_{counter}{suffix}"
+            counter += 1
+        used_names.add(candidate.casefold())
+        export_names[key] = candidate
+
+    media_dir = output_root / "media"
+    media_dir.mkdir(parents=True, exist_ok=True)
+    copied_resources: list[str] = []
+    for key, resolved in distinct_sources.items():
+        destination = media_dir / export_names[key]
+        _copy_export_file(
+            resolved,
+            destination,
+            hardlink=hardlink,
+        )
+        copied_resources.append(str(destination.resolve()))
+
+    exported_project = output_root / source_project.name
+    sidecar_target_name = f"{source_project.name}.ass"
+    sidecar_destination = output_root / sidecar_target_name
+    if sidecar_source is not None:
+        _copy_export_file(
+            sidecar_source,
+            sidecar_destination,
+            hardlink=hardlink,
+        )
+
+    root.set("root", ".")
+    for element, _raw, resolved in resource_elements:
+        key = str(resolved)
+        element.text = f"media/{export_names[key]}"
+    for element in root.iter():
+        if element.tag != "property" or not isinstance(element.text, str):
+            continue
+        name = element.get("name") or ""
+        if name == "av.filename" and sidecar_source is not None:
+            element.text = sidecar_target_name
+        elif (
+            name == "kdenlive:sequenceproperties.subtitlesList"
+            and sidecar_source is not None
+        ):
+            raw = element.text.strip()
+            try:
+                payload = json.loads(raw)
+            except (ValueError, json.JSONDecodeError):
+                element.text = sidecar_target_name
+                continue
+
+            def _rewrite_subtitle_entry(value: Any) -> Any:
+                if isinstance(value, dict):
+                    updated = {
+                        key: _rewrite_subtitle_entry(item)
+                        for key, item in value.items()
+                    }
+                    if isinstance(updated.get("file"), str):
+                        updated["file"] = sidecar_target_name
+                    return updated
+                if isinstance(value, list):
+                    return [_rewrite_subtitle_entry(item) for item in value]
+                return value
+
+            rewritten = _rewrite_subtitle_entry(payload)
+            element.text = json.dumps(rewritten, ensure_ascii=False)
+
+    xml_bytes = ET.tostring(root, encoding="utf-8", xml_declaration=True)
+    temporary_project = exported_project.with_name(
+        f".{exported_project.name}.{uuid4().hex}.tmp"
+    )
+    try:
+        temporary_project.write_bytes(xml_bytes)
+        validation = validate_kdenlive_file(temporary_project)
+        os.replace(temporary_project, exported_project)
+    finally:
+        temporary_project.unlink(missing_ok=True)
+    return {
+        "ok": True,
+        "kdenlive_path": str(exported_project.resolve()),
+        "project_path": str(exported_project.resolve()),
+        "out_dir": str(output_root),
+        "output_dir": str(output_root),
+        "media_dir": str(media_dir.resolve()),
+        "sidecar_path": (
+            str(sidecar_destination.resolve())
+            if sidecar_source is not None
+            else ""
+        ),
+        "copied_resources": copied_resources,
+        "copied_files": copied_resources,
+        "validation": validation,
+    }
 
 
 def catalog_search_dirs(bases: Sequence[Path]) -> list[Path]:
@@ -721,6 +987,55 @@ def build_youtube_upload_md(
     return target
 
 
+def _dashboard_stage_metrics_section(output: Path) -> str:
+    candidates = [
+        output / "_dados" / "state" / "run_metrics.json",
+        resolve_project_root(output) / "_dados" / "state" / "run_metrics.json",
+    ]
+    metrics_path = next(
+        (path for path in candidates if path.is_file()),
+        None,
+    )
+    if metrics_path is None:
+        return ""
+    try:
+        payload = json.loads(
+            metrics_path.read_text(encoding="utf-8-sig")
+        )
+    except (OSError, ValueError, json.JSONDecodeError):
+        return ""
+    if not isinstance(payload, dict):
+        return ""
+    raw_stages = payload.get("stages")
+    if not isinstance(raw_stages, dict):
+        return ""
+    rows: list[str] = []
+    for stage in sorted(str(key) for key in raw_stages):
+        entry = raw_stages.get(stage)
+        if not isinstance(entry, dict):
+            continue
+        try:
+            elapsed = float(entry.get("elapsed_sec") or 0.0)
+            count = int(entry.get("count") or 0)
+        except (TypeError, ValueError):
+            continue
+        rows.append(
+            "<tr>"
+            f"<td>{html.escape(stage)}</td>"
+            f"<td>{elapsed:.3f}</td>"
+            f"<td>{count}</td>"
+            "</tr>"
+        )
+    if not rows:
+        return ""
+    return (
+        "<section><h2>Tempo por Estágio</h2>"
+        "<table><thead><tr><th>Estágio</th><th>Tempo (s)</th>"
+        "<th>Execuções</th></tr></thead>"
+        f"<tbody>{''.join(rows)}</tbody></table></section>\n"
+    )
+
+
 def build_project_dashboard_html(
     output_dir: Path,
     *,
@@ -872,6 +1187,7 @@ def build_project_dashboard_html(
     stages = html.escape(
         ", ".join(str(item) for item in job_info.get("completed_stages") or []) or "—"
     )
+    stage_metrics_section = _dashboard_stage_metrics_section(output)
     document = f"""<!doctype html>
 <html lang="pt-BR"><head><meta charset="utf-8">
 <title>VF Studio — Dashboard</title>
@@ -879,9 +1195,12 @@ def build_project_dashboard_html(
 body {{ font-family: sans-serif; background: #0f172a; color: #f8fafc; margin: 2rem; }}
 a {{ color: #38bdf8; }}
 section {{ margin-bottom: 1.5rem; }}
+table {{ border-collapse: collapse; min-width: 20rem; }}
+th, td {{ border: 1px solid #334155; padding: 0.35rem 0.65rem; text-align: left; }}
 </style></head><body>
 <h1>VF Studio — Dashboard do projeto</h1>
 <p>Fonte: {source_video}<br>Etapas concluídas: {stages}</p>
+{stage_metrics_section}
 <section><h2>Projeto final (.kdenlive)</h2><ul>
 {link_list(ordered_kdenlives)}
 </ul></section>

@@ -40,6 +40,7 @@ from .workspace import (
     build_project_dashboard_html,
     build_youtube_upload_md,
     clean_project_cache,
+    export_portable_kdenlive,
     refresh_downstream_stages,
     resolve_project_root,
     tidy_project_output,
@@ -110,6 +111,7 @@ def _error_code(exc: Exception) -> str:
         "asr_dependency_missing",
         "invalid_kdenlive_file",
         "invalid_kdenlive_project",
+        "missing_resource",
         "project_not_found",
         "unsafe_organize_target_workspace",
         "unsafe_organize_target_not_project",
@@ -252,6 +254,26 @@ def _dashboard(args: argparse.Namespace) -> int:
         return 1
     print(json.dumps(payload, ensure_ascii=False, indent=2))
     return 0
+
+
+def _export_portable(args: argparse.Namespace) -> int:
+    try:
+        payload = export_portable_kdenlive(
+            Path(args.kdenlive),
+            Path(args.out),
+            hardlink=bool(getattr(args, "hardlink", False)),
+        )
+    except Exception as exc:  # noqa: BLE001 - CLI reports, never raises
+        payload = {
+            "ok": False,
+            "error_code": _error_code(exc),
+            "error": str(exc),
+            "message": str(exc),
+        }
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 1
+    print(json.dumps(payload, ensure_ascii=False, indent=2))
+    return 0 if payload.get("ok") is True else 1
 
 
 def _clean_cache(args: argparse.Namespace) -> int:
@@ -671,6 +693,14 @@ def _main_inner(argv: list[str] | None = None) -> int:
     dashboard_parser.add_argument("output_dir")
     dashboard_parser.add_argument("--job-state", default=None)
 
+    export_parser = subparsers.add_parser(
+        "export-portable",
+        help="exportar bundle Kdenlive autocontido com caminhos relativos",
+    )
+    export_parser.add_argument("kdenlive")
+    export_parser.add_argument("--out", required=True)
+    export_parser.add_argument("--hardlink", action="store_true")
+
     clean_parser = subparsers.add_parser("clean-cache")
     clean_parser.add_argument("output_dir")
     clean_parser.add_argument("--dry-run", action="store_true")
@@ -752,6 +782,8 @@ def _main_inner(argv: list[str] | None = None) -> int:
         return _youtube_pack(args)
     if args.command == "dashboard":
         return _dashboard(args)
+    if args.command == "export-portable":
+        return _export_portable(args)
     if args.command == "clean-cache":
         return _clean_cache(args)
     if args.command == "cache-status":

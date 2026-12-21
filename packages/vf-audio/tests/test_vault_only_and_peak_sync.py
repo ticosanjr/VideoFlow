@@ -575,3 +575,127 @@ def test_vault_record_use_history_feeds_next_query(
     assert subcommand == "query-json"
     assert request is not None
     assert request["recent_used_ids"] == [7, 8]
+
+
+def test_sfx_anti_collision_spaces_same_event_and_dedupes_duplicate(
+    tmp_path: Path,
+) -> None:
+    from vf_core.kdenlive import validate_kdenlive_file
+
+    (tmp_path / "spaced").mkdir()
+    job_path = _audio_job(tmp_path / "spaced")
+    job = read_json_model(job_path, JobState)
+    work = job_path.parent
+    manifest = StageManifest(
+        stage="motion",
+        base_video=job.source_video,
+        assets=[
+            AssetEntry(
+                asset_id="lower_third",
+                stage="motion",
+                kind="video",
+                path=str((work / "lower_third.webm").resolve()),
+                start_sec=0.0,
+                end_sec=0.4,
+                duration_sec=0.4,
+                z_hint=20,
+                approved=True,
+                meta={"peak_frame_ms": 150},
+            ),
+            AssetEntry(
+                asset_id="next_visual",
+                stage="motion",
+                kind="video",
+                path=str((work / "next_visual.webm").resolve()),
+                start_sec=2.5,
+                end_sec=3.5,
+                duration_sec=1.0,
+                z_hint=20,
+                approved=True,
+                meta={"peak_frame_ms": 500},
+            ),
+        ],
+        created_at_utc="2026-12-19T00:00:00+00:00",
+    )
+    manifest_path = work / "manifests" / "motion.json"
+    write_json_atomic(manifest_path, manifest)
+    write_json_atomic(
+        job_path,
+        job.model_copy(
+            update={
+                "manifests": {
+                    **dict(job.manifests),
+                    "motion": str(manifest_path.resolve()),
+                }
+            }
+        ),
+    )
+    tone = _tone_wav(tmp_path / "collision.wav", seconds=1.5)
+    result = apply_audio_project(
+        output_dir=tmp_path / "spaced_out",
+        job_state_path=job_path,
+        sfx=[
+            SfxPlacement(
+                asset_id=f"sfx_{index:02d}",
+                local_path=str(tone),
+                at_sec=0.15,
+                max_duration_sec=0.5,
+                category="click",
+                peak_frame_ms=0,
+                event_asset_id="lower_third",
+                align_peak=True,
+            )
+            for index in (1, 2)
+        ],
+        normalize_dialogue=False,
+        generate_review_html=False,
+    )
+    manifest_out = read_json_model(
+        Path(result.manifest_path), StageManifest
+    )
+    sfx_assets = sorted(
+        (
+            asset
+            for asset in manifest_out.assets
+            if asset.kind == "sfx"
+        ),
+        key=lambda item: item.start_sec,
+    )
+    assert result.sfx_count == 2
+    assert len(sfx_assets) == 2
+    assert sfx_assets[0].start_sec == pytest.approx(0.15, abs=1e-6)
+    assert (
+        sfx_assets[1].start_sec
+        >= sfx_assets[0].start_sec + 2.5 - 1e-6
+    )
+    assert sfx_assets[1].start_sec >= sfx_assets[0].end_sec
+    report = validate_kdenlive_file(Path(result.kdenlive_path))
+    assert report["ok"] is True
+    assert report["audio_tracks"] <= 3
+
+    (tmp_path / "plain").mkdir()
+    plain_job = _audio_job(tmp_path / "plain")
+    plain_result = apply_audio_project(
+        output_dir=tmp_path / "plain_out",
+        job_state_path=plain_job,
+        sfx=[
+            SfxPlacement(
+                asset_id=f"dup_{index:02d}",
+                local_path=str(tone),
+                at_sec=0.5,
+                max_duration_sec=0.5,
+                category="click",
+                sync_to_visual=False,
+            )
+            for index in (1, 2)
+        ],
+        normalize_dialogue=False,
+        generate_review_html=False,
+    )
+    assert plain_result.sfx_count == 1
+    assert "audio_sfx_collision_deduped" in plain_result.warnings
+    plain_report = validate_kdenlive_file(
+        Path(plain_result.kdenlive_path)
+    )
+    assert plain_report["ok"] is True
+    assert plain_report["audio_tracks"] <= 3

@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import json
+import os
+import uuid
 import xml.etree.ElementTree as ET
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from vf_core.envelope import BaseTimeline
 from vf_core.kdenlive import (
@@ -192,12 +196,207 @@ def build_base_timeline(plan: CutPlan) -> BaseTimeline:
     )
 
 
-def write_kdenlive(plan: CutPlan, output_path: str | Path) -> Path:
-    return compile_kdenlive_project(
+def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> Path:
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temporary = target.with_name(f".{target.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        temporary.write_text(
+            json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        os.replace(temporary, target)
+    finally:
+        temporary.unlink(missing_ok=True)
+    return target
+
+
+def _aligned_word_item(word: Any) -> dict[str, object] | None:
+    if isinstance(word, Mapping):
+        text = str(word.get("text") or "").strip()
+        start = (
+            word.get("start_sample")
+            if word.get("start_sample") is not None
+            else word.get("acoustic_start_sample")
+        )
+        end = (
+            word.get("end_sample")
+            if word.get("end_sample") is not None
+            else word.get("acoustic_end_sample")
+        )
+    else:
+        text = str(getattr(word, "text", "") or "").strip()
+        start = getattr(word, "start_sample", None)
+        if start is None:
+            start = getattr(word, "acoustic_start_sample", None)
+        end = getattr(word, "end_sample", None)
+        if end is None:
+            end = getattr(word, "acoustic_end_sample", None)
+    if not text or isinstance(start, bool) or isinstance(end, bool):
+        return None
+    if not isinstance(start, (int, float)) or not isinstance(end, (int, float)):
+        return None
+    start_sample = int(start)
+    end_sample = int(end)
+    if start_sample < 0 or end_sample <= start_sample:
+        return None
+    return {
+        "text": text,
+        "start_sample": start_sample,
+        "end_sample": end_sample,
+    }
+
+
+def aligned_word_entries(words: Sequence[Any]) -> list[dict[str, object]]:
+    entries: list[dict[str, object]] = []
+    for word in words:
+        item = _aligned_word_item(word)
+        if item is not None:
+            entries.append(item)
+    return entries
+
+
+def write_aligned_words(
+    path: str | Path,
+    words: Sequence[Any],
+) -> Path:
+    """Write vf-captions-compatible ``aligned_words.json`` atomically."""
+    return _atomic_write_json(
+        Path(path),
+        {
+            "version": "1.0",
+            "sample_rate": SAMPLE_RATE,
+            "entries": aligned_word_entries(words),
+        },
+    )
+
+
+def _read_work_words(work_dir: Path) -> list[Any] | None:
+    word_graph = work_dir / "word_graph.json"
+    if word_graph.is_file():
+        try:
+            payload = json.loads(
+                word_graph.read_text(encoding="utf-8-sig")
+            )
+        except (OSError, ValueError, json.JSONDecodeError):
+            return None
+        if isinstance(payload, Mapping):
+            words = payload.get("words")
+            if isinstance(words, list):
+                return words
+        elif isinstance(payload, list):
+            return payload
+    transcript = work_dir / "transcript.json"
+    if transcript.is_file():
+        try:
+            payload = json.loads(
+                transcript.read_text(encoding="utf-8-sig")
+            )
+        except (OSError, ValueError, json.JSONDecodeError):
+            return None
+        if isinstance(payload, Mapping):
+            clips = payload.get("clips")
+            if isinstance(clips, list):
+                words: list[Any] = []
+                for clip in clips:
+                    if not isinstance(clip, Mapping):
+                        continue
+                    clip_kind = str(clip.get("kind") or "speech")
+                    if clip_kind == "non_speech_audio":
+                        continue
+                    clip_words = clip.get("words")
+                    if isinstance(clip_words, list):
+                        words.extend(clip_words)
+                    elif clip.get("text") and clip.get("start_sample") is not None:
+                        words.append(
+                            {
+                                "text": clip.get("text"),
+                                "start_sample": clip.get("start_sample"),
+                                "end_sample": clip.get("end_sample"),
+                            }
+                        )
+                return words
+    return None
+
+
+def _update_job_state_aligned_words(
+    work_dir: Path,
+    aligned_path: Path,
+) -> None:
+    job_path = work_dir / "job_state.json"
+    if not job_path.is_file():
+        return
+    try:
+        payload = json.loads(job_path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError, json.JSONDecodeError):
+        return
+    if not isinstance(payload, Mapping):
+        return
+    updated = dict(payload)
+    updated["cut_aligned_words_path"] = str(aligned_path.resolve())
+    _atomic_write_json(job_path, updated)
+
+
+def write_aligned_words_from_work(
+    work_dir: str | Path,
+) -> Path | None:
+    """Persist ``aligned_words.json`` from work graph/transcript when present."""
+    work = Path(work_dir).expanduser().resolve()
+    words = _read_work_words(work)
+    if words is None:
+        return None
+    target = write_aligned_words(work / "aligned_words.json", words)
+    _update_job_state_aligned_words(work, target)
+    return target
+
+
+def _discover_work_dir_near(output_path: Path) -> Path | None:
+    parent = Path(output_path).expanduser().resolve().parent
+    candidates: list[Path] = []
+    for ancestor in (parent, *list(parent.parents)[:4]):
+        candidates.extend(
+            [
+                ancestor,
+                ancestor / "_dados" / "intermediarios" / "decup_work",
+                ancestor / "decup_work",
+                ancestor / "work",
+            ]
+        )
+    seen: set[Path] = set()
+    for candidate in candidates:
+        resolved = candidate.resolve()
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        if not resolved.is_dir():
+            continue
+        if (resolved / "word_graph.json").is_file() or (
+            resolved / "transcript.json"
+        ).is_file():
+            return resolved
+    return None
+
+
+def write_kdenlive(
+    plan: CutPlan,
+    output_path: str | Path,
+    *,
+    work_dir: str | Path | None = None,
+) -> Path:
+    written = compile_kdenlive_project(
         build_kdenlive_spec(plan),
         Path(output_path),
         use_relative_inside_root=False,
     )
+    resolved_work = (
+        Path(work_dir).expanduser()
+        if work_dir is not None
+        else _discover_work_dir_near(written)
+    )
+    if resolved_work is not None:
+        write_aligned_words_from_work(resolved_work)
+    return written
 
 
 def _mlt_timecode_ms(value: str) -> float:

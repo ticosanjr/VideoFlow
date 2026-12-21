@@ -1914,3 +1914,259 @@ def test_qa_sheet_portrait_full_span_complement(tmp_path: Path) -> None:
     assert result["ok"] is True, result
     assert result["frame_count"] >= 6
     assert max(result["timestamps_sec"]) > 30.0
+
+
+def test_main_bin_prunes_assets_without_track_clips(tmp_path: Path) -> None:
+    source = _write_bytes(tmp_path / "used.mp4")
+    orphan = _write_bytes(tmp_path / "orphan.mp4")
+    spec = KdenliveProjectSpec(
+        profile=_profile(1280, 720, 30),
+        assets=[
+            KdenliveAsset(
+                asset_id="used",
+                path=str(source),
+                kind="video",
+                duration_frames=90,
+            ),
+            KdenliveAsset(
+                asset_id="orphan",
+                path=str(orphan),
+                kind="video",
+                duration_frames=90,
+            ),
+        ],
+        tracks=[
+            KdenliveTrackSpec(
+                name="V1",
+                kind="video",
+                clips=[
+                    KdenliveClipItem(
+                        asset_id="used",
+                        timeline_in_frame=0,
+                        source_in_frame=0,
+                        duration_frames=90,
+                    )
+                ],
+            ),
+            KdenliveTrackSpec(name="A1", kind="audio"),
+        ],
+    )
+    output = tmp_path / "pruned.kdenlive"
+    compile_kdenlive_project(spec, output)
+    root = ET.parse(output).getroot()
+    main_bin = root.find("playlist[@id='main_bin']")
+    assert main_bin is not None
+    main_producers = [
+        entry.get("producer") for entry in main_bin.findall("entry")
+    ]
+    assert len(main_producers) == 2
+    timeline_ids = {
+        _property(entry, "kdenlive:id")
+        for playlist in root.findall("playlist")
+        if playlist.get("id") != "main_bin"
+        for entry in playlist.findall("entry")
+    }
+    for entry in main_bin.findall("entry")[1:]:
+        assert _property(entry, "kdenlive:id") in timeline_ids
+    orphan_ids = {
+        element.get("id")
+        for element in root
+        if _property(element, "resource") == orphan.name
+    }
+    assert not (set(main_producers) & orphan_ids)
+    assert "orphan.mp4" not in output.read_text(encoding="utf-8")
+
+
+def test_audio_fades_omit_short_and_keep_level_within_bounds(
+    tmp_path: Path,
+) -> None:
+    source = _write_bytes(tmp_path / "audio.mp4")
+    spec = KdenliveProjectSpec(
+        profile=_profile(1280, 720, 30),
+        assets=[
+            KdenliveAsset(
+                asset_id="source",
+                path=str(source),
+                kind="video",
+                duration_frames=120,
+            )
+        ],
+        tracks=[
+            KdenliveTrackSpec(
+                name="V1",
+                kind="video",
+                clips=[
+                    KdenliveClipItem(
+                        asset_id="source",
+                        timeline_in_frame=0,
+                        source_in_frame=0,
+                        duration_frames=120,
+                    )
+                ],
+            ),
+            KdenliveTrackSpec(
+                name="A1",
+                kind="audio",
+                clips=[
+                    KdenliveClipItem(
+                        asset_id="source",
+                        timeline_in_frame=0,
+                        source_in_frame=0,
+                        duration_frames=1,
+                        fade_in_frames=5,
+                        fade_out_frames=5,
+                    ),
+                    KdenliveClipItem(
+                        asset_id="source",
+                        timeline_in_frame=10,
+                        source_in_frame=20,
+                        duration_frames=30,
+                        fade_in_frames=4,
+                        fade_out_frames=4,
+                    ),
+                ],
+            ),
+        ],
+    )
+    output = tmp_path / "fades.kdenlive"
+    compile_kdenlive_project(spec, output)
+    root = ET.parse(output).getroot()
+
+    def _tc_frames(value: str) -> int:
+        hours, minutes, seconds = value.split(":")
+        return int(round((int(hours) * 3600 + int(minutes) * 60 + float(seconds)) * 30))
+
+    fade_filters: list[tuple[str, ET.Element]] = []
+    for entry in root.findall(".//playlist/entry/filter"):
+        service = _property(entry, "mlt_service")
+        kdenlive_id = _property(entry, "kdenlive_id")
+        if service == "volume" and kdenlive_id in {"fadein", "fadeout"}:
+            fade_filters.append((kdenlive_id, entry))
+    assert {name for name, _ in fade_filters} == {"fadein", "fadeout"}
+    assert len(fade_filters) == 2
+    for _name, fade_filter in fade_filters:
+        start = _tc_frames(fade_filter.get("in") or "")
+        end = _tc_frames(fade_filter.get("out") or "")
+        assert end > start
+        level = _property(fade_filter, "level")
+        for part in level.split(";"):
+            timestamp, _value = part.split("=", 1)
+            frame = _tc_frames(timestamp)
+            assert start <= frame <= end
+
+
+def test_envelope_guides_do_not_duplicate_broll_at_same_pos() -> None:
+    from vf_core.contracts import AssetEntry
+    from vf_core.envelope import _envelope_guides
+
+    profile = _profile(1920, 1080, 30)
+    real_broll = AssetEntry(
+        asset_id="broll_real",
+        stage="broll",
+        kind="video",
+        path="/tmp/real.mp4",
+        start_sec=1.0,
+        end_sec=3.0,
+        duration_sec=2.0,
+        provider="vf_vault",
+        approved=True,
+        meta={"query": "cidade noturna"},
+    )
+    pip_broll = AssetEntry(
+        asset_id="narrator_pip",
+        stage="broll",
+        kind="video",
+        path="/tmp/source.mp4",
+        start_sec=1.0,
+        end_sec=3.0,
+        duration_sec=2.0,
+        provider="vf-core",
+        z_hint=20,
+        approved=True,
+        meta={"narrator_pip": True, "pip": True},
+    )
+    guides = _envelope_guides(
+        [("broll", real_broll), ("broll", pip_broll)],
+        [],
+        profile,
+    )
+    broll_guides = [
+        guide for guide in guides if guide.comment.startswith("B-roll")
+    ]
+    assert len(broll_guides) == 1
+    assert "B-roll [vf-core]" not in {
+        guide.comment for guide in guides
+    }
+
+
+def test_camera_fx_split_interpolates_exact_clip_endpoints() -> None:
+    from vf_core.envelope import _apply_v1_camera_fx
+
+    profile = _profile(1920, 1080, 30)
+
+    def _clip(start: int, duration: int, source: int) -> KdenliveClipItem:
+        return KdenliveClipItem(
+            asset_id="source",
+            timeline_in_frame=start,
+            source_in_frame=source,
+            duration_frames=duration,
+        )
+
+    track = KdenliveTrackSpec(
+        name="V1",
+        kind="video",
+        clips=[
+            _clip(0, 10, 0),
+            _clip(10, 30, 10),
+            _clip(40, 30, 40),
+        ],
+    )
+    keyframes = [
+        {
+            "frame_offset": 0,
+            "x": 0,
+            "y": 0,
+            "width": 1920,
+            "height": 1080,
+            "opacity": 1.0,
+            "rotation": 0.0,
+        },
+        {
+            "frame_offset": 69,
+            "x": 100,
+            "y": 0,
+            "width": 2400,
+            "height": 1350,
+            "opacity": 0.8,
+            "rotation": 0.0,
+        },
+    ]
+    result = _apply_v1_camera_fx(
+        track,
+        [
+            {
+                "start_sec": 0.0,
+                "end_sec": 70 / 30,
+                "effect": "zoom_in",
+                "keyframes": keyframes,
+            }
+        ],
+        profile,
+    )
+    clips = sorted(result.clips, key=lambda item: item.timeline_in_frame)
+    short_clip = clips[0]
+    assert short_clip.duration_frames == 10
+    assert short_clip.transform_keyframes == []
+
+    for clip in clips[1:]:
+        assert clip.transform_keyframes
+        first = clip.transform_keyframes[0]
+        last = clip.transform_keyframes[-1]
+        assert first.frame_offset == 0
+        assert last.frame_offset == clip.duration_frames - 1
+        global_start = clip.timeline_in_frame
+        global_end = clip.timeline_in_frame + clip.duration_frames - 1
+        expected_start = 1920 + (2400 - 1920) * (global_start / 69)
+        expected_end = 1920 + (2400 - 1920) * (global_end / 69)
+        assert first.width == pytest.approx(expected_start, abs=1)
+        assert last.width == pytest.approx(expected_end, abs=1)

@@ -403,6 +403,148 @@ def test_build_normalized_dialogue_wav_batches_twenty_clips(
     assert built["channels"] == 2
 
 
+def test_build_normalized_dialogue_wav_uses_single_source_extraction(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import subprocess
+
+    from vf_audio import dialogue as dialogue_module
+
+    video = _make_video(
+        tmp_path / "single_extract20.mp4",
+        seconds=20.0,
+        volume_db=-10,
+    )
+    base = base_timeline_from_video(video)
+    clips = [
+        KdenliveClipItem(
+            asset_id="source",
+            timeline_in_frame=index * 15,
+            source_in_frame=index * 15,
+            duration_frames=15,
+            av_group_key=f"cut-{index}",
+        )
+        for index in range(20)
+    ]
+    timeline = base.model_copy(
+        update={
+            "tracks": [
+                KdenliveTrackSpec(
+                    name="A1",
+                    kind="audio",
+                    clips=clips,
+                )
+            ]
+        }
+    )
+    commands: list[list[str]] = []
+    real_run = dialogue_module.run_ffmpeg_safe
+
+    def counting_run(command, **kwargs):
+        commands.append([str(part) for part in command])
+        return real_run(command, **kwargs)
+
+    monkeypatch.setattr(dialogue_module, "run_ffmpeg_safe", counting_run)
+    dest = tmp_path / "dialogue_single_extract.wav"
+    built = build_normalized_dialogue_wav(timeline, dest, voice_polish="off")
+    assert len(commands) == 1
+    assert "filter_complex" not in " ".join(commands[0])
+    decoded = subprocess.run(
+        [
+            find_ffmpeg(),
+            "-v",
+            "error",
+            "-i",
+            str(dest),
+            "-f",
+            "f32le",
+            "-ac",
+            "1",
+            "-ar",
+            "48000",
+            "pipe:1",
+        ],
+        capture_output=True,
+        check=False,
+        timeout=60,
+    )
+    assert decoded.returncode == 0, decoded.stderr
+    output_samples = np.frombuffer(decoded.stdout, dtype="<f4").size
+    expected_samples = round(300 * 48000 / 30.0)
+    assert abs(output_samples - expected_samples) <= 1600
+    assert abs(built["duration_sec"] - 10.0) <= 0.25
+
+
+def test_build_normalized_dialogue_wav_reuses_source_48k_cache(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vf_audio import dialogue as dialogue_module
+
+    video = _make_video(tmp_path / "source_cache.mp4", seconds=6.0, volume_db=-7)
+    base = base_timeline_from_video(video)
+    first_clips = [
+        KdenliveClipItem(
+            asset_id="source",
+            timeline_in_frame=0,
+            source_in_frame=0,
+            duration_frames=30,
+            av_group_key="cut-a",
+        ),
+        KdenliveClipItem(
+            asset_id="source",
+            timeline_in_frame=30,
+            source_in_frame=30,
+            duration_frames=30,
+            av_group_key="cut-b",
+        ),
+    ]
+    second_clips = [
+        KdenliveClipItem(
+            asset_id="source",
+            timeline_in_frame=0,
+            source_in_frame=15,
+            duration_frames=30,
+            av_group_key="cut-c",
+        ),
+        KdenliveClipItem(
+            asset_id="source",
+            timeline_in_frame=30,
+            source_in_frame=45,
+            duration_frames=30,
+            av_group_key="cut-d",
+        ),
+    ]
+    timeline_a = base.model_copy(
+        update={"tracks": [KdenliveTrackSpec(name="A1", kind="audio", clips=first_clips)]}
+    )
+    timeline_b = base.model_copy(
+        update={"tracks": [KdenliveTrackSpec(name="A1", kind="audio", clips=second_clips)]}
+    )
+    commands: list[list[str]] = []
+    real_run = dialogue_module.run_ffmpeg_safe
+
+    def counting_run(command, **kwargs):
+        commands.append([str(part) for part in command])
+        return real_run(command, **kwargs)
+
+    monkeypatch.setattr(dialogue_module, "run_ffmpeg_safe", counting_run)
+    build_normalized_dialogue_wav(
+        timeline_a,
+        tmp_path / "one" / "dialogue.wav",
+        voice_polish="off",
+    )
+    assert len(commands) == 1
+    build_normalized_dialogue_wav(
+        timeline_b,
+        tmp_path / "two" / "dialogue.wav",
+        voice_polish="off",
+    )
+    assert len(commands) == 1
+    assert list(tmp_path.rglob("source_48k.wav"))
+
+
 def test_build_normalized_dialogue_wav(tmp_path: Path) -> None:
     video = _make_video(tmp_path / "quiet_norm.mp4", volume_db=-7)
     dest = tmp_path / "dialogue_a1_norm.wav"
@@ -1103,6 +1245,58 @@ def test_ducking_sentence_path_unified_anti_pumping() -> None:
             assert db == -30.0
 
 
+def test_suggest_audio_cues_preserves_late_motion_sfx_with_hide_v1() -> None:
+    transcript = _transcript(
+        [
+            _sentence(0, 0.0, 4.0, "abertura do video"),
+            _sentence(1, 390.0, 396.0, "fechamento final"),
+        ],
+        duration=400.0,
+    )
+    broll = StageManifest(
+        stage="broll",
+        base_video="/tmp/source.mp4",
+        assets=[
+            AssetEntry(
+                asset_id="broll_late",
+                stage="broll",
+                kind="video",
+                path="/tmp/broll.mp4",
+                start_sec=180.0,
+                end_sec=200.0,
+                duration_sec=20.0,
+            )
+        ],
+        created_at_utc="2026-12-10T00:00:00Z",
+    )
+    motion = StageManifest(
+        stage="motion",
+        base_video="/tmp/source.mp4",
+        assets=[
+            AssetEntry(
+                asset_id="motion_late",
+                stage="motion",
+                kind="card",
+                path="/tmp/card.webm",
+                start_sec=320.0,
+                end_sec=324.0,
+                duration_sec=4.0,
+            )
+        ],
+        created_at_utc="2026-12-10T00:00:00Z",
+    )
+    cues = suggest_audio_cues(
+        transcript,
+        broll_manifest=broll,
+        motion_manifest=motion,
+        hide_v1=True,
+        max_sfx=10,
+        min_sfx_gap_sec=6.0,
+    )
+    sfx = [cue for cue in cues if cue.kind == "sfx"]
+    assert any(320.0 <= cue.start_sec <= 324.0 for cue in sfx)
+
+
 def test_build_normalized_dialogue_wav_cache_reuse(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1130,3 +1324,104 @@ def test_build_normalized_dialogue_wav_cache_reuse(
     assert dest2.is_file()
     assert calls["count"] == after_first
     assert second["measured_lufs"] == first["measured_lufs"]
+
+
+def test_build_normalized_dialogue_wav_microfades_seam_edges(
+    tmp_path: Path,
+) -> None:
+    import subprocess
+
+    video = _make_video(tmp_path / "seam.mp4", seconds=2.0, volume_db=0)
+    base = base_timeline_from_video(video)
+    clips = [
+        KdenliveClipItem(
+            asset_id="source",
+            timeline_in_frame=0,
+            source_in_frame=0,
+            duration_frames=15,
+            av_group_key="cut-1",
+        ),
+        KdenliveClipItem(
+            asset_id="source",
+            timeline_in_frame=15,
+            source_in_frame=16,
+            duration_frames=15,
+            av_group_key="cut-2",
+        ),
+    ]
+    timeline = base.model_copy(
+        update={
+            "edited_duration_sec": 1.0,
+            "tracks": [
+                KdenliveTrackSpec(
+                    name="A1",
+                    kind="audio",
+                    clips=clips,
+                )
+            ],
+        }
+    )
+    dest = tmp_path / "dialogue_a1_norm.wav"
+    built = build_normalized_dialogue_wav(
+        timeline,
+        dest,
+        voice_polish="off",
+    )
+    assert Path(built["path"]) == dest.resolve()
+    decoded = subprocess.run(
+        [
+            find_ffmpeg(),
+            "-v",
+            "error",
+            "-i",
+            str(dest),
+            "-f",
+            "f32le",
+            "-ac",
+            "1",
+            "-ar",
+            "48000",
+            "pipe:1",
+        ],
+        capture_output=True,
+        check=False,
+        timeout=60,
+    )
+    assert decoded.returncode == 0, decoded.stderr
+    samples = np.frombuffer(decoded.stdout, dtype="<f4").astype(np.float64)
+    rate = 48000
+    # Seam at 0.5 s (frame 15 at 30 fps) = sample 24000 per channel.
+    seam_index = int(round(0.5 * rate))
+    window = samples[max(0, seam_index - 8) : seam_index + 8]
+    assert float(np.max(np.abs(window))) < 0.08
+    assert abs(float(samples[seam_index])) < 0.03
+    assert samples.size >= int(0.95 * rate)
+
+
+def test_build_normalized_dialogue_wav_short_clip_microfade_clamp(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vf_audio import dialogue as dialogue_module
+
+    captured: list[list[str]] = []
+
+    def capture_run(command, **kwargs):
+        _ = kwargs
+        captured.append([str(part) for part in command])
+        return None
+
+    monkeypatch.setattr(dialogue_module, "run_ffmpeg_safe", capture_run)
+    dest = tmp_path / "short.wav"
+    dialogue_module._extract_segment(
+        find_ffmpeg(),
+        tmp_path / "missing-not-used.mp4",
+        dest,
+        start_sec=0.0,
+        duration_sec=0.015,
+        channels=2,
+    )
+    assert captured
+    command_text = " ".join(captured[-1])
+    assert "afade=t=in:st=0:d=0.003750" in command_text
+    assert "afade=t=out:st=0.011250:d=0.003750" in command_text

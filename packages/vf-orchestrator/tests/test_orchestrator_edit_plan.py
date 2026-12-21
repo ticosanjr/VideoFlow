@@ -650,7 +650,7 @@ def test_explicit_plan_runs_without_planner_and_invalid_aborts_before_media(
     assert failed.ok is False
     assert failed.stages_failed == ["plan"]
     assert failed.errors[0]["stage"] == "plan"
-    assert failed.errors[0]["code"] == "edit_plan_validation_failed"
+    assert failed.errors[0]["code"] == "invalid_edit_plan"
     violation_codes = {
         item["code"] for item in failed.errors[0]["details"]["violations"]
     }
@@ -673,8 +673,98 @@ def test_explicit_plan_runs_without_planner_and_invalid_aborts_before_media(
     broken = broken_studio.run(broken_spec)
     assert broken.ok is False
     assert broken.errors[0]["stage"] == "plan"
-    assert broken.errors[0]["code"] == "invalid_edit_plan_json"
+    assert broken.errors[0]["code"] == "invalid_edit_plan"
+    assert broken_fake.calls == []
     assert not broken_fake.calls_for("vf-broll", "apply")
+
+
+def test_plan_only_produces_editable_plan_and_run_with_edit_plan(
+    plan_media: dict[str, Path],
+    tmp_path: Path,
+) -> None:
+    media = _copy_media(plan_media, tmp_path)
+    recipe_path = _write_recipe(tmp_path)
+    studio, fake = _make_runner(media, plan_payload=_plan_payload())
+    out = tmp_path / "plan_only_real"
+    spec = StudioRunSpec(
+        mode="single",
+        inputs=[str(media["video"])],
+        output_dir=str(out),
+        channel_profile="default",
+        recipe_slug=str(recipe_path),
+        planner_mode="llm_api",
+    )
+    report = studio.run_plan_only(spec)
+    assert report.ok is True, report.errors
+    assert report.stages_completed == ["decup", "plan"]
+    plan_path = out / "_dados" / "state" / "edit_plan.json"
+    assert plan_path.is_file()
+    scene_map_path = out / "_dados" / "state" / "scene_map.json"
+    assert scene_map_path.is_file()
+    assert not fake.calls_for("vf-broll", "search")
+    assert not fake.calls_for("vf-broll", "apply")
+    assert not fake.calls_for("vf-mograph", "render-template")
+    assert not fake.calls_for("vf-mograph", "apply")
+    assert not fake.calls_for("vf-audio", "apply")
+    assert not fake.calls_for("vf-captions", "generate")
+
+    edited_payload = json.loads(plan_path.read_text(encoding="utf-8"))
+    edited_payload["brolls"][0]["start_sec"] = 0.5
+    edited_payload["brolls"][0]["end_sec"] = 2.0
+    edited_path = tmp_path / "edited_edit_plan.json"
+    write_json_atomic(edited_path, edited_payload)
+
+    out2 = tmp_path / "run_with_edited_plan"
+    studio2, fake2 = _make_runner(media)
+    spec2 = StudioRunSpec(
+        mode="single",
+        inputs=[str(media["video"])],
+        output_dir=str(out2),
+        channel_profile="default",
+        recipe_slug=str(recipe_path),
+        planner_mode="explicit_plan",
+        edit_plan_path=str(edited_path),
+        stages=["decup", "plan", "broll", "mograph", "audio", "captions"],
+    )
+    report2 = studio2.run(spec2)
+    assert report2.ok is True, report2.errors
+    assert report2.artifacts["plan"]["source"] == "explicit_plan"
+    assert fake2.planner_plan_calls == []
+    items = fake2.broll_items_seen[0]
+    assert items[0]["start_sec"] == 0.5
+    assert items[0]["end_sec"] == 2.0
+
+
+def test_run_with_missing_or_invalid_edit_plan_fails_before_workers(
+    plan_media: dict[str, Path],
+    tmp_path: Path,
+) -> None:
+    media = _copy_media(plan_media, tmp_path)
+    recipe_path = _write_recipe(tmp_path)
+    missing = tmp_path / "missing_plan.json"
+    broken = tmp_path / "broken_plan.json"
+    broken.write_text("{not-json", encoding="utf-8")
+    for path, expected_code in (
+        (missing, "file_not_found"),
+        (broken, "invalid_edit_plan"),
+    ):
+        studio, fake = _make_runner(media)
+        out = tmp_path / f"preflight_{expected_code}"
+        spec = StudioRunSpec(
+            mode="single",
+            inputs=[str(media["video"])],
+            output_dir=str(out),
+            channel_profile="default",
+            recipe_slug=str(recipe_path),
+            planner_mode="explicit_plan",
+            edit_plan_path=str(path),
+            stages=["decup", "plan", "broll", "mograph", "audio", "captions"],
+        )
+        report = studio.run(spec)
+        assert report.ok is False
+        assert report.errors[0]["stage"] == "plan"
+        assert report.errors[0]["code"] == expected_code
+        assert fake.calls == []
 
 
 def test_disabled_recipe_stages_are_marked_skipped(
@@ -776,7 +866,7 @@ def test_cli_plan_flags_plan_only_and_mcp_parameters(
 
     captured: dict[str, Any] = {}
 
-    def fake_run_studio(
+    def fake_run_plan_only(
         spec: StudioRunSpec,
         **kwargs: Any,
     ) -> StudioRunReport:
@@ -787,7 +877,7 @@ def test_cli_plan_flags_plan_only_and_mcp_parameters(
             stages_completed=["decup", "plan"],
         )
 
-    monkeypatch.setattr(studio_cli, "run_studio", fake_run_studio)
+    monkeypatch.setattr(studio_cli, "run_plan_only", fake_run_plan_only)
     rc = studio_cli.main(
         [
             "plan-only",

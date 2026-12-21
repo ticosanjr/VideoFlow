@@ -70,6 +70,7 @@ _SKIP_PARTS = frozenset(
         "data",
         "_dados",
         "_vf_cache",
+        "prepared_broll",
         "htmlcov",
         "build",
         "dist",
@@ -82,6 +83,7 @@ _SKIP_NAMES = frozenset(
     {
         "repomix-legado.md",
         ".env",
+        "_catalog_enum_cache.json",
         "run_summary.json",
         "run_metrics.json",
         "studio_batch_report.json",

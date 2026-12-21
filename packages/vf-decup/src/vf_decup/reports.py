@@ -987,10 +987,33 @@ def _md_cell(value: object) -> str:
     return text.replace("|", "\\|")
 
 
+def _discard_range_already_removed(
+    start_sec: float,
+    end_sec: float,
+    plan: CutPlan | None,
+) -> bool:
+    if plan is None or not plan.removed_segments:
+        return False
+    start_sample = int(round(float(start_sec) * SAMPLE_RATE))
+    end_sample = int(round(float(end_sec) * SAMPLE_RATE))
+    for segment in plan.removed_segments:
+        overlap = min(end_sample, segment.source_out_sample) - max(
+            start_sample, segment.source_in_sample
+        )
+        if overlap <= 0:
+            continue
+        if overlap >= max(1, end_sample - start_sample):
+            return True
+    return False
+
+
 def _discard_template_entries(
     entries: Sequence[Mapping[str, object]],
+    *,
+    plan: CutPlan | None = None,
 ) -> list[dict[str, object]]:
     ranges: list[dict[str, object]] = []
+    seen: set[tuple[float, float]] = set()
     for entry in entries:
         parsed = _discard_suggestion_seconds(
             entry.get("discard_suggestion")
@@ -1000,13 +1023,18 @@ def _discard_template_entries(
         start_sec, end_sec, reason = parsed
         if entry.get("kind") == "dead_silence":
             reason = "dead_silence"
+        key = (round(start_sec, 6), round(end_sec, 6))
+        if key in seen or _discard_range_already_removed(
+            start_sec, end_sec, plan
+        ):
+            continue
+        seen.add(key)
         item = {
-            "start_sec": round(start_sec, 6),
-            "end_sec": round(end_sec, 6),
+            "start_sec": key[0],
+            "end_sec": key[1],
             "reason": reason,
         }
-        if item not in ranges:
-            ranges.append(item)
+        ranges.append(item)
     ranges.sort(key=lambda item: (item["start_sec"], item["end_sec"]))
     return ranges
 
@@ -1068,13 +1096,18 @@ def write_review_checklist(
         work / "review_checklist.md",
         "\n".join(lines),
     )
+    template_path = work / "review_discard_template.json"
     if entries:
-        ranges = _discard_template_entries(entries)
+        ranges = _discard_template_entries(entries, plan=plan)
         if ranges:
             write_text_atomic(
-                work / "review_discard_template.json",
+                template_path,
                 json.dumps(ranges, ensure_ascii=False, indent=2) + "\n",
             )
+        else:
+            template_path.unlink(missing_ok=True)
+    else:
+        template_path.unlink(missing_ok=True)
     return checklist_path
 
 

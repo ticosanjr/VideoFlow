@@ -1156,12 +1156,15 @@ def _unplanned_v2_overlay_at_zero(
     bases: list[Path],
 ) -> bool:
     allowed_paths: set[str] = set()
+    shorts_stage_has_assets = False
     for stage, manifest_path, payload in manifests:
-        if stage != "broll" or not isinstance(payload, dict):
+        if stage not in {"broll", "shorts"} or not isinstance(payload, dict):
             continue
         assets = payload.get("assets")
         if not isinstance(assets, list):
             continue
+        if stage == "shorts" and assets:
+            shorts_stage_has_assets = True
         for asset in assets:
             if not isinstance(asset, dict):
                 continue
@@ -1185,6 +1188,70 @@ def _unplanned_v2_overlay_at_zero(
                 identity = _path_identity(raw_path, bases)
                 if identity:
                     allowed_paths.add(identity)
+
+    raw_base = str(job.get("base_timeline_path") or "")
+    base_path: Path | None = None
+    base_payload: dict[str, Any] = {}
+    if raw_base:
+        candidate_base = _resolve(raw_base, bases)
+        if candidate_base.is_file():
+            base_path = candidate_base
+            try:
+                loaded_base = _load_json_object(candidate_base)
+            except (OSError, ValueError, json.JSONDecodeError):
+                loaded_base = {}
+            if isinstance(loaded_base, dict):
+                base_payload = loaded_base
+    base_assets = base_payload.get("assets")
+    asset_paths: dict[str, str] = {}
+    if isinstance(base_assets, list):
+        for asset in base_assets:
+            if not isinstance(asset, dict):
+                continue
+            asset_id = str(asset.get("asset_id") or "")
+            raw_path = str(asset.get("path") or "")
+            if asset_id and raw_path:
+                asset_paths[asset_id] = raw_path
+    completed_stages = job.get("completed_stages")
+    shorts_completed = isinstance(completed_stages, list) and any(
+        str(stage) == "shorts" for stage in completed_stages
+    )
+    shorts_portrait_job = (
+        str(job.get("aspect_preset") or "") == "portrait_9_16"
+    )
+    if (
+        base_path is not None
+        and shorts_completed
+        and shorts_portrait_job
+        and not shorts_stage_has_assets
+    ):
+        tracks = base_payload.get("tracks")
+        if isinstance(tracks, list):
+            for track in tracks:
+                if not isinstance(track, dict):
+                    continue
+                if str(track.get("kind") or "") != "video":
+                    continue
+                if str(track.get("name") or "") == "V1":
+                    continue
+                clips = track.get("clips")
+                if not isinstance(clips, list):
+                    continue
+                for clip in clips:
+                    if not isinstance(clip, dict):
+                        continue
+                    raw_path = asset_paths.get(
+                        str(clip.get("asset_id") or ""),
+                        "",
+                    )
+                    if not raw_path:
+                        continue
+                    identity = _path_identity(
+                        raw_path,
+                        [base_path.parent, *bases],
+                    )
+                    if identity:
+                        allowed_paths.add(identity)
 
     def _allowed(raw: str, extra_bases: list[Path]) -> bool:
         if not raw.strip():
@@ -1225,55 +1292,38 @@ def _unplanned_v2_overlay_at_zero(
                 if not _allowed(resource, []):
                     return True
 
-    raw_base = str(job.get("base_timeline_path") or "")
-    if raw_base:
-        base_path = _resolve(raw_base, bases)
-        if base_path.is_file():
-            try:
-                base_payload = _load_json_object(base_path)
-            except (OSError, ValueError, json.JSONDecodeError):
-                base_payload = {}
-            base_assets = base_payload.get("assets")
-            asset_paths: dict[str, str] = {}
-            if isinstance(base_assets, list):
-                for asset in base_assets:
-                    if not isinstance(asset, dict):
+    if base_path is not None:
+        tracks = base_payload.get("tracks")
+        if isinstance(tracks, list):
+            for track in tracks:
+                if not isinstance(track, dict):
+                    continue
+                if str(track.get("kind") or "") != "video":
+                    continue
+                if str(track.get("name") or "") == "V1":
+                    continue
+                clips = track.get("clips")
+                if not isinstance(clips, list):
+                    continue
+                for clip in clips:
+                    if not isinstance(clip, dict):
                         continue
-                    asset_id = str(asset.get("asset_id") or "")
-                    raw_path = str(asset.get("path") or "")
-                    if asset_id and raw_path:
-                        asset_paths[asset_id] = raw_path
-            tracks = base_payload.get("tracks")
-            if isinstance(tracks, list):
-                for track in tracks:
-                    if not isinstance(track, dict):
-                        continue
-                    if str(track.get("kind") or "") != "video":
-                        continue
-                    if str(track.get("name") or "") == "V1":
-                        continue
-                    clips = track.get("clips")
-                    if not isinstance(clips, list):
-                        continue
-                    for clip in clips:
-                        if not isinstance(clip, dict):
-                            continue
-                        try:
-                            timeline_in = int(
-                                clip.get("timeline_in_frame") or 0
-                            )
-                        except (TypeError, ValueError):
-                            continue
-                        if timeline_in != 0:
-                            continue
-                        raw_path = asset_paths.get(
-                            str(clip.get("asset_id") or ""),
-                            "",
+                    try:
+                        timeline_in = int(
+                            clip.get("timeline_in_frame") or 0
                         )
-                        if not raw_path:
-                            continue
-                        if not _allowed(raw_path, [base_path.parent]):
-                            return True
+                    except (TypeError, ValueError):
+                        continue
+                    if timeline_in != 0:
+                        continue
+                    raw_path = asset_paths.get(
+                        str(clip.get("asset_id") or ""),
+                        "",
+                    )
+                    if not raw_path:
+                        continue
+                    if not _allowed(raw_path, [base_path.parent]):
+                        return True
     return False
 
 
@@ -1711,6 +1761,12 @@ def validate_final_project(
         "attributions_complete": not incomplete,
         "timeline_sync": timeline_sync,
         "editorial_checks": editorial_checks,
+        "v3_v4_graphic_overlaps": editorial_checks.get(
+            "v3_v4_graphic_overlaps", []
+        ),
+        "cross_stage_duplicate_sources": editorial_checks.get(
+            "cross_stage_duplicate_sources", []
+        ),
         "errors": errors,
         "warnings": warnings,
         "report_path": str(report_path) if report_path else None,

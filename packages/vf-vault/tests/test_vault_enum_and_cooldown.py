@@ -7,12 +7,14 @@ import json
 from datetime import UTC, datetime
 from pathlib import Path
 
+import numpy as np
 import pytest
-from conftest import FakeEmbedder
+from PIL import Image
 from pydantic import ValidationError
 from vf_core.contracts import VaultEnumCatalog
 
 from vf_vault.catalog_enum import (
+    CATALOG_CACHE_FILENAME,
     EnumValidationError,
     build_vault_enum_catalog,
     execute_vault_query,
@@ -25,6 +27,43 @@ from vf_vault.pipeline.matcher import (
     gain_jitter_db,
 )
 from vf_vault.search.embedder import SemanticSearchEngine
+
+
+class FakeEmbedder:
+    """Local deterministic embedder (avoids cross-package conftest collisions)."""
+
+    model_id = "fake-model-v1"
+    _KEYWORDS = (
+        (0, ("red", "pop")),
+        (1, ("green", "whoosh")),
+        (2, ("blue", "click", "impact")),
+        (3, ("riser",)),
+        (4, ("glitch",)),
+        (5, ("typing",)),
+        (6, ("notification",)),
+    )
+
+    def embed_image(self, image_path: Path) -> np.ndarray:
+        with Image.open(Path(image_path)) as image:
+            pixel = image.convert("RGB").resize((1, 1)).getpixel((0, 0))
+        assert isinstance(pixel, tuple)
+        vector = np.zeros(8, dtype=np.float32)
+        vector[0] = float(pixel[0]) / 255.0
+        vector[1] = float(pixel[1]) / 255.0
+        vector[2] = float(pixel[2]) / 255.0
+        norm = float(np.linalg.norm(vector))
+        return vector / norm if norm > 0 else vector
+
+    def embed_text(self, text: str) -> np.ndarray:
+        vector = np.zeros(8, dtype=np.float32)
+        lowered = text.lower()
+        for index, keywords in self._KEYWORDS:
+            if any(keyword in lowered for keyword in keywords):
+                vector[index] = 1.0
+        if not np.any(vector):
+            vector[0] = 1.0
+        norm = float(np.linalg.norm(vector))
+        return (vector / norm).astype(np.float32) if norm > 0 else vector
 
 
 def _make_asset(
@@ -682,3 +721,196 @@ def test_query_request_validation_fail_closed(tmp_path: Path) -> None:
             repo,
             {"media_type": "sfx", "asset_ids": ["not-an-id"]},
         )
+
+
+def test_catalog_enum_disk_cache_hit_and_invalidation_after_ingest(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    data_dir = tmp_path / "cache-data"
+    repo = AssetRepository(data_dir / "broll.db")
+    repo.init_schema()
+    _make_asset(
+        repo,
+        tmp_path,
+        "cache-whoosh",
+        media_type="sfx",
+        tags=["sfx:whoosh"],
+        title="Cache Whoosh",
+    )
+    first = build_vault_enum_catalog(repo)
+    cache_path = data_dir / CATALOG_CACHE_FILENAME
+    assert cache_path.is_file()
+    cache_payload = json.loads(cache_path.read_text(encoding="utf-8"))
+    assert cache_payload["stat_key"]["schema_version"] == 1
+    assert "db_mtime_ns" in cache_payload["stat_key"]
+    assert "wal_mtime_ns" in cache_payload["stat_key"]
+    assert not [
+        path
+        for path in data_dir.iterdir()
+        if path.name.startswith(f".{CATALOG_CACHE_FILENAME}.")
+    ]
+
+    real_list_assets = repo.list_assets
+    calls: list[str] = []
+
+    def counted_list_assets(*args: object, **kwargs: object) -> object:
+        calls.append("list_assets")
+        return real_list_assets(*args, **kwargs)
+
+    monkeypatch.setattr(repo, "list_assets", counted_list_assets)
+    cached = build_vault_enum_catalog(repo)
+    assert cached == first
+    assert calls == []
+
+    monkeypatch.setattr(repo, "list_assets", real_list_assets)
+    _make_asset(
+        repo,
+        tmp_path,
+        "novo-video",
+        media_type="video",
+        tags=["tema:novo"],
+        title="Novo Video",
+    )
+    monkeypatch.setattr(repo, "list_assets", counted_list_assets)
+    updated = build_vault_enum_catalog(repo)
+    assert calls
+    assert "tema:novo" in updated.tags_by_type["video"]
+    assert updated != first
+
+
+def test_query_batch_json_runs_three_queries_and_matches_single(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    data_dir = tmp_path / "batch-data"
+    repo = AssetRepository(data_dir / "broll.db")
+    repo.init_schema()
+    whoosh_id = _make_asset(
+        repo,
+        tmp_path,
+        "batch-whoosh",
+        media_type="sfx",
+        tags=["sfx:whoosh"],
+        title="Whoosh batch",
+    )
+    music_id = _make_asset(
+        repo,
+        tmp_path,
+        "batch-music",
+        media_type="music",
+        tags=["music:tech"],
+        title="Tech bed",
+    )
+    queries = [
+        {
+            "media_type": "sfx",
+            "query": "whoosh",
+            "no_embed": True,
+            "limit": 5,
+        },
+        {
+            "media_type": "music",
+            "query": "tech",
+            "no_embed": True,
+            "limit": 5,
+        },
+        {
+            "media_type": "sfx",
+            "query": "",
+            "asset_ids": [whoosh_id],
+            "no_embed": True,
+        },
+    ]
+    batch_request = _write_request(tmp_path, {"queries": queries})
+    code, payload = _run_cli(
+        capsys,
+        [
+            "query-batch-json",
+            "--data-dir",
+            str(data_dir),
+            "--request-json",
+            str(batch_request),
+        ],
+    )
+    assert code == 0
+    assert payload["ok"] is True
+    assert payload["count"] == 3
+    results = payload["results"]
+    assert isinstance(results, list) and len(results) == 3
+    assert [entry["index"] for entry in results] == [0, 1, 2]
+    assert all(entry["ok"] is True for entry in results)
+    assert results[0]["items"] == results[0]["results"]
+    assert [item["asset_id"] for item in results[0]["items"]] == [whoosh_id]
+    assert [item["asset_id"] for item in results[1]["items"]] == [music_id]
+    assert [item["asset_id"] for item in results[2]["items"]] == [whoosh_id]
+
+    for index, query in enumerate(queries):
+        single_request = _write_request(tmp_path, query)
+        single_code, single_payload = _run_cli(
+            capsys,
+            [
+                "query-json",
+                "--data-dir",
+                str(data_dir),
+                "--request-json",
+                str(single_request),
+                "--no-embed",
+            ],
+        )
+        assert single_code == 0
+        assert results[index]["items"] == single_payload["items"]
+        assert results[index]["search_mode"] == single_payload["search_mode"]
+
+    invalid_request = _write_request(
+        tmp_path,
+        {
+            "queries": [
+                {
+                    "media_type": "sfx",
+                    "query": "whoosh",
+                    "required_tags": ["sfx:nao-existe"],
+                    "strict_enum": True,
+                    "no_embed": True,
+                },
+                {
+                    "media_type": "sfx",
+                    "query": "whoosh",
+                    "no_embed": True,
+                    "limit": 5,
+                },
+            ]
+        },
+    )
+    error_code, error_payload = _run_cli(
+        capsys,
+        [
+            "query-batch-json",
+            "--data-dir",
+            str(data_dir),
+            "--request-json",
+            str(invalid_request),
+        ],
+    )
+    assert error_code == 0
+    assert error_payload["ok"] is True
+    error_results = error_payload["results"]
+    assert error_results[0]["ok"] is False
+    assert error_results[0]["error_code"] == "invalid_enum_tag"
+    assert error_results[0]["items"] == []
+    assert error_results[1]["ok"] is True
+    assert [item["asset_id"] for item in error_results[1]["items"]] == [whoosh_id]
+
+    empty_request = _write_request(tmp_path, {"queries": []})
+    empty_code, empty_payload = _run_cli(
+        capsys,
+        [
+            "query-batch-json",
+            "--data-dir",
+            str(data_dir),
+            "--request-json",
+            str(empty_request),
+        ],
+    )
+    assert empty_code == 0
+    assert empty_payload == {"ok": True, "count": 0, "results": []}

@@ -294,13 +294,31 @@ def suggest_audio_cues(
         gain_db=-18.0,
     )
     effective_max_sfx = max_sfx
-    last_broll_end: float | None = None
+    last_visual_end: float | None = None
     if hide_v1:
         proportional = max(4, min(16, int(duration // 45)))
         effective_max_sfx = min(max_sfx, proportional) if max_sfx > 0 else proportional
-        if broll_manifest is not None:
-            ends = [float(asset.end_sec) for asset in broll_manifest.assets if asset.approved]
-            last_broll_end = max(ends) if ends else None
+        visual_ends: list[float] = []
+        for manifest in (broll_manifest, motion_manifest):
+            if manifest is None:
+                continue
+            visual_ends.extend(
+                float(asset.end_sec)
+                for asset in manifest.assets
+                if asset.approved
+            )
+            fx_items = (manifest.meta or {}).get("v1_camera_fx")
+            if isinstance(fx_items, list):
+                for item in fx_items:
+                    if not isinstance(item, dict):
+                        continue
+                    try:
+                        fx_end = float(item.get("end_sec"))
+                    except (TypeError, ValueError):
+                        continue
+                    if fx_end >= 0.0:
+                        visual_ends.append(fx_end)
+        last_visual_end = max(visual_ends) if visual_ends else None
     if max_sfx <= 0 and not hide_v1:
         return [music]
     if hide_v1 and effective_max_sfx <= 0:
@@ -498,6 +516,8 @@ def suggest_audio_cues(
             key=lambda item: item[0],
         )
     ]
-    if hide_v1 and last_broll_end is not None:
-        sfx_cues = [cue for cue in sfx_cues if cue.start_sec <= last_broll_end]
+    if hide_v1 and last_visual_end is not None:
+        sfx_cues = [
+            cue for cue in sfx_cues if cue.start_sec <= last_visual_end
+        ]
     return [music, *sfx_cues]

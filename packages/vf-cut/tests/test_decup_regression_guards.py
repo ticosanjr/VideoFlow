@@ -852,7 +852,7 @@ def test_review_checklist_and_patch_template_for_pending_items(
     info = _fake_media(tmp_path, total_frames=600)
     clips = [
         _word_clip(1, "alfa beta gama", 0.0, 1.2),
-        _word_clip(2, "delta epsilon", 1.5, 2.6),
+        _word_clip(2, "delta epsilon gama", 1.5, 2.8),
     ]
     base = planner.build_plan(
         media=info,
@@ -892,7 +892,7 @@ def test_review_checklist_and_patch_template_for_pending_items(
                         "edit_sec": 0.9,
                         "clip_ids": [1],
                         "suggested_action": {
-                            "clip_id": 1,
+                            "clip_id": 2,
                             "trim_end_before_word_index": 2,
                             "expected_end_before_word": "gama",
                             "force": True,
@@ -973,3 +973,803 @@ def test_review_checklist_and_patch_template_for_pending_items(
     assert "Nenhuma pendência" in clean_text
     assert not (clean_work / "review_patch_template.json").exists()
     assert "| clip_id |" not in clean_text
+
+
+def test_cli_plan_persists_gate_fields_and_preserves_balanced_in_merge(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    info = _fake_media(tmp_path, total_frames=240)
+    clips = [
+        _word_clip(1, "primeira fala unica", 0.0, 1.0),
+        _word_clip(2, "segunda fala unica", 1.2, 2.2),
+    ]
+    work = tmp_path / "work_fields"
+    _write_work_files(work, info, clips)
+    assert (
+        cli.main(
+            [
+                "plan",
+                str(work),
+                "--aggressiveness",
+                "balanced",
+                "--no-inspect-long-gaps",
+            ]
+        )
+        == 0
+    )
+    first = json.loads(capsys.readouterr().out)
+    assert first["profile_used"] == "balanced"
+    saved = json.loads((work / "cut_plan.json").read_text(encoding="utf-8"))
+    for key in (
+        "profile_used",
+        "verify_passed",
+        "export_blocked",
+        "blocking_reasons",
+    ):
+        assert key in saved
+        assert saved[key] == first[key]
+
+    assert (
+        cli.main(
+            [
+                "plan",
+                str(work),
+                "--update-mode",
+                "merge",
+                "--no-inspect-long-gaps",
+            ]
+        )
+        == 0
+    )
+    merged = json.loads(capsys.readouterr().out)
+    assert merged["profile_used"] == "balanced"
+    saved_after = json.loads(
+        (work / "cut_plan.json").read_text(encoding="utf-8")
+    )
+    assert saved_after["aggressiveness"] == "balanced"
+    assert saved_after["profile_used"] == "balanced"
+    assert saved_after["verify_passed"] == merged["verify_passed"]
+    assert saved_after["blocking_reasons"] == merged["blocking_reasons"]
+
+
+def test_plan_persists_clean_verify_fields_and_cli_blocking_reasons(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import wave as wav_module
+
+    info = _fake_media(tmp_path, total_frames=240)
+    clips = [
+        _word_clip(1, "fala limpa sem repeticao", 0.0, 1.0),
+        _word_clip(2, "outra frase distinta aqui", 1.2, 2.2),
+    ]
+    work = tmp_path / "work_verify_fields"
+    _write_work_files(work, info, clips)
+    with wav_module.open(str(work / "analysis_16k.wav"), "wb") as handle:
+        handle.setnchannels(1)
+        handle.setsampwidth(2)
+        handle.setframerate(16000)
+        handle.writeframes(b"\x00\x00" * 16000)
+
+    def fake_verify(plan, clips_in, audio, work_dir, **kwargs):
+        del clips_in, audio, work_dir, kwargs
+        return models.VerifySummary(
+            plan_signature=verify.compute_plan_signature(plan),
+            dead_silences_count=0,
+            dead_silences=[],
+            heard_repetitions_count=0,
+            heard_repetitions=[],
+        )
+
+    monkeypatch.setattr(verify, "run_read_only_verify", fake_verify)
+    assert (
+        cli.main(
+            [
+                "plan",
+                str(work),
+                "--verify-audio",
+                "--align-scope",
+                "none",
+                "--no-inspect-long-gaps",
+            ]
+        )
+        == 0
+    )
+    payload = json.loads(capsys.readouterr().out)
+    saved = json.loads((work / "cut_plan.json").read_text(encoding="utf-8"))
+    assert payload["profile_used"] == "balanced"
+    assert saved["profile_used"] == "balanced"
+    assert payload["verify_passed"] is True
+    assert saved["verify_passed"] is True
+    assert payload["export_blocked"] is False
+    assert saved["export_blocked"] is False
+    assert payload["blocking_reasons"] == []
+    assert saved["blocking_reasons"] == []
+
+    details = cli._protocol_plan_details(
+        {
+            "ok": True,
+            "status": "needs_review",
+            "export_blocked": True,
+            "blocking_reasons": [],
+            "verify_passed": False,
+            "residual_repetitions": [{"kind": "x", "sentence_ids": [1]}],
+            "verify_summary": {
+                "dead_silences_count": 2,
+                "dead_silences": [{}, {}],
+            },
+        },
+        work,
+    )
+    assert details[0]
+    assert any(
+        item.startswith("dead_silences=") for item in details[0]
+    )
+
+
+def test_cli_plan_align_scope_flags_and_none_skips_aligner(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    captured: dict[str, object] = {}
+
+    def fake_plan(*args, **kwargs):
+        captured.update(kwargs)
+        return {"ok": True, "dry_run": True}
+
+    monkeypatch.setattr(cli, "_plan_impl", fake_plan)
+    assert cli.main(["plan", str(tmp_path), "--dry-run"]) == 0
+    capsys.readouterr()
+    assert captured["align_scope"] == "all_kept"
+    assert cli.main(
+        [
+            "plan",
+            str(tmp_path),
+            "--dry-run",
+            "--align-scope",
+            "none",
+        ]
+    ) == 0
+    capsys.readouterr()
+    assert captured["align_scope"] == "none"
+
+    info = _fake_media(tmp_path, total_frames=240)
+    clips = [_word_clip(1, "fala para alinhar", 0.0, 1.0)]
+    work = tmp_path / "work_align_none"
+    _write_work_files(work, info, clips)
+    with wave.open(str(work / "analysis_16k.wav"), "wb") as handle:
+        handle.setnchannels(1)
+        handle.setsampwidth(2)
+        handle.setframerate(16000)
+        handle.writeframes(b"\x00\x00" * 16000)
+    monkeypatch.setattr(
+        planner.aligner,
+        "align_clips_for_trims",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            AssertionError("aligner must be skipped when align_scope=none")
+        ),
+    )
+    plan = planner.build_cut_plan(
+        work,
+        align_scope="none",
+        inspect_long_gaps=False,
+    )
+    assert plan.aligned_clip_ids == []
+
+
+def test_verify_window_cache_hits_and_corruption_recovery(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(verify, "detect_cuda_available", lambda: False)
+
+    class _CountingModel:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def transcribe(self, audio, **kwargs):
+            del audio, kwargs
+            self.calls += 1
+            segment = SimpleNamespace(
+                start=0.0,
+                end=0.2,
+                text="ola mundo",
+                words=[
+                    SimpleNamespace(
+                        word="ola",
+                        start=0.0,
+                        end=0.1,
+                        probability=0.9,
+                    ),
+                    SimpleNamespace(
+                        word="mundo",
+                        start=0.1,
+                        end=0.2,
+                        probability=0.9,
+                    ),
+                ],
+                compression_ratio=1.0,
+                no_speech_prob=0.0,
+            )
+            info = SimpleNamespace(
+                language="pt",
+                language_probability=0.9,
+                duration=0.2,
+            )
+            return iter([segment]), info
+
+    plan = _synthetic_plan(tmp_path / "window")
+    audio = np.full(8 * 16000, 0.05, dtype=np.float32)
+    work = tmp_path / "window_cache_work"
+    model = _CountingModel()
+    factory = lambda *args, **kwargs: model  # noqa: E731
+
+    first = verify.run_read_only_verify(
+        plan,
+        [],
+        audio,
+        work,
+        model_factory=factory,
+    )
+    assert first.incremental_chunks_transcribed >= 1
+    first_calls = model.calls
+    window_cache_path = work / "verify_window_cache.json"
+    assert window_cache_path.is_file()
+    cache_payload = json.loads(window_cache_path.read_text(encoding="utf-8"))
+    windows = cache_payload["windows"]
+    assert windows
+    for entry in windows.values():
+        assert entry["model_name"] == "large-v3"
+        assert len(entry["audio_sha_prefix"]) == 16
+        assert entry["end_sample"] > entry["start_sample"]
+
+    second = verify.run_read_only_verify(
+        plan,
+        [],
+        audio,
+        work,
+        model_factory=factory,
+    )
+    assert second.incremental_chunks_reused >= 1
+    assert model.calls == first_calls
+
+    window_cache_path.write_text("{corrompido", encoding="utf-8")
+    third = verify.run_read_only_verify(
+        plan,
+        [],
+        audio,
+        work,
+        model_factory=factory,
+    )
+    assert third.incremental_chunks_transcribed >= 1
+    assert model.calls > first_calls
+    repaired = json.loads(window_cache_path.read_text(encoding="utf-8"))
+    assert repaired["windows"]
+
+
+def test_phase2_fluent_emphatic_and_parallel_lists_not_internal_restart() -> None:
+    emphatic = _word_clip(
+        51,
+        "o render ficou muito mais rápido, muito mais bonito",
+        0.0,
+        4.0,
+    ).model_copy(update={"flags": ["INTERNAL_RESTART"]})
+    assert planner_gates._internal_restart_residuals(
+        [emphatic], set()
+    ) == []
+
+    parallel_list = _word_clip(
+        52,
+        "primeiro revisamos roteiro segundo ajustamos audio",
+        4.5,
+        8.5,
+    ).model_copy(update={"flags": ["INTERNAL_RESTART"]})
+    assert planner_gates._internal_restart_residuals(
+        [parallel_list], set()
+    ) == []
+
+
+def test_phase2_trim_guard_moves_determiner_and_trailing_connector() -> None:
+    start_clip = _word_clip(
+        71,
+        "texto anterior Um modelo completo Um modelo melhor",
+        0.0,
+        3.0,
+    )
+    start_validated = planner_gates._validate_suggested_action(
+        {
+            "clip_id": 71,
+            "trim_start_at_word_index": 6,
+            "expected_start_word": "modelo",
+        },
+        {71: start_clip},
+    )
+    assert start_validated is not None
+    assert start_validated["trim_start_at_word_index"] == 5
+    assert start_validated["expected_start_word"] == "Um"
+
+    end_clip = _word_clip(
+        94,
+        "Uma frase completa termina em Um modelo",
+        3.5,
+        6.0,
+    )
+    end_validated = planner_gates._validate_suggested_action(
+        {
+            "clip_id": 94,
+            "trim_end_before_word_index": 6,
+            "expected_end_before_word": "modelo",
+        },
+        {94: end_clip},
+    )
+    assert end_validated is not None
+    assert end_validated["trim_end_before_word_index"] == 4
+    assert end_validated["expected_end_before_word"] == "em"
+
+    connector_clip = _word_clip(
+        95,
+        "o sistema precisa de ajuda agora",
+        6.5,
+        8.5,
+    )
+    connector_validated = planner_gates._validate_suggested_action(
+        {
+            "clip_id": 95,
+            "trim_end_before_word_index": 4,
+            "expected_end_before_word": "ajuda",
+        },
+        {95: connector_clip},
+    )
+    assert connector_validated is not None
+    assert connector_validated["trim_end_before_word_index"] == 3
+    assert connector_validated["expected_end_before_word"] == "de"
+
+
+def test_phase2_c105_complete_take_allows_dropping_later_fragment() -> None:
+    earlier = _word_clip(
+        105,
+        "A empresa não sabia do problema e o advogado respondeu "
+        "que o contrato foi assinado.",
+        0.0,
+        6.0,
+    )
+    later = _word_clip(
+        106,
+        "A empresa não sabia do problema",
+        6.2,
+        8.0,
+    )
+    warnings = planner_gates._destructive_drop_warnings(
+        [earlier, later],
+        {106},
+        {105},
+        set(),
+        source_clips=[earlier, later],
+    )
+    assert not any(
+        warning.clip_id == 106 and "Inversão de take" in warning.note
+        for warning in warnings
+    )
+
+
+def test_phase2_c101_c106_logical_junction_suppresses_aborted() -> None:
+    left = _word_clip(
+        101,
+        "a gente não entendeu porque...",
+        0.0,
+        2.0,
+    )
+    right = _word_clip(
+        106,
+        "que o sistema falhou inteiro",
+        2.2,
+        4.2,
+    )
+    residuals, _warnings = planner._clip_gate(
+        [left, right],
+        {101, 106},
+        set(),
+    )
+    assert not any(
+        item.kind == "aborted_clip"
+        and item.sentence_ids[0] == 101
+        for item in residuals
+    )
+
+    far_right = _word_clip(
+        106,
+        "que o sistema falhou inteiro",
+        3.0,
+        5.0,
+    )
+    far_residuals, _warnings = planner._clip_gate(
+        [left, far_right],
+        {101, 106},
+        set(),
+    )
+    assert any(
+        item.kind == "aborted_clip"
+        and item.sentence_ids[0] == 101
+        for item in far_residuals
+    )
+
+
+def test_phase2_c101_c102_never_keeps_dropped_clip() -> None:
+    dropped_keep = _word_clip(
+        102,
+        "mesma frase completa igual",
+        2.5,
+        4.5,
+    ).model_copy(update={"retake_group": 7})
+    target = _word_clip(
+        100,
+        "mesma frase completa igual",
+        0.0,
+        2.0,
+    ).model_copy(update={"retake_group": 7})
+    kept_alternative = _word_clip(
+        101,
+        "mesma frase completa igual",
+        5.0,
+        7.0,
+    ).model_copy(update={"retake_group": 7})
+    clips_by_id = {
+        100: target,
+        101: kept_alternative,
+        102: dropped_keep,
+    }
+    annotated = planner_gates._annotate_keep_last_take_action(
+        {"drop_clip_ids": [100]},
+        clips_by_id,
+        kept_ids={100, 101},
+    )
+    assert annotated is not None
+    assert annotated.get("keep_last_take_clip_id") == 101
+    assert annotated.get("keep_last_take_clip_id") != 102
+
+    sanitized = planner_gates._annotate_keep_last_take_action(
+        {
+            "drop_clip_ids": [100],
+            "keep_last_take": True,
+            "keep_last_take_clip_id": 102,
+        },
+        clips_by_id,
+        kept_ids={100, 101},
+    )
+    assert sanitized is not None
+    assert sanitized.get("keep_last_take_clip_id") == 101
+
+
+def test_phase2_c120_c121_fuzzy_retake_and_trim_chain_dedupe() -> None:
+    c120 = _word_clip(120, "para agir agora", 0.0, 1.5)
+    c121 = _word_clip(121, "Pra agir agora", 4.0, 5.5)
+    residuals, _warnings = planner._clip_gate(
+        [c120, c121],
+        {120, 121},
+        set(),
+    )
+    similar = next(
+        item
+        for item in residuals
+        if item.kind == "similar_sentence"
+        and item.sentence_ids == [120, 121]
+    )
+    assert similar.similarity >= 0.78
+
+    repeated = _word_clip(
+        130,
+        "vamos testar tudo de novo vamos testar tudo de novo agora",
+        6.0,
+        10.0,
+    ).model_copy(update={"flags": ["INTERNAL_RESTART"]})
+    other = _word_clip(131, "outra fala unica por aqui", 10.5, 12.0)
+    chain_residuals, _warnings = planner._clip_gate(
+        [repeated, other],
+        {130, 131},
+        set(),
+    )
+    trim_signatures = [
+        planner_gates._trim_action_signature(item.suggested_action)
+        for item in chain_residuals
+        if planner_gates._trim_action_signature(item.suggested_action)
+        is not None
+    ]
+    assert len(trim_signatures) == len(set(trim_signatures))
+
+
+def test_phase2_review_patch_template_only_active_kept_conflict_free(
+    tmp_path: Path,
+) -> None:
+    info = _fake_media(tmp_path, total_frames=600)
+    clips = [
+        _word_clip(1, "alfa beta gama delta", 0.0, 1.5),
+        _word_clip(2, "delta epsilon zeta", 1.7, 2.8),
+        _word_clip(3, "theta iota kappa lambda", 3.0, 4.5),
+    ]
+    base = planner.build_plan(
+        media=info,
+        clips=clips,
+        rms_db_10ms=np.full(1000, -20.0, dtype=np.float64),
+        pad_before_ms=30,
+        pad_after_ms=50,
+        min_silence_ms=100,
+        max_pause_ms=100,
+    )
+    plan = base.model_copy(
+        update={
+            "dropped_clip_ids": [2],
+            "residual_repetitions": [
+                models.ResidualRepetition(
+                    kind="internal_restart",
+                    sentence_ids=[1],
+                    snippet="alfa | alfa",
+                    similarity=1.0,
+                    suggested_action={
+                        "drop_clip_ids": [1],
+                        "keep_last_take_clip_id": 2,
+                    },
+                ),
+                models.ResidualRepetition(
+                    kind="aborted_clip",
+                    sentence_ids=[1],
+                    snippet="alfa",
+                    similarity=1.0,
+                    suggested_action={
+                        "clip_id": 1,
+                        "trim_end_before_word_index": 2,
+                        "expected_end_before_word": "gama",
+                    },
+                ),
+                models.ResidualRepetition(
+                    kind="aborted_clip",
+                    sentence_ids=[2],
+                    snippet="delta",
+                    similarity=1.0,
+                    suggested_action={"drop_clip_ids": [2]},
+                ),
+                models.ResidualRepetition(
+                    kind="internal_restart",
+                    sentence_ids=[3],
+                    snippet="theta | theta",
+                    similarity=1.0,
+                    suggested_action={
+                        "clip_id": 3,
+                        "trim_end_before_word_index": 3,
+                        "expected_end_before_word": "lambda",
+                    },
+                ),
+                models.ResidualRepetition(
+                    kind="aborted_clip",
+                    sentence_ids=[3],
+                    snippet="theta",
+                    similarity=1.0,
+                    suggested_action={
+                        "clip_id": 3,
+                        "trim_end_before_word_index": 2,
+                        "expected_end_before_word": "kappa",
+                    },
+                ),
+            ],
+            "verify_summary": models.VerifySummary(
+                dead_silences_count=0,
+                dead_silences=[],
+                heard_repetitions_count=2,
+                heard_repetitions=[
+                    {
+                        "kind": "ngram_repeat",
+                        "words": "iota iota",
+                        "snippet": "iota iota",
+                        "edit_sec": 3.4,
+                        "clip_ids": [3],
+                        "discard_range_suggestion": {
+                            "start_sec": 3.1,
+                            "end_sec": 3.4,
+                            "reason": "verify_heard_repetition",
+                        },
+                    },
+                    {
+                        "kind": "ngram_repeat",
+                        "words": "iota iota",
+                        "snippet": "iota iota",
+                        "edit_sec": 3.4,
+                        "clip_ids": [3],
+                        "discard_range_suggestion": {
+                            "start_sec": 3.1,
+                            "end_sec": 3.4,
+                            "reason": "verify_heard_repetition",
+                        },
+                    },
+                ],
+            ),
+        }
+    )
+    work = tmp_path / "work_patch_template"
+    work.mkdir()
+    stale_path = work / "review_patch_template.json"
+    stale_path.write_text(
+        json.dumps(
+            {
+                "add_discard_clip_ids": [17],
+                "add_trim_clips": [
+                    {"clip_id": 17, "trim_end_before_word_index": 1}
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    planner_reports.write_review_checklist(work, plan, clips)
+    template = json.loads(stale_path.read_text(encoding="utf-8"))
+    assert template["add_discard_clip_ids"] == [1]
+    assert 2 not in template["add_discard_clip_ids"]
+    assert all(
+        trim["clip_id"] in {1, 3}
+        for trim in template["add_trim_clips"]
+    )
+    assert all(
+        trim["clip_id"] != 1 for trim in template["add_trim_clips"]
+    )
+    trims_for_3 = [
+        trim for trim in template["add_trim_clips"]
+        if trim["clip_id"] == 3
+    ]
+    assert len(trims_for_3) == 1
+    assert template["discard_ranges"] == [
+        {
+            "start_sec": 3.1,
+            "end_sec": 3.4,
+            "reason": "verify_heard_repetition",
+        }
+    ]
+    dumped = json.dumps(template, ensure_ascii=False)
+    assert '"clip_id": 17' not in dumped
+    assert '"keep_last_take_clip_id": 2' not in dumped
+
+    clean_plan = plan.model_copy(
+        update={
+            "residual_repetitions": [],
+            "verify_summary": None,
+            "destructive_drop_warnings": [],
+            "broken_continuity_warnings": [],
+        }
+    )
+    planner_reports.write_review_checklist(work, clean_plan, clips)
+    assert not stale_path.exists()
+
+
+def test_phase2_review_patch_cli_dry_run_apply_and_rollback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    info = _fake_media(tmp_path, total_frames=300)
+    clips = [
+        _word_clip(1, "primeira fala unica", 0.0, 1.0),
+        _word_clip(2, "segunda fala unica aqui", 1.2, 2.4),
+        _word_clip(3, "terceira fala remover", 2.6, 3.8),
+    ]
+    work = tmp_path / "work_review_patch_cli"
+    _write_work_files(work, info, clips)
+    assert (
+        cli.main(
+            [
+                "plan",
+                str(work),
+                "--no-inspect-long-gaps",
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+    plan_path = work / "cut_plan.json"
+    before_apply = plan_path.read_bytes()
+    patch = {
+        "update_mode": "merge",
+        "drop_clip_ids": [3],
+        "trim_clips": [
+            {
+                "clip_id": 2,
+                "trim_end_before_word_index": 3,
+                "expected_end_before_word": "aqui",
+                "force": True,
+            }
+        ],
+        "confirm_verify_clip_ids": [1],
+        "confirm_keep_clip_ids": [1],
+    }
+    patch_path = tmp_path / "review_patch.json"
+    patch_path.write_text(
+        json.dumps(patch, ensure_ascii=False),
+        encoding="utf-16",
+    )
+    assert (
+        cli.main(
+            [
+                "plan",
+                str(work),
+                "--review-patch",
+                f"@{patch_path}",
+                "--dry-run",
+                "--no-inspect-long-gaps",
+            ]
+        )
+        == 0
+    )
+    dry_payload = json.loads(capsys.readouterr().out)
+    assert dry_payload["ok"] is True
+    assert dry_payload["dry_run"] is True
+    assert dry_payload["review_patch_diff"]["dry_run"] is True
+    assert plan_path.read_bytes() == before_apply
+
+    assert (
+        cli.main(
+            [
+                "plan",
+                str(work),
+                "--review-patch",
+                f"@{patch_path}",
+                "--no-inspect-long-gaps",
+            ]
+        )
+        == 0
+    )
+    applied = json.loads(capsys.readouterr().out)
+    assert applied["ok"] is True
+    saved = json.loads(plan_path.read_text(encoding="utf-8"))
+    assert 3 in saved["dropped_clip_ids"]
+    assert any(
+        trim["clip_id"] == 2
+        and trim["trim_end_before_word_index"] == 3
+        for trim in saved["applied_trims"]
+    )
+    assert 1 in saved["confirm_verify_clip_ids"]
+    assert 1 in saved["confirmed_keep_clip_ids"]
+
+    applied_bytes = plan_path.read_bytes()
+    invalid_patch = tmp_path / "invalid_patch.json"
+    invalid_patch.write_text(
+        json.dumps({"drop_clip_ids": [9999]}),
+        encoding="utf-8",
+    )
+    assert (
+        cli.main(
+            [
+                "plan",
+                str(work),
+                "--review-patch",
+                f"@{invalid_patch}",
+                "--no-inspect-long-gaps",
+            ]
+        )
+        == 1
+    )
+    invalid_payload = json.loads(capsys.readouterr().out)
+    assert invalid_payload["ok"] is False
+    assert invalid_payload["error_code"] == "invalid_clip_id:9999"
+    assert "invalid_clip_id:9999" in invalid_payload["error"]
+    assert plan_path.read_bytes() == applied_bytes
+
+    def breaking_plan(*_args: object, **_kwargs: object) -> dict[str, object]:
+        plan_path.write_text('{"broken": true}', encoding="utf-8")
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(cli, "_plan_impl", breaking_plan)
+    assert (
+        cli.main(
+            [
+                "plan",
+                str(work),
+                "--review-patch",
+                f"@{patch_path}",
+                "--no-inspect-long-gaps",
+            ]
+        )
+        == 1
+    )
+    rollback_payload = json.loads(capsys.readouterr().out)
+    assert rollback_payload["ok"] is False
+    assert plan_path.read_bytes() == applied_bytes

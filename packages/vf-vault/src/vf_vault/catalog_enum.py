@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import os
 import re
 import unicodedata
 import warnings
@@ -9,9 +11,10 @@ from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 import numpy as np
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 from vf_core.contracts import VaultEnumCatalog
 
 from vf_vault.db import (
@@ -32,6 +35,8 @@ MAX_SFX_IDS = 20
 MAX_MUSIC_IDS = 10
 DEFAULT_COOLDOWN_WINDOW = min_cooldown_uses
 ORPHAN_ASSET_WARNING = "vault_orphan_asset_skipped"
+CATALOG_CACHE_FILENAME = "_catalog_enum_cache.json"
+_CATALOG_SCHEMA_VERSION = 1
 _LEADING_ID_RE = re.compile(r"^\s*(\d+)")
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
 
@@ -131,12 +136,95 @@ def _iso_utc(now: datetime | None) -> str:
     return moment.astimezone(UTC).isoformat()
 
 
+def _catalog_cache_path(db_path: Path) -> Path:
+    return db_path.parent / CATALOG_CACHE_FILENAME
+
+
+def _stat_entry(path: Path) -> tuple[int, int]:
+    try:
+        stat = path.stat()
+    except OSError:
+        return (0, 0)
+    return (int(stat.st_mtime_ns), int(stat.st_size))
+
+
+def _catalog_cache_key(db_path: Path) -> dict[str, int]:
+    db_mtime_ns, db_size = _stat_entry(db_path)
+    wal_mtime_ns, wal_size = _stat_entry(Path(f"{db_path}-wal"))
+    return {
+        "db_mtime_ns": db_mtime_ns,
+        "db_size": db_size,
+        "wal_mtime_ns": wal_mtime_ns,
+        "wal_size": wal_size,
+        "schema_version": _CATALOG_SCHEMA_VERSION,
+    }
+
+
+def _read_cached_catalog(
+    cache_path: Path,
+    cache_key: Mapping[str, int],
+) -> VaultEnumCatalog | None:
+    if not cache_path.is_file():
+        return None
+    try:
+        raw = json.loads(cache_path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError) as exc:
+        warnings.warn(
+            f"vault_catalog_cache_read_failed:{type(exc).__name__}",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+        return None
+    if not isinstance(raw, dict) or raw.get("stat_key") != dict(cache_key):
+        return None
+    catalog_raw = raw.get("catalog")
+    if not isinstance(catalog_raw, dict):
+        return None
+    try:
+        return VaultEnumCatalog.model_validate(catalog_raw)
+    except ValidationError:
+        return None
+
+
+def _write_cached_catalog(
+    cache_path: Path,
+    cache_key: Mapping[str, int],
+    catalog: VaultEnumCatalog,
+) -> None:
+    payload = {
+        "stat_key": dict(cache_key),
+        "catalog": catalog.model_dump(mode="json"),
+    }
+    temporary = cache_path.with_name(f".{cache_path.name}.{uuid4().hex}.tmp")
+    try:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        temporary.write_text(
+            json.dumps(payload, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        os.replace(temporary, cache_path)
+    except OSError as exc:
+        warnings.warn(
+            f"vault_catalog_cache_write_failed:{type(exc).__name__}",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
 def build_vault_enum_catalog(
     repo: AssetRepository,
     *,
     now: datetime | None = None,
 ) -> VaultEnumCatalog:
     """Build the closed enum catalog from approved assets and labels."""
+    db_path = Path(repo.db_path)
+    cache_path = _catalog_cache_path(db_path)
+    if now is None:
+        cached = _read_cached_catalog(cache_path, _catalog_cache_key(db_path))
+        if cached is not None:
+            return cached
     tags_by_type: dict[str, list[str]] = {}
     approved_by_type: dict[str, list[AssetRecord]] = {}
     for media_type in MEDIA_TYPES:
@@ -172,7 +260,7 @@ def build_vault_enum_catalog(
             entries.append(f"{asset.id}:{title}")
         return entries
 
-    return VaultEnumCatalog(
+    catalog = VaultEnumCatalog(
         tags_by_type=tags_by_type,
         labels=label_slugs,
         audio_ids={
@@ -181,6 +269,13 @@ def build_vault_enum_catalog(
         },
         updated_at_utc=_iso_utc(now),
     )
+    if now is None:
+        _write_cached_catalog(
+            cache_path,
+            _catalog_cache_key(db_path),
+            catalog,
+        )
+    return catalog
 
 
 def _coerce_catalog(
@@ -529,6 +624,7 @@ def _sha256_text(text: str) -> str:
 
 
 __all__ = [
+    "CATALOG_CACHE_FILENAME",
     "DEFAULT_COOLDOWN_WINDOW",
     "MEDIA_TYPES",
     "ORPHAN_ASSET_WARNING",

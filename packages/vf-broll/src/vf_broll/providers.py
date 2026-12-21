@@ -11,7 +11,7 @@ import shutil
 import threading
 import time
 import unicodedata
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import quote
@@ -32,6 +32,7 @@ from vf_core.workspace import SearchCache, resolve_shared_cache_dir
 from . import vault_adapter
 from .models import BrollCandidate
 from .slot_selector import _GENERIC_BANNED_FOLDED, _scene_for_folded
+from .source_slicer import slice_broll_source
 
 USER_AGENT = "VFStudio/2.0 (https://github.com/ticosanjr/vf-studio; contact@bernardes.ai) httpx"
 _DEFAULT_MAX_VIDEO_BYTES = 40 * 1024 * 1024
@@ -1150,6 +1151,63 @@ def _local_candidates(
     return candidates
 
 
+def _source_broll_candidates(
+    query: str,
+    kind: SearchKind,
+    orientation: Orientation,
+    limit: int,
+    source_broll_paths: Sequence[Path | str] | None,
+    output: Path,
+    *,
+    min_long_side: int,
+    excluded_ids: set[str],
+    warnings_out: list[str] | None = None,
+) -> list[BrollCandidate]:
+    """Slice ``b_roll_source`` inputs into prioritized local candidates."""
+    if kind == "image" or not source_broll_paths:
+        return []
+    slice_root = output / "broll_source_slices"
+    candidates: list[BrollCandidate] = []
+    for raw in source_broll_paths:
+        if len(candidates) >= limit:
+            break
+        path = Path(raw).expanduser()
+        if not path.is_file():
+            warning = f"broll_source_missing:{path.name or raw}"
+            if warnings_out is not None and warning not in warnings_out:
+                warnings_out.append(warning)
+            continue
+        try:
+            sliced = slice_broll_source(path, slice_root, query=query)
+        except (CoreMediaError, OSError, ValueError) as exc:
+            warning = (
+                f"broll_source_slice_failed:{path.name}:{type(exc).__name__}"
+            )
+            if warnings_out is not None and warning not in warnings_out:
+                warnings_out.append(warning)
+            continue
+        for candidate in sliced:
+            if len(candidates) >= limit:
+                break
+            if candidate.candidate_id in excluded_ids:
+                continue
+            if max(candidate.width, candidate.height) < max(
+                min_long_side,
+                MIN_VIDEO_LONG_SIDE,
+            ):
+                continue
+            if not _orientation_matches(
+                candidate.width,
+                candidate.height,
+                orientation,
+            ):
+                continue
+            if candidate.duration_sec > MAX_VIDEO_DURATION_SEC:
+                continue
+            candidates.append(candidate.model_copy(update={"query": query}))
+    return candidates
+
+
 def _validate_image_file(
     path: Path,
     min_long_side: int,
@@ -1857,6 +1915,229 @@ def _vault_search_candidates(
     return combined[: max(0, int(limit))]
 
 
+def _canonical_vault_value(value: Any) -> Any:
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    if isinstance(value, (list, tuple, set)):
+        normalized = [_canonical_vault_value(item) for item in value]
+        normalized.sort(
+            key=lambda item: json.dumps(
+                item,
+                sort_keys=True,
+                ensure_ascii=False,
+                default=str,
+            )
+        )
+        return normalized
+    return str(value)
+
+
+def _vault_query_key(
+    media_type: str,
+    query: str,
+    kwargs: Mapping[str, Any],
+) -> str:
+    return json.dumps(
+        {
+            "media_type": str(media_type),
+            "query": str(query),
+            "kwargs": {
+                str(key): _canonical_vault_value(value)
+                for key, value in kwargs.items()
+            },
+        },
+        sort_keys=True,
+        ensure_ascii=False,
+        separators=(",", ":"),
+        default=str,
+    )
+
+
+def _vault_id_values(value: Any) -> list[int | str]:
+    if value is None:
+        return []
+    if isinstance(value, (str, int)) and not isinstance(value, bool):
+        return [value]
+    if isinstance(value, Sequence):
+        return [
+            item
+            for item in value
+            if isinstance(item, (str, int)) and not isinstance(item, bool)
+        ]
+    return []
+
+
+def _vault_batch_request(
+    media_type: str,
+    query: str,
+    kwargs: Mapping[str, Any],
+) -> dict[str, Any]:
+    request: dict[str, Any] = {
+        "media_type": str(media_type),
+        "query": str(query),
+        "required_tags": [
+            str(tag) for tag in (kwargs.get("required_tags") or ())
+        ],
+        "prefer_tags": [
+            str(tag) for tag in (kwargs.get("prefer_tags") or ())
+        ],
+        "asset_ids": _vault_id_values(kwargs.get("asset_ids")),
+        "orientation": str(kwargs.get("orientation") or "any"),
+        "min_score": float(kwargs.get("min_score", 0.0)),
+        "limit": int(kwargs.get("limit", 10)),
+        "exclude_ids": _vault_id_values(kwargs.get("exclude_ids")),
+        "cooldown_window": int(
+            kwargs.get("cooldown_window", vault_adapter.DEFAULT_COOLDOWN_WINDOW)
+        ),
+        "strict_enum": bool(kwargs.get("strict_enum", True)),
+    }
+    recent = kwargs.get("recent_used_ids")
+    if recent is not None:
+        request["recent_used_ids"] = _vault_id_values(recent)
+    return request
+
+
+class _PrefetchedVaultAdapter:
+    """Serve batch-prefetched vault payloads and delegate everything else."""
+
+    def __init__(
+        self,
+        base: Any,
+        payloads: dict[str, dict[str, Any]],
+    ) -> None:
+        self._base = base
+        self._payloads = payloads
+
+    def query(
+        self,
+        media_type: str,
+        query: str = "",
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        key = _vault_query_key(media_type, query, kwargs)
+        cached = self._payloads.get(key)
+        if cached is None:
+            return self._base.query(media_type, query, **kwargs)
+        if not cached.get("ok", False):
+            raise vault_adapter.VaultAdapterError(
+                str(cached.get("error_code") or "vault_query_failed"),
+                str(cached.get("error") or cached.get("message") or ""),
+            )
+        return cached
+
+    def query_batch(
+        self,
+        queries: Sequence[Mapping[str, Any]],
+    ) -> list[dict[str, Any]]:
+        return self._base.query_batch(queries)
+
+    def catalog_payload(self, *, force_refresh: bool = False) -> dict[str, Any]:
+        return self._base.catalog_payload(force_refresh=force_refresh)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._base, name)
+
+
+def _prefetch_broll_vault_adapter(
+    unique: Mapping[tuple[str, str, str, int], dict[str, Any]],
+    *,
+    shared_adapter: Any,
+    source_mode: str,
+    min_score: float,
+    required_tags: Sequence[str],
+    prefer_tags: Sequence[str],
+    asset_ids: Sequence[int | str] | int | str | None,
+    vault_required_tags: Sequence[str],
+    vault_prefer_tags: Sequence[str],
+    vault_asset_ids: Sequence[int | str] | int | str | None,
+    exclude_candidate_ids: Sequence[str] | None,
+    recent_used_ids: Sequence[int | str] | int | str | None,
+    cooldown_window: int,
+) -> Any:
+    if source_mode not in {"vault_first", "vault_only"} or len(unique) < 2:
+        return shared_adapter
+    combined_required = (*required_tags, *vault_required_tags)
+    combined_prefer = (*prefer_tags, *vault_prefer_tags)
+    effective_asset_ids = (
+        asset_ids if asset_ids is not None else vault_asset_ids
+    )
+    requested_ids = _explicit_vault_asset_ids(asset_ids, vault_asset_ids)
+    exclude_int_ids: list[int] = []
+    for raw in exclude_candidate_ids or ():
+        text = str(raw)
+        if text.startswith("vault-"):
+            text = text[len("vault-") :]
+        if text.isdigit():
+            exclude_int_ids.append(int(text))
+    requests_by_key: dict[str, dict[str, Any]] = {}
+    for item in unique.values():
+        raw_query = str(item["query"]).strip()
+        if not raw_query and not requested_ids:
+            continue
+        kind = str(item["kind"])
+        orientation = str(item["orientation"])
+        if (
+            kind not in {"any", "video", "image"}
+            or orientation not in {"landscape", "portrait", "any"}
+        ):
+            continue
+        query = raw_query or "broll"
+        query, _expanded = _sanitize_visual_query(
+            query,
+            context_text=str(item.get("context_text") or ""),
+        )
+        media_types = ["video", "image"] if kind == "any" else [kind]
+        limit = int(item["limit"])
+        for media_type in media_types:
+            if requested_ids:
+                kwargs: dict[str, Any] = {
+                    "required_tags": (),
+                    "prefer_tags": (),
+                    "asset_ids": requested_ids,
+                    "orientation": "any",
+                    "min_score": 0.0,
+                    "limit": max(max(1, limit), len(requested_ids)),
+                    "exclude_ids": [],
+                    "recent_used_ids": recent_used_ids,
+                    "cooldown_window": int(cooldown_window),
+                    "strict_enum": True,
+                }
+            else:
+                kwargs = {
+                    "required_tags": combined_required,
+                    "prefer_tags": combined_prefer,
+                    "asset_ids": effective_asset_ids,
+                    "orientation": orientation,
+                    "min_score": float(min_score),
+                    "limit": limit,
+                    "exclude_ids": exclude_int_ids,
+                    "recent_used_ids": recent_used_ids,
+                    "cooldown_window": int(cooldown_window),
+                    "strict_enum": True,
+                }
+            key = _vault_query_key(media_type, query, kwargs)
+            if key in requests_by_key:
+                continue
+            requests_by_key[key] = _vault_batch_request(
+                media_type,
+                query,
+                kwargs,
+            )
+    if not requests_by_key:
+        return shared_adapter
+    ordered_keys = list(requests_by_key)
+    responses = shared_adapter.query_batch(
+        [requests_by_key[key] for key in ordered_keys]
+    )
+    payloads = {
+        key: response
+        for key, response in zip(ordered_keys, responses, strict=False)
+    }
+    if not payloads:
+        return shared_adapter
+    return _PrefetchedVaultAdapter(shared_adapter, payloads)
+
+
 def _persist_catalog(
     output_dir: Path,
     candidates: Sequence[BrollCandidate],
@@ -2176,6 +2457,7 @@ def search_broll(
     orientation: Orientation = "landscape",
     limit: int = 5,
     local_media_dir: Path | str | None = None,
+    source_broll_paths: Sequence[Path | str] | None = None,
     providers: Sequence[str] | None = None,
     transport: httpx.BaseTransport | None = None,
     min_long_side: int = MIN_LONG_SIDE,
@@ -2266,6 +2548,34 @@ def search_broll(
             vault_runner=vault_runner,
             vault_adapter_instance=vault_adapter_instance,
         )
+    if source_broll_paths and kind != "image" and source_mode != "online_only":
+        source_candidates = _source_broll_candidates(
+            query,
+            kind,
+            orientation,
+            limit,
+            source_broll_paths,
+            output,
+            min_long_side=min_long_side,
+            excluded_ids=excluded_ids,
+            warnings_out=warnings,
+        )
+        for candidate in source_candidates:
+            if len(results) >= limit:
+                break
+            if candidate.candidate_id in excluded_ids:
+                continue
+            claim_key = (
+                f"{candidate.candidate_id}|"
+                f"{candidate.download_url or candidate.local_path}"
+            )
+            if not _claim_used(_used_ids, _used_lock, claim_key):
+                continue
+            results.append(candidate)
+        if len(results) >= limit:
+            if persist_catalog:
+                _persist_catalog(output, results[:limit], excluded_queries)
+            return results[:limit], warnings
     if source_mode in {"vault_first", "vault_only"}:
         vault_unavailable_code = ""
         try:
@@ -2297,9 +2607,26 @@ def search_broll(
         )
         vault_sufficient = bool(vault_candidates) and best_score >= float(min_score)
         if vault_sufficient:
-            results = vault_candidates[:limit]
+            seen_result_ids = {item.candidate_id for item in results}
+            for candidate in vault_candidates:
+                if len(results) >= limit:
+                    break
+                if candidate.candidate_id in seen_result_ids:
+                    continue
+                claim_key = (
+                    f"{candidate.candidate_id}|"
+                    f"{candidate.download_url or candidate.local_path}"
+                )
+                if not _claim_used(_used_ids, _used_lock, claim_key):
+                    continue
+                results.append(candidate)
+                seen_result_ids.add(candidate.candidate_id)
         if source_mode == "vault_only" or not bool(allow_external_fallback):
-            if source_mode == "vault_only" and not vault_candidates:
+            if (
+                source_mode == "vault_only"
+                and not vault_candidates
+                and not results
+            ):
                 if "vault_empty_no_fallback" not in warnings:
                     warnings.append("vault_empty_no_fallback")
             if not vault_sufficient or len(results) < limit:
@@ -2362,19 +2689,25 @@ def search_broll(
         else None
     )
     cache_namespace = "broll"
-    cache_key = "|".join(
-        [
-            kind,
-            orientation,
-            ",".join(providers or []),
-            f"ai={allow_ai_generated}",
-            f"min={min_long_side}",
-            f"limit={limit}",
-            f"excl={','.join(sorted(excluded_ids))}",
-            f"mode={legacy_source_mode}",
-            query,
-        ]
-    )
+    cache_key_parts = [
+        kind,
+        orientation,
+        ",".join(providers or []),
+        f"ai={allow_ai_generated}",
+        f"min={min_long_side}",
+        f"limit={limit}",
+        f"excl={','.join(sorted(excluded_ids))}",
+        f"mode={legacy_source_mode}",
+        query,
+    ]
+    if source_broll_paths:
+        cache_key_parts.append(
+            "src="
+            + ",".join(
+                sorted(str(Path(raw).expanduser()) for raw in source_broll_paths)
+            )
+        )
+    cache_key = "|".join(cache_key_parts)
     if cache is not None:
         cached_items = cache.get(cache_namespace, cache_key)
         if cached_items is not None:
@@ -2794,6 +3127,7 @@ def search_broll_batch(
     orientation: Orientation = "landscape",
     limit: int = 2,
     local_media_dir: Path | str | None = None,
+    source_broll_paths: Sequence[Path | str] | None = None,
     providers: Sequence[str] | None = None,
     transport: httpx.BaseTransport | None = None,
     allow_ai_generated: bool = False,
@@ -2871,6 +3205,21 @@ def search_broll_batch(
         data_dir=vault_data_dir,
         runner=vault_runner,
     )
+    effective_vault_adapter = _prefetch_broll_vault_adapter(
+        unique,
+        shared_adapter=shared_vault_adapter,
+        source_mode=str(source_mode),
+        min_score=float(min_score),
+        required_tags=required_tags,
+        prefer_tags=prefer_tags,
+        asset_ids=asset_ids,
+        vault_required_tags=vault_required_tags,
+        vault_prefer_tags=vault_prefer_tags,
+        vault_asset_ids=vault_asset_ids,
+        exclude_candidate_ids=exclude_candidate_ids,
+        recent_used_ids=recent_used_ids,
+        cooldown_window=cooldown_window,
+    )
 
     def run_one(item: dict[str, Any]) -> tuple[list[BrollCandidate], list[str]]:
         if not item["query"].strip():
@@ -2883,6 +3232,7 @@ def search_broll_batch(
                 orientation=item["orientation"],
                 limit=item["limit"],
                 local_media_dir=local_media_dir,
+                source_broll_paths=source_broll_paths,
                 providers=providers,
                 allow_ai_generated=allow_ai_generated,
                 use_cache=use_cache,
@@ -2901,7 +3251,7 @@ def search_broll_batch(
                 cooldown_window=cooldown_window,
                 vault_data_dir=vault_data_dir,
                 vault_runner=vault_runner,
-                vault_adapter_instance=shared_vault_adapter,
+                vault_adapter_instance=effective_vault_adapter,
                 use_vault_broll=use_vault_broll,
                 vault_required_tags=vault_required_tags,
                 vault_prefer_tags=vault_prefer_tags,

@@ -17,8 +17,18 @@ from test_planner_and_repair import (
     _transcript,
     _valid_plan_payload,
 )
+from vf_core.contracts import (
+    EditedSentence,
+    EditedTranscript,
+)
 from vf_core.edit_plan import EditPlan
-from vf_planner import LlmClient, PlannerError, generate_edit_plan
+from vf_core.scene_map import SceneMap, SceneSegment
+from vf_planner import (
+    LlmClient,
+    PlannerError,
+    build_planner_brief,
+    generate_edit_plan,
+)
 
 
 def _chat_response(content: str) -> httpx.Response:
@@ -248,6 +258,296 @@ def test_llm_api_e2e_http_error_is_structured_and_redacts_api_key(
     assert secret not in debug_text
     assert "[REDACTED]" in debug_text
     assert not (out / "edit_plan.json").exists()
+
+
+def _long_transcript() -> EditedTranscript:
+    texts = [
+        "Início do vídeo longo com abertura clara.",
+        "Meio do vídeo longo com explicação detalhada.",
+        "Fim do vídeo longo com conclusão objetiva.",
+    ]
+    return EditedTranscript(
+        source_video="/tmp/long_video.mp4",
+        fps_num=30,
+        fps_den=1,
+        width=1920,
+        height=1080,
+        edited_duration_sec=900.0,
+        sentences=[
+            EditedSentence(
+                id=index,
+                edited_start_sec=float(index * 300),
+                edited_end_sec=float((index + 1) * 300),
+                source_start_sec=float(index * 300),
+                source_end_sec=float((index + 1) * 300),
+                text=texts[index],
+            )
+            for index in range(3)
+        ],
+    )
+
+
+def _window_plan_payload(
+    *,
+    start: float,
+    end: float,
+    index: int,
+    template: str = "tweet_card",
+) -> dict[str, Any]:
+    return {
+        "schema_version": 1,
+        "recipe_slug": "teste_completo",
+        "aspect_preset": "landscape_16_9",
+        "edited_duration_sec": 900.0,
+        "brolls": [
+            {
+                "slot_id": f"b{index}",
+                "start_sec": start + 2.0,
+                "end_sec": start + 7.0,
+                "source": "vault_id",
+                "vault_asset_id": 1011,
+                "required_tags": ["tema:tech"],
+                "query": "tecnologia",
+                "motion": "zoom_in",
+                "reason": "ilustrar janela",
+            }
+        ],
+        "mographs": [
+            {
+                "slot_id": f"m{index}",
+                "start_sec": start + 30.0,
+                "end_sec": start + 34.0,
+                "template": template,
+                "params": {"text": "Card curto"},
+                "reason": "destacar janela",
+            }
+        ],
+        "camera_fx": [
+            {
+                "slot_id": f"fx{index}",
+                "start_sec": start + 20.0,
+                "end_sec": start + 23.0,
+                "effect": "zoom_in",
+                "reason": "ênfase",
+            }
+        ],
+        "sfx": [
+            {
+                "slot_id": f"s{index}",
+                "at_sec": start + 30.2,
+                "vault_asset_id": index + 1,
+                "required_tags": ["sfx:whoosh"],
+                "linked_slot_id": f"m{index}",
+                "reason": "entrada do card",
+            }
+        ],
+        "music": [
+            {
+                "slot_id": f"a{index}",
+                "start_sec": start,
+                "end_sec": end,
+                "vault_asset_id": 1,
+                "required_tags": ["music:ambient"],
+                "base_gain_db": -18.0,
+                "duck_gain_db": -28.0,
+                "loop": True,
+            }
+        ],
+        "captions": {
+            "enabled": True,
+            "mode": "smart",
+            "safe_area_enforced": True,
+        },
+    }
+
+
+def test_context_builder_compacts_transcript_and_screen_windows(
+    tmp_path: Path,
+) -> None:
+    scene_map = SceneMap(
+        source_video="/tmp/video.mp4",
+        segments=[
+            SceneSegment(
+                start_sec=12.0,
+                end_sec=24.0,
+                is_screen_recording=True,
+            ),
+            SceneSegment(
+                start_sec=24.0,
+                end_sec=60.0,
+                is_screen_recording=False,
+            ),
+        ],
+    )
+    scene_map_path = tmp_path / "scene_map.json"
+    scene_map_path.write_text(
+        scene_map.model_dump_json(indent=2),
+        encoding="utf-8",
+    )
+    catalog_payload = _catalog().model_dump(mode="json")
+    catalog_payload["tags_by_type"]["video"] = [
+        f"tag:{index:02d}" for index in range(40)
+    ] + ["tema:tech", "tema:tech"]
+    job = _job_state().model_copy(
+        update={"scene_map_path": str(scene_map_path)}
+    )
+    brief = build_planner_brief(
+        _transcript(),
+        _recipe(),
+        job_state=job,
+        vault_enum=catalog_payload,
+        worker_runner=_FakeVaultRunner(),
+        win_start=0.0,
+        win_end=30.0,
+        recent_assets=[{"asset_id": 1011, "kind": "broll"}],
+    )
+    assert len(brief.windows) == 1
+    window = brief.windows[0]
+    assert window.start_sec == 0.0
+    assert window.end_sec == 30.0
+    assert "[00:00-00:12]" in window.text
+    assert "palavra" not in window.text
+    assert window.screen_recording_windows == [[12.0, 24.0]]
+    assert window.forbidden_broll_windows == [[12.0, 24.0]]
+    assert brief.screen_recording_windows == [[12.0, 24.0]]
+    assert brief.recent_assets == [{"asset_id": 1011, "kind": "broll"}]
+    compact = brief.compact_dict()
+    assert compact["screen_recording_windows"] == [[12.0, 24.0]]
+    assert compact["windows"][0]["forbidden_broll_windows"] == [[12.0, 24.0]]
+    tags = brief.allowed_tags_by_type["video"]
+    assert len(tags) <= 24
+    assert tags == sorted(tags)
+    assert len(tags) == len(set(tags))
+
+
+def test_llm_api_e2e_900s_is_planned_in_three_windows_and_merged(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        "vf_planner.llm_client.load_workspace_env",
+        lambda: [],
+    )
+    user_prompts: list[str] = []
+    window_ranges: list[tuple[float, float]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content.decode("utf-8"))
+        user_prompt = payload["messages"][1]["content"]
+        user_prompts.append(user_prompt)
+        brief_payload = json.loads(user_prompt)
+        window = brief_payload["windows"][0]
+        start = float(window["start_sec"])
+        end = float(window["end_sec"])
+        window_ranges.append((start, end))
+        index = int(round(start / 300.0))
+        return _chat_response(
+            json.dumps(
+                _window_plan_payload(
+                    start=start,
+                    end=end,
+                    index=index,
+                ),
+                ensure_ascii=False,
+            )
+        )
+
+    out = tmp_path / "long_plan"
+    plan = generate_edit_plan(
+        _long_transcript(),
+        _recipe(),
+        job_state=_job_state(),
+        vault_enum=_catalog(),
+        worker_runner=_FakeVaultRunner(),
+        llm_client=_offline_client(handler),
+        output_dir=out,
+    )
+    assert isinstance(plan, EditPlan)
+    assert window_ranges == [
+        (0.0, 300.0),
+        (300.0, 600.0),
+        (600.0, 900.0),
+    ]
+    assert len(user_prompts) == 3
+    assert all(len(prompt) < 12000 for prompt in user_prompts)
+    assert "screen_recording_windows" in user_prompts[0]
+    second_brief = json.loads(user_prompts[1])
+    assert second_brief["recent_assets"]
+    assert any(
+        item.get("asset_id") == 1011
+        for item in second_brief["recent_assets"]
+    )
+    assert plan.edited_duration_sec == 900.0
+    assert [broll.start_sec for broll in plan.brolls] == [2.0, 302.0, 602.0]
+    assert len(plan.mographs) == 3
+    assert len(plan.music) == 1
+    assert plan.music[0].start_sec == 0.0
+    assert plan.music[0].end_sec == 900.0
+    all_ids = [
+        item.slot_id
+        for section in (
+            plan.brolls,
+            plan.mographs,
+            plan.camera_fx,
+            plan.sfx,
+            plan.music,
+        )
+        for item in section
+    ]
+    assert len(all_ids) == len(set(all_ids))
+    assert all(slot_id.startswith("slot_") for slot_id in all_ids)
+    assert (out / "edit_plan.json").is_file()
+
+
+def test_llm_api_e2e_long_video_repairs_only_failing_window(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        "vf_planner.llm_client.load_workspace_env",
+        lambda: [],
+    )
+    call_windows: list[float] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content.decode("utf-8"))
+        brief_payload = json.loads(payload["messages"][1]["content"])
+        window = brief_payload["windows"][0]
+        start = float(window["start_sec"])
+        end = float(window["end_sec"])
+        call_windows.append(start)
+        index = int(round(start / 300.0))
+        template = (
+            "explosao_3d"
+            if start == 300.0 and call_windows.count(300.0) == 1
+            else "tweet_card"
+        )
+        return _chat_response(
+            json.dumps(
+                _window_plan_payload(
+                    start=start,
+                    end=end,
+                    index=index,
+                    template=template,
+                ),
+                ensure_ascii=False,
+            )
+        )
+
+    out = tmp_path / "long_repair"
+    plan = generate_edit_plan(
+        _long_transcript(),
+        _recipe(),
+        job_state=_job_state(),
+        vault_enum=_catalog(),
+        worker_runner=_FakeVaultRunner(),
+        llm_client=_offline_client(handler),
+        output_dir=out,
+    )
+    assert isinstance(plan, EditPlan)
+    assert call_windows == [0.0, 300.0, 300.0, 600.0]
+    assert [broll.start_sec for broll in plan.brolls] == [2.0, 302.0, 602.0]
+    assert all(mograph.template == "tweet_card" for mograph in plan.mographs)
 
 
 def test_llm_api_e2e_malformed_http_json_is_structured_and_redacts_key(

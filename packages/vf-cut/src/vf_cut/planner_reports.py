@@ -901,15 +901,8 @@ def _md_cell(value: object) -> str:
     return text.replace("|", "\\|")
 
 
-def _patch_template_from_entries(
-    work_dir: Path,
-    entries: Sequence[Mapping[str, object]],
-) -> dict[str, object]:
-    add_discard: list[int] = []
-    add_trims: list[dict[str, object]] = []
-    discard_ranges: list[dict[str, object]] = []
-    review_items: list[dict[str, object]] = []
-    trim_keys = {
+def _trim_keys() -> set[str]:
+    return {
         "clip_id",
         "trim_start_at_word_index",
         "trim_end_before_word_index",
@@ -919,25 +912,197 @@ def _patch_template_from_entries(
         "force",
     }
 
-    def _add_unique(
-        bucket: list[dict[str, object]],
-        item: dict[str, object],
-    ) -> None:
-        if item not in bucket:
-            bucket.append(item)
+
+def _merge_trim_actions(
+    actions: Sequence[dict[str, object]],
+    clips_by_id: Mapping[int, AtomicClip],
+) -> dict[str, object] | None:
+    if not actions:
+        return None
+    clip_id = actions[0].get("clip_id")
+    if not isinstance(clip_id, int) or isinstance(clip_id, bool):
+        return None
+    clip = clips_by_id.get(clip_id)
+    starts: list[tuple[int, dict[str, object]]] = []
+    ends: list[tuple[int, dict[str, object]]] = []
+    excises: list[dict[str, object]] = []
+    for action in actions:
+        raw_start = action.get("trim_start_at_word_index")
+        if isinstance(raw_start, int) and not isinstance(raw_start, bool):
+            starts.append((raw_start, action))
+        raw_end = action.get("trim_end_before_word_index")
+        if isinstance(raw_end, int) and not isinstance(raw_end, bool):
+            ends.append((raw_end, action))
+        raw_ranges = action.get("excise_ranges")
+        if isinstance(raw_ranges, list):
+            for item in raw_ranges:
+                if isinstance(item, dict):
+                    excises.append(dict(item))
+    merged: dict[str, object] = {"clip_id": clip_id}
+    word_count = len(clip.words) if clip is not None else None
+    if starts:
+        start_index, start_action = max(starts, key=lambda item: item[0])
+        if word_count is None or 0 < start_index < word_count:
+            merged["trim_start_at_word_index"] = start_index
+            expected = start_action.get("expected_start_word")
+            if not expected and clip is not None and 0 <= start_index < len(clip.words):
+                expected = clip.words[start_index].text
+            if expected:
+                merged["expected_start_word"] = expected
+    if ends:
+        end_index, end_action = min(ends, key=lambda item: item[0])
+        if word_count is None or 0 < end_index < word_count:
+            merged["trim_end_before_word_index"] = end_index
+            expected = end_action.get("expected_end_before_word")
+            if not expected and clip is not None and 0 <= end_index < len(clip.words):
+                expected = clip.words[end_index].text
+            if expected:
+                merged["expected_end_before_word"] = expected
+    if (
+        "trim_start_at_word_index" in merged
+        and "trim_end_before_word_index" in merged
+        and int(merged["trim_end_before_word_index"]) <= int(merged["trim_start_at_word_index"])
+    ):
+        merged.pop("trim_start_at_word_index", None)
+        merged.pop("expected_start_word", None)
+        merged.pop("trim_end_before_word_index", None)
+        merged.pop("expected_end_before_word", None)
+    cleaned_excises: list[dict[str, object]] = []
+    for raw in sorted(
+        excises,
+        key=lambda item: (
+            int(item.get("start_word_index", 0)),
+            int(item.get("end_before_word_index", 0)),
+        ),
+    ):
+        raw_start = raw.get("start_word_index")
+        raw_end = raw.get("end_before_word_index")
+        if (
+            isinstance(raw_start, bool)
+            or isinstance(raw_end, bool)
+            or not isinstance(raw_start, int)
+            or not isinstance(raw_end, int)
+            or raw_end <= raw_start
+        ):
+            continue
+        cleaned = dict(raw)
+        if clip is not None and clip.words:
+            if 0 <= raw_start < len(clip.words):
+                cleaned["expected_start_word"] = clip.words[raw_start].text
+            end_check = min(raw_end, len(clip.words) - 1)
+            cleaned["expected_end_before_word"] = clip.words[end_check].text
+        if cleaned_excises and raw_start <= int(
+            cleaned_excises[-1].get("end_before_word_index", 0)
+        ):
+            previous = cleaned_excises[-1]
+            previous_end = int(previous.get("end_before_word_index", 0))
+            if raw_end > previous_end:
+                previous["end_before_word_index"] = raw_end
+                if "expected_end_before_word" in cleaned:
+                    previous["expected_end_before_word"] = cleaned[
+                        "expected_end_before_word"
+                    ]
+            continue
+        cleaned_excises.append(cleaned)
+    if cleaned_excises:
+        merged["excise_ranges"] = cleaned_excises
+    if any(action.get("force") is True for action in actions):
+        merged["force"] = True
+    has_trim = any(
+        key in merged
+        for key in (
+            "trim_start_at_word_index",
+            "trim_end_before_word_index",
+            "excise_ranges",
+        )
+    )
+    return merged if has_trim else None
+
+
+def _range_already_removed(
+    start_sec: float,
+    end_sec: float,
+    plan: CutPlan | None,
+) -> bool:
+    if plan is None or not plan.removed_segments:
+        return False
+    start_sample = int(round(float(start_sec) * SAMPLE_RATE))
+    end_sample = int(round(float(end_sec) * SAMPLE_RATE))
+    for segment in plan.removed_segments:
+        overlap = min(end_sample, segment.source_out_sample) - max(
+            start_sample, segment.source_in_sample
+        )
+        if overlap <= 0:
+            continue
+        if overlap >= max(1, end_sample - start_sample):
+            return True
+    return False
+
+
+def _strip_dropped_keep_refs(
+    action: Mapping[str, object],
+    dropped_ids: set[int],
+) -> dict[str, object]:
+    cleaned = dict(action)
+    for key in ("keep_clip_id", "keep_last_take_clip_id"):
+        raw = cleaned.get(key)
+        if isinstance(raw, int) and not isinstance(raw, bool) and raw in dropped_ids:
+            cleaned.pop(key, None)
+        elif isinstance(raw, list) and any(
+            isinstance(item, int) and item in dropped_ids for item in raw
+        ):
+            remaining = [
+                item for item in raw
+                if not (isinstance(item, int) and item in dropped_ids)
+            ]
+            if remaining:
+                cleaned[key] = remaining
+            else:
+                cleaned.pop(key, None)
+    if "keep_last_take" in cleaned and not any(
+        key in cleaned for key in ("keep_clip_id", "keep_last_take_clip_id")
+    ):
+        cleaned.pop("keep_last_take", None)
+    return cleaned
+
+
+def _patch_template_from_entries(
+    work_dir: Path,
+    entries: Sequence[Mapping[str, object]],
+    *,
+    plan: CutPlan | None = None,
+    clips: Sequence[AtomicClip] = (),
+) -> dict[str, object]:
+    dropped_ids = set(plan.dropped_clip_ids) if plan is not None else set()
+    clips_by_id = {clip.clip_id: clip for clip in clips}
+    kept_ids = (
+        {clip.clip_id for clip in clips if clip.clip_id not in dropped_ids}
+        if clips
+        else None
+    )
+
+    def _is_kept(clip_id: object) -> bool:
+        if not isinstance(clip_id, int) or isinstance(clip_id, bool):
+            return False
+        if clip_id in dropped_ids:
+            return False
+        return kept_ids is None or clip_id in kept_ids
+
+    drops: list[int] = []
+    trim_actions: list[dict[str, object]] = []
+    discard_ranges: list[dict[str, object]] = []
+    review_items: list[dict[str, object]] = []
+    trim_keys = _trim_keys()
+    seen_ranges: set[tuple[float, float]] = set()
 
     for entry in entries:
         action = entry.get("suggested_action")
         if isinstance(action, Mapping):
-            drops = action.get("drop_clip_ids")
-            if isinstance(drops, list):
-                for clip_id in drops:
-                    if (
-                        isinstance(clip_id, int)
-                        and not isinstance(clip_id, bool)
-                        and clip_id not in add_discard
-                    ):
-                        add_discard.append(clip_id)
+            raw_drops = action.get("drop_clip_ids")
+            if isinstance(raw_drops, list):
+                for clip_id in raw_drops:
+                    if _is_kept(clip_id) and clip_id not in drops:
+                        drops.append(int(clip_id))
             if any(
                 key in action
                 and key
@@ -947,14 +1112,18 @@ def _patch_template_from_entries(
                     "excise_ranges",
                 }
                 for key in action
-            ) and isinstance(action.get("clip_id"), (int, str)):
-                trim_payload = {
-                    str(key): value
-                    for key, value in action.items()
-                    if key in trim_keys
-                }
-                _add_unique(add_trims, trim_payload)
+            ):
+                trim_clip_id = action.get("clip_id")
+                if _is_kept(trim_clip_id):
+                    trim_payload = {
+                        str(key): value
+                        for key, value in action.items()
+                        if key in trim_keys
+                    }
+                    if trim_payload:
+                        trim_actions.append(trim_payload)
         suggestion = entry.get("discard_suggestion")
+        parsed_range: tuple[float, float, str] | None = None
         if isinstance(suggestion, Mapping):
             raw_start = suggestion.get("start_sec")
             raw_end = suggestion.get("end_sec")
@@ -965,16 +1134,13 @@ def _patch_template_from_entries(
                 and not isinstance(raw_end, bool)
                 and float(raw_end) > float(raw_start) >= 0.0
             ):
-                _add_unique(
-                    discard_ranges,
-                    {
-                        "start_sec": round(float(raw_start), 6),
-                        "end_sec": round(float(raw_end), 6),
-                        "reason": str(
-                            suggestion.get("reason")
-                            or "verify_heard_repetition"
-                        ),
-                    },
+                parsed_range = (
+                    float(raw_start),
+                    float(raw_end),
+                    str(
+                        suggestion.get("reason")
+                        or "verify_heard_repetition"
+                    ),
                 )
         elif isinstance(suggestion, (list, tuple)) and len(suggestion) >= 2:
             raw_start, raw_end = suggestion[0], suggestion[1]
@@ -985,14 +1151,31 @@ def _patch_template_from_entries(
                 and not isinstance(raw_end, bool)
                 and float(raw_end) > float(raw_start) >= 0.0
             ):
-                _add_unique(
-                    discard_ranges,
-                    {
-                        "start_sec": round(float(raw_start), 6),
-                        "end_sec": round(float(raw_end), 6),
-                        "reason": "verify_heard_repetition",
-                    },
+                parsed_range = (
+                    float(raw_start),
+                    float(raw_end),
+                    "verify_heard_repetition",
                 )
+        if parsed_range is not None:
+            raw_start, raw_end, reason = parsed_range
+            key = (round(raw_start, 6), round(raw_end, 6))
+            if (
+                key not in seen_ranges
+                and not _range_already_removed(raw_start, raw_end, plan)
+            ):
+                seen_ranges.add(key)
+                discard_ranges.append(
+                    {
+                        "start_sec": key[0],
+                        "end_sec": key[1],
+                        "reason": reason,
+                    }
+                )
+        item_action = entry.get("action", "")
+        if isinstance(action, Mapping) and dropped_ids:
+            item_action = _format_action(
+                _strip_dropped_keep_refs(action, dropped_ids)
+            )
         review_items.append(
             {
                 "clip_id": entry.get("clip_id"),
@@ -1002,22 +1185,35 @@ def _patch_template_from_entries(
                     float(entry.get("source_sec", 0.0)), 3
                 ),
                 "text": entry.get("raw_text", entry.get("text", "")),
-                "action": entry.get("action", ""),
+                "action": item_action,
             }
         )
+
+    drop_set = set(drops)
+    trims_by_clip: dict[int, list[dict[str, object]]] = {}
+    for action in trim_actions:
+        clip_id = int(action["clip_id"])  # type: ignore[arg-type]
+        if clip_id in drop_set:
+            continue
+        trims_by_clip.setdefault(clip_id, []).append(action)
+    merged_trims: list[dict[str, object]] = []
+    for clip_id in sorted(trims_by_clip):
+        merged = _merge_trim_actions(trims_by_clip[clip_id], clips_by_id)
+        if merged is not None and clip_id not in drop_set:
+            merged_trims.append(merged)
     return {
         "version": 1,
         "work_dir": str(Path(work_dir).resolve()),
         "update_mode": "merge",
-        "add_discard_clip_ids": add_discard,
-        "add_trim_clips": add_trims,
+        "add_discard_clip_ids": drops,
+        "add_trim_clips": merged_trims,
         "discard_ranges": discard_ranges,
         "confirm_drop_clip_ids": [],
         "confirm_verify_clip_ids": [],
         "review_items": review_items,
         "usage": (
-            "Edite este template e passe via '@review_patch_template.json' "
-            "nos flags --add-trim-clips / --discard-ranges do vf-cut."
+            "Edite este template e passe via "
+            "'--review-patch @review_patch_template.json' no vf-cut."
         ),
     }
 
@@ -1048,7 +1244,7 @@ def write_review_checklist(
         )
         command = (
             f'vf-cut plan "{work}" --update-mode merge '
-            "--add-trim-clips '@review_patch_template.json'"
+            "--review-patch '@review_patch_template.json'"
         )
         for entry in entries:
             lines.append(
@@ -1079,12 +1275,17 @@ def write_review_checklist(
         work / "review_checklist.md",
         "\n".join(lines),
     )
+    template_path = work / "review_patch_template.json"
     if entries:
-        template = _patch_template_from_entries(work, entries)
-        write_json_atomic(
-            work / "review_patch_template.json",
-            template,
+        template = _patch_template_from_entries(
+            work,
+            entries,
+            plan=plan,
+            clips=clips,
         )
+        write_json_atomic(template_path, template)
+    else:
+        template_path.unlink(missing_ok=True)
     return checklist_path
 
 

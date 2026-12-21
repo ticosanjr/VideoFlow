@@ -1,6 +1,6 @@
 # Motores de decupagem: `vf-cut` vs `vf-decup`
 
-O VideoFlow 1.0.3 traz dois motores intercambiáveis atrás do mesmo
+O VideoFlow 1.0.4 traz dois motores intercambiáveis atrás do mesmo
 protocolo (`vf_core.decup_protocol`). Ambos recebem `DecupRequest`, produzem
 `DecupResult` e exportam para Kdenlive por padrão (`targets=["kdenlive"]`).
 MP4 `preview`/`final` são opt-in via `melt`.
@@ -105,10 +105,20 @@ residuais e zero avisos destrutivos) para `ok`.
 
 `review_summary` (quando `needs_review`) traz contagens
 (`residual_repetitions_count`, `heard_repetitions_count`,
-`destructive_warnings_count`, `dead_silences_count`), `blocking_reasons`,
-`top_pending_clips` (até 5) e os caminhos `cut_plan_path`,
-`verify_report_path` e `verify_script_path`. O `JobState` exportado registra
+`destructive_warnings_count`, `dead_silences_count`), `blocking_reasons`
+(sempre não vazio em `needs_review`/`export_blocked=True`), `top_pending_clips`
+(até 5) e os caminhos `cut_plan_path`, `verify_report_path`,
+`verify_script_path` e `review_checklist_path`. O `JobState` exportado registra
 explicitamente `decup_engine` (`vf_cut` ou `vf_decup`).
+
+Todo `cut_plan.json` salvo por `vf-cut` e `vf-decup` persiste os campos de gate
+`verify_passed`, `export_blocked`, `blocking_reasons` e `profile_used`, com os
+mesmos valores da resposta JSON do CLI (exemplos de bloqueio:
+`residual_repetitions=55`, `heard_repetitions=42`, `dead_silences=2`,
+`verify_not_passed`). O default de perfil é `balanced`; em
+`update_mode="merge"` com plano compatível, o CLI herda
+`profile_used`/`aggressiveness` do plano existente quando o perfil não foi
+passado explicitamente, sem drift silencioso para `tight`.
 
 Invocação direta pelos workers:
 
@@ -186,6 +196,23 @@ uv run --project packages/vf-core pytest -q packages/vf-core/tests/test_decup_pr
   bordas exatas das palavras (sondagem local de ASR quando necessário); eco
   ASR de baixa confiança/sem energia vocal duplicada é filtrado como falso
   positivo.
+- **Cache por janela do `verify_audio`:** `work_dir/verify_window_cache.json`
+  é gravado atomicamente e chaveado por hash dos bytes PCM da janela +
+  intervalo de samples + `model_id`; após um patch manual, apenas as janelas
+  alteradas são re-transcritas e as inalteradas reutilizam o resultado.
+  Arquivo de cache corrompido é ignorado e regravado (nunca falha a verificação).
+- **Flags de revisão/execução:** `vf-cut plan` aceita `--aggressiveness`
+  (default `balanced`; alias `--profile`), `--align-scope {all_kept,risky,none}`
+  (default `all_kept`) e `--review-patch '@arquivo.json'` com `--dry-run`.
+- **`--review-patch` atômico:** aceita `drop_clip_ids`, `trim_clips`,
+  `discard_ranges`, `confirm_drop_clip_ids`, `confirm_verify_clip_ids` e
+  `confirm_keep_clip_ids` em um passo; o arquivo é lido via
+  `vf_core.env.load_json_arg` (UTF-8/UTF-16 PowerShell-safe). Com `--dry-run`
+  imprime o diff JSON sem modificar `cut_plan.json`; em erro de validação
+  (ex.: `invalid_clip_id:9999`), restaura o `cut_plan.json` intacto e falha
+  com código estruturado. `review_patch_template.json` contém apenas ações
+  ativas de clipes `kept`, no máximo 1 ação não-conflitante por `clip_id` (drop
+  vence trim) e zero sugestões herdadas/conflitantes.
 - `EditedTranscript.origin = "vf_cut"` e `JobState.decup_engine = "vf_cut"`.
 
 ## `vf-decup` — Word-Atomic
@@ -209,11 +236,19 @@ uv run --project packages/vf-core pytest -q packages/vf-core/tests/test_decup_pr
   `source_start_sample`, `source_end_sample` e
   `discard_range_suggestion: [source_start_sec, source_end_sec]`. Um silêncio
   morto que cruza segmentos adjacentes é mapeado para os intervalos exatos de
-  origem, sem extrapolar fronteiras. Com auto-clean, o loop pós-verify (até 2
-  ciclos) aplica automaticamente o descarte somente se o intervalo de origem
-  não intersectar palavra ativa de alta confiança e permanecer abaixo do piso
-  adaptativo + 6 dB (margem de 80 ms nas bordas e fade de 15 ms); caso
-  contrário, a sugestão fica pendente para revisão humana (fail-closed).
+  origem, sem extrapolar fronteiras. Com `auto_approve_clean=True`, o loop
+  pós-verify (até 3 iterações, parando em convergência/estabilização) aplica
+  automaticamente o descarte somente se o intervalo de origem não intersectar
+  palavra ativa de alta confiança e permanecer abaixo do piso adaptativo + 6 dB
+  (margem de 80 ms nas bordas e fade de 15 ms); caso contrário, a sugestão fica
+  pendente para revisão humana (fail-closed) e `blocking_reasons` registra
+  `dead_silences=<n>`.
+- **Flags/merge:** `vf-decup plan` aceita `--aggressiveness` (default
+  `balanced`), `--crossfade-ms` (0..50 ms no espaçamento) e `--align-scope`
+  (repassado ao alinhador, sem descarte silencioso); em `merge` com plano
+  compatível, o perfil existente é preservado quando não informado. O
+  `review_discard_template.json` contém apenas `discard_ranges` ativos e
+  deduplicados do plano atual.
 - `EditedTranscript.origin = "vf_decup"` e
   `JobState.decup_engine = "vf_decup"`.
 
@@ -236,7 +271,12 @@ comparacao/
 `decup_comparison.json` contém `engines` (`vf_cut`, `vf_decup`), campos
 consolidados `cut`/`decup`, `comparison` (`edited_duration_sec`, `clip_count`,
 `words_kept`, `elapsed_sec`, `kdenlive_valid`) e `results`. O `ok` só é `true`
-quando ambos os motores concluem e os `.kdenlive` base são válidos.
+quando o pipeline conclui e todos os gates Golden passam
+(`ok = pipeline_ok and all_gates_passed`); `composite_status` assume `PASS`,
+`PASS_COM_ALERTA_GOLDEN`, `NEEDS_REVIEW` ou `FAIL`. No `auto_baseline`, o
+Golden ignora pausas naturais `<= 850 ms` e tokens de retakes
+descartados/abortados; no `golden_file`, o limite configurado (default
+`600 ms`) permanece estrito.
 
 ## Cache e escolha no orquestrador
 
@@ -300,6 +340,24 @@ B-roll/Ken Burns, MoGraph alpha/cards/site 3D, áudio e legendas).
   aceitam um `JobState` pré-revisado e pulam a decupagem/ASR usando o fluxo
   oficial (`source_job_state`/`resolve_or_copy_job_state`); caminho inexistente
   falha imediatamente com `file_not_found` antes de qualquer worker.
+- **Retomada automática do showcase:** sem flags manuais, o showcase procura e
+  retoma um `JobState` revisado válido em `<showcase_out>` ou
+  `<decup_cache_dir>` (incluindo snapshots com `base_timeline.json` e
+  `edited_transcript.json` irmãos no slot de cache), registrando
+  `decup_origin="pre_revised"`. `_prepare_showcase_out` nunca apaga diretórios
+  que contenham ou sejam ancestrais de `--cut-job-state`, `--decup-job-state`,
+  `<decup_cache_dir>`, `decup_work` ou arquivos `job_state*.json`; o restante
+  dos alvos transitórios é limpo.
+- **Parada limpa em `decup_needs_review`:** o showcase aborta a fase de
+  decupagem imediatamente com exit code 1, `stage_aborted="decup"`,
+  `composite_status="NEEDS_REVIEW"`, `ok=false`, `review_summary` detalhado,
+  `blocking_reasons` e `review_checklist_path`, sem gerar erros sintéticos em
+  cascata (`shorts:vf_cut_job_missing`, `kdenlive_missing`,
+  `review_artifact_missing` ou validações vazias).
+- **Trilha de decisões manuais:** `showcase_report.json["manual_decisions"]`
+  registra por motor `origin`, `dropped_clips_count`, `trimmed_clips_count`,
+  `confirmed_drop_count`, `confirmed_verify_count`, `discard_ranges_count` e
+  `review_patch_path` (quando aplicado), lidos do plano revisado.
 - `--keep-out` preserva artefatos existentes de `<showcase_out>` fora dos
   alvos da rodada atual; o cache padrão `<showcase_out>/_decup_cache` também é
   preservado entre execuções. Combinado com `--decup-cache-dir`, evita apagar
@@ -312,6 +370,10 @@ B-roll/Ken Burns, MoGraph alpha/cards/site 3D, áudio e legendas).
   lê o JSON de um arquivo UTF-8 (inclusive com BOM). No PowerShell, proteja o
   `@` com aspas simples: `--request-json '@request.json'` (ou
   `--text-corrections '@correcoes.json'`).
-- No Windows, exporte `HF_HUB_DISABLE_SYMLINKS_WARNING=1` e
-  `UV_LINK_MODE=copy` (os `.bat` já definem quando ausentes) para evitar
-  avisos de symlink do cache Hugging Face/uv.
+- No Windows, os três `.bat` (`videoflow.bat`, `instalar_videoflow.bat` e
+  `preparar_pasta_videoflow.bat`) definem no topo `chcp 65001 >nul`,
+  `PYTHONUTF8=1` e `PYTHONIOENCODING=utf-8:replace` (CRLF preservado),
+  evitando mojibake em acentos PT-BR no console. Exporte também
+  `HF_HUB_DISABLE_SYMLINKS_WARNING=1` e `UV_LINK_MODE=copy` (os `.bat` já
+  definem quando ausentes) para evitar avisos de symlink do cache
+  Hugging Face/uv.

@@ -15,6 +15,7 @@ from . import (
     planner_gates,
     planner_reports,
     planner_trims,
+    verify,
 )
 from .media import (
     probe_gap_visual_motion,
@@ -326,6 +327,58 @@ def _probe_long_silent_gaps(
     return result
 
 
+def _plan_verify_passed(plan: CutPlan) -> bool:
+    summary = plan.verify_summary
+    if (
+        summary is None
+        or summary.plan_signature != verify.compute_plan_signature(plan)
+    ):
+        return False
+    if summary.dead_silences_count or summary.dead_silences:
+        return False
+    confirmed_ids = set(plan.confirm_verify_clip_ids)
+    for item in summary.heard_repetitions:
+        if (
+            item.get("autocorrection") is True
+            and item.get("discard_range_suggestion")
+        ):
+            return False
+        raw_clip_ids = item.get("clip_ids")
+        clip_ids = raw_clip_ids if isinstance(raw_clip_ids, list) else []
+        if not any(clip_id in confirmed_ids for clip_id in clip_ids):
+            return False
+    return True
+
+
+def _plan_blocking_reasons(
+    plan: CutPlan,
+    verify_passed: bool,
+) -> list[str]:
+    reasons: list[str] = []
+    if plan.aligner_error:
+        reasons.append("aligner_error")
+    if not plan.repetition_gate_passed:
+        reasons.append("repetition_gate_failed")
+    if plan.destructive_drop_warnings:
+        reasons.append("destructive_drop_unconfirmed")
+    if plan.verify_summary is not None and not verify_passed:
+        reasons.append("verify_not_passed")
+    return reasons
+
+
+def _plan_with_gate_fields(plan: CutPlan) -> CutPlan:
+    verify_passed = _plan_verify_passed(plan)
+    blocking_reasons = _plan_blocking_reasons(plan, verify_passed)
+    return plan.model_copy(
+        update={
+            "profile_used": plan.aggressiveness,
+            "verify_passed": verify_passed,
+            "export_blocked": bool(blocking_reasons),
+            "blocking_reasons": blocking_reasons,
+        }
+    )
+
+
 def build_cut_plan(
     work_dir: str | Path,
     *,
@@ -359,7 +412,9 @@ def build_cut_plan(
     remove_trim_clip_ids: Sequence[int] = (),
     verify_audio: bool = False,
     verify_model_factory: Callable[..., object] | None = None,
-    align_scope: Literal["trimmed", "all_kept"] = "trimmed",
+    align_scope: Literal[
+        "trimmed", "all_kept", "risky", "none"
+    ] = "trimmed",
     auto_apply_safe_actions: bool = False,
     force_verify: bool = False,
 ) -> CutPlan:
@@ -534,6 +589,9 @@ def build_cut_plan(
     planning_clips = loaded_clips
     aligned_clip_ids: list[int] = []
     aligner_error: str | None = None
+    skipped_tokenless: list[int] = []
+    if align_scope not in {"trimmed", "all_kept", "risky", "none"}:
+        raise PlannerError(f"unknown align_scope: {align_scope!r}")
     _exclude_align = set(base_drop) | set(add_discard_clip_ids)
     if auto_drop_hallucinations:
         _exclude_align |= {
@@ -544,21 +602,26 @@ def build_cut_plan(
     _exclude_align -= set(remove_discard_clip_ids)
     _exclude_align -= set(base_keep)
     _exclude_align -= set(add_confirm_keep_clip_ids)
-    (
-        planning_clips,
-        aligned_clip_ids,
-        aligner_error,
-        hf_rms,
-        skipped_tokenless,
-    ) = planner_build._align_planning_clips(
-        loaded_clips,
-        base_trims,
-        work=work,
-        align_scope=align_scope,
-        dry_run=dry_run,
-        verify_language=verify_language,
-        exclude_clip_ids=frozenset(_exclude_align),
-    )
+    if align_scope != "none":
+        (
+            planning_clips,
+            aligned_clip_ids,
+            aligner_error,
+            hf_rms,
+            skipped_tokenless,
+        ) = planner_build._align_planning_clips(
+            loaded_clips,
+            base_trims,
+            work=work,
+            align_scope=(
+                "all_kept"
+                if align_scope == "all_kept"
+                else "trimmed"
+            ),
+            dry_run=dry_run,
+            verify_language=verify_language,
+            exclude_clip_ids=frozenset(_exclude_align),
+        )
     _build_kwargs: dict[str, Any] = {
         "media": media,
         "clips": planning_clips,
@@ -631,6 +694,7 @@ def build_cut_plan(
             aligner_error=aligner_error,
             skipped_tokenless=skipped_tokenless,
         )
+    build.plan = _plan_with_gate_fields(build.plan)
     if not dry_run:
         _write_outputs(
             work,

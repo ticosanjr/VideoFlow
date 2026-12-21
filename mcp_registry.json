@@ -1,6 +1,6 @@
 {
   "schema_version": 2,
-  "workspace_version": "1.0.3",
+  "workspace_version": "1.0.4",
   "packages": [
     {
       "name": "vf-core",
@@ -134,6 +134,9 @@
         "align"
       ],
       "entry": "vf-decup-mcp",
+      "aliases": [
+        "vf_decup-mcp"
+      ],
       "guide": "packages/vf-decup/AGENTS.md"
     },
     {

@@ -366,103 +366,134 @@ def _parse_rate(value: object) -> tuple[int, int]:
     return (numerator, 1) if numerator > 0 else (0, 1)
 
 
+_ALPHA_CACHE_LIMIT = 512
+_ALPHA_CACHE: dict[tuple[str, int, int], bool] = {}
+_ALPHA_CACHE_LOCK = threading.Lock()
+
+
+def _probe_webm_has_alpha_uncached(source: Path) -> bool:
+    ffprobe = find_ffprobe()
+    completed = run_ffmpeg_safe(
+        [
+            ffprobe,
+            "-v",
+            "error",
+            "-print_format",
+            "json",
+            "-show_entries",
+            "stream=index,codec_type,width,height,pix_fmt:stream_tags=alpha_mode",
+            str(source),
+        ],
+        timeout=60.0,
+        stage="ffprobe_alpha",
+    )
+    payload = json.loads(completed.stdout)
+    streams = payload.get("streams") if isinstance(payload, dict) else None
+    if not isinstance(streams, list):
+        return False
+    video_stream = next(
+        (
+            stream
+            for stream in streams
+            if isinstance(stream, dict) and stream.get("codec_type") == "video"
+        ),
+        None,
+    )
+    if video_stream is None:
+        return False
+    width = _as_int(video_stream.get("width"))
+    height = _as_int(video_stream.get("height"))
+    if width <= 0 or height <= 0:
+        return False
+    tags = video_stream.get("tags")
+    tag_ok = (isinstance(tags, dict) and str(tags.get("alpha_mode")) == "1") or str(
+        video_stream.get("alpha_mode")
+    ) in {"1", "True"}
+    pix_fmt = str(video_stream.get("pix_fmt") or "")
+    if not tag_ok:
+        tag_ok = pix_fmt.startswith(("yuva", "argb", "rgba", "abgr", "bgra"))
+    if not tag_ok:
+        return False
+    ffmpeg = find_ffmpeg()
+    decode_kwargs: dict[str, Any] = {
+        "stdin": subprocess.DEVNULL,
+        "capture_output": True,
+        "timeout": 15.0,
+        "check": False,
+    }
+    if sys.platform == "win32":
+        decode_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    decoded = subprocess.run(
+        [
+            ffmpeg,
+            "-nostdin",
+            "-v",
+            "error",
+            "-c:v",
+            "libvpx-vp9",
+            "-i",
+            str(source),
+            "-frames:v",
+            "1",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgba",
+            "-",
+        ],
+        **decode_kwargs,
+    )
+    if decoded.returncode != 0:
+        return False
+    expected = width * height * 4
+    if len(decoded.stdout) < expected:
+        return False
+    alpha = np.frombuffer(decoded.stdout, dtype=np.uint8, count=expected)[3::4]
+    return bool(alpha.size) and int(alpha.min()) < 255
+
+
+def _store_alpha_cache(
+    cache_key: tuple[str, int, int],
+    value: bool,
+) -> None:
+    with _ALPHA_CACHE_LOCK:
+        _ALPHA_CACHE[cache_key] = bool(value)
+        if len(_ALPHA_CACHE) > _ALPHA_CACHE_LIMIT:
+            oldest = next(iter(_ALPHA_CACHE))
+            _ALPHA_CACHE.pop(oldest, None)
+
+
 def probe_webm_has_alpha(path: str | Path) -> bool:
     """True only for VP9a-style WebM with a real transparent frame.
 
     Requires the ``alpha_mode=1`` stream tag (or an alpha pixel
     format) from ffprobe *and* one frame decoded with ``libvpx-vp9``
     (the native VP9 decoder drops alpha) whose alpha channel is not
-    fully opaque. Missing/corrupt files return ``False``.
+    fully opaque. Missing/corrupt files return ``False``. Results are
+    cached in-memory by ``(normcase(path), mtime_ns, size)``.
     """
+    cache_key: tuple[str, int, int] | None = None
     try:
         source = Path(path).expanduser().resolve()
         if not source.is_file():
             return False
-        ffprobe = find_ffprobe()
-        completed = run_ffmpeg_safe(
-            [
-                ffprobe,
-                "-v",
-                "error",
-                "-print_format",
-                "json",
-                "-show_entries",
-                "stream=index,codec_type,width,height,pix_fmt:stream_tags=alpha_mode",
-                str(source),
-            ],
-            timeout=60.0,
-            stage="ffprobe_alpha",
-        )
-        payload = json.loads(completed.stdout)
-        streams = payload.get("streams") if isinstance(payload, dict) else None
-        if not isinstance(streams, list):
-            return False
-        video_stream = next(
-            (
-                stream
-                for stream in streams
-                if isinstance(stream, dict) and stream.get("codec_type") == "video"
-            ),
-            None,
-        )
-        if video_stream is None:
-            return False
-        width = _as_int(video_stream.get("width"))
-        height = _as_int(video_stream.get("height"))
-        if width <= 0 or height <= 0:
-            return False
-        tags = video_stream.get("tags")
-        tag_ok = (isinstance(tags, dict) and str(tags.get("alpha_mode")) == "1") or str(
-            video_stream.get("alpha_mode")
-        ) in {"1", "True"}
-        pix_fmt = str(video_stream.get("pix_fmt") or "")
-        if not tag_ok:
-            tag_ok = pix_fmt.startswith(("yuva", "argb", "rgba", "abgr", "bgra"))
-        if not tag_ok:
-            return False
-        ffmpeg = find_ffmpeg()
-        decode_kwargs: dict[str, Any] = {
-            "stdin": subprocess.DEVNULL,
-            "capture_output": True,
-            "timeout": 15.0,
-            "check": False,
-        }
-        if sys.platform == "win32":
-            decode_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        decoded = subprocess.run(
-            [
-                ffmpeg,
-                "-nostdin",
-                "-v",
-                "error",
-                "-c:v",
-                "libvpx-vp9",
-                "-i",
-                str(source),
-                "-frames:v",
-                "1",
-                "-f",
-                "rawvideo",
-                "-pix_fmt",
-                "rgba",
-                "-",
-            ],
-            **decode_kwargs,
-        )
-        if decoded.returncode != 0:
-            return False
-        expected = width * height * 4
-        if len(decoded.stdout) < expected:
-            return False
-        alpha = np.frombuffer(decoded.stdout, dtype=np.uint8, count=expected)[3::4]
-        return bool(alpha.size) and int(alpha.min()) < 255
+        cache_key = _probe_cache_key(source)
+        if cache_key is not None:
+            with _ALPHA_CACHE_LOCK:
+                cached = _ALPHA_CACHE.get(cache_key)
+            if cached is not None:
+                return cached
+        result = _probe_webm_has_alpha_uncached(source)
     except (
         CoreMediaError,
         OSError,
         ValueError,
         subprocess.TimeoutExpired,
     ):
-        return False
+        result = False
+    if cache_key is not None:
+        _store_alpha_cache(cache_key, result)
+    return result
 
 
 _PROBE_CACHE_LIMIT = 512
@@ -471,9 +502,11 @@ _PROBE_CACHE_LOCK = threading.Lock()
 
 
 def clear_probe_cache() -> None:
-    """Clear the in-memory stat-keyed ``probe_media`` cache."""
+    """Clear the in-memory stat-keyed media/alpha probe caches."""
     with _PROBE_CACHE_LOCK:
         _PROBE_CACHE.clear()
+    with _ALPHA_CACHE_LOCK:
+        _ALPHA_CACHE.clear()
 
 
 def _probe_cache_key(

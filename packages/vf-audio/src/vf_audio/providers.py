@@ -5,12 +5,15 @@ from __future__ import annotations
 import hashlib
 import html
 import json
+import math
 import os
 import re
 import shutil
+import threading
 import time
 import unicodedata
-from collections.abc import Sequence
+import wave
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import quote
@@ -20,6 +23,7 @@ import httpx
 import numpy as np
 from vf_core.approved_media import list_approved_media
 from vf_core.audio import normalize_loudness_2pass, read_wav_mono_float32
+from vf_core.contracts import write_json_atomic
 from vf_core.env import load_workspace_env
 from vf_core.ffmpeg import (
     CoreMediaError,
@@ -31,12 +35,14 @@ from vf_core.ffmpeg import (
 from vf_core.progress import compute_task_timeout
 from vf_core.video_cache import (
     is_shared_cache_disabled,
+    link_or_copy_file,
     resolve_shared_media_pool,
 )
 from vf_core.workspace import SearchCache, resolve_shared_cache_dir
 
 from . import vault_adapter
 from .cues import SFX_TAXONOMY
+from .ducking import analyze_sfx_envelope
 from .models import AudioCandidate, AudioKind, AudioProvider
 
 USER_AGENT = "VFStudio/2.0 (https://github.com/ticosanjr/vf-studio; contact@bernardes.ai) httpx"
@@ -840,6 +846,162 @@ def _trim_sfx_burst(
     )
 
 
+_PREPARED_AUDIO_CACHE_LOCK = threading.Lock()
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _prepared_audio_cache_paths(
+    source: Path,
+    *,
+    target_lufs: float | None,
+    kind: AudioKind | None,
+    trim_sfx_max_sec: float,
+    shared_cache_dir: str | Path | None = None,
+) -> tuple[Path, Path] | None:
+    if is_shared_cache_disabled():
+        return None
+    if shared_cache_dir is not None and str(shared_cache_dir).strip():
+        cache_dir = (
+            Path(shared_cache_dir).expanduser() / "prepared_audio"
+        )
+    else:
+        env_cache = os.environ.get("VF_STUDIO_CACHE_DIR", "").strip()
+        if env_cache:
+            cache_dir = Path(env_cache).expanduser() / "prepared_audio"
+        else:
+            cache_dir = (
+                resolve_shared_media_pool("audio") / "prepared_audio"
+            )
+    try:
+        content_hash = _sha256_file(source)
+    except OSError:
+        return None
+    params = json.dumps(
+        {
+            "version": "v1",
+            "normalize": target_lufs is not None,
+            "target_lufs": (
+                None
+                if target_lufs is None
+                else round(float(target_lufs), 6)
+            ),
+            "kind": kind or "",
+            "trim_sfx_max_sec": round(float(trim_sfx_max_sec), 6),
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    key = hashlib.sha256(f"{content_hash}|{params}".encode()).hexdigest()
+    cached_wav = cache_dir / f"{key}.wav"
+    return cached_wav, cached_wav.with_suffix(".json")
+
+
+def _probe_prepared_wav(path: Path) -> MediaProbe | None:
+    try:
+        if not path.is_file() or path.stat().st_size <= 44:
+            return None
+        with wave.open(str(path), "rb") as reader:
+            channels = int(reader.getnchannels())
+            sample_width = int(reader.getsampwidth())
+            sample_rate = int(reader.getframerate())
+            frames = int(reader.getnframes())
+    except (OSError, EOFError, wave.Error):
+        return None
+    if (
+        channels != 2
+        or sample_width != 2
+        or sample_rate != 48000
+        or frames <= 0
+    ):
+        return None
+    return MediaProbe(
+        path=str(path.resolve()),
+        duration_sec=frames / float(sample_rate),
+        has_video=False,
+        has_audio=True,
+        sample_rate=sample_rate,
+        channels=channels,
+        audio_codec="pcm_s16le",
+        total_frames=frames,
+    )
+
+
+def _prepare_audio_envelope_sidecar(
+    source: Path,
+    *,
+    target_lufs: float | None,
+    kind: AudioKind | None,
+    trim_sfx_max_sec: float,
+    shared_cache_dir: str | Path | None = None,
+) -> dict[str, Any] | None:
+    paths = _prepared_audio_cache_paths(
+        source,
+        target_lufs=target_lufs,
+        kind=kind,
+        trim_sfx_max_sec=trim_sfx_max_sec,
+        shared_cache_dir=shared_cache_dir,
+    )
+    if paths is None:
+        return None
+    sidecar = paths[1]
+    if not sidecar.is_file():
+        return None
+    try:
+        payload = json.loads(sidecar.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError, json.JSONDecodeError):
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
+def read_prepared_audio_envelope(
+    source_path: Path,
+    *,
+    target_lufs: float | None = None,
+    kind: AudioKind | None = None,
+    trim_sfx_max_sec: float = SFX_TRIM_MAX_SEC,
+    shared_cache_dir: str | Path | None = None,
+) -> tuple[float, float] | None:
+    """Read cached ``(leading_silence_sec, peak_offset_sec)`` for a source."""
+    source = Path(source_path).expanduser()
+    if not source.is_file():
+        return None
+    payload = _prepare_audio_envelope_sidecar(
+        source,
+        target_lufs=target_lufs,
+        kind=kind,
+        trim_sfx_max_sec=trim_sfx_max_sec,
+        shared_cache_dir=shared_cache_dir,
+    )
+    if payload is None:
+        return None
+    raw_leading = payload.get("leading_silence_sec")
+    raw_peak = payload.get("peak_offset_sec")
+    if (
+        isinstance(raw_leading, bool)
+        or isinstance(raw_peak, bool)
+        or not isinstance(raw_leading, (int, float))
+        or not isinstance(raw_peak, (int, float))
+    ):
+        return None
+    leading = float(raw_leading)
+    peak = float(raw_peak)
+    if (
+        not math.isfinite(leading)
+        or not math.isfinite(peak)
+        or leading < 0.0
+        or peak < 0.0
+    ):
+        return None
+    return round(leading, 6), round(peak, 6)
+
+
 def prepare_audio_wav(
     source_path: Path,
     dest_wav_path: Path,
@@ -848,11 +1010,15 @@ def prepare_audio_wav(
     kind: AudioKind | None = None,
     trim_sfx_max_sec: float = SFX_TRIM_MAX_SEC,
     timeout_sec: float | None = None,
+    shared_cache_dir: str | Path | None = None,
 ) -> tuple[Path, MediaProbe]:
     """Convert valid audio to atomic PCM16 48 kHz stereo WAV.
 
     Long SFX (15–45 s) with ``kind="sfx"`` are trimmed to the first
     RMS burst (≤ ``trim_sfx_max_sec``); pure-silence SFX are rejected.
+    Prepared WAVs and SFX envelope sidecars are cached by SHA-256 of
+    the source content plus conversion parameters when the shared
+    cache is enabled.
     """
     source = Path(source_path).expanduser()
     if not source.is_file():
@@ -861,6 +1027,29 @@ def prepare_audio_wav(
     if dest.suffix.lower() != ".wav":
         dest = dest.with_suffix(".wav")
     dest.parent.mkdir(parents=True, exist_ok=True)
+    cache_paths = _prepared_audio_cache_paths(
+        source,
+        target_lufs=target_lufs,
+        kind=kind,
+        trim_sfx_max_sec=trim_sfx_max_sec,
+        shared_cache_dir=shared_cache_dir,
+    )
+    if cache_paths is not None:
+        cached_wav, _cached_sidecar = cache_paths
+        with _PREPARED_AUDIO_CACHE_LOCK:
+            cached_probe = _probe_prepared_wav(cached_wav)
+            if cached_probe is not None:
+                try:
+                    link_or_copy_file(cached_wav, dest)
+                except OSError:
+                    cached_probe = None
+                if cached_probe is not None:
+                    return (
+                        dest.resolve(),
+                        cached_probe.model_copy(
+                            update={"path": str(dest.resolve())}
+                        ),
+                    )
     if timeout_sec is None:
         try:
             source_duration = float(probe_media(source).duration_sec)
@@ -913,7 +1102,44 @@ def prepare_audio_wav(
             finally:
                 trimmed.unlink(missing_ok=True)
         temporary.replace(dest)
-        return dest.resolve(), probe_media(dest)
+        final_probe = probe_media(dest)
+        if cache_paths is not None:
+            cached_wav, cached_sidecar = cache_paths
+            leading_silence = 0.0
+            peak_offset = 0.0
+            if kind == "sfx":
+                leading_silence, peak_offset = analyze_sfx_envelope(dest)
+            with _PREPARED_AUDIO_CACHE_LOCK:
+                link_or_copy_file(dest, cached_wav)
+                write_json_atomic(
+                    cached_sidecar,
+                    {
+                        "schema_version": 1,
+                        "source_sha256": _sha256_file(source),
+                        "target_lufs": (
+                            None
+                            if target_lufs is None
+                            else round(float(target_lufs), 6)
+                        ),
+                        "kind": kind or "",
+                        "trim_sfx_max_sec": round(
+                            float(trim_sfx_max_sec),
+                            6,
+                        ),
+                        "leading_silence_sec": round(
+                            float(leading_silence),
+                            6,
+                        ),
+                        "peak_offset_sec": round(float(peak_offset), 6),
+                        "duration_sec": round(
+                            float(final_probe.duration_sec),
+                            6,
+                        ),
+                        "sample_rate": final_probe.sample_rate,
+                        "channels": final_probe.channels,
+                    },
+                )
+        return dest.resolve(), final_probe
     except CoreMediaError as exc:
         raise ValueError("invalid_audio_asset") from exc
     finally:
@@ -1484,6 +1710,214 @@ def _vault_search_audio_candidates(
         seen.add(candidate.candidate_id)
         candidates.append(candidate)
     return candidates[: max(0, int(limit))]
+
+
+def _canonical_vault_value(value: Any) -> Any:
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    if isinstance(value, (list, tuple, set)):
+        normalized = [_canonical_vault_value(item) for item in value]
+        normalized.sort(
+            key=lambda item: json.dumps(
+                item,
+                sort_keys=True,
+                ensure_ascii=False,
+                default=str,
+            )
+        )
+        return normalized
+    return str(value)
+
+
+def _vault_query_key(
+    media_type: str,
+    query: str,
+    kwargs: Mapping[str, Any],
+) -> str:
+    return json.dumps(
+        {
+            "media_type": str(media_type),
+            "query": str(query),
+            "kwargs": {
+                str(key): _canonical_vault_value(value)
+                for key, value in kwargs.items()
+            },
+        },
+        sort_keys=True,
+        ensure_ascii=False,
+        separators=(",", ":"),
+        default=str,
+    )
+
+
+def _vault_id_values(value: Any) -> list[int | str]:
+    if value is None:
+        return []
+    if isinstance(value, (str, int)) and not isinstance(value, bool):
+        return [value]
+    if isinstance(value, Sequence):
+        return [
+            item
+            for item in value
+            if isinstance(item, (str, int)) and not isinstance(item, bool)
+        ]
+    return []
+
+
+def _vault_batch_request(
+    media_type: str,
+    query: str,
+    kwargs: Mapping[str, Any],
+) -> dict[str, Any]:
+    request: dict[str, Any] = {
+        "media_type": str(media_type),
+        "query": str(query),
+        "required_tags": [
+            str(tag) for tag in (kwargs.get("required_tags") or ())
+        ],
+        "prefer_tags": [
+            str(tag) for tag in (kwargs.get("prefer_tags") or ())
+        ],
+        "asset_ids": _vault_id_values(kwargs.get("asset_ids")),
+        "orientation": str(kwargs.get("orientation") or "any"),
+        "min_score": float(kwargs.get("min_score", 0.0)),
+        "limit": int(kwargs.get("limit", 10)),
+        "exclude_ids": _vault_id_values(kwargs.get("exclude_ids")),
+        "cooldown_window": int(
+            kwargs.get("cooldown_window", vault_adapter.DEFAULT_COOLDOWN_WINDOW)
+        ),
+        "strict_enum": bool(kwargs.get("strict_enum", True)),
+    }
+    recent = kwargs.get("recent_used_ids")
+    if recent is not None:
+        request["recent_used_ids"] = _vault_id_values(recent)
+    return request
+
+
+class _PrefetchedVaultAdapter:
+    """Serve batch-prefetched vault payloads and delegate everything else."""
+
+    def __init__(
+        self,
+        base: Any,
+        payloads: dict[str, dict[str, Any]],
+    ) -> None:
+        self._base = base
+        self._payloads = payloads
+
+    def query(
+        self,
+        media_type: str,
+        query: str = "",
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        key = _vault_query_key(media_type, query, kwargs)
+        cached = self._payloads.get(key)
+        if cached is None:
+            return self._base.query(media_type, query, **kwargs)
+        if not cached.get("ok", False):
+            raise vault_adapter.VaultAdapterError(
+                str(cached.get("error_code") or "vault_query_failed"),
+                str(cached.get("error") or cached.get("message") or ""),
+            )
+        return cached
+
+    def query_batch(
+        self,
+        queries: Sequence[Mapping[str, Any]],
+    ) -> list[dict[str, Any]]:
+        return self._base.query_batch(queries)
+
+    def catalog_payload(self, *, force_refresh: bool = False) -> dict[str, Any]:
+        return self._base.catalog_payload(force_refresh=force_refresh)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._base, name)
+
+
+def _prefetch_audio_vault_adapter(
+    parsed: Sequence[dict[str, Any]],
+    *,
+    shared_adapter: Any,
+    source_mode: str,
+    min_score: float,
+    required_tags: Sequence[str],
+    prefer_tags: Sequence[str],
+    asset_ids: Sequence[int | str] | int | str | None,
+    exclude_ids: Sequence[int | str] | int | str | None,
+    recent_used_ids: Sequence[int | str] | int | str | None,
+    cooldown_window: int,
+    vault_required_tags: Sequence[str],
+    vault_prefer_tags: Sequence[str],
+    vault_asset_ids: Sequence[int | str] | int | str | None,
+    vault_recent_used_ids: Sequence[int | str] | int | str | None,
+) -> Any:
+    if source_mode not in {"vault_only", "vault_first"} or len(parsed) < 2:
+        return shared_adapter
+    combined_required = (*required_tags, *vault_required_tags)
+    combined_prefer = (*prefer_tags, *vault_prefer_tags)
+    effective_asset_ids = (
+        asset_ids if asset_ids is not None else vault_asset_ids
+    )
+    effective_recent = (
+        recent_used_ids
+        if recent_used_ids is not None
+        else vault_recent_used_ids
+    )
+    requested_ids = _requested_audio_asset_ids(asset_ids, vault_asset_ids)
+    requests_by_key: dict[str, dict[str, Any]] = {}
+    for item in parsed:
+        raw_query = str(item["query"]).strip()
+        if not raw_query and not requested_ids:
+            continue
+        query = raw_query or "audio"
+        kind = str(item["kind"])
+        if kind not in {"music", "sfx"}:
+            continue
+        limit = int(item["limit"])
+        if requested_ids:
+            kwargs: dict[str, Any] = {
+                "required_tags": (),
+                "prefer_tags": (),
+                "asset_ids": requested_ids,
+                "orientation": "any",
+                "min_score": 0.0,
+                "limit": max(max(1, limit), len(requested_ids)),
+                "exclude_ids": exclude_ids,
+                "recent_used_ids": effective_recent,
+                "cooldown_window": int(cooldown_window),
+                "strict_enum": True,
+            }
+        else:
+            kwargs = {
+                "required_tags": combined_required,
+                "prefer_tags": combined_prefer,
+                "asset_ids": effective_asset_ids,
+                "orientation": "any",
+                "min_score": float(min_score),
+                "limit": limit,
+                "exclude_ids": exclude_ids,
+                "recent_used_ids": effective_recent,
+                "cooldown_window": int(cooldown_window),
+                "strict_enum": True,
+            }
+        key = _vault_query_key(kind, query, kwargs)
+        if key in requests_by_key:
+            continue
+        requests_by_key[key] = _vault_batch_request(kind, query, kwargs)
+    if not requests_by_key:
+        return shared_adapter
+    ordered_keys = list(requests_by_key)
+    responses = shared_adapter.query_batch(
+        [requests_by_key[key] for key in ordered_keys]
+    )
+    payloads = {
+        key: response
+        for key, response in zip(ordered_keys, responses, strict=False)
+    }
+    if not payloads:
+        return shared_adapter
+    return _PrefetchedVaultAdapter(shared_adapter, payloads)
 
 
 def _vault_has_media(
@@ -2226,6 +2660,22 @@ def search_audio_batch(
         data_dir=vault_data_dir,
         runner=vault_runner,
     )
+    effective_vault_adapter = _prefetch_audio_vault_adapter(
+        parsed,
+        shared_adapter=shared_vault_adapter,
+        source_mode=str(source_mode),
+        min_score=float(min_score),
+        required_tags=required_tags,
+        prefer_tags=prefer_tags,
+        asset_ids=asset_ids,
+        exclude_ids=exclude_ids,
+        recent_used_ids=recent_used_ids,
+        cooldown_window=cooldown_window,
+        vault_required_tags=vault_required_tags,
+        vault_prefer_tags=vault_prefer_tags,
+        vault_asset_ids=vault_asset_ids,
+        vault_recent_used_ids=vault_recent_used_ids,
+    )
 
     def _run_one(
         item: dict[str, Any],
@@ -2262,7 +2712,7 @@ def search_audio_batch(
                 cooldown_window=cooldown_window,
                 vault_data_dir=vault_data_dir,
                 vault_runner=vault_runner,
-                vault_adapter_instance=shared_vault_adapter,
+                vault_adapter_instance=effective_vault_adapter,
                 vault_required_tags=vault_required_tags,
                 vault_prefer_tags=vault_prefer_tags,
                 vault_asset_ids=vault_asset_ids,

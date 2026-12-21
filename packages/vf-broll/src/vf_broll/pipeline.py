@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
+import sqlite3
 import tempfile
 import threading
 import time
@@ -45,11 +47,17 @@ from vf_core.ffmpeg import (
 from vf_core.kdenlive import KdenliveProfile
 from vf_core.mcp_common import resolve_job_profile
 from vf_core.melt import MeltRenderResult, render_kdenlive_mp4
+from vf_core.multi_source import choose_safe_pip_corner
 from vf_core.progress import TaskProgress
 from vf_core.review import build_review_html
 from vf_core.scene_map import SceneMap, load_scene_map
 from vf_core.transcript import locate_phrase, resolve_transcript
 from vf_core.validator import validate_final_project
+from vf_core.video_cache import (
+    is_shared_cache_disabled,
+    link_or_copy_file,
+    resolve_shared_media_pool,
+)
 from vf_core.workspace import (
     build_project_dashboard_html,
     catalog_search_dirs,
@@ -181,6 +189,96 @@ def _sha256_file(path: Path) -> str:
         return ""
 
 
+_PREPARED_BROLL_CACHE_LOCK = threading.Lock()
+
+
+def _prepared_broll_cache_dir() -> Path:
+    env_cache = os.environ.get("VF_STUDIO_CACHE_DIR", "").strip()
+    if env_cache:
+        return Path(env_cache).expanduser() / "prepared_broll"
+    return resolve_shared_media_pool("broll") / "prepared_broll"
+
+
+def _prepared_broll_cache_path(
+    source: Path,
+    *,
+    operation: str,
+    profile: KdenliveProfile,
+    fit_mode: str,
+    suffix: str,
+    source_in_sec: float = 0.0,
+    duration_sec: float = 0.0,
+) -> Path | None:
+    if is_shared_cache_disabled():
+        return None
+    content_hash = _sha256_file(source)
+    if not content_hash:
+        return None
+    try:
+        cache_dir = _prepared_broll_cache_dir()
+    except OSError:
+        return None
+    params = {
+        "version": "v1",
+        "operation": operation,
+        "content_hash": content_hash,
+        "width": int(profile.width),
+        "height": int(profile.height),
+        "fps_num": int(profile.fps_num),
+        "fps_den": int(profile.fps_den),
+        "source_in_sec": round(float(source_in_sec), 6),
+        "duration_sec": round(float(duration_sec), 6),
+        "fit_mode": str(fit_mode),
+    }
+    serialized = json.dumps(
+        params,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    key = hashlib.sha256(
+        f"{content_hash}|{serialized}".encode()
+    ).hexdigest()
+    return cache_dir / f"{key}{suffix}"
+
+
+def _restore_prepared_broll_cache(
+    cache_path: Path | None,
+    destination: Path,
+) -> bool:
+    if cache_path is None:
+        return False
+    try:
+        if not cache_path.is_file() or cache_path.stat().st_size <= 0:
+            return False
+        link_or_copy_file(cache_path, destination)
+    except OSError:
+        return False
+    return destination.is_file() and destination.stat().st_size > 0
+
+
+def _store_prepared_broll_cache(
+    cache_path: Path | None,
+    prepared: Path,
+) -> None:
+    if cache_path is None:
+        return
+    try:
+        if not prepared.is_file() or prepared.stat().st_size <= 0:
+            return
+        with _PREPARED_BROLL_CACHE_LOCK:
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            temporary = cache_path.with_name(
+                f".{cache_path.name}.{uuid4().hex}.tmp"
+            )
+            try:
+                link_or_copy_file(prepared, temporary)
+                os.replace(temporary, cache_path)
+            finally:
+                temporary.unlink(missing_ok=True)
+    except OSError:
+        return
+
+
 _VAULT_RECORD_PROVIDERS = frozenset({"vf_vault", "vault"})
 
 
@@ -198,6 +296,88 @@ def _vault_id_from_placement(placement: BrollPlacement) -> int:
 _EXTERNAL_INGEST_PROVIDERS = frozenset(
     {"pexels", "pixabay", "unsplash", "coverr"}
 )
+
+
+def _job_vault_data_dir_candidates(job_path: Path) -> list[str]:
+    if not job_path.is_file():
+        return []
+    try:
+        payload = json.loads(
+            job_path.read_text(encoding="utf-8-sig")
+        )
+    except (OSError, ValueError):
+        return []
+    if not isinstance(payload, dict):
+        return []
+    candidates: list[str] = []
+    for source in (payload, payload.get("meta")):
+        if not isinstance(source, dict):
+            continue
+        for key in ("vault_data_dir", "vault_dir", "data_dir"):
+            raw = source.get(key)
+            if isinstance(raw, str) and raw.strip():
+                candidates.append(raw.strip())
+    return candidates
+
+
+def _catalog_vault_data_dir_candidates(
+    catalog: Mapping[str, Mapping[str, Any]],
+) -> list[str]:
+    candidates: list[str] = []
+    for entry in catalog.values():
+        if not isinstance(entry, Mapping):
+            continue
+        for key in ("vault_data_dir", "vault_dir", "data_dir"):
+            raw = entry.get(key)
+            if isinstance(raw, str) and raw.strip():
+                candidates.append(raw.strip())
+    return candidates
+
+
+def _resolve_broll_vault_data_dir(
+    vault_data_dir: str | Path | None,
+    *,
+    job_path: Path,
+    catalog: Mapping[str, Mapping[str, Any]],
+) -> Path:
+    if vault_data_dir is not None and str(vault_data_dir).strip():
+        return vault_adapter.resolve_vault_data_dir(vault_data_dir)
+    for raw in (
+        *_job_vault_data_dir_candidates(job_path),
+        *_catalog_vault_data_dir_candidates(catalog),
+    ):
+        candidate = Path(raw).expanduser()
+        if not candidate.is_absolute():
+            candidate = job_path.parent / candidate
+        return candidate.resolve()
+    return vault_adapter.resolve_vault_data_dir(None)
+
+
+def _filter_active_vault_ids(
+    asset_ids: Sequence[int],
+    data_dir: Path,
+) -> tuple[list[int], list[int]]:
+    requested = list(dict.fromkeys(int(item) for item in asset_ids))
+    db_path = Path(data_dir) / "broll.db"
+    if not requested or not db_path.is_file():
+        return requested, []
+    try:
+        with sqlite3.connect(
+            f"file:{db_path.as_posix()}?mode=ro",
+            uri=True,
+        ) as connection:
+            placeholders = ",".join("?" for _ in requested)
+            rows = connection.execute(
+                f"SELECT id FROM assets WHERE id IN ({placeholders})",
+                requested,
+            ).fetchall()
+    except sqlite3.Error:
+        return requested, []
+    found = {int(row[0]) for row in rows}
+    return (
+        [item for item in requested if item in found],
+        [item for item in requested if item not in found],
+    )
 
 
 def _vault_ingest_command(
@@ -327,6 +507,15 @@ def _prepare_cover_image(
     dest: Path,
     profile: KdenliveProfile,
 ) -> Path:
+    cache_path = _prepared_broll_cache_path(
+        source,
+        operation="cover_image",
+        profile=profile,
+        fit_mode="cover",
+        suffix=".png",
+    )
+    if _restore_prepared_broll_cache(cache_path, dest):
+        return dest.resolve()
     dest.parent.mkdir(parents=True, exist_ok=True)
     target_size = (
         _even_dimension(profile.width * 1.20),
@@ -347,6 +536,7 @@ def _prepare_cover_image(
         raise ValueError("invalid_image_asset") from exc
     finally:
         temporary.unlink(missing_ok=True)
+    _store_prepared_broll_cache(cache_path, dest)
     return dest.resolve()
 
 
@@ -391,6 +581,15 @@ def _prepare_blur_bg_image(
     dest: Path,
     profile: KdenliveProfile,
 ) -> Path:
+    cache_path = _prepared_broll_cache_path(
+        source,
+        operation="blur_bg_image",
+        profile=profile,
+        fit_mode="blur_bg",
+        suffix=".png",
+    )
+    if _restore_prepared_broll_cache(cache_path, dest):
+        return dest.resolve()
     target_size = (
         _even_dimension(profile.width * 1.20),
         _even_dimension(profile.height * 1.20),
@@ -407,7 +606,11 @@ def _prepare_blur_bg_image(
             (target_size[1] - foreground.height) // 2,
         )
         canvas.paste(foreground, offset)
-    return _save_png_atomic(canvas.convert("RGB"), dest)
+    _store_prepared_broll_cache(
+        cache_path,
+        _save_png_atomic(canvas.convert("RGB"), dest),
+    )
+    return dest.resolve()
 
 
 def _prepare_contain_rgba(
@@ -415,6 +618,15 @@ def _prepare_contain_rgba(
     dest: Path,
     profile: KdenliveProfile,
 ) -> Path:
+    cache_path = _prepared_broll_cache_path(
+        source,
+        operation="contain_rgba",
+        profile=profile,
+        fit_mode="custom_bg",
+        suffix=".png",
+    )
+    if _restore_prepared_broll_cache(cache_path, dest):
+        return dest.resolve()
     target_size = (
         _even_dimension(profile.width * 1.20),
         _even_dimension(profile.height * 1.20),
@@ -428,7 +640,11 @@ def _prepare_contain_rgba(
             (target_size[1] - foreground.height) // 2,
         )
         canvas.paste(foreground, offset, foreground)
-    return _save_png_atomic(canvas, dest)
+    _store_prepared_broll_cache(
+        cache_path,
+        _save_png_atomic(canvas, dest),
+    )
+    return dest.resolve()
 
 
 def _prepare_video_clip(
@@ -447,6 +663,17 @@ def _prepare_video_clip(
     second ``avfilter.crop`` on top of it. The output duration is
     the exact slot duration (looped when the source window is short).
     """
+    cache_path = _prepared_broll_cache_path(
+        source,
+        operation="video_clip",
+        profile=profile,
+        fit_mode="cover",
+        suffix=".mkv",
+        source_in_sec=source_in_sec,
+        duration_sec=duration_sec,
+    )
+    if _restore_prepared_broll_cache(cache_path, dest):
+        return dest.resolve()
     dest.parent.mkdir(parents=True, exist_ok=True)
     temporary = dest.with_name(f"{dest.stem}.tmp.{uuid4().hex}{dest.suffix}")
     width = int(profile.width)
@@ -492,6 +719,7 @@ def _prepare_video_clip(
         temporary.replace(dest)
     finally:
         temporary.unlink(missing_ok=True)
+    _store_prepared_broll_cache(cache_path, dest)
     return dest.resolve()
 
 
@@ -504,6 +732,17 @@ def _prepare_blur_bg_video(
     profile: KdenliveProfile,
     probe: Any,
 ) -> Path:
+    cache_path = _prepared_broll_cache_path(
+        source,
+        operation="blur_bg_video",
+        profile=profile,
+        fit_mode="blur_bg",
+        suffix=".mkv",
+        source_in_sec=source_in_sec,
+        duration_sec=duration_sec,
+    )
+    if _restore_prepared_broll_cache(cache_path, dest):
+        return dest.resolve()
     dest.parent.mkdir(parents=True, exist_ok=True)
     temporary = dest.with_name(f"{dest.stem}.tmp.{uuid4().hex}{dest.suffix}")
     width = int(profile.width)
@@ -550,6 +789,7 @@ def _prepare_blur_bg_video(
         temporary.replace(dest)
     finally:
         temporary.unlink(missing_ok=True)
+    _store_prepared_broll_cache(cache_path, dest)
     return dest.resolve()
 
 
@@ -562,6 +802,17 @@ def _prepare_custom_fg_video(
     profile: KdenliveProfile,
     probe: Any,
 ) -> Path:
+    cache_path = _prepared_broll_cache_path(
+        source,
+        operation="custom_fg_video",
+        profile=profile,
+        fit_mode="custom_bg",
+        suffix=".webm",
+        source_in_sec=source_in_sec,
+        duration_sec=duration_sec,
+    )
+    if _restore_prepared_broll_cache(cache_path, dest):
+        return dest.resolve()
     dest.parent.mkdir(parents=True, exist_ok=True)
     temporary = dest.with_name(f"{dest.stem}.tmp.{uuid4().hex}{dest.suffix}")
     width = int(profile.width)
@@ -616,6 +867,7 @@ def _prepare_custom_fg_video(
         temporary.replace(dest)
     finally:
         temporary.unlink(missing_ok=True)
+    _store_prepared_broll_cache(cache_path, dest)
     return dest.resolve()
 
 
@@ -1040,6 +1292,36 @@ def _prepare_single_placement(
         f"{placement.kind}: {placement.asset_id}",
     )
     return entry, bg_entry, warning
+
+
+def source_broll_paths_from_job_state(
+    job_state: JobState | Mapping[str, Any] | str | Path,
+) -> list[Path]:
+    """Extract resolved ``role="b_roll_source"`` paths from ``JobState.inputs``."""
+    if isinstance(job_state, JobState):
+        job = job_state
+    elif isinstance(job_state, Mapping):
+        job = JobState.model_validate(dict(job_state))
+    else:
+        path = Path(job_state).expanduser()
+        if not path.is_file():
+            return []
+        try:
+            job = read_json_model(path, JobState)
+        except Exception:  # noqa: BLE001 - unreadable job state has no sources
+            return []
+    base = Path(job.project_dir).expanduser() if job.project_dir else Path.cwd()
+    result: list[Path] = []
+    for item in job.inputs:
+        if item.role != "b_roll_source":
+            continue
+        candidate = Path(item.path).expanduser()
+        if not candidate.is_absolute():
+            candidate = base / candidate
+        resolved = candidate.resolve()
+        if resolved not in result:
+            result.append(resolved)
+    return result
 
 
 def _load_transcript_for_broll(
@@ -1670,16 +1952,30 @@ def apply_broll_project(
     vault_runner: object | None = None,
     record_vault_use: bool = True,
     ingest_external_to_vault: bool = False,
+    defer_compile: bool = False,
 ) -> BrollApplyResult:
     """Compile B-roll placements into a cumulative Kdenlive project."""
     _apply_started = time.perf_counter()
     configure_clean_cli()
     if job_state_path is None and video_path is None:
         raise ValueError("missing_broll_input")
-    parsed = [
-        item if isinstance(item, BrollPlacement) else BrollPlacement.model_validate(item)
-        for item in placements
-    ]
+    parsed: list[BrollPlacement] = []
+    for item in placements:
+        if isinstance(item, BrollPlacement):
+            parsed.append(item)
+            continue
+        raw = dict(item)
+        auto_requested = (
+            "pip_corner" in raw
+            and str(raw.get("pip_corner") or "").strip().lower()
+            in {"", "auto"}
+        )
+        if auto_requested:
+            raw["pip_corner"] = "bottom_right"
+        placement = BrollPlacement.model_validate(raw)
+        if auto_requested and placement.pip_narrator:
+            placement = placement.model_copy(update={"pip_corner": "auto"})
+        parsed.append(placement)
     if not parsed:
         raise ValueError("empty_broll_placements")
     output = Path(output_dir)
@@ -1727,20 +2023,35 @@ def apply_broll_project(
         )
     base = _load_base_timeline(job, job_path)
     profile = base.profile
-    if avoid_screen_recording:
-        scene_map = load_scene_map(job)
-        if scene_map is not None:
-            screen_duration = (
-                float(transcript.edited_duration_sec)
-                if transcript is not None
-                else float(base.edited_duration_sec)
-            )
-            parsed, _screen_warnings = _reposition_placements_out_of_screen(
-                parsed,
-                scene_map=scene_map,
-                duration_sec=screen_duration,
-            )
-            _overlap_warnings.extend(_screen_warnings)
+    scene_map = load_scene_map(job)
+    if avoid_screen_recording and scene_map is not None:
+        screen_duration = (
+            float(transcript.edited_duration_sec)
+            if transcript is not None
+            else float(base.edited_duration_sec)
+        )
+        parsed, _screen_warnings = _reposition_placements_out_of_screen(
+            parsed,
+            scene_map=scene_map,
+            duration_sec=screen_duration,
+        )
+        _overlap_warnings.extend(_screen_warnings)
+    if any(placement.pip_narrator for placement in parsed):
+        resolved_pip: list[BrollPlacement] = []
+        for placement in parsed:
+            raw_corner = str(placement.pip_corner or "").strip().lower()
+            if placement.pip_narrator and raw_corner in {"", "auto"}:
+                corner = choose_safe_pip_corner(
+                    scene_map,
+                    float(placement.start_sec),
+                    float(placement.end_sec),
+                    has_bottom_captions=True,
+                )
+                placement = placement.model_copy(
+                    update={"pip_corner": corner}
+                )
+            resolved_pip.append(placement)
+        parsed = resolved_pip
     catalog = _load_broll_catalogs(output, job_path)
     resolved: list[tuple[BrollPlacement, Path]] = []
     for placement_index, placement in enumerate(parsed):
@@ -2037,7 +2348,7 @@ def apply_broll_project(
         stage="broll",
         base_video=job.base_video or job.source_video,
         assets=assets,
-        kdenlive_path=str(kdenlive_path.resolve()),
+        kdenlive_path="" if defer_compile else str(kdenlive_path.resolve()),
         created_at_utc=datetime.now(UTC).isoformat(),
         meta={
             "applied_video_paths": applied_video_paths,
@@ -2051,17 +2362,20 @@ def apply_broll_project(
         if _layout is not None
         else output / "manifests" / "broll.json"
     )
-    with transactional_stage(job_path, manifest_path):
-        upsert_stage_manifest(
-            job_path,
-            manifest,
-            manifest_path,
-            kdenlive_path=kdenlive_path,
-        )
-        compile_envelope_kdenlive(job_path, kdenlive_path)
-        if stage_path is not None:
-            stage_path.parent.mkdir(parents=True, exist_ok=True)
-            copy_kdenlive_with_sidecar(kdenlive_path, stage_path)
+    if defer_compile:
+        write_json_atomic(manifest_path, manifest)
+    else:
+        with transactional_stage(job_path, manifest_path):
+            upsert_stage_manifest(
+                job_path,
+                manifest,
+                manifest_path,
+                kdenlive_path=kdenlive_path,
+            )
+            compile_envelope_kdenlive(job_path, kdenlive_path)
+            if stage_path is not None:
+                stage_path.parent.mkdir(parents=True, exist_ok=True)
+                copy_kdenlive_with_sidecar(kdenlive_path, stage_path)
     vault_asset_ids: list[int] = []
     vault_media_types: dict[int, str] = {}
     for placement, _resolved_local in resolved:
@@ -2071,18 +2385,46 @@ def apply_broll_project(
             if vault_id not in vault_asset_ids:
                 vault_asset_ids.append(vault_id)
     if record_vault_use and vault_asset_ids:
-        try:
-            resolved_vault_data_dir = vault_adapter.resolve_vault_data_dir(
-                vault_data_dir,
-            )
-            vault_adapter.record_use(
+        resolved_vault_data_dir = _resolve_broll_vault_data_dir(
+            vault_data_dir,
+            job_path=job_path,
+            catalog=catalog,
+        )
+        _vault_dir_configured = bool(
+            (vault_data_dir is not None and str(vault_data_dir).strip())
+            or str(os.environ.get("VF_VAULT_DATA_DIR") or "").strip()
+            or _job_vault_data_dir_candidates(job_path)
+            or _catalog_vault_data_dir_candidates(catalog)
+        )
+        if _vault_dir_configured:
+            valid_vault_ids, missing_vault_ids = _filter_active_vault_ids(
                 vault_asset_ids,
-                media_types=vault_media_types,
-                data_dir=resolved_vault_data_dir,
-                runner=vault_runner,  # type: ignore[arg-type]
+                resolved_vault_data_dir,
             )
-        except vault_adapter.VaultAdapterError as exc:
-            warnings.append(f"vault_record_use_failed: {exc.code}")
+        else:
+            valid_vault_ids, missing_vault_ids = list(vault_asset_ids), []
+        diagnostics = (
+            f"vault_data_dir={resolved_vault_data_dir}; "
+            f"asset_ids={vault_asset_ids}"
+        )
+        if missing_vault_ids:
+            warnings.append(
+                "vault_record_use_failed: asset_not_found "
+                f"({diagnostics})"
+            )
+        if valid_vault_ids:
+            try:
+                vault_adapter.record_use(
+                    valid_vault_ids,
+                    media_types=vault_media_types,
+                    data_dir=resolved_vault_data_dir,
+                    runner=vault_runner,  # type: ignore[arg-type]
+                )
+            except vault_adapter.VaultAdapterError as exc:
+                warnings.append(
+                    f"vault_record_use_failed: {exc.code} "
+                    f"({diagnostics})"
+                )
     if ingest_external_to_vault:
         try:
             _ingest_external_placements_to_vault(
@@ -2094,15 +2436,16 @@ def apply_broll_project(
         except Exception as exc:  # noqa: BLE001 - best-effort ingest warning
             code = str(getattr(exc, "code", "") or type(exc).__name__)
             warnings.append(f"vault_ingest_external_failed:{code}")
-    try:
-        record_stage_metric(
-            output,
-            "broll",
-            time.perf_counter() - _apply_started,
-            {"placement_count": len(assets)},
-        )
-    except Exception as exc:  # noqa: BLE001 - reported in warnings
-        warnings.append(f"run_metrics_failed: {type(exc).__name__}")
+    if not defer_compile:
+        try:
+            record_stage_metric(
+                output,
+                "broll",
+                time.perf_counter() - _apply_started,
+                {"placement_count": len(assets)},
+            )
+        except Exception as exc:  # noqa: BLE001 - reported in warnings
+            warnings.append(f"run_metrics_failed: {type(exc).__name__}")
     review_path: Path | None = None
     if generate_review_html:
         review_path = build_review_html(
@@ -2115,7 +2458,7 @@ def apply_broll_project(
         )
     return BrollApplyResult(
         output_dir=str(output.resolve()),
-        kdenlive_path=str(kdenlive_path.resolve()),
+        kdenlive_path="" if defer_compile else str(kdenlive_path.resolve()),
         manifest_path=str(manifest_path.resolve()),
         review_html_path=(str(review_path.resolve()) if review_path is not None else ""),
         job_state_path=str(job_path.resolve()),
@@ -2167,53 +2510,60 @@ def _placements_from_manifest(
         if transition not in {"auto", "fade", "cut"}:
             transition = "auto"
         candidate_id = by_local.get(asset.path) or by_source.get(asset.source_url or "", "") or ""
-        placements.append(
-            BrollPlacement(
-                asset_id=asset.asset_id,
-                candidate_id=candidate_id,
-                local_path=asset.path,
-                kind="image" if asset.kind == "image" else "video",
-                start_sec=float(asset.start_sec),
-                end_sec=float(asset.end_sec),
-                motion=motion,  # type: ignore[arg-type]
-                fade_in_sec=(int(meta.get("video_fade_in_frames") or 0) / fps),
-                fade_out_sec=(int(meta.get("video_fade_out_frames") or 0) / fps),
-                transition=transition,  # type: ignore[arg-type]
-                z_hint=int(asset.z_hint),
-                approved=bool(asset.approved),
-                provider=asset.provider,
-                creator=asset.creator,
-                license=asset.license,
-                license_version=asset.license_version,
-                source_url=asset.source_url,
-                pip_narrator=bool(meta.get("pip_narrator", False)),
-                pip_corner=str(meta.get("pip_corner") or "bottom_right"),
-                pip_source_path=str(meta.get("pip_source_path") or ""),
-                pip_face_box=(
-                    [float(value) for value in raw_face_box]
-                    if isinstance(
-                        (raw_face_box := meta.get("pip_face_box")), list
-                    )
-                    else None
-                ),
-                peak_frame_ms=int(
-                    meta.get("peak_frame_ms")
-                    or (
-                        meta.get("timing", {}).get("peak_frame_ms", 0)
-                        if isinstance(meta.get("timing"), dict)
-                        else 0
-                    )
-                    or 0
-                ),
-                has_alpha=bool(meta.get("has_alpha", False)),
-                vault_asset_id=int(meta.get("vault_asset_id") or 0),
-                tags=[
-                    str(tag)
-                    for tag in (meta.get("tags") if isinstance(meta.get("tags"), list) else [])
-                ],
-                use_vault_broll=bool(meta.get("use_vault_broll", False)),
-            )
+        pip_narrator_value = bool(meta.get("pip_narrator", False))
+        raw_pip_corner = meta.get("pip_corner")
+        placement = BrollPlacement(
+            asset_id=asset.asset_id,
+            candidate_id=candidate_id,
+            local_path=asset.path,
+            kind="image" if asset.kind == "image" else "video",
+            start_sec=float(asset.start_sec),
+            end_sec=float(asset.end_sec),
+            motion=motion,  # type: ignore[arg-type]
+            fade_in_sec=(int(meta.get("video_fade_in_frames") or 0) / fps),
+            fade_out_sec=(int(meta.get("video_fade_out_frames") or 0) / fps),
+            transition=transition,  # type: ignore[arg-type]
+            z_hint=int(asset.z_hint),
+            approved=bool(asset.approved),
+            provider=asset.provider,
+            creator=asset.creator,
+            license=asset.license,
+            license_version=asset.license_version,
+            source_url=asset.source_url,
+            pip_narrator=pip_narrator_value,
+            pip_corner=str(raw_pip_corner or "bottom_right"),
+            pip_source_path=str(meta.get("pip_source_path") or ""),
+            pip_face_box=(
+                [float(value) for value in raw_face_box]
+                if isinstance(
+                    (raw_face_box := meta.get("pip_face_box")), list
+                )
+                else None
+            ),
+            peak_frame_ms=int(
+                meta.get("peak_frame_ms")
+                or (
+                    meta.get("timing", {}).get("peak_frame_ms", 0)
+                    if isinstance(meta.get("timing"), dict)
+                    else 0
+                )
+                or 0
+            ),
+            has_alpha=bool(meta.get("has_alpha", False)),
+            vault_asset_id=int(meta.get("vault_asset_id") or 0),
+            tags=[
+                str(tag)
+                for tag in (meta.get("tags") if isinstance(meta.get("tags"), list) else [])
+            ],
+            use_vault_broll=bool(meta.get("use_vault_broll", False)),
         )
+        if (
+            pip_narrator_value
+            and "pip_corner" in meta
+            and str(raw_pip_corner or "").strip().lower() in {"", "auto"}
+        ):
+            placement = placement.model_copy(update={"pip_corner": "auto"})
+        placements.append(placement)
     return placements
 
 

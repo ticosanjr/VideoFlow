@@ -1003,3 +1003,170 @@ def test_single_short_bottom_media_caps_loops_and_extends_tail(
     assert cursor == 900
     report = validate_kdenlive_file(Path(result.kdenlive_path))
     assert report["ok"] is True
+
+
+def test_split_screen_rect_uses_cropped_presenter_geometry(
+    tmp_path: Path,
+) -> None:
+    video = _make_video(
+        tmp_path / "split_source.mp4",
+        size="1920x1080",
+        seconds=3.0,
+        color="blue",
+        audio=False,
+    )
+    transcript = _vertical_transcript(
+        video, width=1920, height=1080, duration=3.0
+    )
+    bottom = _make_video(
+        tmp_path / "split_bottom.mp4",
+        size="640x360",
+        seconds=3.0,
+        color="green",
+        audio=False,
+    )
+    result = create_short_project(
+        output_dir=tmp_path / "split_clean",
+        start_sec=0.0,
+        end_sec=2.5,
+        video_path=video,
+        transcript_path=transcript,
+        layout="split_screen",
+        bottom_media_path=str(bottom),
+        track_face=False,
+        short_name="short_split_clean",
+    )
+    payload = json.loads(
+        Path(result.base_timeline_path).read_text(encoding="utf-8")
+    )
+    v1 = next(
+        track for track in payload["tracks"]
+        if track["kind"] == "video" and track["name"] == "V1"
+    )
+    clip = v1["clips"][0]
+    crop = clip["crop"]
+    assert crop is not None
+    crop_width = 1920 - int(crop["left"]) - int(crop["right"])
+    crop_height = 1080 - int(crop["top"]) - int(crop["bottom"])
+    assert (crop_width, crop_height) == (1215, 1080)
+    rect = clip["transform_keyframes"][0]
+    assert (
+        rect["x"],
+        rect["y"],
+        rect["width"],
+        rect["height"],
+    ) == (0, 0, 1080, 960)
+    raw = Path(result.kdenlive_path).read_text(encoding="utf-8")
+    assert "-314 0 1707 960" not in raw
+    assert "=0 0 1080 960" in raw
+
+
+def test_screen_speaker_split_limits_zoom_and_validates_without_v2_warning(
+    tmp_path: Path,
+) -> None:
+    from vf_core.validator import validate_final_project
+
+    video = _make_video(
+        tmp_path / "speaker_source.mp4",
+        size="1920x1080",
+        seconds=3.0,
+        color="blue",
+        audio=False,
+    )
+    transcript = _vertical_transcript(
+        video, width=1920, height=1080, duration=3.0
+    )
+    result = create_short_project(
+        output_dir=tmp_path / "speaker_clean",
+        start_sec=0.0,
+        end_sec=2.5,
+        video_path=video,
+        transcript_path=transcript,
+        layout="screen_speaker_split",
+        track_face=False,
+        short_name="short_speaker_clean",
+    )
+    payload = json.loads(
+        Path(result.base_timeline_path).read_text(encoding="utf-8")
+    )
+    v1 = next(
+        track for track in payload["tracks"]
+        if track["kind"] == "video" and track["name"] == "V1"
+    )
+    rect = v1["clips"][0]["transform_keyframes"][0]
+    assert int(rect["width"]) <= 2376
+    assert int(rect["width"]) > 1080
+    raw = Path(result.kdenlive_path).read_text(encoding="utf-8")
+    assert "4320" not in raw
+    report = validate_final_project(
+        Path(result.kdenlive_path),
+        Path(result.job_state_path),
+        write_reports=False,
+    )
+    assert report["ok"] is True, report["errors"]
+    assert (
+        report["timeline_sync"]["unplanned_v2_overlay_at_zero"]
+        is False
+    )
+    assert "unplanned_v2_overlay_at_zero" not in report["warnings"]
+
+
+def test_broll_with_face_pip_frames_v1_and_validates_short(
+    tmp_path: Path,
+) -> None:
+    from vf_core.validator import validate_final_project
+
+    presenter = _make_video(
+        tmp_path / "derived_source.mp4",
+        size="1920x1080",
+        seconds=3.0,
+        color="blue",
+        audio=False,
+    )
+    broll = _make_video(
+        tmp_path / "derived_broll.mp4",
+        size="1280x720",
+        seconds=3.0,
+        color="green",
+        audio=False,
+    )
+    transcript = _vertical_transcript(
+        presenter, width=1920, height=1080, duration=3.0
+    )
+    result = create_short_project(
+        output_dir=tmp_path / "derived_clean",
+        start_sec=0.0,
+        end_sec=2.5,
+        video_path=presenter,
+        transcript_path=transcript,
+        layout="broll_with_face_pip",
+        bottom_media_path=str(broll),
+        track_face=False,
+        short_name="short_derived_clean",
+    )
+    payload = json.loads(
+        Path(result.base_timeline_path).read_text(encoding="utf-8")
+    )
+    v1 = next(
+        track for track in payload["tracks"]
+        if track["kind"] == "video" and track["name"] == "V1"
+    )
+    assert v1["clips"]
+    rect = v1["clips"][0]["transform_keyframes"][0]
+    assert (
+        rect["x"],
+        rect["y"],
+        rect["width"],
+        rect["height"],
+    ) == (0, 0, 1080, 1920)
+    report = validate_final_project(
+        Path(result.kdenlive_path),
+        Path(result.job_state_path),
+        write_reports=False,
+    )
+    assert report["ok"] is True, report["errors"]
+    assert (
+        report["timeline_sync"]["unplanned_v2_overlay_at_zero"]
+        is False
+    )
+    assert "unplanned_v2_overlay_at_zero" not in report["warnings"]

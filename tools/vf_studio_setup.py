@@ -1,4 +1,4 @@
-"""Unified VideoFlow 1.0.3 setup, registry and local OpenCode preparer.
+"""Unified VideoFlow 1.0.4 setup, registry and local OpenCode preparer.
 
 The script is intentionally stdlib-only so it can run directly with
 ``uv run --no-project python tools/vf_studio_setup.py ...`` before the
@@ -293,6 +293,56 @@ def _read_config(path: Path) -> dict[str, Any]:
     return payload
 
 
+def _normalized_command_path(path: Path) -> str:
+    return str(path).replace("\\", "/").casefold()
+
+
+def _prune_stale_workspace_mcps(
+    mcp_config: dict[str, Any],
+    registry: Mapping[str, Any],
+    base: Path,
+) -> None:
+    """Remove legacy workspace commands pointing to missing packages/Legado."""
+    registered_names = {
+        str(mcp.get("name") or "")
+        for mcp in registry.get("mcps", [])
+        if isinstance(mcp, Mapping)
+    }
+    valid_dirs: set[str] = set()
+    for mcp in registry.get("mcps", []):
+        if not isinstance(mcp, Mapping):
+            continue
+        try:
+            project = _resolve_package_dir(base, str(mcp["project"]))
+        except SetupError:
+            continue
+        valid_dirs.add(_normalized_command_path(project.resolve()))
+    packages_root = _normalized_command_path((base / "packages").resolve())
+    for name in list(mcp_config):
+        if name in registered_names:
+            continue
+        entry = mcp_config.get(name)
+        if not isinstance(entry, Mapping):
+            continue
+        command = entry.get("command")
+        if not isinstance(command, list):
+            continue
+        tokens = [str(token).replace("\\", "/").casefold() for token in command]
+        if any("legado/" in token or token.endswith("/legado") for token in tokens):
+            mcp_config.pop(name, None)
+            continue
+        package_tokens = [
+            token
+            for token in tokens
+            if packages_root in token or "/packages/vf-" in token
+        ]
+        if package_tokens and not any(
+            any(valid in token for valid in valid_dirs)
+            for token in package_tokens
+        ):
+            mcp_config.pop(name, None)
+
+
 def _write_config(path: Path, payload: dict[str, Any]) -> None:
     target = Path(path)
     had_bom = False
@@ -343,9 +393,9 @@ def _combined_agents(
     recipes: Sequence[Mapping[str, Any]] | None = None,
 ) -> str:
     lines = [
-        "# VideoFlow 1.0.3 — MCPs locais",
+        "# VideoFlow 1.0.4 — MCPs locais",
         "",
-        "Esta pasta reúne os MCPs do workspace VideoFlow 1.0.3:",
+        "Esta pasta reúne os MCPs do workspace VideoFlow 1.0.4:",
         "",
     ]
     for mcp in mcps:
@@ -504,6 +554,7 @@ def register_mcps(
         payload["mcp"] = mcp_config
     if not isinstance(mcp_config, dict):
         raise SetupError(f"mcp in {config_path} must be a JSON object")
+    _prune_stale_workspace_mcps(mcp_config, registry, base)
 
     for mcp in available:
         name = str(mcp["name"])
@@ -627,7 +678,7 @@ def create_quick_test(
         seed_readme.write_text(
             "\n".join(
                 [
-                    "vault_seed do VideoFlow 1.0.3",
+                    "vault_seed do VideoFlow 1.0.4",
                     "",
                     "Coloque aqui assets locais (vídeos, fotos, SFX, músicas)",
                     "para ingerir no vf-vault durante o teste/showcase.",
@@ -641,7 +692,7 @@ def create_quick_test(
         readme.write_text(
             "\n".join(
                 [
-                    "TesteRapido do VideoFlow 1.0.3",
+                    "TesteRapido do VideoFlow 1.0.4",
                     "",
                     "Abra o OpenCode nesta pasta para testar os MCPs.",
                     "Config local: opencode.json | Guias: MCP_GUIDES/",

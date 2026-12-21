@@ -15,6 +15,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from PIL import Image, ImageDraw, UnidentifiedImageError
 
@@ -121,6 +122,116 @@ def _extract_frame_png(
     return dest_png.is_file() and dest_png.stat().st_size > 0
 
 
+def _render_project_mkv(
+    melt: Path,
+    project: Path,
+    mkv_path: Path,
+    *,
+    timeout_sec: float,
+    cancel_event: threading.Event | None = None,
+) -> bool:
+    if cancel_event is not None and cancel_event.is_set():
+        return False
+    command = [
+        str(melt),
+        str(project),
+        "-consumer",
+        f"avformat:{mkv_path}",
+        "f=matroska",
+        "vcodec=libx264",
+        "pix_fmt=yuv420p",
+        "acodec=aac",
+        "terminate_on_pause=1",
+    ]
+    _run_melt(
+        command,
+        cwd=project.parent,
+        timeout=float(timeout_sec),
+        env=_melt_env(melt),
+    )
+    return mkv_path.is_file() and mkv_path.stat().st_size > 0
+
+
+class _FallbackMkvCache:
+    """Render one fallback project MKV per QA sheet call."""
+
+    def __init__(
+        self,
+        path: Path,
+        *,
+        melt: Path,
+        project: Path,
+        timeout_sec: float,
+        cancel_event: threading.Event | None = None,
+    ) -> None:
+        self.path = path
+        self._melt = melt
+        self._project = project
+        self._timeout_sec = timeout_sec
+        self._cancel_event = cancel_event
+        self._lock = threading.Lock()
+        self._attempted = False
+        self._ok = False
+        self._error: CoreMediaError | None = None
+
+    def ensure_rendered(self) -> bool:
+        with self._lock:
+            if self._attempted:
+                if self._error is not None:
+                    raise self._error
+                return self._ok
+            self._attempted = True
+            if (
+                self._cancel_event is not None
+                and self._cancel_event.is_set()
+            ):
+                self._ok = False
+                return False
+            try:
+                self._ok = _render_project_mkv(
+                    self._melt,
+                    self._project,
+                    self.path,
+                    timeout_sec=self._timeout_sec,
+                    cancel_event=self._cancel_event,
+                )
+            except CoreMediaError as exc:
+                self._error = exc
+                raise
+            return self._ok
+
+
+def _extract_frame_from_mkv(
+    mkv_path: Path,
+    dest_png: Path,
+    *,
+    frame: int,
+    fps: float,
+    timeout_sec: float,
+    cancel_event: threading.Event | None = None,
+) -> bool:
+    if cancel_event is not None and cancel_event.is_set():
+        return False
+    timestamp = frame / fps if fps > 0 else 0.0
+    ffmpeg = find_ffmpeg()
+    run_ffmpeg_safe(
+        [
+            ffmpeg,
+            "-y",
+            "-ss",
+            f"{timestamp:.6f}",
+            "-i",
+            str(mkv_path),
+            "-frames:v",
+            "1",
+            str(dest_png),
+        ],
+        timeout=float(timeout_sec),
+        stage="vf_core_qa_fallback_frame",
+    )
+    return dest_png.is_file() and dest_png.stat().st_size > 0
+
+
 def _fallback_frame_via_mkv(
     melt: Path,
     project: Path,
@@ -130,48 +241,39 @@ def _fallback_frame_via_mkv(
     timeout_sec: float,
     fps: float,
     cancel_event: threading.Event | None = None,
+    fallback_cache: _FallbackMkvCache | None = None,
 ) -> bool:
     if cancel_event is not None and cancel_event.is_set():
         return False
+    if fallback_cache is not None:
+        if not fallback_cache.ensure_rendered():
+            return False
+        return _extract_frame_from_mkv(
+            fallback_cache.path,
+            dest_png,
+            frame=frame,
+            fps=fps,
+            timeout_sec=timeout_sec,
+            cancel_event=cancel_event,
+        )
     with tempfile.TemporaryDirectory(prefix="vf_core_qa_mkv_") as raw:
         mkv_path = Path(raw) / "project.mkv"
-        command = [
-            str(melt),
-            str(project),
-            "-consumer",
-            f"avformat:{mkv_path}",
-            "f=matroska",
-            "vcodec=libx264",
-            "pix_fmt=yuv420p",
-            "acodec=aac",
-            "terminate_on_pause=1",
-        ]
-        _run_melt(
-            command,
-            cwd=project.parent,
-            timeout=float(timeout_sec),
-            env=_melt_env(melt),
-        )
-        if not mkv_path.is_file():
+        if not _render_project_mkv(
+            melt,
+            project,
+            mkv_path,
+            timeout_sec=timeout_sec,
+            cancel_event=cancel_event,
+        ):
             return False
-        timestamp = frame / fps if fps > 0 else 0.0
-        ffmpeg = find_ffmpeg()
-        run_ffmpeg_safe(
-            [
-                ffmpeg,
-                "-y",
-                "-ss",
-                f"{timestamp:.6f}",
-                "-i",
-                str(mkv_path),
-                "-frames:v",
-                "1",
-                str(dest_png),
-            ],
-            timeout=float(timeout_sec),
-            stage="vf_core_qa_fallback_frame",
+        return _extract_frame_from_mkv(
+            mkv_path,
+            dest_png,
+            frame=frame,
+            fps=fps,
+            timeout_sec=timeout_sec,
+            cancel_event=cancel_event,
         )
-    return dest_png.is_file() and dest_png.stat().st_size > 0
 
 
 def _qa_time_budget(
@@ -593,6 +695,7 @@ def generate_qa_contact_sheet(
         frame: int,
         label: str,
         frames_dir: Path,
+        fallback_cache: _FallbackMkvCache,
     ) -> tuple[int, Path, str, str, BaseException | None]:
         if cancel_event.is_set() or time.monotonic() > deadline:
             cancel_event.set()
@@ -616,6 +719,7 @@ def generate_qa_contact_sheet(
                     timeout_sec=per_frame_timeout,
                     fps=fps,
                     cancel_event=cancel_event,
+                    fallback_cache=fallback_cache,
                 )
         except CoreMediaError as exc:
             cancel_event.set()
@@ -637,6 +741,13 @@ def generate_qa_contact_sheet(
     try:
         with tempfile.TemporaryDirectory(prefix="vf_core_qa_frames_") as raw:
             frames_dir = Path(raw)
+            fallback_cache = _FallbackMkvCache(
+                frames_dir / "fallback_project.mkv",
+                melt=melt,
+                project=project,
+                timeout_sec=per_frame_timeout,
+                cancel_event=cancel_event,
+            )
             if max_workers is None:
                 workers = max(1, min(3, len(labelled)))
             else:
@@ -644,7 +755,13 @@ def generate_qa_contact_sheet(
             results: dict[int, tuple[int, Path, str, str, Any]] = {}
             if workers == 1:
                 for position, (frame, label) in enumerate(labelled):
-                    outcome = _extract_one(position, frame, label, frames_dir)
+                    outcome = _extract_one(
+                        position,
+                        frame,
+                        label,
+                        frames_dir,
+                        fallback_cache,
+                    )
                     results[position] = outcome
                     if outcome[3] != "ok":
                         break
@@ -657,6 +774,7 @@ def generate_qa_contact_sheet(
                             frame,
                             label,
                             frames_dir,
+                            fallback_cache,
                         ): position
                         for position, (frame, label) in enumerate(labelled)
                     }
@@ -708,6 +826,29 @@ def generate_qa_contact_sheet(
                         "frame": frame,
                     }
                 extracted.append((frame, payload, label))
+            visual_frames: list[dict[str, Any]] = []
+            for position, (frame, frame_path, label) in enumerate(extracted):
+                with Image.open(frame_path) as image:
+                    image.load()
+                    metrics = _visual_frame_metrics(
+                        image,
+                        frame=frame,
+                        fps=fps,
+                        label=label,
+                    )
+                metrics["position"] = position
+                visual_frames.append(metrics)
+            visual_qa = {
+                "black_frames_count": sum(
+                    1 for item in visual_frames if item["is_black"]
+                ),
+                "low_contrast_frames_count": sum(
+                    1
+                    for item in visual_frames
+                    if item["is_low_contrast"]
+                ),
+                "frames": visual_frames,
+            }
             sheet_path = _build_contact_sheet(
                 extracted,
                 fps=fps,
@@ -731,6 +872,7 @@ def generate_qa_contact_sheet(
         extracted_frames=[frame for frame, _path, _label in extracted],
         fps=fps,
         labels=[label for _frame, _path, label in extracted],
+        visual_qa=visual_qa,
     )
     return {
         "ok": True,
@@ -745,6 +887,7 @@ def generate_qa_contact_sheet(
         "budget_sec": budget_sec,
         "per_frame_timeout_sec": per_frame_timeout,
         "max_workers": workers,
+        "visual_qa": visual_qa,
     }
 
 
@@ -788,6 +931,29 @@ def _build_contact_sheet(
     return sheet_path
 
 
+def _visual_frame_metrics(
+    image: Image.Image,
+    *,
+    frame: int,
+    fps: float,
+    label: str,
+) -> dict[str, Any]:
+    import numpy as _np
+
+    luma = _np.asarray(image.convert("L"), dtype=_np.float64)
+    mean_luma = float(luma.mean()) if luma.size else 0.0
+    std_luma = float(luma.std()) if luma.size else 0.0
+    return {
+        "frame": int(frame),
+        "timestamp_sec": round(frame / fps, 3) if fps > 0 else 0.0,
+        "label": label,
+        "mean_luma": round(mean_luma, 3),
+        "std_luma": round(std_luma, 3),
+        "is_black": bool(mean_luma < 8.0 and std_luma < 5.0),
+        "is_low_contrast": bool(std_luma < 10.0),
+    }
+
+
 def _write_qa_report(
     output_dir: Path,
     sheet_path: Path,
@@ -795,29 +961,89 @@ def _write_qa_report(
     extracted_frames: list[int],
     fps: float,
     labels: list[str] | None = None,
+    visual_qa: dict[str, Any] | None = None,
 ) -> Path:
     safe_labels = list(labels or [])
-    rows = "".join(
-        "<tr>"
-        f"<td>{frame}</td>"
-        f"<td>{frame / fps if fps > 0 else 0.0:.3f}</td>"
-        f"<td>{html.escape(safe_labels[i]) if i < len(safe_labels) else ''}</td>"
-        "</tr>"
-        for i, frame in enumerate(extracted_frames)
-    )
+    visual_frames: list[dict[str, Any]] = []
+    if isinstance(visual_qa, dict):
+        raw_frames = visual_qa.get("frames")
+        if isinstance(raw_frames, list):
+            visual_frames = [
+                item for item in raw_frames if isinstance(item, dict)
+            ]
+    rows_parts: list[str] = []
+    for i, frame in enumerate(extracted_frames):
+        metrics = visual_frames[i] if i < len(visual_frames) else {}
+        row_attrs = ""
+        status_cell = "<td>ok</td>"
+        if bool(metrics.get("is_black", False)):
+            row_attrs = (
+                ' class="qa-visual-alert alert" '
+                'style="background:#7f1d1d;color:#ffffff;"'
+            )
+            status_cell = (
+                '<td class="alert" style="background:#b91c1c;color:#ffffff;">'
+                "ALERTA: frame preto</td>"
+            )
+        elif bool(metrics.get("is_low_contrast", False)):
+            row_attrs = ' class="qa-visual-warn"'
+            status_cell = (
+                '<td class="warn" style="background:#78350f;color:#ffffff;">'
+                "baixo contraste</td>"
+            )
+        rows_parts.append(
+            f"<tr{row_attrs}>"
+            f"<td>{frame}</td>"
+            f"<td>{frame / fps if fps > 0 else 0.0:.3f}</td>"
+            f"<td>{html.escape(safe_labels[i]) if i < len(safe_labels) else ''}</td>"
+            f"{status_cell}</tr>"
+        )
+    rows = "".join(rows_parts)
+    visual_section = ""
+    if isinstance(visual_qa, dict):
+        black_count = int(visual_qa.get("black_frames_count", 0) or 0)
+        low_count = int(
+            visual_qa.get("low_contrast_frames_count", 0) or 0
+        )
+        alert_html = ""
+        if black_count > 0:
+            alert_html = (
+                '<div id="qa-visual-alert" class="visual-alert alert-danger" '
+                'role="alert" style="background:#7f1d1d;color:#ffffff;'
+                'padding:8px 12px;border-radius:6px;margin:8px 0;">'
+                f"Alerta visual: {black_count} frame(s) preto(s) detectado(s) "
+                f"(black_frames_count={black_count}, "
+                f"low_contrast_frames_count={low_count})"
+                "</div>"
+            )
+        visual_section = (
+            '<section id="visual-qa">'
+            f"<p>black_frames_count={black_count}; "
+            f"low_contrast_frames_count={low_count}</p>"
+            f"{alert_html}</section>"
+        )
     document = (
         '<!doctype html>\n<html lang="pt-BR"><head>'
         '<meta charset="utf-8">'
         "<title>VF Core — QA Visual</title></head><body>"
         "<h1>QA Visual</h1>"
+        f"{visual_section}"
         f"<p>Folha: {html.escape(sheet_path.name)}</p>"
-        "<table><thead><tr><th>Frame</th><th>Segundos</th><th>Rótulo</th></tr></thead>"
+        "<table><thead><tr><th>Frame</th><th>Segundos</th><th>Rótulo</th>"
+        "<th>Status visual</th></tr></thead>"
         f"<tbody>{rows}</tbody></table>"
         "</body></html>\n"
     )
     report_path = output_dir / "qa_report.html"
     report_path.parent.mkdir(parents=True, exist_ok=True)
-    report_path.write_text(document, encoding="utf-8")
+    temporary = report_path.with_name(
+        f".{report_path.name}.{uuid4().hex}.tmp"
+    )
+    try:
+        temporary.write_text(document, encoding="utf-8")
+        os.replace(temporary, report_path)
+    finally:
+        temporary.unlink(missing_ok=True)
     return report_path
 
 
@@ -870,6 +1096,70 @@ def _thumbnail_score(image: Image.Image) -> float:
     except Exception:  # noqa: BLE001 - face term is optional
         pass
     return float(score)
+
+
+def _grab_frames_via_opencv(
+    source: Path,
+    stamps: Sequence[float],
+    raw_dir: Path,
+) -> dict[int, Path] | None:
+    """Read candidate frames with one VideoCapture seek pass."""
+    try:
+        import cv2
+    except ImportError:
+        return None
+    capture = None
+    try:
+        capture_factory = getattr(cv2, "VideoCapture", None)
+        if not callable(capture_factory):
+            return None
+        capture = capture_factory(str(source))
+        if capture is None or not capture.isOpened():
+            return None
+        fps = 0.0
+        fps_prop = getattr(cv2, "CAP_PROP_FPS", None)
+        if fps_prop is not None and hasattr(capture, "get"):
+            try:
+                fps = float(capture.get(fps_prop) or 0.0)
+            except (TypeError, ValueError):
+                fps = 0.0
+        pos_frames = getattr(cv2, "CAP_PROP_POS_FRAMES", None)
+        pos_msec = getattr(cv2, "CAP_PROP_POS_MSEC", None)
+        cvt_color = getattr(cv2, "cvtColor", None)
+        bgr2rgb = getattr(cv2, "COLOR_BGR2RGB", None)
+        frames: dict[int, Path] = {}
+        for index, at in enumerate(stamps):
+            if fps > 0 and pos_frames is not None:
+                capture.set(
+                    pos_frames,
+                    int(round(max(0.0, float(at)) * fps)),
+                )
+            elif pos_msec is not None:
+                capture.set(pos_msec, max(0.0, float(at)) * 1000.0)
+            ok, frame = capture.read()
+            if not ok or frame is None:
+                continue
+            dest = raw_dir / f"cand{index:03d}.png"
+            try:
+                if callable(cvt_color) and bgr2rgb is not None:
+                    rgb = cvt_color(frame, bgr2rgb)
+                else:
+                    rgb = frame
+                Image.fromarray(rgb).save(dest, format="PNG")
+            except (OSError, ValueError, TypeError):
+                continue
+            if dest.is_file() and dest.stat().st_size > 0:
+                frames[index] = dest
+        return frames
+    except Exception:  # noqa: BLE001 - OpenCV is optional acceleration
+        return None
+    finally:
+        release = getattr(capture, "release", None) if capture is not None else None
+        if callable(release):
+            try:
+                release()
+            except Exception:  # noqa: BLE001 - handle cleanup only
+                pass
 
 
 def _grab_frame_png(
@@ -995,9 +1285,12 @@ def extract_thumbnail_candidates(
     scored: list[tuple[float, float, Path]] = []
     with tempfile.TemporaryDirectory(prefix="vf_core_thumbs_") as raw:
         raw_dir = Path(raw)
+        opencv_frames = _grab_frames_via_opencv(source, stamps, raw_dir)
         for index, at in enumerate(stamps):
             probe_png = raw_dir / f"cand{index:03d}.png"
-            if not _grab_frame_png(source, at, probe_png):
+            if opencv_frames is not None and index in opencv_frames:
+                probe_png = opencv_frames[index]
+            elif not _grab_frame_png(source, at, probe_png):
                 continue
             try:
                 with Image.open(probe_png) as image:

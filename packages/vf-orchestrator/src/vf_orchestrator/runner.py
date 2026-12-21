@@ -13,8 +13,10 @@ import json
 import os
 import shutil
 import subprocess
+import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from datetime import UTC, datetime
 from pathlib import Path
@@ -63,6 +65,7 @@ from vf_core.multi_source import (
 from vf_core.profiles import ChannelProfile, load_channel_profile
 from vf_core.qa_sheet import generate_qa_contact_sheet
 from vf_core.recipe_spec import RecipeSpec, RecipeSpecError, load_recipe_spec
+from vf_core.scene_map import build_scene_map
 from vf_core.validator import validate_final_project
 from vf_core.vault_client import VaultAdapter, resolve_vault_data_dir
 from vf_core.video_cache import (
@@ -184,6 +187,50 @@ _SUMMARY_COUNT_KEYS = (
     "sfx",
     "music",
 )
+_CACHE_STAT_BUCKETS = ("decup", "mograph", "vault")
+
+
+def _empty_cache_stats() -> dict[str, dict[str, int]]:
+    return {
+        bucket: {"hits": 0, "misses": 0}
+        for bucket in _CACHE_STAT_BUCKETS
+    }
+
+
+def _normalize_cache_stats(raw: object) -> dict[str, dict[str, int]]:
+    stats = _empty_cache_stats()
+    if not isinstance(raw, Mapping):
+        return stats
+    for bucket in _CACHE_STAT_BUCKETS:
+        entry = raw.get(bucket)
+        if not isinstance(entry, Mapping):
+            continue
+        for field in ("hits", "misses"):
+            value = entry.get(field)
+            if (
+                isinstance(value, (int, float))
+                and not isinstance(value, bool)
+                and value >= 0
+            ):
+                stats[bucket][field] = int(value)
+    return stats
+
+
+def _aggregate_cache_stats_summaries(
+    summaries: Sequence[RunSummary],
+) -> dict[str, dict[str, int]]:
+    stats = _empty_cache_stats()
+    for summary in summaries:
+        normalized = _normalize_cache_stats(summary.cache_stats)
+        for bucket in _CACHE_STAT_BUCKETS:
+            for field in ("hits", "misses"):
+                stats[bucket][field] += normalized[bucket][field]
+    return stats
+
+
+def _report_cache_stats(report: StudioRunReport) -> dict[str, dict[str, int]]:
+    artifacts = report.artifacts if isinstance(report.artifacts, Mapping) else {}
+    return _normalize_cache_stats(artifacts.get("cache_stats"))
 _SUMMARY_ARTIFACT_KEYS = (
     "kdenlive_path",
     "preview_mp4_path",
@@ -440,6 +487,7 @@ def _build_run_summary(
     *,
     counts: Mapping[str, Any],
     timings: Mapping[str, Any],
+    cache_stats: Mapping[str, Any] | None = None,
     validation_ok: bool | None = None,
     validation_errors: Sequence[str] | None = None,
     warnings: Sequence[str] | None = None,
@@ -481,6 +529,11 @@ def _build_run_summary(
             key: max(0, int(counts.get(key) or 0))
             for key in _SUMMARY_COUNT_KEYS
         },
+        cache_stats=_normalize_cache_stats(
+            cache_stats
+            if cache_stats is not None
+            else _report_cache_stats(report)
+        ),
         validation_ok=(
             val_ok if validation_ok is None else bool(validation_ok)
         ),
@@ -570,6 +623,7 @@ def refresh_run_summary(report: StudioRunReport) -> str:
                 report,
                 counts=counts,
                 timings=timings,
+                cache_stats=_aggregate_cache_stats_summaries(summaries),
                 validation_ok=val_ok if summaries else False,
                 validation_errors=val_errors,
                 warnings=warnings,
@@ -582,6 +636,11 @@ def refresh_run_summary(report: StudioRunReport) -> str:
                     "error_code": _report_error_fields(report)[1],
                     "timings_sec": {**existing.timings_sec, **timings},
                     "counts": counts if summaries else existing.counts,
+                    "cache_stats": (
+                        _aggregate_cache_stats_summaries(summaries)
+                        if summaries
+                        else _normalize_cache_stats(existing.cache_stats)
+                    ),
                     "validation_ok": val_ok if summaries else False,
                     "validation_errors": val_errors,
                     "warnings": warnings,
@@ -607,6 +666,7 @@ def refresh_run_summary(report: StudioRunReport) -> str:
             report,
             counts={},
             timings=dict(report.timings_sec),
+            cache_stats=_report_cache_stats(report),
         )
     else:
         failed_stage, error_code = _report_error_fields(report)
@@ -624,6 +684,11 @@ def refresh_run_summary(report: StudioRunReport) -> str:
                     **existing.timings_sec,
                     "total": round(float(report.elapsed_sec), 3),
                 },
+                "cache_stats": (
+                    _report_cache_stats(report)
+                    if report.artifacts.get("cache_stats")
+                    else _normalize_cache_stats(existing.cache_stats)
+                ),
                 "validation_ok": val_ok,
                 "validation_errors": val_errors,
                 "warnings": _dedupe_strings(report.warnings),
@@ -677,6 +742,40 @@ class StudioRunner:
         self.timeout_sec = float(timeout_sec)
         self._catalog_enum_cache: dict[str, dict[str, Any]] = {}
         self._media_probe_cache: dict[tuple[str, int, int], Any] = {}
+        self._vault_env_extra: dict[str, str] | None = None
+        self._cache_stats_lock = threading.Lock()
+        self._active_cache_stats: dict[str, dict[str, int]] | None = None
+
+    def _begin_cache_stats(self) -> None:
+        with self._cache_stats_lock:
+            self._active_cache_stats = _empty_cache_stats()
+
+    def _bump_cache_stat(self, bucket: str, hit: bool) -> None:
+        if bucket not in _CACHE_STAT_BUCKETS:
+            return
+        with self._cache_stats_lock:
+            if self._active_cache_stats is None:
+                return
+            key = "hits" if hit else "misses"
+            self._active_cache_stats[bucket][key] += 1
+
+    def _finish_cache_stats(self) -> dict[str, dict[str, int]]:
+        with self._cache_stats_lock:
+            stats = _normalize_cache_stats(self._active_cache_stats)
+            self._active_cache_stats = None
+            return stats
+
+    def _vault_env_for(
+        self,
+        vault_data_dir: str | Path | None,
+    ) -> dict[str, str] | None:
+        raw = str(vault_data_dir or "").strip()
+        if not raw:
+            return None
+        path = Path(raw).expanduser()
+        if not path.is_absolute():
+            path = self.workspace_root / path
+        return {"VF_VAULT_DATA_DIR": str(path.resolve())}
 
     # ------------------------------------------------------------------
     # Public API
@@ -696,6 +795,9 @@ class StudioRunner:
                 worker_runner=runner,
                 timeout_sec=self.timeout_sec,
             )
+        active._vault_env_extra = active._vault_env_for(
+            spec.vault_data_dir
+        )
         if spec.mode == "batch_independent":
             return active.run_batch(spec, output_dir=output_dir)
         if spec.mode == "short_from_long":
@@ -750,6 +852,19 @@ class StudioRunner:
     ) -> StudioRunReport:
         return self.run(spec, output_dir=output_dir, runner=runner)
 
+    def run_plan_only(
+        self,
+        spec: StudioRunSpec,
+        *,
+        output_dir: Path | str | None = None,
+        runner: WorkerRunner | None = None,
+    ) -> StudioRunReport:
+        """Run decup + plan only, producing ``edit_plan.json`` without media."""
+        plan_spec = spec.model_copy(
+            update={"stages": ["decup", "plan"], "render_melt": False}
+        )
+        return self.run(plan_spec, output_dir=output_dir, runner=runner)
+
     def run_single(
         self,
         spec: StudioRunSpec,
@@ -773,6 +888,10 @@ class StudioRunner:
                 workspace_root=self.workspace_root,
                 worker_runner=runner,
                 timeout_sec=self.timeout_sec,
+            )
+        if active._vault_env_extra is None:
+            active._vault_env_extra = active._vault_env_for(
+                spec.vault_data_dir
             )
         started = time.perf_counter()
         root = Path(
@@ -1524,6 +1643,7 @@ class StudioRunner:
     ) -> dict[str, Any]:
         cache_key = str(data_dir)
         if not force_refresh and cache_key in self._catalog_enum_cache:
+            self._bump_cache_stat("vault", True)
             return json.loads(json.dumps(self._catalog_enum_cache[cache_key]))
         command = self._vault_command(
             "catalog-enum",
@@ -1533,6 +1653,7 @@ class StudioRunner:
         if "tags_by_type" not in payload:
             raise _cli_bridge.WorkerBridgeError("invalid_worker_json")
         self._catalog_enum_cache[cache_key] = json.loads(json.dumps(payload))
+        self._bump_cache_stat("vault", False)
         return payload
 
     def capabilities(self) -> dict[str, Any]:
@@ -1597,6 +1718,7 @@ class StudioRunner:
             item_index=item_index,
             input_paths=[str(item.path) for item in normalized_inputs],
         )
+        self._begin_cache_stats()
         if mode == "multi_source" and not any(
             item.role in {"a_roll", "audio_narrator"}
             for item in normalized_inputs
@@ -1642,6 +1764,7 @@ class StudioRunner:
             report.decup_engine = engine
             report.decup_profile = decup_profile
             report.channel_profile = profile.name
+            self._preflight_explicit_edit_plan(spec)
             stem = strip_final_suffix(primary_path.stem or "video")
             existing = self._find_existing_job_path(
                 resolved_output,
@@ -1656,9 +1779,13 @@ class StudioRunner:
                 except Exception:  # noqa: BLE001 - invalid pointer is ignored
                     current_job_path = None
                     job = None
+            parallel_skip_stages: set[str] = set()
             for stage in spec.ordered_stages():
                 stage_started = time.perf_counter()
                 try:
+                    if stage in parallel_skip_stages:
+                        parallel_skip_stages.discard(stage)
+                        continue
                     if stage != "decup" and current_job_path is None:
                         raise StageFailure(
                             stage,
@@ -1706,7 +1833,98 @@ class StudioRunner:
                         else nullcontext()
                     )
                     with transaction:
-                        if stage == "decup":
+                        parallel_pair_ran = False
+                        reordered_sequential_ran = False
+                        if (
+                            stage == "broll"
+                            and "mograph" not in parallel_skip_stages
+                            and self._parallel_prep_eligible(
+                                spec=spec,
+                                layout=layout,
+                                job=job,
+                                report=report,
+                            )
+                        ):
+                            assert current_job_path is not None and job is not None
+                            job = self._run_parallel_mograph_broll(
+                                spec=spec,
+                                job_path=current_job_path,
+                                job=job,
+                                output_dir=resolved_output,
+                                layout=layout,
+                                inputs=normalized_inputs,
+                                profile=profile,
+                                report=report,
+                            )
+                            report.stages_completed.append("broll")
+                            report.stages_completed.append("mograph")
+                            parallel_skip_stages.add("mograph")
+                            parallel_pair_ran = True
+                            self._hydrate_report_from_job(
+                                report,
+                                job,
+                                current_job_path,
+                            )
+                            self._persist_run_state(
+                                resolved_output,
+                                layout,
+                                spec,
+                                report,
+                                current_job_path,
+                            )
+                        elif (
+                            stage == "broll"
+                            and "mograph" in spec.ordered_stages()
+                            and "mograph" not in parallel_skip_stages
+                            and current_job_path is not None
+                            and job is not None
+                            and not self._stage_is_done(job, "broll")
+                            and not self._stage_is_done(job, "mograph")
+                            and self._active_plan(spec, layout, "broll")
+                            is None
+                        ):
+                            motion_started = time.perf_counter()
+                            motion_manifest_path = self._manifest_path_for_job(
+                                job,
+                                current_job_path,
+                                resolved_output,
+                                layout,
+                                "motion",
+                            )
+                            with transactional_stage(
+                                current_job_path,
+                                motion_manifest_path,
+                            ):
+                                self._run_mograph_stage(
+                                    spec=spec,
+                                    job_path=current_job_path,
+                                    job=job,
+                                    output_dir=resolved_output,
+                                    layout=layout,
+                                    profile=profile,
+                                    report=report,
+                                )
+                                job = self._mark_stage_done(
+                                    current_job_path,
+                                    "mograph",
+                                )
+                            report.timings_sec["mograph"] = round(
+                                time.perf_counter() - motion_started,
+                                3,
+                            )
+                            self._run_broll_stage(
+                                spec=spec,
+                                job_path=current_job_path,
+                                job=job,
+                                output_dir=resolved_output,
+                                layout=layout,
+                                inputs=normalized_inputs,
+                                profile=profile,
+                                report=report,
+                            )
+                            parallel_skip_stages.add("mograph")
+                            reordered_sequential_ran = True
+                        elif stage == "decup":
                             if engine == "ab":
                                 current_job_path = self._run_ab_decup_stage(
                                     spec=spec,
@@ -1820,37 +2038,52 @@ class StudioRunner:
                                     "unknown_stage",
                                     f"unknown stage: {stage}",
                                 )
-                        job = self._mark_stage_done(current_job_path, stage)
-                        report.stages_completed.append(stage)
-                        if stage in job.skipped_stages and stage not in report.stages_skipped:
-                            report.stages_skipped.append(stage)
-                        self._hydrate_report_from_job(
-                            report,
-                            job,
-                            current_job_path,
-                        )
-                        self._persist_run_state(
-                            resolved_output,
-                            layout,
-                            spec,
-                            report,
-                            current_job_path,
-                        )
+                        if not parallel_pair_ran:
+                            job = self._mark_stage_done(current_job_path, stage)
+                            report.stages_completed.append(stage)
+                            if reordered_sequential_ran:
+                                report.stages_completed.append("mograph")
+                                if (
+                                    "mograph" in job.skipped_stages
+                                    and "mograph" not in report.stages_skipped
+                                ):
+                                    report.stages_skipped.append("mograph")
+                            if (
+                                stage in job.skipped_stages
+                                and stage not in report.stages_skipped
+                            ):
+                                report.stages_skipped.append(stage)
+                            self._hydrate_report_from_job(
+                                report,
+                                job,
+                                current_job_path,
+                            )
+                            self._persist_run_state(
+                                resolved_output,
+                                layout,
+                                spec,
+                                report,
+                                current_job_path,
+                            )
                     report.timings_sec[stage] = round(
                         time.perf_counter() - stage_started,
                         3,
                     )
                 except Exception as exc:  # noqa: BLE001 - structured per stage
-                    report.timings_sec[stage] = round(
+                    elapsed_stage = round(
                         time.perf_counter() - stage_started,
                         3,
                     )
+                    report.timings_sec[stage] = elapsed_stage
                     error = self._stage_error(stage, exc)
+                    failed_stage_name = str(error.get("stage") or stage)
+                    if failed_stage_name != stage:
+                        report.timings_sec[failed_stage_name] = elapsed_stage
                     if item_index is not None:
                         error.setdefault("item_index", item_index)
                         error.setdefault("input", str(primary_path))
                     report.errors.append(error)
-                    report.stages_failed.append(stage)
+                    report.stages_failed.append(failed_stage_name)
                     break
             if current_job_path is not None:
                 try:
@@ -1880,6 +2113,7 @@ class StudioRunner:
         finally:
             report.elapsed_sec = round(time.perf_counter() - started, 3)
             report.timings_sec["total"] = report.elapsed_sec
+            report.artifacts["cache_stats"] = self._finish_cache_stats()
             if layout is not None:
                 try:
                     self._write_run_summary(
@@ -1954,6 +2188,7 @@ class StudioRunner:
                 spec=spec,
             )
             if cached is not None:
+                self._bump_cache_stat("decup", True)
                 if spec.mode == "multi_source":
                     self._apply_multi_source_timeline(
                         job_path=cached,
@@ -1976,6 +2211,7 @@ class StudioRunner:
                 }
                 return cached
 
+        self._bump_cache_stat("decup", False)
         work_dir = layout.intermediarios_dir / "decup_work"
         work_dir.mkdir(parents=True, exist_ok=True)
         request = DecupRequest(
@@ -2105,6 +2341,7 @@ class StudioRunner:
                 "file_not_found",
                 f"video not found: {primary}",
             )
+        self._bump_cache_stat("decup", False)
         ab_root = output_dir / "ab_benchmark"
         ab_root.mkdir(parents=True, exist_ok=True)
         started = time.perf_counter()
@@ -2608,7 +2845,7 @@ class StudioRunner:
         except OSError as exc:
             raise StageFailure(
                 "plan",
-                "edit_plan_not_found",
+                "file_not_found",
                 f"edit_plan.json não encontrado: {path}",
                 details={"violations": []},
             ) from exc
@@ -2617,7 +2854,7 @@ class StudioRunner:
         except json.JSONDecodeError as exc:
             raise StageFailure(
                 "plan",
-                "invalid_edit_plan_json",
+                "invalid_edit_plan",
                 f"JSON inválido em {path}: {exc}",
                 details={
                     "violations": [
@@ -2635,10 +2872,93 @@ class StudioRunner:
         except ValidationError as exc:
             raise StageFailure(
                 "plan",
-                "edit_plan_validation_failed",
+                "invalid_edit_plan",
                 str(exc),
                 details={"violations": self._schema_violations(exc)},
             ) from exc
+
+    @staticmethod
+    def _permissive_preflight_catalog(plan: EditPlan) -> VaultEnumCatalog:
+        tags_by_type: dict[str, set[str]] = {
+            "video": set(),
+            "image": set(),
+            "sfx": set(),
+            "music": set(),
+        }
+        id_lists: dict[str, list[str]] = {
+            "video": [],
+            "image": [],
+            "sfx": [],
+            "music": [],
+        }
+
+        def _add_ids(kind: str, ids: Sequence[int | None]) -> None:
+            for raw_id in ids:
+                if raw_id is None:
+                    continue
+                value = int(raw_id)
+                if value <= 0:
+                    continue
+                entry = f"{value}:preflight"
+                if entry not in id_lists[kind]:
+                    id_lists[kind].append(entry)
+
+        for broll in plan.brolls:
+            tags_by_type["video"].update(str(tag) for tag in broll.required_tags)
+            _add_ids("video", [broll.vault_asset_id])
+        for sfx in plan.sfx:
+            tags_by_type["sfx"].update(str(tag) for tag in sfx.required_tags)
+            _add_ids("sfx", [sfx.vault_asset_id])
+        for music in plan.music:
+            tags_by_type["music"].update(str(tag) for tag in music.required_tags)
+            _add_ids("music", [music.vault_asset_id])
+        return VaultEnumCatalog(
+            schema_version=1,
+            tags_by_type={
+                kind: sorted(tags)
+                for kind, tags in tags_by_type.items()
+            },
+            labels=["preflight"],
+            audio_ids=id_lists,
+            updated_at_utc="1970-01-01T00:00:00+00:00",
+        )
+
+    def _preflight_explicit_edit_plan(self, spec: StudioRunSpec) -> None:
+        raw = str(spec.edit_plan_path or "").strip()
+        if not raw:
+            return
+        path = Path(raw).expanduser()
+        if not path.is_absolute():
+            path = Path.cwd() / path
+        resolved = path.resolve()
+        if not resolved.is_file():
+            raise StageFailure(
+                "plan",
+                "file_not_found",
+                f"edit_plan.json não encontrado: {resolved}",
+                details={"violations": []},
+            )
+        plan = self._load_edit_plan_file(resolved)
+        recipe = self._load_recipe_for_spec(spec, stage="plan")
+        catalog = self._permissive_preflight_catalog(plan)
+        violations = validate_edit_plan(
+            plan,
+            recipe,
+            catalog,
+            float(plan.edited_duration_sec),
+        )
+        if violations:
+            raise StageFailure(
+                "plan",
+                "invalid_edit_plan",
+                f"EditPlan inválido: {len(violations)} violação(ões)",
+                details={
+                    "violations": [
+                        violation.model_dump(mode="json")
+                        for violation in violations
+                    ]
+                },
+            )
 
     @staticmethod
     def _validate_plan_model(
@@ -2656,7 +2976,7 @@ class StudioRunner:
         if violations:
             raise StageFailure(
                 "plan",
-                "edit_plan_validation_failed",
+                "invalid_edit_plan",
                 f"EditPlan inválido: {len(violations)} violação(ões)",
                 details={
                     "violations": [
@@ -2897,6 +3217,37 @@ class StudioRunner:
             )
         return "deterministic"
 
+    def _ensure_scene_map_for_plan(
+        self,
+        *,
+        job_path: Path,
+        layout: Any,
+        report: StudioRunReport,
+    ) -> None:
+        job = read_json_model(job_path, JobState)
+        if job.scene_map_path:
+            existing = Path(job.scene_map_path).expanduser()
+            if not existing.is_absolute():
+                existing = Path(job.project_dir).expanduser() / existing
+            if existing.is_file():
+                report.artifacts["scene_map_path"] = str(existing.resolve())
+                return
+        base = self._load_base_timeline(job, job_path)
+        if base is None:
+            return
+        scene_path = Path(layout.state_dir) / "scene_map.json"
+        try:
+            build_scene_map(base, scene_path)
+        except (CoreMediaError, OSError, ValueError) as exc:
+            code = str(getattr(exc, "code", "") or type(exc).__name__)
+            report.warnings.append(f"scene_map_failed:{code}")
+            return
+        updated = job.model_copy(
+            update={"scene_map_path": str(scene_path.resolve())}
+        )
+        write_json_atomic(job_path, updated)
+        report.artifacts["scene_map_path"] = str(scene_path.resolve())
+
     def _run_plan_stage(
         self,
         *,
@@ -2930,6 +3281,12 @@ class StudioRunner:
                 "transcript_missing",
                 "JobState sem edited_transcript_path para planejar",
             )
+        self._ensure_scene_map_for_plan(
+            job_path=job_path,
+            layout=layout,
+            report=report,
+        )
+        job = read_json_model(job_path, JobState)
         duration = float(transcript.edited_duration_sec)
         vault_enum = self._fetch_vault_enum(spec)
         vault_enum_path = layout.state_dir / "vault_enum.json"
@@ -2946,7 +3303,7 @@ class StudioRunner:
             if not explicit_path.is_file():
                 raise StageFailure(
                     "plan",
-                    "edit_plan_not_found",
+                    "file_not_found",
                     f"edit_plan.json não encontrado: {explicit_path}",
                     details={"violations": []},
                 )
@@ -3085,6 +3442,256 @@ class StudioRunner:
                 exc.message,
                 details=exc.details,
             ) from exc
+
+    def _parallel_prep_eligible(
+        self,
+        *,
+        spec: StudioRunSpec,
+        layout: Any,
+        job: JobState | None,
+        report: StudioRunReport,
+    ) -> bool:
+        _ = report
+        if job is None:
+            return False
+        ordered = spec.ordered_stages()
+        if "broll" not in ordered or "mograph" not in ordered:
+            return False
+        if self._stage_is_done(job, "broll") or self._stage_is_done(
+            job,
+            "mograph",
+        ):
+            return False
+        if spec.narrator_pip:
+            return False
+        plan = self._active_plan(spec, layout, "broll")
+        if plan is None:
+            return False
+        recipe = self._load_recipe_for_spec(spec, stage="broll")
+        if not recipe.broll_enabled:
+            return False
+        if not (recipe.mograph_enabled or recipe.camera_fx_enabled):
+            return False
+        broll_payload = to_broll_payload(plan, recipe=recipe)
+        broll_placements = broll_payload.get("placements")
+        if not isinstance(broll_placements, list) or not broll_placements:
+            return False
+        mograph_payload = to_mograph_payload(plan, recipe=recipe)
+        mograph_items = mograph_payload.get("items")
+        return isinstance(mograph_items, list) and bool(mograph_items)
+
+    @staticmethod
+    def _restore_file_snapshot(
+        path: Path,
+        snapshot: bytes | None,
+    ) -> None:
+        if snapshot is None:
+            path.unlink(missing_ok=True)
+            return
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = path.with_name(f".{path.name}.{uuid4().hex}.tmp")
+        try:
+            temporary.write_bytes(snapshot)
+            temporary.replace(path)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+    @staticmethod
+    def _parallel_stage_failure(
+        stage: str,
+        exc: BaseException,
+    ) -> StageFailure:
+        if isinstance(exc, StageFailure):
+            return StageFailure(
+                stage,
+                exc.code,
+                exc.message,
+                details=exc.details,
+            )
+        code = str(getattr(exc, "code", "") or type(exc).__name__)
+        worker_error = str(getattr(exc, "worker_error", "") or "")
+        message = worker_error or str(exc) or code
+        details: dict[str, Any] = {}
+        fix_hint = str(getattr(exc, "fix_hint", "") or "")
+        if fix_hint:
+            details["fix_hint"] = fix_hint
+        for attr in (
+            "worker_error_code",
+            "returncode",
+            "stdout_tail",
+            "stderr_tail",
+        ):
+            value = getattr(exc, attr, None)
+            if value not in (None, ""):
+                details[attr] = value
+        return StageFailure(stage, code, message, details=details)
+
+    @staticmethod
+    def _parallel_manifest_path(
+        *,
+        stage_report: StudioRunReport,
+        artifact_key: str,
+        layout: Any,
+        manifest_key: str,
+        output_dir: Path,
+    ) -> Path | None:
+        artifact = stage_report.artifacts.get(artifact_key)
+        raw = (
+            str(artifact.get("manifest_path") or "")
+            if isinstance(artifact, Mapping)
+            else ""
+        )
+        candidate = Path(raw).expanduser() if raw else Path()
+        if raw:
+            if not candidate.is_absolute():
+                candidate = output_dir / candidate
+            if candidate.is_file():
+                return candidate.resolve()
+        fallback = Path(layout.manifests_dir) / f"{manifest_key}.json"
+        return fallback.resolve() if fallback.is_file() else None
+
+    def _run_parallel_mograph_broll(
+        self,
+        *,
+        spec: StudioRunSpec,
+        job_path: Path,
+        job: JobState,
+        output_dir: Path,
+        layout: Any,
+        inputs: Sequence[MediaInputSpec],
+        profile: ChannelProfile,
+        report: StudioRunReport,
+    ) -> JobState:
+        plan = self._active_plan(spec, layout, "broll")
+        if plan is None:
+            raise StageFailure(
+                "broll",
+                "plan_missing",
+                "EditPlan ausente para execução paralela",
+            )
+        recipe = self._load_recipe_for_spec(spec, stage="broll")
+        manifests_dir = Path(layout.manifests_dir)
+        motion_manifest_path = manifests_dir / "motion.json"
+        broll_manifest_path = manifests_dir / "broll.json"
+        snapshot_paths = [
+            job_path,
+            motion_manifest_path,
+            broll_manifest_path,
+        ]
+        snapshots = {
+            path: (path.read_bytes() if path.is_file() else None)
+            for path in snapshot_paths
+        }
+        motion_report = StudioRunReport(ok=True)
+        broll_report = StudioRunReport(ok=True)
+
+        def _run_motion() -> float:
+            started = time.perf_counter()
+            self._run_planned_mograph_stage(
+                spec=spec,
+                job_path=job_path,
+                job=job,
+                output_dir=output_dir,
+                layout=layout,
+                profile=profile,
+                report=motion_report,
+                plan=plan,
+                recipe=recipe,
+                defer_compile=True,
+            )
+            return time.perf_counter() - started
+
+        def _run_broll() -> float:
+            started = time.perf_counter()
+            self._run_planned_broll_stage(
+                spec=spec,
+                job_path=job_path,
+                job=job,
+                output_dir=output_dir,
+                layout=layout,
+                inputs=inputs,
+                profile=profile,
+                report=broll_report,
+                plan=plan,
+                recipe=recipe,
+                defer_compile=True,
+            )
+            return time.perf_counter() - started
+
+        errors: dict[str, BaseException] = {}
+        durations: dict[str, float] = {}
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            futures = {
+                "mograph": executor.submit(_run_motion),
+                "broll": executor.submit(_run_broll),
+            }
+            for name in ("mograph", "broll"):
+                try:
+                    durations[name] = float(futures[name].result())
+                except BaseException as exc:  # noqa: BLE001 - restored below
+                    errors[name] = exc
+        if errors:
+            for path, snapshot in snapshots.items():
+                self._restore_file_snapshot(path, snapshot)
+            failed_stage = "mograph" if "mograph" in errors else "broll"
+            raise self._parallel_stage_failure(
+                failed_stage,
+                errors[failed_stage],
+            )
+        resolved_motion = self._parallel_manifest_path(
+            stage_report=motion_report,
+            artifact_key="mograph",
+            layout=layout,
+            manifest_key="motion",
+            output_dir=output_dir,
+        )
+        resolved_broll = self._parallel_manifest_path(
+            stage_report=broll_report,
+            artifact_key="broll",
+            layout=layout,
+            manifest_key="broll",
+            output_dir=output_dir,
+        )
+        if resolved_motion is None or resolved_broll is None:
+            for path, snapshot in snapshots.items():
+                self._restore_file_snapshot(path, snapshot)
+            missing_stage = "mograph" if resolved_motion is None else "broll"
+            raise StageFailure(
+                missing_stage,
+                "manifest_missing",
+                f"manifesto {missing_stage} não foi gerado",
+            )
+        report.warnings.extend(motion_report.warnings)
+        report.warnings.extend(broll_report.warnings)
+        for key, value in motion_report.artifacts.items():
+            report.artifacts[key] = value
+        for key, value in broll_report.artifacts.items():
+            report.artifacts[key] = value
+        report.timings_sec["mograph"] = round(
+            durations.get("mograph", 0.0),
+            3,
+        )
+        raw_job = snapshots.get(job_path)
+        base_job = (
+            JobState.model_validate_json(raw_job.decode("utf-8-sig"))
+            if raw_job
+            else job
+        )
+        manifests = dict(base_job.manifests)
+        manifests["motion"] = str(resolved_motion.resolve())
+        manifests["broll"] = str(resolved_broll.resolve())
+        completed = list(base_job.completed_stages)
+        for marker in ("broll", "mograph", "motion"):
+            if marker not in completed:
+                completed.append(marker)
+        updated = base_job.model_copy(
+            update={
+                "manifests": manifests,
+                "completed_stages": completed,
+            }
+        )
+        write_json_atomic(job_path, updated)
+        return updated
 
     @staticmethod
     def _mark_stage_skipped(job_path: Path, stage: str) -> None:
@@ -3357,10 +3964,12 @@ class StudioRunner:
         report: StudioRunReport,
         plan: EditPlan,
         recipe: RecipeSpec,
+        defer_compile: bool = False,
     ) -> None:
         _ = job
         if not recipe.broll_enabled:
-            self._mark_stage_skipped(job_path, "broll")
+            if not defer_compile:
+                self._mark_stage_skipped(job_path, "broll")
             report.warnings.append("broll_disabled_by_recipe")
             return
         payload = to_broll_payload(plan)
@@ -3371,7 +3980,8 @@ class StudioRunner:
             else []
         )
         if not planned_items:
-            self._mark_stage_skipped(job_path, "broll")
+            if not defer_compile:
+                self._mark_stage_skipped(job_path, "broll")
             report.warnings.append("broll_plan_empty")
             return
         planned_items = self._prepare_broll_slot_metadata(
@@ -3406,7 +4016,8 @@ class StudioRunner:
                 placements.append(placement)
         if not placements:
             report.warnings.append("broll_no_placements")
-            self._mark_stage_skipped(job_path, "broll")
+            if not defer_compile:
+                self._mark_stage_skipped(job_path, "broll")
         else:
             items_path = layout.state_dir / "broll_items.json"
             write_json_atomic(items_path, placements)
@@ -3428,16 +4039,19 @@ class StudioRunner:
                 apply_cmd.append("--full-cover")
             if self._broll_ingest_external_requested(spec):
                 apply_cmd.append("--ingest-external-to-vault")
+            if defer_compile:
+                apply_cmd.append("--defer-compile")
             apply_payload = self._invoke(apply_cmd)
             self._check_worker_ok("broll", apply_payload)
             report.warnings.extend(_payload_warnings(apply_payload))
-            self._record_worker_paths(
-                job_path,
-                stage="broll",
-                payload=apply_payload,
-                output_dir=output_dir,
-                layout=layout,
-            )
+            if not defer_compile:
+                self._record_worker_paths(
+                    job_path,
+                    stage="broll",
+                    payload=apply_payload,
+                    output_dir=output_dir,
+                    layout=layout,
+                )
             report.artifacts["broll"] = {
                 "placement_count": int(
                     apply_payload.get("placement_count") or len(placements)
@@ -3448,8 +4062,9 @@ class StudioRunner:
                 "manifest_path": str(apply_payload.get("manifest_path") or ""),
                 "kdenlive_path": str(apply_payload.get("kdenlive_path") or ""),
                 "planned": True,
+                "defer_compile": bool(defer_compile),
             }
-        if spec.narrator_pip:
+        if spec.narrator_pip and not defer_compile:
             self._apply_narrator_pip(
                 spec=spec,
                 job_path=job_path,
@@ -3458,13 +4073,14 @@ class StudioRunner:
                 inputs=inputs,
                 report=report,
             )
-        self._ensure_manifest_from_layout(
-            job_path,
-            layout,
-            "broll",
-            report,
-            stage="broll",
-        )
+        if not defer_compile:
+            self._ensure_manifest_from_layout(
+                job_path,
+                layout,
+                "broll",
+                report,
+                stage="broll",
+            )
 
     def _probe_cached(self, path: Path) -> Any:
         try:
@@ -4073,6 +4689,7 @@ class StudioRunner:
         )
         payload = self._invoke(apply_cmd)
         self._check_worker_ok("mograph", payload)
+        self._bump_mograph_cache_payload(payload)
         report.warnings.extend(_payload_warnings(payload))
         status = str(payload.get("status") or "")
         if status == "failed":
@@ -4114,9 +4731,11 @@ class StudioRunner:
         report: StudioRunReport,
         plan: EditPlan,
         recipe: RecipeSpec,
+        defer_compile: bool = False,
     ) -> None:
         if not recipe.mograph_enabled and not recipe.camera_fx_enabled:
-            self._mark_stage_skipped(job_path, "mograph")
+            if not defer_compile:
+                self._mark_stage_skipped(job_path, "mograph")
             report.warnings.append("mograph_disabled_by_recipe")
             return
         payload = to_mograph_payload(plan)
@@ -4178,7 +4797,8 @@ class StudioRunner:
             worker_items.append(worker_item)
         if not worker_items:
             report.warnings.append("mograph_no_items")
-            self._mark_stage_skipped(job_path, "mograph")
+            if not defer_compile:
+                self._mark_stage_skipped(job_path, "mograph")
             return
         items_path = layout.state_dir / "motion_items.json"
         write_json_atomic(items_path, worker_items)
@@ -4197,8 +4817,11 @@ class StudioRunner:
             "--review",
             "--fallback-matte-error",
         )
+        if defer_compile:
+            apply_cmd.append("--defer-compile")
         payload_apply = self._invoke(apply_cmd)
         self._check_worker_ok("mograph", payload_apply)
+        self._bump_mograph_cache_payload(payload_apply)
         report.warnings.extend(_payload_warnings(payload_apply))
         status = str(payload_apply.get("status") or "")
         if status == "failed":
@@ -4207,13 +4830,14 @@ class StudioRunner:
                 str(payload_apply.get("error_code") or "motion_apply_failed"),
                 str(payload_apply.get("error") or "motion apply failed"),
             )
-        self._record_worker_paths(
-            job_path,
-            stage="mograph",
-            payload=payload_apply,
-            output_dir=output_dir,
-            layout=layout,
-        )
+        if not defer_compile:
+            self._record_worker_paths(
+                job_path,
+                stage="mograph",
+                payload=payload_apply,
+                output_dir=output_dir,
+                layout=layout,
+            )
         report.artifacts["mograph"] = {
             "placement_count": int(
                 payload_apply.get("placement_count") or len(worker_items)
@@ -4222,14 +4846,34 @@ class StudioRunner:
             "manifest_path": str(payload_apply.get("manifest_path") or ""),
             "kdenlive_path": str(payload_apply.get("kdenlive_path") or ""),
             "planned": True,
+            "defer_compile": bool(defer_compile),
         }
-        self._ensure_manifest_from_layout(
-            job_path,
-            layout,
-            "motion",
-            report,
-            stage="mograph",
-        )
+        if not defer_compile:
+            self._ensure_manifest_from_layout(
+                job_path,
+                layout,
+                "motion",
+                report,
+                stage="mograph",
+            )
+
+    def _bump_mograph_cache_payload(
+        self,
+        payload: Mapping[str, Any],
+    ) -> None:
+        raw_cache = payload.get("cache_hit")
+        if isinstance(raw_cache, bool):
+            self._bump_cache_stat("mograph", raw_cache)
+            return
+        items_status = payload.get("items_status")
+        if not isinstance(items_status, list):
+            return
+        for entry in items_status:
+            if not isinstance(entry, Mapping):
+                continue
+            cached = entry.get("cached")
+            if isinstance(cached, bool):
+                self._bump_cache_stat("mograph", cached)
 
     @staticmethod
     def _mograph_peak_frame_ms(payload: Mapping[str, Any]) -> int:
@@ -4322,6 +4966,7 @@ class StudioRunner:
             )
         payload = self._invoke(command)
         self._check_worker_ok("mograph", payload)
+        self._bump_mograph_cache_payload(payload)
         if payload.get("has_alpha") is False:
             raise StageFailure(
                 "mograph",
@@ -4404,6 +5049,7 @@ class StudioRunner:
             code = str(payload.get("error_code") or "render_failed")
             report.warnings.append(f"mograph_auto_graphic_failed:{code}")
             return None
+        self._bump_mograph_cache_payload(payload)
         if payload.get("has_alpha") is False:
             raise StageFailure(
                 "mograph",
@@ -6412,6 +7058,7 @@ class StudioRunner:
             command,
             cwd=self.workspace_root,
             timeout_sec=timeout_sec if timeout_sec is not None else self.timeout_sec,
+            env_extra=self._vault_env_extra,
         )
 
     @staticmethod
@@ -6971,6 +7618,7 @@ class StudioRunner:
             report,
             counts=counts,
             timings=dict(report.timings_sec),
+            cache_stats=_report_cache_stats(report),
         )
         path = Path(report.output_dir).expanduser().resolve() / "run_summary.json"
         write_json_atomic(path, summary)
@@ -7013,6 +7661,7 @@ class StudioRunner:
             report,
             counts=counts,
             timings=timings,
+            cache_stats=_aggregate_cache_stats_summaries(summaries),
             validation_ok=validation_ok if summaries else False,
             validation_errors=validation_errors,
             warnings=warnings,
@@ -7148,6 +7797,23 @@ def run_studio(
     return studio.run(spec, output_dir=output_dir)
 
 
+def run_plan_only(
+    spec: StudioRunSpec,
+    *,
+    output_dir: Path | str | None = None,
+    runner: WorkerRunner | None = None,
+    workspace_root: Path | str | None = None,
+    timeout_sec: float = 1800.0,
+) -> StudioRunReport:
+    """Convenience function: run only decup + plan stages."""
+    studio = StudioRunner(
+        workspace_root=workspace_root,
+        worker_runner=runner,
+        timeout_sec=timeout_sec,
+    )
+    return studio.run_plan_only(spec, output_dir=output_dir)
+
+
 run_studio_spec = run_studio
 
 
@@ -7233,6 +7899,7 @@ __all__ = [
     "refresh_run_summary",
     "run_batch",
     "run_doctor",
+    "run_plan_only",
     "run_studio",
     "run_studio_spec",
 ]

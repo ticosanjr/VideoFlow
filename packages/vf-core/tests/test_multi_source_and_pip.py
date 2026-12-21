@@ -32,6 +32,7 @@ from vf_core.multi_source import (
     build_multi_source_timeline,
     build_narrator_pip_entry,
     build_narrator_pip_track,
+    choose_safe_pip_corner,
     map_edited_window_to_source_clips,
 )
 
@@ -317,6 +318,84 @@ def test_narrator_pip_entry_and_track(tmp_path: Path) -> None:
     assert track.clips[0].timeline_in_frame == 15
     assert track.clips[0].crop is not None
     assert track.clips[0].transform_keyframes
+
+
+def test_choose_safe_pip_corner_avoids_presenter_and_bottom_captions() -> None:
+    import vf_core
+    from vf_core.scene_map import SceneMap, SceneSegment
+
+    assert vf_core.choose_safe_pip_corner is choose_safe_pip_corner
+    assert (
+        choose_safe_pip_corner(
+            None,
+            0.0,
+            2.0,
+            has_bottom_captions=True,
+        )
+        == "top_right"
+    )
+    right_presenter = SceneMap(
+        segments=[
+            SceneSegment(
+                start_sec=0.0,
+                end_sec=4.0,
+                cx=0.8,
+                cy=0.35,
+                bw=0.25,
+                bh=0.3,
+                has_face=True,
+            )
+        ]
+    )
+    assert (
+        choose_safe_pip_corner(
+            right_presenter,
+            0.5,
+            2.0,
+            has_bottom_captions=True,
+        )
+        == "top_left"
+    )
+    assert choose_safe_pip_corner(
+        right_presenter,
+        0.5,
+        2.0,
+        has_bottom_captions=False,
+    ) in {"top_left", "bottom_left"}
+    left_presenter = SceneMap(
+        segments=[
+            SceneSegment(
+                start_sec=0.0,
+                end_sec=4.0,
+                cx=0.2,
+                cy=0.35,
+                bw=0.25,
+                bh=0.3,
+                has_face=True,
+            )
+        ]
+    )
+    assert (
+        choose_safe_pip_corner(
+            left_presenter,
+            0.5,
+            2.0,
+            has_bottom_captions=True,
+        )
+        == "top_right"
+    )
+    valid = {"top_left", "top_right", "bottom_left", "bottom_right"}
+    for captions in (True, False):
+        for scene in (None, right_presenter, left_presenter):
+            assert (
+                choose_safe_pip_corner(
+                    scene,
+                    0.0,
+                    1.0,
+                    has_bottom_captions=captions,
+                )
+                in valid
+            )
 
 
 def test_compile_multi_source_envelope_canonical_tracks_and_safe_area(

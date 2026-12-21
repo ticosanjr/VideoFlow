@@ -1977,7 +1977,6 @@ def _plan_impl_core(
     full_verify: bool = False,
     crossfade_ms: int | None = None,
 ) -> dict[str, object]:
-    del align_scope
     if update_mode == "merge" and confirm_verify_clip_ids:
         # Merge mode unions confirmations: treat the non-add fields
         # as additions instead of rejecting them (discard/trim/drop
@@ -2097,6 +2096,7 @@ def _plan_impl_core(
         auto_apply_safe_actions=auto_apply_safe_actions,
         force_verify=force_verify,
         full_verify=full_verify,
+        align_scope=align_scope,
     )
     if crossfade_ms is not None:
         if not 0 <= int(crossfade_ms) <= 50:

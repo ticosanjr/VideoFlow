@@ -700,6 +700,10 @@ class CutPlan(BaseModel):
     skipped_tokenless_clip_ids: list[int] = Field(default_factory=list)
     auto_applied_actions: list[dict[str, object]] = Field(default_factory=list)
     verify_cached: bool = False
+    profile_used: Aggressiveness | None = None
+    verify_passed: bool = False
+    export_blocked: bool = False
+    blocking_reasons: list[str] = Field(default_factory=list)
     aligner_error: str | None = None
     dropped_clip_ids: list[int] = Field(default_factory=list)
     dropped_word_ids: list[int] = Field(default_factory=list)

@@ -19,6 +19,7 @@ from vf_core.contracts import EditedTranscript, JobState, VaultEnumCatalog
 from vf_core.edit_plan import EditPlanViolation
 from vf_core.env import load_workspace_env
 from vf_core.recipe_spec import RecipeSpec, load_recipe_spec
+from vf_core.scene_map import SceneMap, load_scene_map
 
 WorkerRunner = Callable[..., dict[str, Any]]
 run_worker_json = _cli_bridge.run_worker_json
@@ -26,7 +27,9 @@ _DEFAULT_RUN_WORKER_JSON = run_worker_json
 _MAX_CANDIDATES = 3
 _MAX_SFX_AUDIO_IDS = 20
 _MAX_MUSIC_AUDIO_IDS = 10
+_MAX_TAGS_PER_TYPE = 24
 _MAX_WINDOW_TEXT_CHARS = 240
+_MAX_SLICE_WINDOW_TEXT_CHARS = 4000
 
 
 class PlannerError(RuntimeError):
@@ -99,6 +102,8 @@ class PlannerWindow(BaseModel):
     end_sec: float
     text: str = ""
     candidates: list[PlannerCandidate] = Field(default_factory=list)
+    screen_recording_windows: list[list[float]] = Field(default_factory=list)
+    forbidden_broll_windows: list[list[float]] = Field(default_factory=list)
 
     @property
     def id(self) -> str:
@@ -130,6 +135,8 @@ class PlannerBrief(BaseModel):
     allowed_tags_by_type: dict[str, list[str]] = Field(default_factory=dict)
     available_b_roll_sources: list[str] = Field(default_factory=list)
     broll_external_fallback_available: bool = False
+    screen_recording_windows: list[list[float]] = Field(default_factory=list)
+    recent_assets: list[dict[str, Any]] = Field(default_factory=list)
 
     @property
     def window_candidates(self) -> list[PlannerWindow]:
@@ -154,6 +161,8 @@ class PlannerBrief(BaseModel):
             "broll_external_fallback_available": (
                 self.broll_external_fallback_available
             ),
+            "screen_recording_windows": self.screen_recording_windows,
+            "recent_assets": self.recent_assets,
             "windows": [
                 window.model_dump(mode="json") for window in self.windows
             ],
@@ -366,12 +375,122 @@ def _window_length_seconds(recipe: RecipeSpec) -> float:
     return max(0.5, midpoint)
 
 
-def _summarize_text(texts: Sequence[str]) -> str:
-    collapsed = " ".join(" ".join(texts).split())
-    if len(collapsed) <= _MAX_WINDOW_TEXT_CHARS:
+def _summarize_text(
+    texts: Sequence[str],
+    *,
+    max_chars: int = _MAX_WINDOW_TEXT_CHARS,
+) -> str:
+    lines = [
+        " ".join(str(text).split())
+        for text in texts
+        if str(text).strip()
+    ]
+    collapsed = "\n".join(lines)
+    if len(collapsed) <= max_chars:
         return collapsed
-    cut = collapsed[: _MAX_WINDOW_TEXT_CHARS - 1].rstrip()
+    cut = collapsed[: max_chars - 1].rstrip()
     return f"{cut}…"
+
+
+def _format_timestamp(seconds: float) -> str:
+    total = max(0, int(float(seconds)))
+    minutes, secs = divmod(total, 60)
+    return f"{minutes:02d}:{secs:02d}"
+
+
+def _sentence_lines(
+    transcript: EditedTranscript,
+    *,
+    start: float,
+    end: float,
+) -> list[str]:
+    lines: list[str] = []
+    for sentence in transcript.sentences:
+        if sentence.edited_end_sec <= start + 1e-9:
+            continue
+        if sentence.edited_start_sec >= end - 1e-9:
+            continue
+        text = " ".join(str(sentence.text).split())
+        if not text:
+            continue
+        line_start = max(float(sentence.edited_start_sec), start)
+        line_end = min(float(sentence.edited_end_sec), end)
+        lines.append(
+            f"[{_format_timestamp(line_start)}-{_format_timestamp(line_end)}] {text}"
+        )
+    return lines
+
+
+def _screen_recording_windows(
+    scene_map: SceneMap | None,
+    duration: float,
+) -> list[list[float]]:
+    if scene_map is None:
+        return []
+    raw: list[list[float]] = []
+    for segment in sorted(
+        scene_map.segments,
+        key=lambda item: (item.start_sec, item.end_sec),
+    ):
+        if not segment.is_screen_recording:
+            continue
+        start = max(0.0, float(segment.start_sec))
+        end = min(max(0.0, float(duration)), float(segment.end_sec))
+        if end <= start + 1e-9:
+            continue
+        if raw and start <= raw[-1][1] + 1e-6:
+            raw[-1][1] = max(raw[-1][1], round(end, 6))
+        else:
+            raw.append([round(start, 6), round(end, 6)])
+    return raw
+
+
+def _clip_windows(
+    windows: Sequence[Sequence[float]],
+    start: float,
+    end: float,
+) -> list[list[float]]:
+    clipped: list[list[float]] = []
+    for window in windows:
+        if len(window) < 2:
+            continue
+        win_start = max(float(start), float(window[0]))
+        win_end = min(float(end), float(window[1]))
+        if win_end <= win_start + 1e-9:
+            continue
+        clipped.append([round(win_start, 6), round(win_end, 6)])
+    return clipped
+
+
+def _compact_tags_by_type(
+    tags_by_type: Mapping[str, Sequence[str]],
+) -> dict[str, list[str]]:
+    compact: dict[str, list[str]] = {}
+    for media_type in sorted(str(key) for key in tags_by_type):
+        tags = sorted(
+            {
+                str(tag).strip()
+                for tag in tags_by_type.get(media_type, [])
+                if str(tag).strip()
+            }
+        )
+        compact[media_type] = tags[:_MAX_TAGS_PER_TYPE]
+    return compact
+
+
+def _normalize_recent_assets(
+    recent_assets: Sequence[Mapping[str, Any]] | None,
+) -> list[dict[str, Any]]:
+    if not recent_assets:
+        return []
+    normalized: list[dict[str, Any]] = []
+    for item in recent_assets:
+        if not isinstance(item, Mapping):
+            continue
+        entry = {str(key): value for key, value in item.items()}
+        if entry:
+            normalized.append(entry)
+    return normalized[-3:]
 
 
 _BROLL_MEDIA_TYPES: tuple[Literal["video", "image"], ...] = (
@@ -503,15 +622,42 @@ def _build_windows(
     transcript: EditedTranscript,
     recipe: RecipeSpec,
     edited_duration_sec: float,
+    *,
+    win_start: float | None = None,
+    win_end: float | None = None,
 ) -> list[tuple[str, float, float, str]]:
     duration = max(0.0, float(edited_duration_sec))
     if not transcript.sentences:
-        return [("w01", 0.0, round(duration, 6), "")]
+        duration_end = round(duration, 6)
+        if win_start is not None or win_end is not None:
+            start = max(0.0, float(win_start or 0.0))
+            end = duration_end if win_end is None else min(duration_end, float(win_end))
+            if end <= start:
+                return []
+            return [("w01", round(start, 6), round(end, 6), "")]
+        return [("w01", 0.0, duration_end, "")]
     if duration <= 0.0:
         duration = max(
             float(sentence.edited_end_sec)
             for sentence in transcript.sentences
         )
+    if win_start is not None or win_end is not None:
+        start = max(0.0, float(win_start or 0.0))
+        end = duration if win_end is None else min(duration, float(win_end))
+        if end <= start + 1e-9:
+            return []
+        lines = _sentence_lines(transcript, start=start, end=end)
+        return [
+            (
+                "w01",
+                round(start, 6),
+                round(end, 6),
+                _summarize_text(
+                    lines,
+                    max_chars=_MAX_SLICE_WINDOW_TEXT_CHARS,
+                ),
+            )
+        ]
     target = _window_length_seconds(recipe)
     bounds: list[tuple[float, float]] = []
     cursor = 0.0
@@ -523,24 +669,45 @@ def _build_windows(
         bounds.append((0.0, round(duration, 6)))
     windows: list[tuple[str, float, float, str]] = []
     for index, (start, end) in enumerate(bounds, start=1):
-        texts: list[str] = []
-        for sentence in transcript.sentences:
-            if (
-                sentence.edited_end_sec > start + 1e-9
-                and sentence.edited_start_sec < end - 1e-9
-            ):
-                text = " ".join(str(sentence.text).split())
-                if text:
-                    texts.append(text)
+        lines = _sentence_lines(transcript, start=start, end=end)
         windows.append(
             (
                 f"w{index:02d}",
                 float(start),
                 float(end),
-                _summarize_text(texts),
+                _summarize_text(lines),
             )
         )
     return windows
+
+
+def _load_scene_map_input(
+    scene_map: SceneMap | Mapping[str, Any] | str | Path | None,
+    job: JobState | None,
+) -> SceneMap | None:
+    if scene_map is not None:
+        if isinstance(scene_map, SceneMap):
+            return scene_map
+        if isinstance(scene_map, Mapping):
+            try:
+                return SceneMap.model_validate(dict(scene_map))
+            except ValidationError as exc:
+                raise PlannerError("invalid_scene_map", str(exc)) from exc
+        path = Path(scene_map).expanduser()
+        if not path.is_file():
+            raise PlannerError("scene_map_not_found", str(path))
+        try:
+            return SceneMap.model_validate_json(
+                path.read_text(encoding="utf-8-sig")
+            )
+        except (OSError, ValidationError) as exc:
+            raise PlannerError("invalid_scene_map", str(exc)) from exc
+    if job is None:
+        return None
+    try:
+        return load_scene_map(job)
+    except Exception:  # noqa: BLE001 - malformed scene map is non-fatal
+        return None
 
 
 def build_planner_brief(
@@ -555,6 +722,10 @@ def build_planner_brief(
     vault_runner: WorkerRunner | None = None,
     workspace_root: Path | str | None = None,
     max_candidates_per_window: int = _MAX_CANDIDATES,
+    scene_map: SceneMap | Mapping[str, Any] | str | Path | None = None,
+    win_start: float | None = None,
+    win_end: float | None = None,
+    recent_assets: Sequence[Mapping[str, Any]] | None = None,
 ) -> PlannerBrief:
     """Build deterministic PlannerBrief (windows + closed Vault menus)."""
     load_workspace_env()
@@ -593,7 +764,30 @@ def build_planner_brief(
         if edited_duration_sec is not None
         else resolved_transcript.edited_duration_sec
     )
-    window_specs = _build_windows(resolved_transcript, resolved_recipe, duration)
+    resolved_scene_map = _load_scene_map_input(scene_map, resolved_job)
+    all_screen_windows = _screen_recording_windows(
+        resolved_scene_map,
+        duration,
+    )
+    if win_start is not None or win_end is not None:
+        range_start = max(0.0, float(win_start or 0.0))
+        range_end = (
+            duration if win_end is None else min(duration, float(win_end))
+        )
+        brief_screen_windows = _clip_windows(
+            all_screen_windows,
+            range_start,
+            range_end,
+        )
+    else:
+        brief_screen_windows = all_screen_windows
+    window_specs = _build_windows(
+        resolved_transcript,
+        resolved_recipe,
+        duration,
+        win_start=win_start,
+        win_end=win_end,
+    )
     limit = max(1, min(_MAX_CANDIDATES, int(max_candidates_per_window)))
     orientation = (
         "portrait"
@@ -647,6 +841,11 @@ def build_planner_brief(
                     candidates.append(candidate)
                     if len(candidates) >= limit:
                         break
+            window_screen_windows = _clip_windows(
+                all_screen_windows,
+                start,
+                end,
+            )
             windows.append(
                 PlannerWindow(
                     window_id=window_id,
@@ -654,6 +853,8 @@ def build_planner_brief(
                     end_sec=end,
                     text=text,
                     candidates=candidates,
+                    screen_recording_windows=window_screen_windows,
+                    forbidden_broll_windows=window_screen_windows,
                 )
             )
     return PlannerBrief(
@@ -668,12 +869,11 @@ def build_planner_brief(
             "sfx": list(catalog.audio_ids.get("sfx", [])),
             "music": list(catalog.audio_ids.get("music", [])),
         },
-        allowed_tags_by_type={
-            key: list(value)
-            for key, value in catalog.tags_by_type.items()
-        },
+        allowed_tags_by_type=_compact_tags_by_type(catalog.tags_by_type),
         available_b_roll_sources=available_b_roll_sources(resolved_job),
         broll_external_fallback_available=broll_external_fallback,
+        screen_recording_windows=brief_screen_windows,
+        recent_assets=_normalize_recent_assets(recent_assets),
     )
 
 

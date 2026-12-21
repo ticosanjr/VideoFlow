@@ -74,6 +74,101 @@ def _parse_json_items(value: str, label: str) -> list[Any]:
     return [parsed]
 
 
+_PROFILE_CHOICES = ("relaxed", "balanced", "tight")
+
+
+def _existing_plan_profile(work_dir: str | Path) -> str | None:
+    plan_path = Path(work_dir) / "cut_plan.json"
+    if not plan_path.is_file():
+        return None
+    try:
+        payload = json.loads(plan_path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    raw = payload.get("profile_used") or payload.get("aggressiveness")
+    return str(raw) if raw in _PROFILE_CHOICES else None
+
+
+def _resolve_aggressiveness(
+    work_dir: str | None,
+    requested: str | None,
+    update_mode: str,
+) -> str:
+    if requested in _PROFILE_CHOICES:
+        return str(requested)
+    if update_mode == "merge" and work_dir:
+        existing = _existing_plan_profile(work_dir)
+        if existing is not None:
+            return existing
+    return "balanced"
+
+
+def _fallback_blocking_reasons(
+    plan_payload: Mapping[str, object],
+) -> list[str]:
+    reasons: list[str] = []
+    if plan_payload.get("aligner_error"):
+        reasons.append("aligner_error")
+    residual = plan_payload.get("residual_repetitions")
+    if isinstance(residual, list) and residual:
+        reasons.append(f"residual_repetitions={len(residual)}")
+    elif plan_payload.get("repetition_gate_passed") is False:
+        reasons.append("repetition_gate_failed")
+    destructive = plan_payload.get("destructive_drop_warnings")
+    if isinstance(destructive, list) and destructive:
+        reasons.append("destructive_drop_unconfirmed")
+    pending_heard = plan_payload.get("pending_heard_repetitions")
+    if isinstance(pending_heard, list) and pending_heard:
+        reasons.append(f"heard_repetitions={len(pending_heard)}")
+    summary = plan_payload.get("verify_summary")
+    if isinstance(summary, Mapping):
+        dead_count = summary.get("dead_silences_count")
+        dead_list = summary.get("dead_silences")
+        if (
+            isinstance(dead_count, (int, float))
+            and not isinstance(dead_count, bool)
+            and dead_count > 0
+        ) or (isinstance(dead_list, list) and dead_list):
+            count = (
+                int(dead_count)
+                if isinstance(dead_count, (int, float))
+                and not isinstance(dead_count, bool)
+                and dead_count > 0
+                else len(dead_list) if isinstance(dead_list, list) else 0
+            )
+            reasons.append(f"dead_silences={count}")
+        if not any(
+            item.startswith("heard_repetitions=") for item in reasons
+        ):
+            heard_count = summary.get("heard_repetitions_count")
+            heard_list = summary.get("heard_repetitions")
+            if (
+                isinstance(heard_count, (int, float))
+                and not isinstance(heard_count, bool)
+                and heard_count > 0
+            ) or (isinstance(heard_list, list) and heard_list):
+                count = (
+                    int(heard_count)
+                    if isinstance(heard_count, (int, float))
+                    and not isinstance(heard_count, bool)
+                    and heard_count > 0
+                    else len(heard_list)
+                    if isinstance(heard_list, list)
+                    else 0
+                )
+                reasons.append(f"heard_repetitions={count}")
+    if not reasons:
+        if plan_payload.get("verify_passed") is False:
+            reasons.append("verify_not_passed")
+        elif plan_payload.get("export_blocked") is True or str(
+            plan_payload.get("status") or ""
+        ) in {"needs_review", "needs_confirmation", "needs_cleanup"}:
+            reasons.append("needs_review")
+    return list(dict.fromkeys(reasons))
+
+
 def _parse_output_names(values: list[str]) -> dict[str, str]:
     names: dict[str, str] = {}
     for value in values:
@@ -162,6 +257,13 @@ def _plan_report_details(
         if isinstance(raw_blocking, list)
         else []
     )
+    if not blocking_reasons and (
+        plan_payload.get("export_blocked") is True
+        or plan_payload.get("verify_passed") is False
+        or str(plan_payload.get("status") or "")
+        in {"needs_review", "needs_confirmation", "needs_cleanup"}
+    ):
+        blocking_reasons = _fallback_blocking_reasons(plan_payload)
     raw_plan_path = plan_payload.get("plan_path")
     if isinstance(raw_plan_path, str) and raw_plan_path:
         plan_path = raw_plan_path
@@ -618,7 +720,12 @@ def _build_parser() -> argparse.ArgumentParser:
     plan.add_argument(
         "--aggressiveness",
         choices=["relaxed", "balanced", "tight"],
-        default="tight",
+        default=None,
+    )
+    plan.add_argument(
+        "--align-scope",
+        choices=["all_kept", "risky", "none", "trimmed"],
+        default="all_kept",
     )
     plan.add_argument(
         "--cut-mode",
@@ -627,6 +734,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     plan.add_argument("--cut-offset-ms", type=int, default=120)
     plan.add_argument("--no-handle-check", action="store_true")
+    plan.add_argument("--crossfade-ms", type=int)
     plan.add_argument("--word-gap-ms", type=int)
     plan.add_argument("--sentence-gap-ms", type=int)
     plan.add_argument("--min-cut-silence-ms", type=int)
@@ -699,7 +807,7 @@ def _build_parser() -> argparse.ArgumentParser:
     apply.add_argument(
         "--aggressiveness",
         choices=["relaxed", "balanced", "tight"],
-        default="tight",
+        default=None,
     )
     apply.add_argument("--word-gap-ms", type=int)
     apply.add_argument("--sentence-gap-ms", type=int)
@@ -774,7 +882,7 @@ def _build_parser() -> argparse.ArgumentParser:
     run.add_argument(
         "--aggressiveness",
         choices=["relaxed", "balanced", "tight"],
-        default="tight",
+        default=None,
     )
     run.add_argument("--word-gap-ms", type=int)
     run.add_argument("--sentence-gap-ms", type=int)
@@ -923,9 +1031,14 @@ def main(argv: list[str] | None = None) -> int:
                 include_clean_words=args.include_clean_words,
             )
         elif args.command == "apply":
+            apply_aggressiveness = _resolve_aggressiveness(
+                args.work_dir,
+                args.aggressiveness,
+                args.mode,
+            )
             payload = _apply_impl(
                 args.work_dir,
-                aggressiveness=args.aggressiveness,
+                aggressiveness=apply_aggressiveness,
                 word_gap_ms=args.word_gap_ms,
                 sentence_gap_ms=args.sentence_gap_ms,
                 min_cut_silence_ms=args.min_cut_silence_ms,
@@ -967,6 +1080,11 @@ def main(argv: list[str] | None = None) -> int:
                 dry_run=args.dry_run,
             )
         elif args.command == "run":
+            run_aggressiveness = _resolve_aggressiveness(
+                args.work_dir or None,
+                args.aggressiveness,
+                "merge" if args.work_dir else "replace",
+            )
             payload = _run_impl(
                 args.video_path,
                 args.work_dir,
@@ -976,7 +1094,7 @@ def main(argv: list[str] | None = None) -> int:
                 glossary=args.glossary,
                 topic=args.topic,
                 channel_profile=args.channel_profile,
-                aggressiveness=args.aggressiveness,
+                aggressiveness=run_aggressiveness,
                 word_gap_ms=args.word_gap_ms,
                 sentence_gap_ms=args.sentence_gap_ms,
                 min_cut_silence_ms=args.min_cut_silence_ms,
@@ -989,9 +1107,14 @@ def main(argv: list[str] | None = None) -> int:
                 force=args.force,
             )
         elif args.command == "plan":
-            payload = _plan_impl(
+            plan_aggressiveness = _resolve_aggressiveness(
                 args.work_dir,
                 args.aggressiveness,
+                args.update_mode,
+            )
+            payload = _plan_impl(
+                args.work_dir,
+                plan_aggressiveness,
                 args.cut_mode,
                 args.cut_offset_ms,
                 not args.no_handle_check,
@@ -1025,6 +1148,7 @@ def main(argv: list[str] | None = None) -> int:
                 add_confirm_verify_clip_ids=args.add_confirm_verify_clip_id,
                 inspect_long_gaps=not args.no_inspect_long_gaps,
                 require_full_read=args.require_full_read,
+                align_scope=args.align_scope,
                 trim_clips=(
                     [
                         item
@@ -1050,7 +1174,28 @@ def main(argv: list[str] | None = None) -> int:
                 min_cut_silence_ms=args.min_cut_silence_ms,
                 edge_guard_ms=args.edge_guard_ms,
                 full_verify=args.full_verify,
+                crossfade_ms=args.crossfade_ms,
             )
+            if payload.get("ok") is True and not args.dry_run:
+                saved_plan_path = Path(args.work_dir) / "cut_plan.json"
+                if saved_plan_path.is_file():
+                    try:
+                        saved_plan = json.loads(
+                            saved_plan_path.read_text(
+                                encoding="utf-8-sig"
+                            )
+                        )
+                    except (OSError, ValueError):
+                        saved_plan = None
+                    if isinstance(saved_plan, dict):
+                        for key in (
+                            "profile_used",
+                            "verify_passed",
+                            "export_blocked",
+                            "blocking_reasons",
+                        ):
+                            if key in saved_plan:
+                                payload[key] = saved_plan[key]
         else:
             targets: list[ExportTarget] | None = (
                 list(args.target) if args.target else None

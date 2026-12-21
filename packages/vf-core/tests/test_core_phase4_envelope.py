@@ -1734,6 +1734,121 @@ def test_build_scene_map_synthetic_video(tmp_path: Path) -> None:
     assert _load_face_cascade() is _load_face_cascade()
 
 
+def test_scene_map_downscales_640_and_summarizes_speaker_and_screen(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace as _NS
+
+    import numpy as _np
+
+    from vf_core import scene_map as scene_module
+    from vf_core.scene_map import SceneMap, build_scene_map
+
+    class _FakeCapture:
+        def __init__(self, _path: str) -> None:
+            self.position = 0
+
+        def isOpened(self) -> bool:
+            return True
+
+        def set(self, _prop: int, value: float) -> bool:
+            self.position = int(value)
+            return True
+
+        def read(self):
+            frame = _np.zeros((720, 1280, 3), dtype=_np.uint8)
+            frame[0, 0, 0] = self.position // 30
+            return True, frame
+
+        def release(self) -> None:
+            return None
+
+    resize_calls: list[tuple[tuple[int, ...], tuple[int, int]]] = []
+
+    def _fake_resize(frame, size, **_kwargs):
+        resize_calls.append((tuple(frame.shape), tuple(int(v) for v in size)))
+        width, height = int(size[0]), int(size[1])
+        resized = _np.zeros((height, width, 3), dtype=_np.uint8)
+        resized[0, 0, 0] = frame[0, 0, 0]
+        return resized
+
+    fake_cv2 = _NS(
+        VideoCapture=_FakeCapture,
+        CAP_PROP_POS_FRAMES=5,
+        resize=_fake_resize,
+        INTER_AREA=1,
+    )
+    monkeypatch.setattr(scene_module, "_import_cv2", lambda: fake_cv2)
+    observed_shapes: list[tuple[int, ...]] = []
+
+    def _fake_detect(_cv2: object, frame: object):
+        observed_shapes.append(tuple(frame.shape))  # type: ignore[attr-defined]
+        sec = int(frame[0, 0, 0])  # type: ignore[index]
+        if sec == 2:
+            return 0.24, 0.5, 0.3, 0.2, True
+        if sec == 6:
+            return 0.36, 0.5, 0.3, 0.2, True
+        if sec == 15:
+            return 0.8, 0.5, 0.3, 0.2, True
+        return 0.5, 0.5, 0.0, 0.0, False
+
+    def _fake_density(_cv2: object, frame: object) -> float:
+        sec = int(frame[0, 0, 0])  # type: ignore[index]
+        return 0.2 if sec == 11 else 0.01
+
+    monkeypatch.setattr(scene_module, "_detect_face", _fake_detect)
+    monkeypatch.setattr(scene_module, "_edge_density", _fake_density)
+    video = tmp_path / "source.mp4"
+    video.write_bytes(b"fake")
+    clip = KdenliveClipItem(
+        asset_id="source",
+        timeline_in_frame=0,
+        source_in_frame=0,
+        duration_frames=18 * 30,
+        av_group_key="cut-1",
+    )
+    base = BaseTimeline(
+        source_video=str(video),
+        edited_duration_sec=18.0,
+        profile=_profile(),
+        assets=[
+            KdenliveAsset(
+                asset_id="source",
+                path=str(video),
+                kind="video",
+                duration_frames=18 * 30,
+                width=1280,
+                height=720,
+                fps_num=30,
+                fps_den=1,
+            )
+        ],
+        tracks=[
+            KdenliveTrackSpec(name="A1", kind="audio", clips=[clip]),
+            KdenliveTrackSpec(name="V1", kind="video", clips=[clip]),
+        ],
+    )
+    scene_map = build_scene_map(base, tmp_path / "scene_map.json")
+    assert resize_calls
+    assert all(shape == (720, 1280, 3) for shape, _size in resize_calls)
+    assert all(size == (640, 360) for _shape, size in resize_calls)
+    assert observed_shapes
+    assert all(shape == (360, 640, 3) for shape in observed_shapes)
+    assert len(scene_map.segments) == 3
+    assert scene_map.dominant_speaker_x == pytest.approx(0.3)
+    assert scene_map.screen_recording_ratio == pytest.approx(0.25)
+    legacy = SceneMap.model_validate(
+        {
+            "schema_version": 1,
+            "source_video": str(video),
+            "segments": [],
+        }
+    )
+    assert legacy.dominant_speaker_x is None
+    assert legacy.screen_recording_ratio == 0.0
+
+
 def test_scene_map_load_none_cases(tmp_path: Path) -> None:
     from vf_core.scene_map import load_scene_map
 

@@ -272,6 +272,102 @@ class VaultAdapter:
             )
         return payload
 
+    def _normalize_batch_query(
+        self,
+        request: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        normalized = dict(request)
+        media_type = normalized.get("media_type")
+        if (
+            media_type is not None
+            and (
+                "recent_used_ids" not in normalized
+                or normalized.get("recent_used_ids") is None
+            )
+        ):
+            normalized["recent_used_ids"] = self._load_history(
+                str(media_type)
+            )
+        return normalized
+
+    def query_batch(
+        self,
+        queries: Sequence[Mapping[str, Any]],
+    ) -> list[dict[str, Any]]:
+        """Run multiple queries in one vault process with legacy fallback."""
+        if not queries:
+            return []
+        prepared = [self._normalize_batch_query(query) for query in queries]
+        try:
+            payload = self._run(
+                "query-batch-json",
+                request={"queries": prepared},
+            )
+        except VaultAdapterError:
+            return self._query_batch_fallback(prepared)
+        raw_results = payload.get("results")
+        if (
+            not payload.get("ok", False)
+            or not isinstance(raw_results, list)
+            or len(raw_results) != len(prepared)
+        ):
+            return self._query_batch_fallback(prepared)
+        results: list[dict[str, Any]] = []
+        for index, raw_entry in enumerate(raw_results):
+            if not isinstance(raw_entry, dict):
+                results.append(
+                    {
+                        "index": index,
+                        "ok": False,
+                        "error_code": "invalid_worker_json",
+                        "items": [],
+                        "results": [],
+                    }
+                )
+                continue
+            entry = dict(raw_entry)
+            entry["index"] = index
+            if "ok" not in entry:
+                entry["ok"] = True
+            if not isinstance(entry.get("items"), list):
+                raw_items = entry.get("results")
+                entry["items"] = (
+                    list(raw_items) if isinstance(raw_items, list) else []
+                )
+            results.append(entry)
+        return results
+
+    def _query_batch_fallback(
+        self,
+        queries: Sequence[Mapping[str, Any]],
+    ) -> list[dict[str, Any]]:
+        results: list[dict[str, Any]] = []
+        for index, request in enumerate(queries):
+            try:
+                payload = self.query_request(request)
+            except VaultAdapterError as exc:
+                results.append(
+                    {
+                        "index": index,
+                        "ok": False,
+                        "error_code": exc.code,
+                        "error": str(exc),
+                        "items": [],
+                        "results": [],
+                    }
+                )
+                continue
+            entry = dict(payload)
+            entry["index"] = index
+            entry["ok"] = bool(entry.get("ok", True))
+            if not isinstance(entry.get("items"), list):
+                raw_items = entry.get("results")
+                entry["items"] = (
+                    list(raw_items) if isinstance(raw_items, list) else []
+                )
+            results.append(entry)
+        return results
+
     def _history_path(self) -> Path:
         return self.data_dir / ".vf_usage_history.json"
 

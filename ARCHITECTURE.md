@@ -1,4 +1,4 @@
-# Arquitetura — VideoFlow 1.0.3
+# Arquitetura — VideoFlow 1.0.4
 
 Este documento descreve as fronteiras, os contratos compartilhados e o fluxo
 de dados do monorepo. A regra central é: **pacotes irmãos nunca importam
@@ -52,12 +52,23 @@ JSON estrito em `stdout` e artefatos em disco.
   erro estruturado `plan_enum_violation`. Consulta o Vault somente via CLI
   JSON e nunca importa pacotes irmãos. Cada janela combina uma shortlist única
   `video`+`image` mesclada por score e o brief expõe
-  `broll_external_fallback_available`.
+  `broll_external_fallback_available`. A transcrição é compactada em linhas
+  `[MM:SS-MM:SS] frase` (sem timestamps por palavra), com
+  `screen_recording_windows`/`forbidden_broll_windows` do `SceneMap` e resumo
+  ordenado de tags; vídeos com `edited_duration_sec > 480 s` no `llm_api` são
+  planejados em janelas disjuntas de `300 s` com repair isolado e merge
+  cronológico (`slot_###`, zero sobreposição, uma cama musical global).
 - **Orquestrador (`vf-orchestrator`)**: compõe os workers em estágios
   (incluindo `plan`), controla cache, lote, multi-source, Shorts e MCP
-  agregado. `--render-mode none` mantém o modo `2b` puro (só `.kdenlive`
-  validado); `preview`/`final` executam `validate_final_project` antes de
-  chamar `melt`.
+  agregado. Expõe `plan-only` (decupagem/cache + `scene_map` + `vf-planner`
+  sem mídia) e `run --edit-plan <path>` com preflight fail-closed. Com
+  `EditPlan` fixo, prepara `vf-mograph` e `vf-broll` em paralelo usando
+  `--defer-compile` (workers gravam somente seus manifestos; o orquestrador
+  consolida `job_state.json` uma vez, `motion` depois `broll`, e restaura o
+  snapshot em falha); sem `EditPlan`, executa `motion -> broll` sequencial.
+  Registra `cache_stats` (`decup`/`mograph`/`vault`) em `run_summary.json`.
+  `--render-mode none` mantém o modo `2b` puro (só `.kdenlive` validado);
+  `preview`/`final` executam `validate_final_project` antes de chamar `melt`.
 
 O teste `tests/test_import_boundaries.py` varre via AST `packages/*/src/**/*.py`
 e falha se qualquer pacote importar outro pacote irmão.
@@ -146,8 +157,77 @@ colisões entre faixas gráficas.
 - O orquestrador usa cache por vídeo/fingerprint em
   `engine_<engine>/profile_<profile>/cache_entry.json`; misturar motores ou
   perfis nunca reutiliza o slot errado.
-- O Vault expõe `catalog-enum`/`query-json`/`record-use`/`ingest-json`; os
-  workers de mídia consultam o Vault somente via CLI JSON e registram uso.
+- O Vault expõe `catalog-enum`/`query-json`/`query-batch-json`/`record-use`/
+  `ingest-json`; os workers de mídia consultam o Vault somente via CLI JSON e
+  registram uso. `query-batch-json` aceita `{"queries": [...]}` e devolve
+  `{"ok": true, "count": N, "results": [{"index": i, "ok": true, "items": [...]}, ...]}`
+  usando 1 única conexão SQLite/repositório e 1 única instância de embedder por
+  lote; erro em um item retorna `{"index": i, "ok": false, "error_code": ...,
+  "items": []}` sem derrubar os demais. `vf_core.vault_client.VaultAdapter
+  .query_batch` chama esse subcomando em 1 spawn com fallback transparente para
+  `query-json` individual em runners legados; `vf-broll.search_broll_batch` e
+  `vf-audio.search_audio_batch` pré-resolvem todas as queries Vault em 1
+  `query_batch` (deduplicando IDs usados entre slots no B-roll).
+- `catalog-enum` usa cache em disco atômico
+  `<data_dir>/_catalog_enum_cache.json` (temp `uuid4().hex` + `os.replace`),
+  chaveado por `(db_mtime_ns, db_size, wal_mtime_ns, wal_size,
+  schema_version)` — escritas no SQLite em modo WAL invalidam imediatamente.
+- `vf_core.kdenlive.compute_kdenlive_file_hash` mantém cache thread-safe
+  stat-keyed `(path normalizado, st_mtime_ns, st_size)` com limite de 1024
+  entradas e `clear_kdenlive_hash_cache()`, evitando releitura de assets a cada
+  compilação do envelope.
+- `vf_core.ffmpeg.probe_webm_has_alpha` mantém `_ALPHA_CACHE` thread-safe
+  stat-keyed `(normcase(path resolvido), st_mtime_ns, st_size)` (limite 512),
+  inclusive para resultados `False`, limpo por `clear_probe_cache()` junto ao
+  cache de `probe_media`.
+- O `vf-audio` refatorou a costura A1: 1 extração PCM16 48 kHz estéreo da fonte
+  (cache `source_48k.wav`) e fatiamento/costura em NumPy com precisão de sample
+  e rampas half-cosine de 6 ms; `prepare_audio_wav` cacheia SFX/música por
+  SHA-256 + parâmetros em `<shared_cache>/prepared_audio/` com sidecar de
+  envelope (`leading_silence_sec`/`peak_offset_sec`), materializado por
+  `link_or_copy_file` e desligável por `VF_STUDIO_DISABLE_SHARED_CACHE=1`.
+  Cues de `motion` posteriores ao último B-roll usam `last_visual_end`.
+- O `vf-captions` faz 1 extração 16 kHz mono do span `[min_start, max_end]`
+  para >= 2 sentenças CTC (1 janela quando só há 1 miss), fatia janelas via
+  `wave.setpos()`/NumPy, envolve a inferência em `torch.inference_mode()` com
+  fallback `torch.no_grad()` e cacheia a instância do modelo por
+  `(model_id, device)` via `clear_aligner_model_cache()`. Sentenças cobertas
+  por `aligned_words.json` ou cache CTC não disparam FFmpeg/modelo;
+  `_load_edited_audio_16k` também usa 1 extração 16 kHz + costura em memória;
+  fallback de fonte emite `caption_font_fallback_used:<pedida>-><resolvida>` em
+  `warnings`.
+- `vf_core.scene_map` redimensiona frames para largura `<= 640px` antes de
+  CLAHE/Canny/Haar (coordenadas normalizadas preservadas) e preenche
+  `SceneMap.dominant_speaker_x` (mediana ponderada por duração dos segmentos
+  com rosto não-screen) e `screen_recording_ratio`, com defaults
+  retrocompatíveis para `scene_map.json` antigos. `choose_safe_pip_corner`
+  usa esses segmentos para `pip_corner="auto"`.
+- `vf_core.qa_sheet` compartilha 1 único render MKV de fallback por chamada de
+  `generate_qa_contact_sheet` (cache protegido por lock), calcula telemetria
+  visual por frame (`mean_luma`, `std_luma`, `is_black`, `is_low_contrast`) e
+  devolve `visual_qa` no JSON, com alerta/destaque no `qa_report.html`;
+  `extract_thumbnail_candidates` usa 1 abertura OpenCV `VideoCapture` com seek
+  por frame, fechando em `finally` e caindo para FFmpeg em ausência/falha.
+- B-rolls preparados são cacheados em
+  `<shared_cache>/prepared_broll/<sha256_key>.<ext>` (chave = SHA-256 do fonte
+  + operação/geometria/fps/recorte/duração/fit_mode), materializados por
+  `link_or_copy_file` e desligados por `VF_STUDIO_DISABLE_SHARED_CACHE=1`.
+- `vf-mograph` e `vf-broll` suportam `defer_compile=True`/`--defer-compile`
+  (default `False`, retrocompatível): renderizam/preparam mídia e gravam
+  `manifests/motion.json`/`manifests/broll.json` sem tocar `job_state.json` nem
+  compilar `.kdenlive`. O orquestrador usa esse modo em paralelo apenas quando
+  os timestamps já estão fixados no `EditPlan`.
+- `vf_core.workspace.export_portable_kdenlive` exporta bundles Kdenlive
+  autocontidos: copia recursos referenciados para `media/` (colisão de
+  basename com prefixo `<hash6>_`), copia o sidecar `.ass`, reescreve
+  `root="."`, `resource`, `subtitlesList` e `av.filename` para caminhos
+  relativos POSIX, valida com `validate_kdenlive_file` e falha fechado com
+  `missing_resource:<path>`. O `dashboard.html` lê `_dados/state/run_metrics.json`
+  e renderiza a tabela "Tempo por Estágio" (seção omitida se ausente/corrompido).
+- `videoflow.bat clean` delega para `tools/clean_workspace.py` (dry-run por
+  padrão) com `prune_video_cache`/`prune_media_pool`, limpeza de `data/tmp/` e
+  `TesteRapido/showcase_out/` opt-in; caminhos protegidos (`Legado/`,
+  `packages/`, `data/*.db`, mídia aprovada e `.env`) nunca são removidos.
 
 ## Pipeline editorial e TesteRapido
 
@@ -158,6 +238,9 @@ colisões entre faixas gráficas.
    com `vf-planner` em `llm_api` (ou MCP `brief_only`) gera via LLM, ou valida
    plano determinístico `--edit-plan`/`explicit_plan`. O `JobState` guarda
    `edit_plan.json` + `planner_brief.json`; violações falham fechadas.
+   `vf-studio plan-only` executa apenas `decup` + `plan` (incluindo scene map)
+   para revisão manual antes do render, e `run --edit-plan` revalida o JSON
+   revisado antes de qualquer worker (`file_not_found`/`invalid_edit_plan`).
 3. `broll` — `vf-broll` busca/aplica B-roll vídeo/imagem em V2; PiP do narrador
    em V3 quando solicitado (automático por slot via `pip_narrator`). Em
    `vault_first` (default do orquestrador), o Vault é consultado primeiro e a
@@ -165,21 +248,32 @@ colisões entre faixas gráficas.
    lacunas, score baixo ou indisponibilidade do Vault, com warnings
    `broll_vault_fallback_to_external`/`broll_vault_unavailable_fallback_external`;
    `vault_only` ou `--no-external-fallback` permanecem estritamente offline. Em
-   `multi_source`, entradas `b_roll_source` são probeadas por duração real e os
-   `source_in_sec` são distribuídos em round-robin com passos determinísticos
-   dentro de `[start_sec, end_sec]`; `pip_source_path`/`pip_face_box` são
-   propagados ao estágio.
+   `multi_source`, `source_slicer.slice_broll_source` fatia cada
+   `b_roll_source` em candidatos locais de `3.0–6.0 s` (FFmpeg + Pillow/NumPy,
+   descartando pretos/estáticos/duplicados) e `search_broll` prioriza
+   `source_broll_paths` após `vault_asset_id` explícito e antes das APIs
+   externas; o orquestrador probeia a duração real e distribui `source_in_sec`
+   em round-robin dentro de `[start_sec, end_sec]`; `pip_source_path`/
+   `pip_face_box` são propagados ao estágio.
 4. `mograph` — `vf-mograph` renderiza cards/templates/site 3D em WebM VP9 Alpha
    (13 cards unificados, `site_3d` e templates nativos; templates desconhecidos
    falham com `unknown_mograph_template`) e aplica `camera_fx` na V1. O
    sidecar `<arquivo>.webm.manifest.json` preserva `timing`/`asset_timings`
-   (`peak_frame_ms`, `duration_ms`, `content_hash`) para o sync de SFX.
-5. `audio` — `vf-audio` normaliza diálogo (`-16 LUFS` alvo), aplica música com
-   ducking e SFX alinhados (`peak_frame_ms`). O áudio usa `vault_only` e
+   (`peak_frame_ms`, `duration_ms`, `content_hash`) para o sync de SFX. Quando
+   há `EditPlan`, `mograph` e `broll` podem preparar em paralelo com
+   `--defer-compile` e consolidar manifestos/job state uma única vez no
+   orquestrador; caso contrário rodam em sequência (`motion` -> `broll`).
+5. `audio` — `vf-audio` normaliza diálogo (`-16 LUFS` alvo), aplica micro-fades
+   determinísticos de 6 ms nas bordas dos clipes de voz costurados em
+   `dialogue_a1_norm.wav` (sem clicks), música com ducking e SFX alinhados
+   (`peak_frame_ms`). O áudio usa `vault_only` e
    `allow_external_fallback=False` por padrão; fallback externo só ocorre com
    opt-in explícito (`--audio-allow-external-fallback`).
 6. `captions` — `vf-captions` gera `.ass` nativo respeitando safe area e
-   anti-colisão; `smart` seleciona momentos.
+   anti-colisão; `smart` seleciona momentos. O `vf-decup export` grava
+   `aligned_words.json` atômico (`48000 Hz`, `entries: [{text,start_sample,
+   end_sample}]`) e registra `cut_aligned_words_path` no `JobState`, permitindo
+   ao `vf-captions` reutilizar alinhamentos sem rodar o modelo CTC novamente.
 7. `shorts` (opcional) — `vf-shorts` cria projetos `9:16` derivados do longo
    ou verticais standalone.
 8. `finalize` — recompila o `.kdenlive` cumulativo, valida, gera dashboard,
@@ -227,18 +321,20 @@ no comparativo.
 - `Legado/` é referência histórica somente leitura e é excluído de Git,
   Repomix e do ZIP de release.
 - `scripts/pack_repomix.py` sincroniza `output.filePath` dos quatro configs
-  versionados (`1.0.3`) e falha fechado se `repomix`/`npx` faltar, se o
+  versionados (`1.0.4`) e falha fechado se `repomix`/`npx` faltar, se o
   arquivo sair vazio ou se o conteúdo incluir entradas de origem `Legado/`;
   os configs incluem `packages/vf-planner/src/**/*.py` e
   `packages/vf-planner/AGENTS.md`.
-- `scripts/build_release.py` valida lint e testes transversais, exige
+- `scripts/build_release.py` valida lint e testes transversais, inclui no ZIP
+  `tools/clean_workspace.py` e
+  `packages/vf-broll/src/vf_broll/source_slicer.py`, exige
   `packages/vf-planner` (com README), `packages/vf-vault/AGENTS.md`,
-  `docs/MIDIA_APROVADA.md` e `recipes/testar_vf_decup.md` no ZIP, exige
+  `docs/MIDIA_APROVADA.md` e `recipes/testar_vf_decup.md`, exige
   coerência de versão entre `pyproject.toml`, `mcp_registry.json` e
   `videoflow.bat`, coleta os arquivos permitidos, normaliza `.bat` em CRLF,
   bloqueia `Legado/`, `.env`, caches, `TesteRapido/`, `releases/`,
   `packages/vf-vault/.../render/templates/` e `pipeline/export.py` (FCPXML),
-  gera o ZIP Windows `videoflow-studio-v1.0.3-windows.zip` e
+  gera o ZIP Windows `videoflow-studio-v1.0.4-windows.zip` e
   `SHA256SUMS.txt`, verifica o pacote com `--verify-zip` e publica o GitHub
   Release `v<versão>` via `gh` (ZIP + 4 Repomixes + `SHA256SUMS.txt`, marcado
   como Latest). No fluxo padrão de release, o script incrementa a versão

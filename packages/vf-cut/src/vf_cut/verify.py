@@ -6,7 +6,7 @@ import hashlib
 import json
 import re
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any
@@ -317,6 +317,8 @@ def _dead_silences(
 VERIFY_INCREMENTAL_MARGIN_SEC = 3.0
 _VERIFY_CHUNKS_CACHE_VERSION = "5.0"
 _VERIFY_CHUNKS_CACHE_NAME = "verify_chunks_cache.json"
+_VERIFY_WINDOW_CACHE_VERSION = "1.0"
+_VERIFY_WINDOW_CACHE_NAME = "verify_window_cache.json"
 
 
 def _verify_asr_key(
@@ -431,6 +433,69 @@ def _load_verify_chunks_cache(work: Path) -> dict[str, Any]:
     return payload if isinstance(payload, dict) else {}
 
 
+def _load_verify_window_cache(
+    work: Path,
+) -> tuple[dict[str, Any], bool]:
+    path = work / _VERIFY_WINDOW_CACHE_NAME
+    if not path.is_file():
+        return {}, False
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError, json.JSONDecodeError):
+        return {}, True
+    if not isinstance(payload, dict):
+        return {}, True
+    if not isinstance(payload.get("windows"), dict):
+        return {}, True
+    return payload, False
+
+
+def _window_cache_key(
+    audio_sha_prefix: str,
+    start_sample: int,
+    end_sample: int,
+    model_name: str,
+) -> str:
+    return (
+        f"{audio_sha_prefix}:{int(start_sample)}:"
+        f"{int(end_sample)}:{model_name}"
+    )
+
+
+def _window_cache_entry(
+    cache: Mapping[str, Any],
+    *,
+    audio_sha_prefix: str,
+    start_sample: int,
+    end_sample: int,
+    model_name: str,
+    asr_key: str,
+) -> dict[str, Any] | None:
+    raw_windows = cache.get("windows")
+    if not isinstance(raw_windows, Mapping):
+        return None
+    key = _window_cache_key(
+        audio_sha_prefix,
+        start_sample,
+        end_sample,
+        model_name,
+    )
+    entry = raw_windows.get(key)
+    if not isinstance(entry, dict):
+        return None
+    if entry.get("audio_sha_prefix") != audio_sha_prefix:
+        return None
+    if int(entry.get("start_sample", -1)) != int(start_sample):
+        return None
+    if int(entry.get("end_sample", -1)) != int(end_sample):
+        return None
+    if entry.get("model_name") != model_name:
+        return None
+    if entry.get("asr_key") != asr_key:
+        return None
+    return entry
+
+
 def _cached_chunk_words(
     entry: Any, chunk_start_sec: float
 ) -> tuple[list[dict[str, object]], str] | None:
@@ -498,9 +563,39 @@ def _transcribe_stitched(
     asr_key = _verify_asr_key(
         language, model_size, asr_backend, hotwords
     )
+    window_cache: dict[str, Any] = {
+        "version": _VERIFY_WINDOW_CACHE_VERSION,
+        "asr_key": asr_key,
+        "windows": {},
+    }
+    window_corrupt = False
+    chunks_present = False
     if work_path is not None:
+        chunks_present = (
+            work_path / _VERIFY_CHUNKS_CACHE_NAME
+        ).is_file()
         raw_cache = _load_verify_chunks_cache(work_path)
-        if (
+        loaded_windows, window_corrupt = _load_verify_window_cache(
+            work_path
+        )
+        if not window_corrupt:
+            raw_windows = loaded_windows.get("windows")
+            same_window_cache = (
+                loaded_windows.get("version")
+                == _VERIFY_WINDOW_CACHE_VERSION
+                and loaded_windows.get("asr_key") == asr_key
+                and isinstance(raw_windows, dict)
+            )
+            window_cache = {
+                "version": _VERIFY_WINDOW_CACHE_VERSION,
+                "asr_key": asr_key,
+                "windows": (
+                    dict(raw_windows)
+                    if same_window_cache
+                    else {}
+                ),
+            }
+        if not window_corrupt and (
             raw_cache.get("version") == _VERIFY_CHUNKS_CACHE_VERSION
             and raw_cache.get("asr_key") == asr_key
         ):
@@ -524,6 +619,11 @@ def _transcribe_stitched(
                     prev_fingerprints,
                     curr_fingerprints,
                 )
+        elif window_corrupt:
+            cache_valid = False
+            cached_chunks = {}
+            entries = {}
+            windows = []
 
     per_chunk: list[tuple[list[dict[str, object]], list[str]] | None] = [
         None
@@ -532,6 +632,7 @@ def _transcribe_stitched(
     shas = [
         _chunk_audio_sha(audio[start:end]) for start, end in chunks
     ]
+    window_entries = window_cache["windows"]
     for index, (chunk_start, chunk_end) in enumerate(chunks):
         chunk_start_sec = chunk_start / VERIFY_SAMPLE_RATE
         chunk_end_sec = chunk_end / VERIFY_SAMPLE_RATE
@@ -540,13 +641,35 @@ def _transcribe_stitched(
             and chunk_end_sec > window_start
             for window_start, window_end in windows
         )
-        cached = (
-            _cached_chunk_words(
-                cached_chunks.get(shas[index]), chunk_start_sec
-            )
-            if cache_valid and not force_verify
-            else None
-        )
+        cached = None
+        if not force_verify and not in_changed_window:
+            if cache_valid:
+                cached = _cached_chunk_words(
+                    cached_chunks.get(shas[index]),
+                    chunk_start_sec,
+                )
+            if (
+                cached is None
+                and not window_corrupt
+                and (cache_valid or not chunks_present)
+            ):
+                entry = _window_cache_entry(
+                    window_cache,
+                    audio_sha_prefix=shas[index][:16],
+                    start_sample=chunk_start,
+                    end_sample=chunk_end,
+                    model_name=model_size,
+                    asr_key=asr_key,
+                )
+                cached = _cached_chunk_words(entry, chunk_start_sec)
+                if cached is not None and entry is not None:
+                    entries.setdefault(
+                        shas[index],
+                        {
+                            "words": entry.get("words", []),
+                            "text": str(entry.get("text") or ""),
+                        },
+                    )
         if cached is not None and not in_changed_window:
             words, text = cached
             per_chunk[index] = (words, [text] if text else [])
@@ -649,9 +772,26 @@ def _transcribe_stitched(
                             }
                         )
             results[index] = (heard, texts)
+            entry_text = " ".join(texts)
             entries[shas[index]] = {
                 "words": rel_words,
-                "text": " ".join(texts),
+                "text": entry_text,
+            }
+            window_entries[
+                _window_cache_key(
+                    shas[index][:16],
+                    chunk_start,
+                    chunk_end,
+                    model_size,
+                )
+            ] = {
+                "audio_sha_prefix": shas[index][:16],
+                "start_sample": int(chunk_start),
+                "end_sample": int(chunk_end),
+                "model_name": model_size,
+                "asr_key": asr_key,
+                "words": rel_words,
+                "text": entry_text,
             }
         return results
 
@@ -675,6 +815,30 @@ def _transcribe_stitched(
         stats_out["reused"] = len(chunks) - len(dirty)
         stats_out["transcribed"] = len(dirty)
     if work_path is not None:
+        for index, (chunk_start, chunk_end) in enumerate(chunks):
+            sha = shas[index]
+            raw_entry = entries.get(sha)
+            if not isinstance(raw_entry, dict):
+                continue
+            key = _window_cache_key(
+                sha[:16],
+                chunk_start,
+                chunk_end,
+                model_size,
+            )
+            if key in window_entries and isinstance(
+                window_entries.get(key), dict
+            ):
+                continue
+            window_entries[key] = {
+                "audio_sha_prefix": sha[:16],
+                "start_sample": int(chunk_start),
+                "end_sample": int(chunk_end),
+                "model_name": model_size,
+                "asr_key": asr_key,
+                "words": raw_entry.get("words", []),
+                "text": str(raw_entry.get("text") or ""),
+            }
         write_text_atomic(
             work_path / _VERIFY_CHUNKS_CACHE_NAME,
             json.dumps(
@@ -686,6 +850,19 @@ def _transcribe_stitched(
                         for fingerprint in curr_fingerprints
                     ],
                     "chunks": entries,
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+            + "\n",
+        )
+        write_text_atomic(
+            work_path / _VERIFY_WINDOW_CACHE_NAME,
+            json.dumps(
+                {
+                    "version": _VERIFY_WINDOW_CACHE_VERSION,
+                    "asr_key": asr_key,
+                    "windows": window_entries,
                 },
                 ensure_ascii=False,
                 indent=2,

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import tempfile
 import time
+import wave
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
@@ -65,6 +66,7 @@ from .models import (
     CaptionRange,
     SmartCaptionMoment,
 )
+from .presets import resolve_installed_font
 from .smart_selector import (
     select_first_seconds_range,
     select_smart_caption_ranges,
@@ -386,22 +388,62 @@ def _load_edited_audio_16k(
             total_frames = min(total_frames, cap_frames)
             clips = [clip for clip in clips if clip.timeline_in_frame / fps < needed_until_sec]
         buffer = np.zeros(int(total_frames / fps * 16000) + 16000, dtype=np.float64)
-        for clip in clips:
-            src_start = clip.source_in_frame / fps
-            src_end = src_start + clip.duration_frames / fps
+        if not clips:
+            return buffer, 16000
+        span_start = min(clip.source_in_frame / fps for clip in clips)
+        span_end = max(
+            (clip.source_in_frame + clip.duration_frames) / fps
+            for clip in clips
+        )
+        wav_path: Path | None = None
+        try:
             with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as handle:
                 wav_path = Path(handle.name)
-            try:
-                _extract_window(source, src_start, src_end, wav_path)
-                segment, _sr = read_wav_mono_float32(wav_path)
-            finally:
+            _extract_window(source, span_start, span_end, wav_path)
+            with wave.open(str(wav_path), "rb") as reader:
+                sample_rate = int(reader.getframerate())
+                channels = int(reader.getnchannels())
+                sample_width = int(reader.getsampwidth())
+                extracted_frames = int(reader.getnframes())
+                if (
+                    sample_rate != 16000
+                    or channels <= 0
+                    or sample_width != 2
+                ):
+                    return None
+                for clip in clips:
+                    src_start = clip.source_in_frame / fps - span_start
+                    start_sample = max(0, int(round(src_start * sample_rate)))
+                    start_sample = min(start_sample, extracted_frames)
+                    wanted = max(
+                        0,
+                        int(
+                            round(
+                                clip.duration_frames
+                                / fps
+                                * sample_rate
+                            )
+                        ),
+                    )
+                    reader.setpos(start_sample)
+                    raw = reader.readframes(
+                        min(wanted, extracted_frames - start_sample)
+                    )
+                    segment = (
+                        np.frombuffer(raw, dtype="<i2").astype(np.float32)
+                        / 32768.0
+                    )
+                    if channels > 1 and segment.size:
+                        segment = segment.reshape(-1, channels)[:, 0]
+                    offset = int(clip.timeline_in_frame / fps * sample_rate)
+                    segment_values = np.asarray(segment, dtype=np.float64).reshape(-1)
+                    end = min(buffer.size, offset + segment_values.size)
+                    if offset < buffer.size and end > offset:
+                        buffer[offset:end] = segment_values[: end - offset]
+            return buffer, 16000
+        finally:
+            if wav_path is not None:
                 wav_path.unlink(missing_ok=True)
-            offset = int(clip.timeline_in_frame / fps * 16000)
-            segment = np.asarray(segment, dtype=np.float64).reshape(-1)
-            end = min(buffer.size, offset + segment.size)
-            if offset < buffer.size and end > offset:
-                buffer[offset:end] = segment[: end - offset]
-        return buffer, 16000
     except Exception:  # noqa: BLE001 - acoustic clamp is best-effort
         return None
 
@@ -757,6 +799,18 @@ def generate_captions_project(
         caption_size=effective_caption_size,
         caption_position=effective_caption_position,
     )
+    for _chunk in chunks:
+        _requested_font = str(_chunk.preset.font_name or "")
+        if not _requested_font:
+            continue
+        _resolved_font = resolve_installed_font(_chunk.preset)
+        if _resolved_font.casefold() != _requested_font.casefold():
+            _font_warning = (
+                f"caption_font_fallback_used:"
+                f"{_requested_font}->{_resolved_font}"
+            )
+            if _font_warning not in chunk_warnings:
+                chunk_warnings.append(_font_warning)
     sizes_used: list[str] = []
     for chunk in chunks:
         chunk_size = chunk.caption_size or effective_caption_size

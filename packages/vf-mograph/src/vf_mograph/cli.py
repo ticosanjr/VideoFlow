@@ -32,6 +32,7 @@ from .mcp_server import (  # noqa: E402
     motion_templates_impl,
 )
 from .models import MotionRenderError  # noqa: E402
+from .pipeline import apply_motion_project  # noqa: E402
 from .service import (  # noqa: E402
     preview_card_asset,
     preview_template_asset,
@@ -348,6 +349,11 @@ def main(argv: list[str] | None = None) -> int:
         dest="matte_timeout_sec",
         help="matte extraction timeout in seconds (> 0)",
     )
+    apply_parser.add_argument(
+        "--defer-compile",
+        action="store_true",
+        help="render WebMs and write manifests/motion.json without compiling .kdenlive",
+    )
 
     review_parser = subparsers.add_parser("apply-review")
     review_parser.add_argument("job_state")
@@ -462,6 +468,11 @@ def main(argv: list[str] | None = None) -> int:
     p_apply_stage.add_argument("--background", action="store_true")
     p_apply_stage.add_argument("--per-item-timeout", type=float, default=None)
     p_apply_stage.add_argument("--matte-timeout", type=float, default=None)
+    p_apply_stage.add_argument(
+        "--defer-compile",
+        action="store_true",
+        help="render WebMs and write manifests/motion.json without compiling .kdenlive",
+    )
 
     p_camera_fx = subparsers.add_parser(
         "camera-fx", help="build V1 camera FX keyframes without launching Chromium"
@@ -636,6 +647,46 @@ def main(argv: list[str] | None = None) -> int:
                     "fix_hint": "Use um arquivo JSON com uma lista.",
                 }
             )
+        if bool(args.defer_compile):
+            try:
+                result = apply_motion_project(
+                    output_dir=Path(args.output_dir),
+                    items=items,
+                    job_state_path=(
+                        Path(args.job_state) if args.job_state else None
+                    ),
+                    video_path=(
+                        Path(args.video) if args.video else None
+                    ),
+                    transcript_path=(
+                        Path(args.transcript) if args.transcript else None
+                    ),
+                    generate_review_html=args.generate_review_html,
+                    project_name=args.project_name,
+                    fallback_on_matte_error=args.fallback_matte_error,
+                    allow_matte_download=args.allow_matte_download,
+                    background=args.background,
+                    per_item_timeout_sec=float(args.per_item_timeout),
+                    matte_timeout_sec=args.matte_timeout_sec,
+                    defer_compile=True,
+                )
+                return _print(
+                    {"ok": True, **result.model_dump(mode="json")}
+                )
+            except (
+                MotionRenderError,
+                ValidationError,
+                OSError,
+                RuntimeError,
+                ValueError,
+            ) as exc:
+                return _print(
+                    {
+                        "ok": False,
+                        "error_code": _render_error_code(exc),
+                        "error": str(exc),
+                    }
+                )
         return _print(
             motion_apply_impl(
                 output_dir=args.output_dir,
@@ -794,6 +845,48 @@ def main(argv: list[str] | None = None) -> int:
                 if args.matte_timeout is not None
                 else req.get("matte_timeout_sec"),
             }
+            defer_compile = bool(
+                args.defer_compile or req.get("defer_compile", False)
+            )
+            if defer_compile:
+                result = apply_motion_project(
+                    output_dir=Path(str(output_dir)),
+                    items=items,
+                    job_state_path=(
+                        Path(kwargs["job_state_path"])
+                        if kwargs["job_state_path"]
+                        else None
+                    ),
+                    video_path=(
+                        Path(kwargs["video_path"])
+                        if kwargs["video_path"]
+                        else None
+                    ),
+                    transcript_path=(
+                        Path(kwargs["transcript_path"])
+                        if kwargs["transcript_path"]
+                        else None
+                    ),
+                    generate_review_html=bool(
+                        kwargs["generate_review_html"]
+                    ),
+                    project_name=str(kwargs["project_name"]),
+                    fallback_on_matte_error=bool(
+                        kwargs["fallback_on_matte_error"]
+                    ),
+                    allow_matte_download=bool(
+                        kwargs["allow_matte_download"]
+                    ),
+                    background=bool(kwargs["background"]),
+                    per_item_timeout_sec=float(
+                        kwargs["per_item_timeout_sec"]
+                    ),
+                    matte_timeout_sec=kwargs["matte_timeout_sec"],
+                    defer_compile=True,
+                )
+                return _print(
+                    {"ok": True, **result.model_dump(mode="json")}
+                )
             return _print(motion_apply_impl(**kwargs))
         except (MotionRenderError, ValidationError, OSError, RuntimeError, ValueError) as exc:
             return _print({"ok": False, "error_code": _render_error_code(exc), "error": str(exc)})

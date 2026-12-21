@@ -403,6 +403,7 @@ class RunSummary(BaseModel):
     error_code: str = ""
     timings_sec: dict[str, float] = Field(default_factory=dict)
     counts: dict[str, int] = Field(default_factory=dict)
+    cache_stats: dict[str, Any] = Field(default_factory=dict)
     validation_ok: bool = False
     validation_errors: list[str] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)

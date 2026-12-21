@@ -64,6 +64,8 @@ from vf_core.workspace import (
 
 from .face_tracker import (
     TRACKING_MODE_CENTER,
+    TRACKING_MODE_FACE,
+    TRACKING_MODE_SALIENCY,
     compute_safe_face_crop,
     track_speaker_from_segments_detailed,
     tracking_mode_for_method,
@@ -655,15 +657,18 @@ def _closeup_face_rect(
         float(area_width) / (face_w_px * 1.75),
         float(area_height) / (face_h_px * 1.55),
     )
-    # Keep the qtblend rect within 4x the canvas width: the vf-core
-    # framing validator flags wider rects as a double crop.
+    # Speaker close-ups stay within 2.2x the canvas width (<= 2376
+    # at 1080 wide); wider rects were audited as broken zoom geometry.
     scale_cap = min(
         base_cover * 3.80,
-        4.0 * float(area_width) / float(source_width),
+        2.2 * float(area_width) / float(source_width),
     )
-    scale = max(
-        base_cover * 1.35,
-        min(target_scale, scale_cap),
+    scale = min(
+        scale_cap,
+        max(
+            base_cover * 1.35,
+            min(target_scale, scale_cap),
+        ),
     )
     rect_w = int(round(float(source_width) * scale))
     rect_h = int(round(float(source_height) * scale))
@@ -1455,6 +1460,11 @@ def _points_from_scene_map(
                 "end_sec": round(overlap_end - float(start_sec), 6),
                 "tracking_method": "scene_map",
                 "tracking_mode": "face" if segment.has_face else "center",
+                "tracking_reason": (
+                    "haar_frontal"
+                    if segment.has_face
+                    else "static_frame_center"
+                ),
                 "reason": "scene_map_reuse",
                 "frames_decoded": 1 if segment.has_face else 0,
                 "mean_luma": 0.0,
@@ -2364,6 +2374,27 @@ def create_short_project(
                 progress_dir=output / clean_name_early / "work",
             )
     tracking_mode = tracking_mode_for_method(tracking_method)
+    tracking_reasons = [
+        str(entry.get("tracking_reason") or "")
+        for entry in segment_tracking
+        if isinstance(entry, dict)
+    ]
+    if tracking_mode == TRACKING_MODE_FACE:
+        if (
+            "haar_profile" in tracking_reasons
+            and "haar_frontal" not in tracking_reasons
+        ):
+            tracking_reason = "haar_profile"
+        elif "haar_frontal" in tracking_reasons:
+            tracking_reason = "haar_frontal"
+        elif "manual_hint" in tracking_reasons:
+            tracking_reason = "manual_hint"
+        else:
+            tracking_reason = "haar_frontal"
+    elif tracking_mode == TRACKING_MODE_SALIENCY:
+        tracking_reason = "motion_saliency"
+    else:
+        tracking_reason = "static_frame_center"
     if tracking_mode == TRACKING_MODE_CENTER:
         short_warnings.append("face_tracking_fallback_centered")
     pip_face_box: tuple[float, float, float, float] = (
@@ -2602,6 +2633,30 @@ def create_short_project(
                 )
             )
         pip_segments_count = len(pip_clips)
+        _v1_cover_rect = _static_rect(
+            0, 0, int(target_width), int(target_height)
+        )
+        _framed_derived_tracks: list[KdenliveTrackSpec] = []
+        for _track in sliced_base.tracks:
+            if _track.kind == "video" and _track.name == "V1":
+                _framed_clips = [
+                    _clip.model_copy(
+                        update={
+                            "crop": None,
+                            "transform_keyframes": [
+                                KdenliveTransformKeyframe.model_validate(
+                                    dict(_v1_cover_rect)
+                                )
+                            ],
+                        }
+                    )
+                    for _clip in _track.clips
+                ]
+                _framed_derived_tracks.append(
+                    _track.model_copy(update={"clips": _framed_clips})
+                )
+            else:
+                _framed_derived_tracks.append(_track)
         sliced_base = sliced_base.model_copy(
             update={
                 "assets": [
@@ -2610,7 +2665,7 @@ def create_short_project(
                     *pip_assets,
                 ],
                 "tracks": [
-                    *sliced_base.tracks,
+                    *_framed_derived_tracks,
                     KdenliveTrackSpec(
                         name="V2",
                         kind="video",
@@ -2766,6 +2821,13 @@ def create_short_project(
                     area_width=int(target_width),
                     area_height=top_h,
                 )
+        if layout == "split_screen" and presenter_crop is not None:
+            # The 9:8 presenter crop (1215x1080 for 1080x960) maps
+            # 1:1 onto the top half; a loose uncropped cover rect
+            # (-314 0 1707 960) rendered the wrong framing in Kdenlive.
+            top_rect = _static_rect(
+                0, 0, int(target_width), top_h
+            )
         bottom_rect = _static_rect(0, top_h, int(target_width), bottom_h)
         new_tracks = []
         _fps = sliced_base.profile.fps_num / sliced_base.profile.fps_den
@@ -3201,6 +3263,24 @@ def create_short_project(
 
     manifests: dict[str, str] = {}
     completed = ["shorts"]
+    shorts_manifest = StageManifest(
+        stage="shorts",
+        base_video=base.source_video,
+        assets=[],
+        kdenlive_path=str(kdenlive_path.resolve()),
+        created_at_utc=datetime.now(UTC).isoformat(),
+        meta={
+            "layout": layout,
+            "source_mode": source_mode,
+            "tracking_method": tracking_method,
+            "tracking_mode": tracking_mode,
+            "tracking_reason": tracking_reason,
+            "segment_tracking": segment_tracking,
+        },
+    )
+    shorts_manifest_path = layout_dados.manifests_dir / "shorts.json"
+    write_json_atomic(shorts_manifest_path, shorts_manifest)
+    manifests["shorts"] = str(shorts_manifest_path.resolve())
     if subtitle_path is not None:
         captions_manifest = StageManifest(
             stage="captions",
@@ -3220,6 +3300,11 @@ def create_short_project(
             ],
             kdenlive_path=str(kdenlive_path.resolve()),
             created_at_utc=datetime.now(UTC).isoformat(),
+            meta={
+                "tracking_method": tracking_method,
+                "tracking_mode": tracking_mode,
+                "tracking_reason": tracking_reason,
+            },
         )
         captions_path = layout_dados.manifests_dir / "captions.json"
         write_json_atomic(captions_path, captions_manifest)

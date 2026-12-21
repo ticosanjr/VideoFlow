@@ -1254,10 +1254,28 @@ def test_tidy_project_output_and_record_stage_metric(
     metrics = record_stage_metric(out, "cut", 2.5)
     assert metrics["stages"]["cut"]["elapsed_sec"] == 4.0
     assert metrics["stages"]["cut"]["count"] == 2
-    on_disk = json.loads(
-        (out / "_dados" / "state" / "run_metrics.json").read_text(encoding="utf-8")
-    )
+    metrics_path = out / "_dados" / "state" / "run_metrics.json"
+    on_disk = json.loads(metrics_path.read_text(encoding="utf-8"))
     assert on_disk["stages"]["cut"]["count"] == 2
+    dashboard = build_project_dashboard_html(out)
+    dashboard_text = dashboard.read_text(encoding="utf-8")
+    assert "Tempo por Estágio" in dashboard_text
+    assert "cut" in dashboard_text
+    assert "4.000" in dashboard_text
+    assert "<td>2</td>" in dashboard_text
+
+    metrics_path.write_text("{corrupt-json", encoding="utf-8")
+    corrupt_dashboard = build_project_dashboard_html(out)
+    assert corrupt_dashboard.is_file()
+    assert "Tempo por Estágio" not in corrupt_dashboard.read_text(
+        encoding="utf-8"
+    )
+    metrics_path.unlink()
+    missing_dashboard = build_project_dashboard_html(out)
+    assert missing_dashboard.is_file()
+    assert "Tempo por Estágio" not in missing_dashboard.read_text(
+        encoding="utf-8"
+    )
 
 
 def test_tidy_project_output_guards_dry_run_and_protected_source(
@@ -2104,6 +2122,166 @@ def test_resolve_target_explicit_project_name_preserved(
 
     final3, _stage3 = resolve_target_kdenlive_path(out, job, project_name="foo.kdenlive")
     assert final3.name == "foo.kdenlive"
+
+
+def test_export_portable_kdenlive_relative_bundle_and_missing_resource(
+    tmp_path: Path,
+) -> None:
+    import xml.etree.ElementTree as _ET
+
+    from vf_core.kdenlive import (
+        KdenliveAsset,
+        KdenliveClipItem,
+        KdenliveProfile,
+        KdenliveProjectSpec,
+        KdenliveTrackSpec,
+        compile_kdenlive_project,
+    )
+    from vf_core.workspace import export_portable_kdenlive
+
+    source_dir = tmp_path / "source"
+    clip_a = source_dir / "a" / "clip.mp4"
+    clip_b = source_dir / "b" / "clip.mp4"
+    clip_a.parent.mkdir(parents=True)
+    clip_b.parent.mkdir(parents=True)
+    clip_a.write_bytes(b"video-a")
+    clip_b.write_bytes(b"video-b")
+    ass_source = source_dir / "captions.ass"
+    ass_source.write_text(
+        "[Script Info]\nTitle: portable\n\n[Events]\n"
+        "Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,Portable\n",
+        encoding="utf-8",
+    )
+    profile = KdenliveProfile(width=640, height=360, fps_num=30, fps_den=1)
+    assets = [
+        KdenliveAsset(
+            asset_id="clip_a",
+            path=str(clip_a.resolve()),
+            kind="video",
+            duration_frames=60,
+            width=640,
+            height=360,
+            fps_num=30,
+            fps_den=1,
+        ),
+        KdenliveAsset(
+            asset_id="clip_b",
+            path=str(clip_b.resolve()),
+            kind="video",
+            duration_frames=60,
+            width=640,
+            height=360,
+            fps_num=30,
+            fps_den=1,
+        ),
+    ]
+    clips = [
+        KdenliveClipItem(
+            asset_id="clip_a",
+            timeline_in_frame=0,
+            source_in_frame=0,
+            duration_frames=30,
+            av_group_key="clip-a",
+        ),
+        KdenliveClipItem(
+            asset_id="clip_b",
+            timeline_in_frame=30,
+            source_in_frame=0,
+            duration_frames=30,
+            av_group_key="clip-b",
+        ),
+    ]
+    spec = KdenliveProjectSpec(
+        profile=profile,
+        assets=assets,
+        tracks=[
+            KdenliveTrackSpec(name="A1", kind="audio", clips=clips),
+            KdenliveTrackSpec(name="V1", kind="video", clips=clips),
+        ],
+        subtitle_ass_path=str(ass_source),
+    )
+    project = source_dir / "portable.kdenlive"
+    compile_kdenlive_project(spec, project)
+    assert project.is_file()
+    assert (source_dir / "portable.kdenlive.ass").is_file()
+
+    out_dir = tmp_path / "bundle"
+    result = export_portable_kdenlive(project, out_dir)
+    assert result["ok"] is True
+    exported = out_dir / "portable.kdenlive"
+    assert Path(result["kdenlive_path"]) == exported.resolve()
+    assert exported.is_file()
+    exported_sidecar = out_dir / "portable.kdenlive.ass"
+    assert exported_sidecar.is_file()
+    media_files = sorted((out_dir / "media").iterdir())
+    assert len(media_files) == 2
+    assert len({path.name for path in media_files}) == 2
+    assert all("_clip.mp4" in path.name for path in media_files)
+
+    xml_text = exported.read_text(encoding="utf-8")
+    assert 'root="."' in xml_text
+    assert str(tmp_path) not in xml_text
+    assert "/home/" not in xml_text
+    assert "C:/" not in xml_text and "C:\\" not in xml_text
+    root = _ET.parse(exported).getroot()
+    resource_values: list[str] = []
+    subtitle_list: list[dict[str, object]] = []
+    av_filename = ""
+    for element in root.iter():
+        if element.tag != "property" or not isinstance(element.text, str):
+            continue
+        name = element.get("name") or ""
+        if name == "resource":
+            value = element.text.strip()
+            if value != "black":
+                resource_values.append(value)
+        elif name == "kdenlive:sequenceproperties.subtitlesList":
+            subtitle_list = json.loads(element.text)
+        elif name == "av.filename":
+            av_filename = element.text
+    assert len(resource_values) >= 2
+    assert all(value.startswith("media/") for value in resource_values)
+    for value in resource_values:
+        assert (out_dir / value).is_file()
+    assert subtitle_list == [
+        {"file": "portable.kdenlive.ass", "id": 0, "name": "Subtitles"}
+    ]
+    assert av_filename == "portable.kdenlive.ass"
+    assert vf_core.validate_kdenlive_file(exported)["ok"] is True
+
+    moved_dir = tmp_path / "moved_bundle"
+    shutil.move(str(out_dir), str(moved_dir))
+    moved_project = moved_dir / "portable.kdenlive"
+    assert vf_core.validate_kdenlive_file(moved_project)["ok"] is True
+    moved_root = _ET.parse(moved_project).getroot()
+    moved_resources = [
+        element.text
+        for element in moved_root.iter()
+        if element.tag == "property"
+        and element.get("name") == "resource"
+        and isinstance(element.text, str)
+        and element.text.startswith("media/")
+    ]
+    assert moved_resources
+    assert all((moved_dir / value).is_file() for value in moved_resources)
+
+    broken_source = source_dir / "broken.kdenlive"
+    broken_tree = _ET.parse(project)
+    broken_root = broken_tree.getroot()
+    for element in broken_root.iter():
+        if (
+            element.tag == "property"
+            and element.get("name") == "resource"
+            and isinstance(element.text, str)
+            and element.text != "black"
+        ):
+            element.text = str(tmp_path / "missing" / "gone.mp4")
+            break
+    broken_tree.write(broken_source, encoding="utf-8", xml_declaration=True)
+    broken_out = tmp_path / "broken_bundle"
+    with pytest.raises(FileNotFoundError, match="missing_resource"):
+        export_portable_kdenlive(broken_source, broken_out)
+    assert not (broken_out / "broken.kdenlive").exists()
 
 
 def test_dashboard_and_youtube_upload_in_dados_relatorios(

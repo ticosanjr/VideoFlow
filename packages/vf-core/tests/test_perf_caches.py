@@ -14,7 +14,12 @@ from vf_core.ffmpeg import (
     clear_probe_cache,
     find_ffmpeg,
     probe_media,
+    probe_webm_has_alpha,
     run_ffmpeg_safe,
+)
+from vf_core.kdenlive import (
+    clear_kdenlive_hash_cache,
+    compute_kdenlive_file_hash,
 )
 from vf_core.video_cache import (
     clear_fingerprint_cache,
@@ -148,6 +153,135 @@ def test_compute_video_fingerprint_memory_persistent_and_invalidation(
     assert opens["count"] == 3
     payload = json.loads(cache_file.read_text(encoding="utf-8"))
     assert recovered in payload.values()
+
+
+def test_compute_kdenlive_file_hash_cache_and_invalidation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    media = tmp_path / "asset.bin"
+    original_payload = b"kdenlive-hash-payload-" * 64
+    media.write_bytes(original_payload)
+    expected = hashlib.md5(original_payload).hexdigest()
+    resolved_media = media.resolve()
+    clear_kdenlive_hash_cache()
+    reads = {"open": 0}
+    original_open = Path.open
+
+    def counting_open(self: Path, *args: object, **kwargs: object) -> object:
+        mode = str(kwargs.get("mode", args[0] if args else "r"))
+        if self.resolve() == resolved_media and "r" in mode:
+            reads["open"] += 1
+        return original_open(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(Path, "open", counting_open)
+    first = compute_kdenlive_file_hash(media)
+    assert first == expected
+    assert reads["open"] == 1
+    second = compute_kdenlive_file_hash(media)
+    assert second == expected
+    assert reads["open"] == 1
+
+    mutated_payload = b"replaced-media-same-path!" * 64
+    media.write_bytes(mutated_payload)
+    stat = media.stat()
+    os.utime(
+        media,
+        ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000),
+    )
+    changed = compute_kdenlive_file_hash(media)
+    assert changed == hashlib.md5(mutated_payload).hexdigest()
+    assert changed != first
+    assert reads["open"] == 2
+
+    clear_kdenlive_hash_cache()
+    recomputed = compute_kdenlive_file_hash(media)
+    assert recomputed == changed
+    assert reads["open"] == 3
+
+
+def _make_webm(path: Path, *, alpha: bool) -> Path:
+    ffmpeg = find_ffmpeg()
+    command = [
+        ffmpeg,
+        "-y",
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=black:s=64x64:d=1:r=10",
+    ]
+    if alpha:
+        command.extend(
+            [
+                "-vf",
+                "format=yuva420p,geq=r='255':g='0':b='0':a='128'",
+                "-pix_fmt",
+                "yuva420p",
+            ]
+        )
+    else:
+        command.extend(["-pix_fmt", "yuv420p"])
+    command.extend(
+        [
+            "-c:v",
+            "libvpx-vp9",
+            "-auto-alt-ref",
+            "0",
+            "-b:v",
+            "0",
+            "-crf",
+            "30",
+            str(path),
+        ]
+    )
+    run_ffmpeg_safe(command, timeout=120.0, stage="perf_alpha_webm")
+    return path
+
+
+def test_probe_webm_has_alpha_cache_hit_and_invalidation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    alpha_webm = _make_webm(tmp_path / "alpha.webm", alpha=True)
+    opaque_webm = _make_webm(tmp_path / "opaque.webm", alpha=False)
+    clear_probe_cache()
+    spawns: list[str] = []
+    original_ffprobe = ffmpeg_module.run_ffmpeg_safe
+    original_subprocess_run = ffmpeg_module.subprocess.run
+
+    def counting_ffprobe(argv: list[str], **kwargs: object) -> object:
+        spawns.append("ffprobe")
+        return original_ffprobe(argv, **kwargs)  # type: ignore[arg-type]
+
+    def counting_decode(argv: object, **kwargs: object) -> object:
+        spawns.append("decode")
+        return original_subprocess_run(argv, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(ffmpeg_module, "run_ffmpeg_safe", counting_ffprobe)
+    monkeypatch.setattr(ffmpeg_module.subprocess, "run", counting_decode)
+    assert probe_webm_has_alpha(alpha_webm) is True
+    first_spawn_count = len(spawns)
+    assert first_spawn_count >= 2
+
+    assert probe_webm_has_alpha(alpha_webm) is True
+    assert len(spawns) == first_spawn_count
+
+    os.replace(opaque_webm, alpha_webm)
+    stat = alpha_webm.stat()
+    os.utime(
+        alpha_webm,
+        ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000),
+    )
+    assert probe_webm_has_alpha(alpha_webm) is False
+    after_opaque = len(spawns)
+    assert after_opaque > first_spawn_count
+
+    assert probe_webm_has_alpha(alpha_webm) is False
+    assert len(spawns) == after_opaque
+
+    clear_probe_cache()
+    assert probe_webm_has_alpha(alpha_webm) is False
+    assert len(spawns) > after_opaque
 
 
 def test_compute_video_fingerprint_ignores_sidecar_when_cache_disabled(

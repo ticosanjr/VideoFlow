@@ -208,6 +208,53 @@ def _ass_seconds(value: str) -> float:
     return int(hours) * 3600 + int(minutes) * 60 + float(seconds)
 
 
+def test_generate_warns_when_primary_font_falls_back(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from test_captions_styles_and_smart import (
+        _pipeline_case,
+        _transcript_from_texts,
+    )
+    from vf_captions import presets as presets_module
+    from vf_captions.pipeline import generate_captions_project
+
+    transcript = _transcript_from_texts(
+        ["um dois tres quatro cinco seis sete"],
+        sentence_sec=3.5,
+        duration_sec=10.0,
+    )
+    job_path = _pipeline_case(tmp_path, transcript, name="fallback-font")
+    monkeypatch.setattr(
+        presets_module,
+        "_installed_font_keys",
+        lambda: {"arial"},
+    )
+    result = generate_captions_project(
+        output_dir=tmp_path / "fallback-out",
+        job_state_path=job_path,
+        caption_mode="full",
+        preset="editorial_gold",
+    )
+    assert "caption_font_fallback_used:Segoe UI->Arial" in result.warnings
+
+    monkeypatch.setattr(
+        presets_module,
+        "_installed_font_keys",
+        lambda: {"segoeui"},
+    )
+    no_fallback = generate_captions_project(
+        output_dir=tmp_path / "no-fallback-out",
+        job_state_path=job_path,
+        caption_mode="full",
+        preset="editorial_gold",
+    )
+    assert not any(
+        warning.startswith("caption_font_fallback_used:")
+        for warning in no_fallback.warnings
+    )
+
+
 def test_active_word_events_are_sequential_and_kdenlive_ready() -> None:
     transcript = _transcript(
         [

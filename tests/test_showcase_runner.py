@@ -1673,7 +1673,11 @@ def test_run_showcase_reports_honest_gates_warnings_and_outputs(
         workspace_root=ROOT,
     )
     assert report["pipeline_ok"] is True
-    assert report["ok"] is True
+    assert report["all_gates_passed"] is False
+    assert report["ok"] is False
+    assert report["ok"] == bool(
+        report["pipeline_ok"] and report["all_gates_passed"]
+    )
     assert report["composite_status"] == "PASS_COM_ALERTA_GOLDEN"
     assert report["decup_origin"] == {
         "vf_cut": "native",
@@ -1728,6 +1732,37 @@ def test_run_showcase_reports_honest_gates_warnings_and_outputs(
     for html_text in (dashboard_html, legacy_dashboard_html):
         assert "PASS_COM_ALERTA_GOLDEN" in html_text
         assert "lost_words=19" in html_text
+        assert "golden_failure_reasons" in html_text
+        assert "pipeline_ok" in html_text
+        assert "all_gates_passed" in html_text
+    saved_alert = json.loads(
+        (target / "showcase_out" / "showcase_report.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert saved_alert["ok"] is False
+    assert saved_alert["pipeline_ok"] is True
+    assert saved_alert["all_gates_passed"] is False
+    assert saved_alert["golden_failure_reasons"] == {
+        "vf_cut": [],
+        "vf_decup": ["lost_words=19"],
+    }
+    validation_report = json.loads(
+        (
+            target
+            / "showcase_out"
+            / "_dados"
+            / "relatorios"
+            / "final_validation_report.json"
+        ).read_text(encoding="utf-8")
+    )
+    assert validation_report["ok"] is False
+    assert validation_report["pipeline_ok"] is True
+    assert validation_report["all_gates_passed"] is False
+    assert validation_report["golden_failure_reasons"] == {
+        "vf_cut": [],
+        "vf_decup": ["lost_words=19"],
+    }
 
     fail_derived["value"] = True
     failed = showcase_runner.run_showcase(
@@ -1771,7 +1806,12 @@ def test_create_shorts_passes_multiple_bottom_media_and_legacy_layouts(
     sfx.write_bytes(b"fake-sfx")
     job_path = tmp_path / "cut_job_state.json"
     job_path.write_text("{}", encoding="utf-8")
+    vault_dir = tmp_path / "showcase_vault"
+    vault_dir.mkdir()
     captured: list[list[str]] = []
+    captured_envs: list[dict[str, Any]] = []
+    captured_motion_items: list[list[dict[str, Any]]] = []
+    captured_sfx_items: list[list[dict[str, Any]]] = []
 
     def fake_worker(
         workspace: Path,
@@ -1780,10 +1820,12 @@ def test_create_shorts_passes_multiple_bottom_media_and_legacy_layouts(
         args: Sequence[str],
         *,
         timeout: float = 0.0,
+        env_extra: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         _ = workspace, package, timeout
         command = [str(item) for item in args]
         captured.append(command)
+        captured_envs.append(dict(env_extra or {}))
         if binary == "vf-shorts":
             short_name = command[command.index("--short-name") + 1]
             job_state = tmp_path / f"{short_name}_job_state.json"
@@ -1806,6 +1848,10 @@ def test_create_shorts_passes_multiple_bottom_media_and_legacy_layouts(
                 "warnings": [],
             }
         if binary == "vf-mograph":
+            items_path = Path(command[command.index("--items") + 1])
+            captured_motion_items.append(
+                json.loads(items_path.read_text(encoding="utf-8"))
+            )
             return {
                 "ok": True,
                 "manifest_path": str(tmp_path / "motion_manifest.json"),
@@ -1819,6 +1865,10 @@ def test_create_shorts_passes_multiple_bottom_media_and_legacy_layouts(
                 "warnings": [],
             }
         if binary == "vf-audio":
+            sfx_path = Path(command[command.index("--sfx") + 1])
+            captured_sfx_items.append(
+                json.loads(sfx_path.read_text(encoding="utf-8"))
+            )
             return {
                 "ok": True,
                 "manifest_path": str(tmp_path / "audio_manifest.json"),
@@ -1855,8 +1905,14 @@ def test_create_shorts_passes_multiple_bottom_media_and_legacy_layouts(
         vf_cut_job_path=job_path,
         vf_cut_duration=9.0,
         b_roll_source=fallback,
+        vault_data_dir=vault_dir,
     )
     assert errors == []
+    assert captured_envs
+    assert all(
+        env.get("VF_VAULT_DATA_DIR") == str(vault_dir.resolve())
+        for env in captured_envs
+    )
     assert set(outputs) >= {
         "derived",
         "standalone",
@@ -1891,7 +1947,7 @@ def test_create_shorts_passes_multiple_bottom_media_and_legacy_layouts(
         command for command in captured
         if command and command[0] == "render-template"
     ]
-    assert len(render_calls) == 2
+    assert len(render_calls) == 5
     assert all(
         command[command.index("--aspect-preset") + 1] == "portrait_9_16"
         for command in render_calls
@@ -1900,7 +1956,7 @@ def test_create_shorts_passes_multiple_bottom_media_and_legacy_layouts(
         command for command in captured
         if command and command[0] == "generate"
     ]
-    assert len(captions_calls) == 2
+    assert len(captions_calls) == 5
     assert all(
         command[command.index("--caption-size") + 1] == "grande"
         and command[command.index("--caption-position") + 1] == "lower_third"
@@ -1910,8 +1966,28 @@ def test_create_shorts_passes_multiple_bottom_media_and_legacy_layouts(
         command for command in captured
         if command and command[0] == "apply" and "--normalize-dialogue" in command
     ]
-    assert len(audio_calls) == 2
-    assert all("--music" in command and "--sfx" in command for command in audio_calls)
+    assert len(audio_calls) == 5
+    assert all(
+        "--music" in command
+        and "--sfx" in command
+        and command[command.index("--dialogue-mode") + 1]
+        == "normalized_wav"
+        for command in audio_calls
+    )
+    assert captured_motion_items
+    assert any(
+        item.get("kind") == "camera_fx"
+        and item.get("effect") == "zoom_in"
+        and float(item.get("end_sec") or 0.0)
+        == pytest.approx(3.0, abs=0.05)
+        for items in captured_motion_items
+        for item in items
+    )
+    assert captured_sfx_items
+    for items in captured_sfx_items:
+        starts = sorted(float(item.get("at_sec") or 0.0) for item in items)
+        for left, right in zip(starts, starts[1:], strict=False):
+            assert right - left >= 1.5 - 1e-6
     meta = json.loads(
         (showcase_out / "shorts" / "shorts_meta.json").read_text(
             encoding="utf-8"
@@ -1924,7 +2000,13 @@ def test_create_shorts_passes_multiple_bottom_media_and_legacy_layouts(
         "short_02",
         "short_03",
     }
-    assert set(meta["effects"]) == {"derived", "standalone"}
+    assert set(meta["effects"]) == {
+        "derived",
+        "standalone",
+        "short_01",
+        "short_02",
+        "short_03",
+    }
 
 
 def test_create_shorts_passes_bottom_media_fallback_single(
@@ -2140,6 +2222,9 @@ def test_review_summary_from_work_dir_matches_actionable_contract(
         "cut_plan_path": str(cut_plan.resolve()),
         "verify_report_path": str(verify_report.resolve()),
         "verify_script_path": str(verify_script.resolve()),
+        "review_checklist_path": str(
+            (work / "review_checklist.md").resolve()
+        ),
     }
 
 
@@ -2300,8 +2385,14 @@ def test_decup_needs_review_report_dashboard_and_console_include_summary(
         workspace_root=ROOT,
     )
     assert report["ok"] is False
-    assert report["composite_status"] == "FAIL"
+    assert report["pipeline_ok"] is False
+    assert report["all_gates_passed"] is False
+    assert report["composite_status"] == "NEEDS_REVIEW"
+    assert report["stage_aborted"] == "decup"
     assert report["review_summary"] == review
+    assert report["blocking_reasons"] == review["blocking_reasons"]
+    assert report["review_checklist_path"].endswith("review_checklist.md")
+    assert report["missing_effects"] == []
     assert report["decup_needs_review"]["review_summary"] == review
     assert report["decup_needs_review"]["residual_repetitions_count"] == 3
     assert report["decup_needs_review"]["artifacts"] == review["artifacts"]
@@ -2309,12 +2400,25 @@ def test_decup_needs_review_report_dashboard_and_console_include_summary(
         "verify_not_passed" in error and "verify_script.md" in error
         for error in report["errors"]
     )
+    joined_errors = " ".join(report["errors"])
+    assert "shorts:vf_cut_job_missing" not in joined_errors
+    assert "kdenlive_missing" not in joined_errors
+    assert "review_artifact_missing" not in joined_errors
+    assert not any(
+        "long_validation_failed" in error for error in report["errors"]
+    )
+    assert not any(
+        "review_artifact_missing" in warning
+        for warning in report["warnings"]
+    )
     saved = json.loads(
         (target / "showcase_out" / "showcase_report.json").read_text(
             encoding="utf-8"
         )
     )
     assert saved["review_summary"] == review
+    assert saved["stage_aborted"] == "decup"
+    assert saved["composite_status"] == "NEEDS_REVIEW"
     assert saved["decup_needs_review"]["review_summary"] == review
     assert sum(
         1
@@ -2328,7 +2432,8 @@ def test_decup_needs_review_report_dashboard_and_console_include_summary(
         target / "showcase_out" / "_dados" / "relatorios" / "dashboard.html"
     ).read_text(encoding="utf-8")
     for html_text in (top_dashboard, legacy_dashboard):
-        assert "FAIL" in html_text
+        assert "NEEDS_REVIEW" in html_text
+        assert "stage_aborted" in html_text
         assert "verify_not_passed" in html_text
         assert "verify_script.md" in html_text
         assert "residual_repetitions_count" in html_text
@@ -2345,3 +2450,596 @@ def test_decup_needs_review_report_dashboard_and_console_include_summary(
     console_payload = json.loads(output)
     assert console_payload["review_summary"] == review
     assert "verify_script.md" in output
+
+
+def test_long_showcase_plan_adds_spaced_broll_sfx_for_acts_3_and_4() -> None:
+    recipe = load_recipe_spec(ROOT / "recipes" / "teste_completo.md")
+    vault = _full_vault_catalog()
+    vault_info = _full_vault_info()
+    duration = 600.0
+    base_plan = showcase_fixtures.build_showcase_edit_plan(
+        edited_duration_sec=duration,
+        recipe=recipe,
+        vault_enum=vault,
+        vault_info=vault_info,
+        screenshot_path="/tmp/vf_site.png",
+    )
+    plan = showcase_runner._ensure_full_showcase_plan(
+        base_plan,
+        duration=duration,
+        recipe=recipe,
+        vault_enum=vault,
+        vault_info=vault_info,
+    )
+    assert validate_edit_plan(plan, recipe, vault, duration) == []
+    linked = {item.linked_slot_id for item in plan.sfx}
+    act34_slots = {
+        broll.slot_id
+        for broll in plan.brolls
+        if "ato 3" in str(broll.reason).casefold()
+        or "ato 4" in str(broll.reason).casefold()
+    }
+    assert act34_slots
+    assert act34_slots.issubset(linked)
+    ordered = sorted(plan.sfx, key=lambda item: item.at_sec)
+    for previous, current in zip(ordered, ordered[1:], strict=False):
+        assert (
+            current.at_sec - previous.at_sec
+            >= recipe.sfx_min_gap_sec - 1e-6
+        )
+    asset_ids = [item.vault_asset_id for item in ordered]
+    assert all(
+        left != right
+        for left, right in zip(asset_ids, asset_ids[1:], strict=False)
+    )
+
+
+def _write_revised_job_state(
+    directory: Path,
+    *,
+    engine: str,
+    source_video: Path,
+    transcript_source: Path,
+    absolute_fields: bool = True,
+    job_name: str = "job_state.json",
+) -> Path:
+    directory.mkdir(parents=True, exist_ok=True)
+    base_path = directory / "base_timeline.json"
+    base_path.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "source_video": str(source_video),
+                "edited_duration_sec": 9.0,
+                "profile": {
+                    "width": 1920,
+                    "height": 1080,
+                    "fps_num": 30,
+                    "fps_den": 1,
+                },
+                "assets": [],
+                "tracks": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    edited_path = directory / "edited_transcript.json"
+    edited_path.write_text(
+        transcript_source.read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    stale_base = directory.parent / "missing_old_base_timeline.json"
+    stale_edited = directory.parent / "missing_old_transcript.json"
+    job_payload: dict[str, Any] = {
+        "schema_version": 1,
+        "job_id": f"{engine}_revised",
+        "project_dir": str(directory),
+        "source_video": str(source_video),
+        "base_timeline_path": (
+            str(base_path) if absolute_fields else stale_base.as_posix()
+        ),
+        "edited_transcript_path": (
+            str(edited_path) if absolute_fields else stale_edited.as_posix()
+        ),
+        "decup_engine": engine,
+        "layout_version": 2,
+        "completed_stages": ["cut", "decup"],
+    }
+    job_path = directory / job_name
+    job_path.write_text(json.dumps(job_payload), encoding="utf-8")
+    return job_path
+
+
+def _write_review_checklist(work_dir: Path) -> Path:
+    work_dir.mkdir(parents=True, exist_ok=True)
+    checklist = work_dir / "review_checklist.md"
+    checklist.write_text("# Review Checklist\n", encoding="utf-8")
+    return checklist
+
+
+def _install_showcase_success_mocks(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    captured_engines: list[dict[str, Any]],
+    golden_fail: bool = False,
+    plans: dict[str, dict[str, Any]] | None = None,
+) -> None:
+    def fake_generate_fixtures(
+        target_dir: Path | str,
+        **_kwargs: Any,
+    ) -> dict[str, Any]:
+        return _fake_fixture_result(Path(target_dir))
+
+    def fake_run_engine(**kwargs: Any) -> dict[str, Any]:
+        captured_engines.append(dict(kwargs))
+        engine = str(kwargs["engine"])
+        showcase_out = Path(kwargs["showcase_out"])
+        engine_out = showcase_out / engine
+        engine_out.mkdir(parents=True, exist_ok=True)
+        work_dir = (
+            engine_out / "_dados" / "intermediarios" / "decup_work"
+        )
+        work_dir.mkdir(parents=True, exist_ok=True)
+        if plans and engine in plans:
+            (work_dir / "cut_plan.json").write_text(
+                json.dumps(plans[engine]),
+                encoding="utf-8",
+            )
+        final = engine_out / f"showcase_video_{engine}_final.kdenlive"
+        final.write_text("<mlt/>", encoding="utf-8")
+        job_state = engine_out / "job_state.json"
+        job_state.write_text("{}", encoding="utf-8")
+        plan_path = showcase_out / f"{engine}_edit_plan.json"
+        plan_path.write_text("{}", encoding="utf-8")
+        return {
+            "ok": True,
+            "engine": engine,
+            "status": "completed",
+            "execution_mode": (
+                "pre_revised"
+                if kwargs.get("pre_revised_job_state") is not None
+                else "native"
+            ),
+            "decup_execution_mode": (
+                "pre_revised"
+                if kwargs.get("pre_revised_job_state") is not None
+                else "native"
+            ),
+            "pre_revised_job_state": str(
+                kwargs.get("pre_revised_job_state") or ""
+            ),
+            "output_dir": str(engine_out),
+            "job_state_path": str(job_state),
+            "edited_transcript_path": "",
+            "audio_envelope_path": "",
+            "kdenlive_path": str(final),
+            "edited_duration_sec": 9.0,
+            "clip_count": 4,
+            "words_kept": 25,
+            "elapsed_sec": 0.1,
+            "kdenlive_valid": True,
+            "plan_path": str(plan_path),
+            "metrics": {},
+        }
+
+    def fake_audit(**kwargs: Any) -> dict[str, Any]:
+        engine = str(kwargs["engine"])
+        return {
+            "engine": engine,
+            "ok": True,
+            "checks": {name: True for name in _ALL_EFFECT_CHECKS},
+            "counts": {},
+        }
+
+    def fake_comparison(
+        *,
+        showcase_out: Path,
+        engines: dict[str, dict[str, Any]],
+        **_kwargs: Any,
+    ) -> tuple[dict[str, Any], Path, Path]:
+        _ = engines
+        html_path = showcase_out / "decup_comparison.html"
+        json_path = showcase_out / "decup_comparison.json"
+        html_path.write_text("<html>comparison</html>\n", encoding="utf-8")
+        json_path.write_text(
+            json.dumps(
+                {
+                    "ok": not golden_fail,
+                    "pipeline_ok": True,
+                    "all_gates_passed": not golden_fail,
+                    "composite_status": (
+                        "PASS_COM_ALERTA_GOLDEN"
+                        if golden_fail
+                        else "PASS"
+                    ),
+                }
+            ),
+            encoding="utf-8",
+        )
+        return (
+            {
+                "winner": "vf_cut",
+                "ok": True,
+                "golden_mode": "explicit_golden",
+                "reference_mode": "golden_file",
+                "engines": {
+                    "vf_cut": {"passed": True, "failure_reasons": []},
+                    "vf_decup": (
+                        {
+                            "passed": False,
+                            "failure_reasons": ["lost_words=19"],
+                        }
+                        if golden_fail
+                        else {"passed": True, "failure_reasons": []}
+                    ),
+                },
+            },
+            html_path,
+            json_path,
+        )
+
+    def fake_shorts(
+        *,
+        showcase_out: Path,
+        **_kwargs: Any,
+    ) -> tuple[dict[str, str], list[str]]:
+        shorts_dir = showcase_out / "shorts"
+        shorts_dir.mkdir(parents=True, exist_ok=True)
+        derived = shorts_dir / "short_derived_9x16.kdenlive"
+        standalone = shorts_dir / "short_standalone_9x16.kdenlive"
+        derived.write_text("<mlt/>", encoding="utf-8")
+        standalone.write_text("<mlt/>", encoding="utf-8")
+        return (
+            {"derived": str(derived), "standalone": str(standalone)},
+            [],
+        )
+
+    def fake_validate(
+        kdenlive_path: Path | str,
+        job_state_path: Path | str,
+        output_dir: Path,
+    ) -> dict[str, Any]:
+        _ = job_state_path, output_dir
+        if not str(kdenlive_path).strip() or not Path(str(kdenlive_path)).is_file():
+            return {
+                "ok": False,
+                "errors": ["kdenlive_missing"],
+                "warnings": [],
+                "editorial_checks": {},
+            }
+        return {
+            "ok": True,
+            "errors": [],
+            "warnings": [],
+            "editorial_checks": {
+                "short_letterbox_crop_detected": False,
+                "short_double_crop_detected": False,
+            },
+        }
+
+    monkeypatch.setattr(
+        showcase_runner.fixtures,
+        "generate_fixtures",
+        fake_generate_fixtures,
+    )
+    monkeypatch.setattr(showcase_runner, "_run_engine", fake_run_engine)
+    monkeypatch.setattr(showcase_runner, "_audit_engine_effects", fake_audit)
+    monkeypatch.setattr(showcase_runner, "_build_comparison", fake_comparison)
+    monkeypatch.setattr(showcase_runner, "_create_shorts", fake_shorts)
+    monkeypatch.setattr(
+        showcase_runner, "_validate_published_project", fake_validate
+    )
+
+
+def test_prepare_showcase_out_preserves_decup_work_inside_showcase_out(
+    tmp_path: Path,
+) -> None:
+    showcase_out = tmp_path / "showcase_out"
+    decup_work = showcase_out / "decup_work" / "vf_cut"
+    decup_work.mkdir(parents=True)
+    job_state = decup_work / "job_state.json"
+    job_state.write_text("{}", encoding="utf-8")
+    cache_dir = showcase_out / "_decup_cache"
+    cache_dir.mkdir(parents=True)
+    cache_sentinel = cache_dir / "cache_keep.txt"
+    cache_sentinel.write_text("cache", encoding="utf-8")
+    transient = showcase_out / "vf_cut" / "old_output.txt"
+    transient.parent.mkdir(parents=True)
+    transient.write_text("old", encoding="utf-8")
+
+    showcase_runner._prepare_showcase_out(
+        showcase_out,
+        keep_out=False,
+        decup_cache_dir=cache_dir,
+        protected_paths=[job_state],
+    )
+
+    assert job_state.is_file()
+    assert (showcase_out / "decup_work").is_dir()
+    assert cache_sentinel.is_file()
+    assert not transient.exists()
+
+
+def test_run_showcase_auto_resumes_revised_job_states_without_flags(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    target = tmp_path / "TesteAutoResume"
+    target.mkdir()
+    fixture_result = _fake_fixture_result(target)
+    a_roll = Path(fixture_result["media"]["a_roll"]).resolve()
+    transcript_path, _envelope_path = _write_transcript_bundle(
+        tmp_path / "bundles",
+        origin="vf_cut",
+    )
+    showcase_out = target / "showcase_out"
+    cut_work = showcase_out / "decup_work" / "vf_cut"
+    cut_job = _write_revised_job_state(
+        cut_work,
+        engine="vf_cut",
+        source_video=a_roll,
+        transcript_source=transcript_path,
+    )
+    (cut_work / "cut_plan.json").write_text(
+        json.dumps(
+            {
+                "verify_passed": True,
+                "export_blocked": False,
+                "blocking_reasons": [],
+                "dropped_clip_ids": [1, 2],
+            }
+        ),
+        encoding="utf-8",
+    )
+    cache_dir = tmp_path / "decup_cache"
+    decup_slot = (
+        cache_dir
+        / "slot"
+        / "engine_vf_decup"
+        / "profile_balanced"
+    )
+    decup_job = _write_revised_job_state(
+        decup_slot,
+        engine="vf_decup",
+        source_video=a_roll,
+        transcript_source=transcript_path,
+        absolute_fields=False,
+    )
+    captured_engines: list[dict[str, Any]] = []
+    _install_showcase_success_mocks(
+        monkeypatch,
+        captured_engines=captured_engines,
+    )
+
+    report = showcase_runner.run_showcase(
+        target,
+        synthetic=True,
+        workspace_root=ROOT,
+        decup_cache_dir=cache_dir,
+    )
+
+    assert report["ok"] is True
+    assert report["decup_origin"] == {
+        "vf_cut": "pre_revised",
+        "vf_decup": "pre_revised",
+    }
+    assert len(captured_engines) == 2
+    assert captured_engines[0]["pre_revised_job_state"] == cut_job.resolve()
+    assert captured_engines[1]["pre_revised_job_state"] == decup_job.resolve()
+    assert cut_job.is_file()
+    assert report["manual_decisions"]["vf_cut"]["origin"] == "pre_revised"
+    assert report["manual_decisions"]["vf_cut"]["dropped_clips_count"] == 2
+    assert report["manual_decisions"]["vf_decup"]["origin"] == "pre_revised"
+
+
+def test_run_showcase_manual_decisions_and_honest_ok_contract(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    target = tmp_path / "TesteManual"
+    target.mkdir()
+    _fake_fixture_result(target)
+    plans = {
+        "vf_cut": {
+            "dropped_clip_ids": [1, 2],
+            "applied_trims": [{"clip_id": 3}],
+            "confirm_drop_clip_ids": [4],
+            "confirm_verify_clip_ids": [5, 6],
+            "removed_segments": [
+                {"reason": "range"},
+                {"reason": "trim"},
+            ],
+            "review_patch_path": "/tmp/review_patch.json",
+        },
+        "vf_decup": {
+            "dropped_clip_ids": [7],
+            "applied_trims": [],
+            "confirm_drop_clip_ids": [],
+            "confirm_verify_clip_ids": [8],
+            "discard_ranges": [
+                {"start_sec": 1.0, "end_sec": 2.0},
+            ],
+        },
+    }
+    captured_engines: list[dict[str, Any]] = []
+    _install_showcase_success_mocks(
+        monkeypatch,
+        captured_engines=captured_engines,
+        golden_fail=True,
+        plans=plans,
+    )
+
+    report = showcase_runner.run_showcase(
+        target,
+        synthetic=True,
+        workspace_root=ROOT,
+    )
+
+    assert report["pipeline_ok"] is True
+    assert report["all_gates_passed"] is False
+    assert report["ok"] is False
+    assert report["ok"] == bool(
+        report["pipeline_ok"] and report["all_gates_passed"]
+    )
+    assert report["composite_status"] == "PASS_COM_ALERTA_GOLDEN"
+    assert report["final_validation"]["ok"] is False
+    assert report["manual_decisions"]["vf_cut"] == {
+        "origin": "native",
+        "dropped_clips_count": 2,
+        "trimmed_clips_count": 1,
+        "confirmed_drop_count": 1,
+        "confirmed_verify_count": 2,
+        "discard_ranges_count": 1,
+        "review_patch_path": "/tmp/review_patch.json",
+    }
+    assert report["manual_decisions"]["vf_decup"] == {
+        "origin": "native",
+        "dropped_clips_count": 1,
+        "trimmed_clips_count": 0,
+        "confirmed_drop_count": 0,
+        "confirmed_verify_count": 1,
+        "discard_ranges_count": 1,
+        "review_patch_path": "",
+    }
+    saved = json.loads(
+        (target / "showcase_out" / "showcase_report.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    for key in (
+        "ok",
+        "pipeline_ok",
+        "all_gates_passed",
+        "composite_status",
+        "golden_failure_reasons",
+        "manual_decisions",
+    ):
+        assert saved[key] == report[key]
+    dashboard = (target / "showcase_out" / "dashboard.html").read_text(
+        encoding="utf-8"
+    )
+    for token in (
+        "PASS_COM_ALERTA_GOLDEN",
+        "pipeline_ok",
+        "all_gates_passed",
+        "golden_failure_reasons",
+        "lost_words=19",
+    ):
+        assert token in dashboard
+    comparison_payload = json.loads(
+        (target / "showcase_out" / "decup_comparison.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert comparison_payload["ok"] is False
+    assert comparison_payload["pipeline_ok"] is True
+    assert comparison_payload["all_gates_passed"] is False
+
+
+def test_run_showcase_decup_needs_review_aborts_without_cascade(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    target = tmp_path / "TesteAbort"
+    target.mkdir()
+    _fake_fixture_result(target)
+    review = {
+        "blocking_reasons": ["verify_not_passed", "repetition_gate_failed"],
+        "residual_repetitions_count": 2,
+        "heard_repetitions_count": 1,
+        "destructive_warnings_count": 0,
+        "dead_silences_count": 1,
+        "top_pending_clips": [{"clip_id": 3, "reason": "ngram_repeat"}],
+        "artifacts": {
+            "cut_plan_path": "/tmp/work/cut_plan.json",
+            "verify_report_path": "/tmp/work/verify_report.json",
+            "verify_script_path": "/tmp/work/verify_script.md",
+        },
+    }
+    engine_calls = {"count": 0}
+    checklist = {
+        "path": target
+        / "showcase_out"
+        / "vf_cut"
+        / "_dados"
+        / "intermediarios"
+        / "decup_work"
+        / "review_checklist.md",
+    }
+
+    def review_engine(**kwargs: Any) -> dict[str, Any]:
+        engine_calls["count"] += 1
+        _write_review_checklist(checklist["path"].parent)
+        raise showcase_runner.ShowcaseError(
+            "decup_needs_review",
+            "decupagem precisa de revisão antes de continuar",
+            review_summary=review,
+        )
+
+    def forbidden(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("media stage must not run after needs_review")
+
+    def fake_audit(**kwargs: Any) -> dict[str, Any]:
+        return {
+            "engine": str(kwargs["engine"]),
+            "ok": False,
+            "checks": {},
+            "counts": {},
+        }
+
+    monkeypatch.setattr(
+        showcase_runner.fixtures,
+        "generate_fixtures",
+        lambda target_dir, **_kwargs: _fake_fixture_result(
+            Path(target_dir)
+        ),
+    )
+    monkeypatch.setattr(showcase_runner, "_run_engine", review_engine)
+    monkeypatch.setattr(showcase_runner, "_audit_engine_effects", fake_audit)
+    monkeypatch.setattr(showcase_runner, "_build_comparison", forbidden)
+    monkeypatch.setattr(showcase_runner, "_create_shorts", forbidden)
+    monkeypatch.setattr(
+        showcase_runner,
+        "_validate_published_project",
+        forbidden,
+    )
+
+    report = showcase_runner.run_showcase(
+        target,
+        synthetic=True,
+        workspace_root=ROOT,
+    )
+
+    assert engine_calls["count"] == 1
+    assert report["ok"] is False
+    assert report["pipeline_ok"] is False
+    assert report["all_gates_passed"] is False
+    assert report["composite_status"] == "NEEDS_REVIEW"
+    assert report["stage_aborted"] == "decup"
+    assert report["review_summary"] == review
+    assert report["blocking_reasons"] == review["blocking_reasons"]
+    assert report["review_checklist_path"] == str(checklist["path"].resolve())
+    assert Path(report["review_checklist_path"]).is_file()
+    assert report["missing_effects"] == []
+    assert report["shorts_validation"] == {}
+    assert report["long_validation"] == {}
+    joined_errors = " ".join(report["errors"])
+    assert "shorts:vf_cut_job_missing" not in joined_errors
+    assert "kdenlive_missing" not in joined_errors
+    assert "review_artifact_missing" not in joined_errors
+    assert not any(
+        "long_validation_failed" in error for error in report["errors"]
+    )
+    assert not any(
+        "review_artifact_missing" in warning
+        for warning in report["warnings"]
+    )
+    saved = json.loads(
+        (target / "showcase_out" / "showcase_report.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert saved["stage_aborted"] == "decup"
+    assert saved["composite_status"] == "NEEDS_REVIEW"
+    assert saved["review_checklist_path"] == report["review_checklist_path"]
+    assert "shorts:vf_cut_job_missing" not in " ".join(saved["errors"])

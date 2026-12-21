@@ -25,8 +25,71 @@ from .kdenlive import (
     KdenliveTrackSpec,
     KdenliveTransformKeyframe,
 )
+from .scene_map import SceneMap
 
 _PIP_CORNERS = ("top_left", "top_right", "bottom_left", "bottom_right")
+
+
+def choose_safe_pip_corner(
+    scene_map: SceneMap | None,
+    start_sec: float,
+    end_sec: float,
+    *,
+    has_bottom_captions: bool = True,
+) -> str:
+    """Pick a PiP corner avoiding the presenter side and bottom captions."""
+    default_corner = "top_right" if has_bottom_captions else "bottom_right"
+    if scene_map is None:
+        return default_corner
+    segments = getattr(scene_map, "segments", None)
+    if not isinstance(segments, Sequence) or isinstance(segments, (str, bytes)):
+        return default_corner
+    start = float(start_sec)
+    end = float(end_sec)
+    if end < start:
+        start, end = end, start
+    samples: list[tuple[float, float, float]] = []
+    for segment in segments:
+        if not bool(getattr(segment, "has_face", False)):
+            continue
+        seg_start = float(getattr(segment, "start_sec", 0.0))
+        seg_end = float(getattr(segment, "end_sec", 0.0))
+        if end > start:
+            overlap = max(
+                0.0,
+                min(end, seg_end) - max(start, seg_start),
+            )
+        elif seg_start <= start < seg_end:
+            overlap = max(0.0, seg_end - seg_start)
+        else:
+            overlap = 0.0
+        if overlap <= 0:
+            continue
+        samples.append(
+            (
+                float(getattr(segment, "cx", 0.5)),
+                float(getattr(segment, "cy", 0.5)),
+                overlap,
+            )
+        )
+    if not samples:
+        return default_corner
+    total_weight = sum(weight for _cx, _cy, weight in samples)
+    if total_weight <= 0:
+        return default_corner
+    weighted_cx = (
+        sum(cx * weight for cx, _cy, weight in samples) / total_weight
+    )
+    weighted_cy = (
+        sum(cy * weight for _cx, cy, weight in samples) / total_weight
+    )
+    right_occupied = weighted_cx > 0.58
+    if has_bottom_captions:
+        return "top_left" if right_occupied else "top_right"
+    horizontal = "left" if right_occupied else "right"
+    vertical = "top" if weighted_cy >= 0.5 else "bottom"
+    corner = f"{vertical}_{horizontal}"
+    return corner if corner in _PIP_CORNERS else default_corner
 
 
 def aspect_preset_for_profile(profile: KdenliveProfile) -> AspectPreset:
@@ -844,5 +907,6 @@ __all__ = [
     "build_multi_source_timeline",
     "build_narrator_pip_entry",
     "build_narrator_pip_track",
+    "choose_safe_pip_corner",
     "map_edited_window_to_source_clips",
 ]

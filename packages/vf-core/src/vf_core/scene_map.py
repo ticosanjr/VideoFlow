@@ -43,6 +43,90 @@ class SceneMap(BaseModel):
     schema_version: Literal[1] = 1
     source_video: str = ""
     segments: list[SceneSegment] = Field(default_factory=list)
+    dominant_speaker_x: float | None = Field(default=None, ge=0.0, le=1.0)
+    screen_recording_ratio: float = Field(default=0.0, ge=0.0, le=1.0)
+
+
+_SCENE_ANALYSIS_MAX_WIDTH = 640
+
+
+def _downscale_frame(cv2: Any, frame: Any) -> Any:
+    """Resize a frame to at most 640px wide (aspect preserved)."""
+    shape = getattr(frame, "shape", None)
+    try:
+        height, width = int(shape[0]), int(shape[1])  # type: ignore[index]
+    except (TypeError, ValueError, IndexError):
+        return frame
+    if (
+        width <= 0
+        or height <= 0
+        or width <= _SCENE_ANALYSIS_MAX_WIDTH
+    ):
+        return frame
+    resize = getattr(cv2, "resize", None)
+    if not callable(resize):
+        return frame
+    target_width = _SCENE_ANALYSIS_MAX_WIDTH
+    target_height = max(1, int(round(height * (target_width / float(width)))))
+    interpolation = getattr(cv2, "INTER_AREA", getattr(cv2, "INTER_LINEAR", 1))
+    try:
+        resized = resize(
+            frame,
+            (target_width, target_height),
+            interpolation=interpolation,
+        )
+    except TypeError:
+        resized = resize(frame, (target_width, target_height))
+    return frame if resized is None else resized
+
+
+def _weighted_median(values: list[tuple[float, float]]) -> float | None:
+    if not values:
+        return None
+    ordered = sorted(values, key=lambda item: item[0])
+    total = sum(max(0.0, weight) for _value, weight in ordered)
+    if total <= 0:
+        return None
+    half = total / 2.0
+    cumulative = 0.0
+    for index, (value, weight) in enumerate(ordered):
+        cumulative += max(0.0, weight)
+        if cumulative > half + 1e-12:
+            return value
+        if abs(cumulative - half) <= 1e-12:
+            if index + 1 < len(ordered):
+                return (value + ordered[index + 1][0]) / 2.0
+            return value
+    return ordered[-1][0]
+
+
+def _scene_summary(
+    segments: list[SceneSegment],
+) -> tuple[float | None, float]:
+    durations = [
+        max(0.0, float(segment.end_sec) - float(segment.start_sec))
+        for segment in segments
+    ]
+    total_duration = sum(durations)
+    if total_duration <= 0:
+        return None, 0.0
+    screen_duration = sum(
+        duration
+        for segment, duration in zip(segments, durations, strict=True)
+        if segment.is_screen_recording
+    )
+    ratio = min(1.0, max(0.0, screen_duration / total_duration))
+    speaker_samples = [
+        (float(segment.cx), duration)
+        for segment, duration in zip(segments, durations, strict=True)
+        if segment.has_face
+        and not segment.is_screen_recording
+        and duration > 0
+    ]
+    dominant = _weighted_median(speaker_samples)
+    if dominant is not None:
+        dominant = round(min(1.0, max(0.0, float(dominant))), 6)
+    return dominant, round(float(ratio), 6)
 
 
 def _classify_segment(
@@ -177,6 +261,7 @@ def _detect_corner_face(
 
 
 def _detect_face(cv2: Any, frame: Any) -> tuple[float, float, float, float, bool]:
+    frame = _downscale_frame(cv2, frame)
     height, width = frame.shape[:2]
     if width <= 0 or height <= 0:
         return 0.5, 0.5, 0.0, 0.0, False
@@ -200,6 +285,7 @@ def _detect_face(cv2: Any, frame: Any) -> tuple[float, float, float, float, bool
 
 
 def _edge_density(cv2: Any, frame: Any) -> float:
+    frame = _downscale_frame(cv2, frame)
     gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
     edges = cv2.Canny(gray, 50, 150)
     if edges.size == 0:
@@ -276,8 +362,12 @@ def build_scene_map(
                     )
                     density_i = 0.0
                 else:
-                    cx_i, cy_i, bw_i, bh_i, face_i = _detect_face(cv2, frame)
-                    density_i = _edge_density(cv2, frame)
+                    analysis_frame = _downscale_frame(cv2, frame)
+                    cx_i, cy_i, bw_i, bh_i, face_i = _detect_face(
+                        cv2,
+                        analysis_frame,
+                    )
+                    density_i = _edge_density(cv2, analysis_frame)
                 corner_i, screen_i = _classify_segment(
                     cx=cx_i,
                     cy=cy_i,
@@ -342,9 +432,12 @@ def build_scene_map(
                 )
     finally:
         capture.release()
+    dominant_speaker_x, screen_recording_ratio = _scene_summary(segments)
     scene_map = SceneMap(
         source_video=str(base_timeline.source_video),
         segments=segments,
+        dominant_speaker_x=dominant_speaker_x,
+        screen_recording_ratio=screen_recording_ratio,
     )
     write_json_atomic(Path(output_path), scene_map)
     return scene_map

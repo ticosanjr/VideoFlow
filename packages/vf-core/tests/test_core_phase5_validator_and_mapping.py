@@ -439,6 +439,8 @@ def test_validate_final_project_pass_and_credits(
     assert result["audio"]["effective_lufs"] == pytest.approx(-16.1)
     assert result["audio"]["target_reached"] is True
     assert result["attributions_complete"] is True
+    assert result["v3_v4_graphic_overlaps"] == []
+    assert result["cross_stage_duplicate_sources"] == []
 
     credits = out_dir / "CREDITS.md"
     assert credits.is_file()
@@ -454,6 +456,8 @@ def test_validate_final_project_pass_and_credits(
     report_payload = json.loads(report.read_text(encoding="utf-8"))
     assert report_payload["ok"] is True
     assert report_payload["kdenlive_path"] == str(kdenlive.resolve())
+    assert report_payload["v3_v4_graphic_overlaps"] == []
+    assert report_payload["cross_stage_duplicate_sources"] == []
 
 
 def test_validate_final_project_without_audio_manifest(
@@ -1468,6 +1472,10 @@ def test_validate_editorial_checks_detects_problems(
     assert overlaps
     assert overlaps[0]["v3_asset_id"] == "gfx_opaque"
     assert overlaps[0]["v4_asset_id"] == "presenter_fg"
+    assert result["v3_v4_graphic_overlaps"] == overlaps
+    assert result["cross_stage_duplicate_sources"] == checks[
+        "cross_stage_duplicate_sources"
+    ]
 
     strict = validate_final_project(kdenlive, job_path, strict_editorial=True)
     assert strict["ok"] is False
@@ -1838,6 +1846,12 @@ def test_validate_cross_stage_duplicate_sources(
     result = validate_final_project(kdenlive, job_path)
     checks = result["editorial_checks"]
     assert checks["cross_stage_duplicate_sources"]
+    assert result["cross_stage_duplicate_sources"] == checks[
+        "cross_stage_duplicate_sources"
+    ]
+    assert result["v3_v4_graphic_overlaps"] == checks[
+        "v3_v4_graphic_overlaps"
+    ]
     assert "cross_stage_duplicate_source" in result["warnings"]
 
 
@@ -2468,3 +2482,252 @@ def test_cli_qa_sheet_output_dir_defaults_to_project_parent(
         == 0
     )
     assert calls[-1][1] == tmp_path / "custom-qa"
+
+
+def _fake_qa_timing(total_frames: int = 60):
+    root = ET.Element("mlt")
+    profile = ET.SubElement(root, "profile")
+    profile.set("width", "1920")
+    profile.set("height", "1080")
+    profile.set("frame_rate_num", "30")
+    profile.set("frame_rate_den", "1")
+    return root, 30, 1, total_frames
+
+
+def test_qa_sheet_visual_qa_detects_black_frame(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import numpy as _np
+
+    from vf_core import qa_sheet as qa_module
+
+    project = tmp_path / "visual.kdenlive"
+    project.write_text("<mlt/>", encoding="utf-8")
+    monkeypatch.setattr(qa_module, "find_melt", lambda: Path("/fake/melt"))
+    monkeypatch.setattr(
+        qa_module,
+        "_parse_project_timing",
+        lambda _project: _fake_qa_timing(60),
+    )
+
+    def fake_extract(_melt, _project, frame, dest_png, **_kwargs):
+        if frame == 6:
+            Image.new("RGB", (64, 36), (0, 0, 0)).save(dest_png)
+        else:
+            arr = _np.zeros((36, 64, 3), dtype=_np.uint8)
+            arr[:, :, 0] = _np.linspace(0, 255, 64, dtype=_np.uint8)
+            arr[:, :, 1] = 120
+            arr[:, :, 2] = 200
+            Image.fromarray(arr).save(dest_png)
+        return True
+
+    monkeypatch.setattr(qa_module, "_extract_frame_png", fake_extract)
+    result = generate_qa_contact_sheet(
+        project,
+        tmp_path / "visual-out",
+        timestamps_sec=[0.2, 1.2],
+        timeout_sec=0.0,
+        max_workers=2,
+    )
+    assert result["ok"] is True, result
+    visual_qa = result["visual_qa"]
+    assert visual_qa["black_frames_count"] == 1
+    assert visual_qa["low_contrast_frames_count"] == 1
+    assert len(visual_qa["frames"]) == 2
+    black = next(
+        item for item in visual_qa["frames"] if item["frame"] == 6
+    )
+    colored = next(
+        item for item in visual_qa["frames"] if item["frame"] == 36
+    )
+    assert black["is_black"] is True
+    assert black["is_low_contrast"] is True
+    assert black["mean_luma"] < 8.0
+    assert colored["is_black"] is False
+    assert colored["is_low_contrast"] is False
+    assert colored["std_luma"] > 10.0
+    report_html = Path(result["qa_report_path"]).read_text(encoding="utf-8")
+    assert "Alerta visual" in report_html
+    assert "frame preto" in report_html
+    assert "black_frames_count=1" in report_html
+    assert "qa-visual-alert" in report_html
+
+
+def test_qa_sheet_reuses_single_fallback_mkv(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vf_core import qa_sheet as qa_module
+
+    project = tmp_path / "fallback.kdenlive"
+    project.write_text("<mlt/>", encoding="utf-8")
+    monkeypatch.setattr(qa_module, "find_melt", lambda: Path("/fake/melt"))
+    monkeypatch.setattr(
+        qa_module,
+        "_parse_project_timing",
+        lambda _project: _fake_qa_timing(60),
+    )
+    render_calls: list[Path] = []
+
+    def fake_extract_melt(*_args, **_kwargs) -> bool:
+        return False
+
+    def fake_render(_melt, _project, mkv_path, **_kwargs) -> bool:
+        render_calls.append(Path(mkv_path))
+        Path(mkv_path).write_bytes(b"fake-fallback-mkv")
+        return True
+
+    fallback_extracts: list[int] = []
+
+    def fake_extract_from_mkv(
+        mkv_path,
+        dest_png,
+        *,
+        frame,
+        fps,
+        timeout_sec,
+        cancel_event=None,
+    ) -> bool:
+        _ = mkv_path, fps, timeout_sec, cancel_event
+        fallback_extracts.append(int(frame))
+        Image.new("RGB", (64, 36), (80, 160, 220)).save(dest_png)
+        return True
+
+    monkeypatch.setattr(qa_module, "_extract_frame_png", fake_extract_melt)
+    monkeypatch.setattr(qa_module, "_render_project_mkv", fake_render)
+    monkeypatch.setattr(
+        qa_module,
+        "_extract_frame_from_mkv",
+        fake_extract_from_mkv,
+    )
+    result = generate_qa_contact_sheet(
+        project,
+        tmp_path / "fallback-out",
+        timestamps_sec=[0.1, 0.5, 0.9, 1.3],
+        timeout_sec=0.0,
+        max_workers=3,
+    )
+    assert result["ok"] is True, result
+    assert result["frame_count"] == 4
+    assert len(render_calls) == 1
+    assert sorted(fallback_extracts) == [3, 15, 27, 39]
+    assert result["visual_qa"]["black_frames_count"] == 0
+
+
+def test_extract_thumbnail_candidates_opencv_fast_path_and_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import types
+
+    import numpy as _np
+
+    from vf_core import qa_sheet as qa_module
+    from vf_core.qa_sheet import extract_thumbnail_candidates
+
+    source = tmp_path / "video.mp4"
+    source.write_bytes(b"fake-video")
+    monkeypatch.setattr(
+        qa_module,
+        "probe_media",
+        lambda _path: types.SimpleNamespace(duration_sec=4.0),
+    )
+    frame = _np.zeros((36, 64, 3), dtype=_np.uint8)
+    frame[:, :, 0] = _np.linspace(0, 255, 64, dtype=_np.uint8)
+    frame[:, :, 1] = 100
+    frame[:, :, 2] = 180
+
+    class OpenCapture:
+        instances: list[OpenCapture] = []
+
+        def __init__(self, path: str) -> None:
+            self.path = path
+            self.released = False
+            self.sets: list[tuple[int, float]] = []
+            OpenCapture.instances.append(self)
+
+        def isOpened(self) -> bool:
+            return True
+
+        def get(self, _prop: int) -> float:
+            return 30.0
+
+        def set(self, prop: int, value: float) -> bool:
+            self.sets.append((prop, value))
+            return True
+
+        def read(self):
+            return True, frame.copy()
+
+        def release(self) -> None:
+            self.released = True
+
+    import sys as _sys
+
+    fake_cv2 = types.SimpleNamespace(
+        VideoCapture=OpenCapture,
+        CAP_PROP_FPS=1,
+        CAP_PROP_POS_FRAMES=2,
+        CAP_PROP_POS_MSEC=3,
+        COLOR_BGR2RGB=4,
+        cvtColor=lambda image, _code: image,
+    )
+    monkeypatch.setitem(_sys.modules, "cv2", fake_cv2)
+
+    def fail_ffmpeg(*_args, **_kwargs):
+        raise AssertionError("FFmpeg frame grab must not run with OpenCV")
+
+    monkeypatch.setattr(qa_module, "_grab_frame_png", fail_ffmpeg)
+    fast_result = extract_thumbnail_candidates(
+        source,
+        tmp_path / "fast-out",
+        count=2,
+    )
+    assert fast_result["ok"] is True, fast_result
+    assert fast_result["thumbnails"]
+    assert len(OpenCapture.instances) == 1
+    assert OpenCapture.instances[0].released is True
+    assert OpenCapture.instances[0].sets
+
+    class ClosedCapture:
+        instances: list[ClosedCapture] = []
+
+        def __init__(self, path: str) -> None:
+            self.path = path
+            self.released = False
+            ClosedCapture.instances.append(self)
+
+        def isOpened(self) -> bool:
+            return False
+
+        def release(self) -> None:
+            self.released = True
+
+    fake_closed_cv2 = types.SimpleNamespace(
+        VideoCapture=ClosedCapture,
+        CAP_PROP_FPS=1,
+        CAP_PROP_POS_FRAMES=2,
+        CAP_PROP_POS_MSEC=3,
+        COLOR_BGR2RGB=4,
+        cvtColor=lambda image, _code: image,
+    )
+    monkeypatch.setitem(_sys.modules, "cv2", fake_closed_cv2)
+    fallback_calls: list[float] = []
+
+    def fake_grab(_source, at_sec, dest_png, **_kwargs):
+        fallback_calls.append(float(at_sec))
+        Image.fromarray(frame).save(dest_png)
+        return True
+
+    monkeypatch.setattr(qa_module, "_grab_frame_png", fake_grab)
+    fallback_result = extract_thumbnail_candidates(
+        source,
+        tmp_path / "fallback-out",
+        count=2,
+    )
+    assert fallback_result["ok"] is True, fallback_result
+    assert fallback_result["thumbnails"]
+    assert len(ClosedCapture.instances) == 1
+    assert ClosedCapture.instances[0].released is True
+    assert len(fallback_calls) == 4

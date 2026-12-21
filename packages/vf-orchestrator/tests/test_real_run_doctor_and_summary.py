@@ -4,12 +4,20 @@ from __future__ import annotations
 
 import json
 import shutil
+import threading
+import time
 from pathlib import Path
 from typing import Any
 
 import pytest
 from pydantic import ValidationError
 
+from test_orchestrator_edit_plan import (
+    EditPlanWorkerRunner,
+    _make_plan_media,
+    _plan_payload,
+    _write_recipe,
+)
 from test_orchestrator_modes import (
     FakeWorkerRunner,
     _copy_media,
@@ -19,11 +27,13 @@ from vf_core.cli_bridge import WorkerBridgeError
 from vf_core.contracts import (
     JobState,
     MediaInputSpec,
+    StageManifest,
     read_json_model,
     write_json_atomic,
 )
 from vf_core.envelope import BaseTimeline
 from vf_core.video_cache import resolve_shared_media_pool
+from vf_core.workspace import ensure_project_layout
 from vf_orchestrator import cli as studio_cli
 from vf_orchestrator import runner as studio_runner
 from vf_orchestrator.models import RunSummary, StudioRunReport, StudioRunSpec
@@ -1329,3 +1339,178 @@ def test_multi_source_audio_narrator_without_a_roll_keeps_broll_pool_pool_only(
         "audio_narrator",
         "b_roll_source",
     ]
+
+
+@pytest.fixture(scope="module")
+def plan_run_media(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
+    root = tmp_path_factory.mktemp("vf_parallel_plan_media")
+    return _make_plan_media(root)
+
+
+class DeferredParallelRunner(EditPlanWorkerRunner):
+    """Fake defer-compile worker that records parallel apply overlap."""
+
+    def __init__(
+        self,
+        *,
+        fail_mograph: bool = False,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(**kwargs)
+        self.fail_mograph = fail_mograph
+        self.lock = threading.Lock()
+        self.active_deferred = 0
+        self.max_active_deferred = 0
+        self.deferred_commands: list[list[str]] = []
+        self.broll_completed = False
+
+    def __call__(self, command: list[str], **kwargs: Any) -> dict[str, Any]:
+        binary = command[4] if len(command) > 4 else ""
+        args = command[5:] if len(command) > 5 else []
+        is_apply = bool(args) and args[0] == "apply"
+        is_deferred = binary in {"vf-broll", "vf-mograph"} and is_apply and (
+            "--defer-compile" in args
+        )
+        if not is_deferred:
+            return super().__call__(command, **kwargs)
+        with self.lock:
+            self.calls.append(list(command))
+            self.deferred_commands.append(list(command))
+            self.active_deferred += 1
+            self.max_active_deferred = max(
+                self.max_active_deferred,
+                self.active_deferred,
+            )
+        try:
+            time.sleep(0.15)
+            if binary == "vf-mograph" and self.fail_mograph:
+                raise WorkerBridgeError(
+                    "simulated_mograph_failure",
+                    returncode=1,
+                    stderr_tail="simulated mograph apply failure",
+                )
+            output_dir = Path(self._arg(args, "--output-dir"))
+            job_path = Path(self._arg(args, "--job-state"))
+            items_path = Path(self._arg(args, "--items"))
+            items = json.loads(items_path.read_text(encoding="utf-8"))
+            layout = ensure_project_layout(output_dir)
+            job = read_json_model(job_path, JobState)
+            stage = "motion" if binary == "vf-mograph" else "broll"
+            manifest_path = layout.manifests_dir / f"{stage}.json"
+            manifest = StageManifest(
+                stage=stage,
+                base_video=job.base_video or job.source_video,
+                assets=[],
+                created_at_utc="2026-12-19T00:00:00Z",
+            )
+            write_json_atomic(manifest_path, manifest)
+            if binary == "vf-broll":
+                self.broll_completed = True
+            return {
+                "ok": True,
+                "output_dir": str(output_dir),
+                "manifest_path": str(manifest_path.resolve()),
+                "kdenlive_path": "",
+                "review_html_path": "",
+                "job_state_path": str(job_path),
+                "placement_count": len(items),
+                "approved_count": len(items),
+                "status": "completed",
+                "warnings": [],
+            }
+        finally:
+            with self.lock:
+                self.active_deferred -= 1
+
+
+def _parallel_plan_spec(
+    media: dict[str, Path],
+    recipe_path: Path,
+    plan_path: Path,
+    out: Path,
+) -> StudioRunSpec:
+    return StudioRunSpec(
+        mode="single",
+        inputs=[str(media["video"])],
+        output_dir=str(out),
+        channel_profile="default",
+        recipe_slug=str(recipe_path),
+        planner_mode="explicit_plan",
+        edit_plan_path=str(plan_path),
+        stages=["decup", "plan", "broll", "mograph"],
+    )
+
+
+def test_parallel_mograph_broll_defer_compile_and_cache_stats(
+    plan_run_media: dict[str, Path],
+    tmp_path: Path,
+) -> None:
+    media = _copy_media(plan_run_media, tmp_path)
+    recipe_path = _write_recipe(tmp_path)
+    plan_path = tmp_path / "parallel_plan.json"
+    write_json_atomic(plan_path, _plan_payload())
+    fake = DeferredParallelRunner(
+        broll_asset=media["broll"],
+        music_asset=media["music"],
+        sfx_asset=media["sfx"],
+    )
+    studio = StudioRunner(worker_runner=fake, timeout_sec=30.0)
+    out = tmp_path / "parallel_out"
+    report = studio.run(
+        _parallel_plan_spec(media, recipe_path, plan_path, out)
+    )
+    assert report.ok is True, report.errors
+    assert report.stages_completed == ["decup", "plan", "broll", "mograph"]
+    assert len(fake.deferred_commands) == 2
+    assert all("--defer-compile" in cmd for cmd in fake.deferred_commands)
+    assert fake.max_active_deferred >= 2
+    job = read_json_model(Path(report.job_state_path), JobState)
+    manifest_keys = list(job.manifests.keys())
+    assert "motion" in manifest_keys and "broll" in manifest_keys
+    assert manifest_keys.index("motion") < manifest_keys.index("broll")
+    assert Path(job.manifests["motion"]).is_file()
+    assert Path(job.manifests["broll"]).is_file()
+    assert {"broll", "mograph", "motion"} <= set(job.completed_stages)
+    raw = json.loads(
+        (out / "run_summary.json").read_text(encoding="utf-8")
+    )
+    summary = read_json_model(out / "run_summary.json", RunSummary)
+    assert set(raw["cache_stats"]) == {"decup", "mograph", "vault"}
+    assert summary.cache_stats["decup"]["misses"] == 1
+    assert summary.cache_stats["vault"]["misses"] >= 1
+
+
+def test_parallel_mograph_failure_rolls_back_job_state(
+    plan_run_media: dict[str, Path],
+    tmp_path: Path,
+) -> None:
+    media = _copy_media(plan_run_media, tmp_path)
+    recipe_path = _write_recipe(tmp_path)
+    plan_path = tmp_path / "rolling_plan.json"
+    write_json_atomic(plan_path, _plan_payload())
+    fake = DeferredParallelRunner(
+        fail_mograph=True,
+        broll_asset=media["broll"],
+        music_asset=media["music"],
+        sfx_asset=media["sfx"],
+    )
+    studio = StudioRunner(worker_runner=fake, timeout_sec=30.0)
+    out = tmp_path / "rolling_out"
+    report = studio.run(
+        _parallel_plan_spec(media, recipe_path, plan_path, out)
+    )
+    assert report.ok is False
+    assert report.stages_completed == ["decup", "plan"]
+    assert report.stages_failed == ["mograph"]
+    assert report.errors[0]["stage"] == "mograph"
+    assert report.errors[0]["code"] == "simulated_mograph_failure"
+    assert fake.broll_completed is True
+    job = read_json_model(Path(report.job_state_path), JobState)
+    assert "broll" not in job.completed_stages
+    assert "mograph" not in job.completed_stages
+    assert "motion" not in job.completed_stages
+    assert "motion" not in job.manifests
+    assert "broll" not in job.manifests
+    layout = ensure_project_layout(out)
+    assert not (layout.manifests_dir / "motion.json").exists()
+    assert not (layout.manifests_dir / "broll.json").exists()

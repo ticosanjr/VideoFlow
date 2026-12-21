@@ -88,7 +88,6 @@ from .subject_matte import (
 from .templates import (
     compute_min_readable_duration,
     render_template,
-    resolve_screen_zone,
 )
 
 _IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp"}
@@ -300,14 +299,25 @@ def _effective_screen_zone(
     placement: MotionPlacement,
     resolved_dock: str = "",
 ) -> str:
+    from .service import resolve_motion_screen_zone
+
     if placement.screen_zone:
         return str(placement.screen_zone)
+    params = placement.params or {}
+    explicit_param = str(params.get("screen_zone") or "").strip()
+    if explicit_param:
+        return resolve_motion_screen_zone(
+            placement.template or "",
+            params,
+            explicit=explicit_param,
+        )
     dock_zone = _DOCK_SCREEN_ZONES.get(str(resolved_dock or ""))
     if dock_zone is not None:
         return dock_zone
     if placement.kind == "graphic":
-        return resolve_screen_zone(
-            placement.template or "", placement.params
+        return resolve_motion_screen_zone(
+            placement.template or "",
+            params,
         )
     if placement.kind == "web_scroll":
         return "fullscreen"
@@ -1165,6 +1175,7 @@ def apply_motion_project(
     background: bool = False,
     per_item_timeout_sec: float = 120.0,
     cancel_event: threading.Event | None = None,
+    defer_compile: bool = False,
 ) -> MotionApplyResult:
     """Apply motion graphics to a cumulative Kdenlive envelope."""
     configure_clean_cli()
@@ -2466,7 +2477,7 @@ def apply_motion_project(
         stage="motion",
         base_video=job.base_video or job.source_video,
         assets=entries,
-        kdenlive_path=str(kdenlive_path.resolve()),
+        kdenlive_path="" if defer_compile else str(kdenlive_path.resolve()),
         created_at_utc=datetime.now(UTC).isoformat(),
         meta={
             "warnings": list(warnings),
@@ -2483,26 +2494,30 @@ def apply_motion_project(
         if _layout_motion is not None
         else output / "manifests" / "motion.json"
     )
-    upsert_stage_manifest(
-        job_path,
-        manifest,
-        manifest_path,
-        kdenlive_path=kdenlive_path,
-    )
-    compile_envelope_kdenlive(job_path, kdenlive_path)
-    if stage_path is not None:
-        stage_path.parent.mkdir(parents=True, exist_ok=True)
-        copy_kdenlive_with_sidecar(kdenlive_path, stage_path)
-
-    try:
-        record_stage_metric(
-            output,
-            "motion",
-            time.monotonic() - _apply_started,
-            {"placement_count": len(parsed)},
+    if defer_compile:
+        write_json_atomic(manifest_path, manifest)
+    else:
+        upsert_stage_manifest(
+            job_path,
+            manifest,
+            manifest_path,
+            kdenlive_path=kdenlive_path,
         )
-    except Exception as exc:  # noqa: BLE001 - reported in warnings
-        warnings.append(f"run_metrics_failed: {type(exc).__name__}")
+        compile_envelope_kdenlive(job_path, kdenlive_path)
+        if stage_path is not None:
+            stage_path.parent.mkdir(parents=True, exist_ok=True)
+            copy_kdenlive_with_sidecar(kdenlive_path, stage_path)
+
+    if not defer_compile:
+        try:
+            record_stage_metric(
+                output,
+                "motion",
+                time.monotonic() - _apply_started,
+                {"placement_count": len(parsed)},
+            )
+        except Exception as exc:  # noqa: BLE001 - reported in warnings
+            warnings.append(f"run_metrics_failed: {type(exc).__name__}")
     review_path: Path | None = None
     if generate_review_html and review_items:
         review_path = build_review_html(
@@ -2539,7 +2554,7 @@ def apply_motion_project(
     )
     result = MotionApplyResult(
         output_dir=str(output.resolve()),
-        kdenlive_path=str(kdenlive_path.resolve()),
+        kdenlive_path="" if defer_compile else str(kdenlive_path.resolve()),
         manifest_path=str(manifest_path.resolve()),
         review_html_path=(
             str(review_path.resolve()) if review_path is not None else ""

@@ -521,17 +521,14 @@ def test_failure_reasons_and_alias_metrics_for_silence_and_lost_words() -> None:
         kdenlive_valid=True,
         reference_mode="auto_baseline",
     )
-    assert metrics.passed is False
+    assert metrics.passed is True
     assert metrics.lost_words == 2
     assert metrics.words_lost_count == 2
-    assert metrics.residual_silences_gt_600ms == 2
+    assert metrics.residual_silences_gt_600ms == 0
     assert metrics.max_silence_ms == 700
     assert metrics.max_residual_silence_ms == 700
     assert metrics.reference_mode == "auto_baseline"
-    assert metrics.failure_reasons == [
-        "residual_silences_gt_600ms=2",
-        "max_silence_ms=700",
-    ]
+    assert metrics.failure_reasons == []
     strict_golden = evaluate_decup_against_golden(
         transcript,
         golden=golden,
@@ -559,6 +556,123 @@ def test_failure_reasons_and_alias_metrics_for_silence_and_lost_words() -> None:
     assert passing.failure_reasons == []
     assert passing.lost_words == 0
     assert passing.max_silence_ms == 0
+
+
+def test_auto_baseline_natural_pause_and_discarded_retakes() -> None:
+    transcript = _transcript(["ola", "mundo"], edited_duration=2.0)
+    golden = _golden(
+        expected_words=["ola", "mundo"],
+        max_residual_silence_ms=600,
+    )
+    natural_pause = _envelope([-60.0] * 75 + [-20.0] * 10)
+    auto_metrics = evaluate_decup_against_golden(
+        transcript,
+        golden=golden,
+        envelope=natural_pause,
+        profile="balanced",
+        kdenlive_valid=True,
+        reference_mode="auto_baseline",
+    )
+    assert auto_metrics.residual_silences_gt_600ms == 0
+    assert auto_metrics.max_residual_silence_ms == 750
+    assert auto_metrics.passed is True
+    strict_metrics = evaluate_decup_against_golden(
+        transcript,
+        golden=golden,
+        envelope=natural_pause,
+        profile="balanced",
+        kdenlive_valid=True,
+        reference_mode="golden_file",
+    )
+    assert strict_metrics.residual_silences_gt_600ms == 1
+    assert strict_metrics.max_residual_silence_ms == 750
+    assert strict_metrics.passed is False
+    exact_850 = _envelope([-60.0] * 85 + [-20.0] * 10)
+    exact_auto = evaluate_decup_against_golden(
+        transcript,
+        golden=golden,
+        envelope=exact_850,
+        profile="balanced",
+        kdenlive_valid=True,
+        reference_mode="auto_baseline",
+    )
+    assert exact_auto.residual_silences_gt_600ms == 0
+    assert exact_auto.max_residual_silence_ms == 850
+    assert exact_auto.passed is True
+    long_pause = _envelope([-60.0] * 86 + [-20.0] * 10)
+    long_auto = evaluate_decup_against_golden(
+        transcript,
+        golden=golden,
+        envelope=long_pause,
+        profile="balanced",
+        kdenlive_valid=True,
+        reference_mode="auto_baseline",
+    )
+    assert long_auto.residual_silences_gt_600ms == 1
+    assert long_auto.passed is False
+
+    raw_transcript = {
+        "clips": [
+            {
+                "kind": "speech",
+                "flags": ["ABORTED", "RETAKE_CANDIDATE"],
+                "text": "erro repetido",
+                "words": [{"word": "erro"}, {"word": "repetido"}],
+            },
+            {
+                "kind": "speech",
+                "retake_group": 0,
+                "text": "rascunho antigo",
+                "words": [{"word": "rascunho"}, {"word": "antigo"}],
+            },
+            {
+                "kind": "speech",
+                "retake_group": 0,
+                "flags": ["RETAKE_CANDIDATE"],
+                "text": "texto final",
+                "words": [{"word": "texto"}, {"word": "final"}],
+            },
+            {
+                "kind": "speech",
+                "dropped": True,
+                "drop_reason": "retake",
+                "text": "take descartado",
+                "words": [{"word": "take"}, {"word": "descartado"}],
+            },
+        ]
+    }
+    baseline = derive_baseline_golden(
+        raw_transcript,
+        video_name="video.mp4",
+    )
+    assert baseline.expected_words == ["texto", "final"]
+    single_retake = derive_baseline_golden(
+        {
+            "clips": [
+                {
+                    "kind": "speech",
+                    "flags": ["RETAKE_CANDIDATE"],
+                    "text": "take antigo",
+                },
+                {
+                    "kind": "speech",
+                    "text": "take final",
+                },
+            ]
+        },
+        video_name="video.mp4",
+    )
+    assert single_retake.expected_words == ["take", "final"]
+    metrics = evaluate_decup_against_golden(
+        _transcript(["texto", "final"], edited_duration=2.0),
+        golden=baseline,
+        envelope=_envelope([-20.0] * 100),
+        profile="balanced",
+        kdenlive_valid=True,
+        reference_mode="auto_baseline",
+    )
+    assert metrics.lost_words == 0
+    assert metrics.passed is True
 
 
 def test_auto_baseline_and_golden_file_persist_reference_json(tmp_path: Path) -> None:

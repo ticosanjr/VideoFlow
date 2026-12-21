@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+import numpy as np
 from vf_core.audio import measure_loudness, normalize_loudness_2pass
 from vf_core.envelope import BaseTimeline
 from vf_core.ffmpeg import (
@@ -30,6 +31,26 @@ from vf_core.video_cache import (
     link_or_copy_file,
 )
 from vf_core.workspace import write_text_atomic
+
+_DIALOGUE_MICROFADE_SEC = 0.006
+_DIALOGUE_MICROFADE_VERSION = "mf6"
+_PCM48K_SAMPLE_RATE = 48000
+_PCM48K_CHANNELS = 2
+_PCM48K_BYTES_PER_FRAME = 4
+_STITCH_CHUNK_FRAMES = _PCM48K_SAMPLE_RATE * 5
+
+
+def _microfade_filter(duration_sec: float) -> str:
+    duration = max(0.0, float(duration_sec))
+    if duration <= 0.0:
+        return ""
+    fade = min(_DIALOGUE_MICROFADE_SEC, duration * 0.25)
+    if fade <= 0.0:
+        return ""
+    return (
+        f"afade=t=in:st=0:d={fade:.6f},"
+        f"afade=t=out:st={max(0.0, duration - fade):.6f}:d={fade:.6f}"
+    )
 
 
 def _skipped_result() -> dict[str, Any]:
@@ -51,17 +72,22 @@ def _extract_segment(
     channels: int = 1,
     timeout: float = 120.0,
 ) -> None:
-    run_ffmpeg_safe(
+    fade_filter = _microfade_filter(duration_sec)
+    command = [
+        ffmpeg,
+        "-y",
+        "-ss",
+        f"{max(0.0, start_sec):.6f}",
+        "-t",
+        f"{max(0.0, duration_sec):.6f}",
+        "-i",
+        str(source),
+        "-vn",
+    ]
+    if fade_filter:
+        command.extend(["-af", fade_filter])
+    command.extend(
         [
-            ffmpeg,
-            "-y",
-            "-ss",
-            f"{max(0.0, start_sec):.6f}",
-            "-t",
-            f"{max(0.0, duration_sec):.6f}",
-            "-i",
-            str(source),
-            "-vn",
             "-ac",
             str(channels),
             "-ar",
@@ -69,7 +95,10 @@ def _extract_segment(
             "-c:a",
             "pcm_s16le",
             str(dest),
-        ],
+        ]
+    )
+    run_ffmpeg_safe(
+        command,
         timeout=float(timeout),
         stage="vf_audio_dialogue_extract",
     )
@@ -108,70 +137,241 @@ def _concat_segments(
     return dest
 
 
-def _extract_batch(
-    ffmpeg: str,
+def _is_valid_pcm48k_wav(path: Path) -> bool:
+    if not path.is_file():
+        return False
+    try:
+        if path.stat().st_size <= 44:
+            return False
+        with wave.open(str(path), "rb") as reader:
+            return (
+                reader.getnchannels() == _PCM48K_CHANNELS
+                and reader.getsampwidth() == 2
+                and reader.getframerate() == _PCM48K_SAMPLE_RATE
+                and reader.getnframes() > 0
+            )
+    except (OSError, EOFError, wave.Error):
+        return False
+
+
+def _extract_source_pcm48k(
     source: Path,
-    batch: list[KdenliveClipItem],
-    dest: Path,
+    work_dir: Path,
+    *,
+    timeout: float,
+) -> Path:
+    """Extract the full source audio to PCM16 48 kHz stereo in one pass."""
+    cache_path: Path | None = None
+    if not is_shared_cache_disabled():
+        try:
+            cache_path = audio_cache_path(source, "source_48k")
+        except Exception:  # noqa: BLE001 - cache path is best-effort
+            cache_path = None
+    if cache_path is not None and _is_valid_pcm48k_wav(cache_path):
+        return cache_path
+    target_dir = cache_path.parent if cache_path is not None else work_dir
+    target_dir.mkdir(parents=True, exist_ok=True)
+    temporary = target_dir / f".source_48k.{uuid4().hex}.wav"
+    try:
+        run_ffmpeg_safe(
+            [
+                find_ffmpeg(),
+                "-y",
+                "-i",
+                str(source),
+                "-vn",
+                "-ac",
+                str(_PCM48K_CHANNELS),
+                "-ar",
+                str(_PCM48K_SAMPLE_RATE),
+                "-c:a",
+                "pcm_s16le",
+                str(temporary),
+            ],
+            timeout=max(1.0, float(timeout)),
+            stage="vf_audio_dialogue_source_extract",
+        )
+        if not _is_valid_pcm48k_wav(temporary):
+            raise CoreMediaError(
+                "invalid_dialogue_audio",
+                code="invalid_audio_asset",
+            )
+        if cache_path is not None:
+            temporary.replace(cache_path)
+            return cache_path
+        target = work_dir / "source_48k.wav"
+        temporary.replace(target)
+        return target
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _write_silence_frames(writer: wave.Wave_write, frames: int) -> None:
+    remaining = max(0, int(frames))
+    chunk = b"\x00" * (_STITCH_CHUNK_FRAMES * _PCM48K_BYTES_PER_FRAME)
+    while remaining > 0:
+        take = min(remaining, _STITCH_CHUNK_FRAMES)
+        writer.writeframes(chunk[: take * _PCM48K_BYTES_PER_FRAME])
+        remaining -= take
+
+
+def _apply_chunk_fades(
+    samples: np.ndarray,
+    *,
+    chunk_start: int,
+    clip_samples: int,
+    fade_samples: int,
+) -> None:
+    if fade_samples <= 0 or samples.size == 0:
+        return
+    chunk_end = chunk_start + samples.shape[0]
+    denominator = float(max(1, fade_samples - 1))
+    if chunk_start < fade_samples:
+        end = min(chunk_end, fade_samples)
+        count = end - chunk_start
+        if count > 0:
+            indices = np.arange(chunk_start, end, dtype=np.float64)
+            ramp = 0.5 * (1.0 - np.cos(np.pi * indices / denominator))
+            samples[:count] *= ramp[:, None]
+    tail_start = clip_samples - fade_samples
+    if chunk_end > tail_start:
+        start = max(chunk_start, tail_start)
+        count = chunk_end - start
+        if count > 0:
+            indices = np.arange(start, chunk_end, dtype=np.float64)
+            t = (float(clip_samples - 1) - indices) / denominator
+            ramp = 0.5 * (1.0 - np.cos(np.pi * np.clip(t, 0.0, 1.0)))
+            offset = start - chunk_start
+            samples[offset : offset + count] *= ramp[:, None]
+
+
+def _write_faded_clip(
+    reader: wave.Wave_read,
+    writer: wave.Wave_write,
+    *,
+    source_start_sample: int,
+    clip_samples: int,
+    source_frames: int,
+) -> None:
+    if clip_samples <= 0:
+        return
+    fade_samples = min(
+        int(round(_DIALOGUE_MICROFADE_SEC * _PCM48K_SAMPLE_RATE)),
+        int(round(clip_samples * 0.25)),
+    )
+    safe_start = max(0, min(int(source_start_sample), int(source_frames)))
+    reader.setpos(safe_start)
+    source_position = safe_start
+    written = 0
+    while written < clip_samples:
+        want = min(_STITCH_CHUNK_FRAMES, clip_samples - written)
+        raw = b""
+        if source_position < source_frames:
+            raw = reader.readframes(min(want, source_frames - source_position))
+        available_frames = len(raw) // _PCM48K_BYTES_PER_FRAME
+        if available_frames > 0:
+            samples = np.frombuffer(
+                raw[: available_frames * _PCM48K_BYTES_PER_FRAME],
+                dtype="<i2",
+            ).reshape(available_frames, _PCM48K_CHANNELS).astype(np.float64)
+            _apply_chunk_fades(
+                samples,
+                chunk_start=written,
+                clip_samples=clip_samples,
+                fade_samples=fade_samples,
+            )
+            encoded = np.clip(
+                np.rint(samples),
+                -32768.0,
+                32767.0,
+            ).astype("<i2")
+            writer.writeframes(encoded.tobytes())
+            source_position += available_frames
+        missing_frames = want - available_frames
+        if missing_frames > 0:
+            _write_silence_frames(writer, missing_frames)
+        written += want
+
+
+def _stitch_clips_wav(
+    source_wav: Path,
+    clips: list[KdenliveClipItem],
+    dest_wav: Path,
     *,
     fps_num: int,
     fps_den: int,
-    work_dir: Path,
-    timeout: float = 600.0,
-) -> Path:
-    """Extract up to 16 A1 clips (with internal silences) in one spawn."""
-    inputs: list[str] = [ffmpeg, "-y", "-i", str(source)]
-    segments: list[tuple[int, float | None, float]] = []
-    cursor_frame = batch[0].timeline_in_frame
-    gap_input = 1
-    for gap_position, clip in enumerate(batch):
-        gap_frames = clip.timeline_in_frame - cursor_frame
-        if gap_frames > 0:
-            gap_sec = gap_frames * fps_den / fps_num
-            silence_path = work_dir / f"batchgap{gap_position}.wav"
-            _write_silence(silence_path, duration_sec=gap_sec)
-            inputs += ["-i", str(silence_path)]
-            segments.append((gap_input, None, gap_sec))
-            gap_input += 1
-        start_sec = clip.source_in_frame * fps_den / fps_num
-        end_sec = start_sec + clip.duration_frames * fps_den / fps_num
-        segments.append((0, start_sec, end_sec))
-        cursor_frame = clip.timeline_in_frame + clip.duration_frames
-    graph_parts: list[str] = []
-    for index, (input_index, start_sec, end_sec) in enumerate(segments):
-        if start_sec is None:
-            graph_parts.append(f"[{input_index}:a]asetpts=PTS-STARTPTS[a{index}]")
-        else:
-            graph_parts.append(
-                f"[0:a]atrim=start={start_sec:.6f}:end={end_sec:.6f},asetpts=PTS-STARTPTS[a{index}]"
-            )
-    graph_parts.append(
-        "".join(f"[a{index}]" for index in range(len(segments)))
-        + f"concat=n={len(segments)}:v=0:a=1[out]"
-    )
-    command = [
-        *inputs,
-        *build_filter_complex_args(
-            ";".join(graph_parts),
-            work_dir,
-            f"filter_{dest.stem}.txt",
-        ),
-        "-map",
-        "[out]",
-        "-ac",
-        "2",
-        "-ar",
-        "48000",
-        "-c:a",
-        "pcm_s16le",
-        str(dest),
-    ]
-    run_ffmpeg_safe(
-        command,
-        timeout=float(timeout),
-        stage="vf_audio_dialogue_batch_extract",
-    )
-    return dest
+) -> int:
+    with wave.open(str(source_wav), "rb") as reader:
+        source_frames = int(reader.getnframes())
+        if (
+            reader.getnchannels() != _PCM48K_CHANNELS
+            or reader.getsampwidth() != 2
+            or reader.getframerate() != _PCM48K_SAMPLE_RATE
+        ):
+            raise ValueError("invalid_dialogue_source_audio")
+        expected_frames = max(
+            clip.timeline_in_frame + clip.duration_frames for clip in clips
+        )
+        expected_samples = int(
+            round(expected_frames * _PCM48K_SAMPLE_RATE * fps_den / fps_num)
+        )
+        with wave.open(str(dest_wav), "wb") as writer:
+            writer.setnchannels(_PCM48K_CHANNELS)
+            writer.setsampwidth(2)
+            writer.setframerate(_PCM48K_SAMPLE_RATE)
+            cursor = 0
+            for clip in clips:
+                timeline_start = int(
+                    round(
+                        clip.timeline_in_frame
+                        * _PCM48K_SAMPLE_RATE
+                        * fps_den
+                        / fps_num
+                    )
+                )
+                timeline_end = int(
+                    round(
+                        (clip.timeline_in_frame + clip.duration_frames)
+                        * _PCM48K_SAMPLE_RATE
+                        * fps_den
+                        / fps_num
+                    )
+                )
+                if timeline_start > cursor:
+                    _write_silence_frames(writer, timeline_start - cursor)
+                    cursor = timeline_start
+                clip_samples = max(0, timeline_end - timeline_start)
+                if timeline_start < cursor:
+                    trim = cursor - timeline_start
+                    clip_samples = max(0, clip_samples - trim)
+                    source_trim = int(
+                        round(trim * fps_num / (fps_den * _PCM48K_SAMPLE_RATE))
+                    )
+                else:
+                    source_trim = 0
+                source_start = (
+                    int(
+                        round(
+                            clip.source_in_frame
+                            * _PCM48K_SAMPLE_RATE
+                            * fps_den
+                            / fps_num
+                        )
+                    )
+                    + source_trim
+                )
+                _write_faded_clip(
+                    reader,
+                    writer,
+                    source_start_sample=source_start,
+                    clip_samples=clip_samples,
+                    source_frames=source_frames,
+                )
+                cursor += clip_samples
+            if cursor < expected_samples:
+                _write_silence_frames(writer, expected_samples - cursor)
+                cursor = expected_samples
+            return cursor
 
 
 def _extract_segments_batch(
@@ -308,22 +508,6 @@ def measure_dialogue_gain_db(
     }
 
 
-def _write_silence(dest: Path, *, duration_sec: float) -> None:
-    total_samples = max(0, int(round(duration_sec * 48000)))
-    chunk_seconds = 1.0
-    chunk = b"\x00\x00" * int(48000 * chunk_seconds * 2)
-    with wave.open(str(dest), "wb") as handle:
-        handle.setnchannels(2)
-        handle.setsampwidth(2)
-        handle.setframerate(48000)
-        remaining = total_samples
-        while remaining > 0:
-            take = min(remaining, 48000)
-            frames_to_write = chunk if take == 48000 else b"\x00\x00" * take * 2
-            handle.writeframes(frames_to_write)
-            remaining -= take
-
-
 def build_normalized_dialogue_wav(
     base_timeline: BaseTimeline,
     dest_wav_path: Path,
@@ -388,6 +572,7 @@ def build_normalized_dialogue_wav(
                         float(target_lufs),
                         float(true_peak_dbtp),
                         _fingerprint,
+                        _DIALOGUE_MICROFADE_VERSION,
                     ],
                     ensure_ascii=False,
                 ).encode("utf-8")
@@ -462,61 +647,52 @@ def build_normalized_dialogue_wav(
         ffmpeg = find_ffmpeg()
         with tempfile.TemporaryDirectory(prefix="vf_audio_dialogue_norm_") as raw_dir:
             work_dir = Path(raw_dir)
-            parts: list[Path] = []
-            cursor_frame = 0
-            batch_start = 0
-            while batch_start < len(clips):
-                _remaining()
-                progress.update(
-                    batch_start,
-                    f"extracting clips {batch_start + 1}-"
-                    f"{min(len(clips), batch_start + 16)} of {len(clips)}",
+            progress.update(
+                0,
+                f"extracting source audio for {len(clips)} clips",
+            )
+            if len(clips) == 1:
+                clip = clips[0]
+                part = work_dir / "part0.wav"
+                _extract_segment(
+                    ffmpeg,
+                    source,
+                    part,
+                    start_sec=(
+                        clip.source_in_frame
+                        * profile.fps_den
+                        / profile.fps_num
+                    ),
+                    duration_sec=(
+                        clip.duration_frames
+                        * profile.fps_den
+                        / profile.fps_num
+                    ),
+                    channels=_PCM48K_CHANNELS,
+                    timeout=_remaining(),
                 )
-                batch = clips[batch_start : batch_start + 16]
-                gap_frames = batch[0].timeline_in_frame - cursor_frame
-                if gap_frames > 0:
-                    silence = work_dir / f"silence{batch_start}.wav"
-                    _write_silence(
-                        silence,
-                        duration_sec=(gap_frames * profile.fps_den / profile.fps_num),
-                    )
-                    parts.append(silence)
-                if len(batch) == 1:
-                    clip = batch[0]
-                    part = work_dir / f"part{batch_start}.wav"
-                    _extract_segment(
-                        ffmpeg,
-                        source,
-                        part,
-                        start_sec=(clip.source_in_frame * profile.fps_den / profile.fps_num),
-                        duration_sec=(clip.duration_frames * profile.fps_den / profile.fps_num),
-                        channels=2,
-                        timeout=_remaining(),
-                    )
-                else:
-                    part = _extract_batch(
-                        ffmpeg,
-                        source,
-                        batch,
-                        work_dir / f"batch{batch_start}.wav",
-                        fps_num=profile.fps_num,
-                        fps_den=profile.fps_den,
-                        work_dir=work_dir,
-                        timeout=_remaining(),
-                    )
-                parts.append(part)
-                cursor_frame = batch[-1].timeline_in_frame + batch[-1].duration_frames
-                batch_start += len(batch)
+                stitched = part
+            else:
+                source_wav = _extract_source_pcm48k(
+                    source,
+                    work_dir,
+                    timeout=_remaining(),
+                )
+                progress.update(
+                    len(clips),
+                    "stitching dialogue clips in memory",
+                )
+                _remaining()
+                stitched = work_dir / "stitched.wav"
+                _stitch_clips_wav(
+                    source_wav,
+                    clips,
+                    stitched,
+                    fps_num=profile.fps_num,
+                    fps_den=profile.fps_den,
+                )
             _remaining()
             progress.update(len(clips), "normalizing dialogue")
-            stitched = _concat_segments(
-                ffmpeg,
-                parts,
-                work_dir / "stitched.wav",
-                work_dir,
-                timeout=_remaining(),
-            )
-            _remaining()
             polish_graphs = {
                 "clean": (
                     "highpass=f=80,"

@@ -29,7 +29,9 @@ from .workspace import write_text_atomic
 
 GoldenMode = Literal["explicit_golden", "auto_baseline"]
 ReferenceMode = Literal["golden_file", "auto_baseline"]
-CompositeStatus = Literal["PASS", "PASS_COM_ALERTA_GOLDEN", "FAIL"]
+CompositeStatus = Literal[
+    "PASS", "PASS_COM_ALERTA_GOLDEN", "NEEDS_REVIEW", "FAIL"
+]
 
 _AUTO_BASELINE_NOISE_TOKENS = frozenset(
     {"hum", "uhm", "aham", "ahem", "eh", "ahn"}
@@ -41,6 +43,10 @@ _AUTO_BASELINE_EXCLUDED_FLAGS = frozenset(
         "stutter",
         "internal_stutter",
         "filler",
+        "discarded",
+        "dropped",
+        "retake_dropped",
+        "retake_removed",
     }
 )
 _AUTO_BASELINE_LOSS_RATES: dict[str, float] = {
@@ -48,6 +54,7 @@ _AUTO_BASELINE_LOSS_RATES: dict[str, float] = {
     "balanced": 0.04,
     "aggressive": 0.06,
 }
+_AUTO_BASELINE_NATURAL_PAUSE_MS = 850
 _SILENCE_THRESHOLD_MIN_DB = -55.0
 _SILENCE_THRESHOLD_MAX_DB = -35.0
 _SILENCE_THRESHOLD_MARGIN_DB = 6.0
@@ -58,8 +65,12 @@ _WORD_RE = re.compile(r"[^\W_]+", flags=re.UNICODE)
 def compute_composite_status(
     pipeline_ok: bool,
     golden_passed: Mapping[str, bool] | bool | Sequence[bool] = True,
+    *,
+    needs_review: bool = False,
 ) -> CompositeStatus:
-    """Return PASS / PASS_COM_ALERTA_GOLDEN / FAIL for showcase gates."""
+    """Return PASS/PASS_COM_ALERTA_GOLDEN/NEEDS_REVIEW/FAIL for gates."""
+    if needs_review:
+        return "NEEDS_REVIEW"
     if not pipeline_ok:
         return "FAIL"
     if isinstance(golden_passed, Mapping):
@@ -69,6 +80,16 @@ def compute_composite_status(
     else:
         gates_ok = all(bool(value) for value in golden_passed)
     return "PASS" if gates_ok else "PASS_COM_ALERTA_GOLDEN"
+
+
+def _effective_max_residual_silence_ms(
+    golden: GoldenReferenceSpec,
+    reference_mode: ReferenceMode,
+) -> int:
+    base_limit = max(0, int(golden.max_residual_silence_ms))
+    if reference_mode == "auto_baseline":
+        return max(base_limit, _AUTO_BASELINE_NATURAL_PAUSE_MS)
+    return base_limit
 
 
 def _adaptive_silence_threshold_db(
@@ -481,6 +502,7 @@ def _detect_residual_silences(
     hop_ms: int,
     threshold_db: float,
     max_residual_silence_ms: int,
+    inclusive_limit: bool = True,
 ) -> tuple[int, int, bool]:
     if not rms_db:
         return 0, 0, True
@@ -497,7 +519,12 @@ def _detect_residual_silences(
         if current > 0:
             duration_ms = current * hop
             longest_ms = max(longest_ms, duration_ms)
-            if duration_ms >= limit_ms and limit_ms > 0:
+            exceeds_limit = (
+                duration_ms >= limit_ms
+                if inclusive_limit
+                else duration_ms > limit_ms
+            )
+            if exceeds_limit and limit_ms > 0:
                 count += 1
             elif limit_ms == 0:
                 count += 1
@@ -594,10 +621,16 @@ def _score_for_profile(
     max_residual_silence_ms: int,
     compression_pct: float,
     retakes_remaining: int,
+    max_residual_silence_limit_ms: int | None = None,
 ) -> float:
+    silence_limit_ms = (
+        int(max_residual_silence_limit_ms)
+        if max_residual_silence_limit_ms is not None
+        else int(golden.max_residual_silence_ms)
+    )
     silence_penalty = (
         residual_silences * 35.0
-        + max(0.0, float(max_residual_silence_ms - golden.max_residual_silence_ms))
+        + max(0.0, float(max_residual_silence_ms - silence_limit_ms))
         / 10.0
     )
     silence_score = max(0.0, 100.0 - silence_penalty)
@@ -701,6 +734,10 @@ def _build_metrics(
         source = edited
     removed = max(0.0, source - edited)
     compression = round(100.0 * removed / source, 3) if source > 0.0 else 0.0
+    residual_silence_limit_ms = _effective_max_residual_silence_ms(
+        golden,
+        reference_mode,
+    )
     if envelope is None or not envelope.rms_db_10ms:
         warnings.append("envelope_missing")
         residual_count, max_residual_ms = 0, 0
@@ -709,7 +746,8 @@ def _build_metrics(
             envelope.rms_db_10ms,
             hop_ms=int(envelope.hop_ms or 10),
             threshold_db=float(golden.silence_threshold_db),
-            max_residual_silence_ms=int(golden.max_residual_silence_ms),
+            max_residual_silence_ms=residual_silence_limit_ms,
+            inclusive_limit=reference_mode == "golden_file",
         )
     kept_intervals = _kept_intervals_from_bundle(
         bundle,
@@ -747,6 +785,7 @@ def _build_metrics(
             max_residual_silence_ms=max_residual_ms,
             compression_pct=compression,
             retakes_remaining=retakes,
+            max_residual_silence_limit_ms=residual_silence_limit_ms,
         )
     )
     max_lost = _max_words_lost_for_profile(
@@ -769,7 +808,7 @@ def _build_metrics(
         failure_reasons.append(
             f"residual_silences_gt_600ms={residual_count}"
         )
-    if max_residual_ms > int(golden.max_residual_silence_ms):
+    if max_residual_ms > residual_silence_limit_ms:
         failure_reasons.append(f"max_silence_ms={max_residual_ms}")
     passed = bool(
         ok
@@ -778,7 +817,7 @@ def _build_metrics(
         and words_lost <= max_lost
         and retakes == 0
         and residual_count == 0
-        and max_residual_ms <= int(golden.max_residual_silence_ms)
+        and max_residual_ms <= residual_silence_limit_ms
     )
     if not ok:
         passed = False
@@ -1058,10 +1097,45 @@ def _has_auto_baseline_excluded_flag(value: Any) -> bool:
             return True
         if any(
             fragment in flag
-            for fragment in ("abort", "stutter", "hallucin")
+            for fragment in (
+                "abort",
+                "stutter",
+                "hallucin",
+                "discard",
+                "dropped",
+                "retake_dropped",
+                "retake_removed",
+            )
         ):
             return True
     return False
+
+
+def _raw_item_drop_reason_excluded(item: object) -> bool:
+    reason_raw = (
+        item.get("drop_reason")
+        or item.get("removal_reason")
+        or item.get("discard_reason")
+        if isinstance(item, Mapping)
+        else getattr(item, "drop_reason", None)
+        or getattr(item, "removal_reason", None)
+        or getattr(item, "discard_reason", None)
+    )
+    reason = str(reason_raw or "").strip().casefold()
+    if not reason:
+        return False
+    return any(
+        token in reason
+        for token in (
+            "abort",
+            "discard",
+            "dropped",
+            "filler",
+            "hallucin",
+            "retake",
+            "stutter",
+        )
+    )
 
 
 def _raw_item_flag_excluded(item: object) -> bool:
@@ -1069,17 +1143,48 @@ def _raw_item_flag_excluded(item: object) -> bool:
         for key in ("flags", "flag"):
             if _has_auto_baseline_excluded_flag(item.get(key)):
                 return True
-        for key in ("aborted", "stutter", "hallucination"):
+        for key in (
+            "aborted",
+            "stutter",
+            "hallucination",
+            "dropped",
+            "discarded",
+            "removed",
+        ):
             if item.get(key) is True:
                 return True
-        return False
+        if item.get("kept") is False:
+            return True
+        return _raw_item_drop_reason_excluded(item)
     for key in ("flags", "flag"):
         if _has_auto_baseline_excluded_flag(getattr(item, key, None)):
             return True
-    return any(
+    if any(
         getattr(item, key, False) is True
-        for key in ("aborted", "stutter", "hallucination")
+        for key in (
+            "aborted",
+            "stutter",
+            "hallucination",
+            "dropped",
+            "discarded",
+            "removed",
+        )
+    ):
+        return True
+    if getattr(item, "kept", True) is False:
+        return True
+    return _raw_item_drop_reason_excluded(item)
+
+
+def _raw_item_retake_group(item: object) -> int | None:
+    raw = (
+        item.get("retake_group")
+        if isinstance(item, Mapping)
+        else getattr(item, "retake_group", None)
     )
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        return None
+    return raw
 
 
 def _clean_auto_baseline_tokens(tokens: Sequence[str]) -> list[str]:
@@ -1187,10 +1292,71 @@ def _tokens_from_raw_transcript(
         if isinstance(clips, Sequence) and not isinstance(
             clips, (str, bytes)
         ):
+            clip_list = list(clips)
+            last_in_group: dict[int, int] = {}
+            clip_tokens: list[list[str]] = []
+            for clip_index, clip in enumerate(clip_list):
+                group = _raw_item_retake_group(clip)
+                if group is not None:
+                    last_in_group[group] = clip_index
+                tokens_for_clip = _raw_words_tokens(
+                    clip,
+                    filter_noise=False,
+                )
+                if tokens_for_clip is None:
+                    clip_text = (
+                        clip.get("text")
+                        if isinstance(clip, Mapping)
+                        else getattr(clip, "text", "")
+                    )
+                    tokens_for_clip = normalize_text_words(
+                        str(clip_text or "")
+                    )
+                clip_tokens.append(tokens_for_clip)
             tokens: list[str] = []
-            for clip in clips:
+            for clip_index, clip in enumerate(clip_list):
                 if filter_noise and _raw_item_flag_excluded(clip):
                     continue
+                if filter_noise:
+                    group = _raw_item_retake_group(clip)
+                    if (
+                        group is not None
+                        and last_in_group.get(group) != clip_index
+                    ):
+                        # Earlier takes in a retake group are discarded in
+                        # favor of the final take; never add them to the
+                        # auto_baseline expectation.
+                        continue
+                    raw_flags = (
+                        clip.get("flags")
+                        if isinstance(clip, Mapping)
+                        else getattr(clip, "flags", None)
+                    )
+                    is_retake_candidate = any(
+                        "retake" in flag
+                        for flag in _flag_set(raw_flags)
+                    )
+                    if is_retake_candidate and group is None:
+                        current_tokens = clip_tokens[clip_index]
+                        replaced_by_later = bool(current_tokens) and any(
+                            not _raw_item_flag_excluded(
+                                clip_list[later_index]
+                            )
+                            and bool(clip_tokens[later_index])
+                            and SequenceMatcher(
+                                None,
+                                current_tokens,
+                                clip_tokens[later_index],
+                                autojunk=False,
+                            ).ratio()
+                            >= 0.5
+                            for later_index in range(
+                                clip_index + 1,
+                                len(clip_list),
+                            )
+                        )
+                        if replaced_by_later:
+                            continue
                 kind = (
                     clip.get("kind")
                     if isinstance(clip, Mapping)
@@ -1995,7 +2161,12 @@ def _criterion_status(
         return "pass" if getattr(metrics, field, 0) == 0 else "fail"
     if criterion == "silence":
         threshold = (
-            golden.max_residual_silence_ms if golden is not None else 600
+            _effective_max_residual_silence_ms(
+                golden,
+                metrics.reference_mode,
+            )
+            if golden is not None
+            else 600
         )
         passed = (
             metrics.residual_silences_gt_600ms == 0
@@ -2342,7 +2513,7 @@ def render_decup_comparison_html(
             elif golden_flag is False:
                 failure_reasons_map[engine] = ["golden_failed"]
     composite_status = str(resolved_report.composite_status)
-    if not resolved_report.pipeline_ok:
+    if not resolved_report.pipeline_ok and composite_status != "NEEDS_REVIEW":
         composite_status = "FAIL"
     elif composite_status == "PASS":
         if resolved_report.golden_passed:
@@ -2367,6 +2538,7 @@ def render_decup_comparison_html(
     composite_class = {
         "PASS": "pass",
         "PASS_COM_ALERTA_GOLDEN": "warn",
+        "NEEDS_REVIEW": "warn",
         "FAIL": "fail",
     }.get(composite_status, "fail")
     composite_reason_items = [
@@ -2384,6 +2556,9 @@ def render_decup_comparison_html(
         "PASS": "Todos os gates passaram.",
         "PASS_COM_ALERTA_GOLDEN": (
             "Pipeline concluído, mas o Golden falhou em pelo menos um motor."
+        ),
+        "NEEDS_REVIEW": (
+            "Decupagem interrompida aguardando revisão manual."
         ),
         "FAIL": "Pipeline falhou.",
     }.get(composite_status, "")

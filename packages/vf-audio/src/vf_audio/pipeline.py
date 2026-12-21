@@ -74,7 +74,7 @@ from .models import (
     SfxPlacement,
     VoicePolishPreset,
 )
-from .providers import prepare_audio_wav
+from .providers import prepare_audio_wav, read_prepared_audio_envelope
 
 
 def _clean_source_url(value: str) -> str:
@@ -910,8 +910,21 @@ def apply_audio_project(
             raise RuntimeError("sfx_prepare_cancelled")
         _key, (src_path, dest_path) = item
         max_duration = float(_key[1])
-        prepared_path, _probe = prepare_audio_wav(src_path, dest_path, kind="sfx")
-        leading_silence, peak_offset = analyze_sfx_envelope(prepared_path)
+        prepared_path, _probe = prepare_audio_wav(
+            src_path,
+            dest_path,
+            kind="sfx",
+        )
+        cached_envelope = read_prepared_audio_envelope(
+            src_path,
+            kind="sfx",
+        )
+        if cached_envelope is not None:
+            leading_silence, peak_offset = cached_envelope
+        else:
+            leading_silence, peak_offset = analyze_sfx_envelope(
+                prepared_path
+            )
         trim_start = 0.0
         if leading_silence > 0.02:
             trim_start = max(0.0, leading_silence - 0.015)
@@ -1007,6 +1020,77 @@ def apply_audio_project(
             first_key = next(key for key in sfx_jobs if key in sfx_errors)
             raise sfx_errors[first_key]
     sfx_occurrence_by_key: dict[str, int] = {}
+    _is_short_output = (
+        str(getattr(job, "aspect_preset", "") or "") == "portrait_9_16"
+        or profile.height > profile.width
+    )
+    _min_sfx_gap_sec = 1.5 if _is_short_output else 2.5
+    chosen_sfx_spans: list[tuple[float, float, bool]] = []
+    emitted_sfx_placements: list[SfxPlacement] = []
+    placed_sfx_count = 0
+    placed_approved_sfx_count = 0
+
+    def _sfx_bounds(
+        candidate_timeline: float,
+        candidate_source_in: float,
+        probe_obj: Any,
+    ) -> tuple[float, float, float]:
+        max_source_in = max(0.0, float(probe_obj.duration_sec) - 0.05)
+        clamped_source_in = max(
+            0.0, min(candidate_source_in, max_source_in)
+        )
+        available = max(
+            0.05, float(probe_obj.duration_sec) - clamped_source_in
+        )
+        room = max(0.05, edited_duration - candidate_timeline)
+        duration_value = max(
+            0.05,
+            min(
+                float(placement.max_duration_sec),
+                available,
+                room,
+            ),
+        )
+        return (
+            clamped_source_in,
+            duration_value,
+            candidate_timeline + duration_value,
+        )
+
+    def _spans_collide(
+        candidate_start: float,
+        candidate_end: float,
+        *,
+        strict_gap: bool,
+    ) -> list[tuple[float, float, bool]]:
+        conflicts: list[tuple[float, float, bool]] = []
+        for existing_start, existing_end, existing_event in chosen_sfx_spans:
+            overlaps = (
+                candidate_start < existing_end - 1e-9
+                and candidate_end > existing_start + 1e-9
+            )
+            if overlaps:
+                conflicts.append(
+                    (existing_start, existing_end, existing_event)
+                )
+                continue
+            if strict_gap and (
+                abs(candidate_start - existing_start)
+                < _min_sfx_gap_sec - 1e-9
+            ):
+                conflicts.append(
+                    (existing_start, existing_end, existing_event)
+                )
+                continue
+            if (
+                not strict_gap
+                and abs(candidate_start - existing_start) < 0.5
+            ):
+                conflicts.append(
+                    (existing_start, existing_end, existing_event)
+                )
+        return conflicts
+
     for (placement, _local), uid, sfx_key in zip(resolved_sfx, sfx_uids, sfx_keys, strict=True):
         prepared, probe, leading_trimmed, peak_offset = sfx_prepared[sfx_key]
         vault_asset_id = _vault_asset_id_for(placement)
@@ -1028,8 +1112,9 @@ def apply_audio_project(
                 )
             jitter = max(-1.5, min(1.5, jitter))
             effective_gain = max(-48.0, min(6.0, effective_gain + jitter))
+        base_source_in = float(placement.source_in_sec)
         timeline_at = float(placement.at_sec)
-        source_in_total = float(placement.source_in_sec)
+        source_in_total = base_source_in
         alignment_meta: dict[str, Any] = {}
         event = _match_visual_event(placement, visual_events)
         sfx_peak_sec = (
@@ -1037,11 +1122,12 @@ def apply_audio_project(
             if placement.peak_frame_ms is not None
             else max(0.0, float(peak_offset))
         )
+        sfx_peak_ms = int(round(sfx_peak_sec * 1000.0))
         if event is not None:
             timeline_at, source_adjust = compute_sfx_aligned_start(
                 float(event["start_sec"]),
                 int(event["peak_frame_ms"]),
-                int(round(sfx_peak_sec * 1000.0)),
+                sfx_peak_ms,
             )
             source_in_total += source_adjust
             alignment_meta = {
@@ -1049,7 +1135,7 @@ def apply_audio_project(
                 "visual_event_stage": str(event["stage"]),
                 "visual_event_start_sec": round(float(event["start_sec"]), 6),
                 "visual_event_peak_frame_ms": int(event["peak_frame_ms"]),
-                "sfx_peak_frame_ms": int(round(sfx_peak_sec * 1000.0)),
+                "sfx_peak_frame_ms": sfx_peak_ms,
                 "aligned_start_sec": round(float(timeline_at), 6),
                 "alignment_source_in_adjust_sec": round(float(source_adjust), 6),
             }
@@ -1065,19 +1151,117 @@ def apply_audio_project(
                 placement.at_sec - min(float(peak_offset), 0.60),
             )
         timeline_at = max(0.0, timeline_at)
-        max_source_in = max(0.0, float(probe.duration_sec) - 0.05)
-        source_in_total = max(0.0, min(source_in_total, max_source_in))
-        available = max(0.05, float(probe.duration_sec) - source_in_total)
-        room = max(0.05, edited_duration - timeline_at)
-        duration_sec = max(
-            0.05,
-            min(
-                placement.max_duration_sec,
-                available,
-                room,
-            ),
+        source_in_total, duration_sec, end_sec = _sfx_bounds(
+            timeline_at, source_in_total, probe
         )
-        end_sec = timeline_at + duration_sec
+        strict_gap = (
+            _is_short_output
+            or event is not None
+            or any(span_event for _s, _e, span_event in chosen_sfx_spans)
+        )
+        conflicts = _spans_collide(
+            timeline_at, end_sec, strict_gap=strict_gap
+        )
+        if conflicts:
+            original_timeline_at = timeline_at
+            original_event_id = str(
+                alignment_meta.get("visual_event_asset_id") or ""
+            )
+            blocking_start = max(
+                conflict_start
+                for conflict_start, _conflict_end, _conflict_event in conflicts
+            )
+            min_candidate = blocking_start + _min_sfx_gap_sec - 1e-9
+            relocated: tuple[
+                dict[str, Any],
+                float,
+                float,
+                float,
+                float,
+                float,
+            ] | None = None
+            for candidate_event in visual_events:
+                candidate_start, candidate_adjust = (
+                    compute_sfx_aligned_start(
+                        float(candidate_event["start_sec"]),
+                        int(candidate_event["peak_frame_ms"]),
+                        sfx_peak_ms,
+                    )
+                )
+                if candidate_start < min_candidate:
+                    continue
+                if candidate_start >= edited_duration:
+                    continue
+                candidate_source_in = base_source_in + candidate_adjust
+                (
+                    candidate_source_in,
+                    candidate_duration,
+                    candidate_end,
+                ) = _sfx_bounds(
+                    candidate_start,
+                    candidate_source_in,
+                    probe,
+                )
+                if _spans_collide(
+                    candidate_start,
+                    candidate_end,
+                    strict_gap=True,
+                ):
+                    continue
+                relocated = (
+                    candidate_event,
+                    candidate_start,
+                    candidate_source_in,
+                    candidate_adjust,
+                    candidate_duration,
+                    candidate_end,
+                )
+                break
+            if relocated is None:
+                warnings.append("audio_sfx_collision_deduped")
+                continue
+            (
+                event,
+                timeline_at,
+                source_in_total,
+                relocated_adjust,
+                duration_sec,
+                end_sec,
+            ) = relocated
+            alignment_meta = {
+                "visual_event_asset_id": str(event["asset_id"]),
+                "visual_event_stage": str(event["stage"]),
+                "visual_event_start_sec": round(
+                    float(event["start_sec"]), 6
+                ),
+                "visual_event_peak_frame_ms": int(
+                    event["peak_frame_ms"]
+                ),
+                "sfx_peak_frame_ms": sfx_peak_ms,
+                "aligned_start_sec": round(float(timeline_at), 6),
+                "alignment_source_in_adjust_sec": round(
+                    float(relocated_adjust), 6
+                ),
+                "collision_resolved": True,
+                "collision_shift_sec": round(
+                    float(timeline_at - original_timeline_at), 6
+                ),
+            }
+            if original_event_id:
+                alignment_meta[
+                    "collision_from_visual_event_asset_id"
+                ] = original_event_id
+        chosen_sfx_spans.append(
+            (
+                float(timeline_at),
+                float(end_sec),
+                bool(alignment_meta.get("visual_event_asset_id")),
+            )
+        )
+        emitted_sfx_placements.append(placement)
+        placed_sfx_count += 1
+        if placement.approved:
+            placed_approved_sfx_count += 1
         source_in_frames = _frames(source_in_total, profile)
         sfx_timing = AssetTimingMeta(
             duration_ms=int(round(duration_sec * 1000.0)),
@@ -1108,6 +1292,7 @@ def apply_audio_project(
                 placement.fade_out_sec,
                 profile,
             ),
+            "min_sfx_gap_sec": _min_sfx_gap_sec,
             **alignment_meta,
         }
         entries.append(
@@ -1209,7 +1394,7 @@ def apply_audio_project(
             copy_kdenlive_with_sidecar(kdenlive_path, stage_path)
     vault_asset_ids: list[int] = []
     vault_media_types: dict[int, str] = {}
-    for placement in [*parsed_music, *parsed_sfx]:
+    for placement in [*parsed_music, *emitted_sfx_placements]:
         vault_id = _vault_asset_id_for(placement)
         if vault_id > 0:
             vault_media_types.setdefault(
@@ -1241,8 +1426,8 @@ def apply_audio_project(
             ),
             title="vf-audio — Revisão de Áudio",
         )
-    approved_count = sum(1 for placement in parsed_music if placement.approved) + sum(
-        1 for placement in parsed_sfx if placement.approved
+    approved_count = sum(1 for placement in parsed_music if placement.approved) + (
+        placed_approved_sfx_count
     )
     try:
         record_stage_metric(
@@ -1251,7 +1436,7 @@ def apply_audio_project(
             time.perf_counter() - _apply_started,
             {
                 "music_count": len(parsed_music),
-                "sfx_count": len(parsed_sfx),
+                "sfx_count": placed_sfx_count,
             },
         )
     except Exception as exc:  # noqa: BLE001 - reported in warnings
@@ -1263,7 +1448,7 @@ def apply_audio_project(
         review_html_path=(str(review_path.resolve()) if review_path is not None else ""),
         job_state_path=str(job_path.resolve()),
         music_count=len(parsed_music),
-        sfx_count=len(parsed_sfx),
+        sfx_count=placed_sfx_count,
         approved_count=approved_count,
         dialogue_gain_db=dialogue_gain_db,
         measured_lufs=measured_lufs,

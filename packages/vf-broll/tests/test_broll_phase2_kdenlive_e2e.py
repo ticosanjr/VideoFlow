@@ -2714,6 +2714,89 @@ def test_prepare_video_clip_zeroes_rotation(tmp_path: Path) -> None:
     assert (prepared.width, prepared.height) == (WIDTH, HEIGHT)
 
 
+def test_prepared_video_cache_hit_and_disable(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vf_broll import pipeline as broll_pipeline
+
+    shared_cache = tmp_path / "shared_cache"
+    monkeypatch.setenv("VF_STUDIO_CACHE_DIR", str(shared_cache))
+    monkeypatch.delenv("VF_STUDIO_MEDIA_POOL_DIR", raising=False)
+    monkeypatch.delenv("VF_STUDIO_DISABLE_SHARED_CACHE", raising=False)
+    base = _make_video(tmp_path / "cache_base.mp4", seconds=6.0, color="blue")
+    job_path = _job_fixture(tmp_path, base, duration_sec=6.0)
+    clip = _make_video(tmp_path / "cache_clip.mp4", seconds=2.0, color="green")
+    placements = [
+        BrollPlacement(
+            asset_id="cached_clip",
+            local_path=str(clip),
+            kind="video",
+            start_sec=0.5,
+            end_sec=2.0,
+            motion="static",
+            fit_mode="cover",
+        )
+    ]
+    prepare_stages = {
+        "broll_prepare_video_clip",
+        "broll_prepare_blur_bg_video",
+        "broll_prepare_custom_fg_video",
+    }
+    prepare_calls: list[str] = []
+    original_run = broll_pipeline.run_ffmpeg_safe
+
+    def counting_run(argv, **kwargs):
+        stage = str(kwargs.get("stage") or "")
+        if stage in prepare_stages:
+            prepare_calls.append(stage)
+        return original_run(argv, **kwargs)
+
+    monkeypatch.setattr(broll_pipeline, "run_ffmpeg_safe", counting_run)
+    first = apply_broll_project(
+        output_dir=tmp_path / "cache_out_1",
+        job_state_path=job_path,
+        placements=placements,
+    )
+    assert first.kdenlive_path
+    assert prepare_calls == ["broll_prepare_video_clip"]
+    cache_dir = shared_cache / "prepared_broll"
+    cache_files = list(cache_dir.glob("*.mkv"))
+    assert len(cache_files) == 1
+
+    second = apply_broll_project(
+        output_dir=tmp_path / "cache_out_2",
+        job_state_path=job_path,
+        placements=placements,
+    )
+    assert second.kdenlive_path
+    assert prepare_calls == ["broll_prepare_video_clip"]
+    first_manifest = read_json_model(Path(first.manifest_path), StageManifest)
+    second_manifest = read_json_model(Path(second.manifest_path), StageManifest)
+    first_video = next(
+        asset for asset in first_manifest.assets if asset.kind == "video"
+    )
+    second_video = next(
+        asset for asset in second_manifest.assets if asset.kind == "video"
+    )
+    assert Path(first_video.path).is_file()
+    assert Path(second_video.path).is_file()
+    assert Path(first_video.path).stat().st_ino == Path(second_video.path).stat().st_ino
+
+    monkeypatch.setenv("VF_STUDIO_DISABLE_SHARED_CACHE", "1")
+    third = apply_broll_project(
+        output_dir=tmp_path / "cache_out_3",
+        job_state_path=job_path,
+        placements=placements,
+    )
+    assert third.kdenlive_path
+    assert prepare_calls == [
+        "broll_prepare_video_clip",
+        "broll_prepare_video_clip",
+    ]
+    assert set(cache_dir.glob("*.mkv")) == set(cache_files)
+
+
 def test_apply_anchor_word_inside_placement_window(
     tmp_path: Path,
 ) -> None:

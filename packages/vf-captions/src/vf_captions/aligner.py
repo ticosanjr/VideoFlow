@@ -8,8 +8,10 @@ import json
 import math
 import re
 import tempfile
+import threading
 import time
 import unicodedata
+import wave
 from collections.abc import Callable, Sequence
 from difflib import SequenceMatcher
 from pathlib import Path
@@ -17,7 +19,6 @@ from typing import Any, Literal
 from uuid import uuid4
 
 import numpy as np
-from vf_core.audio import read_wav_mono_float32
 from vf_core.contracts import (
     EditedSentence,
     EditedTranscript,
@@ -414,9 +415,25 @@ class _CtcWordAligner:
             padding=True,
         )
         inputs = _move_inputs_to_device(inputs, self.device)
-        with torch.no_grad():
+
+        def _forward() -> Any:
             logits = self.model(**inputs).logits[0]
             return torch.log_softmax(logits, dim=-1).cpu().numpy()
+
+        inference_factory = getattr(torch, "inference_mode", None)
+        if callable(inference_factory):
+            try:
+                context = inference_factory()
+            except (AttributeError, TypeError, NotImplementedError):
+                context = None
+            if context is not None and hasattr(context, "__enter__"):
+                try:
+                    with context:
+                        return _forward()
+                except (AttributeError, TypeError, NotImplementedError):
+                    pass
+        with torch.no_grad():
+            return _forward()
 
     def align_words(
         self,
@@ -465,12 +482,58 @@ class _CtcWordAligner:
         return [(start * duration, end * duration) for start, end in relative]
 
 
+_ALIGNER_MODEL_CACHE: dict[tuple[str, str], Any] = {}
+_ALIGNER_MODEL_CACHE_LOCK = threading.Lock()
+
+
+def clear_aligner_model_cache() -> None:
+    """Clear the process-wide CTC aligner model instance cache."""
+    with _ALIGNER_MODEL_CACHE_LOCK:
+        _ALIGNER_MODEL_CACHE.clear()
+
+
 def _load_default_aligner(
     model_id: str,
     *,
     device: str,
 ) -> _CtcWordAligner:
-    return _CtcWordAligner(model_id, device=device)
+    key = (str(model_id), str(device))
+    with _ALIGNER_MODEL_CACHE_LOCK:
+        cached = _ALIGNER_MODEL_CACHE.get(key)
+    if cached is not None:
+        return cached
+    aligner = _CtcWordAligner(model_id, device=device)
+    with _ALIGNER_MODEL_CACHE_LOCK:
+        existing = _ALIGNER_MODEL_CACHE.get(key)
+        if existing is not None:
+            return existing
+        _ALIGNER_MODEL_CACHE[key] = aligner
+    return aligner
+
+
+def _read_wav_pcm16_window(
+    wav_path: Path,
+    *,
+    start_sec: float,
+    duration_sec: float,
+) -> tuple[np.ndarray, int]:
+    with wave.open(str(wav_path), "rb") as reader:
+        sample_rate = int(reader.getframerate())
+        channels = int(reader.getnchannels())
+        sample_width = int(reader.getsampwidth())
+        total_frames = int(reader.getnframes())
+        if sample_rate <= 0 or channels <= 0 or sample_width != 2:
+            return np.zeros(0, dtype=np.float32), sample_rate
+        start_frame = max(0, int(round(max(0.0, start_sec) * sample_rate)))
+        if start_frame > total_frames:
+            start_frame = total_frames
+        want = max(0, int(round(max(0.0, duration_sec) * sample_rate)))
+        reader.setpos(start_frame)
+        raw = reader.readframes(min(want, total_frames - start_frame))
+    values = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
+    if channels > 1 and values.size:
+        values = values.reshape(-1, channels)[:, 0]
+    return values, sample_rate
 
 
 def _extract_window(
@@ -980,6 +1043,18 @@ def clamp_chunks_to_edited_audio(
     return result, clamped_chunks
 
 
+def _cache_entry_spans(entry: Any) -> list[tuple[float, float]] | None:
+    if not isinstance(entry, dict):
+        return None
+    raw_spans = entry.get("spans")
+    if not isinstance(raw_spans, list):
+        return None
+    try:
+        return [(float(pair[0]), float(pair[1])) for pair in raw_spans]
+    except (TypeError, ValueError, IndexError):
+        return None
+
+
 def align_transcript_ranges(
     transcript: EditedTranscript,
     source_video: Path,
@@ -1044,17 +1119,16 @@ def align_transcript_ranges(
                 0.0,
                 original.source_start_sec - ALIGNER_PAD_SEC,
             )
-            aligned_reused = _aligned_sentence(
+            sentences[reused_index] = _aligned_sentence(
                 original,
                 spans,
                 window_start=reused_window_start,
-                window_duration=(original.source_end_sec + ALIGNER_PAD_SEC - reused_window_start),
+                window_duration=(
+                    original.source_end_sec
+                    + ALIGNER_PAD_SEC
+                    - reused_window_start
+                ),
                 edited_duration_sec=transcript.edited_duration_sec,
-            )
-            sentences[reused_index] = _clamped_from_window(
-                aligned_reused,
-                reused_window_start,
-                original.source_end_sec + ALIGNER_PAD_SEC,
             )
         return transcript.model_copy(update={"sentences": sentences})
 
@@ -1069,9 +1143,55 @@ def align_transcript_ranges(
         }
     total_reused = len(reused_spans) + len(embedded_ctc)
     if pool and reused_spans and total_reused < len(intersecting):
-        # Cache only covers part of the requested sentences (trimmed
-        # clips): CTC/cache will complete the rest below.
         pool_reuse_reason = "cut_cache_only_covers_trimmed_clips"
+    if pool and intersecting and total_reused == len(intersecting):
+        return _apply_reused(), {
+            "applied": True,
+            "aligned_sentences": len(intersecting),
+            "reused_cut_alignments": total_reused,
+            "reuse_reason": "ok",
+            "reason": "reused_cut_alignments",
+            "device_used": "cut_cache",
+        }
+
+    resolved_cache_dir = (
+        Path(cache_dir) if cache_dir is not None else _default_cache_dir()
+    )
+    cache_path = resolved_cache_dir / CACHE_FILENAME
+    cache = _load_cache(cache_path)
+    cached_spans: dict[int, list[tuple[float, float]]] = {}
+    forward_indexes: list[int] = []
+    for index in intersecting:
+        if index in embedded_ctc or index in reused_spans:
+            continue
+        sentence = transcript.sentences[index]
+        key = _cache_key(MODEL_ID, sentence)
+        spans = _cache_entry_spans(cache.get(key))
+        if spans is not None:
+            cached_spans[index] = spans
+        else:
+            forward_indexes.append(index)
+
+    def _apply_non_forward() -> EditedTranscript:
+        updated = _apply_reused()
+        for cached_index, spans in cached_spans.items():
+            original = transcript.sentences[cached_index]
+            cached_window_start = max(
+                0.0,
+                original.source_start_sec - ALIGNER_PAD_SEC,
+            )
+            sentences[cached_index] = _aligned_sentence(
+                original,
+                spans,
+                window_start=cached_window_start,
+                window_duration=(
+                    original.source_end_sec
+                    + ALIGNER_PAD_SEC
+                    - cached_window_start
+                ),
+                edited_duration_sec=transcript.edited_duration_sec,
+            )
+        return updated.model_copy(update={"sentences": sentences})
 
     def _clamp_sentence(
         sentence: EditedSentence,
@@ -1095,49 +1215,37 @@ def align_transcript_ranges(
             }
         )
 
-    def _clamped_from_window(
-        sentence: EditedSentence,
-        window_start: float,
-        window_end: float,
-    ) -> EditedSentence:
-        try:
-            with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as handle:
-                wav_path = Path(handle.name)
-            try:
-                _extract_window(
-                    Path(source_video).expanduser(),
-                    window_start,
-                    window_end,
-                    wav_path,
-                )
-                audio, sample_rate = read_wav_mono_float32(wav_path)
-            finally:
-                wav_path.unlink(missing_ok=True)
-        except Exception:  # noqa: BLE001 - clamp is best-effort
-            return sentence
-        return _clamp_sentence(sentence, audio, sample_rate, window_start)
-
-    if pool and intersecting and total_reused == len(intersecting):
-        return _apply_reused(), {
-            "applied": True,
-            "aligned_sentences": len(intersecting),
-            "reused_cut_alignments": total_reused,
-            "reuse_reason": "ok",
-            "reason": "reused_cut_alignments",
-            "device_used": "cut_cache",
+    if not forward_indexes:
+        if cached_spans:
+            return _apply_non_forward(), {
+                "applied": True,
+                "aligned_sentences": len(intersecting),
+                "reused_cut_alignments": total_reused,
+                "reuse_reason": pool_reuse_reason,
+                "reason": "ok",
+                "device_used": "cache",
+            }
+        return transcript, {
+            "applied": False,
+            "aligned_sentences": 0,
+            "reused_cut_alignments": 0,
+            "reuse_reason": pool_reuse_reason,
+            "reason": "no_aligned_sentences",
         }
+
     source = Path(source_video).expanduser()
     if not source.is_file():
         if mode == "ctc":
             raise FileNotFoundError("video_not_found")
-        if reused_spans or embedded_ctc:
-            return _apply_reused(), {
+        if reused_spans or embedded_ctc or cached_spans:
+            aligned_non_forward = len(reused_spans) + len(embedded_ctc) + len(cached_spans)
+            return _apply_non_forward(), {
                 "applied": True,
-                "aligned_sentences": total_reused,
+                "aligned_sentences": aligned_non_forward,
                 "reused_cut_alignments": total_reused,
                 "reuse_reason": pool_reuse_reason,
                 "reason": "reused_cut_alignments",
-                "device_used": "cut_cache",
+                "device_used": "cut_cache" if total_reused else "cache",
             }
         return transcript, {
             "applied": False,
@@ -1147,14 +1255,15 @@ def align_transcript_ranges(
             "reason": "video_not_found",
         }
     if model_loader is None and not _dependencies_available():
-        if (reused_spans or embedded_ctc) and mode == "auto":
-            return _apply_reused(), {
+        if mode == "auto" and (reused_spans or embedded_ctc or cached_spans):
+            aligned_non_forward = len(reused_spans) + len(embedded_ctc) + len(cached_spans)
+            return _apply_non_forward(), {
                 "applied": True,
-                "aligned_sentences": total_reused,
+                "aligned_sentences": aligned_non_forward,
                 "reused_cut_alignments": total_reused,
                 "reuse_reason": pool_reuse_reason,
                 "reason": "reused_cut_alignments",
-                "device_used": "cut_cache",
+                "device_used": "cut_cache" if total_reused else "cache",
             }
         if mode == "ctc":
             raise RuntimeError("aligner_unavailable")
@@ -1165,6 +1274,7 @@ def align_transcript_ranges(
             "reuse_reason": pool_reuse_reason,
             "reason": "optional_dependency_missing",
         }
+
     aligner = (
         model_loader(MODEL_ID, device=device)
         if model_loader is not None
@@ -1174,11 +1284,6 @@ def align_transcript_ranges(
         raise RuntimeError("aligner_unavailable")
     device_used = str(getattr(aligner, "device_used", "cpu"))
 
-    resolved_cache_dir = Path(cache_dir) if cache_dir is not None else _default_cache_dir()
-    cache_path = resolved_cache_dir / CACHE_FILENAME
-    cache = _load_cache(cache_path)
-    cache_dirty = False
-
     progress_dir = Path(work_dir) if work_dir is not None else resolved_cache_dir
     task_progress = TaskProgress(progress_dir, "ctc_align", len(intersecting))
     align_deadline = time.monotonic() + (
@@ -1187,96 +1292,115 @@ def align_transcript_ranges(
     processed = 0
     aligned = 0
     reused_applied = 0
-    for index, sentence in enumerate(transcript.sentences):
-        if not sentence.words or not _sentence_intersects(sentence, windows):
-            continue
-        if time.monotonic() > align_deadline:
-            raise TimeoutError("ctc_align_timeout")
-        window_start = max(
-            0.0,
-            sentence.source_start_sec - ALIGNER_PAD_SEC,
-        )
+    cache_dirty = False
+    forward_windows: dict[int, tuple[float, float]] = {}
+    for index in forward_indexes:
+        sentence = transcript.sentences[index]
+        window_start = max(0.0, sentence.source_start_sec - ALIGNER_PAD_SEC)
         window_end = sentence.source_end_sec + ALIGNER_PAD_SEC
-        duration = window_end - window_start
-        if duration <= 0:
-            continue
-        if index in embedded_ctc:
-            aligned += 1
-            reused_applied += 1
-            processed += 1
-            task_progress.update(processed, "ctc_align")
-            continue
-        reused = reused_spans.get(index)
-        if reused is not None:
-            sentences[index] = _clamped_from_window(
-                _aligned_sentence(
+        if window_end - window_start > 0:
+            forward_windows[index] = (window_start, window_end)
+    shared_wav: Path | None = None
+    shared_span_start = 0.0
+    try:
+        if forward_windows:
+            span_start = min(window[0] for window in forward_windows.values())
+            span_end = max(window[1] for window in forward_windows.values())
+            if len(forward_windows) >= 2:
+                shared_span_start = span_start
+                extract_start = span_start
+                extract_end = span_end
+            else:
+                lone_index = next(iter(forward_windows))
+                extract_start, extract_end = forward_windows[lone_index]
+                shared_span_start = extract_start
+            with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as handle:
+                shared_wav = Path(handle.name)
+            _extract_window(source, extract_start, extract_end, shared_wav)
+        for index, sentence in enumerate(transcript.sentences):
+            if not sentence.words or not _sentence_intersects(sentence, windows):
+                continue
+            if time.monotonic() > align_deadline:
+                raise TimeoutError("ctc_align_timeout")
+            window_start = max(
+                0.0,
+                sentence.source_start_sec - ALIGNER_PAD_SEC,
+            )
+            window_end = sentence.source_end_sec + ALIGNER_PAD_SEC
+            duration = window_end - window_start
+            if duration <= 0:
+                continue
+            if index in embedded_ctc:
+                aligned += 1
+                reused_applied += 1
+                processed += 1
+                task_progress.update(processed, "ctc_align")
+                continue
+            reused = reused_spans.get(index)
+            if reused is not None:
+                sentences[index] = _aligned_sentence(
                     sentence,
                     reused,
                     window_start=window_start,
                     window_duration=duration,
                     edited_duration_sec=transcript.edited_duration_sec,
-                ),
-                window_start,
-                window_end,
-            )
-            aligned += 1
-            reused_applied += 1
-            processed += 1
-            task_progress.update(processed, "ctc_align")
-            continue
-        key = _cache_key(MODEL_ID, sentence)
-        cached = cache.get(key)
-        spans: list[tuple[float, float]] | None = None
-        if isinstance(cached, dict):
-            raw_spans = cached.get("spans")
-            if isinstance(raw_spans, list):
-                try:
-                    spans = [(float(pair[0]), float(pair[1])) for pair in raw_spans]
-                except (TypeError, ValueError, IndexError):
-                    spans = None
-        fresh_audio: tuple[Any, int] | None = None
-        if spans is None:
-            with tempfile.NamedTemporaryFile(
-                suffix=".wav",
-                delete=False,
-            ) as handle:
-                wav_path = Path(handle.name)
-            try:
-                _extract_window(source, window_start, window_end, wav_path)
-                audio, sample_rate = read_wav_mono_float32(wav_path)
-                fresh_audio = (audio, sample_rate)
-                spans = aligner.align_words(
-                    audio,
-                    sample_rate,
-                    [word.word for word in sentence.words],
                 )
-            finally:
-                wav_path.unlink(missing_ok=True)
+                aligned += 1
+                reused_applied += 1
+                processed += 1
+                task_progress.update(processed, "ctc_align")
+                continue
+            cached = cached_spans.get(index)
+            if cached is not None:
+                sentences[index] = _aligned_sentence(
+                    sentence,
+                    cached,
+                    window_start=window_start,
+                    window_duration=duration,
+                    edited_duration_sec=transcript.edited_duration_sec,
+                )
+                aligned += 1
+                processed += 1
+                task_progress.update(processed, "ctc_align")
+                continue
+            if shared_wav is None or index not in forward_windows:
+                continue
+            audio, sample_rate = _read_wav_pcm16_window(
+                shared_wav,
+                start_sec=max(0.0, window_start - shared_span_start),
+                duration_sec=duration,
+            )
+            spans = aligner.align_words(
+                audio,
+                sample_rate,
+                [word.word for word in sentence.words],
+            )
+            key = _cache_key(MODEL_ID, sentence)
             cache[key] = {
                 "spans": [[start, end] for start, end in spans],
                 "window_start": window_start,
                 "window_duration": duration,
             }
             cache_dirty = True
-        sentences[index] = _aligned_sentence(
-            sentence,
-            spans,
-            window_start=window_start,
-            window_duration=duration,
-            edited_duration_sec=transcript.edited_duration_sec,
-        )
-        if fresh_audio is not None:
+            sentences[index] = _aligned_sentence(
+                sentence,
+                spans,
+                window_start=window_start,
+                window_duration=duration,
+                edited_duration_sec=transcript.edited_duration_sec,
+            )
             sentences[index] = _clamp_sentence(
                 sentences[index],
-                fresh_audio[0],
-                fresh_audio[1],
+                audio,
+                sample_rate,
                 window_start,
             )
-        else:
-            sentences[index] = _clamped_from_window(sentences[index], window_start, window_end)
-        aligned += 1
-        processed += 1
-        task_progress.update(processed, "ctc_align")
+            aligned += 1
+            processed += 1
+            task_progress.update(processed, "ctc_align")
+    finally:
+        if shared_wav is not None:
+            shared_wav.unlink(missing_ok=True)
     if cache_dirty:
         _write_cache(cache_path, cache)
     if aligned == 0:

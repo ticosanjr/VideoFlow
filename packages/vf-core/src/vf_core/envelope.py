@@ -664,34 +664,147 @@ def _validated_keyframe(
         return None
 
 
+def _validated_keyframe_sequence(
+    keyframes: Sequence[object],
+) -> list[KdenliveTransformKeyframe]:
+    by_offset: dict[int, KdenliveTransformKeyframe] = {}
+    for raw in keyframes:
+        if not isinstance(raw, dict):
+            continue
+        try:
+            offset = int(raw.get("frame_offset", 0))
+        except (TypeError, ValueError):
+            continue
+        candidate = _validated_keyframe(
+            {**raw, "frame_offset": max(0, offset)}
+        )
+        if candidate is not None:
+            by_offset[int(candidate.frame_offset)] = candidate
+    return [by_offset[offset] for offset in sorted(by_offset)]
+
+
+def _sample_keyframe_sequence(
+    keyframes: Sequence[KdenliveTransformKeyframe],
+    offset: int,
+) -> KdenliveTransformKeyframe | None:
+    if not keyframes:
+        return None
+    target = int(offset)
+    prevailing: KdenliveTransformKeyframe | None = None
+    following: KdenliveTransformKeyframe | None = None
+    for keyframe in keyframes:
+        if int(keyframe.frame_offset) <= target:
+            prevailing = keyframe
+        else:
+            following = keyframe
+            break
+    if prevailing is None:
+        first = keyframes[0]
+        return first.model_copy(update={"frame_offset": target})
+    if following is None or int(following.frame_offset) <= int(
+        prevailing.frame_offset
+    ):
+        return prevailing.model_copy(update={"frame_offset": target})
+    span = float(int(following.frame_offset) - int(prevailing.frame_offset))
+    fraction = (float(target) - float(prevailing.frame_offset)) / span
+    fraction = min(1.0, max(0.0, fraction))
+    return prevailing.model_copy(
+        update={
+            "frame_offset": target,
+            "x": int(
+                round(
+                    float(prevailing.x)
+                    + (float(following.x) - float(prevailing.x)) * fraction
+                )
+            ),
+            "y": int(
+                round(
+                    float(prevailing.y)
+                    + (float(following.y) - float(prevailing.y)) * fraction
+                )
+            ),
+            "width": max(
+                1,
+                int(
+                    round(
+                        float(prevailing.width)
+                        + (
+                            float(following.width)
+                            - float(prevailing.width)
+                        )
+                        * fraction
+                    )
+                ),
+            ),
+            "height": max(
+                1,
+                int(
+                    round(
+                        float(prevailing.height)
+                        + (
+                            float(following.height)
+                            - float(prevailing.height)
+                        )
+                        * fraction
+                    )
+                ),
+            ),
+            "opacity": float(prevailing.opacity)
+            + (float(following.opacity) - float(prevailing.opacity))
+            * fraction,
+            "rotation": float(prevailing.rotation)
+            + (float(following.rotation) - float(prevailing.rotation))
+            * fraction,
+        }
+    )
+
+
+def _slice_transform_keyframes(
+    keyframes: Sequence[KdenliveTransformKeyframe],
+    slice_start: int,
+    slice_end: int,
+) -> list[KdenliveTransformKeyframe]:
+    """Exact boundary-interpolated keyframes for ``[slice_start, slice_end)``."""
+    if not keyframes or slice_end <= slice_start:
+        return []
+    ordered = sorted(
+        keyframes, key=lambda item: int(item.frame_offset)
+    )
+    last_offset = slice_end - 1
+    start = _sample_keyframe_sequence(ordered, slice_start)
+    end = _sample_keyframe_sequence(ordered, last_offset)
+    if start is None or end is None:
+        return []
+    by_offset: dict[int, KdenliveTransformKeyframe] = {
+        0: start.model_copy(update={"frame_offset": 0})
+    }
+    for keyframe in ordered:
+        original_offset = int(keyframe.frame_offset)
+        if slice_start < original_offset < last_offset:
+            by_offset[original_offset - slice_start] = keyframe.model_copy(
+                update={"frame_offset": original_offset - slice_start}
+            )
+    if last_offset > slice_start:
+        by_offset[last_offset - slice_start] = end.model_copy(
+            update={"frame_offset": last_offset - slice_start}
+        )
+    return [by_offset[offset] for offset in sorted(by_offset)]
+
+
 def _fx_segment_keyframes(
     fx_start_frame: int,
     keyframes: list[dict[str, Any]],
     seg_start: int,
     seg_end: int,
 ) -> list[KdenliveTransformKeyframe]:
-    prevailing: dict[str, Any] | None = None
-    inside: list[tuple[int, dict[str, Any]]] = []
-    for raw in keyframes:
-        try:
-            offset = int(raw.get("frame_offset", 0))
-        except (TypeError, ValueError):
-            continue
-        global_frame = fx_start_frame + offset
-        if global_frame <= seg_start:
-            prevailing = raw
-        elif global_frame < seg_end:
-            inside.append((global_frame, raw))
-    remapped: list[KdenliveTransformKeyframe] = []
-    if prevailing is not None:
-        candidate = _validated_keyframe({**prevailing, "frame_offset": 0})
-        if candidate is not None:
-            remapped.append(candidate)
-    for global_frame, raw in inside:
-        candidate = _validated_keyframe({**raw, "frame_offset": global_frame - seg_start})
-        if candidate is not None:
-            remapped.append(candidate)
-    return remapped
+    validated = _validated_keyframe_sequence(keyframes)
+    if not validated:
+        return []
+    return _slice_transform_keyframes(
+        validated,
+        seg_start - fx_start_frame,
+        seg_end - fx_start_frame,
+    )
 
 
 def _remap_original_keyframes(
@@ -870,6 +983,7 @@ def _apply_v1_camera_fx(
             }
             if clear_group_key:
                 update["av_group_key"] = ""
+            fx_applied = False
             if fx is not None and fx[3]:
                 fx_keyframes = _fx_segment_keyframes(fx[2], fx[3], seg_start, seg_end)
                 if fx_keyframes and clip.transform_keyframes:
@@ -886,8 +1000,26 @@ def _apply_v1_camera_fx(
                             )
                             for fx_keyframe in fx_keyframes
                         ]
-                update["transform_keyframes"] = fx_keyframes
-            elif clip.transform_keyframes:
+                segment_seconds = (seg_end - seg_start) / max(fps_value, 1e-9)
+                identity_keyframe = (
+                    len(fx_keyframes) == 1
+                    and fx_keyframes[0].x == 0
+                    and fx_keyframes[0].y == 0
+                    and fx_keyframes[0].width == profile.width
+                    and fx_keyframes[0].height == profile.height
+                    and abs(fx_keyframes[0].opacity - 1.0) < 1e-6
+                    and abs(fx_keyframes[0].rotation) < 1e-6
+                )
+                if (
+                    fx_keyframes
+                    and segment_seconds >= 0.5
+                    and not identity_keyframe
+                ):
+                    update["transform_keyframes"] = fx_keyframes
+                    fx_applied = True
+                elif not clip.transform_keyframes:
+                    update["transform_keyframes"] = []
+            if not fx_applied and clip.transform_keyframes:
                 update["transform_keyframes"] = _remap_original_keyframes(clip, seg_start, seg_end)
             new_clips.append(clip.model_copy(update=update))
     return v1_track.model_copy(update={"clips": new_clips})
@@ -929,13 +1061,26 @@ def _envelope_guides(
     """Native guides from manifests, capped prioritizing motion."""
     typed: list[tuple[int, int, str]] = []
     typed.append((0, 0, "00:00 Início"))
+    broll_guide_frames: list[int] = []
     for stage, entry in video_entries:
         if not entry.approved:
             continue
         pos = _frame_at(float(entry.start_sec), profile)
         if stage == "broll":
-            meta = entry.meta or {}
+            meta = entry.meta if isinstance(entry.meta, dict) else {}
+            if (
+                _is_pip_v3_entry(entry)
+                or bool(meta.get("narrator_pip"))
+                or bool(meta.get("pip"))
+                or str(meta.get("kind") or "") == "narrator_pip"
+            ):
+                continue
             provider = str(meta.get("provider") or entry.provider or "local")
+            if provider.casefold() in {"vf-core", "vf_core"}:
+                continue
+            if any(abs(pos - existing) <= 2 for existing in broll_guide_frames):
+                continue
+            broll_guide_frames.append(pos)
             query = str(
                 meta.get("query") or meta.get("search_query") or meta.get("anchor_word") or ""
             ).strip()
@@ -1005,31 +1150,18 @@ def _subtract_v2_windows(
             if isinstance(raw_keyframes, list)
             else []
         )
+        validated_keyframes = _validated_keyframe_sequence(keyframes)
         for seg_start, seg_end in segments:
             if seg_end <= seg_start:
                 continue
-            rebased: list[dict[str, Any]] = []
-            prevailing: dict[str, Any] | None = None
-            for raw in keyframes:
-                try:
-                    offset = int(raw.get("frame_offset", 0))
-                except (TypeError, ValueError):
-                    continue
-                global_frame = start_frame + offset
-                if global_frame <= seg_start:
-                    prevailing = {
-                        **raw,
-                        "frame_offset": 0,
-                    }
-                elif global_frame < seg_end:
-                    rebased.append(
-                        {
-                            **raw,
-                            "frame_offset": global_frame - seg_start,
-                        }
-                    )
-            if prevailing is not None:
-                rebased.insert(0, prevailing)
+            rebased = [
+                keyframe.model_dump(mode="json")
+                for keyframe in _slice_transform_keyframes(
+                    validated_keyframes,
+                    seg_start - start_frame,
+                    seg_end - start_frame,
+                )
+            ]
             result.append(
                 {
                     **item,

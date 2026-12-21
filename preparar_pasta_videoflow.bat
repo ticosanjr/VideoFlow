@@ -1,9 +1,9 @@
 @echo off
 setlocal enabledelayedexpansion
 chcp 65001 >nul
-cd /d "%~dp0"
 set "PYTHONUTF8=1"
-set "PYTHONIOENCODING=utf-8"
+set "PYTHONIOENCODING=utf-8:replace"
+cd /d "%~dp0"
 rem Wrapper 1-clique: delega para videoflow.bat prepare %*.
 rem Uso: preparar_pasta_videoflow.bat "<pasta>" [--profile all|youtube|shorts|vault|minimal] [--lite]
 rem Normalizacao de barra final ocorre em videoflow.bat (:strip_slash); nunca toca configs globais.

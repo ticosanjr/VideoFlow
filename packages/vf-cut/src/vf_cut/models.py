@@ -530,6 +530,10 @@ class CutPlan(BaseModel):
         default_factory=list
     )
     verify_cached: bool = False
+    profile_used: Aggressiveness | None = None
+    verify_passed: bool = False
+    export_blocked: bool = False
+    blocking_reasons: list[str] = Field(default_factory=list)
     aligner_error: str | None = None
     dropped_clip_ids: list[int] = Field(default_factory=list)
     confirmed_keep_clip_ids: list[int] = Field(default_factory=list)

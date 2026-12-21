@@ -2531,6 +2531,71 @@ def _apply_auto_actions(
     return plan, updated_graph
 
 
+def _plan_verify_passed(plan: CutPlan) -> bool:
+    summary = plan.verify_summary
+    if (
+        summary is None
+        or summary.plan_signature != verify.compute_plan_signature(plan)
+    ):
+        return False
+    if summary.dead_silences_count or summary.dead_silences:
+        return False
+    pending, _confirmed = verify.split_verify_repetitions(plan)
+    return not pending
+
+
+def _plan_blocking_reasons(
+    plan: CutPlan,
+    verify_passed: bool,
+) -> list[str]:
+    reasons: list[str] = []
+    if plan.aligner_error:
+        reasons.append("aligner_error")
+    if not plan.repetition_gate_passed or plan.residual_repetitions:
+        if plan.residual_repetitions:
+            reasons.append(
+                f"residual_repetitions={len(plan.residual_repetitions)}"
+            )
+        else:
+            reasons.append("repetition_gate_failed")
+    if plan.destructive_drop_warnings:
+        reasons.append("destructive_drop_unconfirmed")
+    summary = plan.verify_summary
+    if summary is not None:
+        dead_count = int(summary.dead_silences_count or 0)
+        if dead_count <= 0 and summary.dead_silences:
+            dead_count = len(summary.dead_silences)
+        if dead_count > 0:
+            reasons.append(f"dead_silences={dead_count}")
+        pending, _confirmed = verify.split_verify_repetitions(plan)
+        if pending:
+            reasons.append(f"heard_repetitions={len(pending)}")
+        if (
+            not verify_passed
+            and not any(
+                item.startswith(
+                    ("dead_silences=", "heard_repetitions=")
+                )
+                for item in reasons
+            )
+        ):
+            reasons.append("verify_not_passed")
+    return reasons
+
+
+def _plan_with_gate_fields(plan: CutPlan) -> CutPlan:
+    verify_passed = _plan_verify_passed(plan)
+    blocking_reasons = _plan_blocking_reasons(plan, verify_passed)
+    return plan.model_copy(
+        update={
+            "profile_used": plan.aggressiveness,
+            "verify_passed": verify_passed,
+            "export_blocked": bool(blocking_reasons),
+            "blocking_reasons": blocking_reasons,
+        }
+    )
+
+
 def build_cut_plan(
     work_dir: Path,
     *,
@@ -2572,8 +2637,11 @@ def build_cut_plan(
     auto_apply_safe_actions: bool = False,
     force_verify: bool = False,
     full_verify: bool = False,
+    align_scope: str = "all_kept",
 ) -> CutPlan:
     """Build and persist a Word-Atomic cut plan from the work directory."""
+    if align_scope not in {"all_kept", "risky", "none", "trimmed"}:
+        raise PlannerError(f"unknown align_scope: {align_scope!r}")
     work = Path(work_dir)
     media, graph, rms, _hf_rms = _load_work(work)
     spacing = resolve_spacing(
@@ -2663,7 +2731,7 @@ def build_cut_plan(
             current_graph: WordGraph,
             current_summary: verify.VerifySummary,
         ) -> tuple[CutPlan, WordGraph, verify.VerifySummary]:
-            for cycle in range(1, 3):
+            for cycle in range(1, 4):
                 safe = _safe_dead_silence_ranges(
                     current_summary.dead_silences,
                     active_words=current_graph.words,
@@ -2775,6 +2843,7 @@ def build_cut_plan(
                 updated_graph,
                 summary,
             )
+    plan = _plan_with_gate_fields(plan)
     CutPlan.model_validate(plan.model_dump())
     if not dry_run:
         reports.write_plan_reports(work, plan, updated_graph, rms)

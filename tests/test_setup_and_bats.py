@@ -183,6 +183,128 @@ def test_mcp_registry_v2_is_complete_and_paths_exist() -> None:
         assert (ROOT / str(recipe["source"])).is_file(), recipe["name"]
 
 
+def test_mcp_registry_parity_with_pyproject_and_local_registration(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _clean_home(tmp_path, monkeypatch)
+    registry = setup.load_registry(ROOT)
+    scripts_by_project: dict[Path, set[str]] = {}
+    all_mcp_scripts: set[str] = set()
+    for pyproject in sorted((ROOT / "packages").glob("*/pyproject.toml")):
+        payload = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+        scripts = payload.get("project", {}).get("scripts", {})
+        mcp_scripts = {
+            str(name) for name in scripts if str(name).endswith("-mcp")
+        }
+        if mcp_scripts:
+            scripts_by_project[pyproject.parent.resolve()] = mcp_scripts
+            all_mcp_scripts.update(mcp_scripts)
+    registry_projects: set[Path] = set()
+    registry_entries: set[str] = set()
+    registry_aliases: set[str] = set()
+    for mcp in registry["mcps"]:
+        project = (ROOT / str(mcp["project"])).resolve()
+        registry_projects.add(project)
+        entry = str(mcp["entry"])
+        registry_entries.add(entry)
+        assert entry in scripts_by_project.get(project, set()), mcp["name"]
+        aliases = mcp.get("aliases") or []
+        for alias in aliases:
+            assert str(alias) in scripts_by_project.get(project, set())
+            registry_aliases.add(str(alias))
+        assert (ROOT / str(mcp["guide"])).is_file()
+        command = setup._mcp_command(ROOT, mcp)
+        assert command[-1] == entry
+        assert "--project" in command
+    assert set(scripts_by_project) <= registry_projects
+    assert all_mcp_scripts <= registry_entries | registry_aliases
+
+    workspace = _fake_workspace(tmp_path)
+    target = tmp_path / "parity_project"
+    target.mkdir()
+    summary = setup.prepare_folder(
+        target,
+        root=workspace,
+        create=True,
+        sync=False,
+        profile="all",
+    )
+    assert summary["ok"] is True
+    payload = json.loads(
+        (target / "opencode.json").read_text(encoding="utf-8-sig")
+    )
+    assert set(payload["mcp"]) == {
+        str(mcp["name"]) for mcp in registry["mcps"]
+    }
+    for mcp in registry["mcps"]:
+        entry = payload["mcp"][str(mcp["name"])]
+        assert entry["command"][-1] == str(mcp["entry"])
+        assert (target / "MCP_GUIDES" / f"{mcp['name']}-AGENTS.md").is_file()
+
+
+def test_setup_prunes_broken_legacy_mcp_entries_and_keeps_other_mcps(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _clean_home(tmp_path, monkeypatch)
+    workspace = _fake_workspace(tmp_path)
+    target = tmp_path / "legacy_project"
+    target.mkdir()
+    legacy_command = [
+        "uv",
+        "run",
+        "--project",
+        str(workspace / "packages" / "vf-legacy"),
+        "vf-legacy-mcp",
+    ]
+    valid_user_command = [
+        "uv",
+        "run",
+        "--project",
+        str(workspace / "packages" / "vf-cut"),
+        "vf-cut-mcp",
+    ]
+    (target / "opencode.json").write_text(
+        json.dumps(
+            {
+                "$schema": "https://opencode.ai/config.json",
+                "mcp": {
+                    "other-mcp": {"command": ["other-mcp"]},
+                    "vf-legacy": {"command": legacy_command},
+                    "old-legado": {
+                        "command": ["python", "Legado/VF_Studio/old_mcp.py"]
+                    },
+                    "user-custom-cut": {"command": valid_user_command},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    summary = setup.register_mcps(
+        target,
+        root=workspace,
+        create=True,
+        profile="minimal",
+    )
+    assert summary["ok"] is True
+    assert (target / "opencode.json.bak").is_file()
+    payload = json.loads(
+        (target / "opencode.json").read_text(encoding="utf-8-sig")
+    )
+    assert "other-mcp" in payload["mcp"]
+    assert "user-custom-cut" in payload["mcp"]
+    assert "vf-legacy" not in payload["mcp"]
+    assert "old-legado" not in payload["mcp"]
+    assert set(payload["mcp"]) == {
+        "other-mcp",
+        "user-custom-cut",
+        "vf-cut",
+        "vf-captions",
+    }
+    assert "vf-orchestrator" not in payload["mcp"]
+
+
 def test_sync_and_health_commands_cover_all_packages_and_lite() -> None:
     commands: list[list[str]] = []
     runner = _make_runner(commands)
@@ -613,6 +735,10 @@ def test_bats_have_cli_contract_and_crlf() -> None:
         raw = path.read_bytes()
         assert b"\r\n" in raw
         assert b"\n" not in raw.replace(b"\r\n", b"")
+        bat_text = path.read_text(encoding="utf-8").lower()
+        assert "chcp 65001 >nul" in bat_text
+        assert 'set "pythonutf8=1"' in bat_text
+        assert 'set "pythonioencoding=utf-8:replace"' in bat_text
 
     launcher = launcher_path.read_text(encoding="utf-8")
     lowered = launcher.lower()
@@ -621,7 +747,7 @@ def test_bats_have_cli_contract_and_crlf() -> None:
         'cd /d "%~dp0"',
         "chcp 65001",
         'set "pythonutf8=1"',
-        'set "pythonioencoding=utf-8"',
+        'set "pythonioencoding=utf-8:replace"',
         "where uv",
         "astral.sh/uv/install.ps1",
         "where ffmpeg",
@@ -649,6 +775,9 @@ def test_bats_have_cli_contract_and_crlf() -> None:
         "doctor",
         "apis",
         "repomix",
+        "clean",
+        "clean_workspace.py",
+        "mode_clean",
         "packages\\vf-vault",
         "vf-vault serve",
         "http://127.0.0.1:64011",
@@ -694,8 +823,9 @@ def test_bats_have_cli_contract_and_crlf() -> None:
 
     installer = installer_path.read_text(encoding="utf-8").lower()
     assert 'call "%~dp0videoflow.bat" install %*' in installer
-    assert "chcp 65001" in installer
+    assert "chcp 65001 >nul" in installer
     assert 'set "pythonutf8=1"' in installer
+    assert 'set "pythonioencoding=utf-8:replace"' in installer
     assert "pause" in installer
 
     preparer = preparer_path.read_text(encoding="utf-8").lower()
@@ -703,6 +833,9 @@ def test_bats_have_cli_contract_and_crlf() -> None:
     assert "%*" in preparer
     assert "%~1" in preparer
     assert "set /p" in preparer
+    assert "chcp 65001 >nul" in preparer
+    assert 'set "pythonutf8=1"' in preparer
+    assert 'set "pythonioencoding=utf-8:replace"' in preparer
     assert "pause" in preparer
 
 

@@ -27,8 +27,10 @@ from vf_core.recipe_spec import RecipeSpec
 from .context_builder import (
     PlannerBrief,
     PlannerError,
+    PlannerWindow,
     build_planner_brief,
     fetch_vault_enum,
+    load_job_state,
     load_recipe,
     load_transcript,
     load_vault_enum,
@@ -39,6 +41,9 @@ _MAX_DEPTH = 8
 _MAX_REPAIR_RETRIES = 2
 _EPS = 1e-9
 _AUDIO_ID_RE = re.compile(r"^\s*(\d+)")
+_LONG_VIDEO_THRESHOLD_SEC = 480.0
+_PLANNING_WINDOW_SEC = 300.0
+_MAX_WINDOW_TEXT_CHARS = 4000
 
 
 def _object_schema(
@@ -636,6 +641,7 @@ def _write_debug(
     attempts: Sequence[Mapping[str, Any]],
     violations: Sequence[EditPlanViolation] | None = None,
     brief: PlannerBrief | None = None,
+    extra: Mapping[str, Any] | None = None,
 ) -> Path:
     payload: dict[str, Any] = {
         "schema_version": 1,
@@ -649,7 +655,529 @@ def _write_debug(
     }
     if brief is not None:
         payload["brief"] = brief.compact_dict()
+    if extra:
+        for key, value in extra.items():
+            payload.setdefault(str(key), value)
     return write_json_atomic(path, payload)
+
+
+def _run_repair_loop(
+    *,
+    target: Any,
+    brief: PlannerBrief,
+    recipe: RecipeSpec,
+    vault: VaultEnumCatalog,
+    validation_duration: float,
+    schema: Mapping[str, Any],
+    retry_budget: int,
+    debug_path: Path,
+    extra_debug: Mapping[str, Any] | None = None,
+) -> EditPlan:
+    messages: list[dict[str, str]] = build_messages(brief)
+    attempts: list[dict[str, Any]] = []
+    total_attempts = retry_budget + 1
+    for attempt_number in range(1, total_attempts + 1):
+        try:
+            raw_response = _call_llm(target, messages, schema)
+        except PlannerError:
+            raise
+        except LlmClientError as exc:
+            if exc.code == "llm_not_configured":
+                raise PlannerError(exc.code, exc.message) from exc
+            attempts.append(
+                {
+                    "attempt": attempt_number,
+                    "error_code": exc.code,
+                    "error": exc.message,
+                }
+            )
+            _write_debug(
+                path=debug_path,
+                error_code=exc.code,
+                message=exc.message,
+                attempts=attempts,
+                brief=brief,
+                extra=extra_debug,
+            )
+            raise PlannerError(exc.code, exc.message) from exc
+        try:
+            payload = extract_json_object(raw_response)
+        except LlmClientError as exc:
+            attempts.append(
+                {
+                    "attempt": attempt_number,
+                    "raw_response": raw_response,
+                    "error_code": exc.code,
+                    "error": exc.message,
+                }
+            )
+            _write_debug(
+                path=debug_path,
+                error_code=exc.code,
+                message=exc.message,
+                attempts=attempts,
+                brief=brief,
+                extra=extra_debug,
+            )
+            raise PlannerError(exc.code, exc.message) from exc
+        plan: EditPlan | None = None
+        violations: list[EditPlanViolation] = []
+        try:
+            plan = EditPlan.model_validate(payload)
+        except ValidationError as exc:
+            violations = _schema_violations(exc)
+        else:
+            violations = _strict_plan_violations(
+                plan,
+                vault,
+                recipe,
+                validation_duration,
+            )
+        if not violations and plan is not None:
+            return plan
+        attempts.append(
+            {
+                "attempt": attempt_number,
+                "raw_response": raw_response,
+                "violations": [
+                    violation.model_dump(mode="json")
+                    for violation in violations
+                ],
+            }
+        )
+        if attempt_number < total_attempts:
+            messages = [
+                *messages,
+                {"role": "assistant", "content": raw_response},
+                {
+                    "role": "user",
+                    "content": build_repair_message(
+                        raw_response,
+                        violations,
+                    ),
+                },
+            ]
+            continue
+        message = (
+            "EditPlan continuou inválido após retries determinísticos "
+            f"(max_retries={retry_budget})"
+        )
+        _write_debug(
+            path=debug_path,
+            error_code="plan_enum_violation",
+            message=message,
+            attempts=attempts,
+            violations=violations,
+            brief=brief,
+            extra=extra_debug,
+        )
+        details: dict[str, Any] = {"attempts": len(attempts)}
+        if extra_debug and "planning_window" in extra_debug:
+            details["planning_window"] = extra_debug["planning_window"]
+        raise PlannerError(
+            "plan_enum_violation",
+            message,
+            violations=violations,
+            details=details,
+        )
+    raise PlannerError(
+        "plan_enum_violation",
+        "nenhuma tentativa executada",
+    )
+
+
+def _planning_window_ranges(duration: float) -> list[tuple[float, float]]:
+    if duration <= 0.0:
+        return [(0.0, 0.0)]
+    ranges: list[tuple[float, float]] = []
+    cursor = 0.0
+    while cursor < duration - _EPS:
+        end = min(duration, cursor + _PLANNING_WINDOW_SEC)
+        ranges.append((round(cursor, 6), round(end, 6)))
+        cursor = end
+    return ranges or [(0.0, round(duration, 6))]
+
+
+def _slice_brief_for_window(
+    base_brief: PlannerBrief,
+    *,
+    start: float,
+    end: float,
+    recent_assets: Sequence[Mapping[str, Any]],
+) -> PlannerBrief:
+    matching = [
+        window
+        for window in base_brief.windows
+        if window.end_sec > start + _EPS and window.start_sec < end - _EPS
+    ]
+    text = "\n".join(window.text for window in matching if window.text)
+    if len(text) > _MAX_WINDOW_TEXT_CHARS:
+        text = f"{text[: _MAX_WINDOW_TEXT_CHARS - 1].rstrip()}…"
+    candidates: list[dict[str, Any]] = []
+    seen: set[int] = set()
+    for window in matching:
+        for candidate in window.candidates:
+            if candidate.asset_id in seen:
+                continue
+            seen.add(candidate.asset_id)
+            candidates.append(candidate.model_dump(mode="json"))
+            if len(candidates) >= 3:
+                break
+        if len(candidates) >= 3:
+            break
+    screen_windows: list[list[float]] = []
+    for raw_window in base_brief.screen_recording_windows:
+        if len(raw_window) < 2:
+            continue
+        win_start = max(float(start), float(raw_window[0]))
+        win_end = min(float(end), float(raw_window[1]))
+        if win_end > win_start + _EPS:
+            screen_windows.append([round(win_start, 6), round(win_end, 6)])
+    window = PlannerWindow.model_validate(
+        {
+            "window_id": "w01",
+            "start_sec": round(start, 6),
+            "end_sec": round(end, 6),
+            "text": text,
+            "candidates": candidates,
+            "screen_recording_windows": screen_windows,
+            "forbidden_broll_windows": screen_windows,
+        }
+    )
+    return base_brief.model_copy(
+        update={
+            "windows": [window],
+            "screen_recording_windows": screen_windows,
+            "recent_assets": [
+                {str(key): value for key, value in item.items()}
+                for item in recent_assets
+            ],
+        }
+    )
+
+
+def _plan_recent_assets(plan: EditPlan) -> list[dict[str, Any]]:
+    entries: list[dict[str, Any]] = []
+    for broll in plan.brolls:
+        if broll.vault_asset_id is not None and int(broll.vault_asset_id) > 0:
+            entries.append(
+                {"asset_id": int(broll.vault_asset_id), "kind": "broll"}
+            )
+    for sfx in plan.sfx:
+        if sfx.vault_asset_id is not None and int(sfx.vault_asset_id) > 0:
+            entries.append({"asset_id": int(sfx.vault_asset_id), "kind": "sfx"})
+    for music in plan.music:
+        if music.vault_asset_id is not None and int(music.vault_asset_id) > 0:
+            entries.append(
+                {"asset_id": int(music.vault_asset_id), "kind": "music"}
+            )
+    return entries
+
+
+def _merge_recent_assets(
+    previous: Sequence[Mapping[str, Any]],
+    plan: EditPlan,
+) -> list[dict[str, Any]]:
+    combined = [
+        {str(key): value for key, value in item.items()}
+        for item in previous
+    ] + _plan_recent_assets(plan)
+    unique_reversed: list[dict[str, Any]] = []
+    seen: set[tuple[Any, Any]] = set()
+    for item in reversed(combined):
+        key = (item.get("kind"), item.get("asset_id"))
+        if key in seen:
+            continue
+        seen.add(key)
+        unique_reversed.append(item)
+        if len(unique_reversed) >= 3:
+            break
+    return list(reversed(unique_reversed))
+
+
+def _sort_and_resolve_overlaps(
+    items: Sequence[Any],
+    *,
+    bounds: tuple[float, float] | None = None,
+) -> list[Any]:
+    ordered = sorted(
+        items,
+        key=lambda item: (
+            float(item.start_sec),
+            float(item.end_sec),
+            str(item.slot_id),
+        ),
+    )
+    result: list[Any] = []
+    for item in ordered:
+        if (
+            result
+            and float(item.start_sec) < float(result[-1].end_sec) - _EPS
+        ):
+            new_start = round(float(result[-1].end_sec), 6)
+            new_duration = float(item.end_sec) - new_start
+            if new_duration <= _EPS:
+                continue
+            if bounds is not None and (
+                new_duration < float(bounds[0]) - _EPS
+                or new_duration > float(bounds[1]) + _EPS
+            ):
+                continue
+            item = item.model_copy(update={"start_sec": new_start})
+        result.append(item)
+    return result
+
+
+def _sanitize_merged_sfx(
+    items: Sequence[Any],
+    *,
+    recipe: RecipeSpec,
+    vault: VaultEnumCatalog,
+) -> list[Any]:
+    ordered = sorted(
+        items,
+        key=lambda item: (float(item.at_sec), str(item.slot_id)),
+    )
+    min_gap = float(recipe.sfx_min_gap_sec)
+    cooldown_window = int(recipe.sfx_cooldown_uses)
+    pool_ids = _catalog_asset_ids(vault, ("sfx",))
+    enforce_cooldown = cooldown_window > 0 and len(pool_ids) > cooldown_window
+    result: list[Any] = []
+    last_at: float | None = None
+    recent_ids: list[int] = []
+    for item in ordered:
+        at_sec = float(item.at_sec)
+        if last_at is not None and at_sec - last_at < min_gap - _EPS:
+            continue
+        updated = item
+        if item.vault_asset_id is not None:
+            asset_id = int(item.vault_asset_id)
+            if enforce_cooldown and asset_id in recent_ids[-cooldown_window:]:
+                updated = item.model_copy(update={"vault_asset_id": None})
+        result.append(updated)
+        last_at = at_sec
+        if updated.vault_asset_id is not None:
+            recent_ids.append(int(updated.vault_asset_id))
+    return result
+
+
+def _merge_window_plans(
+    plans: Sequence[EditPlan],
+    *,
+    duration: float,
+    recipe: RecipeSpec,
+    vault: VaultEnumCatalog,
+) -> EditPlan:
+    if not plans:
+        raise PlannerError(
+            "plan_enum_violation",
+            "nenhuma janela de planejamento produziu EditPlan",
+        )
+    brolls: list[Any] = []
+    mographs: list[Any] = []
+    camera_fx: list[Any] = []
+    sfx: list[Any] = []
+    music_items: list[Any] = []
+    counter = 0
+
+    def _next_slot() -> str:
+        nonlocal counter
+        counter += 1
+        return f"slot_{counter:03d}"
+
+    for plan in plans:
+        local_map: dict[str, str] = {}
+        for item in plan.brolls:
+            old_id = item.slot_id
+            new_id = _next_slot()
+            local_map.setdefault(old_id, new_id)
+            brolls.append(item.model_copy(update={"slot_id": new_id}))
+        for item in plan.mographs:
+            old_id = item.slot_id
+            new_id = _next_slot()
+            local_map.setdefault(old_id, new_id)
+            mographs.append(item.model_copy(update={"slot_id": new_id}))
+        for item in plan.camera_fx:
+            camera_fx.append(item.model_copy(update={"slot_id": _next_slot()}))
+        for item in plan.sfx:
+            new_linked = local_map.get(item.linked_slot_id, item.linked_slot_id)
+            sfx.append(
+                item.model_copy(
+                    update={
+                        "slot_id": _next_slot(),
+                        "linked_slot_id": new_linked,
+                    }
+                )
+            )
+        music_items.extend(plan.music)
+    merged_music: list[Any] = []
+    if music_items:
+        first = music_items[0]
+        music_start = min(float(item.start_sec) for item in music_items)
+        music_end = max(float(item.end_sec) for item in music_items)
+        music_start = max(0.0, min(music_start, float(duration)))
+        music_end = max(0.0, min(music_end, float(duration)))
+        if music_end <= music_start + _EPS:
+            music_start = 0.0
+            music_end = max(float(duration), music_start + 0.001)
+        merged_music = [
+            first.model_copy(
+                update={
+                    "slot_id": _next_slot(),
+                    "start_sec": round(music_start, 6),
+                    "end_sec": round(music_end, 6),
+                }
+            )
+        ]
+    merged = plans[0].model_copy(
+        update={
+            "recipe_slug": recipe.slug,
+            "aspect_preset": recipe.aspect_preset,
+            "edited_duration_sec": round(float(duration), 6),
+            "brolls": _sort_and_resolve_overlaps(
+                brolls,
+                bounds=tuple(float(value) for value in recipe.broll_duration_sec),
+            ),
+            "mographs": _sort_and_resolve_overlaps(
+                mographs,
+                bounds=tuple(
+                    float(value) for value in recipe.mograph_duration_sec
+                ),
+            ),
+            "camera_fx": _sort_and_resolve_overlaps(camera_fx),
+            "sfx": _sanitize_merged_sfx(sfx, recipe=recipe, vault=vault),
+            "music": merged_music,
+        }
+    )
+    violations = _strict_plan_violations(
+        merged,
+        vault,
+        recipe,
+        float(duration),
+    )
+    if violations:
+        raise PlannerError(
+            "plan_enum_violation",
+            f"EditPlan mesclado inválido: {len(violations)} violação(ões)",
+            violations=violations,
+        )
+    return merged
+
+
+def _generate_windowed_edit_plan(
+    *,
+    transcript: EditedTranscript | Mapping[str, Any] | str | Path | None,
+    recipe: RecipeSpec,
+    brief: PlannerBrief | None,
+    vault_enum: VaultEnumCatalog | Mapping[str, Any] | None,
+    job_state: JobState | Mapping[str, Any] | str | Path | None,
+    duration: float,
+    vault_data_dir: str,
+    worker_runner: Callable[..., dict[str, Any]] | None,
+    workspace_root: Path | str | None,
+    target: Any,
+    retry_budget: int,
+    max_candidates_per_window: int,
+    debug_path: Path,
+    output_dir: Path | str | None,
+    output_path: Path | str | None,
+    edit_plan_path: Path | str | None,
+) -> EditPlan:
+    resolved_vault = (
+        load_vault_enum(vault_enum)
+        if vault_enum is not None
+        else brief.vault_enum
+        if brief is not None
+        else fetch_vault_enum(
+            vault_data_dir=vault_data_dir,
+            worker_runner=worker_runner,
+            workspace_root=workspace_root,
+        )
+    )
+    schema = edit_plan_schema()
+    window_plans: list[EditPlan] = []
+    recent_assets: list[dict[str, Any]] = []
+    for start, end in _planning_window_ranges(float(duration)):
+        if brief is not None:
+            window_brief = _slice_brief_for_window(
+                brief,
+                start=start,
+                end=end,
+                recent_assets=recent_assets,
+            )
+        else:
+            window_brief = build_planner_brief(
+                transcript,
+                recipe,
+                job_state=job_state,
+                edited_duration_sec=float(duration),
+                vault_enum=resolved_vault,
+                vault_data_dir=vault_data_dir,
+                worker_runner=worker_runner,
+                workspace_root=workspace_root,
+                max_candidates_per_window=max_candidates_per_window,
+                win_start=start,
+                win_end=end,
+                recent_assets=recent_assets,
+            )
+        plan = _run_repair_loop(
+            target=target,
+            brief=window_brief,
+            recipe=recipe,
+            vault=resolved_vault,
+            validation_duration=float(duration),
+            schema=schema,
+            retry_budget=retry_budget,
+            debug_path=debug_path,
+            extra_debug={"planning_window": [start, end]},
+        )
+        window_plans.append(plan)
+        recent_assets = _merge_recent_assets(recent_assets, plan)
+    merged = _merge_window_plans(
+        window_plans,
+        duration=float(duration),
+        recipe=recipe,
+        vault=resolved_vault,
+    )
+    plan_path = _output_path(
+        output_dir=output_dir,
+        output_path=output_path,
+        edit_plan_path=edit_plan_path,
+    )
+    if plan_path is not None:
+        write_json_atomic(plan_path, merged)
+    return merged
+
+
+def _resolve_planning_duration(
+    *,
+    transcript: EditedTranscript | Mapping[str, Any] | str | Path | None,
+    brief: PlannerBrief | None,
+    job_state: JobState | Mapping[str, Any] | str | Path | None,
+    edited_duration_sec: float | None,
+) -> float | None:
+    if edited_duration_sec is not None:
+        return float(edited_duration_sec)
+    if brief is not None:
+        return float(brief.edited_duration_sec)
+    if transcript is not None:
+        try:
+            return float(load_transcript(transcript).edited_duration_sec)
+        except PlannerError:
+            return None
+    if job_state is not None:
+        try:
+            job = load_job_state(job_state)
+        except PlannerError:
+            return None
+        if job.edited_transcript_path:
+            try:
+                return float(
+                    load_transcript(job.edited_transcript_path).edited_duration_sec
+                )
+            except PlannerError:
+                return None
+    return None
 
 
 def generate_edit_plan(
@@ -695,27 +1223,33 @@ def generate_edit_plan(
             llm_fn=llm_fn,
             llm_caller=llm_caller,
         )
-    if brief is None:
-        if recipe is None:
-            raise PlannerError("missing_recipe", "RecipeSpec é obrigatório")
-        brief = build_planner_brief(
-            transcript,
-            recipe,
-            job_state=job_state,
-            edited_duration_sec=edited_duration_sec,
-            vault_enum=vault_enum,
-            vault_data_dir=vault_data_dir,
-            worker_runner=worker_runner,
-            workspace_root=workspace_root,
-            max_candidates_per_window=max_candidates_per_window,
-        )
-    resolved_recipe = recipe if recipe is not None else brief.recipe
+    if brief is None and recipe is None:
+        raise PlannerError("missing_recipe", "RecipeSpec é obrigatório")
+    resolved_recipe = recipe if recipe is not None else brief.recipe  # type: ignore[union-attr]
     resolved_recipe_model = (
         resolved_recipe
         if isinstance(resolved_recipe, RecipeSpec)
         else load_recipe(resolved_recipe)
     )
+    debug_path = _debug_path(
+        output_dir=output_dir,
+        output_path=output_path,
+        edit_plan_path=edit_plan_path,
+    )
+    retry_budget = max(0, min(_MAX_REPAIR_RETRIES, int(max_retries)))
     if mode == "brief_only":
+        if brief is None:
+            brief = build_planner_brief(
+                transcript,
+                resolved_recipe_model,
+                job_state=job_state,
+                edited_duration_sec=edited_duration_sec,
+                vault_enum=vault_enum,
+                vault_data_dir=vault_data_dir,
+                worker_runner=worker_runner,
+                workspace_root=workspace_root,
+                max_candidates_per_window=max_candidates_per_window,
+            )
         if output_dir is not None:
             write_json_atomic(
                 Path(output_dir).expanduser() / "planner_brief.json",
@@ -724,6 +1258,46 @@ def generate_edit_plan(
         if output_path is not None:
             write_json_atomic(Path(output_path).expanduser(), brief)
         return brief
+    planning_duration = _resolve_planning_duration(
+        transcript=transcript,
+        brief=brief,
+        job_state=job_state,
+        edited_duration_sec=edited_duration_sec,
+    )
+    if (
+        planning_duration is not None
+        and planning_duration > _LONG_VIDEO_THRESHOLD_SEC
+    ):
+        return _generate_windowed_edit_plan(
+            transcript=transcript,
+            recipe=resolved_recipe_model,
+            brief=brief,
+            vault_enum=vault_enum,
+            job_state=job_state,
+            duration=planning_duration,
+            vault_data_dir=vault_data_dir,
+            worker_runner=worker_runner,
+            workspace_root=workspace_root,
+            target=target,
+            retry_budget=retry_budget,
+            max_candidates_per_window=max_candidates_per_window,
+            debug_path=debug_path,
+            output_dir=output_dir,
+            output_path=output_path,
+            edit_plan_path=edit_plan_path,
+        )
+    if brief is None:
+        brief = build_planner_brief(
+            transcript,
+            resolved_recipe_model,
+            job_state=job_state,
+            edited_duration_sec=edited_duration_sec,
+            vault_enum=vault_enum,
+            vault_data_dir=vault_data_dir,
+            worker_runner=worker_runner,
+            workspace_root=workspace_root,
+            max_candidates_per_window=max_candidates_per_window,
+        )
     resolved_vault = (
         load_vault_enum(vault_enum)
         if vault_enum is not None
@@ -735,125 +1309,24 @@ def generate_edit_plan(
         else brief.edited_duration_sec
     )
     schema = edit_plan_schema()
-    messages: list[dict[str, str]] = build_messages(brief)
-    attempts: list[dict[str, Any]] = []
-    debug_path = _debug_path(
+    plan = _run_repair_loop(
+        target=target,
+        brief=brief,
+        recipe=resolved_recipe_model,
+        vault=resolved_vault,
+        validation_duration=duration,
+        schema=schema,
+        retry_budget=retry_budget,
+        debug_path=debug_path,
+    )
+    plan_path = _output_path(
         output_dir=output_dir,
         output_path=output_path,
         edit_plan_path=edit_plan_path,
     )
-    retry_budget = max(0, min(_MAX_REPAIR_RETRIES, int(max_retries)))
-    total_attempts = retry_budget + 1
-    for attempt_number in range(1, total_attempts + 1):
-        try:
-            raw_response = _call_llm(target, messages, schema)
-        except PlannerError:
-            raise
-        except LlmClientError as exc:
-            if exc.code == "llm_not_configured":
-                raise PlannerError(exc.code, exc.message) from exc
-            attempts.append(
-                {
-                    "attempt": attempt_number,
-                    "error_code": exc.code,
-                    "error": exc.message,
-                }
-            )
-            _write_debug(
-                path=debug_path,
-                error_code=exc.code,
-                message=exc.message,
-                attempts=attempts,
-                brief=brief,
-            )
-            raise PlannerError(exc.code, exc.message) from exc
-        try:
-            payload = extract_json_object(raw_response)
-        except LlmClientError as exc:
-            attempts.append(
-                {
-                    "attempt": attempt_number,
-                    "raw_response": raw_response,
-                    "error_code": exc.code,
-                    "error": exc.message,
-                }
-            )
-            _write_debug(
-                path=debug_path,
-                error_code=exc.code,
-                message=exc.message,
-                attempts=attempts,
-                brief=brief,
-            )
-            raise PlannerError(exc.code, exc.message) from exc
-
-        plan: EditPlan | None = None
-        violations: list[EditPlanViolation] = []
-        try:
-            plan = EditPlan.model_validate(payload)
-        except ValidationError as exc:
-            violations = _schema_violations(exc)
-        else:
-            violations = _strict_plan_violations(
-                plan,
-                resolved_vault,
-                resolved_recipe_model,
-                duration,
-            )
-        if not violations and plan is not None:
-            plan_path = _output_path(
-                output_dir=output_dir,
-                output_path=output_path,
-                edit_plan_path=edit_plan_path,
-            )
-            if plan_path is not None:
-                write_json_atomic(plan_path, plan)
-            return plan
-        attempts.append(
-            {
-                "attempt": attempt_number,
-                "raw_response": raw_response,
-                "violations": [
-                    violation.model_dump(mode="json")
-                    for violation in violations
-                ],
-            }
-        )
-        if attempt_number < total_attempts:
-            messages = [
-                *messages,
-                {"role": "assistant", "content": raw_response},
-                {
-                    "role": "user",
-                    "content": build_repair_message(
-                        raw_response,
-                        violations,
-                    ),
-                },
-            ]
-            continue
-        message = (
-            "EditPlan continuou inválido após retries determinísticos "
-            f"(max_retries={retry_budget})"
-        )
-        _write_debug(
-            path=debug_path,
-            error_code="plan_enum_violation",
-            message=message,
-            attempts=attempts,
-            violations=violations,
-            brief=brief,
-        )
-        raise PlannerError(
-            "plan_enum_violation",
-            message,
-            violations=violations,
-            details={"attempts": len(attempts)},
-        )
-    raise PlannerError(
-        "plan_enum_violation",
-        "nenhuma tentativa executada",
-    )
+    if plan_path is not None:
+        write_json_atomic(plan_path, plan)
+    return plan
 
 
 def _normalize_plan_input(

@@ -2516,6 +2516,144 @@ def _cmd_query_json(args: argparse.Namespace) -> int:
     return 0
 
 
+def _batch_item_error(
+    index: int,
+    error_code: str,
+    message: str,
+) -> dict[str, object]:
+    return {
+        "index": index,
+        "ok": False,
+        "error_code": error_code,
+        "error": message,
+        "results": [],
+        "items": [],
+    }
+
+
+def _batch_shared_embedder(
+    settings: Settings,
+    queries: Sequence[object],
+    *,
+    no_embed: bool,
+) -> Any | None:
+    if no_embed:
+        return None
+    needs_embedding = any(
+        isinstance(query, dict)
+        and not bool(query.get("no_embed", False))
+        and str(query.get("query") or "").strip()
+        for query in queries
+    )
+    if not needs_embedding:
+        return None
+    try:
+        return SiglipEmbedder(settings)
+    except (ImportError, RuntimeError, TypeError):
+        return None
+
+
+def _cmd_query_batch_json(args: argparse.Namespace) -> int:
+    try:
+        raw = _read_json_argument(str(args.request_json))
+    except OSError as exc:
+        _emit_worker_json(
+            _worker_error_payload(
+                "request_not_found",
+                f"{type(exc).__name__}: {exc}",
+            )
+        )
+        return 1
+    except ValueError as exc:
+        _emit_worker_json(
+            _worker_error_payload("invalid_request_json", str(exc))
+        )
+        return 2
+    if not isinstance(raw, dict):
+        _emit_worker_json(
+            _worker_error_payload(
+                "invalid_request",
+                "request JSON deve ser um objeto",
+            )
+        )
+        return 2
+    queries = raw.get("queries")
+    if not isinstance(queries, list):
+        _emit_worker_json(
+            _worker_error_payload(
+                "invalid_request",
+                "queries deve ser uma lista",
+            )
+        )
+        return 2
+    if not queries:
+        _emit_worker_json({"ok": True, "count": 0, "results": []})
+        return 0
+    no_embed = bool(getattr(args, "no_embed", False))
+    settings = _settings_from_args(args)
+    repo = _build_repo(settings)
+    catalog = build_vault_enum_catalog(repo)
+    embedder = _batch_shared_embedder(settings, queries, no_embed=no_embed)
+    results: list[dict[str, object]] = []
+    for index, raw_query in enumerate(queries):
+        if not isinstance(raw_query, dict):
+            results.append(
+                _batch_item_error(
+                    index,
+                    "invalid_request",
+                    "cada query deve ser um objeto JSON",
+                )
+            )
+            continue
+        query_payload = dict(raw_query)
+        if no_embed:
+            query_payload["no_embed"] = True
+        try:
+            payload = execute_vault_query(
+                repo,
+                query_payload,
+                catalog=catalog,
+                settings=settings,
+                embedder=embedder,
+            )
+        except EnumValidationError as exc:
+            results.append(_batch_item_error(index, exc.code, str(exc)))
+        except ValidationError as exc:
+            results.append(
+                _batch_item_error(index, "invalid_request", str(exc))
+            )
+        except ValueError as exc:
+            results.append(
+                _batch_item_error(index, "invalid_request", str(exc))
+            )
+        except (OSError, RuntimeError) as exc:
+            results.append(
+                _batch_item_error(
+                    index,
+                    "query_failed",
+                    f"{type(exc).__name__}: {exc}",
+                )
+            )
+        else:
+            entry: dict[str, object] = dict(payload)
+            entry["index"] = index
+            entry["ok"] = True
+            if not isinstance(entry.get("items"), list):
+                raw_items = entry.get("results")
+                entry["items"] = (
+                    list(raw_items) if isinstance(raw_items, list) else []
+                )
+            results.append(entry)
+    _emit_worker_json(
+        {
+            "ok": True,
+            "count": len(queries),
+            "results": results,
+        }
+    )
+    return 0
+
+
 def _cmd_record_use(args: argparse.Namespace) -> int:
     raw_ids: list[object] = []
     raw_ids.extend(getattr(args, "asset_ids", []) or [])
@@ -3637,6 +3775,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_query_json.add_argument("--request-json", required=True)
     p_query_json.add_argument("--no-embed", action="store_true")
     p_query_json.set_defaults(handler=_cmd_query_json)
+
+    p_query_batch = subparsers.add_parser(
+        "query-batch-json",
+        parents=[common],
+        help="consulta JSON em lote (1 processo/embedder para N queries)",
+    )
+    p_query_batch.add_argument("--request-json", required=True)
+    p_query_batch.add_argument("--no-embed", action="store_true")
+    p_query_batch.set_defaults(handler=_cmd_query_batch_json)
 
     p_record_use = subparsers.add_parser(
         "record-use",
