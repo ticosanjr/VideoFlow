@@ -14,6 +14,7 @@ from typing import Any
 from fastmcp import FastMCP
 
 from vf_core.env import configure_clean_cli
+from vf_core.results_audit import audit_results
 
 from . import __version__
 from .models import StudioRunReport, StudioRunSpec
@@ -402,6 +403,32 @@ def studio_capabilities_impl(workspace_root: str = "") -> dict[str, Any]:
 def studio_capabilities(workspace_root: str = "") -> dict[str, Any]:
     """Describe orchestrator modes/stages and individual MCP compatibility."""
     return studio_capabilities_impl(workspace_root=workspace_root)
+
+
+def studio_resultados_impl(
+    target_dir: str,
+    write_markdown: bool = True,
+) -> dict[str, Any]:
+    """Audit a showcase/project directory and return JSON + Markdown."""
+    try:
+        return audit_results(
+            target_dir,
+            write_markdown=bool(write_markdown),
+        )
+    except Exception as exc:  # noqa: BLE001 - MCP error boundary
+        return _error_payload(exc)
+
+
+@mcp.tool
+def studio_resultados(
+    target_dir: str,
+    write_markdown: bool = True,
+) -> dict[str, Any]:
+    """Audit execution artifacts in detail with exact references."""
+    return studio_resultados_impl(
+        target_dir,
+        write_markdown=write_markdown,
+    )
 
 
 def run_self_check() -> dict[str, Any]:

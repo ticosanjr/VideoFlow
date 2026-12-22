@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Callable, Sequence
 
 from vf_core.contracts import EditedSentence, EditedTranscript
 from vf_core.scene_map import SceneMap
@@ -253,6 +254,131 @@ def _candidate(
     )
 
 
+def _normalize_exclude_windows(
+    exclude_windows: Sequence[tuple[float, float]],
+) -> list[tuple[float, float]]:
+    normalized: list[tuple[float, float]] = []
+    for raw in exclude_windows or ():
+        try:
+            start, end = float(raw[0]), float(raw[1])
+        except (TypeError, ValueError, IndexError):
+            continue
+        if start >= 0.0 and end > start:
+            normalized.append((start, end))
+    return sorted(normalized)
+
+
+def _exclude_overlap_ratio(
+    candidate: ShortHookCandidate,
+    windows: Sequence[tuple[float, float]],
+) -> float:
+    duration = max(1e-9, float(candidate.end_sec - candidate.start_sec))
+    total = 0.0
+    for start, end in windows:
+        overlap = max(
+            0.0,
+            min(candidate.end_sec, end) - max(candidate.start_sec, start),
+        )
+        total += overlap
+    return total / duration
+
+
+def _select_hooks_with_exclusions(
+    ranked: Sequence[ShortHookCandidate],
+    *,
+    max_hooks: int,
+    excluded: Sequence[tuple[float, float]],
+    effective_separation: float,
+    fits: Callable[
+        [ShortHookCandidate, list[ShortHookCandidate], float],
+        bool,
+    ],
+) -> list[ShortHookCandidate]:
+    selected: list[ShortHookCandidate] = []
+    blocked = list(excluded)
+    selection_sep = max(float(effective_separation), 10.0)
+    for candidate in ranked:
+        if len(selected) >= max_hooks:
+            break
+        if not fits(candidate, selected, selection_sep):
+            continue
+        blocked_ok = True
+        for win_start, win_end in blocked:
+            if (
+                candidate.start_sec < win_end
+                and candidate.end_sec > win_start
+            ):
+                blocked_ok = False
+                break
+            if (
+                candidate.end_sec <= win_start
+                and win_start - candidate.end_sec < selection_sep
+            ):
+                blocked_ok = False
+                break
+            if (
+                win_end <= candidate.start_sec
+                and candidate.start_sec - win_end < selection_sep
+            ):
+                blocked_ok = False
+                break
+        if not blocked_ok:
+            continue
+        selected.append(candidate)
+        blocked.append((candidate.start_sec, candidate.end_sec))
+    if len(selected) < max_hooks:
+        for candidate in ranked:
+            if len(selected) >= max_hooks:
+                break
+            if any(
+                item.start_sec == candidate.start_sec
+                and item.end_sec == candidate.end_sec
+                for item in selected
+            ):
+                continue
+            if not fits(candidate, selected, 0.0):
+                continue
+            if any(
+                candidate.start_sec < win_end
+                and candidate.end_sec > win_start
+                for win_start, win_end in blocked
+            ):
+                continue
+            selected.append(candidate)
+            blocked.append((candidate.start_sec, candidate.end_sec))
+    if len(selected) < max_hooks:
+        remaining = [
+            candidate
+            for candidate in ranked
+            if not any(
+                item.start_sec == candidate.start_sec
+                and item.end_sec == candidate.end_sec
+                for item in selected
+            )
+        ]
+        remaining.sort(
+            key=lambda candidate: (
+                _exclude_overlap_ratio(
+                    candidate,
+                    [
+                        *excluded,
+                        *(
+                            (item.start_sec, item.end_sec)
+                            for item in selected
+                        ),
+                    ],
+                ),
+                -candidate.score,
+                candidate.start_sec,
+            )
+        )
+        for candidate in remaining:
+            if len(selected) >= max_hooks:
+                break
+            selected.append(candidate)
+    return sorted(selected, key=lambda item: item.start_sec)
+
+
 def suggest_short_hooks(
     transcript: EditedTranscript,
     *,
@@ -261,6 +387,7 @@ def suggest_short_hooks(
     max_duration_sec: float = 55.0,
     min_separation_sec: float = 15.0,
     scene_map: SceneMap | None = None,
+    exclude_windows: Sequence[tuple[float, float]] = (),
 ) -> list[ShortHookCandidate]:
     """Suggest non-overlapping viral hook windows of whole sentences."""
     if max_hooks <= 0:
@@ -366,6 +493,15 @@ def suggest_short_hooks(
     effective_separation = (
         float(min_separation_sec) if duration >= 180.0 and min_separation_sec > 0 else 0.0
     )
+    normalized_excluded = _normalize_exclude_windows(exclude_windows)
+    if normalized_excluded:
+        return _select_hooks_with_exclusions(
+            ranked,
+            max_hooks=max_hooks,
+            excluded=normalized_excluded,
+            effective_separation=effective_separation,
+            fits=_fits,
+        )
     selected: list[ShortHookCandidate] = []
     for candidate in ranked:
         if len(selected) >= max_hooks:
@@ -382,3 +518,6 @@ def suggest_short_hooks(
             if _fits(candidate, selected, 0.0):
                 selected.append(candidate)
     return sorted(selected, key=lambda item: item.start_sec)
+
+
+select_short_hooks = suggest_short_hooks

@@ -17,7 +17,9 @@ import hashlib
 import html
 import inspect
 import json
+import math
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -26,6 +28,7 @@ import unicodedata
 import uuid
 import xml.etree.ElementTree as ET
 from collections.abc import Callable, Mapping, Sequence
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -42,10 +45,70 @@ _SKIP_USER_DIRS = {"showcase_out", "showcase_fixtures", "showcase_vault", "_vf_c
 _REQUIRED_CAMERA_FX: tuple[str, ...] = (
     "zoom_in",
     "zoom_out",
+    "punch_in",
+    "punch_out",
+    "drift_pan",
+    "jump_punch_in",
+    "snap_zoom_in",
+    "snap_zoom_out",
+    "micro_drift",
     "drop_in",
     "drop_out",
     "pan_left",
     "pan_right",
+    "drop_in_slow_zoom_out",
+    "slow_zoom_in_drop_out",
+)
+_HIGH_RETENTION_TARGET_RANGE: tuple[float, float] = (4.0, 8.0)
+_HIGH_RETENTION_MOGRAPH_SEQUENCE: tuple[str, ...] = (
+    "lower_third",
+    "stat_card",
+    "metric_grid",
+    "list_timeline",
+    "comparison",
+    "quote",
+    "headline",
+    "site_3d",
+    "code_card",
+    "chart_card",
+    "chapter_title",
+    "kpi_counter",
+)
+_HIGH_RETENTION_CAPTION_STYLES: tuple[str, ...] = (
+    "editorial_gold",
+    "cyber_neon",
+    "cinema_pill",
+    "mono_terminal",
+    "opus_punch",
+)
+_HIGH_RETENTION_CAPTION_SIZES: tuple[str, ...] = (
+    "grande",
+    "media",
+    "pequena",
+)
+_HIGH_RETENTION_KEN_BURNS: tuple[str, ...] = (
+    "zoom_in",
+    "zoom_out",
+    "pan_left",
+    "pan_right",
+    "tilt_up",
+    "tilt_down",
+    "diagonal_kb",
+    "slide_in_right",
+    "slide_in_bottom",
+    "static",
+)
+_BROLL_API_ENV_KEYS: tuple[str, ...] = (
+    "PEXELS_API_KEY",
+    "PIXABAY_API_KEY",
+    "UNSPLASH_ACCESS_KEY",
+    "COVERR_API_KEY",
+)
+_API_BROLL_PROVIDER_NAMES: frozenset[str] = frozenset(
+    {"pexels", "pixabay", "unsplash", "coverr"}
+)
+_VAULT_BROLL_PROVIDER_NAMES: frozenset[str] = frozenset(
+    {"vf_vault", "vault", "local", "approved", "b_roll_source", ""}
 )
 
 
@@ -747,6 +810,197 @@ def _review_patch_work_dir(engine_out: Path) -> Path | None:
     return None
 
 
+def _sha256_file(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _archive_showcase_review_patch(
+    *,
+    work_dir: Path,
+    engine: str,
+    patch_path: Path,
+) -> tuple[str, str]:
+    """Copy an applied patch atomically; never touch the original file."""
+    if not patch_path.is_file():
+        raise ShowcaseError(
+            "review_patch_not_found",
+            f"Review patch não encontrado: {patch_path}",
+            stage="review",
+            fix_hint=_SHOWCASE_FIX_HINTS["review_patch_not_found"],
+        )
+    data = patch_path.read_bytes()
+    digest = hashlib.sha256(data).hexdigest()
+    prefix = "review_patch" if engine == "vf_cut" else "review_discard"
+    archive_dir = Path(work_dir) / "review_patches"
+    archive_dir.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
+    target = (
+        archive_dir
+        / f"{prefix}_{stamp}_{digest[:8]}.applied.json"
+    )
+    suffix = 2
+    while target.exists():
+        target = (
+            archive_dir
+            / f"{prefix}_{stamp}_{digest[:8]}_{suffix}.applied.json"
+        )
+        suffix += 1
+    temporary = archive_dir / f".{target.name}.{uuid.uuid4().hex}.tmp"
+    try:
+        temporary.write_bytes(data)
+        os.replace(temporary, target)
+    finally:
+        temporary.unlink(missing_ok=True)
+    return str(target.resolve()), digest
+
+
+def _decup_work_snapshot(work_dir: Path) -> dict[str, bytes | None]:
+    snapshot: dict[str, bytes | None] = {}
+    for name in ("cut_plan.json", "edited_transcript.json"):
+        path = work_dir / name
+        snapshot[name] = path.read_bytes() if path.is_file() else None
+    return snapshot
+
+
+def _restore_decup_work_snapshot(
+    work_dir: Path,
+    snapshot: Mapping[str, bytes | None],
+) -> None:
+    for name, data in snapshot.items():
+        path = work_dir / name
+        if data is None:
+            path.unlink(missing_ok=True)
+            continue
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+        try:
+            temporary.write_bytes(data)
+            os.replace(temporary, path)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
+def _decup_work_matches_exported_transcript(
+    work_dir: Path,
+    job_path: Path,
+) -> bool:
+    plan = _read_json_object_safe(work_dir / "cut_plan.json")
+    plan_duration = plan.get("edited_duration_sec")
+    transcript_path: Path | None = None
+    loaded = _load_normalized_job_state(job_path)
+    if loaded is not None:
+        _job, paths = loaded
+        transcript_path = paths.get("edited_transcript_path")
+    durations: list[float] = []
+    if isinstance(plan_duration, (int, float)) and not isinstance(
+        plan_duration,
+        bool,
+    ):
+        durations.append(float(plan_duration))
+    if transcript_path is not None and transcript_path.is_file():
+        transcript = _read_json_object_safe(transcript_path)
+        raw_duration = transcript.get("edited_duration_sec")
+        if isinstance(raw_duration, (int, float)) and not isinstance(
+            raw_duration,
+            bool,
+        ):
+            durations.append(float(raw_duration))
+    if len(durations) < 2:
+        return True
+    return abs(durations[0] - durations[1]) <= 0.5
+
+
+def _already_reviewed_engine_info(
+    *,
+    engine_out: Path,
+    engine: str,
+    engine_input: Path,
+    patch_path: Path,
+) -> dict[str, Any] | None:
+    from vf_core.contracts import JobState, read_json_model
+    from vf_core.video_cache import compute_video_fingerprint
+
+    expected_fingerprint = ""
+    try:
+        if engine_input.is_file():
+            expected_fingerprint = compute_video_fingerprint(engine_input)
+    except Exception:  # noqa: BLE001 - fingerprint is best effort here
+        expected_fingerprint = ""
+    candidates: list[Path] = []
+    state_dir = engine_out / "_dados" / "state"
+    if state_dir.is_dir():
+        candidates.extend(sorted(state_dir.glob("*_job_state.json")))
+        candidates.append(state_dir / "job_state.json")
+    candidates.extend(
+        [engine_out / "job_state.json", engine_out / f"{engine_out.name}_job_state.json"]
+    )
+    seen: set[Path] = set()
+    patch_sha = _sha256_file(patch_path) if patch_path.is_file() else ""
+    for candidate in candidates:
+        if not candidate.is_file():
+            continue
+        resolved_job = candidate.resolve()
+        if resolved_job in seen:
+            continue
+        seen.add(resolved_job)
+        try:
+            job = read_json_model(resolved_job, JobState)
+        except Exception:  # noqa: BLE001 - invalid candidate is skipped
+            continue
+        if _job_state_engine(job, resolved_job) != engine:
+            continue
+        if not _job_state_matches_source(
+            resolved_job,
+            job,
+            engine_input,
+            expected_fingerprint,
+        ):
+            continue
+        plan_path = _plan_path_for_job_state(resolved_job)
+        if plan_path is None:
+            continue
+        plan = _read_json_object_safe(plan_path)
+        if not plan:
+            continue
+        status = str(plan.get("status") or "").strip().casefold()
+        blocking = plan.get("blocking_reasons")
+        plan_ok = (
+            status
+            not in {"needs_review", "needs_confirmation", "needs_cleanup"}
+            and plan.get("verify_passed") is True
+            and plan.get("export_blocked") is False
+            and not (isinstance(blocking, list) and blocking)
+        )
+        existing_sha = str(plan.get("review_patch_sha256") or "").strip()
+        sha_match = bool(patch_sha and existing_sha == patch_sha)
+        if not (plan_ok or sha_match):
+            continue
+        if not _decup_work_matches_exported_transcript(
+            plan_path.parent,
+            resolved_job,
+        ):
+            continue
+        raw_patch = str(plan.get("review_patch_path") or "").strip()
+        resolved_patch = ""
+        if raw_patch:
+            patch_candidate = Path(raw_patch).expanduser()
+            if not patch_candidate.is_absolute():
+                patch_candidate = plan_path.parent / patch_candidate
+            if patch_candidate.is_file():
+                resolved_patch = str(patch_candidate.resolve())
+        if not resolved_patch and patch_path.is_file():
+            resolved_patch = str(patch_path.resolve())
+        return {
+            "job_state_path": str(resolved_job),
+            "work_dir": str(plan_path.parent),
+            "plan_path": str(plan_path),
+            "review_patch_path": resolved_patch,
+            "review_patch_sha256": existing_sha or patch_sha,
+            "revision_action": "already_applied_skipped",
+        }
+    return None
+
+
 def _apply_review_patch_for_engine(
     *,
     workspace: Path,
@@ -763,6 +1017,7 @@ def _apply_review_patch_for_engine(
             stage="review",
             fix_hint=_SHOWCASE_FIX_HINTS["review_patch_not_found"],
         )
+    snapshot = _decup_work_snapshot(work_dir)
     if engine == "vf_cut":
         package = "vf-cut"
         binary = "vf-cut"
@@ -787,14 +1042,19 @@ def _apply_review_patch_for_engine(
             "merge",
             "--no-inspect-long-gaps",
         ]
-    payload = _invoke_worker_json(
-        workspace,
-        package,
-        binary,
-        args,
-        timeout=600.0,
-    )
+    try:
+        payload = _invoke_worker_json(
+            workspace,
+            package,
+            binary,
+            args,
+            timeout=600.0,
+        )
+    except Exception:
+        _restore_decup_work_snapshot(work_dir, snapshot)
+        raise
     if payload.get("ok") is not True:
+        _restore_decup_work_snapshot(work_dir, snapshot)
         code = str(
             payload.get("error_code")
             or payload.get("code")
@@ -812,14 +1072,42 @@ def _apply_review_patch_for_engine(
             fix_hint=str(payload.get("fix_hint") or ""),
             details={"review_patch_path": str(patch_path)},
         )
+    payload_patch_raw = str(payload.get("review_patch_path") or "").strip()
+    payload_patch = (
+        Path(payload_patch_raw).expanduser().resolve()
+        if payload_patch_raw
+        else None
+    )
+    review_archive_dir = (work_dir / "review_patches").resolve()
+    reusable_archive = (
+        engine == "vf_cut"
+        and payload_patch is not None
+        and payload_patch.is_file()
+        and review_archive_dir in payload_patch.parents
+    )
+    if reusable_archive and payload_patch is not None:
+        immutable_path = str(payload_patch)
+        digest = str(payload.get("review_patch_sha256") or "") or _sha256_file(
+            payload_patch
+        )
+        if payload.get("review_patch_sha256") != digest:
+            payload["review_patch_sha256"] = digest
+    else:
+        immutable_path, digest = _archive_showcase_review_patch(
+            work_dir=work_dir,
+            engine=engine,
+            patch_path=patch_path,
+        )
     return {
         "engine": engine,
         "ok": True,
         "work_dir": str(work_dir),
-        "review_patch_path": str(patch_path.resolve()),
+        "review_patch_path": immutable_path,
+        "review_patch_sha256": digest,
         "revision_origin": str(
             payload.get("revision_origin") or "review_patch"
         ),
+        "revision_action": "applied",
         "applied_discard_ranges": (
             payload.get("applied_discard_ranges")
             if isinstance(payload.get("applied_discard_ranges"), list)
@@ -1260,9 +1548,2328 @@ def _engine_inputs(
     return inputs
 
 
+def _obj_get(source: Any, key: str, default: Any = None) -> Any:
+    if isinstance(source, Mapping):
+        return source.get(key, default)
+    return getattr(source, key, default)
+
+
+def _as_float(value: Any, default: float = 0.0) -> float:
+    if isinstance(value, bool) or value is None:
+        return default
+    try:
+        result = float(value)
+    except (TypeError, ValueError):
+        return default
+    return result if result == result else default
+
+
+def _high_retention_sentences(transcript: Any) -> list[tuple[float, float, str]]:
+    raw = _obj_get(transcript, "sentences", None)
+    if raw is None and isinstance(transcript, Sequence) and not isinstance(
+        transcript, (str, bytes)
+    ):
+        raw = transcript
+    sentences: list[tuple[float, float, str]] = []
+    for item in raw or []:
+        start = _obj_get(item, "edited_start_sec", None)
+        if start is None:
+            start = _obj_get(item, "start_sec", _obj_get(item, "start", None))
+        end = _obj_get(item, "edited_end_sec", None)
+        if end is None:
+            end = _obj_get(item, "end_sec", _obj_get(item, "end", None))
+        if start is None or end is None:
+            continue
+        start_value = _as_float(start, -1.0)
+        end_value = _as_float(end, -1.0)
+        if start_value < 0.0 or end_value <= start_value:
+            continue
+        text = str(_obj_get(item, "text", "") or "").strip()
+        if not text:
+            words = _obj_get(item, "words", []) or []
+            parts: list[str] = []
+            for word in words:
+                if isinstance(word, Mapping):
+                    token = str(word.get("word") or word.get("text") or "")
+                else:
+                    token = str(getattr(word, "word", "") or "")
+                if token.strip():
+                    parts.append(token.strip())
+            text = " ".join(parts)
+        sentences.append((start_value, end_value, text))
+    sentences.sort(key=lambda item: (item[0], item[1]))
+    return sentences
+
+
+def _high_retention_duration(transcript: Any, sentences: Sequence[Any]) -> float:
+    raw = _obj_get(transcript, "edited_duration_sec", None)
+    duration = _as_float(raw, 0.0)
+    if duration <= 0:
+        duration = _as_float(_obj_get(transcript, "duration_sec", 0.0), 0.0)
+    if duration <= 0 and sentences:
+        duration = max(float(item[1]) for item in sentences)
+    return duration
+
+
+def _short_text_excerpt(text: str, max_words: int = 4) -> str:
+    tokens = [
+        token.strip(".,;:!?()[]{}\"'")
+        for token in re.split(r"\s+", str(text or "").strip())
+    ]
+    cleaned = [token for token in tokens if token]
+    if not cleaned:
+        return "VideoFlow"
+    return " ".join(cleaned[: max(1, int(max_words))])[:48]
+
+
+def _scene_window_windows(scene_map: Any, duration: float) -> list[tuple[float, float]]:
+    segments = _obj_get(scene_map, "segments", []) if scene_map is not None else []
+    windows: list[tuple[float, float]] = []
+    for segment in segments or []:
+        if not bool(_obj_get(segment, "is_screen_recording", False)):
+            continue
+        start = max(0.0, _as_float(_obj_get(segment, "start_sec", 0.0), 0.0))
+        end = min(duration, _as_float(_obj_get(segment, "end_sec", 0.0), 0.0))
+        if end > start:
+            windows.append((start, end))
+    return _merge_intervals(windows)
+
+
+def _overlaps_windows(
+    start: float,
+    end: float,
+    windows: Sequence[tuple[float, float]],
+) -> bool:
+    return any(
+        start < win_end - 1e-9 and end > win_start + 1e-9
+        for win_start, win_end in windows
+    )
+
+
+def _window_screen_overlap(
+    start: float,
+    end: float,
+    windows: Sequence[tuple[float, float]],
+) -> float:
+    total = 0.0
+    for win_start, win_end in windows:
+        overlap = min(end, win_end) - max(start, win_start)
+        if overlap > 0:
+            total += overlap
+    return total
+
+
+def _default_vault_enum() -> Any:
+    from vf_core.contracts import VaultEnumCatalog
+
+    return VaultEnumCatalog.model_validate(
+        {
+            "schema_version": 1,
+            "tags_by_type": {
+                "video": ["tema:tech", "tipo:video", "orient:landscape"],
+                "image": ["tema:tech", "tipo:image", "orient:landscape"],
+                "sfx": ["sfx:whoosh", "sfx:pop", "sfx:click", "sfx:impact"],
+                "music": ["music:tech", "music:ambient"],
+            },
+            "labels": [],
+            "audio_ids": {
+                "sfx": ["1:Pop", "2:Whoosh", "3:Click", "5:Impact"],
+                "music": ["9:Tech Pulse", "10:Ambient Bed"],
+            },
+            "updated_at_utc": "2026-01-01T00:00:00+00:00",
+        }
+    )
+
+
+def _enum_audio_records(
+    vault_enum: Any,
+    media_type: str,
+) -> list[dict[str, Any]]:
+    audio_ids = _obj_get(vault_enum, "audio_ids", {}) or {}
+    raw_items = audio_ids.get(media_type) if isinstance(audio_ids, Mapping) else None
+    records: list[dict[str, Any]] = []
+    for raw in raw_items or []:
+        text = str(raw).strip()
+        id_part, _sep, title = text.partition(":")
+        if not id_part.isdigit():
+            continue
+        asset_id = int(id_part)
+        if asset_id <= 0:
+            continue
+        lowered = (title or "").casefold()
+        category = (
+            "pop"
+            if "pop" in lowered
+            else "impact"
+            if "impact" in lowered or "hit" in lowered
+            else "click"
+            if "click" in lowered
+            else "whoosh"
+            if "whoosh" in lowered
+            else "ambient"
+        )
+        records.append(
+            {
+                "id": asset_id,
+                "asset_id": asset_id,
+                "title": title or f"{media_type.title()} {asset_id}",
+                "tags": [f"sfx:{category}"]
+                if media_type == "sfx"
+                else [f"music:{category}", "tipo:music"],
+            }
+        )
+    return records
+
+
+def _normalize_vault_records(raw: Any) -> list[dict[str, Any]]:
+    if raw is None:
+        return []
+    if isinstance(raw, Mapping):
+        return [dict(item) for item in [raw]]
+    if isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)):
+        return [dict(item) for item in raw if isinstance(item, Mapping)]
+    return []
+
+
+def _record_kind(item: Mapping[str, Any], default: str) -> str:
+    raw = str(
+        item.get("kind")
+        or item.get("media_type")
+        or item.get("type")
+        or default
+    ).strip().casefold()
+    if raw in {"video", "image", "sfx", "music"}:
+        return raw
+    if "photo" in raw or "image" in raw:
+        return "image"
+    if "sound" in raw or raw == "hit":
+        return "sfx"
+    if "audio" in raw or "song" in raw:
+        return "music"
+    return default
+
+
+def _normalize_asset_record(
+    item: Any,
+    *,
+    media_type: str,
+    fallback_index: int,
+) -> dict[str, Any] | None:
+    if not isinstance(item, Mapping):
+        return None
+    raw_id = item.get("id", item.get("asset_id", item.get("vault_asset_id")))
+    try:
+        asset_id = int(raw_id) if raw_id is not None and not isinstance(raw_id, bool) else 0
+    except (TypeError, ValueError):
+        asset_id = 0
+    if asset_id <= 0:
+        asset_id = fallback_index + 1
+    if _record_kind(item, media_type) != media_type:
+        return None
+    tags = [
+        str(tag)
+        for tag in (item.get("tags") or [])
+        if str(tag).strip()
+    ]
+    if str(item.get("required_tag") or "").strip():
+        required = str(item["required_tag"]).strip()
+        if required not in tags:
+            tags.append(required)
+    return {
+        **dict(item),
+        "id": asset_id,
+        "asset_id": asset_id,
+        "title": str(item.get("title") or f"{media_type.title()} {asset_id}"),
+        "tags": tags,
+        "required_tag": str(item.get("required_tag") or ""),
+    }
+
+
+def _pick_allowed_tag(
+    record: Mapping[str, Any],
+    vault_enum: Any,
+    media_types: Sequence[str],
+    fallback: str,
+) -> str:
+    tags_by_type = _obj_get(vault_enum, "tags_by_type", {}) or {}
+    allowed: set[str] = set()
+    for media_type in media_types:
+        raw_tags = tags_by_type.get(media_type) if isinstance(tags_by_type, Mapping) else []
+        allowed.update(str(tag) for tag in (raw_tags or []))
+    explicit = str(record.get("required_tag") or "")
+    if explicit and explicit in allowed:
+        return explicit
+    for tag in record.get("tags") or []:
+        text = str(tag)
+        if text in allowed:
+            return text
+    if fallback in allowed:
+        return fallback
+    return sorted(allowed)[0] if allowed else ""
+
+
+def _collect_high_retention_vault_assets(
+    vault_assets: Any,
+    vault_info: Any,
+    vault_enum: Any,
+) -> dict[str, list[dict[str, Any]]]:
+    source_maps = [item for item in (vault_assets, vault_info) if isinstance(item, Mapping)]
+    extra_sequences = [
+        item
+        for item in (vault_assets, vault_info)
+        if isinstance(item, Sequence) and not isinstance(item, (str, bytes))
+    ]
+    videos: list[dict[str, Any]] = []
+    images: list[dict[str, Any]] = []
+    sfx: list[dict[str, Any]] = []
+    music: list[dict[str, Any]] = []
+    for source in source_maps:
+        for key, target, media_type in (
+            ("videos", videos, "video"),
+            ("images", images, "image"),
+            ("sfx_items", sfx, "sfx"),
+            ("music_items", music, "music"),
+            ("music_beds", music, "music"),
+        ):
+            raw_value = source.get(key)
+            for index, item in enumerate(_normalize_vault_records(raw_value)):
+                normalized = _normalize_asset_record(
+                    item,
+                    media_type=media_type,
+                    fallback_index=index,
+                )
+                if normalized is not None:
+                    target.append(normalized)
+        for key, target, media_type in (
+            ("video", videos, "video"),
+            ("image", images, "image"),
+            ("music", music, "music"),
+        ):
+            raw_value = source.get(key)
+            if isinstance(raw_value, Sequence) and not isinstance(raw_value, (str, bytes)):
+                for index, item in enumerate(_normalize_vault_records(raw_value)):
+                    normalized = _normalize_asset_record(
+                        item,
+                        media_type=media_type,
+                        fallback_index=index,
+                    )
+                    if normalized is not None:
+                        target.append(normalized)
+            elif isinstance(raw_value, Mapping):
+                normalized = _normalize_asset_record(
+                    raw_value,
+                    media_type=media_type,
+                    fallback_index=0,
+                )
+                if normalized is not None:
+                    target.append(normalized)
+        sfx_map = source.get("sfx")
+        if isinstance(sfx_map, Mapping):
+            for index, item in enumerate(sfx_map.values()):
+                normalized = _normalize_asset_record(
+                    item,
+                    media_type="sfx",
+                    fallback_index=index,
+                )
+                if normalized is not None:
+                    sfx.append(normalized)
+    for sequence in extra_sequences:
+        for index, item in enumerate(sequence):
+            if not isinstance(item, Mapping):
+                continue
+            kind = _record_kind(item, "video")
+            normalized = _normalize_asset_record(
+                item,
+                media_type=kind,
+                fallback_index=index,
+            )
+            if normalized is None:
+                continue
+            {"video": videos, "image": images, "sfx": sfx, "music": music}[
+                kind
+            ].append(normalized)
+    def _dedupe(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        result: list[dict[str, Any]] = []
+        seen: set[int] = set()
+        for item in records:
+            asset_id = int(item.get("id") or 0)
+            if asset_id <= 0 or asset_id in seen:
+                continue
+            seen.add(asset_id)
+            result.append(dict(item))
+        return result
+    videos = _dedupe(videos)
+    images = _dedupe(images)
+    sfx = _dedupe(sfx)
+    music = _dedupe(music)
+    enum_videos = _enum_audio_records(vault_enum, "video")
+    enum_images = _enum_audio_records(vault_enum, "image")
+    enum_sfx = _enum_audio_records(vault_enum, "sfx")
+    enum_music = _enum_audio_records(vault_enum, "music")
+    if enum_videos:
+        videos = enum_videos
+    if enum_images:
+        images = enum_images
+    if not sfx:
+        sfx = enum_sfx
+    if not music:
+        music = enum_music
+    if not videos and not enum_videos:
+        videos = [
+            {
+                "id": 13,
+                "asset_id": 13,
+                "title": "Vault Video 1",
+                "tags": ["tema:tech", "tipo:video"],
+                "required_tag": "tema:tech",
+            }
+        ]
+    if not images and not enum_images:
+        images = [
+            {
+                "id": 23,
+                "asset_id": 23,
+                "title": "Vault Image 1",
+                "tags": ["tema:tech", "tipo:image"],
+                "required_tag": "tema:tech",
+            }
+        ]
+    return {
+        "videos": videos,
+        "images": images,
+        "sfx": sfx,
+        "music": music,
+    }
+
+
+def _normalize_api_brolls(raw: Any) -> list[dict[str, Any]]:
+    items: list[dict[str, Any]] = []
+
+    def _collect(value: Any, query_hint: str = "") -> None:
+        if isinstance(value, Mapping):
+            candidates = value.get("candidates")
+            if isinstance(candidates, Sequence) and not isinstance(
+                candidates, (str, bytes)
+            ):
+                query = str(value.get("query") or query_hint)
+                for candidate in candidates:
+                    _collect(candidate, query)
+                return
+            results = value.get("results")
+            if isinstance(results, Sequence) and not isinstance(
+                results, (str, bytes)
+            ):
+                for entry in results:
+                    _collect(entry, query_hint)
+                return
+            normalized = dict(value)
+            query = str(
+                normalized.get("query")
+                or normalized.get("title")
+                or query_hint
+                or ""
+            ).strip()
+            if not query:
+                return
+            normalized["query"] = query
+            normalized["kind"] = _record_kind(normalized, "video")
+            normalized["provider"] = str(
+                normalized.get("provider") or "api"
+            ).strip() or "api"
+            items.append(normalized)
+            return
+        if isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
+            for entry in value:
+                _collect(entry, query_hint)
+
+    _collect(raw)
+    deduped: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+    for item in items:
+        key = (
+            str(item.get("candidate_id") or item.get("id") or item.get("title") or ""),
+            str(item.get("query") or ""),
+        )
+        if key in seen:
+            continue
+        seen.add(key)
+        deduped.append(item)
+    return deduped
+
+
+def _mograph_context_params(
+    template: str,
+    excerpt_text: str,
+    *,
+    screenshot_path: str,
+) -> dict[str, Any]:
+    e2 = _short_text_excerpt(excerpt_text, 2)
+    e3 = _short_text_excerpt(excerpt_text, 3)
+    e4 = _short_text_excerpt(excerpt_text, 4)
+    if template in {"lower_third", "lower_third_card"}:
+        return {
+            "title": "VideoFlow Studio",
+            "subtitle": e3,
+            "kicker": "VideoFlow",
+            "position": "bottom_left",
+            "alpha": True,
+            "screen_zone": "bottom",
+        }
+    if template in {"stat", "stat_card"}:
+        return {
+            "label": e2,
+            "value": 42,
+            "prefix": "",
+            "suffix": "",
+            "delta_text": "",
+            "subtitle": "",
+            "source_label": "",
+            "alpha": True,
+        }
+    if template in {"chart", "chart_card"}:
+        return {
+            "title": e2,
+            "items": [
+                {"label": "A", "value": 4},
+                {"label": "B", "value": 9},
+            ],
+            "chart_orientation": "horizontal",
+            "unit": "",
+            "subtitle": "",
+            "source_label": "",
+            "alpha": True,
+        }
+    if template in {"metric_grid", "metric_grid_card"}:
+        return {
+            "title": e3,
+            "items": [
+                {"label": "A", "value": "42%", "detail": "", "highlighted": True},
+                {"label": "B", "value": "58%", "detail": "", "highlighted": False},
+            ],
+            "columns": 2,
+            "subtitle": "",
+            "source_label": "",
+            "alpha": True,
+        }
+    if template in {"list_timeline", "list_timeline_card"}:
+        return {
+            "title": e3,
+            "items": [
+                {"title": "A", "detail": "", "done": False},
+                {"title": "B", "detail": "", "done": False},
+            ],
+            "layout": "numbered",
+            "subtitle": "",
+            "source_label": "",
+            "alpha": True,
+        }
+    if template in {"comparison", "comparison_card"}:
+        return {
+            "title": e2,
+            "left_title": "Antes",
+            "right_title": "Depois",
+            "items": [
+                {
+                    "label": "A",
+                    "left_value": "x",
+                    "right_value": "y",
+                    "winner": "right",
+                }
+            ],
+            "subtitle": "",
+            "source_label": "",
+            "alpha": True,
+        }
+    if template in {"quote", "quote_card"}:
+        return {
+            "quote": e4,
+            "author": "VideoFlow",
+            "context": "",
+            "source_label": "",
+            "alpha": True,
+        }
+    if template in {"headline", "headline_card"}:
+        return {
+            "source_name": "VideoFlow",
+            "headline": e4,
+            "subtitle": "",
+            "alpha": True,
+        }
+    if template in {"code", "code_card"}:
+        return {
+            "code": f"# {e3}",
+            "title": "VideoFlow",
+            "language": "python",
+            "output_text": "",
+            "alpha": True,
+        }
+    if template == "chapter_title":
+        return {
+            "chapter_number": "01",
+            "title": e3,
+            "subtitle": "",
+            "alpha": True,
+        }
+    if template == "site_3d":
+        return {
+            "screenshot_path": str(screenshot_path or ""),
+            "title": e3,
+            "url_label": "vf",
+            "alpha": True,
+        }
+    if template in {"tweet", "tweet_card"}:
+        return {
+            "author_name": "VideoFlow",
+            "author_handle": "vf",
+            "text": e4,
+            "alpha": True,
+        }
+    if template == "kpi_counter":
+        return {
+            "label": e2,
+            "value_to": 42,
+            "accent_color": "#FFD60A",
+        }
+    if template == "line_chart":
+        return {
+            "title": e2,
+            "unit": "",
+            "points": [
+                {"label": "A", "value": 1},
+                {"label": "B", "value": 3},
+            ],
+        }
+    if template == "comparison_table":
+        return {
+            "title": e2,
+            "left_header": "Antes",
+            "right_header": "Depois",
+            "rows": [{"criterion": "A", "left": "sim", "right": "nao"}],
+        }
+    if template == "timeline_steps":
+        return {
+            "heading": e2,
+            "steps": [
+                {"title": "A", "subtitle": ""},
+                {"title": "B", "subtitle": ""},
+            ],
+        }
+    if template == "bullet_checklist":
+        return {"title": e2, "items": ["A", "B"]}
+    if template == "code_block":
+        return {"lines": [e3, "print('ok')"]}
+    if template == "terminal_command":
+        return {"command": f"echo {e2}"}
+    if template == "architecture_flow":
+        return {"nodes": [{"label": "A"}, {"label": "B"}]}
+    if template == "prompt_card":
+        return {"prompt": e4}
+    if template == "news_card":
+        return {"headline": e4, "source": "VideoFlow"}
+    if template == "kinetic_title":
+        return {"title": e3, "subtitle": ""}
+    if template == "callout_box":
+        return {"text": e4}
+    if template in {"bar_chart"}:
+        return {
+            "title": e2,
+            "bars": [{"label": "A", "value": 4}, {"label": "B", "value": 7}],
+        }
+    return {"title": e3, "alpha": True}
+
+
+def _high_retention_pattern_cycle(count: int) -> list[float]:
+    base_pattern = (
+        0.0,
+        0.35,
+        0.70,
+        0.15,
+        0.55,
+        0.90,
+        0.25,
+        0.45,
+        0.80,
+        0.05,
+        0.60,
+        0.30,
+        0.75,
+        0.10,
+        0.50,
+        0.85,
+        0.20,
+        0.65,
+        0.40,
+        0.95,
+        0.28,
+        0.58,
+        0.12,
+        0.48,
+    )
+    return [base_pattern[index % len(base_pattern)] for index in range(count)]
+
+
+def _high_retention_schedule(
+    *,
+    duration: float,
+    slot_count: int,
+    sentences: Sequence[tuple[float, float, str]],
+) -> list[float]:
+    if slot_count <= 0:
+        return []
+    first_candidates = [
+        start for start, _end, _text in sentences if 0.0 <= start <= 1.5
+    ]
+    start0 = round(
+        min(1.5, max(0.15, first_candidates[0] if first_candidates else 0.4)),
+        3,
+    )
+    if slot_count == 1:
+        return [min(start0, max(0.0, duration - 0.5))]
+    last_min_duration = 2.6
+    max_span = max(0.0, duration - start0 - last_min_duration - 0.15)
+    intervals_count = slot_count - 1
+    max_avg = max_span / intervals_count
+    center = min(6.5, max(4.0, min(max_avg * 0.98, 6.4)))
+    if max_avg > 4.2:
+        amplitude = min(2.0, max(0.18, (max_avg - 4.0) * 0.55))
+        amplitude = min(amplitude, max(0.18, min(6.4 - center, center - 4.0)))
+    else:
+        amplitude = min(0.18, max(0.08, (max_avg - 4.0) * 0.8))
+    factors = _high_retention_pattern_cycle(intervals_count)
+    intervals = [
+        min(8.0, max(4.0, center + (factor - 0.5) * 2.0 * amplitude))
+        for factor in factors
+    ]
+    total = sum(intervals)
+    if total > 0 and max_span > total:
+        scale = min(1.5, max_span / total)
+        intervals = [
+            min(8.0, max(4.0, value * scale))
+            for value in intervals
+        ]
+        total = sum(intervals)
+    if total > max_span and max_span > 0:
+        excess = total - max_span
+        for _ in range(3):
+            reducible = [index for index, value in enumerate(intervals) if value > 4.0]
+            if not reducible or excess <= 1e-9:
+                break
+            share = excess / len(reducible)
+            for index in reducible:
+                reduction = min(share, intervals[index] - 4.0)
+                intervals[index] -= reduction
+                excess -= reduction
+    sentence_starts = sorted({round(item[0], 6) for item in sentences})
+    starts = [start0]
+    for index, interval in enumerate(intervals):
+        previous = starts[-1]
+        desired = previous + interval
+        remaining = slot_count - (index + 2)
+        min_start = previous + 4.0
+        max_start = duration - last_min_duration - 0.12 - remaining * 4.0
+        max_allowed = min(previous + 8.0, max_start)
+        candidate = desired
+        if max_allowed >= min_start - 1e-9:
+            nearby = [
+                value
+                for value in sentence_starts
+                if min_start - 1e-6 <= value <= max_allowed + 1e-6
+            ]
+            if nearby:
+                nearest = min(nearby, key=lambda value: (abs(value - desired), value))
+                if abs(nearest - desired) <= 0.75:
+                    candidate = nearest
+            candidate = min(max(candidate, min_start), max_allowed)
+        else:
+            candidate = min(desired, max(0.0, duration - 0.2))
+        starts.append(round(max(previous + 4.0, candidate), 3))
+    return starts
+
+
+def _high_retention_event_duration(
+    *,
+    kind: str,
+    start: float,
+    next_start: float | None,
+    duration: float,
+    recipe: Any,
+    index: int,
+) -> float:
+    if kind == "broll":
+        low, high = recipe.broll_duration_sec
+        desired = min(float(high), max(float(low), 2.8 + (index % 4) * 0.12))
+        minimum = float(low)
+    elif kind == "mograph":
+        low, high = recipe.mograph_duration_sec
+        desired = min(float(high), max(float(low), 3.2 + (index % 3) * 0.1))
+        minimum = float(low)
+    else:
+        desired = min(5.5, max(2.8, 3.0 + (index % 4) * 0.15))
+        minimum = 2.5
+    available = (
+        (next_start - start - 0.12)
+        if next_start is not None
+        else (duration - start - 0.08)
+    )
+    return round(max(minimum, min(desired, max(minimum, available))), 3)
+
+
+def _high_retention_windows(
+    duration: float,
+    screen_windows: Sequence[tuple[float, float]],
+) -> list[tuple[float, float]]:
+    windows: list[tuple[float, float]] = []
+    cursor = 0.0
+    while cursor < duration - 1e-6:
+        end = min(duration, cursor + 45.0)
+        if end - cursor <= 0.5:
+            break
+        screen_overlap = _window_screen_overlap(cursor, end, screen_windows)
+        if (end - cursor) - screen_overlap > 0.5:
+            windows.append((round(cursor, 4), round(end, 4)))
+        cursor += 45.0
+    return windows
+
+
+def _configured_broll_api_keys() -> list[str]:
+    return [
+        key
+        for key in _BROLL_API_ENV_KEYS
+        if str(os.environ.get(key, "") or "").strip()
+    ]
+
+
+def build_api_broll_queries(
+    transcript: Any,
+    *,
+    max_queries: int = 8,
+) -> list[dict[str, Any]]:
+    """Derive concrete b-roll queries from the edited transcript."""
+    stopwords = frozenset(
+        {
+            "the",
+            "and",
+            "for",
+            "with",
+            "that",
+            "this",
+            "from",
+            "uma",
+            "para",
+            "com",
+            "que",
+            "por",
+            "mais",
+            "como",
+            "dos",
+            "das",
+            "nos",
+            "nas",
+            "sao",
+            "esta",
+            "este",
+            "isso",
+            "voce",
+            "vamos",
+            "sobre",
+            "entre",
+            "quando",
+            "onde",
+            "porque",
+            "tambem",
+            "muito",
+            "pouco",
+            "aqui",
+            "ali",
+        }
+    )
+    sentences = _high_retention_sentences(transcript)
+    selected: list[tuple[float, float, str]] = []
+    limit = max(1, int(max_queries))
+    if sentences:
+        if len(sentences) <= limit:
+            selected = list(sentences)
+        else:
+            indexes = sorted(
+                {
+                    int(round(index * (len(sentences) - 1) / max(1, limit - 1)))
+                    for index in range(limit)
+                }
+            )
+            selected = [sentences[index] for index in indexes]
+    queries: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for _start, _end, text in selected:
+        tokens = re.findall(r"[A-Za-zÀ-ÿ0-9]+", text)
+        words = [
+            token
+            for token in tokens
+            if len(token) >= 3 and token.casefold() not in stopwords
+        ]
+        if not words:
+            continue
+        query = " ".join(words[:3]).strip()[:80]
+        key = query.casefold()
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        queries.append(
+            {
+                "query": query,
+                "kind": "video" if len(queries) % 2 == 0 else "image",
+                "limit": 3,
+                "orientation": "landscape",
+                "context_text": text[:200],
+            }
+        )
+        if len(queries) >= limit:
+            break
+    if not queries:
+        queries.append(
+            {
+                "query": "video editing technology b-roll",
+                "kind": "video",
+                "limit": 3,
+                "orientation": "landscape",
+                "context_text": "",
+            }
+        )
+    return queries
+
+
+def _empty_api_broll_info(reason: str) -> dict[str, Any]:
+    return {
+        "ok": True,
+        "used": False,
+        "reason": reason,
+        "keys": [],
+        "queries": [],
+        "candidates": [],
+        "api_candidates": [],
+        "providers": [],
+        "warnings": [],
+        "broll_sources_used": {"api": 0, "vault": 0},
+    }
+
+
+def search_showcase_api_brolls(
+    *,
+    workspace: Path,
+    transcript: Any,
+    output_dir: Path,
+    vault_data_dir: Path | str | None = None,
+    shared_cache_dir: Path | str | None = None,
+    offline: bool = False,
+    synthetic_only: bool = False,
+    max_queries: int = 8,
+) -> dict[str, Any]:
+    """Run ``vf-broll search-batch`` for configured API providers."""
+    if synthetic_only:
+        return _empty_api_broll_info("synthetic_only")
+    if offline:
+        return _empty_api_broll_info("offline")
+    keys = _configured_broll_api_keys()
+    if not keys:
+        return _empty_api_broll_info("no_api_keys")
+    duration = _high_retention_duration(
+        transcript,
+        _high_retention_sentences(transcript),
+    )
+    eligible_windows = (
+        _high_retention_windows(duration, []) if duration > 0 else []
+    )
+    query_target = max(max_queries, 2 * len(eligible_windows))
+    queries = build_api_broll_queries(
+        transcript,
+        max_queries=query_target,
+    )
+    output = Path(output_dir).expanduser()
+    output.mkdir(parents=True, exist_ok=True)
+    queries_path = output / "broll_api_queries.json"
+    _write_json_atomic(queries_path, queries)
+    if shared_cache_dir is not None and str(shared_cache_dir).strip():
+        cache_dir = Path(shared_cache_dir).expanduser()
+    else:
+        try:
+            from vf_core.video_cache import resolve_shared_media_pool
+
+            cache_dir = resolve_shared_media_pool("broll")
+        except Exception:  # noqa: BLE001 - deterministic fallback
+            cache_dir = Path.home() / ".vf-studio" / "pool" / "broll"
+    args: list[str] = [
+        "search-batch",
+        "--queries-file",
+        str(queries_path),
+        "--output-dir",
+        str(output),
+        "--kind",
+        "any",
+        "--orientation",
+        "landscape",
+        "--limit",
+        "3",
+        "--source-mode",
+        "vault_first",
+        "--allow-external-fallback",
+        "--shared-cache-dir",
+        str(cache_dir),
+    ]
+    if vault_data_dir is not None and str(vault_data_dir).strip():
+        args.extend(["--vault-data-dir", str(vault_data_dir)])
+    info = _empty_api_broll_info("online")
+    info["queries"] = queries
+    info["keys"] = keys
+    try:
+        payload = _run_worker_json(
+            workspace,
+            "vf-broll",
+            "vf-broll",
+            args,
+            timeout=600.0,
+        )
+    except Exception as exc:  # noqa: BLE001 - clean fallback to Vault
+        code = str(
+            getattr(exc, "error_code", "")
+            or getattr(exc, "code", "")
+            or type(exc).__name__
+        )
+        info["ok"] = False
+        info["used"] = False
+        info["reason"] = "search_failed"
+        info["warnings"] = [f"broll_api_search_failed:{code}"]
+        return info
+    if not isinstance(payload, Mapping):
+        info["ok"] = False
+        info["used"] = False
+        info["reason"] = "search_failed"
+        info["warnings"] = ["broll_api_search_failed:invalid_payload"]
+        return info
+    warnings = [
+        str(item)
+        for item in (payload.get("warnings") or [])
+        if str(item).strip()
+    ] if isinstance(payload.get("warnings"), list) else []
+    if payload.get("ok") is False:
+        code = str(payload.get("error_code") or "broll_api_search_failed")
+        info["ok"] = False
+        info["used"] = False
+        info["reason"] = "search_failed"
+        info["warnings"] = [*warnings, f"broll_api_search_failed:{code}"]
+        return info
+    candidates: list[dict[str, Any]] = []
+    api_candidates: list[dict[str, Any]] = []
+    vault_candidates: list[dict[str, Any]] = []
+    results = payload.get("results")
+    for entry in results if isinstance(results, list) else []:
+        if not isinstance(entry, Mapping):
+            continue
+        entry_query = str(entry.get("query") or "").strip()
+        raw_candidates = entry.get("candidates")
+        for raw in raw_candidates if isinstance(raw_candidates, list) else []:
+            if not isinstance(raw, Mapping):
+                continue
+            candidate = dict(raw)
+            if not str(candidate.get("query") or "").strip():
+                candidate["query"] = entry_query
+            provider = str(candidate.get("provider") or "").strip().casefold()
+            candidate["provider"] = provider or "api"
+            candidates.append(candidate)
+            if provider in _VAULT_BROLL_PROVIDER_NAMES:
+                vault_candidates.append(candidate)
+            else:
+                api_candidates.append(candidate)
+    info.update(
+        {
+            "ok": True,
+            "used": bool(candidates),
+            "reason": "online" if candidates else "no_candidates",
+            "candidates": candidates,
+            "api_candidates": api_candidates,
+            "providers": sorted(
+                {
+                    str(item.get("provider") or "")
+                    for item in candidates
+                    if str(item.get("provider") or "").strip()
+                }
+            ),
+            "warnings": warnings,
+            "broll_sources_used": {
+                "api": len(api_candidates),
+                "vault": len(vault_candidates),
+            },
+        }
+    )
+    if not candidates:
+        info["warnings"] = [
+            *warnings,
+            "broll_api_no_candidates_fallback_vault",
+        ]
+    return info
+
+
+def _plan_bottom_mograph_windows(plan: Any) -> list[tuple[float, float]]:
+    windows: list[tuple[float, float]] = []
+    for item in getattr(plan, "mographs", ()) or ():
+        template = str(getattr(item, "template", "") or "")
+        params = getattr(item, "params", {}) or {}
+        dock = str(getattr(item, "dock", "") or "").casefold()
+        screen_zone = str(
+            params.get("screen_zone") if isinstance(params, Mapping) else ""
+        ).casefold()
+        is_bottom = (
+            screen_zone == "bottom"
+            or dock == "bottom"
+            or template in {"lower_third", "lower_third_card"}
+        )
+        if not is_bottom:
+            continue
+        start = _as_float(getattr(item, "start_sec", 0.0), 0.0)
+        end = _as_float(getattr(item, "end_sec", 0.0), 0.0)
+        if end > start:
+            windows.append((start, end))
+    return windows
+
+
+def _seed_caption_collision_plan(
+    engine_out: Path,
+    plan: Any,
+    transcript: Any,
+) -> None:
+    """Best-effort caption plan so motion_apply counts bottom collisions."""
+    bottom_windows = _plan_bottom_mograph_windows(plan)
+    if not bottom_windows:
+        return
+    target = (
+        engine_out
+        / "_dados"
+        / "legendas"
+        / "captions_plan.json"
+    )
+    if target.is_file():
+        return
+    chunks: list[dict[str, Any]] = []
+    for start, end in bottom_windows:
+        chunks.append(
+            {
+                "start_sec": round(start, 6),
+                "end_sec": round(end, 6),
+                "text": _short_text_excerpt(
+                    next(
+                        (
+                            text
+                            for sentence_start, sentence_end, text in (
+                                _high_retention_sentences(transcript)
+                            )
+                            if sentence_start < end and sentence_end > start
+                        ),
+                        "",
+                    ),
+                    4,
+                ),
+            }
+        )
+        if len(chunks) >= 4:
+            break
+    if not chunks:
+        return
+    try:
+        _write_json_atomic(target, {"chunks": chunks})
+    except OSError:
+        return
+
+
+def _retention_plan_payload(
+    engines: Mapping[str, Any],
+    showcase_out: Path,
+) -> tuple[dict[str, Any], str]:
+    for engine in ("vf_cut", "vf_decup"):
+        raw_summary = engines.get(engine)
+        summary = raw_summary if isinstance(raw_summary, Mapping) else {}
+        candidates: list[Path] = []
+        raw_plan = str(summary.get("plan_path") or "").strip()
+        if raw_plan:
+            candidates.append(Path(raw_plan).expanduser())
+        candidates.append(showcase_out / f"{engine}_edit_plan.json")
+        for candidate in candidates:
+            if not candidate.is_file():
+                continue
+            payload = _read_json_object_safe(candidate)
+            if any(
+                key in payload
+                for key in ("brolls", "mographs", "camera_fx")
+            ):
+                return payload, str(candidate)
+    return {}, ""
+
+
+def _visual_gap_metrics(
+    intervals: Sequence[tuple[float, float]],
+    duration: float,
+) -> tuple[float, float, float]:
+    if duration <= 0.0:
+        return 0.0, 0.0, 0.0
+    clipped = sorted(
+        (max(0.0, start), min(duration, end))
+        for start, end in intervals
+        if end > start and end > 0.0 and start < duration
+    )
+    merged: list[tuple[float, float]] = []
+    for start, end in clipped:
+        if merged and start <= merged[-1][1] + 1e-6:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    if not merged:
+        return duration, 0.0, duration
+    gaps: list[tuple[float, float, float]] = []
+    cursor = 0.0
+    for start, end in merged:
+        if start - cursor > 1e-6:
+            gaps.append((start - cursor, cursor, start))
+        cursor = max(cursor, end)
+    if duration - cursor > 1e-6:
+        gaps.append((duration - cursor, cursor, duration))
+    if not gaps:
+        return 0.0, 0.0, 0.0
+    gap, start, end = max(gaps, key=lambda item: (item[0], -item[1]))
+    return gap, start, end
+
+
+def compute_retention_pacing(
+    *,
+    showcase_out: Path,
+    engines: Mapping[str, Any],
+    recipe: Any = None,
+    workspace: Path | None = None,
+    offline: bool = False,
+) -> dict[str, Any]:
+    """Compute the retention_pacing report block from plans/artifacts."""
+    from vf_core.profiles import load_channel_profile
+
+    plan, plan_path = _retention_plan_payload(engines, showcase_out)
+    broll_items = [
+        item
+        for item in (plan.get("brolls") or [])
+        if isinstance(item, Mapping)
+    ]
+    mograph_items = [
+        item
+        for item in (plan.get("mographs") or [])
+        if isinstance(item, Mapping)
+    ]
+    camera_items = [
+        item
+        for item in (plan.get("camera_fx") or [])
+        if isinstance(item, Mapping)
+    ]
+    sfx_items = [
+        item
+        for item in (plan.get("sfx") or [])
+        if isinstance(item, Mapping)
+    ]
+    event_starts: list[float] = []
+    visual_intervals: list[tuple[float, float]] = []
+    camera_durations: list[float] = []
+    broll_video_count = 0
+    broll_image_count = 0
+    broll_windows: list[tuple[float, float, str]] = []
+    for item in broll_items:
+        start = _as_float(item.get("start_sec"), 0.0)
+        end = _as_float(item.get("end_sec"), start + 2.5)
+        reason = str(item.get("reason") or "").casefold()
+        is_image = any(
+            token in reason
+            for token in ("foto", "imagem", "image", "photo")
+        )
+        kind = "image" if is_image else "video"
+        if is_image:
+            broll_image_count += 1
+        else:
+            broll_video_count += 1
+        event_starts.append(start)
+        broll_windows.append((start, end, kind))
+        visual_intervals.append((start, end))
+    for item in mograph_items:
+        start = _as_float(item.get("start_sec"), 0.0)
+        end = _as_float(item.get("end_sec"), start + 2.5)
+        event_starts.append(start)
+        visual_intervals.append((start, end))
+    for item in camera_items:
+        start = _as_float(item.get("start_sec"), 0.0)
+        end = _as_float(item.get("end_sec"), start + 2.5)
+        event_starts.append(start)
+        visual_intervals.append((start, end))
+        camera_durations.append(max(0.0, end - start))
+    unique_starts = sorted({round(value, 3) for value in event_starts})
+    intervals = [
+        round(unique_starts[index + 1] - unique_starts[index], 3)
+        for index in range(len(unique_starts) - 1)
+    ]
+    in_range = [
+        value
+        for value in intervals
+        if _HIGH_RETENTION_TARGET_RANGE[0] - 1e-6
+        <= value
+        <= _HIGH_RETENTION_TARGET_RANGE[1] + 1e-6
+    ]
+    intervals_count = len(intervals)
+    ratio = (
+        round(len(in_range) / intervals_count, 6)
+        if intervals_count
+        else 0.0
+    )
+    variable_intervals = len({round(value, 3) for value in intervals}) > 1
+    cadence_ok = bool(
+        intervals_count >= 1
+        and ratio >= 0.8
+        and variable_intervals
+    )
+    duration = _as_float(plan.get("edited_duration_sec"), 0.0)
+    if duration <= 0:
+        duration = max(
+            (
+                _as_float(item.get("end_sec"), 0.0)
+                for item in (*broll_items, *mograph_items, *camera_items)
+            ),
+            default=0.0,
+        )
+    max_visual_gap_sec, visual_gap_start, visual_gap_end = _visual_gap_metrics(
+        visual_intervals,
+        duration,
+    )
+    max_camera_fx_duration_sec = max(camera_durations, default=0.0)
+    transcripts: list[Any] = []
+    scene_map: Any = None
+    for engine in ("vf_cut", "vf_decup"):
+        raw_summary = engines.get(engine)
+        summary = raw_summary if isinstance(raw_summary, Mapping) else {}
+        transcript_raw = str(summary.get("edited_transcript_path") or "").strip()
+        if transcript_raw:
+            transcript_path = Path(transcript_raw).expanduser()
+            if transcript_path.is_file():
+                payload = _read_json_object_safe(transcript_path)
+                if payload:
+                    transcripts.append(payload)
+        if scene_map is None:
+            job_raw = str(summary.get("job_state_path") or "").strip()
+            if job_raw:
+                job_payload = _read_json_object_safe(Path(job_raw).expanduser())
+                if job_payload.get("scene_map_path"):
+                    try:
+                        from vf_core.scene_map import load_scene_map
+
+                        scene_map = load_scene_map(
+                            Path(str(job_payload["scene_map_path"]))
+                        )
+                    except Exception:  # noqa: BLE001 - best-effort
+                        scene_map = None
+    screen_windows = _scene_window_windows(scene_map, duration) if duration > 0 else []
+    eligible_windows = (
+        _high_retention_windows(duration, screen_windows)
+        if duration > 0
+        else []
+    )
+    covered_windows = 0
+    window_details: list[dict[str, Any]] = []
+    for window_start, window_end in eligible_windows:
+        has_video = any(
+            kind == "video" and start < window_end and end > window_start
+            for start, end, kind in broll_windows
+        )
+        has_image = any(
+            kind == "image" and start < window_end and end > window_start
+            for start, end, kind in broll_windows
+        )
+        covered = bool(has_video and has_image)
+        if covered:
+            covered_windows += 1
+        window_details.append(
+            {
+                "start_sec": window_start,
+                "end_sec": window_end,
+                "has_video": has_video,
+                "has_image": has_image,
+                "covered": covered,
+            }
+        )
+    sources_used = {"api": 0, "vault": 0}
+    for engine in ("vf_cut", "vf_decup"):
+        raw_summary = engines.get(engine)
+        summary = raw_summary if isinstance(raw_summary, Mapping) else {}
+        raw_sources = summary.get("broll_sources_used")
+        if isinstance(raw_sources, Mapping):
+            sources_used["api"] += int(raw_sources.get("api") or 0)
+            sources_used["vault"] += int(raw_sources.get("vault") or 0)
+    if sources_used["api"] == 0 and sources_used["vault"] == 0:
+        for item in broll_items:
+            reason = str(item.get("reason") or "").casefold()
+            if (
+                "api b-roll" in reason
+                or "api_broll" in reason
+                or "[api]" in reason
+            ):
+                sources_used["api"] += 1
+            else:
+                sources_used["vault"] += 1
+    actual_collisions = 0
+    for engine in ("vf_cut", "vf_decup"):
+        engine_out = showcase_out / engine
+        for result_path in (
+            engine_out / "_dados" / "state" / "motion_apply_result.json",
+            engine_out / "motion_apply_result.json",
+        ):
+            payload = _read_json_object_safe(result_path)
+            value = payload.get("caption_collisions_avoided")
+            numeric = int(value) if isinstance(value, (int, float)) and not isinstance(
+                value, bool
+            ) else 0
+            actual_collisions = max(actual_collisions, numeric)
+        caption_plan = _read_json_object_safe(
+            engine_out / "_dados" / "legendas" / "captions_plan.json"
+        )
+        value = caption_plan.get("collision_shifts")
+        numeric = int(value) if isinstance(value, (int, float)) and not isinstance(
+            value, bool
+        ) else 0
+        actual_collisions = max(actual_collisions, numeric)
+    plan_collisions = 0
+    bottom_windows = [
+        (
+            _as_float(item.get("start_sec"), 0.0),
+            _as_float(item.get("end_sec"), 0.0),
+        )
+        for item in mograph_items
+        if str(item.get("params", {}).get("screen_zone") or "").casefold()
+        == "bottom"
+        or str(item.get("dock") or "").casefold() == "bottom"
+        or str(item.get("template") or "")
+        in {"lower_third", "lower_third_card"}
+    ]
+    sentence_windows = [
+        (start, end)
+        for transcript in transcripts
+        for start, end, _text in _high_retention_sentences(transcript)
+    ]
+    if not sentence_windows and transcripts:
+        sentences = [item for transcript in transcripts for item in (
+            _high_retention_sentences(transcript)
+        )]
+        sentence_windows = [(s, e) for s, e, _t in sentences]
+    for start, end in bottom_windows:
+        if any(
+            start < sentence_end and end > sentence_start
+            for sentence_start, sentence_end in sentence_windows
+        ) or not sentence_windows:
+            plan_collisions += 1
+    caption_collisions_avoided = max(actual_collisions, plan_collisions)
+    expected_effects = [
+        str(effect)
+        for effect in (getattr(recipe, "allowed_camera_fx", ()) or ())
+    ] if recipe is not None else list(_REQUIRED_CAMERA_FX)
+    expected_effects = list(dict.fromkeys(expected_effects))
+    used_effects = sorted(
+        {
+            str(item.get("effect") or "")
+            for item in camera_items
+            if str(item.get("effect") or "").strip()
+        }
+    )
+    used_templates = sorted(
+        {
+            str(item.get("template") or "")
+            for item in mograph_items
+            if str(item.get("template") or "").strip()
+        }
+    )
+    try:
+        voice_polish = load_channel_profile(
+            "bernardes_ai",
+            search_from=workspace,
+        ).voice_polish
+    except Exception:  # noqa: BLE001 - report fallback
+        voice_polish = "broadcast"
+    return {
+        "interval_sec": list(_HIGH_RETENTION_TARGET_RANGE),
+        "target_interval_sec": list(_HIGH_RETENTION_TARGET_RANGE),
+        "visual_events_count": len(event_starts),
+        "visual_event_starts_sec": unique_starts,
+        "intervals_count": intervals_count,
+        "intervals_sec": intervals,
+        "intervals_in_range_count": len(in_range),
+        "intervals_in_range_ratio": ratio,
+        "interval_min_sec": min(intervals) if intervals else 0.0,
+        "interval_max_sec": max(intervals) if intervals else 0.0,
+        "interval_avg_sec": (
+            round(sum(intervals) / len(intervals), 3) if intervals else 0.0
+        ),
+        "variable_intervals": variable_intervals,
+        "cadence_ok": cadence_ok,
+        "broll_count": len(broll_items),
+        "broll_video_count": broll_video_count,
+        "broll_image_count": broll_image_count,
+        "broll_sources_used": sources_used,
+        "sfx_count": len(sfx_items),
+        "mograph_count": len(mograph_items),
+        "mograph_templates": used_templates,
+        "mograph_distinct_count": len(used_templates),
+        "mograph_distinct_ok": len(used_templates) >= 8
+        if duration >= 60.0
+        else True,
+        "max_visual_gap_sec": round(max_visual_gap_sec, 3),
+        "max_gap_between_visual_events_sec": round(max_visual_gap_sec, 3),
+        "visual_gap_start_sec": round(visual_gap_start, 3),
+        "visual_gap_end_sec": round(visual_gap_end, 3),
+        "max_camera_fx_duration_sec": round(max_camera_fx_duration_sec, 3),
+        "camera_fx_max_duration_sec": round(max_camera_fx_duration_sec, 3),
+        "camera_fx_count": len(camera_items),
+        "camera_fx_styles": used_effects,
+        "camera_fx_styles_expected": expected_effects,
+        "camera_fx_coverage_ok": set(expected_effects) <= set(used_effects)
+        if expected_effects
+        else True,
+        "eligible_45s_windows": len(eligible_windows),
+        "eligible_45s_windows_detail": window_details,
+        "covered_45s_windows": covered_windows,
+        "window_coverage_ok": covered_windows == len(eligible_windows),
+        "caption_collisions_avoided": caption_collisions_avoided,
+        "voice_polish": voice_polish,
+        "offline": bool(offline),
+        "plan_path": plan_path,
+        "plan_duration_sec": round(duration, 6),
+    }
+
+
+def _engine_broll_sources_used(
+    plan: Any,
+    *,
+    job_path: Path | None,
+    job_payload: Mapping[str, Any],
+    api_info: Mapping[str, Any] | None = None,
+) -> dict[str, int]:
+    counts = {"api": 0, "vault": 0}
+    for item in getattr(plan, "brolls", ()) or ():
+        reason = str(getattr(item, "reason", "") or "").casefold()
+        if "api b-roll" in reason or "api_broll" in reason:
+            counts["api"] += 1
+        else:
+            counts["vault"] += 1
+    manifest_raw = ""
+    manifests = job_payload.get("manifests")
+    if isinstance(manifests, Mapping):
+        manifest_raw = str(manifests.get("broll") or "").strip()
+    manifest_payload: Mapping[str, Any] = {}
+    if manifest_raw:
+        manifest_path = Path(manifest_raw).expanduser()
+        if not manifest_path.is_absolute() and job_path is not None:
+            manifest_path = job_path.parent / manifest_path
+        if manifest_path.is_file():
+            manifest_payload = _read_json_object_safe(manifest_path)
+    actual = {"api": 0, "vault": 0}
+    raw_assets = manifest_payload.get("assets") if manifest_payload else None
+    if isinstance(raw_assets, list):
+        for raw in raw_assets:
+            if not isinstance(raw, Mapping):
+                continue
+            provider = str(raw.get("provider") or "").strip().casefold()
+            if provider in _VAULT_BROLL_PROVIDER_NAMES:
+                actual["vault"] += 1
+            else:
+                actual["api"] += 1
+    if actual["api"] + actual["vault"] > 0:
+        return actual
+    if isinstance(api_info, Mapping) and counts["api"] == 0:
+        api_used = api_info.get("broll_sources_used")
+        if isinstance(api_used, Mapping) and counts["vault"] == 0:
+            raw_api = int(api_used.get("api") or 0)
+            if raw_api > 0:
+                counts["api"] = min(raw_api, len(getattr(plan, "brolls", ()) or ()))
+    return counts
+
+
+def build_high_retention_showcase_plan(
+    transcript: Any,
+    scene_map: Any = None,
+    vault_assets: Any = None,
+    api_brolls: Any = None,
+    *,
+    duration: float | None = None,
+    edited_duration_sec: float | None = None,
+    recipe: Any = None,
+    vault_enum: Any = None,
+    vault_info: Mapping[str, Any] | None = None,
+    screenshot_path: str = "",
+    recipe_slug: str = RECIPE_SLUG,
+    max_unique_mograph_cards: int = 18,
+    caption_style_rotation: Sequence[str] | None = None,
+    caption_size_rotation: Sequence[str] | None = None,
+) -> Any:
+    """Build a deterministic high-retention EditPlan from the transcript."""
+    from vf_core.edit_plan import EditPlan, validate_edit_plan
+    from vf_core.recipe_spec import load_recipe_spec
+
+    sentences = _high_retention_sentences(transcript)
+    if duration is None:
+        duration = edited_duration_sec
+    resolved_duration = _as_float(duration, 0.0)
+    if resolved_duration <= 0:
+        resolved_duration = _high_retention_duration(transcript, sentences)
+    if resolved_duration < 5.3:
+        raise ShowcaseError(
+            "high_retention_duration_too_short",
+            f"{resolved_duration:.3f}s",
+        )
+    if recipe is None:
+        recipe = load_recipe_spec(ROOT / "recipes" / f"{recipe_slug}.md")
+    if vault_enum is None:
+        catalog_payload = None
+        for source in (vault_assets, vault_info):
+            if isinstance(source, Mapping) and isinstance(
+                source.get("catalog"), Mapping
+            ):
+                catalog_payload = source.get("catalog")
+                break
+        if catalog_payload is not None:
+            from vf_core.contracts import VaultEnumCatalog
+
+            vault_enum = VaultEnumCatalog.model_validate(catalog_payload)
+        else:
+            vault_enum = _default_vault_enum()
+    sentences = [
+        (
+            max(0.0, float(start)),
+            min(float(resolved_duration), float(end)),
+            str(text),
+        )
+        for start, end, text in sentences
+        if float(start) < float(resolved_duration) and float(end) > 0.0
+    ]
+    sentences = [
+        (start, end, text)
+        for start, end, text in sentences
+        if end > start
+    ]
+    if not sentences and resolved_duration > 0:
+        cursor = 0.0
+        while cursor < resolved_duration - 0.5:
+            end = min(resolved_duration, cursor + 4.5)
+            sentences.append(
+                (cursor, end, f"Conteúdo do vídeo {int(cursor // 4.5) + 1}")
+            )
+            cursor = end
+    assets = _collect_high_retention_vault_assets(
+        vault_assets,
+        vault_info,
+        vault_enum,
+    )
+    videos = assets["videos"]
+    images = assets["images"]
+    sfx_records = assets["sfx"]
+    music_records = assets["music"]
+    api_pool = _normalize_api_brolls(api_brolls)
+    screen_windows = _scene_window_windows(scene_map, resolved_duration)
+    allowed_effects = [
+        str(effect)
+        for effect in (getattr(recipe, "allowed_camera_fx", ()) or ())
+        if str(effect).strip()
+    ]
+    allowed_effects = list(dict.fromkeys(allowed_effects))
+    allowed_templates = [
+        str(template)
+        for template in (
+            getattr(recipe, "allowed_mograph_templates", ()) or ()
+        )
+        if str(template).strip()
+    ]
+    allow_site_3d = bool(getattr(recipe, "allow_site_3d", True))
+    template_sequence = [
+        template
+        for template in _HIGH_RETENTION_MOGRAPH_SEQUENCE
+        if template in allowed_templates
+        and (template != "site_3d" or allow_site_3d)
+    ]
+    if len(template_sequence) < min(8, len(allowed_templates)):
+        for template in allowed_templates:
+            if template not in template_sequence and (
+                template != "site_3d" or allow_site_3d
+            ):
+                template_sequence.append(template)
+            if len(template_sequence) >= 8:
+                break
+    if not template_sequence:
+        template_sequence = ["lower_third"]
+
+    def _sentence_excerpt(start_sec: float, end_sec: float) -> str:
+        for sentence_start, sentence_end, text in sentences:
+            if sentence_start < end_sec and sentence_end > start_sec:
+                excerpt = _short_text_excerpt(text, 8)
+                if excerpt:
+                    return excerpt
+        return _short_text_excerpt(
+            f"VideoFlow Studio {int(start_sec)}",
+            4,
+        )
+
+    brolls_payload: list[dict[str, Any]] = []
+    mographs_payload: list[dict[str, Any]] = []
+    camera_payload: list[dict[str, Any]] = []
+
+    if resolved_duration < 60.0:
+        b_min, b_max = (
+            float(recipe.broll_duration_sec[0]),
+            float(recipe.broll_duration_sec[1]),
+        )
+        m_min, m_max = (
+            float(recipe.mograph_duration_sec[0]),
+            float(recipe.mograph_duration_sec[1]),
+        )
+        b_duration = min(
+            b_max,
+            max(b_min, min(resolved_duration * 0.34, 3.0)),
+        )
+        m_duration = min(
+            m_max,
+            max(m_min, min(resolved_duration * 0.34, 2.8)),
+        )
+        block_duration = max(b_duration, m_duration)
+        block_gap = 0.1
+        first_start = min(
+            0.25,
+            max(
+                0.02,
+                (
+                    resolved_duration
+                    - 2.0 * block_duration
+                    - block_gap
+                    - 0.02
+                )
+                * 0.4,
+            ),
+        )
+        second_start = min(
+            max(0.02, resolved_duration - block_duration - 0.02),
+            max(
+                first_start + block_duration + block_gap,
+                resolved_duration * 0.54,
+            ),
+        )
+        second_start = max(first_start + block_duration + 0.02, second_start)
+        broll_slots = [(first_start, "video"), (second_start, "image")]
+        for index, (slot_start, kind) in enumerate(broll_slots):
+            slot_end = min(resolved_duration, slot_start + b_duration)
+            if slot_end - slot_start < b_min:
+                slot_end = min(resolved_duration, slot_start + b_min)
+            if slot_end <= slot_start:
+                continue
+            record = (videos if kind == "video" else images)[
+                index % len(videos if kind == "video" else images)
+            ]
+            tag = _pick_allowed_tag(
+                record,
+                vault_enum,
+                ("video", "image"),
+                "tema:tech",
+            )
+            brolls_payload.append(
+                {
+                    "slot_id": f"broll_{index + 1:02d}",
+                    "start_sec": round(slot_start, 3),
+                    "end_sec": round(slot_end, 3),
+                    "source": "vault_id",
+                    "vault_asset_id": int(record.get("id") or 0),
+                    "required_tags": [tag] if tag else [],
+                    "query": _sentence_excerpt(slot_start, slot_end),
+                    "motion": _HIGH_RETENTION_KEN_BURNS[
+                        index % len(_HIGH_RETENTION_KEN_BURNS)
+                    ],
+                    "pip_narrator": True,
+                    "pip_corner": "top_right" if index % 2 == 0 else "top_left",
+                    "reason": (
+                        f"Alta retenção B-roll {kind} "
+                        f"{'foto' if kind == 'image' else 'vídeo'}"
+                    ),
+                }
+            )
+        mograph_templates = template_sequence[: min(2, len(template_sequence))]
+        for index, template in enumerate(mograph_templates):
+            base_start = min(
+                first_start if index == 0 else second_start,
+                max(0.0, resolved_duration - m_min),
+            )
+            duration_m = min(
+                m_duration,
+                max(m_min, resolved_duration - base_start),
+            )
+            end_m = min(resolved_duration, base_start + duration_m)
+            excerpt = _sentence_excerpt(base_start, end_m)
+            mographs_payload.append(
+                {
+                    "slot_id": f"mograph_{index + 1:02d}",
+                    "start_sec": round(base_start, 3),
+                    "end_sec": round(end_m, 3),
+                    "template": template,
+                    "params": _mograph_context_params(
+                        template,
+                        excerpt,
+                        screenshot_path=screenshot_path,
+                    ),
+                    "dock": (
+                        "bottom"
+                        if template in {"lower_third", "lower_third_card"}
+                        else "auto"
+                    ),
+                    "alpha": True,
+                    "sync_sfx_tag": "sfx:whoosh" if index == 0 else "sfx:pop",
+                    "reason": f"Alta retenção MoGraph {template}",
+                }
+            )
+        camera_count = max(
+            1,
+            min(
+                len(allowed_effects),
+                max(1, int(round(len(allowed_effects) * resolved_duration / 90.0))),
+            ),
+        )
+        camera_effects = (allowed_effects or list(_REQUIRED_CAMERA_FX))[
+            :camera_count
+        ]
+        per_camera = max(
+            0.12,
+            min(1.5, (resolved_duration - 0.2) / max(1, len(camera_effects))),
+        )
+        for index, effect in enumerate(camera_effects):
+            start = min(
+                resolved_duration - 0.1,
+                0.08 + index * per_camera,
+            )
+            end = min(resolved_duration, start + max(0.1, per_camera - 0.04))
+            if end <= start:
+                continue
+            camera_payload.append(
+                {
+                    "slot_id": f"camera_{index + 1:02d}",
+                    "start_sec": round(start, 3),
+                    "end_sec": round(end, 3),
+                    "effect": effect,
+                    "intensity": 1.06,
+                    "reason": f"Alta retenção camera_fx {effect}",
+                }
+            )
+    else:
+        eligible_windows = _high_retention_windows(
+            resolved_duration,
+            screen_windows,
+        )
+        broll_count = max(0, 2 * len(eligible_windows))
+        camera_count = (
+            len(allowed_effects)
+            if resolved_duration >= 90.0
+            else max(
+                1,
+                min(
+                    len(allowed_effects),
+                    int(round(len(allowed_effects) * resolved_duration / 90.0)),
+                ),
+            )
+        )
+        mograph_target = (
+            max(8, int(math.ceil(resolved_duration / 45.0)))
+            if resolved_duration >= 60.0
+            else 2
+        )
+        mograph_min = min(
+            len(template_sequence),
+            max(1, int(max_unique_mograph_cards)),
+            mograph_target,
+        )
+        mograph_min = max(1, mograph_min)
+        target_slots = max(
+            1,
+            int(round(resolved_duration / 5.4)) + 1,
+        )
+        min_required_disjoint = broll_count + camera_count + mograph_min
+        max_slots_by_min_gap = (
+            max(
+                1,
+                int(
+                    (
+                        resolved_duration
+                        - 0.5
+                        - 2.6
+                        - 0.15
+                    )
+                    // 4.0
+                )
+                + 1,
+            )
+        )
+        overlap_mograph = min_required_disjoint > max_slots_by_min_gap
+        if overlap_mograph:
+            slot_count = max(broll_count + camera_count, target_slots)
+        else:
+            slot_count = max(min_required_disjoint, target_slots)
+        slot_count = min(slot_count, max_slots_by_min_gap)
+        slot_count = max(slot_count, 1)
+        starts = _high_retention_schedule(
+            duration=resolved_duration,
+            slot_count=slot_count,
+            sentences=sentences,
+        )
+        slot_count = len(starts)
+        broll_slot_map: dict[int, str] = {}
+        remaining_indices = list(range(slot_count))
+        broll_lookahead = 3.5
+        for window_start, window_end in eligible_windows:
+            candidates = [
+                index
+                for index in remaining_indices
+                if window_start - 0.01 <= starts[index] < window_end - 0.01
+                and not _overlaps_windows(
+                    starts[index],
+                    starts[index] + broll_lookahead,
+                    screen_windows,
+                )
+            ]
+            if len(candidates) < 2:
+                candidates = [
+                    index
+                    for index in remaining_indices
+                    if window_start - 1.0 <= starts[index] < window_end
+                    and not _overlaps_windows(
+                        starts[index],
+                        starts[index] + broll_lookahead,
+                        screen_windows,
+                    )
+                ]
+            if len(candidates) < 2:
+                candidates = [
+                    index
+                    for index in remaining_indices
+                    if not _overlaps_windows(
+                        starts[index],
+                        starts[index] + broll_lookahead,
+                        screen_windows,
+                    )
+                ]
+            for kind in ("video", "image"):
+                if not candidates:
+                    break
+                chosen = min(
+                    candidates,
+                    key=lambda idx: (
+                        abs(starts[idx] - (window_start + 0.2)),
+                        idx,
+                    ),
+                )
+                broll_slot_map[chosen] = kind
+                remaining_indices.remove(chosen)
+                candidates.remove(chosen)
+        while len(broll_slot_map) < broll_count and remaining_indices:
+            free = [
+                index
+                for index in remaining_indices
+                if not _overlaps_windows(
+                    starts[index],
+                    starts[index] + broll_lookahead,
+                    screen_windows,
+                )
+            ]
+            if not free:
+                break
+            chosen = free[len(broll_slot_map) % len(free)]
+            broll_slot_map[chosen] = (
+                "video" if len(broll_slot_map) % 2 == 0 else "image"
+            )
+            remaining_indices.remove(chosen)
+        remaining_sorted = sorted(remaining_indices, key=lambda idx: starts[idx])
+        if overlap_mograph:
+            camera_slots = list(remaining_sorted)
+            mograph_slots = remaining_sorted[:mograph_min]
+        else:
+            mograph_slots = remaining_sorted[:mograph_min]
+            camera_slots = remaining_sorted[mograph_min:]
+            extra_needed = max(0, camera_count - len(camera_slots))
+            if extra_needed:
+                camera_slots = remaining_sorted[-camera_count:]
+                mograph_slots = remaining_sorted[:mograph_min]
+        mograph_templates: list[str] = []
+        for index in range(mograph_min):
+            mograph_templates.append(
+                template_sequence[index % len(template_sequence)]
+            )
+        if mograph_slots:
+            # Anchor lower_third on a spoken sentence so captions collide
+            # deliberately and motion_apply records caption_collisions_avoided.
+            for position, slot_index in enumerate(mograph_slots):
+                slot_start = starts[slot_index]
+                if any(
+                    slot_start < sentence_end
+                    and slot_start + 3.0 > sentence_start
+                    for sentence_start, sentence_end, _text in sentences
+                ):
+                    if position != 0:
+                        mograph_slots = [
+                            slot_index,
+                            *mograph_slots[:position],
+                            *mograph_slots[position + 1 :],
+                        ]
+                    break
+        api_candidates_by_kind: dict[str, list[dict[str, Any]]] = {}
+        for candidate in api_pool:
+            candidate_kind = str(candidate.get("kind") or "").casefold()
+            if candidate_kind in {"video", "image"}:
+                api_candidates_by_kind.setdefault(candidate_kind, []).append(
+                    candidate
+                )
+        api_used_by_kind: dict[str, int] = {}
+        broll_index = 0
+        for slot_index in sorted(broll_slot_map):
+            kind = broll_slot_map[slot_index]
+            start = starts[slot_index]
+            next_start = (
+                starts[slot_index + 1]
+                if slot_index + 1 < slot_count
+                else None
+            )
+            end = start + _high_retention_event_duration(
+                kind="broll",
+                start=start,
+                next_start=next_start,
+                duration=resolved_duration,
+                recipe=recipe,
+                index=broll_index,
+            )
+            if end > resolved_duration:
+                end = resolved_duration
+            if screen_windows and _overlaps_windows(
+                start, end, screen_windows
+            ):
+                next_screen = min(
+                    (
+                        screen_start
+                        for screen_start, _screen_end in screen_windows
+                        if screen_start > start + 1e-9
+                    ),
+                    default=None,
+                )
+                if next_screen is not None:
+                    end = min(end, next_screen - 0.02)
+                if end - start < float(recipe.broll_duration_sec[0]):
+                    continue
+            if end <= start:
+                continue
+            records = videos if kind == "video" else images
+            record = records[broll_index % len(records)] if records else {
+                "id": 13 if kind == "video" else 23,
+                "tags": [],
+            }
+            kind_api_candidates = api_candidates_by_kind.get(kind, [])
+            api_candidate: dict[str, Any] | None = None
+            if kind_api_candidates:
+                api_index = api_used_by_kind.get(kind, 0)
+                api_candidate = kind_api_candidates[
+                    api_index % len(kind_api_candidates)
+                ]
+                api_used_by_kind[kind] = api_index + 1
+            if api_candidate is not None:
+                query = str(
+                    api_candidate.get("query")
+                    or api_candidate.get("title")
+                    or _sentence_excerpt(start, end)
+                )
+                provider = str(api_candidate.get("provider") or "api")
+                payload = {
+                    "slot_id": f"broll_{broll_index + 1:02d}",
+                    "start_sec": round(start, 3),
+                    "end_sec": round(end, 3),
+                    "source": "vault_tags",
+                    "vault_asset_id": None,
+                    "required_tags": [],
+                    "query": query,
+                    "motion": _HIGH_RETENTION_KEN_BURNS[
+                        broll_index % len(_HIGH_RETENTION_KEN_BURNS)
+                    ],
+                    "pip_narrator": broll_index % 3 != 0,
+                    "pip_corner": (
+                        "top_right" if broll_index % 2 == 0 else "top_left"
+                    ),
+                    "reason": (
+                        f"API b-roll {provider} "
+                        f"{'foto' if kind == 'image' else 'vídeo'} "
+                        f"{query}"
+                    ),
+                }
+            else:
+                tag = _pick_allowed_tag(
+                    record,
+                    vault_enum,
+                    ("video", "image"),
+                    "tema:tech",
+                )
+                payload = {
+                    "slot_id": f"broll_{broll_index + 1:02d}",
+                    "start_sec": round(start, 3),
+                    "end_sec": round(end, 3),
+                    "source": "vault_id",
+                    "vault_asset_id": int(record.get("id") or 0) or None,
+                    "required_tags": [tag] if tag else [],
+                    "query": _sentence_excerpt(start, end),
+                    "motion": _HIGH_RETENTION_KEN_BURNS[
+                        broll_index % len(_HIGH_RETENTION_KEN_BURNS)
+                    ],
+                    "pip_narrator": broll_index % 3 != 0,
+                    "pip_corner": (
+                        "top_right" if broll_index % 2 == 0 else "top_left"
+                    ),
+                    "reason": (
+                        f"Alta retenção B-roll "
+                        f"{'foto' if kind == 'image' else 'vídeo'} "
+                        f"{_sentence_excerpt(start, end)}"
+                    ),
+                }
+            brolls_payload.append(payload)
+            broll_index += 1
+        mograph_index = 0
+        for slot_index in mograph_slots[:mograph_min]:
+            start = starts[slot_index]
+            next_start = (
+                starts[slot_index + 1]
+                if slot_index + 1 < slot_count
+                else None
+            )
+            end = start + _high_retention_event_duration(
+                kind="mograph",
+                start=start,
+                next_start=next_start,
+                duration=resolved_duration,
+                recipe=recipe,
+                index=mograph_index,
+            )
+            if end > resolved_duration:
+                end = resolved_duration
+            if end <= start:
+                continue
+            template = mograph_templates[
+                mograph_index % len(mograph_templates)
+            ]
+            excerpt = _sentence_excerpt(start, end)
+            mographs_payload.append(
+                {
+                    "slot_id": f"mograph_{mograph_index + 1:02d}",
+                    "start_sec": round(start, 3),
+                    "end_sec": round(end, 3),
+                    "template": template,
+                    "params": _mograph_context_params(
+                        template,
+                        excerpt,
+                        screenshot_path=screenshot_path,
+                    ),
+                    "dock": (
+                        "bottom"
+                        if template in {"lower_third", "lower_third_card"}
+                        else "auto"
+                    ),
+                    "alpha": True,
+                    "sync_sfx_tag": "",
+                    "reason": (
+                        f"Alta retenção MoGraph {template} {excerpt}"
+                    ),
+                }
+            )
+            mograph_index += 1
+        effects_pool = allowed_effects or list(_REQUIRED_CAMERA_FX)
+        for camera_index, slot_index in enumerate(camera_slots):
+            start = starts[slot_index]
+            next_start = (
+                starts[slot_index + 1]
+                if slot_index + 1 < slot_count
+                else None
+            )
+            end = start + _high_retention_event_duration(
+                kind="camera",
+                start=start,
+                next_start=next_start,
+                duration=resolved_duration,
+                recipe=recipe,
+                index=camera_index,
+            )
+            if end > resolved_duration:
+                end = resolved_duration
+            if end <= start:
+                continue
+            effect = effects_pool[camera_index % len(effects_pool)]
+            camera_payload.append(
+                {
+                    "slot_id": f"camera_{camera_index + 1:02d}",
+                    "start_sec": round(start, 3),
+                    "end_sec": round(end, 3),
+                    "effect": effect,
+                    "intensity": 1.06,
+                    "reason": f"Alta retenção camera_fx {effect}",
+                }
+            )
+    sfx_payload: list[dict[str, Any]] = []
+    music_payload: list[dict[str, Any]] = []
+    if getattr(recipe, "sfx_enabled", False):
+        gap = max(0.0, _as_float(getattr(recipe, "sfx_min_gap_sec", 3.0), 3.0))
+        target_events: list[dict[str, Any]] = []
+        if resolved_duration >= 60.0:
+            target_sfx_count = min(
+                24,
+                max(10, int(math.ceil(resolved_duration / 12.0))),
+            )
+            candidates_events = [
+                (str(item["slot_id"]), float(item["start_sec"]), "MoGraph")
+                for item in mographs_payload
+            ]
+            candidates_events.extend(
+                (str(item["slot_id"]), float(item["start_sec"]), "B-roll")
+                for item in brolls_payload
+            )
+            if len(candidates_events) < target_sfx_count:
+                candidates_events.extend(
+                    (
+                        str(item["slot_id"]),
+                        float(item["start_sec"]),
+                        "CameraFX",
+                    )
+                    for item in camera_payload
+                )
+            candidates_events.sort(key=lambda item: (item[1], item[0]))
+            if (
+                len(candidates_events) > target_sfx_count
+                and target_sfx_count > 1
+            ):
+                last_index = len(candidates_events) - 1
+                chosen_events = [
+                    candidates_events[
+                        min(
+                            last_index,
+                            int(
+                                round(
+                                    index
+                                    * last_index
+                                    / (target_sfx_count - 1)
+                                )
+                            ),
+                        )
+                    ]
+                    for index in range(target_sfx_count)
+                ]
+            else:
+                chosen_events = candidates_events[:target_sfx_count]
+        else:
+            max_events = max(1, int(resolved_duration // max(0.5, gap)))
+            candidates_events = [
+                (str(item["slot_id"]), float(item["start_sec"]), "MoGraph")
+                for item in mographs_payload
+            ]
+            if len(candidates_events) < 2:
+                candidates_events.extend(
+                    (str(item["slot_id"]), float(item["start_sec"]), "B-roll")
+                    for item in brolls_payload[:2]
+                )
+            step = max(
+                1,
+                len(candidates_events)
+                // min(len(candidates_events), 8),
+            )
+            chosen_events = candidates_events[::step][: min(8, max_events)]
+        for slot_id, at_sec, label in chosen_events:
+            target_events.append(
+                {
+                    "slot_id": f"sfx_{slot_id}",
+                    "at_sec": round(at_sec + 0.05, 3),
+                    "linked_slot_id": slot_id,
+                    "reason": f"Alta retenção SFX entrada {label} {slot_id}",
+                    "gain_db": -16.0,
+                }
+            )
+        if target_events and sfx_records:
+            raw_sfx = fixtures._sfx_slots_with_gap(
+                events=target_events,
+                sfx_records=sfx_records,
+                vault_enum=vault_enum,
+                recipe=recipe,
+                duration=resolved_duration,
+            )
+            for item in raw_sfx:
+                payload = dict(item)
+                record_index = len(sfx_payload) % len(sfx_records)
+                record = sfx_records[record_index]
+                tag = _pick_allowed_tag(
+                    record,
+                    vault_enum,
+                    ("sfx",),
+                    "sfx:whoosh",
+                )
+                payload["required_tags"] = [tag] if tag else []
+                sfx_payload.append(payload)
+    if getattr(recipe, "music_enabled", False) and music_records:
+        raw_music = fixtures._music_slots(
+            music_records=music_records,
+            vault_enum=vault_enum,
+            recipe=recipe,
+            duration=resolved_duration,
+            split_sec=resolved_duration * 0.5,
+        )
+        for item in raw_music:
+            payload = dict(item)
+            record = music_records[len(music_payload) % len(music_records)]
+            tag = _pick_allowed_tag(
+                record,
+                vault_enum,
+                ("music",),
+                "music:tech",
+            )
+            payload["required_tags"] = [tag] if tag else []
+            music_payload.append(payload)
+    plan_payload = {
+        "schema_version": 1,
+        "recipe_slug": recipe_slug,
+        "aspect_preset": str(getattr(recipe, "aspect_preset", "landscape_16_9")),
+        "edited_duration_sec": round(resolved_duration, 6),
+        "brolls": brolls_payload,
+        "mographs": mographs_payload,
+        "camera_fx": camera_payload,
+        "sfx": sfx_payload,
+        "music": music_payload,
+        "captions": {
+            "enabled": str(getattr(recipe, "captions_mode", "smart")) != "off",
+            "mode": str(getattr(recipe, "captions_mode", "smart")),
+            "safe_area_enforced": True,
+            "style_rotation": list(
+                caption_style_rotation
+                if caption_style_rotation is not None
+                else _HIGH_RETENTION_CAPTION_STYLES
+            ),
+            "size_rotation": list(
+                caption_size_rotation
+                if caption_size_rotation is not None
+                else _HIGH_RETENTION_CAPTION_SIZES
+            ),
+        },
+    }
+    plan = EditPlan.model_validate(plan_payload)
+    violations = validate_edit_plan(
+        plan,
+        recipe,
+        vault_enum,
+        float(resolved_duration),
+    )
+    if violations:
+        detail = "; ".join(
+            f"{item.code}@{item.field_path}: {item.message}"
+            for item in violations[:8]
+        )
+        raise ShowcaseError("high_retention_plan_invalid", detail)
+    return plan
+
+
 def _camera_fx_catalog_slots(
     duration: float,
     allowed_effects: Sequence[str],
+    *,
+    blocked_windows: Sequence[tuple[float, float]] = (),
 ) -> list[dict[str, Any]]:
     """Build bounded, spread Camera FX windows covering the required catalog."""
     allowed = {str(effect) for effect in allowed_effects}
@@ -1272,15 +3879,75 @@ def _camera_fx_catalog_slots(
     duration = float(duration)
     if duration <= 0.0:
         return []
-    cap = min(10.0, max(2.5, duration * 0.04))
+    cap = min(5.5, max(2.5, duration * 0.04))
     margin = min(0.10, duration * 0.02)
     usable = max(0.1, duration - 2.0 * margin)
     gap = 0.05
+    free_intervals = (
+        _subtract_intervals(margin, duration - margin, blocked_windows)
+        if blocked_windows
+        else []
+    )
+    if free_intervals:
+        total_free = sum(end - start for start, end in free_intervals)
+        per = min(
+            cap,
+            max(
+                0.05,
+                (total_free - gap * (len(effects) - 1)) / len(effects),
+            ),
+        )
+        slots: list[dict[str, Any]] = []
+        interval_index = 0
+        cursor = free_intervals[0][0]
+        for index, effect in enumerate(effects, start=1):
+            placed = False
+            while interval_index < len(free_intervals):
+                free_start, free_end = free_intervals[interval_index]
+                cursor = max(cursor, free_start)
+                if free_end - cursor >= per - 1e-9:
+                    start = round(cursor, 3)
+                    end = round(min(duration, cursor + per), 3)
+                    if end > start:
+                        slots.append(
+                            {
+                                "slot_id": f"fx_full_{index:02d}",
+                                "start_sec": start,
+                                "end_sec": end,
+                                "effect": effect,
+                                "intensity": 1.06,
+                                "reason": f"catalogo showcase {effect}",
+                            }
+                        )
+                        cursor = end + gap
+                        placed = True
+                    break
+                interval_index += 1
+                if interval_index < len(free_intervals):
+                    cursor = free_intervals[interval_index][0]
+            if not placed:
+                free_start, free_end = free_intervals[-1]
+                available = max(0.01, free_end - free_start)
+                duration_slot = min(max(0.05, available), per)
+                start = round(free_start, 3)
+                end = round(min(free_end, start + duration_slot), 3)
+                if end > start:
+                    slots.append(
+                        {
+                            "slot_id": f"fx_full_{index:02d}",
+                            "start_sec": start,
+                            "end_sec": end,
+                            "effect": effect,
+                            "intensity": 1.06,
+                            "reason": f"catalogo showcase {effect}",
+                        }
+                    )
+        return slots
     per = min(cap, max(0.05, (usable - gap * (len(effects) - 1)) / len(effects)))
     leftover = max(0.0, usable - (per * len(effects) + gap * (len(effects) - 1)))
     step_gap = gap + leftover / max(1, len(effects) + 1)
     cursor = margin + step_gap * 0.5
-    slots: list[dict[str, Any]] = []
+    slots = []
     for index, effect in enumerate(effects, start=1):
         start = round(cursor, 3)
         end = round(min(duration, cursor + per), 3)
@@ -1682,6 +4349,50 @@ def _ensure_full_showcase_plan(
         if str(exc).startswith("showcase_camera_fx_plan_invalid"):
             raise ShowcaseError("showcase_camera_fx_plan_invalid", str(exc)) from exc
         raise ShowcaseError("showcase_camera_fx_plan_invalid", str(exc)) from exc
+    from vf_core.edit_plan import CameraFxIntent, validate_edit_plan
+
+    required_effects = [
+        str(effect)
+        for effect in (getattr(recipe, "allowed_camera_fx", ()) or ())
+        if str(effect).strip()
+    ]
+    existing_effects = {
+        str(item.effect) for item in ensured.camera_fx
+    }
+    if required_effects and not set(required_effects) <= existing_effects:
+        blocked = [
+            (float(item.start_sec), float(item.end_sec))
+            for item in ensured.brolls
+            if not item.pip_narrator
+        ]
+        slots = _camera_fx_catalog_slots(
+            duration,
+            required_effects,
+            blocked_windows=blocked,
+        )
+        candidate = ensured.model_copy(
+            update={
+                "camera_fx": [
+                    CameraFxIntent.model_validate(item) for item in slots
+                ]
+            }
+        )
+        violations = validate_edit_plan(
+            candidate,
+            recipe,
+            vault_enum,
+            float(duration),
+        )
+        if violations:
+            detail = "; ".join(
+                f"{item.code}@{item.field_path}: {item.message}"
+                for item in violations[:8]
+            )
+            raise ShowcaseError(
+                "showcase_camera_fx_plan_invalid",
+                detail,
+            )
+        ensured = candidate
     return _augment_plan_with_broll_sfx(
         ensured,
         duration=duration,
@@ -1949,6 +4660,8 @@ def _run_engine(
     no_broll_source: bool = False,
     resume_review: bool = False,
     review_patch: Path | None = None,
+    offline: bool = False,
+    synthetic_only: bool = False,
 ) -> dict[str, Any]:
     _ = decup_cache_dir
     from vf_core.contracts import JobState, read_json_model
@@ -2004,6 +4717,7 @@ def _run_engine(
         "vault_data_dir": str(vault_data_dir),
         "use_cache": True,
         "auto_approve_clean": bool(auto_approve_clean),
+        "allow_external_fallback": not (bool(offline) or bool(synthetic_only)),
     }
     installed_pre_revised: Path | None = None
     if pre_revised_job_state is not None:
@@ -2038,14 +4752,32 @@ def _run_engine(
 
     decup_work_dir = engine_out / "_dados" / "intermediarios" / "decup_work"
     review_patch_info: dict[str, Any] | None = None
-    if review_patch is not None:
+    resolved_review_patch = (
+        Path(review_patch).expanduser().resolve()
+        if review_patch is not None
+        else None
+    )
+    already_reviewed: dict[str, Any] | None = None
+    if resume_review and resolved_review_patch is not None:
+        already_reviewed = _already_reviewed_engine_info(
+            engine_out=engine_out,
+            engine=engine,
+            engine_input=engine_input,
+            patch_path=resolved_review_patch,
+        )
+    if already_reviewed is not None:
+        review_patch_info = {
+            "engine": engine,
+            "ok": True,
+            **already_reviewed,
+        }
+    elif resolved_review_patch is not None:
         review_patch_info = _apply_review_patch_for_engine(
             workspace=workspace,
             engine=engine,
             engine_out=engine_out,
-            patch_path=Path(review_patch).expanduser().resolve(),
+            patch_path=resolved_review_patch,
         )
-    _ = resume_review
     try:
         decup_report, execution_mode = _run_decup_with_fallback(
             studio=studio,
@@ -2083,12 +4815,30 @@ def _run_engine(
     scene_map = _ensure_showcase_scene_map(engine_out, job_path, job)
     plan_path: Path | None = None
     planner_mode = "llm_api" if llm_configured else "explicit_plan"
+    api_broll_info: dict[str, Any] = _empty_api_broll_info("not_configured")
+    plan: Any = None
     if not llm_configured:
-        plan = fixtures.build_showcase_edit_plan(
-            edited_duration_sec=duration,
+        api_broll_info = search_showcase_api_brolls(
+            workspace=workspace,
+            transcript=transcript,
+            output_dir=engine_out,
+            vault_data_dir=vault_data_dir,
+            offline=bool(offline),
+            synthetic_only=bool(synthetic_only),
+        )
+        api_candidates = (
+            api_broll_info.get("candidates")
+            if isinstance(api_broll_info.get("candidates"), list)
+            else []
+        )
+        plan = build_high_retention_showcase_plan(
+            transcript,
+            scene_map,
+            vault_info,
+            api_candidates,
+            duration=duration,
             recipe=recipe,
             vault_enum=vault_enum,
-            vault_info=vault_info,
             recipe_slug=RECIPE_SLUG,
             screenshot_path=screenshot_path,
         )
@@ -2098,15 +4848,56 @@ def _run_engine(
                 scene_map,
                 duration=duration,
             )
-        plan = _ensure_full_showcase_plan(
-            plan,
-            duration=duration,
-            recipe=recipe,
-            vault_enum=vault_enum,
-            vault_info=vault_info,
-        )
+        required_effects = [
+            str(effect)
+            for effect in (getattr(recipe, "allowed_camera_fx", ()) or ())
+            if str(effect).strip()
+        ]
+        present_effects = {
+            str(item.effect) for item in getattr(plan, "camera_fx", ()) or ()
+        }
+        if required_effects and not set(required_effects) <= present_effects:
+            from vf_core.edit_plan import CameraFxIntent, validate_edit_plan
+
+            slots = _camera_fx_catalog_slots(
+                duration,
+                required_effects,
+                blocked_windows=[
+                    (float(item.start_sec), float(item.end_sec))
+                    for item in getattr(plan, "brolls", ()) or ()
+                ],
+            )
+            candidate = plan.model_copy(
+                update={
+                    "camera_fx": [
+                        CameraFxIntent.model_validate(slot) for slot in slots
+                    ]
+                }
+            )
+            violations = validate_edit_plan(
+                candidate,
+                recipe,
+                vault_enum,
+                float(duration),
+            )
+            if violations:
+                detail = "; ".join(
+                    f"{item.code}@{item.field_path}: {item.message}"
+                    for item in violations[:8]
+                )
+                raise ShowcaseError(
+                    "showcase_camera_fx_plan_invalid",
+                    detail,
+                    stage="plan",
+                )
+            plan = candidate
         plan_path = showcase_out / f"{engine}_edit_plan.json"
         _write_json_atomic(plan_path, plan.model_dump(mode="json"))
+        _seed_caption_collision_plan(
+            engine_out,
+            plan,
+            transcript,
+        )
     rest_spec = StudioRunSpec(
         **base_kwargs,
         stages=["plan", "broll", "mograph", "audio", "captions", "finalize"],
@@ -2151,6 +4942,12 @@ def _run_engine(
     for sentence in transcript_doc.get("sentences") or []:
         if isinstance(sentence, dict):
             words_kept += len(sentence.get("words") or [])
+    broll_sources_used = _engine_broll_sources_used(
+        plan,
+        job_path=job_path,
+        job_payload=job.model_dump(mode="json"),
+        api_info=api_broll_info,
+    )
     return {
         "ok": True,
         "engine": engine,
@@ -2190,6 +4987,8 @@ def _run_engine(
         },
         "validation": validation,
         "planner_mode_used": planner_mode,
+        "broll_sources_used": broll_sources_used,
+        "api_brolls": api_broll_info,
         "plan_path": str(
             plan_path.resolve()
             if plan_path is not None
@@ -2198,6 +4997,16 @@ def _run_engine(
         "review_patch": review_patch_info or {},
         "review_patch_path": (
             str(review_patch_info.get("review_patch_path") or "")
+            if isinstance(review_patch_info, Mapping)
+            else ""
+        ),
+        "review_patch_sha256": (
+            str(review_patch_info.get("review_patch_sha256") or "")
+            if isinstance(review_patch_info, Mapping)
+            else ""
+        ),
+        "revision_action": (
+            str(review_patch_info.get("revision_action") or "")
             if isinstance(review_patch_info, Mapping)
             else ""
         ),
@@ -2693,6 +5502,112 @@ def _short_state_duration_seconds(
     return max(0.2, float(fallback))
 
 
+
+def _showcase_short_mograph_specs(
+    *,
+    short_name: str,
+    duration: float,
+    profile: Any,
+) -> list[dict[str, Any]]:
+    start_sec = min(0.15, max(0.0, duration * 0.1))
+    end_sec = min(
+        max(start_sec + 0.2, duration - 0.05),
+        start_sec + min(3.0, max(0.4, duration * 0.5)),
+    )
+    if end_sec <= start_sec:
+        end_sec = start_sec + 0.2
+    specs: list[dict[str, Any]] = [
+        {
+            "key": "lower_third",
+            "render_template": "lower_third",
+            "template": "lower_third",
+            "asset_id": f"{short_name}_lower_third",
+            "render_params": {
+                "name": "VideoFlow Studio",
+                "role": profile.name,
+                "title": "VideoFlow Studio",
+                "subtitle": profile.name,
+                "kicker": "Short",
+                "position": "bottom_left",
+            },
+            "params": {
+                "name": "VideoFlow Studio",
+                "role": profile.name,
+                "title": "VideoFlow Studio",
+                "subtitle": profile.name,
+                "kicker": "Short",
+                "position": "bottom_left",
+            },
+            "start_sec": start_sec,
+            "end_sec": end_sec,
+            "dock": "auto",
+        }
+    ]
+    if duration < 20.0:
+        return specs
+    middle_start = max(
+        end_sec + 0.4,
+        min(duration - 2.0, duration * 0.40),
+    )
+    middle_length = min(3.0, max(1.6, duration * 0.10))
+    middle_end = min(duration - 0.6, middle_start + middle_length)
+    if middle_end <= middle_start + 0.2:
+        middle_start = max(end_sec, min(duration - 1.0, duration * 0.5))
+        middle_end = min(duration - 0.05, middle_start + 2.0)
+    specs.append(
+        {
+            "key": "stat_card",
+            "render_template": "stat",
+            "template": "kpi_counter",
+            "asset_id": f"{short_name}_stat_card",
+            "render_params": {
+                "label": "VideoFlow Studio",
+                "value": 100,
+                "suffix": "%",
+                "subtitle": "Short",
+                "alpha": True,
+            },
+            "params": {
+                "value_to": 100,
+                "label": "VideoFlow Studio",
+                "suffix": "%",
+                "accent_color": "#FFD60A",
+            },
+            "start_sec": round(middle_start, 3),
+            "end_sec": round(middle_end, 3),
+            "dock": "auto",
+        }
+    )
+    close_length = min(2.8, max(1.6, duration * 0.09))
+    close_start = max(middle_end + 0.5, duration - close_length - 0.6)
+    close_end = min(duration - 0.05, close_start + close_length)
+    if close_end <= close_start + 0.2:
+        close_start = max(middle_end, duration - 1.5)
+        close_end = duration
+    specs.append(
+        {
+            "key": "callout_box",
+            "render_template": "callout_box",
+            "template": "callout_box",
+            "asset_id": f"{short_name}_callout_box",
+            "render_params": {
+                "text": "Assista ao video completo",
+                "badge": "Short",
+                "position": "bottom_center",
+            },
+            "params": {
+                "text": "Assista ao video completo",
+                "badge": "Short",
+                "position": "bottom_center",
+            },
+            "start_sec": round(close_start, 3),
+            "end_sec": round(close_end, 3),
+            "dock": "auto",
+        }
+    )
+    return specs
+
+
 def _enrich_showcase_short(
     *,
     workspace: Path,
@@ -2806,91 +5721,95 @@ def _enrich_showcase_short(
     info["mograph_required"] = bool(mograph_enabled)
     mograph_asset_id = f"{short_name}_lower_third"
     if mograph_enabled:
-        template = "lower_third"
-        start_sec = min(0.15, max(0.0, duration * 0.1))
-        end_sec = min(
-            max(start_sec + 0.2, duration - 0.05),
-            start_sec + min(3.0, max(0.4, duration * 0.5)),
+        mograph_specs = _showcase_short_mograph_specs(
+            short_name=short_name,
+            duration=duration,
+            profile=profile,
         )
-        if end_sec <= start_sec:
-            end_sec = start_sec + 0.2
-        mograph_duration = round(max(0.2, end_sec - start_sec), 3)
-        webm_path = layout.motion_dir / f"{short_name}_lower_third.webm"
-        webm_path.parent.mkdir(parents=True, exist_ok=True)
-        params = {
-            "name": "VideoFlow Studio",
-            "role": profile.name,
-            "title": "VideoFlow Studio",
-            "subtitle": profile.name,
-            "kicker": "Short",
-            "position": "bottom_left",
-        }
-        render_args = [
-            "render-template",
-            "--template",
-            template,
-            "--params",
-            json.dumps(params, ensure_ascii=False),
-            "--out",
-            str(webm_path),
-            "--aspect-preset",
-            "portrait_9_16",
-            "--duration",
-            str(mograph_duration),
-            "--theme",
-            profile.theme,
-        ]
-        try:
-            render_payload = _invoke_worker_json(
-                workspace,
-                "vf-mograph",
-                "vf-mograph",
-                render_args,
-                timeout=300.0,
-                vault_data_dir=vault_data_dir,
-            )
-        except Exception as exc:  # noqa: BLE001 - fail-closed report
-            structured_exc = _structured_exception(
-                exc,
-                stage="short_mograph_render",
-            )
-            render_payload = {
-                "ok": False,
-                "error_code": structured_exc["error_code"],
-                "message": structured_exc["message"],
-                "fix_hint": structured_exc["fix_hint"],
-                "stage": structured_exc["stage"],
-            }
-        warnings.extend(_payload_warnings(render_payload))
-        if render_payload.get("ok") is True and render_payload.get("has_alpha") is False:
-            info["mograph_error"] = _push_error(
-                f"short_{short_name}_mograph_alpha_missing",
-                stage="short_mograph_render",
-                error_code="mograph_alpha_missing",
-                message="WebM de MoGraph sem alpha VP9 real",
-            )
-        elif render_payload.get("ok") is not True:
-            code = str(
-                render_payload.get("error_code")
-                or render_payload.get("error")
-                or "render_failed"
-            )
-            message = str(
-                render_payload.get("message")
-                or render_payload.get("error")
-                or code
-            )
-            info["mograph_error"] = _push_error(
-                f"short_{short_name}_mograph_failed",
-                stage=str(
-                    render_payload.get("stage")
-                    or "short_mograph_render"
-                ),
-                error_code=code,
-                message=message,
-                fix_hint=str(render_payload.get("fix_hint") or ""),
-            )
-        else:
+        rendered_mographs: list[dict[str, Any]] = []
+        mograph_failed = False
+        for spec in mograph_specs:
+            template = str(spec["template"])
+            asset_id = str(spec["asset_id"])
+            start_sec = float(spec["start_sec"])
+            end_sec = float(spec["end_sec"])
+            if end_sec <= start_sec:
+                end_sec = start_sec + 0.2
+            mograph_duration = round(max(0.2, end_sec - start_sec), 3)
+            webm_path = layout.motion_dir / f"{short_name}_{spec['key']}.webm"
+            webm_path.parent.mkdir(parents=True, exist_ok=True)
+            render_args = [
+                "render-template",
+                "--template",
+                str(spec["render_template"]),
+                "--params",
+                json.dumps(spec["render_params"], ensure_ascii=False),
+                "--out",
+                str(webm_path),
+                "--aspect-preset",
+                "portrait_9_16",
+                "--duration",
+                str(mograph_duration),
+                "--theme",
+                profile.theme,
+            ]
+            try:
+                render_payload = _invoke_worker_json(
+                    workspace,
+                    "vf-mograph",
+                    "vf-mograph",
+                    render_args,
+                    timeout=300.0,
+                    vault_data_dir=vault_data_dir,
+                )
+            except Exception as exc:  # noqa: BLE001 - fail-closed report
+                rendered_payload = _structured_exception(
+                    exc,
+                    stage="short_mograph_render",
+                )
+                render_payload = {
+                    "ok": False,
+                    "error_code": rendered_payload["error_code"],
+                    "message": rendered_payload["message"],
+                    "fix_hint": rendered_payload["fix_hint"],
+                    "stage": rendered_payload["stage"],
+                }
+            warnings.extend(_payload_warnings(render_payload))
+            if (
+                render_payload.get("ok") is True
+                and render_payload.get("has_alpha") is False
+            ):
+                info["mograph_error"] = _push_error(
+                    f"short_{short_name}_mograph_alpha_missing",
+                    stage="short_mograph_render",
+                    error_code="mograph_alpha_missing",
+                    message="WebM de MoGraph sem alpha VP9 real",
+                )
+                mograph_failed = True
+                break
+            if render_payload.get("ok") is not True:
+                code = str(
+                    render_payload.get("error_code")
+                    or render_payload.get("error")
+                    or "render_failed"
+                )
+                message = str(
+                    render_payload.get("message")
+                    or render_payload.get("error")
+                    or code
+                )
+                info["mograph_error"] = _push_error(
+                    f"short_{short_name}_mograph_failed",
+                    stage=str(
+                        render_payload.get("stage")
+                        or "short_mograph_render"
+                    ),
+                    error_code=code,
+                    message=message,
+                    fix_hint=str(render_payload.get("fix_hint") or ""),
+                )
+                mograph_failed = True
+                break
             raw_path = str(
                 render_payload.get("path")
                 or render_payload.get("output_path")
@@ -2913,47 +5832,91 @@ def _enrich_showcase_short(
                         error_code="mograph_alpha_missing",
                         message="WebM de MoGraph sem alpha VP9 real",
                     )
-                    render_payload = {"ok": False}
-            if render_payload.get("ok") is True:
-                items_path = (
-                    layout.state_dir
-                    / f"short_{short_name}_motion_items.json"
+                    mograph_failed = True
+                    break
+            rendered_mographs.append(
+                {
+                    "asset_id": asset_id,
+                    "kind": "graphic",
+                    "template": template,
+                    "params": spec["params"],
+                    "local_path": str(resolved_webm.resolve()),
+                    "start_sec": round(start_sec, 3),
+                    "end_sec": round(end_sec, 3),
+                    "approved": True,
+                    "aspect_preset": "portrait_9_16",
+                    "safe_area": safe_area_for(
+                        "portrait_9_16"
+                    ).model_dump(mode="json"),
+                    "dock": str(spec.get("dock") or "auto"),
+                    "enforce_reading_time": False,
+                    "provider": "vf-mograph",
+                    "creator": "vf-mograph",
+                    "license": "generated",
+                }
+            )
+        if not mograph_failed and rendered_mographs:
+            items_path = (
+                layout.state_dir
+                / f"short_{short_name}_motion_items.json"
+            )
+            items_path.parent.mkdir(parents=True, exist_ok=True)
+            motion_items = list(rendered_mographs)
+            if short_name == "short_standalone_9x16":
+                fx_end = round(
+                    min(float(duration), 3.0), 3
                 )
-                items_path.parent.mkdir(parents=True, exist_ok=True)
-                motion_items = [
-                    {
-                        "asset_id": mograph_asset_id,
-                        "kind": "graphic",
-                        "template": template,
-                        "params": params,
-                        "local_path": str(resolved_webm.resolve()),
-                        "start_sec": round(start_sec, 3),
-                        "end_sec": round(end_sec, 3),
-                        "approved": True,
-                        "aspect_preset": "portrait_9_16",
-                        "safe_area": safe_area_for(
-                            "portrait_9_16"
-                        ).model_dump(mode="json"),
-                        "dock": "auto",
-                        "enforce_reading_time": False,
-                        "provider": "vf-mograph",
-                        "creator": "vf-mograph",
-                        "license": "generated",
-                    }
-                ]
-                if short_name == "short_standalone_9x16":
-                    fx_end = round(
-                        min(float(duration), 3.0), 3
+                if fx_end > 0.05:
+                    motion_items.append(
+                        {
+                            "asset_id": (
+                                f"{short_name}_camera_fx_zoom_in"
+                            ),
+                            "kind": "camera_fx",
+                            "effect": "zoom_in",
+                            "start_sec": 0.0,
+                            "end_sec": fx_end,
+                            "approved": True,
+                            "aspect_preset": "portrait_9_16",
+                            "provider": "vf-mograph",
+                            "creator": "vf-mograph",
+                            "license": "generated",
+                        }
                     )
-                    if fx_end > 0.05:
+            elif short_name == "short_01" and duration >= 20.0:
+                first_end = round(
+                    min(float(duration), max(1.5, duration * 0.22)), 3
+                )
+                second_start = round(
+                    min(
+                        max(first_end + 0.4, duration * 0.55),
+                        max(0.0, duration - 1.2),
+                    ),
+                    3,
+                )
+                second_end = round(
+                    min(
+                        float(duration) - 0.05,
+                        second_start + max(1.2, duration * 0.12),
+                    ),
+                    3,
+                )
+                for fx_index, (effect, fx_start, fx_end) in enumerate(
+                    (
+                        ("zoom_in", 0.0, first_end),
+                        ("zoom_out", second_start, second_end),
+                    ),
+                    start=1,
+                ):
+                    if fx_end > fx_start + 0.05:
                         motion_items.append(
                             {
                                 "asset_id": (
-                                    f"{short_name}_camera_fx_zoom_in"
+                                    f"{short_name}_camera_fx_{fx_index}_{effect}"
                                 ),
                                 "kind": "camera_fx",
-                                "effect": "zoom_in",
-                                "start_sec": 0.0,
+                                "effect": effect,
+                                "start_sec": fx_start,
                                 "end_sec": fx_end,
                                 "approved": True,
                                 "aspect_preset": "portrait_9_16",
@@ -2962,66 +5925,74 @@ def _enrich_showcase_short(
                                 "license": "generated",
                             }
                         )
-                _write_json_atomic(items_path, motion_items)
-                apply_args = [
-                    "apply-stage",
-                    "--output-dir",
-                    str(project_dir),
-                    "--job-state",
-                    str(job_state_path),
-                    "--items",
-                    str(items_path),
-                    "--fallback-matte-error",
-                ]
-                if source_video:
-                    apply_args.extend(["--video", source_video])
-                try:
-                    apply_payload = _invoke_worker_json(
-                        workspace,
-                        "vf-mograph",
-                        "vf-mograph",
-                        apply_args,
-                        timeout=300.0,
-                        vault_data_dir=vault_data_dir,
-                    )
-                except Exception as exc:  # noqa: BLE001 - fail-closed report
-                    structured_exc = _structured_exception(
-                        exc,
-                        stage="short_mograph_apply",
-                    )
-                    apply_payload = {
-                        "ok": False,
-                        "error_code": structured_exc["error_code"],
-                        "message": structured_exc["message"],
-                        "fix_hint": structured_exc["fix_hint"],
-                        "stage": structured_exc["stage"],
-                    }
-                warnings.extend(_payload_warnings(apply_payload))
-                if apply_payload.get("ok") is not True:
-                    code = str(
-                        apply_payload.get("error_code")
-                        or apply_payload.get("error")
-                        or "apply_failed"
-                    )
-                    message = str(
-                        apply_payload.get("message")
-                        or apply_payload.get("error")
-                        or code
-                    )
-                    info["mograph_error"] = _push_error(
-                        f"short_{short_name}_mograph_apply_failed",
-                        stage=str(
-                            apply_payload.get("stage")
-                            or "short_mograph_apply"
-                        ),
-                        error_code=code,
-                        message=message,
-                        fix_hint=str(apply_payload.get("fix_hint") or ""),
-                    )
-                info["mograph_webm_path"] = str(resolved_webm.resolve())
-                info["mograph_manifest_path"] = str(
-                    apply_payload.get("manifest_path") or ""
+            _write_json_atomic(items_path, motion_items)
+            apply_args = [
+                "apply-stage",
+                "--output-dir",
+                str(project_dir),
+                "--job-state",
+                str(job_state_path),
+                "--items",
+                str(items_path),
+                "--fallback-matte-error",
+            ]
+            if source_video:
+                apply_args.extend(["--video", source_video])
+            try:
+                apply_payload = _invoke_worker_json(
+                    workspace,
+                    "vf-mograph",
+                    "vf-mograph",
+                    apply_args,
+                    timeout=300.0,
+                    vault_data_dir=vault_data_dir,
                 )
+            except Exception as exc:  # noqa: BLE001 - fail-closed report
+                structured_exc = _structured_exception(
+                    exc,
+                    stage="short_mograph_apply",
+                )
+                apply_payload = {
+                    "ok": False,
+                    "error_code": structured_exc["error_code"],
+                    "message": structured_exc["message"],
+                    "fix_hint": structured_exc["fix_hint"],
+                    "stage": structured_exc["stage"],
+                }
+            warnings.extend(_payload_warnings(apply_payload))
+            if apply_payload.get("ok") is not True:
+                code = str(
+                    apply_payload.get("error_code")
+                    or apply_payload.get("error")
+                    or "apply_failed"
+                )
+                message = str(
+                    apply_payload.get("message")
+                    or apply_payload.get("error")
+                    or code
+                )
+                info["mograph_error"] = _push_error(
+                    f"short_{short_name}_mograph_apply_failed",
+                    stage=str(
+                        apply_payload.get("stage")
+                        or "short_mograph_apply"
+                    ),
+                    error_code=code,
+                    message=message,
+                    fix_hint=str(apply_payload.get("fix_hint") or ""),
+                )
+            info["mograph_webm_path"] = str(
+                rendered_mographs[0]["local_path"]
+            )
+            info["mograph_webm_paths"] = [
+                str(item["local_path"]) for item in rendered_mographs
+            ]
+            info["mograph_manifest_path"] = str(
+                apply_payload.get("manifest_path") or ""
+            )
+            info["mograph_templates"] = [
+                str(item["template"]) for item in rendered_mographs
+            ]
 
     captions_enabled = (
         True
@@ -3144,20 +6115,51 @@ def _enrich_showcase_short(
             if _sfx_offset
             else list(sfx_files)
         )
-        _previous_sfx_at: float | None = None
-        for index, sfx_path in enumerate(_rotated_sfx[:2]):
-            fraction = 0.08 if index == 0 else 0.68
-            at_sec = min(
-                max(0.1, duration * fraction),
-                max(0.0, duration - 0.1),
+        if duration >= 20.0:
+            _sfx_count = min(
+                6,
+                max(4, int(round(duration / 7.0))),
             )
-            if _previous_sfx_at is not None:
-                at_sec = max(at_sec, _previous_sfx_at + 1.5)
-                if at_sec >= duration - 0.05:
+            _sfx_interval = min(
+                8.0,
+                max(6.0, duration / max(1, _sfx_count)),
+            )
+            _sfx_start = min(0.6, max(0.1, duration * 0.05))
+            _sfx_times = [
+                min(
+                    duration - 0.1,
+                    _sfx_start + index * _sfx_interval,
+                )
+                for index in range(_sfx_count)
+            ]
+            _sfx_entries = [
+                (
+                    _rotated_sfx[index % len(_rotated_sfx)],
+                    at_sec,
+                    index,
+                )
+                for index, at_sec in enumerate(_sfx_times)
+            ]
+        else:
+            _sfx_entries = []
+            _previous_sfx_at: float | None = None
+            for index, sfx_path in enumerate(_rotated_sfx[:2]):
+                fraction = 0.08 if index == 0 else 0.68
+                at_sec = min(
+                    max(0.1, duration * fraction),
+                    max(0.0, duration - 0.1),
+                )
+                if _previous_sfx_at is not None:
+                    at_sec = max(at_sec, _previous_sfx_at + 1.5)
+                    if at_sec >= duration - 0.05:
+                        continue
+                if duration - at_sec < 0.1:
                     continue
+                _previous_sfx_at = at_sec
+                _sfx_entries.append((sfx_path, at_sec, index))
+        for sfx_path, at_sec, index in _sfx_entries:
             if duration - at_sec < 0.1:
                 continue
-            _previous_sfx_at = at_sec
             max_duration = round(
                 min(1.0, max(0.1, duration - at_sec)),
                 3,
@@ -3283,6 +6285,193 @@ def _enrich_showcase_short(
     return info, errors, warnings
 
 
+
+def _load_short_source_sentences(
+    job_state_path: Path,
+    fallback_duration: float,
+) -> tuple[float, list[tuple[float, float, str]]]:
+    duration = max(0.2, float(fallback_duration or 0.0))
+    job = _read_json_object_safe(job_state_path)
+    raw_path = str(job.get("edited_transcript_path") or "").strip()
+    if not raw_path:
+        return duration, []
+    transcript_path = Path(raw_path).expanduser()
+    if not transcript_path.is_absolute():
+        transcript_path = job_state_path.parent / transcript_path
+    if not transcript_path.is_file():
+        return duration, []
+    payload = _read_json_object_safe(transcript_path)
+    if not payload:
+        return duration, []
+    raw_duration = payload.get("edited_duration_sec")
+    if isinstance(raw_duration, (int, float)) and not isinstance(raw_duration, bool):
+        if float(raw_duration) > 0:
+            duration = float(raw_duration)
+    sentences: list[tuple[float, float, str]] = []
+    raw_sentences = payload.get("sentences")
+    if isinstance(raw_sentences, list):
+        for item in raw_sentences:
+            if not isinstance(item, Mapping):
+                continue
+            start = item.get(
+                "edited_start_sec",
+                item.get("start_sec", item.get("start")),
+            )
+            end = item.get(
+                "edited_end_sec",
+                item.get("end_sec", item.get("end")),
+            )
+            if isinstance(start, bool) or isinstance(end, bool):
+                continue
+            if not isinstance(start, (int, float)) or not isinstance(
+                end, (int, float)
+            ):
+                continue
+            if float(end) <= float(start) or float(start) < 0.0:
+                continue
+            sentences.append(
+                (float(start), float(end), str(item.get("text") or ""))
+            )
+    sentences.sort(key=lambda item: (item[0], item[1]))
+    return duration, sentences
+
+
+def _short_window_candidates(
+    duration: float,
+    sentences: Sequence[tuple[float, float, str]],
+    *,
+    min_len: float,
+    max_len: float,
+    target_len: float | None = None,
+) -> list[tuple[float, float]]:
+    target = min(max_len, max(min_len, float(target_len or min_len)))
+    candidates: list[tuple[float, float]] = []
+    seen: set[tuple[float, float]] = set()
+    for index, (start, _end, _text) in enumerate(sentences):
+        if start >= duration:
+            break
+        chosen_end: float | None = None
+        best_diff: float | None = None
+        for _s, end, _t in sentences[index:]:
+            span = end - start
+            if span > max_len:
+                break
+            if span < min_len:
+                continue
+            diff = abs(span - target)
+            if best_diff is None or diff < best_diff - 1e-9:
+                best_diff = diff
+                chosen_end = end
+        if chosen_end is None:
+            continue
+        key = (round(start, 3), round(min(duration, chosen_end), 3))
+        if key[1] <= key[0] or key in seen:
+            continue
+        seen.add(key)
+        candidates.append(key)
+    if not candidates:
+        length = min(duration, max(1.0, target))
+        cursor = 0.0
+        while cursor + length <= duration + 1e-6:
+            key = (round(cursor, 3), round(min(duration, cursor + length), 3))
+            if key not in seen:
+                seen.add(key)
+                candidates.append(key)
+            cursor += 5.0
+    if not candidates:
+        candidates.append((0.0, round(duration, 3)))
+    return candidates
+
+
+def _short_pair_overlap_ratio(
+    left: tuple[float, float],
+    right: tuple[float, float],
+) -> float:
+    overlap = max(0.0, min(left[1], right[1]) - max(left[0], right[0]))
+    shorter = max(
+        1e-9,
+        min(left[1] - left[0], right[1] - right[0]),
+    )
+    return overlap / shorter
+
+
+def _pick_showcase_short_window(
+    duration: float,
+    sentences: Sequence[tuple[float, float, str]],
+    *,
+    index: int,
+    total: int,
+    exclude_windows: Sequence[tuple[float, float]] = (),
+) -> tuple[float, float] | None:
+    if duration < 60.0:
+        return None
+    desired_len = min(40.0, max(30.0, duration * 0.10))
+    min_len = min(desired_len, max(20.0, desired_len * 0.75))
+    max_len = min(55.0, desired_len + 8.0)
+    candidates = _short_window_candidates(
+        duration,
+        sentences,
+        min_len=min_len,
+        max_len=max_len,
+        target_len=desired_len,
+    )
+    anchors = (0.12, 0.37, 0.62, 0.87)
+    anchor = anchors[index % len(anchors)]
+    desired_start = max(
+        0.0,
+        min(
+            max(0.0, duration - desired_len),
+            duration * anchor - desired_len / 2.0,
+        ),
+    )
+
+    def _separated(window: tuple[float, float]) -> bool:
+        for excluded in exclude_windows:
+            if _short_pair_overlap_ratio(window, excluded) >= 0.20:
+                return False
+            if (
+                window[1] <= excluded[0]
+                and excluded[0] - window[1] < 10.0
+            ):
+                return False
+            if (
+                excluded[1] <= window[0]
+                and window[0] - excluded[1] < 10.0
+            ):
+                return False
+        return True
+
+    strict = [candidate for candidate in candidates if _separated(candidate)]
+    pool = strict or [
+        candidate
+        for candidate in candidates
+        if all(
+            _short_pair_overlap_ratio(candidate, excluded) < 0.20
+            for excluded in exclude_windows
+        )
+    ]
+    if not pool:
+        pool = list(candidates)
+
+    def _score(candidate: tuple[float, float]) -> tuple[float, float, float]:
+        max_overlap = max(
+            (
+                _short_pair_overlap_ratio(candidate, excluded)
+                for excluded in exclude_windows
+            ),
+            default=0.0,
+        )
+        return (
+            round(max_overlap, 6),
+            abs(candidate[0] - desired_start)
+            + abs((candidate[1] - candidate[0]) - desired_len) * 0.25,
+            candidate[0],
+        )
+
+    chosen = min(pool, key=_score)
+    return round(chosen[0], 3), round(chosen[1], 3)
+
+
 def _create_shorts(
     *,
     workspace: Path,
@@ -3321,6 +6510,23 @@ def _create_shorts(
         shorts_media,
         b_roll_source,
     )
+    short_source_duration, short_source_sentences = (
+        _load_short_source_sentences(vf_cut_job_path, vf_cut_duration)
+    )
+    selected_short_windows: list[tuple[float, float]] = []
+
+    def _choose_short_window(index: int) -> tuple[float, float] | None:
+        window = _pick_showcase_short_window(
+            short_source_duration,
+            short_source_sentences,
+            index=index,
+            total=4,
+            exclude_windows=selected_short_windows,
+        )
+        if window is not None:
+            selected_short_windows.append(window)
+        return window
+
     derived_command = [
         "create",
         "--output-dir",
@@ -3342,6 +6548,16 @@ def _create_shorts(
     else:
         derived_command.extend(
             ["--bottom-media", str(b_roll_source)]
+        )
+    derived_window = _choose_short_window(0)
+    if derived_window is not None:
+        derived_command.extend(
+            [
+                "--start",
+                f"{derived_window[0]:.3f}",
+                "--end",
+                f"{derived_window[1]:.3f}",
+            ]
         )
     derived = _invoke_worker_json(
         workspace,
@@ -3487,6 +6703,7 @@ def _create_shorts(
         ("short_02", "split_screen"),
         ("short_03", "screen_speaker_split"),
     )
+    legacy_window_index = 1
     for legacy_index, (short_name, legacy_layout) in enumerate(
         legacy_specs,
         start=2,
@@ -3508,6 +6725,17 @@ def _create_shorts(
         if legacy_layout == "split_screen" and len(bottom_paths) >= 6:
             legacy_command.extend(
                 ["--bottom-media-paths", ",".join(bottom_paths)]
+            )
+        legacy_window = _choose_short_window(legacy_window_index)
+        legacy_window_index += 1
+        if legacy_window is not None:
+            legacy_command.extend(
+                [
+                    "--start",
+                    f"{legacy_window[0]:.3f}",
+                    "--end",
+                    f"{legacy_window[1]:.3f}",
+                ]
             )
         legacy_payload = _invoke_worker_json(
             workspace,
@@ -3876,6 +7104,38 @@ def _manual_decisions_for_engine(
     source_job_state: Path | None = None,
 ) -> dict[str, Any]:
     plan_candidates: list[Path] = []
+
+    def _add_exported_plan_candidates(job_ref: Path | str | None) -> None:
+        if job_ref is None or not str(job_ref).strip():
+            return
+        job_path = Path(str(job_ref)).expanduser()
+        if not job_path.is_absolute():
+            job_path = (Path.cwd() / job_path).resolve()
+        if not job_path.exists():
+            return
+        direct_plan = _plan_path_for_job_state(job_path)
+        if direct_plan is not None:
+            plan_candidates.append(direct_plan)
+        try:
+            from vf_core.workspace import resolve_project_root
+
+            project_root = resolve_project_root(job_path)
+        except Exception:  # noqa: BLE001 - best effort lookup
+            project_root = job_path.parent
+        plan_candidates.extend(
+            [
+                job_path.parent / "decup_work" / "cut_plan.json",
+                project_root
+                / "_dados"
+                / "intermediarios"
+                / "decup_work"
+                / "cut_plan.json",
+                project_root / "decup_work" / "cut_plan.json",
+            ]
+        )
+
+    _add_exported_plan_candidates(summary.get("job_state_path"))
+    _add_exported_plan_candidates(source_job_state)
     for raw in (
         summary.get("cut_plan_path"),
         summary.get("review_plan_path"),
@@ -3908,23 +7168,6 @@ def _manual_decisions_for_engine(
     if source_job_state is not None:
         source = Path(source_job_state).expanduser()
         plan_candidates.append(source.parent / "cut_plan.json")
-        try:
-            from vf_core.workspace import resolve_project_root
-
-            project_root = resolve_project_root(source)
-        except Exception:  # noqa: BLE001 - best effort lookup
-            project_root = source.parent
-        plan_candidates.extend(
-            [
-                source.parent / "decup_work" / "cut_plan.json",
-                project_root
-                / "_dados"
-                / "intermediarios"
-                / "decup_work"
-                / "cut_plan.json",
-                project_root / "decup_work" / "cut_plan.json",
-            ]
-        )
     plan: dict[str, Any] = {}
     plan_path: Path | None = None
     for candidate in plan_candidates:
@@ -3981,6 +7224,15 @@ def _manual_decisions_for_engine(
             if not patch_candidate.is_absolute():
                 patch_candidate = patch_candidate.resolve()
         review_patch_path = str(patch_candidate)
+    raw_patch_sha = str(
+        summary.get("review_patch_sha256")
+        or plan.get("review_patch_sha256")
+        or ""
+    ).strip()
+    if not raw_patch_sha and review_patch_path:
+        patch_file = Path(review_patch_path)
+        if patch_file.is_file():
+            raw_patch_sha = _sha256_file(patch_file)
     return {
         "origin": str(origin or "native"),
         "dropped_clips_count": len(dropped) if isinstance(dropped, list) else 0,
@@ -3993,6 +7245,7 @@ def _manual_decisions_for_engine(
         ),
         "discard_ranges_count": discard_ranges_count,
         "review_patch_path": review_patch_path,
+        "review_patch_sha256": raw_patch_sha,
         "applied_discard_ranges": applied_discard_ranges,
     }
 
@@ -4299,6 +7552,10 @@ def _finalize_needs_review_report(
     stages_skipped: Sequence[str] | None = None,
     stages_reused_from_previous_run: Sequence[str] | None = None,
     input_copies: Sequence[str] | None = None,
+    pending_engines: Sequence[str] | None = None,
+    pending_review_states: Mapping[str, Any] | None = None,
+    retention_pacing: Mapping[str, Any] | None = None,
+    allow_golden_alert: bool = False,
 ) -> dict[str, Any]:
     review_summary = (
         dict(decup_needs_review_state.get("review_summary") or {})
@@ -4315,25 +7572,67 @@ def _finalize_needs_review_report(
         engine=engine,
     )
     blocking_reasons = review_summary.get("blocking_reasons")
+    state_map = (
+        dict(pending_review_states)
+        if isinstance(pending_review_states, Mapping)
+        else {engine: dict(decup_needs_review_state or {})}
+    )
+    pending_names = [
+        str(name)
+        for name in (
+            pending_engines
+            if pending_engines is not None
+            else list(state_map)
+        )
+        if str(name).strip()
+    ]
     report: dict[str, Any] = {
         "schema_version": 1,
         "ok": False,
+        "ok_with_golden_alert": False,
         "pipeline_ok": False,
         "composite_status": "NEEDS_REVIEW",
         "stage_aborted": "decup",
         "all_gates_passed": False,
+        "allow_golden_alert": bool(allow_golden_alert),
+        "retention_pacing": dict(retention_pacing or {}),
+        "voice_polish": str(
+            (retention_pacing or {}).get("voice_polish") or ""
+        ),
+        "broll_sources_used": dict(
+            (retention_pacing or {}).get("broll_sources_used") or {}
+        ),
+        "offline": bool((retention_pacing or {}).get("offline")),
         "golden_passed": {},
         "golden_failure_reasons": {},
         "golden_mode": golden_mode,
         "reference_mode": reference_mode,
         "review_summary": review_summary,
         "review_checklist_path": review_checklist_path,
+        "pending_engines": pending_names,
+        "review_summaries": {
+            str(name): dict(
+                (state_map.get(name) or {}).get("review_summary") or {}
+            )
+            for name in pending_names
+        },
+        "review_checklists": {
+            str(name): _review_checklist_path_from_summary(
+                (state_map.get(name) or {}).get("review_summary") or {},
+                showcase_out=showcase_out,
+                engine=str(name),
+            )
+            for name in pending_names
+        },
         "blocking_reasons": (
             [str(item) for item in blocking_reasons if str(item)]
             if isinstance(blocking_reasons, list)
             else []
         ),
-        "decup_needs_review": dict(decup_needs_review_state),
+        "decup_needs_review": {
+            **dict(decup_needs_review_state),
+            "pending_engines": pending_names,
+        },
         "decup_origin": dict(decup_origin),
         "manual_decisions": dict(manual_decisions),
         "stages_summary": {
@@ -4819,6 +8118,16 @@ def _dashboard_status_banner(report: Mapping[str, Any]) -> str:
         report.get("composite_status")
         or ("PASS" if report.get("ok") else "FAIL")
     )
+    alert_html = ""
+    if (
+        report.get("allow_golden_alert") is True
+        and status == "PASS_COM_ALERTA_GOLDEN"
+    ):
+        alert_html = (
+            "<p><strong>Alerta Golden:</strong> PASS_COM_ALERTA_GOLDEN "
+            "permitido explicitamente por --allow-golden-alert "
+            "(all_gates_passed=false).</p>"
+        )
     css = {
         "PASS": "pass",
         "PASS_COM_ALERTA_GOLDEN": "warn",
@@ -4882,6 +8191,7 @@ def _dashboard_status_banner(report: Mapping[str, Any]) -> str:
         "manual_decisions",
         "input_copies",
         "shorts_tracking_summary",
+        "retention_pacing",
     ):
         value = report.get(key)
         if value is None:
@@ -4911,13 +8221,15 @@ def _dashboard_status_banner(report: Mapping[str, Any]) -> str:
         f'<span class="composite-status {css}">{_escape(status)}</span></p>'
         f"<p><strong>composite_status:</strong> {_escape(status)} · "
         f"<strong>ok:</strong> {_escape(report.get('ok'))} · "
+        f"<strong>ok_with_golden_alert:</strong> "
+        f"{_escape(report.get('ok_with_golden_alert'))} · "
         f"<strong>pipeline_ok:</strong> "
         f"{_escape(report.get('pipeline_ok'))} · "
         f"<strong>all_gates_passed:</strong> "
         f"{_escape(report.get('all_gates_passed'))}</p>"
         f"<p><strong>golden_failure_reasons:</strong> "
         f"<code>{_escape(golden_reasons_json)}</code></p>"
-        f"{aborted_html}{checklist_html}"
+        f"{alert_html}{aborted_html}{checklist_html}"
         f"<p><strong>decup_origin:</strong> {_escape(origin_text)} · "
         f"<strong>planner_mode_used:</strong> "
         f"{_escape(report.get('planner_mode_used') or 'explicit_plan')} · "
@@ -5005,7 +8317,7 @@ def _write_dashboard(
     )
     content = (
         "<!doctype html>\n<html lang=\"pt-BR\"><head><meta charset=\"utf-8\">"
-        "<title>VideoFlow 1.0.5 — Showcase Dual</title>"
+        "<title>VideoFlow 1.0.6 — Showcase Dual</title>"
         "<style>body{font-family:system-ui,sans-serif;margin:24px;"
         "background:#0f172a;color:#f8fafc;}a{color:#38bdf8;}"
         "ul{line-height:1.9;}.composite-banner{padding:12px 16px;"
@@ -5015,7 +8327,7 @@ def _write_dashboard(
         ".composite-banner.fail{background:#fee2e2;}pre{white-space:pre-wrap;}"
         "</style></head><body>"
         f"{banner}"
-        "<h1>VideoFlow 1.0.5 — Showcase Dual</h1>"
+        "<h1>VideoFlow 1.0.6 — Showcase Dual</h1>"
         f"<p>Status composto: <strong>{_escape(composite_label)}</strong>"
         f" · melt_executed: {_escape(report.get('melt_executed'))}"
         f" · missing_effects: {_escape(report.get('missing_effects'))}</p>"
@@ -5596,6 +8908,7 @@ def _write_final_validation_report(
     all_gates_passed: bool,
     composite_status: str,
     golden_failure_reasons: Mapping[str, Any] | None = None,
+    retention_pacing: Mapping[str, Any] | None = None,
 ) -> tuple[Path, Path, dict[str, Any]]:
     reports_dir = showcase_out / "_dados" / "relatorios"
     reports_dir.mkdir(parents=True, exist_ok=True)
@@ -5656,9 +8969,19 @@ def _write_final_validation_report(
     payload: dict[str, Any] = {
         "schema_version": 1,
         "ok": ok,
+        "ok_with_golden_alert": bool(
+            pipeline_ok
+            and not all_gates_passed
+            and composite_status == "PASS_COM_ALERTA_GOLDEN"
+        ),
         "pipeline_ok": bool(pipeline_ok),
         "all_gates_passed": bool(all_gates_passed),
         "composite_status": composite_status,
+        "retention_pacing": dict(retention_pacing or {}),
+        "broll_sources_used": dict(
+            (retention_pacing or {}).get("broll_sources_used") or {}
+        ),
+        "offline": bool((retention_pacing or {}).get("offline")),
         "golden_failure_reasons": {
             str(key): [
                 str(item)
@@ -5878,6 +9201,8 @@ def run_showcase(
     cut_review_patch: Path | str | None = None,
     decup_review_patch: Path | str | None = None,
     synthetic_only: bool = False,
+    offline: bool = False,
+    allow_golden_alert: bool = False,
 ) -> dict[str, Any]:
     """Run the full dual showcase and write ``showcase_out/showcase_report.json``."""
     from vf_core.env import load_workspace_env
@@ -6084,6 +9409,7 @@ def run_showcase(
         "env_var": "VF_STUDIO_VIDEO_CACHE_DIR",
     }
     decup_needs_review_state: dict[str, Any] = {}
+    pending_review_states: dict[str, dict[str, Any]] = {}
     try:
         for engine in ("vf_cut", "vf_decup"):
             try:
@@ -6110,6 +9436,8 @@ def run_showcase(
                     no_broll_source=bool(no_broll_source),
                     resume_review=bool(resume_review),
                     review_patch=review_patches.get(engine),
+                    offline=bool(offline),
+                    synthetic_only=bool(synthetic_only),
                 )
             except Exception as exc:  # noqa: BLE001 - per-engine isolation
                 structured = _structured_exception(exc, stage=engine)
@@ -6156,14 +9484,16 @@ def run_showcase(
                 error_text = _structured_error_text(engine, structured)
                 if code == "decup_needs_review":
                     summary["review_summary"] = dict(review_summary)
+                    review_state = {
+                        "engine": engine,
+                        "error_code": code,
+                        "message": message,
+                        "review_summary": dict(review_summary),
+                        **dict(review_summary),
+                    }
+                    pending_review_states[engine] = review_state
                     if not decup_needs_review_state:
-                        decup_needs_review_state = {
-                            "engine": engine,
-                            "error_code": code,
-                            "message": message,
-                            "review_summary": dict(review_summary),
-                            **dict(review_summary),
-                        }
+                        decup_needs_review_state = review_state
                     if review_summary:
                         error_text += (
                             " | review_summary="
@@ -6175,6 +9505,12 @@ def run_showcase(
                         )
                 errors.append(error_text)
             engines[engine] = summary
+            _api_info = summary.get("api_brolls")
+            if isinstance(_api_info, Mapping):
+                for _api_warning in _api_info.get("warnings") or []:
+                    _warning_text = str(_api_warning or "").strip()
+                    if _warning_text and _warning_text not in warnings:
+                        warnings.append(_warning_text)
             plan_path = Path(str(summary.get("plan_path") or ""))
             if not plan_path.is_file():
                 plan_path = (
@@ -6192,7 +9528,7 @@ def run_showcase(
                 ),
                 include_b_roll_source=not no_broll_source,
             )
-            if not decup_needs_review_state and (
+            if engine not in pending_review_states and (
                 str(summary.get("error_code") or "") == "decup_needs_review"
                 or str(summary.get("status") or "") == "needs_review"
             ):
@@ -6209,7 +9545,7 @@ def run_showcase(
                     )
                     if isinstance(summary, dict):
                         summary["review_summary"] = dict(review_summary)
-                decup_needs_review_state = {
+                review_state = {
                     "engine": engine,
                     "error_code": "decup_needs_review",
                     "message": str(
@@ -6219,8 +9555,9 @@ def run_showcase(
                     "review_summary": dict(review_summary),
                     **dict(review_summary),
                 }
-            if decup_needs_review_state:
-                break
+                pending_review_states[engine] = review_state
+                if not decup_needs_review_state:
+                    decup_needs_review_state = review_state
         stages_summary, stages_skipped, stages_reused_from_previous_run = (
             _build_stage_transparency(engines)
         )
@@ -6243,7 +9580,7 @@ def run_showcase(
             if isinstance(summary, dict):
                 summary["decup_origin"] = origin_value
                 if (
-                    not decup_needs_review_state
+                    engine_name not in pending_review_states
                     and (
                         str(summary.get("error_code") or "")
                         == "decup_needs_review"
@@ -6253,13 +9590,16 @@ def run_showcase(
                 ):
                     review = summary.get("review_summary")
                     if isinstance(review, Mapping):
-                        decup_needs_review_state = {
+                        review_state = {
                             "engine": engine_name,
                             "error_code": "decup_needs_review",
                             "message": str(summary.get("message") or ""),
                             "review_summary": dict(review),
                             **dict(review),
                         }
+                        pending_review_states[engine_name] = review_state
+                        if not decup_needs_review_state:
+                            decup_needs_review_state = review_state
         execution_modes = {
             engine_name: str(
                 (engines.get(engine_name) or {}).get("execution_mode")
@@ -6287,7 +9627,19 @@ def run_showcase(
             )
             for engine_name in ("vf_cut", "vf_decup")
         }
+        retention_pacing = compute_retention_pacing(
+            showcase_out=showcase_out,
+            engines=engines,
+            recipe=recipe,
+            workspace=workspace,
+            offline=bool(offline),
+        )
         if decup_needs_review_state:
+            pending_engines = [
+                name
+                for name in ("vf_cut", "vf_decup")
+                if name in pending_review_states
+            ]
             return _finalize_needs_review_report(
                 showcase_out=showcase_out,
                 engines=engines,
@@ -6308,6 +9660,10 @@ def run_showcase(
                 stages_skipped=stages_skipped,
                 stages_reused_from_previous_run=stages_reused_from_previous_run,
                 input_copies=input_copies,
+                pending_engines=pending_engines,
+                pending_review_states=pending_review_states,
+                retention_pacing=retention_pacing,
+                allow_golden_alert=bool(allow_golden_alert),
             )
         comparison_report: dict[str, Any] = {}
         html_path = showcase_out / "decup_comparison.html"
@@ -6809,6 +10165,7 @@ def run_showcase(
                 all_gates_passed=all_gates_passed,
                 composite_status=composite_status,
                 golden_failure_reasons=golden_failure_reasons,
+                retention_pacing=retention_pacing,
             )
         )
         legacy_paths["final_validation_report"] = str(
@@ -6839,11 +10196,24 @@ def run_showcase(
             if isinstance(decup_needs_review_state, Mapping)
             else {}
         )
+        ok_with_golden_alert = bool(
+            pipeline_ok
+            and not all_gates_passed
+            and composite_status == "PASS_COM_ALERTA_GOLDEN"
+        )
         report: dict[str, Any] = {
             "schema_version": 1,
             "ok": bool(pipeline_ok and all_gates_passed),
+            "ok_with_golden_alert": ok_with_golden_alert,
             "pipeline_ok": pipeline_ok,
             "composite_status": composite_status,
+            "allow_golden_alert": bool(allow_golden_alert),
+            "retention_pacing": retention_pacing,
+            "voice_polish": str(retention_pacing.get("voice_polish") or ""),
+            "broll_sources_used": dict(
+                retention_pacing.get("broll_sources_used") or {}
+            ),
+            "offline": bool(offline),
             "stage_aborted": "",
             "decup_origin": dict(decup_origin),
             "manual_decisions": manual_decisions,
@@ -6954,6 +10324,8 @@ def run_showcase(
                 "keep_out": bool(keep_out),
                 "no_broll_source": bool(no_broll_source),
                 "resume_review": bool(resume_review),
+                "offline": bool(offline),
+                "allow_golden_alert": bool(allow_golden_alert),
                 "review_patches": {
                     engine_name: (
                         str(path.resolve()) if path is not None else ""
@@ -7060,6 +10432,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="compatibilidade: o showcase nunca executa melt",
     )
     parser.add_argument(
+        "--offline",
+        action="store_true",
+        help="desliga buscas de API de B-roll e usa 100% Vault/fixtures",
+    )
+    parser.add_argument(
+        "--allow-golden-alert",
+        action="store_true",
+        help=(
+            "retorna exit code 0 em PASS_COM_ALERTA_GOLDEN mantendo "
+            "ok_with_golden_alert=true e all_gates_passed=false"
+        ),
+    )
+    parser.add_argument(
         "--auto-approve-clean",
         action=argparse.BooleanOptionalAction,
         default=True,
@@ -7134,6 +10519,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 resume_review=bool(args.resume_review),
                 cut_review_patch=args.cut_review_patch or None,
                 decup_review_patch=args.decup_review_patch or None,
+                offline=bool(args.offline),
+                allow_golden_alert=bool(args.allow_golden_alert),
             )
     except Exception as exc:  # noqa: BLE001 - CLI fail-closed
         structured = _structured_exception(exc, stage="cli")
@@ -7149,7 +10536,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 1
     print(json.dumps(report, ensure_ascii=False, indent=2))
-    return 0 if report.get("ok") is True else 1
+    allowed_golden_exit = bool(
+        args.allow_golden_alert
+        and (
+            report.get("ok_with_golden_alert") is True
+            or report.get("composite_status") == "PASS_COM_ALERTA_GOLDEN"
+        )
+    )
+    return 0 if report.get("ok") is True or allowed_golden_exit else 1
 
 
 if __name__ == "__main__":

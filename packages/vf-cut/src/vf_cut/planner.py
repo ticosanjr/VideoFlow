@@ -581,6 +581,7 @@ def build_cut_plan(
     auto_apply_safe_actions: bool = False,
     force_verify: bool = False,
     review_patch_path: str = "",
+    review_patch_sha256: str = "",
     revision_origin: str = "",
 ) -> CutPlan:
     """Load a work directory, build the plan and write JSON + audit files."""
@@ -730,7 +731,27 @@ def build_cut_plan(
     incoming_ranges = list(discard_ranges or ())
     previous_ranges: list[DiscardRange] = []
     if effective_update_mode == "merge" and previous is not None:
-        previous_ranges = [
+        for item in previous.applied_discard_ranges:
+            if not isinstance(item, dict):
+                continue
+            candidate_payload = {
+                key: item[key]
+                for key in (
+                    "start_sec",
+                    "end_sec",
+                    "start_sample",
+                    "end_sample",
+                    "reason",
+                )
+                if key in item and item[key] is not None
+            }
+            try:
+                previous_ranges.append(
+                    DiscardRange.model_validate(candidate_payload)
+                )
+            except ValueError:
+                continue
+        previous_ranges.extend(
             DiscardRange(
                 start_sample=item.source_in_sample,
                 end_sample=item.source_out_sample,
@@ -738,18 +759,15 @@ def build_cut_plan(
             )
             for item in previous.removed_segments
             if item.reason == "range"
-        ]
-    resolved_discard_ranges = incoming_ranges
-    if previous_ranges:
-        seen_ranges: set[tuple[int, int]] = set()
-        merged_ranges: list[DiscardRange] = []
-        for item in [*previous_ranges, *incoming_ranges]:
-            key = item.to_samples()
-            if key in seen_ranges:
-                continue
-            seen_ranges.add(key)
-            merged_ranges.append(item)
-        resolved_discard_ranges = merged_ranges
+        )
+    seen_ranges: set[tuple[int, int]] = set()
+    resolved_discard_ranges: list[DiscardRange] = []
+    for item in [*previous_ranges, *incoming_ranges]:
+        key = item.to_samples()
+        if key in seen_ranges:
+            continue
+        seen_ranges.add(key)
+        resolved_discard_ranges.append(item)
     hf_rms: np.ndarray | None = None
     planning_clips = loaded_clips
     aligned_clip_ids: list[int] = []
@@ -860,11 +878,11 @@ def build_cut_plan(
             skipped_tokenless=skipped_tokenless,
         )
     applied_range_entries: list[dict[str, object]] = []
-    seen_applied_ranges: set[tuple[int, int, str]] = set()
+    seen_applied_ranges: set[tuple[int, int]] = set()
     for discard_range in resolved_discard_ranges:
         start_sample, end_sample = discard_range.to_samples()
         reason_value = str(discard_range.reason or "manual_range")
-        range_key = (int(start_sample), int(end_sample), reason_value)
+        range_key = (int(start_sample), int(end_sample))
         if range_key in seen_applied_ranges:
             continue
         seen_applied_ranges.add(range_key)
@@ -881,6 +899,9 @@ def build_cut_plan(
     effective_review_patch = review_patch_path or (
         previous.review_patch_path if previous is not None else ""
     )
+    effective_review_patch_sha256 = review_patch_sha256 or (
+        previous.review_patch_sha256 if previous is not None else ""
+    )
     effective_revision_origin = revision_origin or (
         previous.revision_origin if previous is not None else ""
     )
@@ -890,6 +911,7 @@ def build_cut_plan(
         update={
             "applied_discard_ranges": applied_range_entries,
             "review_patch_path": str(effective_review_patch or ""),
+            "review_patch_sha256": str(effective_review_patch_sha256 or ""),
             "revision_origin": str(effective_revision_origin or ""),
         }
     )

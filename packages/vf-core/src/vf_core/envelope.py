@@ -478,6 +478,17 @@ def _next_track_number(existing: set[str], prefix: str) -> int:
     return max(numbers, default=1) + 1
 
 
+def _next_suffixed_track_name(existing: set[str], base: str) -> str:
+    for suffix in "bcdefghijklmnopqrstuvwxyz":
+        candidate = f"{base}{suffix}"
+        if candidate not in existing:
+            return candidate
+    index = 2
+    while f"{base}b{index}" in existing:
+        index += 1
+    return f"{base}b{index}"
+
+
 def _overlaps(
     intervals: list[tuple[int, int]],
     start: int,
@@ -498,6 +509,7 @@ def _allocate_tracks(
     bin_asset_ids: dict[tuple[str, str], str] | None = None,
     preferred_first_name: str | None = None,
     reserved_names: set[str] | None = None,
+    overflow_style: Literal["numeric", "suffix"] = "numeric",
 ) -> list[KdenliveTrackSpec]:
     if bin_asset_ids is None:
         bin_asset_ids = {}
@@ -545,6 +557,8 @@ def _allocate_tracks(
                 and preferred_first_name not in existing_names
             ):
                 name = preferred_first_name
+            elif overflow_style == "suffix" and preferred_first_name is not None:
+                name = _next_suffixed_track_name(existing_names, preferred_first_name)
             else:
                 number = _next_track_number(existing_names, prefix)
                 name = f"{prefix}{number}"
@@ -904,6 +918,59 @@ def _compose_fx_keyframe(
     return fx_keyframe.model_copy(update={"x": new_x, "y": new_y, "width": new_w, "height": new_h})
 
 
+
+def _smooth_orphan_drop_out_keyframes(
+    keyframes: list[dict[str, Any]],
+    *,
+    fx_start: int,
+    fx_end: int,
+    profile: KdenliveProfile,
+) -> list[dict[str, Any]]:
+    """Ramp a standalone drop_out from identity to avoid a 1.0 -> 1.14 jump."""
+    validated = _validated_keyframe_sequence(keyframes)
+    if not validated:
+        return keyframes
+    first = validated[0]
+    if (
+        first.x == 0
+        and first.y == 0
+        and first.width <= profile.width
+        and first.height <= profile.height
+    ):
+        return keyframes
+    duration = max(1, fx_end - fx_start)
+    if duration <= 2:
+        return keyframes
+    ramp_frames = min(8, max(1, duration // 8), duration - 1)
+    last_offset = duration - 1
+    span = max(1, last_offset - ramp_frames)
+    original_last = max(1, int(validated[-1].frame_offset))
+    identity = first.model_copy(
+        update={
+            "frame_offset": 0,
+            "x": 0,
+            "y": 0,
+            "width": profile.width,
+            "height": profile.height,
+        }
+    )
+    mapped_by_offset: dict[int, KdenliveTransformKeyframe] = {
+        0: identity,
+    }
+    for keyframe in validated:
+        mapped = ramp_frames + int(
+            round(float(keyframe.frame_offset) * span / original_last)
+        )
+        mapped = max(1, min(last_offset, mapped))
+        mapped_by_offset[mapped] = keyframe.model_copy(
+            update={"frame_offset": mapped}
+        )
+    return [
+        keyframe.model_dump(mode="json")
+        for _offset, keyframe in sorted(mapped_by_offset.items())
+    ]
+
+
 def _apply_v1_camera_fx(
     v1_track: KdenliveTrackSpec,
     fx_items: Sequence[Any],
@@ -918,7 +985,7 @@ def _apply_v1_camera_fx(
     Overlapping items after the first are ignored. Total frames and
     ``source_in_frame`` continuity are preserved exactly.
     """
-    accepted: list[tuple[int, int, list[dict[str, Any]]]] = []
+    accepted: list[tuple[int, int, list[dict[str, Any]], str]] = []
     for raw in fx_items:
         if not isinstance(raw, dict):
             continue
@@ -931,7 +998,10 @@ def _apply_v1_camera_fx(
         fx_end = _frame_at(end_sec, profile)
         if fx_end <= fx_start:
             continue
-        if any(fx_start < acc_end and fx_end > acc_start for acc_start, acc_end, _kfs in accepted):
+        if any(
+            fx_start < acc_end and fx_end > acc_start
+            for acc_start, acc_end, _kfs, _eff in accepted
+        ):
             continue
         raw_keyframes = raw.get("keyframes")
         keyframes = (
@@ -939,10 +1009,27 @@ def _apply_v1_camera_fx(
             if isinstance(raw_keyframes, list)
             else []
         )
-        accepted.append((fx_start, fx_end, keyframes))
+        effect = str(raw.get("effect") or "").strip().casefold()
+        accepted.append((fx_start, fx_end, keyframes, effect))
     if not accepted:
         return v1_track
     accepted.sort(key=lambda item: item[0])
+    accepted_windows: list[tuple[int, int, list[dict[str, Any]]]] = []
+    for index, (fx_start, fx_end, keyframes, effect) in enumerate(accepted):
+        effective_keyframes = keyframes
+        preceded_by_drop_in = (
+            index > 0
+            and accepted[index - 1][3] == "drop_in"
+            and accepted[index - 1][1] == fx_start
+        )
+        if effect == "drop_out" and not preceded_by_drop_in:
+            effective_keyframes = _smooth_orphan_drop_out_keyframes(
+                keyframes,
+                fx_start=fx_start,
+                fx_end=fx_end,
+                profile=profile,
+            )
+        accepted_windows.append((fx_start, fx_end, effective_keyframes))
 
     fps_value = profile.fps_num / max(1, profile.fps_den)
     min_sliver_frames = max(12, int(round(0.20 * fps_value)))
@@ -954,7 +1041,7 @@ def _apply_v1_camera_fx(
         # Snap fx edges that would leave < min_sliver orphan frames
         # on either side of this clip into the clip edges.
         clip_windows: list[tuple[int, int, int, list[dict[str, Any]]]] = []
-        for fx_start, fx_end, kfs in accepted:
+        for fx_start, fx_end, kfs in accepted_windows:
             if fx_end <= clip_start or fx_start >= clip_end:
                 continue
             adj_start = fx_start
@@ -1001,25 +1088,19 @@ def _apply_v1_camera_fx(
                             )
                             for fx_keyframe in fx_keyframes
                         ]
-                segment_seconds = (seg_end - seg_start) / max(fps_value, 1e-9)
-                identity_keyframe = (
-                    len(fx_keyframes) == 1
+                leading_identity_sliver = bool(
+                    fx_keyframes
+                    and seg_start == fx[2]
+                    and clip_start == fx[2]
+                    and (seg_end - seg_start) < min_sliver_frames
                     and fx_keyframes[0].x == 0
                     and fx_keyframes[0].y == 0
                     and fx_keyframes[0].width == profile.width
                     and fx_keyframes[0].height == profile.height
-                    and abs(fx_keyframes[0].opacity - 1.0) < 1e-6
-                    and abs(fx_keyframes[0].rotation) < 1e-6
                 )
-                if (
-                    fx_keyframes
-                    and segment_seconds >= 0.5
-                    and not identity_keyframe
-                ):
+                if fx_keyframes and not leading_identity_sliver:
                     update["transform_keyframes"] = fx_keyframes
                     fx_applied = True
-                elif not clip.transform_keyframes:
-                    update["transform_keyframes"] = []
             if not fx_applied and clip.transform_keyframes:
                 update["transform_keyframes"] = _remap_original_keyframes(clip, seg_start, seg_end)
             new_clips.append(clip.model_copy(update=update))
@@ -1035,6 +1116,38 @@ def _video_z_band(z_hint: int) -> str:
     if z_hint <= 25:
         return "V3"
     return "V4"
+
+
+def _is_semantic_pip_entry(entry: AssetEntry) -> bool:
+    meta = entry.meta if isinstance(entry.meta, dict) else {}
+    role = str(meta.get("role") or "").strip().casefold()
+    if role in {"narrator_pip", "face_pip"}:
+        return True
+    if meta.get("narrator_pip") or meta.get("pip"):
+        return True
+    kind = str(meta.get("kind") or "").strip().casefold()
+    if kind in {"narrator_pip", "face_pip"}:
+        return True
+    asset_id = str(entry.asset_id or "").casefold()
+    return "pip" in asset_id
+
+
+def _semantic_video_band(entry: AssetEntry) -> str:
+    if _is_semantic_pip_entry(entry):
+        return "V4"
+    z_hint = int(entry.z_hint)
+    if z_hint >= 30:
+        return "V4"
+    stage = str(entry.stage or "").strip().casefold()
+    if stage == "motion":
+        return "V3"
+    if stage == "broll":
+        return "V2"
+    if 15 <= z_hint <= 25:
+        return "V3"
+    if z_hint <= 14:
+        return "V2"
+    return "V3"
 
 
 def _broll_guide_comment(provider: str, query: str) -> str:
@@ -1117,6 +1230,22 @@ _READABLE_TRACK_NAMES = {
     "V3": "V3 Motion",
     "V4": "V4 PiP",
 }
+_READABLE_VIDEO_SUFFIX_LABELS = {
+    "V2": "B-Roll",
+    "V3": "Motion",
+    "V4": "PiP",
+}
+
+
+def _readable_track_name(name: str) -> str:
+    cleaned = str(name or "")
+    mapped = _READABLE_TRACK_NAMES.get(cleaned)
+    if mapped is not None:
+        return mapped
+    if len(cleaned) >= 3 and cleaned[0] == "V" and cleaned[1] in "234":
+        base = cleaned[:2]
+        return f"{cleaned} {_READABLE_VIDEO_SUFFIX_LABELS[base]}"
+    return cleaned
 
 
 def _timestamp_seconds(stamp: str) -> float | None:
@@ -1243,7 +1372,7 @@ def _close_hide_v1_gaps(
         (
             (index, entry)
             for index, (_stage, entry) in enumerate(result)
-            if _video_z_band(entry.z_hint) == "V2"
+            if _semantic_video_band(entry) == "V2"
         ),
         key=lambda item: (item[1].start_sec, item[0]),
     )
@@ -1306,7 +1435,7 @@ def _strip_glued_v2_fades(
         (
             (index, entry)
             for index, (_stage, entry) in enumerate(video_entries)
-            if _video_z_band(entry.z_hint) == "V2"
+            if _semantic_video_band(entry) == "V2"
         ),
         key=lambda item: (item[1].start_sec, item[0]),
     )
@@ -1333,16 +1462,7 @@ def _strip_glued_v2_fades(
 
 
 def _is_pip_v3_entry(entry: AssetEntry) -> bool:
-    meta = entry.meta if isinstance(entry.meta, dict) else {}
-    if (
-        meta.get("narrator_pip")
-        or meta.get("pip")
-        or meta.get("kind") == "narrator_pip"
-    ):
-        return True
-    if entry.stage == "motion":
-        return False
-    return 15 <= int(entry.z_hint) <= 25
+    return _is_semantic_pip_entry(entry)
 
 
 def _overlaps_interval(
@@ -1477,32 +1597,8 @@ def _canonical_video_band(
     *,
     canonical: bool,
 ) -> str:
-    meta = entry.meta if isinstance(entry.meta, dict) else {}
-    if canonical:
-        if bool(
-            meta.get("narrator_pip")
-            or meta.get("pip")
-            or meta.get("subject_matte")
-            or meta.get("pip_corner")
-        ):
-            return "V3"
-        if int(entry.z_hint) >= 26:
-            return "V3"
-        if int(entry.z_hint) <= 0:
-            return "V2"
-        if int(entry.z_hint) <= 14:
-            return "V2"
-        if (
-            entry.stage == "motion"
-            or meta.get("template")
-            or meta.get("corners")
-            or meta.get("web_scroll")
-            or meta.get("text_behind")
-            or meta.get("text_behind_presenter")
-        ):
-            return "V4"
-        return "V3"
-    return _video_z_band(entry.z_hint)
+    _ = canonical
+    return _semantic_video_band(entry)
 
 
 def _is_canonical_envelope(
@@ -1762,6 +1858,7 @@ def compile_envelope_kdenlive(
             bin_asset_ids=bin_asset_ids,
             preferred_first_name=band if band != "source" else None,
             reserved_names=band_reserved,
+            overflow_style="suffix",
         )
         tracks.extend(band_tracks)
     assets.extend(assets_out)
@@ -1795,18 +1892,26 @@ def compile_envelope_kdenlive(
             )
 
     audio_order = {"A1": 0, "A2": 1, "A3": 2}
-    video_order = {"V1": 0, "V2": 1, "V3": 2, "V4": 3, "V5": 4}
+
+    def _video_order(name: str) -> int:
+        if name.startswith("V") and len(name) > 1 and name[1].isdigit():
+            digits = ""
+            for character in name[1:]:
+                if not character.isdigit():
+                    break
+                digits += character
+            if digits:
+                return max(0, int(digits) - 1)
+        return 9
 
     def _track_order(track: KdenliveTrackSpec) -> tuple[int, int, str]:
         if track.kind == "audio":
             return (0, audio_order.get(track.name, 9), track.name)
-        return (1, video_order.get(track.name, 9), track.name)
+        return (1, _video_order(track.name), track.name)
 
     tracks = sorted(tracks, key=_track_order)
     tracks = [
-        track.model_copy(
-            update={"name": _READABLE_TRACK_NAMES.get(track.name, track.name)}
-        )
+        track.model_copy(update={"name": _readable_track_name(track.name)})
         for track in tracks
     ]
     guides = list(_envelope_guides(video_entries, camera_fx_items, base.profile))

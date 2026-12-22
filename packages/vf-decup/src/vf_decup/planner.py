@@ -21,13 +21,17 @@ from .acoustic import (
     trim_dead_tail_bounds,
 )
 from .graph import (
+    CONTENT_PROTECTION_WINDOW_SEC,
     STOPWORDS,
     STUTTER_STOPLIST,
+    _content_tokens,
     _is_enumeration_pair,
     _numbers_match,
     _ordinals_match,
     _tokens,
     _word_token,
+    opening_retake_is_proven,
+    should_protect_content_node,
 )
 from .media import load_wav_16k_float32, probe_gap_visual_motion
 from .models import (
@@ -61,8 +65,56 @@ DEAD_SILENCE_EDGE_MARGIN_MS = 80
 AUTO_DEAD_SILENCE_MARGIN_MS = 60
 AUTO_DEAD_SILENCE_MIN_SEC = 0.25
 DEAD_SILENCE_RMS_MARGIN_DB = 6.0
+INTERNAL_SILENCE_SPLIT_SEC = 0.75
+COALESCE_MAX_BRIDGE_SEC = 0.45
+COALESCE_BRIDGE_SEC_BY_PROFILE = {
+    "relaxed": 0.42,
+    "balanced": 0.32,
+    "tight": 0.22,
+}
 WORD_HIGH_CONFIDENCE_MIN = 0.5
 WORD_HIGH_CONFIDENCE_ALIGN_MIN = 0.15
+CONSECUTIVE_HESITATION_SEC = 0.15
+AUTO_CONSECUTIVE_SHORT_WORDS = frozenset(
+    {
+        "o",
+        "a",
+        "os",
+        "as",
+        "um",
+        "uma",
+        "de",
+        "do",
+        "da",
+        "dos",
+        "das",
+        "e",
+        "que",
+        "em",
+        "no",
+        "na",
+        "nos",
+        "nas",
+        "para",
+        "pra",
+        "por",
+        "com",
+        "se",
+        "ao",
+        "aos",
+        "mas",
+        "ou",
+        "como",
+        "quando",
+        "onde",
+        "porque",
+        "entao",
+        "tipo",
+        "ai",
+        "ne",
+        "ta",
+    }
+)
 HOTWORD_ECHO_STOPWORDS = STOPWORDS | frozenset({"nao", "sem", "nem", "nunca"})
 ANAPHORIC_PRONOUNS = frozenset(
     {"ele", "ela", "eles", "elas", "isso", "isto", "esse", "essa", "este", "esta"}
@@ -461,7 +513,11 @@ def _prepare_state(
             if item.reason == "range"
         ]
         for action in previous.auto_applied_actions:
-            if action.get("action") != "trim_dead_silence":
+            action_name = action.get("action")
+            if action_name not in {
+                "trim_dead_silence",
+                "drop_consecutive_word",
+            }:
                 continue
             start = action.get("source_start_sample")
             end = action.get("source_end_sample")
@@ -472,13 +528,22 @@ def _prepare_state(
                 and not isinstance(end, bool)
                 and end > start >= 0
             ):
-                state.dead_silence_ranges.append(
-                    DiscardRange(
-                        start_sample=start,
-                        end_sample=end,
-                        reason="dead_silence",
+                if action_name == "trim_dead_silence":
+                    state.dead_silence_ranges.append(
+                        DiscardRange(
+                            start_sample=start,
+                            end_sample=end,
+                            reason="dead_silence",
+                        )
                     )
-                )
+                else:
+                    state.discard_ranges.append(
+                        DiscardRange(
+                            start_sample=start,
+                            end_sample=end,
+                            reason="consecutive_word",
+                        )
+                    )
     else:
         state.manual_drop_ids.update(int(item) for item in (discard_clip_ids or ()))
         state.manual_drop_word_ids.update(
@@ -788,6 +853,85 @@ def _auto_safe_dead_silence_ranges(
     return safe
 
 
+def _auto_consecutive_word_ranges(
+    heard_repetitions: Sequence[Mapping[str, object]],
+    *,
+    active_words: Sequence[WordNode],
+    media_samples: int,
+    already_applied: Sequence[DiscardRange] = (),
+) -> list[tuple[int, int, str]]:
+    """Return safe source ranges for adjacent consecutive-word repeats."""
+    applied_samples = [
+        discard_range.to_samples(SAMPLE_RATE)
+        for discard_range in already_applied
+    ]
+    words = sorted(
+        (word for word in active_words if not word.dropped),
+        key=lambda item: (item.acoustic_start_sample, item.acoustic_end_sample),
+    )
+    eligible: list[tuple[int, int, str]] = []
+    for raw_item in heard_repetitions:
+        if not isinstance(raw_item, Mapping):
+            continue
+        if str(raw_item.get("kind") or "") != "consecutive_word":
+            continue
+        phrase_tokens = _tokens(
+            str(raw_item.get("words") or raw_item.get("snippet") or "")
+        )
+        repeated = str(raw_item.get("repeated_token") or "").strip()
+        if not repeated and phrase_tokens:
+            repeated = phrase_tokens[0]
+        if not repeated:
+            continue
+        raw_gap = raw_item.get("gap_sec", raw_item.get("hesitation_sec"))
+        gap_sec: float | None = None
+        if isinstance(raw_gap, (int, float)) and not isinstance(raw_gap, bool):
+            gap_sec = float(raw_gap)
+        if repeated not in AUTO_CONSECUTIVE_SHORT_WORDS and (
+            gap_sec is None or gap_sec <= CONSECUTIVE_HESITATION_SEC
+        ):
+            continue
+        source_range = _dead_silence_source_samples(raw_item, media_samples)
+        if source_range is None:
+            continue
+        start, end = source_range
+        if end <= start:
+            continue
+        if any(
+            applied_start < end and applied_end > start
+            for applied_start, applied_end in applied_samples
+        ):
+            continue
+        overlapping = [
+            word
+            for word in words
+            if word.acoustic_start_sample < end
+            and word.acoustic_end_sample > start
+        ]
+        if len(overlapping) != 1:
+            continue
+        candidate = overlapping[0]
+        if _word_token(candidate) != repeated:
+            continue
+        has_later_pair = any(
+            other.word_id != candidate.word_id
+            and _word_token(other) == repeated
+            and other.acoustic_start_sample >= end - 1
+            and other.acoustic_start_sample - candidate.acoustic_end_sample
+            <= 2 * SAMPLE_RATE
+            for other in words
+        )
+        if not has_later_pair:
+            continue
+        if any(
+            existing_start < end and existing_end > start
+            for existing_start, existing_end, _token in eligible
+        ):
+            continue
+        eligible.append((start, end, repeated))
+    return eligible
+
+
 def _apply_dead_silence_fades(
     segments: list[CutSegment],
     ranges: Sequence[DiscardRange],
@@ -974,11 +1118,32 @@ def _auto_drop_retakes(
     word_nodes: list[WordNode],
     clips: Sequence[AtomicClip],
     keep_clip_ids: set[int],
+    *,
+    aggressiveness: str = "tight",
+    protected_clip_ids: set[int] | None = None,
 ) -> int:
     speech_clips = sorted(
         (clip for clip in clips if clip.kind == "speech"),
         key=lambda item: item.start_sample,
     )
+    tokens_by_clip: dict[int, list[str]] = {}
+    for clip in speech_clips:
+        tokens_by_clip[clip.clip_id] = [
+            token
+            for word in word_nodes
+            if word.clip_id == clip.clip_id
+            for token in _word_text_tokens(word)
+        ]
+    opening_clip_id: int | None = None
+    opening_tokens: list[str] = []
+    if aggressiveness == "balanced":
+        for clip in speech_clips:
+            clip_tokens = tokens_by_clip.get(clip.clip_id, [])
+            if len(_content_tokens(clip_tokens)) >= 3:
+                opening_clip_id = clip.clip_id
+                opening_tokens = clip_tokens
+                break
+    protected = set(protected_clip_ids or ())
     groups: dict[int, list[AtomicClip]] = {}
     for clip in speech_clips:
         if clip.retake_group is not None:
@@ -999,8 +1164,15 @@ def _auto_drop_retakes(
         if len(last_tokens) < 5:
             continue
         for clip in group_clips[:-1]:
-            if clip.clip_id in keep_clip_ids:
+            if clip.clip_id in keep_clip_ids or clip.clip_id in protected:
                 continue
+            is_opening_clip = (
+                opening_clip_id is not None
+                and clip.clip_id == opening_clip_id
+            )
+            if aggressiveness == "balanced" and is_opening_clip:
+                if not opening_retake_is_proven(opening_tokens, last_tokens):
+                    continue
             clip_word_ids = [
                 word.word_id for word in word_nodes if word.clip_id == clip.clip_id
             ]
@@ -1011,14 +1183,17 @@ def _auto_drop_retakes(
             ]
             if len(clip_tokens) < 5:
                 continue
-            ratio = SequenceMatcher(
-                None,
-                " ".join(clip_tokens),
-                " ".join(last_tokens),
-                autojunk=False,
-            ).ratio()
-            if ratio < 0.94:
-                continue
+            if not (
+                aggressiveness == "balanced" and is_opening_clip
+            ):
+                ratio = SequenceMatcher(
+                    None,
+                    " ".join(clip_tokens),
+                    " ".join(last_tokens),
+                    autojunk=False,
+                ).ratio()
+                if ratio < 0.94:
+                    continue
             for word_id in clip_word_ids:
                 word = word_nodes[word_id]
                 if not word.dropped:
@@ -1177,7 +1352,14 @@ def _build_spans(
         previous_end = int(previous_unit.acoustic_end_sample)
         current_start_sample = int(current_unit.acoustic_start_sample)
         raw_gap = current_start_sample - previous_end
-        should_break = bool(between) or raw_gap >= min_cut
+        internal_silence_cut = int(
+            round(INTERNAL_SILENCE_SPLIT_SEC * SAMPLE_RATE)
+        )
+        should_break = (
+            bool(between)
+            or raw_gap >= min_cut
+            or raw_gap >= internal_silence_cut
+        )
         if not should_break:
             current_indices.append(current_index)
             continue
@@ -1717,6 +1899,199 @@ def _quantize_spans(
     return segments, stats
 
 
+
+def _coalesce_short_internal_gaps(
+    segments: Sequence[CutSegment],
+    rms_db_10ms: np.ndarray,
+    max_bridge_sec: float = 0.32,
+    *,
+    media: MediaInfo | None = None,
+    discard_ranges: Sequence[DiscardRange] = (),
+    dropped_ranges: Sequence[tuple[int, int]] = (),
+    sentence_end_samples: Sequence[int] = (),
+    non_speech_ranges: Sequence[tuple[int, int]] = (),
+) -> list[CutSegment]:
+    """Merge consecutive segments separated by a short internal pause."""
+    _ = rms_db_10ms
+    if len(segments) < 2:
+        return list(segments)
+    ordered = sorted(
+        segments,
+        key=lambda item: (item.timeline_in_frame, item.source_in_frame),
+    )
+    bridge_sec = min(
+        max(0.0, float(max_bridge_sec)),
+        COALESCE_MAX_BRIDGE_SEC,
+    )
+    bridge_samples = int(round(bridge_sec * SAMPLE_RATE))
+    if bridge_samples <= 0:
+        return list(ordered)
+    forbidden: list[tuple[int, int]] = []
+    for discard_range in discard_ranges:
+        start, end = discard_range.to_samples(SAMPLE_RATE)
+        if end > start:
+            forbidden.append((start, end))
+    for raw_range in dropped_ranges:
+        if len(raw_range) != 2:
+            continue
+        start, end = int(raw_range[0]), int(raw_range[1])
+        if end > start:
+            forbidden.append((start, end))
+    sentence_breaks = [int(value) for value in sentence_end_samples]
+    non_speech = [
+        (int(start), int(end))
+        for start, end in non_speech_ranges
+        if int(end) > int(start)
+    ]
+
+    def _is_non_speech_segment(segment: CutSegment) -> bool:
+        return any(
+            segment.audio_source_in_sample < end
+            and segment.audio_source_out_sample > start
+            for start, end in non_speech
+        )
+
+    merged: list[CutSegment] = []
+    merged_any = False
+    for current in ordered:
+        if not merged:
+            merged.append(current)
+            continue
+        previous = merged[-1]
+        gap_start = previous.audio_source_out_sample
+        gap_end = current.audio_source_in_sample
+        gap = gap_end - gap_start
+        if gap <= 0 or gap > bridge_samples:
+            merged.append(current)
+            continue
+        if _is_non_speech_segment(previous) or _is_non_speech_segment(current):
+            merged.append(current)
+            continue
+        if any(
+            start < gap_end and end > gap_start
+            for start, end in forbidden
+        ):
+            merged.append(current)
+            continue
+        if sentence_breaks and any(
+            previous.last_word_end_sample - 2400
+            <= sample
+            <= max(gap_end, previous.audio_source_out_sample) + 2400
+            for sample in sentence_breaks
+        ):
+            merged.append(current)
+            continue
+        merged[-1] = previous.model_copy(
+            update={
+                "source_out_frame": current.source_out_frame,
+                "timeline_out_frame": previous.timeline_in_frame
+                + (current.source_out_frame - previous.source_in_frame),
+                "audio_source_out_sample": current.audio_source_out_sample,
+                "audio_timeline_out_sample": previous.audio_timeline_in_sample
+                + (
+                    current.audio_source_out_sample
+                    - previous.audio_source_in_sample
+                ),
+                "last_word_end_sample": max(
+                    previous.last_word_end_sample,
+                    current.last_word_end_sample,
+                ),
+                "fade_out_samples": current.fade_out_samples,
+                "force_fade_out": current.force_fade_out,
+            }
+        )
+        merged_any = True
+    if not merged_any:
+        return list(ordered)
+    fps_num = media.fps_num if media is not None else 30
+    fps_den = media.fps_den if media is not None else 1
+    media_samples = (
+        max(1, int(media.duration_samples))
+        if media is not None
+        else None
+    )
+    normalized: list[CutSegment] = []
+    cursor_frame = 0
+    previous_audio_out: int | None = None
+    for segment in merged:
+        duration_frames = segment.source_out_frame - segment.source_in_frame
+        if duration_frames <= 0:
+            duration_frames = max(
+                1,
+                segment.timeline_out_frame - segment.timeline_in_frame,
+            )
+        timeline_in = cursor_frame
+        timeline_out = timeline_in + duration_frames
+        cursor_frame = timeline_out
+        video_shift = frame_to_sample(
+            timeline_in,
+            fps_num,
+            fps_den,
+        ) - frame_to_sample(
+            segment.source_in_frame,
+            fps_num,
+            fps_den,
+        )
+        audio_timeline_in = (
+            0 if previous_audio_out is None else previous_audio_out
+        )
+        audio_source_in = audio_timeline_in - video_shift
+        if audio_source_in < 0:
+            audio_source_in = 0
+        duration_audio = max(
+            1,
+            segment.audio_source_out_sample - segment.audio_source_in_sample,
+        )
+        audio_source_out = audio_source_in + duration_audio
+        audio_timeline_out = audio_timeline_in + duration_audio
+        fade_in = min(segment.fade_in_samples, max(0, duration_audio - 1))
+        fade_out = min(
+            segment.fade_out_samples,
+            max(0, duration_audio - fade_in),
+        )
+        normalized.append(
+            segment.model_copy(
+                update={
+                    "timeline_in_frame": timeline_in,
+                    "timeline_out_frame": timeline_out,
+                    "audio_source_in_sample": audio_source_in,
+                    "audio_source_out_sample": audio_source_out,
+                    "audio_timeline_in_sample": audio_timeline_in,
+                    "audio_timeline_out_sample": audio_timeline_out,
+                    "fade_in_samples": fade_in,
+                    "fade_out_samples": fade_out,
+                }
+            )
+        )
+        previous_audio_out = audio_timeline_out
+    if media is not None and normalized:
+        last = normalized[-1]
+        total_timeline_samples = frame_to_sample(
+            last.timeline_out_frame,
+            fps_num,
+            fps_den,
+        )
+        delta = total_timeline_samples - last.audio_timeline_out_sample
+        adjusted_out = last.audio_source_out_sample + delta
+        if (
+            adjusted_out > last.audio_source_in_sample
+            and adjusted_out >= last.last_word_end_sample
+            and (media_samples is None or adjusted_out <= media_samples)
+        ):
+            duration_audio = adjusted_out - last.audio_source_in_sample
+            normalized[-1] = last.model_copy(
+                update={
+                    "audio_source_out_sample": adjusted_out,
+                    "audio_timeline_out_sample": total_timeline_samples,
+                    "fade_out_samples": min(
+                        last.fade_out_samples,
+                        max(0, duration_audio - last.fade_in_samples),
+                    ),
+                }
+            )
+    return normalized
+
+
 def _removed_segments_and_gaps(
     word_nodes: Sequence[Any],
     segments: Sequence[CutSegment],
@@ -2039,6 +2414,75 @@ def _exclusively_hallucination_clip_ids(
         for clip_id in speech_clip_ids
         if flags_by_clip.get(clip_id) == {"HALLUCINATION"}
     }
+
+
+def _balanced_protected_hallucination_clip_ids(
+    graph: WordGraph,
+    word_nodes: Sequence[WordNode],
+    glossary_tokens: set[str],
+) -> set[int]:
+    speech_clips = sorted(
+        (
+            clip
+            for clip in graph.clips
+            if clip.kind == "speech"
+            and any(word.clip_id == clip.clip_id for word in word_nodes)
+        ),
+        key=lambda clip: (clip.start_sample, clip.end_sample),
+    )
+    words_by_clip: dict[int, list[WordNode]] = {}
+    for word in word_nodes:
+        words_by_clip.setdefault(word.clip_id, []).append(word)
+    protected: set[int] = set()
+    window_samples = int(round(CONTENT_PROTECTION_WINDOW_SEC * SAMPLE_RATE))
+    clip_spans: dict[int, tuple[int, int]] = {}
+    for clip in speech_clips:
+        clip_words = words_by_clip.get(clip.clip_id, [])
+        if clip_words:
+            clip_spans[clip.clip_id] = (
+                min(word.acoustic_start_sample for word in clip_words),
+                max(word.acoustic_end_sample for word in clip_words),
+            )
+        else:
+            clip_spans[clip.clip_id] = (clip.start_sample, clip.end_sample)
+    for clip in speech_clips:
+        clip_words = words_by_clip.get(clip.clip_id, [])
+        if not clip_words:
+            continue
+        clip_tokens = [
+            token
+            for word in clip_words
+            for token in (_tokens(word.text) or [_word_token(word)])
+        ]
+        clip_start, clip_end = clip_spans[clip.clip_id]
+        adjacent_tokens: list[str] = []
+        for neighbour in speech_clips:
+            if neighbour.clip_id == clip.clip_id:
+                continue
+            if "HALLUCINATION" in neighbour.flags:
+                continue
+            neighbour_start, neighbour_end = clip_spans[neighbour.clip_id]
+            if (
+                neighbour_end < clip_start - window_samples
+                or neighbour_start > clip_end + window_samples
+            ):
+                continue
+            neighbour_words = [
+                word
+                for word in words_by_clip.get(neighbour.clip_id, [])
+                if not word.dropped
+            ]
+            for word in neighbour_words:
+                adjacent_tokens.extend(
+                    _tokens(word.text) or [_word_token(word)]
+                )
+        if should_protect_content_node(
+            clip_tokens,
+            adjacent_tokens,
+            glossary_tokens=glossary_tokens,
+        ):
+            protected.add(clip.clip_id)
+    return protected
 
 
 def _destructive_drop_warnings(
@@ -2459,9 +2903,20 @@ def _build_once(
         if np.isfinite(graph.noise_floor_db)
         else estimate_noise_floor_db(rms)
     )
+    protected_hallucination_clips = (
+        _balanced_protected_hallucination_clip_ids(
+            graph,
+            word_nodes,
+            effective_glossary,
+        )
+        if aggressiveness == "balanced"
+        else set()
+    )
     if auto_drop_hallucinations:
         for word in word_nodes:
             if word.dropped or word.clip_id in state.keep_clip_ids:
+                continue
+            if word.clip_id in protected_hallucination_clips:
                 continue
             clip = clip_by_id.get(word.clip_id)
             clip_flagged = clip is not None and "HALLUCINATION" in clip.flags
@@ -2486,6 +2941,8 @@ def _build_once(
             word_nodes,
             graph.clips,
             state.keep_clip_ids,
+            aggressiveness=aggressiveness,
+            protected_clip_ids=protected_hallucination_clips,
         )
 
     validated_trims = _validate_and_apply_trims(
@@ -2550,6 +3007,43 @@ def _build_once(
         cut_offset_ms=cut_offset_ms,
         handle_check=handle_check,
     )
+    if cut_mode == "hard" and segments:
+        segments = _coalesce_short_internal_gaps(
+            segments,
+            rms,
+            max_bridge_sec=COALESCE_BRIDGE_SEC_BY_PROFILE.get(
+                str(aggressiveness),
+                0.32,
+            ),
+            media=media,
+            discard_ranges=[
+                *state.discard_ranges,
+                *state.dead_silence_ranges,
+            ],
+            dropped_ranges=[
+                (
+                    word.acoustic_start_sample,
+                    word.acoustic_end_sample,
+                )
+                for word in word_nodes
+                if word.dropped
+            ],
+            sentence_end_samples=[
+                word.acoustic_end_sample
+                for word in word_nodes
+                if not word.dropped and word.is_sentence_end
+            ],
+            non_speech_ranges=[
+                (
+                    unit.acoustic_start_sample,
+                    unit.acoustic_end_sample,
+                )
+                for unit in non_speech_units
+            ],
+        )
+        stats = stats.model_copy(
+            update={"segment_count": len(segments)}
+        )
     _apply_dead_silence_fades(segments, state.dead_silence_ranges)
     total_timeline_samples = frame_to_sample(
         segments[-1].timeline_out_frame,
@@ -3029,7 +3523,7 @@ def build_cut_plan(
             current_summary: verify.VerifySummary,
         ) -> tuple[CutPlan, WordGraph, verify.VerifySummary]:
             for cycle in range(1, 4):
-                safe = _auto_safe_dead_silence_ranges(
+                safe_dead = _auto_safe_dead_silence_ranges(
                     current_summary.dead_silences,
                     active_words=current_graph.words,
                     rms=rms,
@@ -3037,13 +3531,24 @@ def build_cut_plan(
                     media_samples=media_samples,
                     already_applied=state.dead_silence_ranges,
                 )
-                if not safe:
+                safe_consecutive = _auto_consecutive_word_ranges(
+                    current_summary.heard_repetitions,
+                    active_words=current_graph.words,
+                    media_samples=media_samples,
+                    already_applied=[
+                        *state.dead_silence_ranges,
+                        *state.discard_ranges,
+                    ],
+                )
+                if not safe_dead and not safe_consecutive:
                     break
-                previous_ranges = state.dead_silence_ranges
-                next_ranges = [*previous_ranges]
+                previous_dead = list(state.dead_silence_ranges)
+                previous_discard = list(state.discard_ranges)
+                next_dead = [*previous_dead]
+                next_discard = [*previous_discard]
                 next_actions = [*current_plan.auto_applied_actions]
-                for start_sample, end_sample in safe:
-                    next_ranges.append(
+                for start_sample, end_sample in safe_dead:
+                    next_dead.append(
                         DiscardRange(
                             start_sample=start_sample,
                             end_sample=end_sample,
@@ -3066,7 +3571,32 @@ def build_cut_plan(
                             "fade_ms": DEAD_SILENCE_FADE_MS,
                         }
                     )
-                state.dead_silence_ranges = next_ranges
+                for start_sample, end_sample, token in safe_consecutive:
+                    next_discard.append(
+                        DiscardRange(
+                            start_sample=start_sample,
+                            end_sample=end_sample,
+                            reason="consecutive_word",
+                        )
+                    )
+                    next_actions.append(
+                        {
+                            "pass": cycle,
+                            "action": "drop_consecutive_word",
+                            "reason": "consecutive_word",
+                            "token": token,
+                            "source_start_sample": start_sample,
+                            "source_end_sample": end_sample,
+                            "source_start_sec": round(
+                                start_sample / SAMPLE_RATE, 6
+                            ),
+                            "source_end_sec": round(
+                                end_sample / SAMPLE_RATE, 6
+                            ),
+                        }
+                    )
+                state.dead_silence_ranges = next_dead
+                state.discard_ranges = next_discard
                 try:
                     candidate_plan, candidate_graph = _build_once(
                         media=media,
@@ -3086,7 +3616,8 @@ def build_cut_plan(
                         glossary_tokens=work_glossary_tokens,
                     )
                 except PlannerError:
-                    state.dead_silence_ranges = previous_ranges
+                    state.dead_silence_ranges = previous_dead
+                    state.discard_ranges = previous_discard
                     break
                 candidate_summary = verify.run_read_only_verify(
                     candidate_plan,
@@ -3108,7 +3639,19 @@ def build_cut_plan(
                 )
                 current_graph = candidate_graph
                 current_summary = candidate_summary
-                if not candidate_summary.dead_silences:
+                remaining_consecutive = _auto_consecutive_word_ranges(
+                    candidate_summary.heard_repetitions,
+                    active_words=candidate_graph.words,
+                    media_samples=media_samples,
+                    already_applied=[
+                        *state.dead_silence_ranges,
+                        *state.discard_ranges,
+                    ],
+                )
+                if (
+                    not candidate_summary.dead_silences
+                    and not remaining_consecutive
+                ):
                     break
             return current_plan, current_graph, current_summary
 
@@ -3148,6 +3691,11 @@ def build_cut_plan(
             for action in plan.auto_applied_actions
         ):
             state.revision_origin = "auto_dead_silence_trim"
+        elif any(
+            action.get("action") == "drop_consecutive_word"
+            for action in plan.auto_applied_actions
+        ):
+            state.revision_origin = "auto_consecutive_word_trim"
         elif state.discard_ranges:
             state.revision_origin = "manual_discard_ranges"
     if state.revision_origin and plan.revision_origin != state.revision_origin:

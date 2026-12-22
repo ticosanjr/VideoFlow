@@ -283,15 +283,18 @@ def build_looped_music_segments(
     track_duration_sec: float,
     *,
     loop: bool = True,
-    loop_fade_sec: float = 0.40,
+    loop_fade_sec: float = 0.05,
     fps_num: int | None = None,
     fps_den: int | None = None,
 ) -> list[tuple[float, float, float, float]]:
     """Split a music bed into consecutive non-overlapping segments.
 
-    With an fps given, the usable loop length is floored to whole
-    frames (``floor(duration * fps) / fps``) so segment durations
-    rounded to frames never exceed the prepared asset.
+    Consecutive internal loops keep a 50 ms anti-click micro-fade so
+    splice seams never fall into a long audible gain hole. The
+    external opening/closing fades stay owned by the MusicPlacement
+    (1.0 s / 1.5 s). With an fps given, the usable loop length is
+    floored to whole frames (``floor(duration * fps) / fps``) so segment
+    durations rounded to frames never exceed the prepared asset.
     """
     if track_duration_sec <= 0.2:
         raise ValueError("audio_track_too_short")
@@ -323,6 +326,89 @@ def build_looped_music_segments(
     return segments
 
 
+def build_multi_track_music_segments(
+    track_durations_sec: Sequence[float],
+    total_start_sec: float = 0.0,
+    total_end_sec: float | None = None,
+    *,
+    loop_fade_sec: float = 0.05,
+    crossfade_sec: float = 0.35,
+    fade_in_sec: float = 1.0,
+    fade_out_sec: float = 1.5,
+    fps_num: int | None = None,
+    fps_den: int | None = None,
+) -> list[tuple[int, float, float, float, float]]:
+    """Balance >=2 music tracks into equal spans with clean seams.
+
+    Returns ``(track_index, seg_start, seg_end, fade_in, fade_out)``
+    tuples: strictly sequential, non-overlapping. Each track covers
+    ``total / len(tracks)``. Internal loops of the same track use
+    ``loop_fade_sec`` micro-fades; track switches use ``crossfade_sec``;
+    the opening and closing keep ``fade_in_sec`` / ``fade_out_sec``.
+    """
+    durations = [max(0.21, float(d)) for d in track_durations_sec]
+    if total_end_sec is None:
+        if total_start_sec <= 0.0:
+            return []
+        total_end_sec = float(total_start_sec)
+        total_start_sec = 0.0
+    start = float(total_start_sec)
+    end = float(total_end_sec)
+    if not durations or end <= start:
+        return []
+    total = end - start
+    span = total / len(durations)
+    loop_fade = max(0.0, float(loop_fade_sec))
+    switch_fade = max(0.0, float(crossfade_sec))
+    opening_fade = max(0.0, float(fade_in_sec))
+    closing_fade = max(0.0, float(fade_out_sec))
+    segments: list[tuple[int, float, float, float, float]] = []
+    for track_index, duration in enumerate(durations):
+        span_start = start + track_index * span
+        span_end = end if track_index == len(durations) - 1 else span_start + span
+        effective = duration
+        if fps_num and fps_den and fps_num > 0 and fps_den > 0:
+            fps = fps_num / fps_den
+            effective = max(0.2, math.floor(duration * fps) / fps)
+        track_spans: list[tuple[float, float]] = []
+        cursor = span_start
+        while cursor < span_end - 1e-9:
+            seg_end = min(span_end, cursor + effective)
+            track_spans.append((cursor, seg_end))
+            cursor = seg_end
+        count = len(track_spans)
+        is_first_track = track_index == 0
+        is_last_track = track_index == len(durations) - 1
+        for segment_index, (seg_start, seg_end) in enumerate(track_spans):
+            segment_duration = seg_end - seg_start
+            fade_in = 0.0
+            fade_out = 0.0
+            if segment_index > 0:
+                fade_in = min(loop_fade, segment_duration)
+            if segment_index < count - 1:
+                fade_out = min(loop_fade, segment_duration)
+            if segment_index == 0:
+                fade_in = min(
+                    opening_fade if is_first_track else switch_fade,
+                    segment_duration,
+                )
+            if segment_index == count - 1:
+                fade_out = min(
+                    closing_fade if is_last_track else switch_fade,
+                    segment_duration,
+                )
+            segments.append(
+                (
+                    track_index,
+                    seg_start,
+                    seg_end,
+                    fade_in,
+                    fade_out,
+                )
+            )
+    return segments
+
+
 def build_playlist_music_segments(
     track_durations_sec: Sequence[float],
     total_start_sec: float,
@@ -332,34 +418,27 @@ def build_playlist_music_segments(
     fps_num: int | None = None,
     fps_den: int | None = None,
 ) -> list[tuple[int, float, float, float, float]]:
-    """Alternate >=2 tracks across a window with crossfade joints.
+    """Alternate >=2 tracks across a window with clean crossfade joints.
 
-    Returns ``(track_index, seg_start, seg_end, fade_in, fade_out)``
-    tuples: strictly sequential, non-overlapping; the joint between
-    tracks gets ``crossfade_sec / 2`` fade-out + fade-in. Within a
-    track span the audio loops at its (frame-floored) duration.
+    Backward-compatible wrapper over ``build_multi_track_music_segments``:
+    tracks split the window equally, same-track loops keep 50 ms
+    micro-fades, track switches use at most 0.35 s per side and the
+    opening/closing fades remain owned by each MusicPlacement.
     """
-    durations = [max(0.21, float(d)) for d in track_durations_sec]
-    if not durations or total_end_sec <= total_start_sec:
-        return []
-    total = total_end_sec - total_start_sec
-    span = total / len(durations)
-    half_fade = max(0.0, float(crossfade_sec)) / 2.0
-    segments: list[tuple[int, float, float, float, float]] = []
-    for track_index, duration in enumerate(durations):
-        span_start = total_start_sec + track_index * span
-        span_end = total_end_sec if track_index == len(durations) - 1 else span_start + span
-        effective = duration
-        if fps_num and fps_den and fps_num > 0 and fps_den > 0:
-            fps = fps_num / fps_den
-            effective = max(0.2, math.floor(duration * fps) / fps)
-        cursor = span_start
-        while cursor < span_end - 1e-9:
-            seg_end = min(span_end, cursor + effective)
-            fade_in = half_fade if (track_index > 0 and cursor == span_start) else 0.0
-            fade_out = (
-                half_fade if (track_index < len(durations) - 1 and seg_end >= span_end) else 0.0
-            )
-            segments.append((track_index, cursor, seg_end, fade_in, fade_out))
-            cursor = seg_end
-    return segments
+    switch_fade = min(
+        0.35,
+        max(0.0, float(crossfade_sec)) / 2.0,
+    )
+    if switch_fade <= 0.0 and float(crossfade_sec) > 0.0:
+        switch_fade = 0.35
+    return build_multi_track_music_segments(
+        track_durations_sec,
+        total_start_sec,
+        total_end_sec,
+        loop_fade_sec=0.05,
+        crossfade_sec=switch_fade,
+        fade_in_sec=0.0,
+        fade_out_sec=0.0,
+        fps_num=fps_num,
+        fps_den=fps_den,
+    )

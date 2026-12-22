@@ -279,6 +279,26 @@ def test_detect_dead_silences_finds_continuous_silence() -> None:
     )
 
 
+def test_detect_dead_silences_adaptive_floor_and_2180ms() -> None:
+    assert verify.adaptive_dead_silence_threshold_db(-70.0) == -55.0
+    assert verify.adaptive_dead_silence_threshold_db(-60.0) == -54.0
+    assert verify.adaptive_dead_silence_threshold_db(-30.0) == -35.0
+    sample_rate = verify.VERIFY_SAMPLE_RATE
+    tone_times = np.arange(int(0.5 * sample_rate), dtype=np.float64) / sample_rate
+    tone = (0.2 * np.sin(2.0 * np.pi * 1000.0 * tone_times)).astype(np.float32)
+    silence = np.zeros(int(2.18 * sample_rate), dtype=np.float32)
+    audio = np.concatenate([tone, silence, tone])
+    dead = verify.detect_dead_silences(
+        audio,
+        noise_floor_db=-70.0,
+        hf_floor_db=-70.0,
+        max_allowed_silence_ms=700,
+    )
+    assert len(dead) == 1
+    assert dead[0]["duration_sec"] == pytest.approx(2.18, abs=0.03)
+    assert dead[0]["edit_sec"] == pytest.approx(0.5, abs=0.03)
+
+
 def test_render_edited_audio_16k_returns_seam_map_and_linear_fades(
     tmp_path: Path,
 ) -> None:
@@ -1605,6 +1625,226 @@ def test_cli_plan_discard_ranges_file_persists_review_patch_path(
         and item.get("end_sec") == pytest.approx(1.32, abs=1e-6)
         for item in saved["applied_discard_ranges"]
     )
+
+
+def test_planner_auto_converges_2180ms_dead_silence(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _media_info, _graph, work = _verify_planner_work(tmp_path)
+    calls = 0
+    dead_item = {
+        "edited_start_sec": 2.6,
+        "edited_end_sec": 4.78,
+        "duration_sec": 2.18,
+        "segment_id": "s1",
+        "source_start_sec": 2.6,
+        "source_end_sec": 4.78,
+        "source_start_sample": int(2.6 * models.SAMPLE_RATE),
+        "source_end_sample": int(4.78 * models.SAMPLE_RATE),
+        "discard_range_suggestion": [2.6, 4.78],
+    }
+
+    def fake_verify(
+        plan: models.CutPlan,
+        _graph: models.WordGraph,
+        _audio: np.ndarray,
+        work_dir: Path,
+        **kwargs: object,
+    ) -> models.VerifySummary:
+        nonlocal calls
+        del kwargs
+        calls += 1
+        dead = [dead_item] if calls == 1 else []
+        return models.VerifySummary(
+            dead_silences_count=len(dead),
+            dead_silences=dead,
+            plan_signature=verify.compute_plan_signature(plan),
+            verify_report_path=str(work_dir / "verify_report.json"),
+            verify_script_path=str(work_dir / "verify_script.md"),
+        )
+
+    monkeypatch.setattr(verify, "run_read_only_verify", fake_verify)
+    plan = planner.build_cut_plan(
+        work,
+        verify_audio=True,
+        auto_apply_safe_actions=True,
+        inspect_long_gaps=False,
+        auto_drop_hallucinations=False,
+    )
+    assert calls == 2
+    applied = [
+        item
+        for item in plan.applied_discard_ranges
+        if item.get("reason") == "auto_dead_silence_trim"
+    ]
+    assert len(applied) == 1
+    assert float(applied[0]["start_sec"]) >= 2.48
+    assert float(applied[0]["end_sec"]) == pytest.approx(4.78, abs=1e-3)
+    assert plan.verify_summary is not None
+    assert plan.verify_summary.dead_silences_count == 0
+    assert plan.verify_summary.dead_silences == []
+
+
+def test_heard_repetitions_consecutive_word_has_source_suggestion(
+    tmp_path: Path,
+) -> None:
+    plan = _make_plan(tmp_path, [(0, 300), (600, 900)])
+    heard = [
+        {"word": "no", "start_sec": 1.0, "end_sec": 1.1},
+        {"word": "no", "start_sec": 1.4, "end_sec": 1.5},
+    ]
+    repetitions = verify._heard_repetitions(heard, plan)
+    assert len(repetitions) == 1
+    item = repetitions[0]
+    assert item["kind"] == "consecutive_word"
+    assert item["repeated_token"] == "no"
+    assert item["gap_sec"] == pytest.approx(0.3, abs=1e-3)
+    assert item["discard_range_suggestion"] == pytest.approx(
+        [1.0, 1.1], abs=1e-3
+    )
+
+
+def test_planner_auto_converges_consecutive_word(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import wave
+
+    media = _media(tmp_path, total_frames=900)
+    words = [
+        models.WordNode(
+            word_id=0,
+            clip_id=0,
+            index_in_clip=0,
+            text="no",
+            norm_text="no",
+            phonetic_start_sample=int(1.0 * models.SAMPLE_RATE),
+            phonetic_end_sample=int(1.1 * models.SAMPLE_RATE),
+            acoustic_start_sample=int(1.0 * models.SAMPLE_RATE),
+            acoustic_end_sample=int(1.1 * models.SAMPLE_RATE),
+        ),
+        models.WordNode(
+            word_id=1,
+            clip_id=0,
+            index_in_clip=1,
+            text="pausa",
+            norm_text="pausa",
+            phonetic_start_sample=int(1.2 * models.SAMPLE_RATE),
+            phonetic_end_sample=int(1.3 * models.SAMPLE_RATE),
+            acoustic_start_sample=int(1.2 * models.SAMPLE_RATE),
+            acoustic_end_sample=int(1.3 * models.SAMPLE_RATE),
+        ),
+        models.WordNode(
+            word_id=2,
+            clip_id=0,
+            index_in_clip=2,
+            text="no",
+            norm_text="no",
+            phonetic_start_sample=int(1.4 * models.SAMPLE_RATE),
+            phonetic_end_sample=int(1.5 * models.SAMPLE_RATE),
+            acoustic_start_sample=int(1.4 * models.SAMPLE_RATE),
+            acoustic_end_sample=int(1.5 * models.SAMPLE_RATE),
+        ),
+    ]
+    clip = models.AtomicClip(
+        clip_id=0,
+        start_sample=int(1.0 * models.SAMPLE_RATE),
+        end_sample=int(1.5 * models.SAMPLE_RATE),
+        text="no pausa no",
+        words=[
+            models.Word(
+                index=index,
+                text=word.text,
+                start_sample=word.acoustic_start_sample,
+                end_sample=word.acoustic_end_sample,
+            )
+            for index, word in enumerate(words)
+        ],
+    )
+    graph = models.WordGraph(
+        duration_samples=media.duration_samples,
+        words=words,
+        clips=[clip],
+    )
+    work = tmp_path / "work_consecutive"
+    work.mkdir()
+    (work / "media.json").write_text(
+        media.model_dump_json(),
+        encoding="utf-8",
+    )
+    (work / "word_graph.json").write_text(
+        graph.model_dump_json(),
+        encoding="utf-8",
+    )
+    bins = max(1, graph.duration_samples // 480)
+    np.save(work / "rms_10ms.npy", np.full(bins, -60.0, dtype=np.float64))
+    np.save(work / "hf_rms_10ms.npy", np.full(bins, -80.0, dtype=np.float64))
+    wav_path = work / "analysis_16k.wav"
+    with wave.open(str(wav_path), "wb") as handle:
+        handle.setnchannels(1)
+        handle.setsampwidth(2)
+        handle.setframerate(16000)
+        handle.writeframes(np.zeros(16000 * 10, dtype="<i2").tobytes())
+    heard_item = {
+        "kind": "consecutive_word",
+        "words": "no no",
+        "snippet": "no no",
+        "edit_sec": 1.4,
+        "start_sec": 1.0,
+        "end_sec": 1.5,
+        "clip_ids": [0],
+        "discard_range_suggestion": [1.0, 1.1],
+        "repeated_token": "no",
+        "gap_sec": 0.3,
+        "autocorrection": False,
+    }
+    calls = 0
+
+    def fake_verify(
+        plan: models.CutPlan,
+        _graph: models.WordGraph,
+        _audio: np.ndarray,
+        work_dir: Path,
+        **kwargs: object,
+    ) -> models.VerifySummary:
+        nonlocal calls
+        del kwargs
+        calls += 1
+        heard = [heard_item] if calls == 1 else []
+        return models.VerifySummary(
+            dead_silences_count=0,
+            dead_silences=[],
+            heard_repetitions_count=len(heard),
+            heard_repetitions=heard,
+            plan_signature=verify.compute_plan_signature(plan),
+            verify_report_path=str(work_dir / "verify_report.json"),
+            verify_script_path=str(work_dir / "verify_script.md"),
+        )
+
+    monkeypatch.setattr(verify, "run_read_only_verify", fake_verify)
+    plan = planner.build_cut_plan(
+        work,
+        aggressiveness="balanced",
+        verify_audio=True,
+        auto_apply_safe_actions=True,
+        auto_drop_hallucinations=False,
+        inspect_long_gaps=False,
+    )
+    assert calls == 2
+    assert plan.dropped_word_ids == [0]
+    assert plan.verify_summary is not None
+    assert plan.verify_summary.heard_repetitions_count == 0
+    assert plan.verify_passed is True
+    assert plan.export_blocked is False
+    applied = [
+        item
+        for item in plan.applied_discard_ranges
+        if item.get("reason") == "consecutive_word"
+    ]
+    assert len(applied) == 1
+    assert float(applied[0]["start_sec"]) == pytest.approx(1.0, abs=1e-3)
+    assert float(applied[0]["end_sec"]) == pytest.approx(1.1, abs=1e-3)
 
 
 def test_planner_preserves_unsafe_dead_silence_suggestion(

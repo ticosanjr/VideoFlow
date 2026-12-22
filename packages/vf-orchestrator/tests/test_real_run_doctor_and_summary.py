@@ -812,6 +812,14 @@ def test_resume_reuses_valid_stages_and_invalidates_changed_edit_plan(
     assert fourth.stages_reused == ["decup", "broll"]
     assert fourth.stages_executed == ["mograph", "audio", "captions", "finalize"]
 
+    fifth = studio.run(spec, resume=True, quiet=True)
+    assert fifth.ok is True, fifth.errors
+    assert fifth.stages_reused == stages
+    assert fifth.stages_executed == []
+    fifth_summary = read_json_model(out / "run_summary.json", RunSummary)
+    assert fifth_summary.validation_ok is True
+    assert fifth_summary.validation_errors == []
+
 
 def test_run_summary_written_on_mid_pipeline_failure(
     real_media: dict[str, Path],

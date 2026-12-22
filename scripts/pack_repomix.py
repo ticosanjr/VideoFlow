@@ -28,6 +28,52 @@ CONFIG_OUTPUTS: dict[str, str] = {
         "repomix-videoflow-v{version}-src-media-vault.md"
     ),
 }
+PACKAGE_OUTPUT_TEMPLATE = "repomix-videoflow-v{version}-pkg-{package}.md"
+_PACKAGE_IGNORE_PATTERNS: tuple[str, ...] = (
+    "Legado/**",
+    "TesteRapido/**",
+    "releases/**",
+    ".venv/**",
+    ".git/**",
+    "data/**",
+    "**/__pycache__/**",
+    "**/.pytest_cache/**",
+    "**/.ruff_cache/**",
+    "**/.mypy_cache/**",
+    "**/*.pyc",
+    "**/*.pyo",
+    "repomix-legado.md",
+    "PLANO_*.md",
+    "uv.lock",
+    ".env",
+    "**/.env",
+    "**/_dados/**",
+    "**/_vf_cache/**",
+    "**/prepared_broll/**",
+    "**/_catalog_enum_cache.json",
+    "**/*.mp4",
+    "**/*.mkv",
+    "**/*.mov",
+    "**/*.webm",
+    "**/*.avi",
+    "**/*.m4v",
+    "**/*.wav",
+    "**/*.mp3",
+    "**/*.ogg",
+    "**/*.flac",
+    "**/*.m4a",
+    "**/*.aac",
+    "**/*.png",
+    "**/*.jpg",
+    "**/*.jpeg",
+    "**/*.webp",
+    "**/*.gif",
+    "**/*.bmp",
+    "**/*.ico",
+    "**/*.pdf",
+    "**/*.db",
+    "**/*.sqlite",
+)
 
 Runner = Callable[..., subprocess.CompletedProcess[str]]
 
@@ -47,6 +93,7 @@ class RepomixTarget:
     config_path: Path
     output_path: Path
     profile: str
+    config_payload: dict[str, Any] | None = None
 
 
 def _write_text_atomic(path: Path, content: str) -> None:
@@ -79,6 +126,78 @@ def expected_output_name(config_name: str, version: str) -> str:
     if template is None:
         raise RepomixError(f"unknown_repomix_config: {config_name}")
     return template.format(version=version)
+
+
+def package_names(root: Path = ROOT) -> list[str]:
+    """Lista os subprojetos versionados em ``packages/*/pyproject.toml``."""
+    packages_dir = Path(root) / "packages"
+    if not packages_dir.is_dir():
+        return []
+    return sorted(
+        path.name
+        for path in packages_dir.iterdir()
+        if path.is_dir() and (path / "pyproject.toml").is_file()
+    )
+
+
+def expected_package_output_name(package: str, version: str) -> str:
+    return PACKAGE_OUTPUT_TEMPLATE.format(
+        version=version,
+        package=package,
+    )
+
+
+def _package_config_payload(
+    package: str,
+    version: str,
+) -> dict[str, Any]:
+    return {
+        "$schema": "https://repomix.com/schema/repomix-config.json",
+        "input": {"maxFileSize": 1048576},
+        "output": {
+            "filePath": (
+                f"releases/{expected_package_output_name(package, version)}"
+            ),
+            "style": "markdown",
+            "compress": False,
+            "headerText": (
+                f"# VideoFlow Studio — repomix subprojeto {package} "
+                "(sem Legado/)"
+            ),
+            "instructionFilePath": "",
+        },
+        "include": [f"packages/{package}/**/*"],
+        "ignore": {
+            "useDefaultPatterns": True,
+            "useGitignore": True,
+            "customPatterns": list(_PACKAGE_IGNORE_PATTERNS),
+        },
+        "security": {"enableSecurityCheck": True},
+    }
+
+
+def package_targets(
+    root: Path = ROOT,
+    version: str | None = None,
+) -> list[RepomixTarget]:
+    """Targets de repomix individuais para cada subprojeto em ``packages/``."""
+    base = Path(root).expanduser().resolve()
+    resolved_version = str(version) if version else read_version(base)
+    targets: list[RepomixTarget] = []
+    for package in package_names(base):
+        output_name = expected_package_output_name(package, resolved_version)
+        targets.append(
+            RepomixTarget(
+                config_path=base / f"repomix.pkg-{package}.config.json",
+                output_path=base / "releases" / output_name,
+                profile=f"pkg:{package}",
+                config_payload=_package_config_payload(
+                    package,
+                    resolved_version,
+                ),
+            )
+        )
+    return targets
 
 
 def sync_configs(root: Path = ROOT, version: str | None = None) -> list[RepomixTarget]:
@@ -179,7 +298,10 @@ def generate_all(
     """Sincroniza configs e gera todos os Repomix fail-closed."""
     base = Path(root).expanduser().resolve()
     version = read_version(base)
-    targets = sync_configs(base, version)
+    targets = [
+        *sync_configs(base, version),
+        *package_targets(base, version),
+    ]
     expected_names = {target.output_path.name for target in targets}
     removed = _remove_stale_outputs(base, expected_names)
     command = command_resolver() if command_resolver is not None else _resolve_command()
@@ -188,18 +310,39 @@ def generate_all(
             "repomix_not_found: instale com `npm i -g repomix` ou disponibilize `npx` no PATH"
         )
     outputs: list[str] = []
+    subproject_outputs: list[str] = []
     for target in targets:
         target.output_path.parent.mkdir(parents=True, exist_ok=True)
         target.output_path.unlink(missing_ok=True)
         relative_output = target.output_path.relative_to(base).as_posix()
-        full_command = [
-            *command,
-            "--config",
-            str(target.config_path),
-            "--output",
-            relative_output,
-        ]
-        completed = _run_command(full_command, cwd=base, runner=runner)
+        active_config = target.config_path
+        temporary_config: Path | None = None
+        try:
+            if target.config_payload is not None:
+                temporary_config = base / (
+                    f".repomix-pkg-{uuid.uuid4().hex}.json"
+                )
+                _write_text_atomic(
+                    temporary_config,
+                    json.dumps(
+                        target.config_payload,
+                        ensure_ascii=False,
+                        indent=2,
+                    )
+                    + "\n",
+                )
+                active_config = temporary_config
+            full_command = [
+                *command,
+                "--config",
+                str(active_config),
+                "--output",
+                relative_output,
+            ]
+            completed = _run_command(full_command, cwd=base, runner=runner)
+        finally:
+            if temporary_config is not None:
+                temporary_config.unlink(missing_ok=True)
         detail = (completed.stderr or completed.stdout or "").strip()
         if completed.returncode != 0:
             raise RepomixError(
@@ -213,12 +356,15 @@ def generate_all(
             target.output_path.unlink(missing_ok=True)
             raise RepomixError(f"repomix_included_legado: {relative_output}")
         outputs.append(str(target.output_path))
+        if target.config_payload is not None:
+            subproject_outputs.append(str(target.output_path))
     return {
         "ok": True,
         "version": version,
         "root": str(base),
         "removed_stale": removed,
         "outputs": outputs,
+        "subproject_outputs": subproject_outputs,
     }
 
 

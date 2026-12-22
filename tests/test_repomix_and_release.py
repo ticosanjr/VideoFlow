@@ -177,6 +177,13 @@ def test_repomix_configs_are_valid_versioned_and_exclude_legado() -> None:
     )
     assert "packages/vf-vault/src/**/*.py" in media_config["include"]
     assert "packages/vf-mograph/src/**/*.py" in media_config["include"]
+    packages = pack_repomix.package_names(ROOT)
+    assert "vf-core" in packages
+    assert "vf-planner" in packages
+    assert len(packages) >= 11
+    for package in packages:
+        name = pack_repomix.expected_package_output_name(package, version)
+        assert name == f"repomix-videoflow-v{version}-pkg-{package}.md"
 
 
 def test_pack_repomix_syncs_outputs_removes_stale_and_generates(
@@ -209,12 +216,23 @@ def test_pack_repomix_syncs_outputs_removes_stale_and_generates(
         runner=fake_runner,
         command_resolver=lambda: ["repomix"],
     )
+    packages = pack_repomix.package_names(root)
+    assert packages == ["vf-planner"]
     assert result["ok"] is True
     assert result["version"] == "9.9.9"
-    assert len(result["outputs"]) == 4
+    assert len(result["outputs"]) == 4 + len(packages)
+    assert len(result["subproject_outputs"]) == len(packages)
     assert not stale.exists()
     assert all(Path(path).is_file() for path in result["outputs"])
-    assert len(commands) == 4
+    assert len(commands) == 4 + len(packages)
+    for package in packages:
+        expected = root / "releases" / pack_repomix.expected_package_output_name(
+            package,
+            "9.9.9",
+        )
+        assert expected.is_file()
+        assert str(expected) in result["subproject_outputs"]
+    assert not list(root.glob(".repomix-pkg-*.json"))
     for config_path in root.glob("repomix*.config.json"):
         payload = json.loads(config_path.read_text(encoding="utf-8"))
         assert payload["output"]["filePath"].startswith("releases/repomix-videoflow-v9.9.9")
@@ -554,6 +572,10 @@ def test_publish_github_release_creates_and_updates_all_assets(
         "# repomix src\n",
         encoding="utf-8",
     )
+    (releases / "repomix-videoflow-v9.9.9-pkg-vf-planner.md").write_text(
+        "# repomix pkg vf-planner\n",
+        encoding="utf-8",
+    )
     zip_path = Path(report["zip_path"])
 
     created_commands: list[list[str]] = []
@@ -594,6 +616,7 @@ def test_publish_github_release_creates_and_updates_all_assets(
         "videoflow-studio-v9.9.9-windows.zip",
         "repomix-videoflow-v9.9.9.md",
         "repomix-videoflow-v9.9.9-src.md",
+        "repomix-videoflow-v9.9.9-pkg-vf-planner.md",
         "SHA256SUMS.txt",
     ):
         assert any(Path(part).name == name for part in create_cmd)

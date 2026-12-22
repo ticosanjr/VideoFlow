@@ -234,6 +234,8 @@ def test_evaluate_exact_residual_silences_and_empty_envelope_warning() -> None:
         "reference_mode": "golden_file",
         "max_words_lost": 1,
         "max_silence_ms": 600,
+        "effective_silence_gate_ms": 600,
+        "recipe_strict_silence_ms": 600,
         "silence_threshold_db": -42.0,
     }
 
@@ -922,6 +924,10 @@ def test_composite_status_json_and_html_banner(tmp_path: Path) -> None:
     )
     assert report.pipeline_ok is True
     assert report.all_gates_passed is False
+    assert report.ok is False
+    assert report.ok_with_golden_alert is True
+    assert report.effective_silence_gate_ms == 600
+    assert report.recipe_strict_silence_ms == 600
     assert report.golden_passed == {
         "vf_cut": True,
         "vf_decup": False,
@@ -930,6 +936,8 @@ def test_composite_status_json_and_html_banner(tmp_path: Path) -> None:
     assert report.composite_status == "PASS_COM_ALERTA_GOLDEN"
     payload = report.model_dump(mode="json")
     assert payload["composite_status"] == "PASS_COM_ALERTA_GOLDEN"
+    assert payload["ok"] is False
+    assert payload["ok_with_golden_alert"] is True
     assert payload["silence_threshold_db"] == -42.0
     assert payload["golden_failure_reasons"]["vf_decup"] == [
         "lost_words=2"
@@ -998,6 +1006,8 @@ def test_golden_residual_silence_790_auto_baseline_gate_850_has_no_contradiction
         "reference_mode": "auto_baseline",
         "max_words_lost": 5,
         "max_silence_ms": 850,
+        "effective_silence_gate_ms": 850,
+        "recipe_strict_silence_ms": 600,
         "silence_threshold_db": -42.0,
     }
 
@@ -1034,15 +1044,23 @@ def test_golden_residual_silence_790_auto_baseline_gate_850_has_no_contradiction
     assert report.reference_mode == "auto_baseline"
     assert report.golden is not None
     assert report.golden.silence_threshold_db == -49.0
+    assert report.effective_silence_gate_ms == 850
+    assert report.recipe_strict_silence_ms == 600
+    assert report.ok is True
+    assert report.ok_with_golden_alert is False
     for engine in ("vf_cut", "vf_decup"):
         metric = report.engines[engine]
         assert metric.residual_silences_gt_600ms >= 1
         assert metric.residual_silences_above_gate == 0
         assert metric.silence_gate_threshold_ms == 850
+        assert metric.effective_silence_gate_ms == 850
+        assert metric.recipe_strict_silence_ms == 600
         assert metric.thresholds_used["profile"] == "balanced"
         assert metric.thresholds_used["reference_mode"] == "auto_baseline"
         assert metric.thresholds_used["max_words_lost"] == 5
         assert metric.thresholds_used["max_silence_ms"] == 850
+        assert metric.thresholds_used["effective_silence_gate_ms"] == 850
+        assert metric.thresholds_used["recipe_strict_silence_ms"] == 600
         assert metric.thresholds_used["silence_threshold_db"] == -49.0
     html_path = render_decup_comparison_html(
         report,
@@ -1053,5 +1071,7 @@ def test_golden_residual_silence_790_auto_baseline_gate_850_has_no_contradiction
     assert "Thresholds usados" in html_text
     assert "max_words_lost" in html_text
     assert "max_silence_ms" in html_text
+    assert "effective_silence_gate_ms" in html_text
+    assert "recipe_strict_silence_ms" in html_text
     assert "850" in html_text
     assert "residual_silences_above_gate" in html_text

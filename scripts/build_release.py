@@ -88,6 +88,7 @@ _SKIP_NAMES = frozenset(
         "run_metrics.json",
         "studio_batch_report.json",
         "studio_short_report.json",
+        "RESULTADOS_AUDITORIA.md",
     }
 )
 
@@ -810,6 +811,8 @@ def default_release_notes(
         "- Showcase dual offline (`vf-cut` + `vf-decup`) com dois `.kdenlive` "
         "finais, `decup_comparison.html`, Shorts `9:16`, `showcase_report.json` "
         "e `melt_executed: false`.\n"
+        "- Repomixes: consolidado, src, core+decup, mídia+vault e um individual "
+        "por subprojeto em `packages/*`.\n"
         "- `Legado/` permanece somente leitura e fora de Git, Repomix e ZIP.\n"
         f"- ZIP Windows: `{zip_path.name}` ({entry_count} entradas).\n"
         f"- SHA-256 do ZIP: `{digest}`.\n"

@@ -451,7 +451,10 @@ def test_compile_multi_source_envelope_canonical_tracks_and_safe_area(
                 end_sec=1.2,
                 duration_sec=1.0,
                 z_hint=20,
-                meta={"template": "news_card"},
+                meta={
+                    "template": "news_card",
+                    "allow_broll_overlap": True,
+                },
             )
         ],
         created_at_utc="2026-12-19T00:00:00Z",
@@ -515,7 +518,7 @@ def test_compile_multi_source_envelope_canonical_tracks_and_safe_area(
     sfx_playlist = _playlist_for_resource(root, "sfx.wav")
     music_playlist = _playlist_for_resource(root, "music.wav")
     assert _playlist_index(sfx_playlist) < _playlist_index(music_playlist)
-    # Canonical video order: V2 b-roll < V3 PiP < V4 MoGraph.
+    # Canonical semantic video order: V2 B-Roll < V3 Motion < V4 PiP.
     broll_playlist = _playlist_for_resource(root, "picture.mp4")
     pip_playlist = _playlist_for_resource(root, "a_roll.mp4")
     motion_playlist = _playlist_for_resource(root, "motion.webm")

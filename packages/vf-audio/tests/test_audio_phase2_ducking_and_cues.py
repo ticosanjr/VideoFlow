@@ -25,6 +25,7 @@ from vf_audio.dialogue import (
 from vf_audio.ducking import (
     build_ducking_keyframes,
     build_looped_music_segments,
+    build_multi_track_music_segments,
     build_speech_intervals,
 )
 
@@ -295,6 +296,45 @@ def test_looped_music_segments_cover_without_overlap() -> None:
 
     with pytest.raises(ValueError, match="audio_track_too_short"):
         build_looped_music_segments(0.0, 10.0, 0.2)
+
+
+def test_looped_music_segments_internal_fades_are_micro_crossfade() -> None:
+    segments = build_looped_music_segments(0.0, 180.0, 60.0)
+    assert len(segments) == 3
+    # Opening/closing fades remain owned by the MusicPlacement.
+    assert segments[0][2] == 0.0
+    assert segments[-1][3] == 0.0
+    for previous, following in zip(segments, segments[1:], strict=False):
+        assert previous[3] == pytest.approx(0.05, abs=1e-6)
+        assert following[2] == pytest.approx(0.05, abs=1e-6)
+        assert previous[3] <= 0.06
+        assert following[2] <= 0.06
+
+
+def test_multi_track_music_segments_split_600s_equally() -> None:
+    segments = build_multi_track_music_segments([60.0, 60.0], 0.0, 600.0)
+    track_totals = {0: 0.0, 1: 0.0}
+    for track_index, start, end, _fade_in, _fade_out in segments:
+        track_totals[track_index] += end - start
+    assert track_totals[0] == pytest.approx(300.0, abs=1e-6)
+    assert track_totals[1] == pytest.approx(300.0, abs=1e-6)
+    track0 = [segment for segment in segments if segment[0] == 0]
+    track1 = [segment for segment in segments if segment[0] == 1]
+    assert track0 and track1
+    assert track0[0][1] == pytest.approx(0.0)
+    assert track0[-1][2] == pytest.approx(300.0)
+    assert track1[0][1] == pytest.approx(300.0)
+    assert track1[-1][2] == pytest.approx(600.0)
+    # Opening 1.0 s, closing 1.5 s and 0.35 s track switch.
+    assert track0[0][3] == pytest.approx(1.0)
+    assert track1[-1][4] == pytest.approx(1.5)
+    assert track0[-1][4] == pytest.approx(0.35)
+    assert track1[0][3] == pytest.approx(0.35)
+    for segment in [*track0[1:-1], *track1[1:-1]]:
+        assert segment[3] <= 0.06
+        assert segment[4] <= 0.06
+    assert track0[-1][3] <= 0.06
+    assert track1[0][4] <= 0.06
 
 
 def test_suggest_audio_cues_music_broll_and_gaps(tmp_path: Path) -> None:

@@ -1274,6 +1274,7 @@ def write_review_checklist(
     checklist_path = write_text_atomic(
         work / "review_checklist.md",
         "\n".join(lines),
+        encoding="utf-8",
     )
     template_path = work / "review_patch_template.json"
     if entries:
@@ -1300,8 +1301,9 @@ def _write_outputs(
     write_text_atomic(
         plan_path,
         build.plan.model_dump_json(indent=2) + "\n",
+        encoding="utf-8",
     )
-    write_text_atomic(audit_path, _render_audit(build))
+    write_text_atomic(audit_path, _render_audit(build), encoding="utf-8")
     write_review_checklist(work_dir, build.plan, build.clips)
     write_edited_transcript(
         work_dir,
@@ -1504,6 +1506,7 @@ def _write_clip_review_artifacts(
     write_text_atomic(
         work_dir / "review_script.md",
         "\n".join(lines),
+        encoding="utf-8",
     )
 
     ordered = sorted(clips, key=lambda item: item.start_sample)
@@ -1548,6 +1551,7 @@ def _write_clip_review_artifacts(
     write_text_atomic(
         work_dir / "dropped_clips_diff.md",
         "\n".join(diff_lines) + "\n",
+        encoding="utf-8",
     )
     write_review_checklist(work_dir, plan, clips)
 

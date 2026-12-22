@@ -1706,15 +1706,15 @@ def test_envelope_injects_chapter_guides_without_duplicate_zero(
         tmp_path,
         duration_sec=180.0,
         sentences=[
-            {"edited_start_sec": 0.0, "text": "Abertura"},
-            {"edited_start_sec": 70.0, "text": "Bloco dois"},
-            {"edited_start_sec": 140.0, "text": "Bloco final"},
+            {"edited_start_sec": 0.0, "text": "Abertura do vídeo principal"},
+            {"edited_start_sec": 70.0, "text": "Bloco dois com detalhes"},
+            {"edited_start_sec": 140.0, "text": "Bloco final do projeto"},
         ],
     )
     expected_chapters = [
         ("00:00", "Início"),
-        ("01:10", "Bloco dois"),
-        ("02:20", "Bloco final"),
+        ("01:10", "Bloco dois com detalhes"),
+        ("02:20", "Bloco final do projeto"),
     ]
     assert extract_chapters_from_job(job_path) == expected_chapters
     root = ET.parse(output).getroot()
@@ -2485,3 +2485,358 @@ def test_strip_glued_v2_fades_hide_v1_widens_seam_window() -> None:
     # Outer fades survive.
     assert stripped[0][1].meta["video_fade_in_frames"] == 15
     assert stripped[1][1].meta["video_fade_out_frames"] == 15
+
+def _track_name_for_resource(root: ET.Element, filename: str) -> str:
+    playlist_id, _entry = _entry_for_resource(root, filename)
+    tractor = _tractor_for_playlist(root, playlist_id)
+    return _xml_property(tractor, "kdenlive:track_name")
+
+
+def test_envelope_semantic_track_names_for_broll_motion_and_pip(
+    tmp_path: Path,
+) -> None:
+    timeline, base_path = _base_timeline(tmp_path)
+    source = Path(timeline.source_video)
+    broll_media = tmp_path / "semantic_broll.mp4"
+    motion_media = tmp_path / "semantic_lower_third.webm"
+    pip_media = tmp_path / "semantic_facepip.mp4"
+    for media in (broll_media, motion_media, pip_media):
+        media.write_bytes(b"semantic media")
+    broll = _manifest(
+        stage="broll",
+        base_video=str(source),
+        assets=[
+            AssetEntry(
+                asset_id="broll_main",
+                stage="broll",
+                kind="video",
+                path=str(broll_media),
+                start_sec=0.0,
+                end_sec=1.0,
+                duration_sec=1.0,
+                z_hint=10,
+            ),
+            AssetEntry(
+                asset_id="face_pip",
+                stage="broll",
+                kind="video",
+                path=str(pip_media),
+                start_sec=0.0,
+                end_sec=1.0,
+                duration_sec=1.0,
+                z_hint=20,
+                meta={"role": "face_pip"},
+            ),
+        ],
+    )
+    motion = _manifest(
+        stage="motion",
+        base_video=str(source),
+        assets=[
+            AssetEntry(
+                asset_id="lower_third",
+                stage="motion",
+                kind="video",
+                path=str(motion_media),
+                start_sec=2.0,
+                end_sec=3.0,
+                duration_sec=1.0,
+                z_hint=10,
+                meta={"template": "lower_third"},
+            )
+        ],
+    )
+    broll_path = _write_manifest(tmp_path, "broll.json", broll)
+    motion_path = _write_manifest(tmp_path, "motion.json", motion)
+    _job, job_path = _job_state(
+        tmp_path,
+        base_timeline_path=base_path,
+        source_video=source,
+        manifests={
+            "broll": str(broll_path),
+            "motion": str(motion_path),
+        },
+    )
+    output = tmp_path / "semantic_tracks.kdenlive"
+    compile_envelope_kdenlive(job_path, output)
+    report = validate_kdenlive_file(output)
+    assert report["ok"] is True
+    assert report["video_tracks"] == 4
+
+    root = ET.parse(output).getroot()
+    track_names = sorted(
+        _xml_property(tractor, "kdenlive:track_name")
+        for tractor in root.findall("tractor")
+        if any(track.get("hide") for track in tractor.findall("track"))
+    )
+    assert track_names == [
+        "A1 Voz",
+        "V1 Principal",
+        "V2 B-Roll",
+        "V3 Motion",
+        "V4 PiP",
+    ]
+    assert _track_name_for_resource(root, "semantic_broll.mp4") == "V2 B-Roll"
+    assert _track_name_for_resource(root, "semantic_lower_third.webm") == "V3 Motion"
+    assert _track_name_for_resource(root, "semantic_facepip.mp4") == "V4 PiP"
+    assert "V6" not in track_names
+
+    motion_only = _manifest(
+        stage="motion",
+        base_video=str(source),
+        assets=[
+            AssetEntry(
+                asset_id="motion_only",
+                stage="motion",
+                kind="video",
+                path=str(motion_media),
+                start_sec=0.0,
+                end_sec=1.0,
+                duration_sec=1.0,
+                z_hint=10,
+                meta={"template": "lower_third"},
+            )
+        ],
+    )
+    motion_only_path = _write_manifest(tmp_path, "motion_only.json", motion_only)
+    _job2, job2_path = _job_state(
+        tmp_path / "motion_only",
+        base_timeline_path=base_path,
+        source_video=source,
+        manifests={"motion": str(motion_only_path)},
+    )
+    output2 = tmp_path / "motion_only.kdenlive"
+    compile_envelope_kdenlive(job2_path, output2)
+    root2 = ET.parse(output2).getroot()
+    names2 = sorted(
+        _xml_property(tractor, "kdenlive:track_name")
+        for tractor in root2.findall("tractor")
+        if any(track.get("hide") for track in tractor.findall("track"))
+    )
+    assert names2 == ["A1 Voz", "V1 Principal", "V3 Motion"]
+    assert _track_name_for_resource(root2, "semantic_lower_third.webm") == "V3 Motion"
+    assert "V4 PiP" not in names2
+
+    overlapping_pip = _manifest(
+        stage="broll",
+        base_video=str(source),
+        assets=[
+            AssetEntry(
+                asset_id="narrator_pip",
+                stage="broll",
+                kind="video",
+                path=str(pip_media),
+                start_sec=0.0,
+                end_sec=1.0,
+                duration_sec=1.0,
+                z_hint=20,
+                meta={"role": "narrator_pip"},
+            ),
+            AssetEntry(
+                asset_id="face_pip_2",
+                stage="broll",
+                kind="video",
+                path=str(tmp_path / "semantic_facepip_2.mp4"),
+                start_sec=0.5,
+                end_sec=1.5,
+                duration_sec=1.0,
+                z_hint=20,
+                meta={"role": "face_pip"},
+            ),
+        ],
+    )
+    (tmp_path / "semantic_facepip_2.mp4").write_bytes(b"semantic pip 2")
+    overlapping_path = _write_manifest(tmp_path, "overlapping_pip.json", overlapping_pip)
+    _job3, job3_path = _job_state(
+        tmp_path / "overlapping",
+        base_timeline_path=base_path,
+        source_video=source,
+        manifests={"broll": str(overlapping_path)},
+    )
+    output3 = tmp_path / "overlapping_pip.kdenlive"
+    compile_envelope_kdenlive(job3_path, output3)
+    root3 = ET.parse(output3).getroot()
+    names3 = sorted(
+        _xml_property(tractor, "kdenlive:track_name")
+        for tractor in root3.findall("tractor")
+        if any(track.get("hide") for track in tractor.findall("track"))
+    )
+    assert "V4 PiP" in names3
+    assert "V4b PiP" in names3
+    assert all(not name.startswith("V6") for name in names3)
+
+
+def test_apply_v1_camera_fx_covers_micro_clips_and_smooths_drop_out() -> None:
+    profile = _profile()
+
+    def _clip(start: int, duration: int, source: int) -> KdenliveClipItem:
+        return KdenliveClipItem(
+            asset_id="source",
+            timeline_in_frame=start,
+            source_in_frame=source,
+            duration_frames=duration,
+            av_group_key="cut",
+        )
+
+    track = KdenliveTrackSpec(
+        name="V1",
+        kind="video",
+        clips=[
+            _clip(0, 30, 0),
+            _clip(30, 24, 30),
+            _clip(54, 24, 54),
+            _clip(78, 30, 78),
+            _clip(108, 60, 108),
+        ],
+    )
+    keyframes = [
+        {
+            "frame_offset": 0,
+            "x": 0,
+            "y": 0,
+            "width": 1280,
+            "height": 720,
+            "opacity": 1.0,
+            "rotation": 0.0,
+        },
+        {
+            "frame_offset": 134,
+            "x": -64,
+            "y": -36,
+            "width": 1408,
+            "height": 792,
+            "opacity": 1.0,
+            "rotation": 0.0,
+        },
+    ]
+    result = _apply_v1_camera_fx(
+        track,
+        [
+            {
+                "start_sec": 0.5,
+                "end_sec": 5.0,
+                "effect": "zoom_in",
+                "keyframes": keyframes,
+            }
+        ],
+        profile,
+    )
+    assert sum(clip.duration_frames for clip in result.clips) == 168
+    covering = [
+        clip
+        for clip in result.clips
+        if clip.timeline_in_frame < 150
+        and clip.timeline_in_frame + clip.duration_frames > 15
+    ]
+    assert len(covering) == 5
+    assert all(clip.transform_keyframes for clip in covering)
+    micro_clips = [
+        clip
+        for clip in result.clips
+        if clip.timeline_in_frame in {30, 54} and clip.duration_frames == 24
+    ]
+    assert len(micro_clips) == 2
+    for micro in micro_clips:
+        assert micro.transform_keyframes
+        assert micro.transform_keyframes[0].width > profile.width
+
+    drop_out_keyframes = [
+        {
+            "frame_offset": 0,
+            "x": -90,
+            "y": -50,
+            "width": 1460,
+            "height": 820,
+            "opacity": 1.0,
+            "rotation": 0.0,
+        },
+        {
+            "frame_offset": 89,
+            "x": 0,
+            "y": 0,
+            "width": 1280,
+            "height": 720,
+            "opacity": 1.0,
+            "rotation": 0.0,
+        },
+    ]
+    orphan_track = KdenliveTrackSpec(
+        name="V1",
+        kind="video",
+        clips=[_clip(0, 90, 0)],
+    )
+    orphan = _apply_v1_camera_fx(
+        orphan_track,
+        [
+            {
+                "start_sec": 0.0,
+                "end_sec": 3.0,
+                "effect": "drop_out",
+                "keyframes": drop_out_keyframes,
+            }
+        ],
+        profile,
+    )
+    assert orphan.clips[0].transform_keyframes
+    first = orphan.clips[0].transform_keyframes[0]
+    assert (first.x, first.y, first.width, first.height) == (
+        0,
+        0,
+        profile.width,
+        profile.height,
+    )
+    assert any(
+        keyframe.width > profile.width
+        for keyframe in orphan.clips[0].transform_keyframes
+    )
+
+    drop_in_keyframes = [
+        {
+            "frame_offset": 0,
+            "x": 0,
+            "y": 0,
+            "width": 1280,
+            "height": 720,
+            "opacity": 1.0,
+            "rotation": 0.0,
+        },
+        {
+            "frame_offset": 44,
+            "x": -90,
+            "y": -50,
+            "width": 1460,
+            "height": 820,
+            "opacity": 1.0,
+            "rotation": 0.0,
+        },
+    ]
+    paired = _apply_v1_camera_fx(
+        KdenliveTrackSpec(
+            name="V1",
+            kind="video",
+            clips=[_clip(0, 90, 0)],
+        ),
+        [
+            {
+                "start_sec": 0.0,
+                "end_sec": 1.5,
+                "effect": "drop_in",
+                "keyframes": drop_in_keyframes,
+            },
+            {
+                "start_sec": 1.5,
+                "end_sec": 3.0,
+                "effect": "drop_out",
+                "keyframes": drop_out_keyframes,
+            },
+        ],
+        profile,
+    )
+    drop_out_clip = next(
+        clip
+        for clip in paired.clips
+        if clip.timeline_in_frame == 45
+    )
+    assert drop_out_clip.transform_keyframes
+    assert drop_out_clip.transform_keyframes[0].width > profile.width
+

@@ -1,4 +1,4 @@
-# Arquitetura — VideoFlow 1.0.5
+# Arquitetura — VideoFlow 1.0.6
 
 Este documento descreve as fronteiras, os contratos compartilhados e o fluxo
 de dados do monorepo. A regra central é: **pacotes irmãos nunca importam
@@ -131,29 +131,89 @@ resolvidos e absolutizados ao copiar o estado para outra pasta
 - **A1** diálogo editado (com ganho ou WAV normalizado `dialogue_a1_norm.wav`);
 - **A2** SFX (alinhados por `peak_frame_ms` quando há evento visual);
 - **A3** música com ducking adaptativo (`base_gain_db`/`duck_gain_db`);
-- **V1** fonte A-roll com `camera_fx` (keyframes `qtblend` de zoom/pan/punch/drop);
-- **V2** B-roll vídeo/imagem (Ken Burns via `qtblend`), recortado para não
-  colidir com gráficos quando aplicável;
-- **V3** PiP do narrador/presentador e sobreposições de sujeito; B-rolls
-  aprovados com `meta["pip_narrator"] = True` sintetizam automaticamente um
-  clipe V3 por segmento mapeado (`map_edited_window_to_source`), com
-  `source_in_frame` exato, `z_hint=20`, `allow_broll_overlap=True` e fonte
-  auxiliar opcional via `pip_source_path` (suprimido em `hide_v1`);
-- **V4** MoGraph HTML (WebM VP9 Alpha) e textos atrás do apresentador;
+- **V1 Principal** fonte A-roll com `camera_fx` (keyframes `qtblend` de
+  zoom/pan/punch/drop; `drop_out` órfão suavizado e micro-clipes preservados
+  sem saltos de identidade);
+- **V2 B-Roll** B-roll vídeo/imagem (Ken Burns via `qtblend`), recortado para
+  não colidir com gráficos; excedentes vão para `V2b B-Roll`;
+- **V3 Motion** MoGraph HTML (WebM VP9 Alpha), gráficos e sobreposições de
+  sujeito; excedentes vão para `V3b Motion`;
+  B-rolls aprovados com `meta["pip_narrator"] = True` sintetizam
+  automaticamente um clipe de narrador por segmento mapeado
+  (`map_edited_window_to_source`), com `source_in_frame` exato, `z_hint=20`,
+  `allow_broll_overlap=True` e fonte auxiliar opcional via `pip_source_path`
+  (suprimido em `hide_v1`);
+- **V4 PiP** PiP do narrador/presentador e sobreposições; excedentes vão para
+  `V4b PiP` (nunca é criada uma trilha genérica `V6`);
 - **V5** legendas nativas `.ass` referenciadas como sidecar
   `<projeto>.kdenlive.ass` com `avfilter.subtitles`.
 
 O envelope grava guias nativas (`kdenlive:sequenceproperties.guides`), incluindo
 a guia de `safe_area` e os capítulos extraídos do `edited_transcript.json` pelo
 helper `vf_core.workspace.extract_chapters_from_job` (sincronizados 1:1 com
-`YOUTUBE_UPLOAD.md`, sem duplicar `00:00 Início`), preserva créditos/licenças
-dos assets e valida o XML antes de substituir o arquivo final. Cada tractor de
-trilha recebe `kdenlive:track_name` com nomes legíveis (`A1 Voz`, `A2 SFX`,
+`YOUTUBE_UPLOAD.md`, sem duplicar `00:00 Início`). A seleção de capítulos
+descarta candidatos com menos de 4 palavras, reticências ou conectivo inicial,
+procura uma sentença limpa em `±25 s` e usa fallback `Parte N`; o título final
+remove pontuação final solta. O envelope preserva créditos/licenças dos assets
+e valida o XML antes de substituir o arquivo final. Cada tractor de trilha
+recebe `kdenlive:track_name` com nomes legíveis (`A1 Voz`, `A2 SFX`,
 `A3 Música`, `V1 Principal`, `V2 B-Roll`, `V3 Motion`, `V4 PiP`), e o
 `main_bin` organiza os assets em pastas nativas (`A-Roll`, `Audio`, `B-Roll`,
 `Motion`) criadas apenas quando há assets ativos na categoria, mantendo
 `Sequences` e `kdenlive:sequenceFolder = 2`. O modo `hide_v1` oculta a V1 e
 exige cobertura de B-roll sem buracos pretos.
+
+### Decupagem: abertura, coalescing e proteção de conteúdo
+
+O `vf-decup` aplica prova estrita de retake na abertura (similaridade
+`>= 0,80`, take posterior com comprimento `>= 1,2x` e cobertura `>= 0,85`) e
+protege `ABORTED`/abertura contra descarte por heurística simples. Em
+`_build_once` (hard cut), `_coalesce_short_internal_gaps` une pausas internas
+curtas com teto rígido de `0,45 s`: `tight=0,22 s`, `balanced=0,32 s`,
+`relaxed=0,42 s`, sem atravessar `discard_ranges`, palavras descartadas, finais
+de frase ou intervalos de não-fala; timelines e lip-sync são reconstruídos após
+cada fusão. A proteção de conteúdo usa janela de `45 s` e razão de sobreposição
+`0,70` para impedir que a remoção de retakes consuma conteúdo útil.
+
+## Retenção contínua, Shorts, áudio e auditoria XML
+
+- **Showcase de alta retenção:** o plano explícito de
+  `tools/run_full_showcase.py` cobre 100% do vídeo longo com cadência variável
+  `4.0..8.0 s`, `max_visual_gap_sec <= 12 s`, `camera_fx` limitado a
+  `2.5..5.5 s`, MoGraphs variados (12 templates distintos disponíveis, com meta
+  proporcional à duração) e `10..24` SFX sincronizados em vídeos longos. B-rolls
+  com `pip_narrator=True` usam cantos seguros `top_left`/`top_right` quando há
+  legendas; `vf-broll search-batch` recebe consultas derivadas do transcript
+  proporcionais às janelas elegíveis de `45 s`, alternando `video` e `image`,
+  com fallback determinístico para Vault/`b_roll_source` quando `--offline`,
+  `--synthetic-only` ou sem chaves. O bloco `retention_pacing` expõe contagens,
+  cobertura de janelas, estilos de `camera_fx`, templates de MoGraph,
+  `max_visual_gap_sec`, `max_camera_fx_duration_sec` e `sfx_count`.
+- **Shorts (`vf-shorts`):** `hook_selector` aceita `exclude_windows` com
+  separação mínima de `10 s`/zero sobreposição e fallback gradual em vídeos
+  curtos; o showcase gera 4 janelas disjuntas (`overlap_ratio < 0,20`) para
+  `short_derived_9x16`, `short_01`, `short_02` e `short_03`. Em
+  `screen_speaker_split` (`short_03`), a V1 recebe `avfilter.crop` exato
+  `1080:960` (1215x1080 em fonte 1920x1080, `av.x` clampado em `[0, 705]`,
+  `av.y=0`) com `qtblend` em `0 0 1080 960` e a tela em V2 `0 960 1080 960`;
+  `broll_with_face_pip` marca a V1 com `hide=True` sob B-roll opaco. Shorts
+  `>= 20 s` recebem 3 MoGraphs (`lower_third`, `stat_card`/`kpi_counter`,
+  `callout_box`), SFX a cada `6..8 s` e `camera_fx` em `short_01`; o standalone
+  de 8 s mantém 1 MoGraph, 2 SFX e 1 `camera_fx`.
+- **Áudio (`vf-audio`):** arquivos SFX preparados são deduplicados por
+  `(resolved_source_path, gain_normalize)` e reutilizados no `AssetEntry`/Project
+  Bin (um único `<chain>` por origem, mesmo com ganhos/durações diferentes).
+  `music_tracks` com `>= 2` faixas automáticas (`start_sec=end_sec=0`) divide a
+  duração em fatias iguais (`build_multi_track_music_segments`); loops internos
+  da mesma faixa usam micro-fade de `0,05 s`, abertura/fecho externos mantêm
+  `1,0 s`/`1,5 s` e a troca entre faixas usa `0,35 s`.
+- **Auditoria XML no `/resultados`:** `vf_core.results_audit.audit_kdenlive_xml`
+  inspeciona cada `.kdenlive` encontrado e reporta com referência
+  `arquivo:tractor/guia` e recomendação acionável:
+  `track_name_mismatch`, `long_visual_drought`, `camera_fx_flash_gap`,
+  `duplicate_bin_file_hash`, `short_duplicate_source_window`,
+  `split_screen_missing_crop`, `truncated_chapter_guide` e
+  `invalid_kdenlive_xml` (XML malformado não aborta a auditoria).
 
 O validador `vf_core.validator.validate_final_project` verifica XML Kdenlive,
 arquivos referenciados, ausência de `.mp4` inesperados, atribuições
@@ -371,10 +431,13 @@ no comparativo.
 - `Legado/` é referência histórica somente leitura e é excluído de Git,
   Repomix e do ZIP de release.
 - `scripts/pack_repomix.py` sincroniza `output.filePath` dos quatro configs
-  versionados (`1.0.5`) e falha fechado se `repomix`/`npx` faltar, se o
-  arquivo sair vazio ou se o conteúdo incluir entradas de origem `Legado/`;
-  os configs incluem `packages/vf-planner/src/**/*.py` e
-  `packages/vf-planner/AGENTS.md`.
+  versionados (`1.0.6`), gera ainda um repomix individual
+  `repomix-videoflow-v<versão>-pkg-<pacote>.md` para cada subprojeto
+  `packages/*/pyproject.toml` (src, testes, docs, templates e configs do
+  subprojeto, sem mídia/caches/`Legado/`) e falha fechado se
+  `repomix`/`npx` faltar, se o arquivo sair vazio ou se o conteúdo incluir
+  entradas de origem `Legado/`; os configs incluem
+  `packages/vf-planner/src/**/*.py` e `packages/vf-planner/AGENTS.md`.
 - `scripts/build_release.py` valida lint e testes transversais, inclui no ZIP
   `tools/clean_workspace.py` e
   `packages/vf-broll/src/vf_broll/source_slicer.py`, exige
@@ -384,10 +447,11 @@ no comparativo.
   `videoflow.bat`, coleta os arquivos permitidos, normaliza `.bat` em CRLF,
   bloqueia `Legado/`, `.env`, caches, `TesteRapido/`, `releases/`,
   `packages/vf-vault/.../render/templates/` e `pipeline/export.py` (FCPXML),
-  gera o ZIP Windows `videoflow-studio-v1.0.5-windows.zip` e
+  gera o ZIP Windows `videoflow-studio-v1.0.6-windows.zip` e
   `SHA256SUMS.txt`, verifica o pacote com `--verify-zip` e publica o GitHub
-  Release `v<versão>` via `gh` (ZIP + 4 Repomixes + `SHA256SUMS.txt`, marcado
-  como Latest). No fluxo padrão de release, o script incrementa a versão
+  Release `v<versão>` via `gh` (ZIP + Repomixes consolidados e por
+  subprojeto + `SHA256SUMS.txt`, marcado como Latest). No fluxo padrão de
+  release, o script incrementa a versão
   automaticamente (`--bump patch` padrão; `minor`/`major` opcionais), atualiza
   todas as referências versionadas, executa os 4 Repomix, faz commit, cria a
   tag anotada `v<versão>` e envia branch/tag ao `origin` antes de criar um novo

@@ -94,6 +94,13 @@ def _fake_workspace(tmp_path: Path, name: str = "workspace") -> Path:
                 f"# {recipe['name']}\n",
                 encoding="utf-8",
             )
+    command_source = ROOT / ".opencode" / "commands" / "resultados.md"
+    if command_source.is_file():
+        command_destination = (
+            root / ".opencode" / "commands" / "resultados.md"
+        )
+        command_destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(command_source, command_destination)
     return root
 
 
@@ -401,6 +408,14 @@ def test_install_dry_run_and_quick_test_creation(
     assert (target / ".opencode" / "command" / "teste-completo.md").is_file()
     assert (target / ".opencode" / "commands" / "testar-vf-decup.md").is_file()
     assert (target / ".opencode" / "command" / "testar-vf-decup.md").is_file()
+    assert (target / ".opencode" / "commands" / "resultados.md").is_file()
+    assert (target / ".opencode" / "command" / "resultados.md").is_file()
+    resultados_text = (
+        target / ".opencode" / "commands" / "resultados.md"
+    ).read_text(encoding="utf-8")
+    assert "studio_resultados" in resultados_text
+    assert "audit_results.py" in resultados_text
+    assert "RESULTADOS_AUDITORIA.md" in resultados_text
     assert (target / "MCP_GUIDES" / "teste-completo.md").is_file()
     assert (target / "vault_seed").is_dir()
     assert (target / "LEIA-ME.txt").is_file()
@@ -513,6 +528,11 @@ def test_prepare_merges_existing_opencode_with_bom_and_spaces(
     assert (target / ".opencode" / "command" / "teste-completo.md").is_file()
     assert (target / ".opencode" / "commands" / "testar-vf-decup.md").is_file()
     assert (target / ".opencode" / "command" / "testar-vf-decup.md").is_file()
+    assert (target / ".opencode" / "commands" / "resultados.md").is_file()
+    assert (target / ".opencode" / "command" / "resultados.md").is_file()
+    assert summary["resultados_command"] == str(
+        (target / ".opencode" / "commands" / "resultados.md").resolve()
+    )
     assert (target / "MCP_GUIDES" / "testar-vf-decup.md").is_file()
     vault_guide = (target / "MCP_GUIDES" / "vf-vault-AGENTS.md").read_text(
         encoding="utf-8"
@@ -774,6 +794,8 @@ def test_bats_have_cli_contract_and_crlf() -> None:
         "test-quick",
         "test-showcase",
         "doctor",
+        "resultados",
+        "tools\\audit_results.py",
         "apis",
         "repomix",
         "clean",
@@ -936,6 +958,54 @@ def test_bats_have_cli_contract_and_crlf() -> None:
     preparer_pause_block = preparer[preparer_pause_start:]
     assert any(line.strip() == "pause" for line in preparer_pause_block.splitlines())
     assert 'if "%no_pause%"=="1"' in preparer_pause_block
+
+
+def test_resultados_command_source_and_local_installation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _clean_home(tmp_path, monkeypatch)
+    source = ROOT / ".opencode" / "commands" / "resultados.md"
+    assert source.is_file()
+    source_text = source.read_text(encoding="utf-8")
+    assert source_text.startswith("---\ndescription: ")
+    assert "studio_resultados" in source_text
+    assert "audit_results.py" in source_text
+    assert "RESULTADOS_AUDITORIA.md" in source_text
+
+    workspace = _fake_workspace(tmp_path)
+    target = tmp_path / "resultados_project"
+    target.mkdir()
+    summary = setup.prepare_folder(
+        target,
+        root=workspace,
+        create=True,
+        sync=False,
+    )
+    assert summary["ok"] is True
+    destination = target / ".opencode" / "commands" / "resultados.md"
+    mirror = target / ".opencode" / "command" / "resultados.md"
+    assert destination.is_file()
+    assert mirror.is_file()
+    assert destination.read_text(encoding="utf-8") == source_text
+    assert mirror.read_text(encoding="utf-8") == source_text
+    assert Path(summary["resultados_command"]) == destination.resolve()
+    assert Path(summary["resultados_command_mirror"]) == mirror.resolve()
+
+    dry_target = tmp_path / "dry_resultados"
+    dry = setup.register_mcps(
+        dry_target,
+        root=workspace,
+        create=True,
+        dry_run=True,
+    )
+    assert dry["dry_run"] is True
+    assert Path(dry["resultados_command"]).name == "resultados.md"
+
+    launcher = (ROOT / "videoflow.bat").read_text(encoding="utf-8").lower()
+    assert 'if /i "%cmd%"=="resultados" goto :mode_resultados' in launcher
+    assert "tools\\audit_results.py" in launcher
+    assert ":mode_resultados" in launcher
 
 
 def test_showcase_synthetic_only_flag_uses_short_smoke(

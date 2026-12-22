@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import os
 import statistics
-import subprocess
 import tempfile
 import time
 from collections.abc import Sequence
@@ -18,6 +17,7 @@ from vf_core.ffmpeg import (
     CoreMediaError,
     find_ffmpeg,
     probe_media,
+    run_ffmpeg_safe,
 )
 from vf_core.progress import TaskProgress, compute_task_timeout
 
@@ -33,11 +33,17 @@ TRACKING_UPPERBODY = "haar_upperbody"
 TRACKING_MOTION = "motion_centroid"
 TRACKING_MANUAL = "manual_hint"
 TRACKING_SKIN = "skin_region"
+TRACKING_SCENE_MAP_HINT = "scene_map_hint"
 TRACKING_CENTERED = "centered_fallback"
 TRACKING_SALIENCY = "saliency"
 TRACKING_MODE_FACE = "face"
 TRACKING_MODE_SALIENCY = "saliency"
+TRACKING_MODE_SCENE_MAP = "scene_map_hint"
 TRACKING_MODE_CENTER = "center"
+SCENE_MAP_HINT_REASON = "inherited_scene_map_dominant_speaker_x"
+FALLBACK_FRAME_WIDTH = 320
+FALLBACK_MIN_FRAMES = 8
+FALLBACK_MAX_FRAMES = 12
 
 _TRACKING_MODE_BY_METHOD = {
     TRACKING_FACE: TRACKING_MODE_FACE,
@@ -45,6 +51,7 @@ _TRACKING_MODE_BY_METHOD = {
     TRACKING_UPPERBODY: TRACKING_MODE_FACE,
     TRACKING_MOTION: TRACKING_MODE_SALIENCY,
     TRACKING_SKIN: TRACKING_MODE_SALIENCY,
+    TRACKING_SCENE_MAP_HINT: TRACKING_MODE_SCENE_MAP,
     TRACKING_CENTERED: TRACKING_MODE_CENTER,
     TRACKING_MANUAL: TRACKING_MODE_FACE,
     "scene_map": TRACKING_MODE_FACE,
@@ -400,99 +407,130 @@ def _extract_frames_fallback(
     ffmpeg: str,
     *,
     source_start_sec: float,
+    source_end_sec: float,
     sample_fps: float,
     expected_frames: int,
 ) -> list[tuple[int, Any]]:
-    """Extract a whole segment of raw BGR frames in one spawn."""
+    """Extract 8-12 small frames through FFmpeg in one spawn.
+
+    PNG frames live only inside a ``TemporaryDirectory`` and are loaded
+    into RAM before it is removed, so no artifacts leak into the project.
+    """
     frames: list[tuple[int, Any]] = []
-    try:
-        probe = probe_media(source)
-    except CoreMediaError:
+    duration_sec = max(
+        0.0,
+        float(source_end_sec) - float(source_start_sec),
+    )
+    if duration_sec <= 0 or sample_fps <= 0:
         return frames
-    orig_w, orig_h = int(probe.width), int(probe.height)
-    if orig_w <= 0 or orig_h <= 0 or sample_fps <= 0:
-        return frames
-    if expected_frames < 1:
-        expected_frames = 1
-    scaled_w = 960
-    scaled_h = max(2, int(round(orig_h * scaled_w / orig_w / 2)) * 2)
-    frame_bytes = scaled_w * scaled_h * 3
-    duration_sec = expected_frames / float(sample_fps)
-    command = [
-        ffmpeg,
-        "-nostdin",
-        "-y",
-        "-ss",
-        f"{max(0.0, source_start_sec):.6f}",
-        "-t",
-        f"{duration_sec:.6f}",
-        "-i",
-        str(source),
-        "-vf",
-        f"fps={sample_fps},scale=960:-2",
-        "-f",
-        "rawvideo",
-        "-pix_fmt",
-        "bgr24",
-        "-",
-    ]
-    try:
-        completed = subprocess.run(
-            command,
-            capture_output=True,
-            timeout=600,
-            check=False,
+    expected = max(1, int(expected_frames or 0))
+    if duration_sec >= 0.5:
+        target_frames = max(
+            FALLBACK_MIN_FRAMES,
+            min(FALLBACK_MAX_FRAMES, expected),
         )
-    except (OSError, subprocess.TimeoutExpired):
+    else:
+        target_frames = max(4, min(FALLBACK_MIN_FRAMES, expected))
+    fallback_fps = max(
+        0.001,
+        min(30.0, target_frames / max(0.05, duration_sec)),
+    )
+    try:
+        with tempfile.TemporaryDirectory(
+            prefix="vf_shorts_frames_"
+        ) as raw:
+            pattern = Path(raw) / "frame_%04d.png"
+            command = [
+                ffmpeg,
+                "-y",
+                "-ss",
+                f"{max(0.0, source_start_sec):.6f}",
+                "-t",
+                f"{duration_sec:.6f}",
+                "-i",
+                str(source),
+                "-vf",
+                f"fps={fallback_fps:.6f},scale={FALLBACK_FRAME_WIDTH}:-2",
+                "-an",
+                "-frames:v",
+                str(target_frames),
+                str(pattern),
+            ]
+            run_ffmpeg_safe(
+                command,
+                timeout=600.0,
+                stage="shorts_face_tracker_fallback",
+            )
+            for index, path in enumerate(
+                sorted(Path(raw).glob("frame_*.png"))
+            ):
+                image = cv2.imread(str(path), cv2.IMREAD_COLOR)
+                if image is None:
+                    continue
+                frames.append((index, image))
+    except (CoreMediaError, OSError, ValueError):
         return frames
-    if completed.returncode != 0:
-        return frames
-    raw = completed.stdout or b""
-    count = min(expected_frames, len(raw) // frame_bytes)
-    for index in range(count):
-        chunk = raw[index * frame_bytes : (index + 1) * frame_bytes]
-        image = np.frombuffer(chunk, dtype=np.uint8).reshape(scaled_h, scaled_w, 3).copy()
-        frames.append((index, image))
     return frames
 
 
-def _read_frames_cv2(
+def _capture_fps(
+    capture: Any,
+    source: Path,
+    sample_fps: float,
+) -> float:
+    raw_fps = float(capture.get(cv2.CAP_PROP_FPS) or 0.0)
+    if not np.isfinite(raw_fps) or raw_fps <= 0.0 or raw_fps > 240.0:
+        try:
+            probe = probe_media(source)
+            if probe.fps_num > 0 and probe.fps_den > 0:
+                raw_fps = float(probe.fps_num) / float(probe.fps_den)
+        except CoreMediaError:
+            pass
+    if not np.isfinite(raw_fps) or raw_fps <= 0.0:
+        raw_fps = float(sample_fps)
+    return raw_fps
+
+
+def _read_frames_cv2_attempt(
     source: Path,
     source_start_sec: float,
-    source_end_sec: float,
     sample_fps: float,
+    expected: int,
+    seek_mode: str,
     *,
-    deadline: float | None = None,
+    deadline: float | None,
 ) -> list[tuple[int, Any]]:
-    """Sample frames in RAM via one ``cv2.VideoCapture`` (no PNGs on disk).
-
-    Seeks to ``source_start_sec`` and advances sequentially to each
-    sampled frame (``>= 3`` frames wanted by the caller), resized to
-    960 px wide like the historical extraction did. Returns ``[]``
-    when the capture cannot open
-    or read, so the caller falls back to the raw-pipe extractor.
-    """
     frames: list[tuple[int, Any]] = []
-    if sample_fps <= 0:
-        return frames
-    duration_sec = max(0.0, float(source_end_sec) - float(source_start_sec))
-    expected = max(1, int(round(duration_sec * float(sample_fps))))
     capture = cv2.VideoCapture(str(source))
     try:
         if not capture.isOpened():
             return frames
-        fps = float(capture.get(cv2.CAP_PROP_FPS) or 0.0)
-        if fps <= 0:
-            fps = float(sample_fps)
+        fps = _capture_fps(capture, source, sample_fps)
         start_frame = max(0, int(round(float(source_start_sec) * fps)))
-        capture.set(cv2.CAP_PROP_POS_FRAMES, float(start_frame))
-        positioned = int(capture.get(cv2.CAP_PROP_POS_FRAMES) or 0)
-        current = positioned if positioned >= 0 else start_frame
+        if seek_mode == "frames":
+            capture.set(cv2.CAP_PROP_POS_FRAMES, float(start_frame))
+            positioned = int(capture.get(cv2.CAP_PROP_POS_FRAMES) or 0)
+            current = positioned if positioned >= 0 else start_frame
+            base_frame = start_frame
+        else:
+            capture.set(
+                cv2.CAP_PROP_POS_MSEC,
+                max(0.0, float(source_start_sec)) * 1000.0,
+            )
+            positioned = int(capture.get(cv2.CAP_PROP_POS_FRAMES) or 0)
+            current = (
+                positioned - start_frame
+                if positioned >= start_frame
+                else 0
+            )
+            base_frame = 0
         for index in range(expected):
             if deadline is not None and time.monotonic() > deadline:
                 break
-            target = start_frame + int(round(index * fps / float(sample_fps)))
+            target = base_frame + int(round(index * fps / float(sample_fps)))
             while current < target:
+                if deadline is not None and time.monotonic() > deadline:
+                    return frames
                 ok, _discard = capture.read()
                 if not ok:
                     return frames
@@ -511,10 +549,45 @@ def _read_frames_cv2(
                 )
             frames.append((index, frame.copy()))
         return frames
-    except Exception:  # noqa: BLE001 - caller falls back to ffmpeg pipe
+    except Exception:  # noqa: BLE001 - caller tries msec then ffmpeg
         return frames
     finally:
         capture.release()
+
+
+def _read_frames_cv2(
+    source: Path,
+    source_start_sec: float,
+    source_end_sec: float,
+    sample_fps: float,
+    *,
+    deadline: float | None = None,
+) -> list[tuple[int, Any]]:
+    """Sample frames in RAM via ``cv2.VideoCapture`` with dual seek.
+
+    Tries ``CAP_PROP_POS_FRAMES`` using the real FPS first and retries
+    with ``CAP_PROP_POS_MSEC``; returns ``[]`` when both fail so the
+    caller falls back to the FFmpeg extractor.
+    """
+    frames: list[tuple[int, Any]] = []
+    if sample_fps <= 0:
+        return frames
+    duration_sec = max(0.0, float(source_end_sec) - float(source_start_sec))
+    if duration_sec <= 0:
+        return frames
+    expected = max(1, int(round(duration_sec * float(sample_fps))))
+    for seek_mode in ("frames", "msec"):
+        frames = _read_frames_cv2_attempt(
+            source,
+            source_start_sec,
+            sample_fps,
+            expected,
+            seek_mode,
+            deadline=deadline,
+        )
+        if frames:
+            return frames
+    return frames
 
 
 def _segment_reason(method: str, stats: dict[str, Any]) -> str:
@@ -522,6 +595,8 @@ def _segment_reason(method: str, stats: dict[str, Any]) -> str:
         return "no_frames_decoded"
     if method == TRACKING_MOTION:
         return "saliency_fallback"
+    if method == TRACKING_SCENE_MAP_HINT:
+        return SCENE_MAP_HINT_REASON
     if float(stats.get("mean_luma") or 0.0) < 12.0:
         return "dark_frame"
     if method == TRACKING_SKIN:
@@ -547,7 +622,11 @@ def tracking_reason_for_method(
         return "haar_frontal"
     if method in {TRACKING_MOTION, TRACKING_SKIN}:
         return "motion_saliency"
+    if method == TRACKING_SCENE_MAP_HINT:
+        return SCENE_MAP_HINT_REASON
     if method == TRACKING_CENTERED:
+        if int(data.get("frames_decoded") or 0) <= 0:
+            return "no_frames_decoded"
         return "static_frame_center"
     if method == TRACKING_MANUAL:
         return "manual_hint"
@@ -606,6 +685,7 @@ def _track_points_in_range(
     edited_start_sec: float,
     timeout_sec: float | None,
     progress_dir: Path | None,
+    scene_map_speaker_x: float | None = None,
 ) -> tuple[list[FaceTrackPoint], dict[str, int], dict[str, Any]]:
     points: list[FaceTrackPoint] = []
     counts = {
@@ -614,6 +694,7 @@ def _track_points_in_range(
         TRACKING_UPPERBODY: 0,
         TRACKING_MOTION: 0,
         TRACKING_SKIN: 0,
+        TRACKING_SCENE_MAP_HINT: 0,
     }
     stats: dict[str, Any] = {
         "frames_decoded": 0,
@@ -625,6 +706,7 @@ def _track_points_in_range(
         "upperbody_hits": 0,
         "motion_hits": 0,
         "skin_hits": 0,
+        "scene_map_hits": 0,
         "variance": 0.0,
     }
     range_duration = max(
@@ -674,6 +756,7 @@ def _track_points_in_range(
                 source,
                 ffmpeg,
                 source_start_sec=source_start_sec,
+                source_end_sec=source_end_sec,
                 sample_fps=sample_fps,
                 expected_frames=expected_frames,
             )
@@ -817,9 +900,27 @@ def _track_points_in_range(
             previous_gray = gray
             if point is not None:
                 points.append(point)
+        if stats["frames_decoded"]:
+            stats["mean_luma"] = round(
+                luma_total / int(stats["frames_decoded"]),
+                6,
+            )
+        if (
+            _method_from_counts(counts) == TRACKING_CENTERED
+            and scene_map_speaker_x is not None
+            and int(stats["frames_decoded"]) > 0
+        ):
+            hint_points = _hint_points(
+                source_start_sec=source_start_sec,
+                source_end_sec=source_end_sec,
+                edited_start_sec=edited_start_sec,
+                sample_fps=sample_fps,
+                hint=float(scene_map_speaker_x),
+            )
+            points.extend(hint_points)
+            counts[TRACKING_SCENE_MAP_HINT] = len(hint_points)
+            stats["scene_map_hits"] = len(hint_points)
         progress.done("face_tracking_done")
-    if stats["frames_decoded"]:
-        stats["mean_luma"] = round(luma_total / int(stats["frames_decoded"]), 6)
     return points, counts, stats
 
 
@@ -834,6 +935,8 @@ def _method_from_counts(counts: dict[str, int]) -> str:
         return TRACKING_MOTION
     if counts.get(TRACKING_SKIN, 0) > 0:
         return TRACKING_SKIN
+    if counts.get(TRACKING_SCENE_MAP_HINT, 0) > 0:
+        return TRACKING_SCENE_MAP_HINT
     return TRACKING_CENTERED
 
 
@@ -868,11 +971,13 @@ def track_speaker(
     *,
     sample_fps: float = 2.0,
     speaker_x_hint: float | None = None,
+    scene_map_speaker_x: float | None = None,
     timeout_sec: float | None = None,
     progress_dir: Path | None = None,
 ) -> tuple[list[FaceTrackPoint], str]:
     """Track the speaker over ``[start, end)``; return points + method."""
     hint = _validate_hint(speaker_x_hint)
+    scene_hint = _validate_hint(scene_map_speaker_x)
     if end_sec <= start_sec or sample_fps <= 0:
         return [], TRACKING_CENTERED
     if hint is not None:
@@ -903,6 +1008,7 @@ def track_speaker(
         edited_start_sec=float(start_sec),
         timeout_sec=timeout_sec,
         progress_dir=progress_dir,
+        scene_map_speaker_x=scene_hint,
     )
     return points, _method_from_counts(counts)
 
@@ -914,6 +1020,7 @@ def track_speaker_centers(
     *,
     sample_fps: float = 2.0,
     speaker_x_hint: float | None = None,
+    scene_map_speaker_x: float | None = None,
 ) -> list[FaceTrackPoint]:
     """Detect the largest speaker anchor per sampled frame (2 fps)."""
     points, _method = track_speaker(
@@ -922,6 +1029,7 @@ def track_speaker_centers(
         end_sec,
         sample_fps=sample_fps,
         speaker_x_hint=speaker_x_hint,
+        scene_map_speaker_x=scene_map_speaker_x,
     )
     return points
 
@@ -953,6 +1061,7 @@ def track_speaker_from_segments_detailed(
     *,
     sample_fps: float = 2.0,
     speaker_x_hint: float | None = None,
+    scene_map_speaker_x: float | None = None,
     timeout_sec: float | None = None,
     progress_dir: Path | None = None,
 ) -> tuple[list[FaceTrackPoint], str, list[dict[str, Any]]]:
@@ -960,11 +1069,12 @@ def track_speaker_from_segments_detailed(
 
     Segment order of preference is haar_face -> corner_facecam ->
     haar_upperbody -> saliency motion centroid -> skin_region ->
-    centered_fallback, applied independently per BaseTimeline segment
-    so framing can change between full-screen and PIP sources within
-    one Short.
+    scene_map_hint -> centered_fallback, applied independently per
+    BaseTimeline segment so framing can change between full-screen and
+    PIP sources within one Short.
     """
     hint = _validate_hint(speaker_x_hint)
+    scene_hint = _validate_hint(scene_map_speaker_x)
     if sample_fps <= 0:
         return [], TRACKING_CENTERED, []
     segments = [
@@ -1036,6 +1146,7 @@ def track_speaker_from_segments_detailed(
         TRACKING_UPPERBODY: 0,
         TRACKING_MOTION: 0,
         TRACKING_SKIN: 0,
+        TRACKING_SCENE_MAP_HINT: 0,
     }
     segment_tracking = []
     edited_cursor = 0.0
@@ -1056,6 +1167,7 @@ def track_speaker_from_segments_detailed(
             edited_start_sec=edited_start,
             timeout_sec=timeout_sec,
             progress_dir=progress_dir,
+            scene_map_speaker_x=scene_hint,
         )
         points.extend(seg_points)
         for key in total_counts:
@@ -1126,6 +1238,7 @@ def track_speaker_from_segments(
     *,
     sample_fps: float = 2.0,
     speaker_x_hint: float | None = None,
+    scene_map_speaker_x: float | None = None,
     timeout_sec: float | None = None,
     progress_dir: Path | None = None,
 ) -> tuple[list[FaceTrackPoint], str]:
@@ -1143,6 +1256,7 @@ def track_speaker_from_segments(
         source_segments,
         sample_fps=sample_fps,
         speaker_x_hint=speaker_x_hint,
+        scene_map_speaker_x=scene_map_speaker_x,
         timeout_sec=timeout_sec,
         progress_dir=progress_dir,
     )
@@ -1155,6 +1269,7 @@ def track_speaker_centers_from_segments(
     *,
     sample_fps: float = 2.0,
     speaker_x_hint: float | None = None,
+    scene_map_speaker_x: float | None = None,
 ) -> list[FaceTrackPoint]:
     """Track faces over real source segments, in edited (Short) time."""
     points, _method = track_speaker_from_segments(
@@ -1162,6 +1277,7 @@ def track_speaker_centers_from_segments(
         source_segments,
         sample_fps=sample_fps,
         speaker_x_hint=speaker_x_hint,
+        scene_map_speaker_x=scene_map_speaker_x,
     )
     return points
 

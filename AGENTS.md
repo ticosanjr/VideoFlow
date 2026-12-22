@@ -1,6 +1,6 @@
 # VideoFlow Studio — guia para agentes OpenCode
 
-Você opera o monorepo VideoFlow 1.0.5. Trabalhe preferencialmente
+Você opera o monorepo VideoFlow 1.0.6. Trabalhe preferencialmente
 dentro da pasta de projeto do usuário (`TesteRapido/` ou pasta preparada por
 `videoflow.bat prepare`), não na raiz do monorepo, e preserve `Legado/` como
 somente leitura.
@@ -19,7 +19,8 @@ somente leitura.
 - `packages/vf-broll`, `packages/vf-audio`, `packages/vf-captions`,
   `packages/vf-shorts`: produtores de assets por faixa (V2/A1-A3/V5/9:16).
 - `packages/vf-orchestrator`: `vf-studio`/`vf-studio-mcp`, estágios
-  `decup -> broll -> mograph -> audio -> captions -> finalize` (+ `shorts`).
+  `decup -> broll -> mograph -> audio -> captions -> finalize` (+ `shorts`),
+  CLI `vf-studio resultados` e tool MCP `studio_resultados`.
 - `recipes/`, `channels/`, `themes/`, `docs/`: receitas, perfis, temas e
   documentação técnica.
 
@@ -35,6 +36,12 @@ somente leitura.
   `--audio-allow-external-fallback`). O `vf-planner` mescla shortlist
   `video`+`image` por score; `configure_apis.py --import-legacy` importa chaves
   legadas sem sobrescrever nem imprimir segredos.
+- Auditoria de resultados: `/resultados <pasta>` no OpenCode
+  (`.opencode/commands/resultados.md`), tool `studio_resultados`,
+  `vf-studio resultados <pasta>`, `tools/audit_results.py` e
+  `videoflow.bat resultados <pasta>` cruzam os artefatos dos 10 MCPs e geram
+  JSON estruturado + `RESULTADOS_AUDITORIA.md` com referências exatas
+  (`arquivo:campo=valor`) e melhorias `P0`/`P1`/`P2`.
 
 ## Regras invioláveis
 
@@ -52,6 +59,12 @@ somente leitura.
    `opencode.json`; use `videoflow.bat apis` ou `tools/configure_apis.py`.
 6. **Sem HTML/CSS externo no MoGraph**: cards e site 3D devem funcionar
    offline; WebM precisa de alpha VP9 real (`probe_webm_has_alpha`).
+7. **Patches de revisão imutáveis**: toda aplicação via `--review-patch` /
+   `--discard-ranges` / `--resume-review` arquiva cópia atômica em
+   `<work_dir>/review_patches/` (`review_patch_<utc>_<sha8>.applied.json` ou
+   `review_discard_<utc>_<sha8>.applied.json`), preserva o arquivo original e
+   registra `review_patch_path` + `review_patch_sha256`; nunca apague nem
+   sobrescreva um patch referenciado por `manual_decisions`.
 
 ## Fluxos comuns
 
@@ -82,6 +95,25 @@ Para receitas editoriais completas, siga a receita escolhida em `recipes/`
 ou peça o fluxo desejado. Se houver um `job_state.json` em andamento, reutilize
 os estágios concluídos (`completed_stages`) antes de repetir trabalho.
 
+### Auditar resultados (`/resultados`)
+
+Use `/resultados <pasta>` (OpenCode), `studio_resultados` (MCP do
+`vf-orchestrator`), `vf-studio resultados <pasta>` ou
+`videoflow.bat resultados <pasta>` para auditar `showcase_out`, projeto
+individual ou pasta de job. O comando grava `RESULTADOS_AUDITORIA.md` na pasta
+auditada (use `--no-write-markdown` para não gravar) e imprime JSON com
+`summary`, `blocking_errors`, `problems_and_warnings`,
+`inconsistencies_and_frictions` e `improvements` priorizados, sempre com
+referência exata de arquivo/campo. Reporte todos os achados sem inventar ou
+omitir itens; arquivos JSON ausentes/corrompidos viram achado e a auditoria
+continua.
+
+```bash
+uv run --project packages/vf-orchestrator vf-studio resultados "<pasta>"
+uv run --project packages/vf-core python tools/audit_results.py "<pasta>" --format both
+videoflow.bat resultados "<pasta>"
+```
+
 ### Vault e Enum fechado
 
 ```bash
@@ -103,6 +135,27 @@ nativamente primeiro; o seed derivado do `vf-cut` só ocorre em
 `aligner_unavailable` e aparece como `seeded_fallback_aligner_unavailable` em
 `execution_mode`/`execution_notes` do relatório e do HTML. Perfis: `conservative` (`relaxed`),
 `balanced`, `aggressive` (`tight`), todos com `cut_mode="hard"` no protocolo.
+Na rodada `decup_needs_review`, o showcase executa e coleta os dois motores na
+mesma rodada (`pending_engines`/`review_checklists`) antes de abortar; os
+patches aplicados são arquivados em `review_patches/` com
+`review_patch_sha256`, `applied_discard_ranges` é preservado/fundido em
+`update_mode="merge"` e `--resume-review` pula motor já aprovado com
+`revision_action="already_applied_skipped"` (rollback atômico em falha de
+patch). O `vf-decup` alinha `dead_silences` ao limiar adaptativo do Golden
+(`max(-55.0, min(-35.0, noise_floor_db + 6.0))`), auto-converge
+`dead_silences`/`consecutive_word` sob `--auto-approve-clean` e o Golden expõe
+`effective_silence_gate_ms` vs `recipe_strict_silence_ms`.
+
+Para o teste completo em modo Alta Retenção YouTube, use
+`videoflow.bat test-showcase --synthetic` (ou `/teste-completo`): o plano
+`build_high_retention_showcase_plan` gera troca visual variável `4.0..8.0 s`,
+B-rolls via `vf-broll search-batch` quando há chaves de API (fallback limpo
+para Vault; `--offline`/`--synthetic-only` nunca chamam API), 15 estilos de
+`camera_fx`, MoGraphs variados, `lower_third` bottom com
+`caption_collisions_avoided >= 1` (`\an8`) e `retention_pacing` no relatório e
+dashboard. `--allow-golden-alert` retorna exit code 0 em
+`PASS_COM_ALERTA_GOLDEN` mantendo `ok_with_golden_alert=true` e
+`all_gates_passed=false`.
 
 ### MoGraph e Shorts
 
@@ -144,10 +197,11 @@ uv run --project packages/vf-core python scripts/build_release.py --verify-zip
 
 O fluxo é obrigatório e automático: incrementa a versão (patch por padrão),
 sincroniza `pyproject.toml`, `mcp_registry.json`, `.bat`, docs, tools e configs
-`repomix`, executa os 4 Repomix, valida lint/testes, gera ZIP + `SHA256SUMS.txt`,
-faz commit, cria tag anotada `v<versão>`, envia branch e tag para `origin` e
-publica um **novo** GitHub Release `v<versão>` (ZIP + 4 Repomixes +
-`SHA256SUMS.txt`, marcado como Latest). **Nunca reutilize tag/release
+`repomix`, executa os Repomixes (consolidados + um por subprojeto), valida
+lint/testes, gera ZIP + `SHA256SUMS.txt`, faz commit, cria tag anotada
+`v<versão>`, envia branch e tag para `origin` e publica um **novo** GitHub
+Release `v<versão>` (ZIP + Repomixes consolidados e um por subprojeto em
+`packages/*` + `SHA256SUMS.txt`, marcado como Latest). **Nunca reutilize tag/release
 existente**: cada release deve ter versão/tag maior que a anterior. Ao final,
 confirme com `gh release view v<versão>` e `git ls-remote --tags origin` que o
 release novo aparece. Garanta que os `.bat` preservem CRLF e que `Legado/` e

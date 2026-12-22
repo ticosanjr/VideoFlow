@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 import subprocess
@@ -39,12 +40,7 @@ from vf_core.contracts import (  # noqa: E402
 
 _ALL_EFFECT_CHECKS = (
     "camera_fx_v1",
-    "camera_fx_zoom_in",
-    "camera_fx_zoom_out",
-    "camera_fx_drop_in",
-    "camera_fx_drop_out",
-    "camera_fx_pan_left",
-    "camera_fx_pan_right",
+    *(f"camera_fx_{effect}" for effect in showcase_runner._REQUIRED_CAMERA_FX),
     "broll_video",
     "broll_image_ken_burns",
     "narrator_pip_v3",
@@ -208,11 +204,21 @@ def test_showcase_plan_includes_full_camera_fx_catalog() -> None:
     assert required == [
         "zoom_in",
         "zoom_out",
+        "punch_in",
+        "punch_out",
+        "drift_pan",
+        "jump_punch_in",
+        "snap_zoom_in",
+        "snap_zoom_out",
+        "micro_drift",
         "drop_in",
         "drop_out",
         "pan_left",
         "pan_right",
+        "drop_in_slow_zoom_out",
+        "slow_zoom_in_drop_out",
     ]
+    assert set(required) == set(recipe.allowed_camera_fx)
     for duration in (5.3, 9.5, 12.0):
         seed = showcase_fixtures.build_showcase_edit_plan(
             edited_duration_sec=duration,
@@ -1131,6 +1137,67 @@ def _full_vault_info() -> dict[str, Any]:
     }
 
 
+def _high_retention_transcript(duration: float) -> dict[str, Any]:
+    sentences: list[dict[str, Any]] = []
+    start = 0.0
+    index = 0
+    while start < duration - 0.05:
+        end = min(duration, start + 3.4)
+        if end <= start:
+            break
+        sentences.append(
+            {
+                "edited_start_sec": round(start, 3),
+                "edited_end_sec": round(end, 3),
+                "text": (
+                    f"tecnologia edicao video rapida qualidade conteudo {index}"
+                ),
+            }
+        )
+        start += 4.0
+        index += 1
+    return {
+        "schema_version": 1,
+        "source_video": "showcase_video.mp4",
+        "edited_duration_sec": round(duration, 6),
+        "width": 1920,
+        "height": 1080,
+        "fps_num": 30,
+        "fps_den": 1,
+        "sentences": sentences,
+    }
+
+
+def _plan_events_sorted(plan: Any) -> list[float]:
+    starts = [
+        *[float(item.start_sec) for item in plan.brolls],
+        *[float(item.start_sec) for item in plan.mographs],
+        *[float(item.start_sec) for item in plan.camera_fx],
+    ]
+    return sorted({round(value, 3) for value in starts})
+
+
+def _high_retention_plan_files(
+    tmp_path: Path,
+    plan: Any,
+    transcript: dict[str, Any],
+) -> tuple[Path, dict[str, Any], Path]:
+    showcase_out = tmp_path / "showcase_out"
+    showcase_out.mkdir(parents=True, exist_ok=True)
+    plan_path = showcase_out / "vf_cut_edit_plan.json"
+    plan_path.write_text(plan.model_dump_json(), encoding="utf-8")
+    transcript_path = tmp_path / "edited_transcript.json"
+    transcript_path.write_text(json.dumps(transcript), encoding="utf-8")
+    engines: dict[str, Any] = {
+        "vf_cut": {
+            "plan_path": str(plan_path),
+            "edited_transcript_path": str(transcript_path),
+        },
+        "vf_decup": {},
+    }
+    return showcase_out, engines, plan_path
+
+
 def test_long_showcase_plan_distributes_six_acts_with_real_camera_fx() -> None:
     recipe = load_recipe_spec(ROOT / "recipes" / "teste_completo.md")
     vault = _full_vault_catalog()
@@ -1142,6 +1209,14 @@ def test_long_showcase_plan_distributes_six_acts_with_real_camera_fx() -> None:
         vault_enum=vault,
         vault_info=vault_info,
         screenshot_path="/tmp/vf_site.png",
+    )
+    assert validate_edit_plan(plan, recipe, vault, duration) == []
+    plan = showcase_runner._ensure_full_showcase_plan(
+        plan,
+        duration=duration,
+        recipe=recipe,
+        vault_enum=vault,
+        vault_info=vault_info,
     )
     assert validate_edit_plan(plan, recipe, vault, duration) == []
     required = list(showcase_runner._REQUIRED_CAMERA_FX)
@@ -1171,9 +1246,13 @@ def test_long_showcase_plan_distributes_six_acts_with_real_camera_fx() -> None:
     assert {"lower_third", "stat_card", "site_3d"}.issubset(templates)
     assert templates.intersection({"headline_card", "chart_card"})
     mograph_ids = {item.slot_id for item in plan.mographs}
+    broll_ids = {item.slot_id for item in plan.brolls}
     assert len(plan.sfx) >= 4
     assert len({item.vault_asset_id for item in plan.sfx}) >= 4
-    assert all(item.linked_slot_id in mograph_ids for item in plan.sfx)
+    assert all(
+        item.linked_slot_id in mograph_ids | broll_ids
+        for item in plan.sfx
+    )
     assert len(plan.music) == 2
     assert len({item.vault_asset_id for item in plan.music}) == 2
     assert plan.captions.style_rotation == list(
@@ -2913,6 +2992,9 @@ def test_run_showcase_manual_decisions_and_honest_ok_contract(
     target = tmp_path / "TesteManual"
     target.mkdir()
     _fake_fixture_result(target)
+    cut_patch_path = tmp_path / "review_patch.json"
+    cut_patch_path.write_text("{}", encoding="utf-8")
+    cut_patch_sha = hashlib.sha256(b"{}").hexdigest()
     plans = {
         "vf_cut": {
             "dropped_clip_ids": [1, 2],
@@ -2923,7 +3005,7 @@ def test_run_showcase_manual_decisions_and_honest_ok_contract(
                 {"reason": "range"},
                 {"reason": "trim"},
             ],
-            "review_patch_path": "/tmp/review_patch.json",
+            "review_patch_path": str(cut_patch_path),
             "applied_discard_ranges": [
                 {
                     "start_sec": 4.0,
@@ -2978,7 +3060,8 @@ def test_run_showcase_manual_decisions_and_honest_ok_contract(
         "confirmed_drop_count": 1,
         "confirmed_verify_count": 2,
         "discard_ranges_count": 1,
-        "review_patch_path": "/tmp/review_patch.json",
+        "review_patch_path": str(cut_patch_path),
+        "review_patch_sha256": cut_patch_sha,
         "applied_discard_ranges": [
             {
                 "start_sec": 4.0,
@@ -2995,6 +3078,7 @@ def test_run_showcase_manual_decisions_and_honest_ok_contract(
         "confirmed_verify_count": 1,
         "discard_ranges_count": 1,
         "review_patch_path": "",
+        "review_patch_sha256": "",
         "applied_discard_ranges": [
             {
                 "start_sec": 1.0,
@@ -3058,24 +3142,34 @@ def test_run_showcase_decup_needs_review_aborts_without_cascade(
             "verify_script_path": "/tmp/work/verify_script.md",
         },
     }
-    engine_calls = {"count": 0}
-    checklist = {
-        "path": target
-        / "showcase_out"
-        / "vf_cut"
-        / "_dados"
-        / "intermediarios"
-        / "decup_work"
-        / "review_checklist.md",
-    }
+    engine_calls = {"count": 0, "engines": []}
 
     def review_engine(**kwargs: Any) -> dict[str, Any]:
         engine_calls["count"] += 1
-        _write_review_checklist(checklist["path"].parent)
+        engine = str(kwargs["engine"])
+        engine_calls["engines"].append(engine)
+        work_dir = (
+            target
+            / "showcase_out"
+            / engine
+            / "_dados"
+            / "intermediarios"
+            / "decup_work"
+        )
+        _write_review_checklist(work_dir)
         raise showcase_runner.ShowcaseError(
             "decup_needs_review",
             "decupagem precisa de revisão antes de continuar",
-            review_summary=review,
+            review_summary={
+                **review,
+                "artifacts": {
+                    **review["artifacts"],
+                    "cut_plan_path": str(work_dir / "cut_plan.json"),
+                    "review_checklist_path": str(
+                        (work_dir / "review_checklist.md").resolve()
+                    ),
+                },
+            },
         )
 
     def forbidden(*_args: Any, **_kwargs: Any) -> Any:
@@ -3112,15 +3206,43 @@ def test_run_showcase_decup_needs_review_aborts_without_cascade(
         workspace_root=ROOT,
     )
 
-    assert engine_calls["count"] == 1
+    assert engine_calls["count"] == 2
+    assert engine_calls["engines"] == ["vf_cut", "vf_decup"]
     assert report["ok"] is False
     assert report["pipeline_ok"] is False
     assert report["all_gates_passed"] is False
     assert report["composite_status"] == "NEEDS_REVIEW"
     assert report["stage_aborted"] == "decup"
-    assert report["review_summary"] == review
+    assert report["pending_engines"] == ["vf_cut", "vf_decup"]
+    assert report["review_summary"]["blocking_reasons"] == review[
+        "blocking_reasons"
+    ]
+    assert report["review_checklists"]["vf_cut"] == str(
+        (
+            target
+            / "showcase_out"
+            / "vf_cut"
+            / "_dados"
+            / "intermediarios"
+            / "decup_work"
+            / "review_checklist.md"
+        ).resolve()
+    )
+    assert report["review_checklists"]["vf_decup"] == str(
+        (
+            target
+            / "showcase_out"
+            / "vf_decup"
+            / "_dados"
+            / "intermediarios"
+            / "decup_work"
+            / "review_checklist.md"
+        ).resolve()
+    )
+    for engine_name in ("vf_cut", "vf_decup"):
+        assert Path(report["review_checklists"][engine_name]).is_file()
     assert report["blocking_reasons"] == review["blocking_reasons"]
-    assert report["review_checklist_path"] == str(checklist["path"].resolve())
+    assert report["review_checklist_path"] == report["review_checklists"]["vf_cut"]
     assert Path(report["review_checklist_path"]).is_file()
     assert report["missing_effects"] == []
     assert report["shorts_validation"] == {}
@@ -3742,6 +3864,9 @@ def test_run_showcase_phase3_top_level_transparency_and_resume_review(
     manual = report["manual_decisions"]["vf_cut"]
     assert manual["origin"] == "native"
     assert manual["review_patch_path"] == str(template_path.resolve())
+    assert manual["review_patch_sha256"] == hashlib.sha256(
+        template_path.read_bytes()
+    ).hexdigest()
     assert manual["applied_discard_ranges"] == [
         {
             "start_sec": 1.25,
@@ -3852,7 +3977,17 @@ def test_apply_review_patch_uses_engine_cli_contract(
             patch_path=patch,
         )
         assert info["ok"] is True
-        assert info["review_patch_path"] == str(patch.resolve())
+        archived_patch = Path(info["review_patch_path"])
+        assert archived_patch.is_file()
+        assert archived_patch.parent == (work_dir / "review_patches").resolve()
+        assert archived_patch.name.startswith(
+            "review_patch_" if engine == "vf_cut" else "review_discard_"
+        )
+        assert archived_patch.name.endswith(".applied.json")
+        assert info["review_patch_sha256"] == hashlib.sha256(
+            patch.read_bytes()
+        ).hexdigest()
+        assert patch.is_file()
         assert info["applied_discard_ranges"] == [
             {"start_sec": 1.0, "end_sec": 2.0, "reason": "review_patch"}
         ]
@@ -3903,6 +4038,131 @@ def test_apply_review_patch_uses_engine_cli_contract(
     assert resolved == {"vf_cut": None, "vf_decup": disc_template.resolve()}
 
 
+def test_apply_review_patch_rolls_back_decup_work_on_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    engine_out = tmp_path / "vf_cut"
+    work_dir = (
+        engine_out / "_dados" / "intermediarios" / "decup_work"
+    )
+    work_dir.mkdir(parents=True)
+    plan_path = work_dir / "cut_plan.json"
+    transcript_path = work_dir / "edited_transcript.json"
+    original_plan = '{"verify_passed": true}\n'
+    original_transcript = '{"edited_duration_sec": 9.0}\n'
+    plan_path.write_text(original_plan, encoding="utf-8")
+    transcript_path.write_text(original_transcript, encoding="utf-8")
+    patch_path = tmp_path / "review_patch.json"
+    patch_path.write_text("{}", encoding="utf-8")
+
+    def failing_worker(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        plan_path.write_text("corrompido", encoding="utf-8")
+        transcript_path.write_text("corrompido", encoding="utf-8")
+        return {
+            "ok": False,
+            "error_code": "destructive_drop_unconfirmed",
+            "message": "clipe único não confirmado",
+        }
+
+    monkeypatch.setattr(
+        showcase_runner,
+        "_run_worker_json",
+        failing_worker,
+    )
+    with pytest.raises(showcase_runner.ShowcaseError) as exc_info:
+        showcase_runner._apply_review_patch_for_engine(
+            workspace=ROOT,
+            engine="vf_cut",
+            engine_out=engine_out,
+            patch_path=patch_path,
+        )
+    assert exc_info.value.error_code == "destructive_drop_unconfirmed"
+    assert plan_path.read_text(encoding="utf-8") == original_plan
+    assert transcript_path.read_text(encoding="utf-8") == original_transcript
+    assert patch_path.is_file()
+
+
+def test_already_reviewed_engine_info_requires_fresh_snapshot(
+    tmp_path: Path,
+) -> None:
+    from vf_core.video_cache import compute_video_fingerprint
+
+    source = tmp_path / "source.mp4"
+    source.write_bytes(b"showcase-source")
+    engine_out = tmp_path / "vf_cut"
+    state_dir = engine_out / "_dados" / "state"
+    work_dir = engine_out / "_dados" / "intermediarios" / "decup_work"
+    state_dir.mkdir(parents=True)
+    work_dir.mkdir(parents=True)
+    transcript_path = state_dir / "showcase_video_edited_transcript.json"
+    transcript_path.write_text(
+        json.dumps({"edited_duration_sec": 9.0}),
+        encoding="utf-8",
+    )
+    base_path = state_dir / "showcase_video_base_timeline.json"
+    base_path.write_text("{}", encoding="utf-8")
+    plan_path = work_dir / "cut_plan.json"
+    plan_path.write_text(
+        json.dumps(
+            {
+                "status": "ok",
+                "verify_passed": True,
+                "export_blocked": False,
+                "blocking_reasons": [],
+                "edited_duration_sec": 9.0,
+                "review_patch_path": "",
+                "review_patch_sha256": "",
+            }
+        ),
+        encoding="utf-8",
+    )
+    job_path = state_dir / "showcase_video_job_state.json"
+    job_path.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "job_id": "vf_cut_showcase",
+                "project_dir": str(engine_out),
+                "source_video": str(source),
+                "base_timeline_path": str(base_path),
+                "edited_transcript_path": str(transcript_path),
+                "decup_engine": "vf_cut",
+                "video_fingerprint": compute_video_fingerprint(source),
+                "completed_stages": ["cut", "decup"],
+                "layout_version": 2,
+            }
+        ),
+        encoding="utf-8",
+    )
+    patch_path = tmp_path / "review_patch.json"
+    patch_path.write_text("{}", encoding="utf-8")
+
+    info = showcase_runner._already_reviewed_engine_info(
+        engine_out=engine_out,
+        engine="vf_cut",
+        engine_input=source,
+        patch_path=patch_path,
+    )
+    assert info is not None
+    assert info["revision_action"] == "already_applied_skipped"
+    assert info["job_state_path"] == str(job_path.resolve())
+    assert info["review_patch_path"] == str(patch_path.resolve())
+
+    drifted = json.loads(plan_path.read_text(encoding="utf-8"))
+    drifted["edited_duration_sec"] = 12.0
+    plan_path.write_text(json.dumps(drifted), encoding="utf-8")
+    assert (
+        showcase_runner._already_reviewed_engine_info(
+            engine_out=engine_out,
+            engine="vf_cut",
+            engine_input=source,
+            patch_path=patch_path,
+        )
+        is None
+    )
+
+
 def test_showcase_main_defaults_auto_approve_clean_and_accepts_opt_out(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -3937,3 +4197,677 @@ def test_showcase_main_defaults_auto_approve_clean_and_accepts_opt_out(
     assert captured[-1]["resume_review"] is True
     assert captured[-1]["cut_review_patch"] == str(patch)
     assert captured[-1]["decup_review_patch"] == str(patch)
+    assert captured[-1]["offline"] is False
+    assert captured[-1]["allow_golden_alert"] is False
+    assert (
+        showcase_runner.main(
+            ["--dir", str(tmp_path), "--offline", "--allow-golden-alert"]
+        )
+        == 0
+    )
+    assert captured[-1]["offline"] is True
+    assert captured[-1]["allow_golden_alert"] is True
+
+def test_build_high_retention_showcase_plan_120s_contract(
+    tmp_path: Path,
+) -> None:
+    recipe = load_recipe_spec(ROOT / "recipes" / "teste_completo.md")
+    vault = _full_vault_catalog()
+    vault_info = _full_vault_info()
+    transcript = _high_retention_transcript(120.0)
+    plan = showcase_runner.build_high_retention_showcase_plan(
+        transcript,
+        None,
+        vault_info,
+        [],
+        duration=120.0,
+        recipe=recipe,
+        vault_enum=vault,
+        screenshot_path="/tmp/vf_site.png",
+    )
+    assert plan.recipe_slug == "teste_completo"
+    assert validate_edit_plan(plan, recipe, vault, 120.0) == []
+    assert plan.edited_duration_sec == 120.0
+    assert len(plan.brolls) == 6
+    assert len(plan.mographs) >= 8
+    distinct_templates = {item.template for item in plan.mographs}
+    assert len(distinct_templates) >= 8
+    assert distinct_templates <= set(recipe.allowed_mograph_templates)
+    assert {
+        "lower_third",
+        "stat_card",
+        "site_3d",
+    } <= distinct_templates
+
+    assert {item.effect for item in plan.camera_fx} == set(
+        recipe.allowed_camera_fx
+    )
+    assert len({item.effect for item in plan.camera_fx}) == 15
+
+    starts = _plan_events_sorted(plan)
+    assert len(starts) == len(plan.brolls) + len(plan.mographs) + len(
+        plan.camera_fx
+    )
+    intervals = [
+        round(current - previous, 3)
+        for previous, current in zip(starts, starts[1:], strict=False)
+    ]
+    assert intervals
+    in_range = [value for value in intervals if 4.0 <= value <= 8.0]
+    assert len(in_range) / len(intervals) >= 0.8
+    assert len(set(intervals)) > 1
+    second_plan = showcase_runner.build_high_retention_showcase_plan(
+        transcript,
+        None,
+        vault_info,
+        [],
+        duration=120.0,
+        recipe=recipe,
+        vault_enum=vault,
+        screenshot_path="/tmp/vf_site.png",
+    )
+    assert _plan_events_sorted(second_plan) == starts
+
+    for broll in plan.brolls:
+        for other in [*plan.mographs, *plan.camera_fx]:
+            assert not (
+                broll.start_sec < other.end_sec - 1e-9
+                and other.start_sec < broll.end_sec - 1e-9
+            ), (broll.slot_id, other.slot_id)
+        assert broll.motion in list(
+            showcase_runner._HIGH_RETENTION_KEN_BURNS
+        )
+        assert broll.pip_corner in {
+            "top_right",
+            "bottom_right",
+            "top_left",
+            "bottom_left",
+        }
+
+    def _is_image_broll(item: Any) -> bool:
+        reason = str(item.reason or "").casefold()
+        return any(
+            token in reason for token in ("foto", "imagem", "image", "photo")
+        )
+
+    for window_start in (0.0, 45.0, 90.0):
+        window_end = min(120.0, window_start + 45.0)
+        in_window = [
+            item
+            for item in plan.brolls
+            if item.start_sec < window_end and item.end_sec > window_start
+        ]
+        assert any(_is_image_broll(item) for item in in_window)
+        assert any(not _is_image_broll(item) for item in in_window)
+
+    transcript_tokens = ["tecnologia"]
+    for mograph in plan.mographs:
+        rendered = json.dumps(mograph.params, ensure_ascii=False).casefold()
+        assert any(token in rendered for token in transcript_tokens), (
+            mograph.template,
+            mograph.params,
+        )
+    lower_thirds = [
+        item for item in plan.mographs if item.template == "lower_third"
+    ]
+    assert lower_thirds
+    assert lower_thirds[0].params.get("screen_zone") == "bottom"
+    assert lower_thirds[0].dock == "bottom"
+    sentences = showcase_runner._high_retention_sentences(transcript)
+    assert any(
+        lower_thirds[0].start_sec < sentence_end
+        and lower_thirds[0].end_sec > sentence_start
+        for sentence_start, sentence_end, _text in sentences
+    )
+    assert len(plan.sfx) >= 3
+    assert len(plan.music) >= 1
+    assert plan.captions.style_rotation == list(
+        showcase_runner._HIGH_RETENTION_CAPTION_STYLES
+    )
+    assert plan.captions.size_rotation == list(
+        showcase_runner._HIGH_RETENTION_CAPTION_SIZES
+    )
+
+    showcase_out, engines, _plan_path = _high_retention_plan_files(
+        tmp_path,
+        plan,
+        transcript,
+    )
+    pacing = showcase_runner.compute_retention_pacing(
+        showcase_out=showcase_out,
+        engines=engines,
+        recipe=recipe,
+        workspace=ROOT,
+    )
+    assert pacing["cadence_ok"] is True
+    assert pacing["intervals_in_range_ratio"] >= 0.8
+    assert pacing["variable_intervals"] is True
+    assert pacing["camera_fx_coverage_ok"] is True
+    assert set(pacing["camera_fx_styles"]) == set(recipe.allowed_camera_fx)
+    assert pacing["mograph_distinct_ok"] is True
+    assert pacing["mograph_distinct_count"] >= 8
+    assert pacing["window_coverage_ok"] is True
+    assert pacing["covered_45s_windows"] == pacing["eligible_45s_windows"]
+    assert pacing["broll_video_count"] >= 3
+    assert pacing["broll_image_count"] >= 3
+    assert pacing["broll_sources_used"]["vault"] >= len(plan.brolls)
+    assert pacing["caption_collisions_avoided"] >= 1
+    assert pacing["voice_polish"] == "broadcast"
+    assert pacing["interval_sec"] == [4.0, 8.0]
+
+
+def test_build_high_retention_showcase_plan_180s_continuity_contract(
+    tmp_path: Path,
+) -> None:
+    recipe = load_recipe_spec(ROOT / "recipes" / "teste_completo.md")
+    vault = _full_vault_catalog()
+    vault_info = _full_vault_info()
+    transcript = _high_retention_transcript(180.0)
+    plan = showcase_runner.build_high_retention_showcase_plan(
+        transcript,
+        None,
+        vault_info,
+        [],
+        duration=180.0,
+        recipe=recipe,
+        vault_enum=vault,
+        screenshot_path="/tmp/vf_site.png",
+    )
+    assert validate_edit_plan(plan, recipe, vault, 180.0) == []
+    assert plan.captions.enabled is True
+    assert len(plan.brolls) >= 6
+    assert len(plan.mographs) >= 5
+    assert len(plan.camera_fx) >= 8
+    assert len(plan.sfx) >= 10
+    assert all(
+        broll.pip_corner in {"top_left", "top_right"}
+        for broll in plan.brolls
+        if broll.pip_narrator
+    )
+    assert all(
+        broll.pip_corner != "bottom_right"
+        for broll in plan.brolls
+        if broll.pip_narrator
+    )
+    camera_durations = [
+        float(item.end_sec) - float(item.start_sec)
+        for item in plan.camera_fx
+    ]
+    assert max(camera_durations) <= 5.5
+    assert max(camera_durations) <= 6.0
+    intervals = [
+        (float(item.start_sec), float(item.end_sec))
+        for item in [*plan.brolls, *plan.mographs, *plan.camera_fx]
+    ]
+    max_visual_gap, _gap_start, _gap_end = (
+        showcase_runner._visual_gap_metrics(intervals, 180.0)
+    )
+    assert max_visual_gap <= 12.0
+    showcase_out, engines, _plan_path = _high_retention_plan_files(
+        tmp_path,
+        plan,
+        transcript,
+    )
+    pacing = showcase_runner.compute_retention_pacing(
+        showcase_out=showcase_out,
+        engines=engines,
+        recipe=recipe,
+        workspace=ROOT,
+    )
+    assert pacing["max_visual_gap_sec"] <= 12.0
+    assert pacing["broll_count"] >= 6
+    assert pacing["mograph_count"] >= 5
+    assert pacing["camera_fx_count"] >= 8
+    assert pacing["sfx_count"] >= 10
+    assert pacing["max_camera_fx_duration_sec"] <= 5.5
+    assert pacing["camera_fx_coverage_ok"] is True
+    assert pacing["window_coverage_ok"] is True
+    assert pacing["cadence_ok"] is True
+
+
+def test_seed_caption_collision_plan_and_retention_metrics(
+    tmp_path: Path,
+) -> None:
+    recipe = load_recipe_spec(ROOT / "recipes" / "teste_completo.md")
+    vault = _full_vault_catalog()
+    vault_info = _full_vault_info()
+    transcript = _high_retention_transcript(120.0)
+    plan = showcase_runner.build_high_retention_showcase_plan(
+        transcript,
+        None,
+        vault_info,
+        [],
+        duration=120.0,
+        recipe=recipe,
+        vault_enum=vault,
+        screenshot_path="/tmp/vf_site.png",
+    )
+    engine_out = tmp_path / "showcase_out" / "vf_cut"
+    showcase_runner._seed_caption_collision_plan(
+        engine_out,
+        plan,
+        transcript,
+    )
+    caption_plan_path = (
+        engine_out / "_dados" / "legendas" / "captions_plan.json"
+    )
+    assert caption_plan_path.is_file()
+    chunks = json.loads(caption_plan_path.read_text(encoding="utf-8"))[
+        "chunks"
+    ]
+    bottom_windows = showcase_runner._plan_bottom_mograph_windows(plan)
+    assert bottom_windows
+    assert len(chunks) >= 1
+    assert all(
+        any(
+            chunk["start_sec"] < window_end
+            and chunk["end_sec"] > window_start
+            for window_start, window_end in bottom_windows
+        )
+        for chunk in chunks
+    )
+    assert all(chunk["text"] for chunk in chunks)
+
+    motion_result_path = (
+        engine_out / "_dados" / "state" / "motion_apply_result.json"
+    )
+    motion_result_path.parent.mkdir(parents=True, exist_ok=True)
+    motion_result_path.write_text(
+        json.dumps({"caption_collisions_avoided": 1}),
+        encoding="utf-8",
+    )
+    showcase_out, engines, _plan_path = _high_retention_plan_files(
+        tmp_path,
+        plan,
+        transcript,
+    )
+    pacing = showcase_runner.compute_retention_pacing(
+        showcase_out=showcase_out,
+        engines=engines,
+        recipe=recipe,
+        workspace=ROOT,
+    )
+    assert pacing["caption_collisions_avoided"] >= 1
+
+
+def test_search_showcase_api_brolls_online_and_offline_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for key in showcase_runner._BROLL_API_ENV_KEYS:
+        monkeypatch.delenv(key, raising=False)
+    recipe = load_recipe_spec(ROOT / "recipes" / "teste_completo.md")
+    vault = _full_vault_catalog()
+    vault_info = _full_vault_info()
+    transcript = _high_retention_transcript(120.0)
+    calls: list[dict[str, Any]] = []
+
+    def fake_worker(
+        workspace: Path,
+        package: str,
+        binary: str,
+        args: Sequence[str],
+        *,
+        timeout: float = 600.0,
+        env_extra: Any = None,
+    ) -> dict[str, Any]:
+        _ = timeout, env_extra
+        calls.append(
+            {
+                "workspace": workspace,
+                "package": package,
+                "binary": binary,
+                "args": list(args),
+            }
+        )
+        return {
+            "ok": True,
+            "warnings": ["provider_timeout:coverr"],
+            "results": [
+                {
+                    "query": "tecnologia edicao video",
+                    "candidates": [
+                        {
+                            "candidate_id": "pexels-1",
+                            "provider": "pexels",
+                            "kind": "video",
+                            "query": "tecnologia edicao video",
+                            "title": "Tech",
+                        },
+                        {
+                            "candidate_id": "unsplash-1",
+                            "provider": "unsplash",
+                            "kind": "image",
+                            "query": "tecnologia edicao video",
+                            "title": "Photo",
+                        },
+                    ],
+                }
+            ],
+        }
+
+    monkeypatch.setattr(showcase_runner, "_run_worker_json", fake_worker)
+    info_no_keys = showcase_runner.search_showcase_api_brolls(
+        workspace=ROOT,
+        transcript=transcript,
+        output_dir=tmp_path / "out_no_keys",
+    )
+    assert info_no_keys["reason"] == "no_api_keys"
+    assert info_no_keys["used"] is False
+    assert info_no_keys["candidates"] == []
+    assert calls == []
+
+    monkeypatch.setenv("PEXELS_API_KEY", "test-secret")
+    out_dir = tmp_path / "engine_out"
+    cache_dir = tmp_path / "shared_cache"
+    info = showcase_runner.search_showcase_api_brolls(
+        workspace=ROOT,
+        transcript=transcript,
+        output_dir=out_dir,
+        vault_data_dir=tmp_path / "vault",
+        shared_cache_dir=cache_dir,
+    )
+    assert len(calls) == 1
+    assert calls[0]["package"] == "vf-broll"
+    args = calls[0]["args"]
+    assert args[0] == "search-batch"
+    for token, expected in (
+        ("--queries-file", str(out_dir / "broll_api_queries.json")),
+        ("--output-dir", str(out_dir)),
+        ("--source-mode", "vault_first"),
+        ("--shared-cache-dir", str(cache_dir)),
+        ("--vault-data-dir", str(tmp_path / "vault")),
+    ):
+        assert token in args
+        assert args[args.index(token) + 1] == expected
+    assert "--allow-external-fallback" in args
+    assert info["ok"] is True
+    assert info["used"] is True
+    assert info["broll_sources_used"]["api"] == 2
+    assert {"pexels", "unsplash"} <= set(info["providers"])
+    assert info["warnings"] == ["provider_timeout:coverr"]
+    queries = json.loads(
+        (out_dir / "broll_api_queries.json").read_text(encoding="utf-8")
+    )
+    assert queries and all(item["query"] for item in queries)
+
+    plan = showcase_runner.build_high_retention_showcase_plan(
+        transcript,
+        None,
+        vault_info,
+        info["candidates"],
+        duration=120.0,
+        recipe=recipe,
+        vault_enum=vault,
+        screenshot_path="/tmp/vf_site.png",
+    )
+    assert validate_edit_plan(plan, recipe, vault, 120.0) == []
+    assert all(item.source == "vault_tags" for item in plan.brolls)
+    api_brolls = [
+        item
+        for item in plan.brolls
+        if "api b-roll" in item.reason.casefold()
+    ]
+    assert len(api_brolls) == len(plan.brolls)
+    assert all(
+        item.query in {"tecnologia edicao video", "tecnologia edicao"}
+        or "tecnologia" in item.query
+        for item in api_brolls
+    )
+    sources = showcase_runner._engine_broll_sources_used(
+        plan,
+        job_path=None,
+        job_payload={},
+        api_info=info,
+    )
+    assert sources["api"] == len(plan.brolls)
+    showcase_out, engines, _plan_path = _high_retention_plan_files(
+        tmp_path,
+        plan,
+        transcript,
+    )
+    engines["vf_cut"]["broll_sources_used"] = sources
+    pacing = showcase_runner.compute_retention_pacing(
+        showcase_out=showcase_out,
+        engines=engines,
+        recipe=recipe,
+        workspace=ROOT,
+    )
+    assert pacing["broll_sources_used"]["api"] > 0
+
+    calls.clear()
+    info_offline = showcase_runner.search_showcase_api_brolls(
+        workspace=ROOT,
+        transcript=transcript,
+        output_dir=tmp_path / "out_offline",
+        offline=True,
+    )
+    assert info_offline["reason"] == "offline"
+    assert info_offline["used"] is False
+    assert info_offline["candidates"] == []
+    assert info_offline["warnings"] == []
+    assert calls == []
+    info_synthetic = showcase_runner.search_showcase_api_brolls(
+        workspace=ROOT,
+        transcript=transcript,
+        output_dir=tmp_path / "out_synthetic",
+        synthetic_only=True,
+    )
+    assert info_synthetic["reason"] == "synthetic_only"
+    assert calls == []
+
+
+def test_search_showcase_api_brolls_failure_falls_back_to_vault(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for key in showcase_runner._BROLL_API_ENV_KEYS:
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("PEXELS_API_KEY", "test-secret")
+    recipe = load_recipe_spec(ROOT / "recipes" / "teste_completo.md")
+    vault = _full_vault_catalog()
+    vault_info = _full_vault_info()
+    transcript = _high_retention_transcript(120.0)
+
+    def failing_worker(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        raise ShowcaseRunnerNetworkError("network_unreachable")
+
+    monkeypatch.setattr(showcase_runner, "_run_worker_json", failing_worker)
+    info = showcase_runner.search_showcase_api_brolls(
+        workspace=ROOT,
+        transcript=transcript,
+        output_dir=tmp_path / "out_failed",
+        shared_cache_dir=tmp_path / "cache",
+    )
+    assert info["ok"] is False
+    assert info["used"] is False
+    assert info["reason"] == "search_failed"
+    assert info["candidates"] == []
+    assert info["warnings"]
+    assert info["warnings"][0].startswith("broll_api_search_failed:")
+
+    plan = showcase_runner.build_high_retention_showcase_plan(
+        transcript,
+        None,
+        vault_info,
+        info["candidates"],
+        duration=120.0,
+        recipe=recipe,
+        vault_enum=vault,
+        screenshot_path="/tmp/vf_site.png",
+    )
+    assert validate_edit_plan(plan, recipe, vault, 120.0) == []
+    assert all(item.source == "vault_id" for item in plan.brolls)
+    assert all(
+        "api b-roll" not in item.reason.casefold()
+        for item in plan.brolls
+    )
+    showcase_out, engines, _plan_path = _high_retention_plan_files(
+        tmp_path,
+        plan,
+        transcript,
+    )
+    pacing = showcase_runner.compute_retention_pacing(
+        showcase_out=showcase_out,
+        engines=engines,
+        recipe=recipe,
+        workspace=ROOT,
+        offline=True,
+    )
+    assert pacing["offline"] is True
+    assert pacing["broll_sources_used"]["api"] == 0
+    assert pacing["broll_sources_used"]["vault"] >= len(plan.brolls)
+    assert pacing["cadence_ok"] is True
+    assert pacing["window_coverage_ok"] is True
+    assert pacing["caption_collisions_avoided"] >= 1
+
+
+def test_build_high_retention_plan_screen_recording_and_long_cap() -> None:
+    recipe = load_recipe_spec(ROOT / "recipes" / "teste_completo.md")
+    vault = _full_vault_catalog()
+    vault_info = _full_vault_info()
+    transcript = _high_retention_transcript(120.0)
+    scene_map = {
+        "segments": [
+            {
+                "start_sec": 0.0,
+                "end_sec": 45.0,
+                "is_screen_recording": False,
+            },
+            {
+                "start_sec": 45.0,
+                "end_sec": 90.0,
+                "is_screen_recording": True,
+            },
+            {
+                "start_sec": 90.0,
+                "end_sec": 120.0,
+                "is_screen_recording": False,
+            },
+        ]
+    }
+    plan = showcase_runner.build_high_retention_showcase_plan(
+        transcript,
+        scene_map,
+        vault_info,
+        [],
+        duration=120.0,
+        recipe=recipe,
+        vault_enum=vault,
+        screenshot_path="/tmp/vf_site.png",
+    )
+    assert validate_edit_plan(plan, recipe, vault, 120.0) == []
+    for broll in plan.brolls:
+        assert not (
+            broll.start_sec < 90.0 - 1e-9
+            and broll.end_sec > 45.0 + 1e-9
+        ), (broll.slot_id, broll.start_sec, broll.end_sec)
+    eligible = showcase_runner._high_retention_windows(
+        120.0,
+        [(45.0, 90.0)],
+    )
+    assert len(eligible) == 2
+    assert len(plan.brolls) == 4
+    for window_start, window_end in eligible:
+        in_window = [
+            item
+            for item in plan.brolls
+            if item.start_sec < window_end and item.end_sec > window_start
+        ]
+        assert any("foto" in item.reason.casefold() for item in in_window)
+        assert any("vídeo" in item.reason.casefold() for item in in_window)
+
+    long_transcript = _high_retention_transcript(600.0)
+    long_plan = showcase_runner.build_high_retention_showcase_plan(
+        long_transcript,
+        None,
+        vault_info,
+        [],
+        duration=600.0,
+        recipe=recipe,
+        vault_enum=vault,
+        screenshot_path="/tmp/vf_site.png",
+    )
+    assert validate_edit_plan(long_plan, recipe, vault, 600.0) == []
+    assert len(long_plan.mographs) <= 18
+    assert len({item.template for item in long_plan.mographs}) >= 8
+    assert {item.effect for item in long_plan.camera_fx} == set(
+        recipe.allowed_camera_fx
+    )
+    starts = _plan_events_sorted(long_plan)
+    intervals = [
+        round(current - previous, 3)
+        for previous, current in zip(starts, starts[1:], strict=False)
+    ]
+    assert len([v for v in intervals if 4.0 <= v <= 8.0]) / len(
+        intervals
+    ) >= 0.8
+
+
+def test_allow_golden_alert_exit_zero_and_dashboard_banner(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    target = tmp_path / "TesteAlertaGolden"
+    target.mkdir()
+    _install_showcase_success_mocks(
+        monkeypatch,
+        captured_engines=[],
+        golden_fail=True,
+    )
+    report = showcase_runner.run_showcase(
+        target,
+        synthetic=True,
+        workspace_root=ROOT,
+        allow_golden_alert=True,
+    )
+    assert report["ok"] is False
+    assert report["ok_with_golden_alert"] is True
+    assert report["all_gates_passed"] is False
+    assert report["pipeline_ok"] is True
+    assert report["composite_status"] == "PASS_COM_ALERTA_GOLDEN"
+    assert report["allow_golden_alert"] is True
+    assert report["retention_pacing"]["voice_polish"] == "broadcast"
+    assert report["voice_polish"] == "broadcast"
+    dashboard_text = (
+        target / "showcase_out" / "dashboard.html"
+    ).read_text(encoding="utf-8")
+    assert "Alerta Golden" in dashboard_text
+    assert "--allow-golden-alert" in dashboard_text
+    assert "ok_with_golden_alert" in dashboard_text
+    assert "retention_pacing" in dashboard_text
+    legacy_text = (
+        target
+        / "showcase_out"
+        / "_dados"
+        / "relatorios"
+        / "dashboard.html"
+    ).read_text(encoding="utf-8")
+    assert "Alerta Golden" in legacy_text
+
+    captured: list[dict[str, Any]] = []
+
+    def fake_run_showcase(*_args: Any, **kwargs: Any) -> dict[str, Any]:
+        captured.append(dict(kwargs))
+        return {
+            "ok": False,
+            "ok_with_golden_alert": True,
+            "pipeline_ok": True,
+            "all_gates_passed": False,
+            "composite_status": "PASS_COM_ALERTA_GOLDEN",
+        }
+
+    monkeypatch.setattr(showcase_runner, "run_showcase", fake_run_showcase)
+    assert (
+        showcase_runner.main(
+            ["--dir", str(target), "--allow-golden-alert"]
+        )
+        == 0
+    )
+    assert captured[-1]["allow_golden_alert"] is True
+    assert showcase_runner.main(["--dir", str(target)]) == 1
+    assert captured[-1]["allow_golden_alert"] is False
+
+
+class ShowcaseRunnerNetworkError(RuntimeError):
+    pass

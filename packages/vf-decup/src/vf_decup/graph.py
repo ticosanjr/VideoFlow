@@ -47,6 +47,11 @@ RETAKE_WINDOW_SEC = 60.0
 SIMILAR_SENTENCE_RATIO = 0.72
 MIN_CONTENT_FUZZY_RATIO = 0.80
 AV_OFFSET_MAX_SEC = 0.5
+CONTENT_PROTECTION_OVERLAP_RATIO = 0.70
+CONTENT_PROTECTION_WINDOW_SEC = 45.0
+STRONG_RETAKE_SIMILARITY = 0.80
+STRONG_RETAKE_LENGTH_RATIO = 1.2
+STRONG_RETAKE_CONTENT_COVERAGE = 0.85
 
 FILLER_TOKENS = frozenset(
     {"ne", "gente", "ta", "entao", "tipo", "sabe", "cara", "ok", "okay"}
@@ -214,6 +219,109 @@ def _content_tokens(tokens: Sequence[str]) -> set[str]:
         for token in tokens
         if token not in STOPWORDS and len(token) >= 2
     }
+
+
+def content_overlap_ratio(
+    tokens: Sequence[str],
+    adjacent_tokens: Sequence[str],
+) -> float:
+    content = _content_tokens(tokens)
+    if not content:
+        return 0.0
+    adjacent_content = _content_tokens(adjacent_tokens)
+    return len(content & adjacent_content) / len(content)
+
+
+def should_protect_content_node(
+    tokens: Sequence[str],
+    adjacent_tokens: Sequence[str],
+    *,
+    glossary_tokens: set[str] | frozenset[str] = frozenset(),
+) -> bool:
+    """Protect unique content nodes unless a kept neighbour covers them."""
+    content = _content_tokens(tokens)
+    has_glossary = any(token in glossary_tokens for token in tokens)
+    if len(content) < 2 and not has_glossary:
+        return False
+    if not content:
+        return bool(has_glossary)
+    return (
+        content_overlap_ratio(tokens, adjacent_tokens)
+        < CONTENT_PROTECTION_OVERLAP_RATIO
+    )
+
+
+def _content_coverage_ratio(
+    tokens: Sequence[str],
+    later_tokens: Sequence[str],
+) -> float:
+    content = _content_tokens(tokens)
+    if not content:
+        return 0.0
+    return len(content & _content_tokens(later_tokens)) / len(content)
+
+
+def opening_retake_is_proven(
+    opening_tokens: Sequence[str],
+    later_tokens: Sequence[str],
+) -> bool:
+    """Return whether a later take strictly proves an opening retake."""
+    left = [token for token in opening_tokens if token]
+    right = [token for token in later_tokens if token]
+    if not left or not right:
+        return False
+    if len(right) + 1e-9 < STRONG_RETAKE_LENGTH_RATIO * len(left):
+        return False
+    if _content_coverage_ratio(left, right) + 1e-9 < STRONG_RETAKE_CONTENT_COVERAGE:
+        return False
+    left_text = " ".join(left)
+    right_text = " ".join(right)
+    ratio = SequenceMatcher(
+        None,
+        left_text,
+        right_text,
+        autojunk=False,
+    ).ratio()
+    if len(right) > len(left):
+        prefix_ratio = SequenceMatcher(
+            None,
+            left_text,
+            " ".join(right[: len(left)]),
+            autojunk=False,
+        ).ratio()
+        ratio = max(ratio, prefix_ratio)
+    return ratio + 1e-9 >= STRONG_RETAKE_SIMILARITY
+
+
+def _opening_block_word_indices(
+    words: Sequence[WordNode],
+    tokens: Sequence[str],
+    clips: Sequence[AtomicClip],
+) -> set[int]:
+    start_index = 0
+    content: set[str] = set()
+    for index, word in enumerate(words):
+        token = tokens[index]
+        if token and token not in STOPWORDS and len(token) >= 2:
+            content.add(token)
+        if word.is_sentence_end:
+            if len(content) >= 3:
+                return set(range(start_index, index + 1))
+            start_index = index + 1
+            content = set()
+    for clip in sorted(
+        (item for item in clips if item.kind == "speech"),
+        key=lambda item: (item.start_sample, item.clip_id),
+    ):
+        indices = [
+            index
+            for index, word in enumerate(words)
+            if word.clip_id == clip.clip_id
+        ]
+        clip_tokens = [tokens[index] for index in indices if tokens[index]]
+        if len(_content_tokens(clip_tokens)) >= 3:
+            return set(indices)
+    return set()
 
 
 def _is_enumeration_pair(
@@ -506,6 +614,39 @@ def _mark_retakes(
             next_group = max(next_group, clip.retake_group + 1)
     max_time = RETAKE_WINDOW_SEC * SAMPLE_RATE
     marked_pairs: set[tuple[int, int]] = set()
+    opening_indices = _opening_block_word_indices(words, tokens, clips)
+    opening_tokens = [
+        tokens[index] for index in sorted(opening_indices) if tokens[index]
+    ]
+    opening_clip_ids = {words[index].clip_id for index in opening_indices}
+
+    def _retake_guard_allows(
+        left_indices: Sequence[int],
+        right_indices: Sequence[int],
+    ) -> bool:
+        if not opening_indices or not any(
+            index in opening_indices for index in left_indices
+        ):
+            return True
+        right_clip_ids = {
+            words[index].clip_id
+            for index in right_indices
+            if index < len(words)
+        }
+        if right_clip_ids and right_clip_ids <= opening_clip_ids:
+            return True
+        later_tokens = [
+            tokens[index]
+            for index in range(len(words))
+            if words[index].clip_id in right_clip_ids and tokens[index]
+        ]
+        if not later_tokens:
+            later_tokens = [
+                tokens[index]
+                for index in right_indices
+                if index < len(tokens) and tokens[index]
+            ]
+        return opening_retake_is_proven(opening_tokens, later_tokens)
 
     def mark_retake(left_indices: Sequence[int], right_indices: Sequence[int]) -> None:
         nonlocal next_group
@@ -646,13 +787,23 @@ def _mark_retakes(
                 continue
             mark_retake(left_word_ids, right_word_ids)
             last_word = words[left_word_ids[-1]]
-            if "ABORTED" not in left.flags and not last_word.is_sentence_end:
+            if (
+                "ABORTED" not in left.flags
+                and not last_word.is_sentence_end
+                and _retake_guard_allows(left_word_ids, right_word_ids)
+            ):
                 _add_clip_flag(left, "ABORTED")
             break
 
     for index, clip in enumerate(speech_clips):
         if "ABORTED" in clip.flags or index + 1 >= len(speech_clips):
             continue
+        if clip.clip_id in opening_clip_ids and opening_tokens:
+            if not any(
+                opening_retake_is_proven(opening_tokens, _tokens(other.text))
+                for other in speech_clips[index + 1 :]
+            ):
+                continue
         text_tokens = _tokens(clip.text)
         if not text_tokens or len(text_tokens) > 5:
             continue

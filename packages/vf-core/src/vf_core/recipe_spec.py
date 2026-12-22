@@ -28,9 +28,16 @@ RecipeCameraFx = Literal[
     "pan_left",
     "pan_right",
     "punch_in",
+    "punch_out",
     "drift_pan",
+    "jump_punch_in",
+    "snap_zoom_in",
+    "snap_zoom_out",
+    "micro_drift",
     "drop_in",
     "drop_out",
+    "drop_in_slow_zoom_out",
+    "slow_zoom_in_drop_out",
 ]
 RecipeCaptionsMode = Literal["off", "smart", "full"]
 

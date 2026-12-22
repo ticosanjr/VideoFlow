@@ -622,7 +622,7 @@ def test_static_video_without_face_is_centered_fallback(
     assert tracking[0]["tracking_mode"] == "center"
     assert tracking[0]["tracking_reason"] == "static_frame_center"
     assert tracking[0]["fallback_used"] is True
-    assert tracking[0]["frames_decoded"] >= 0
+    assert tracking[0]["frames_decoded"] > 0
     assert tracking[0]["mean_luma"] >= 0.0
     assert tracking[0]["reason"]
     assert tracking[0]["suggested_speaker_x_hint"] == pytest.approx(0.5)
@@ -869,15 +869,18 @@ def test_face_tracker_fallback_single_spawn_and_cascade_cache(
             pass
 
     monkeypatch.setattr(face_tracker.cv2, "VideoCapture", _UnopenedCapture)
-    rawvideo_calls = {"count": 0}
-    original_subprocess_run = face_tracker.subprocess.run
+    fallback_calls = {"count": 0}
+    original_run_ffmpeg_safe = face_tracker.run_ffmpeg_safe
 
-    def counting_subprocess_run(argv, **kwargs):
-        if "rawvideo" in [str(item) for item in argv]:
-            rawvideo_calls["count"] += 1
-        return original_subprocess_run(argv, **kwargs)
+    def counting_run_ffmpeg_safe(argv, **kwargs):
+        fallback_calls["count"] += 1
+        return original_run_ffmpeg_safe(argv, **kwargs)
 
-    monkeypatch.setattr(face_tracker.subprocess, "run", counting_subprocess_run)
+    monkeypatch.setattr(
+        face_tracker,
+        "run_ffmpeg_safe",
+        counting_run_ffmpeg_safe,
+    )
     points, method, _tracking = track_speaker_from_segments_detailed(
         video,
         [
@@ -891,7 +894,7 @@ def test_face_tracker_fallback_single_spawn_and_cascade_cache(
     )
     assert method == "skin_region"
     assert points
-    assert rawvideo_calls["count"] == 1
+    assert fallback_calls["count"] == 1
 
     first = face_tracker._load_cascade("haarcascade_frontalface_default.xml")
     second = face_tracker._load_cascade("haarcascade_frontalface_default.xml")
@@ -1515,24 +1518,160 @@ def test_scene_map_dominant_speaker_x_is_inherited_as_speaker_hint(
         target_height=1280,
     )
 
-    assert result.tracking_method == "manual_hint"
-    assert result.tracking_mode == "face"
+    assert result.tracking_method == "scene_map_hint"
+    assert result.tracking_mode == "scene_map_hint"
     assert result.speaker_cx_median == pytest.approx(0.62)
     assert "face_tracking_fallback_centered" not in result.warnings
     entry = result.segment_tracking[0]
-    assert entry["tracking_mode"] == "face"
-    assert entry["reason"] == "scene_map_dominant_speaker_x"
-    assert entry["tracking_reason"] == "scene_map_dominant_speaker_x"
+    assert entry["tracking_method"] == "scene_map_hint"
+    assert entry["tracking_mode"] == "scene_map_hint"
+    assert entry["reason"] == "inherited_scene_map_dominant_speaker_x"
+    assert entry["tracking_reason"] == (
+        "inherited_scene_map_dominant_speaker_x"
+    )
     assert entry["suggested_speaker_x_hint"] == pytest.approx(0.62)
     assert entry["manual_hint"] == ""
-    assert "frames_decoded" in entry
-    assert "mean_luma" in entry
+    assert entry["frames_decoded"] > 0
+    assert entry["mean_luma"] >= 0.0
+    assert entry["points"] > 0
     short_job = read_json_model(Path(result.job_state_path), JobState)
     manifest = read_json_model(
         Path(short_job.manifests["shorts"]),
         StageManifest,
     )
-    assert manifest.meta["tracking_reason"] == "scene_map_dominant_speaker_x"
-    assert manifest.meta["segment_tracking"][0]["reason"] == (
-        "scene_map_dominant_speaker_x"
+    assert manifest.meta["tracking_mode"] == "scene_map_hint"
+    assert manifest.meta["tracking_reason"] == (
+        "inherited_scene_map_dominant_speaker_x"
     )
+    assert manifest.meta["segment_tracking"][0]["reason"] == (
+        "inherited_scene_map_dominant_speaker_x"
+    )
+
+
+def test_face_tracker_zero_frames_cv2_falls_back_to_ffmpeg(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    video = _make_testsrc(tmp_path / "zero_frames.mp4")
+
+    class _ZeroFrameCapture:
+        def __init__(self, *_args: object, **_kwargs: object) -> None:
+            pass
+
+        def isOpened(self) -> bool:
+            return True
+
+        def get(self, *_args: object, **_kwargs: object) -> float:
+            return 30.0
+
+        def set(self, *_args: object, **_kwargs: object) -> bool:
+            return True
+
+        def read(self) -> tuple[bool, None]:
+            return False, None
+
+        def release(self) -> None:
+            pass
+
+    class _EmptyCascade:
+        def empty(self) -> bool:
+            return False
+
+        def detectMultiScale(self, gray, **_kwargs):
+            del gray
+            return []
+
+    monkeypatch.setattr(
+        face_tracker.cv2,
+        "VideoCapture",
+        _ZeroFrameCapture,
+    )
+    monkeypatch.setattr(
+        face_tracker.cv2,
+        "CascadeClassifier",
+        lambda _path: _EmptyCascade(),
+    )
+    points, method, tracking = track_speaker_from_segments_detailed(
+        video,
+        [
+            {
+                "source_start_sec": 0.0,
+                "source_end_sec": 3.0,
+                "edited_start_sec": 0.0,
+                "duration_sec": 3.0,
+            }
+        ],
+    )
+    entry = tracking[0]
+    assert entry["frames_decoded"] >= 3
+    assert entry["mean_luma"] > 0.0
+    assert method != "centered_fallback"
+    assert entry["tracking_mode"] != "center"
+    assert points
+
+
+def test_scene_map_speaker_x_produces_scene_map_hint_mode(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    video = tmp_path / "static_gray.mp4"
+    run_ffmpeg_safe(
+        [
+            find_ffmpeg(),
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=gray:s=640x360:d=2:r=30",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            str(video),
+        ],
+        timeout=120.0,
+        stage="shorts_scene_hint_video",
+    )
+
+    class _EmptyCascade:
+        def empty(self) -> bool:
+            return False
+
+        def detectMultiScale(self, gray, **_kwargs):
+            del gray
+            return []
+
+    monkeypatch.setattr(
+        face_tracker.cv2,
+        "CascadeClassifier",
+        lambda _path: _EmptyCascade(),
+    )
+    points, method, tracking = track_speaker_from_segments_detailed(
+        video,
+        [
+            {
+                "source_start_sec": 0.0,
+                "source_end_sec": 2.0,
+                "edited_start_sec": 0.0,
+                "duration_sec": 2.0,
+            }
+        ],
+        scene_map_speaker_x=0.64,
+    )
+    assert method == "scene_map_hint"
+    assert points
+    assert all(point.cx == pytest.approx(0.64) for point in points)
+    entry = tracking[0]
+    assert entry["tracking_mode"] == "scene_map_hint"
+    assert entry["tracking_reason"] == (
+        "inherited_scene_map_dominant_speaker_x"
+    )
+    assert entry["reason"] == (
+        "inherited_scene_map_dominant_speaker_x"
+    )
+    assert entry["frames_decoded"] > 0
+    assert entry["mean_luma"] > 0.0
+    assert entry["fallback_used"] is False
+    assert entry["manual_hint"] == ""

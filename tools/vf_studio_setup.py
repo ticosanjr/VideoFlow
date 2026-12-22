@@ -1,4 +1,4 @@
-"""Unified VideoFlow 1.0.5 setup, registry and local OpenCode preparer.
+"""Unified VideoFlow 1.0.6 setup, registry and local OpenCode preparer.
 
 The script is intentionally stdlib-only so it can run directly with
 ``uv run --no-project python tools/vf_studio_setup.py ...`` before the
@@ -26,6 +26,17 @@ Runner = Callable[..., subprocess.CompletedProcess[str]]
 
 _HEAVY_EXTRAS = frozenset({"ai", "align", "asr", "matte", "vision"})
 _ALLOWED_PROFILES = ("all", "youtube", "shorts", "vault", "minimal")
+_RESULTADOS_COMMAND_FALLBACK = """---
+description: Auditoria detalhada de resultados de execuções MCP com referências exatas
+---
+
+# /resultados — Auditoria detalhada de execuções
+
+Execute `studio_resultados` (vf-orchestrator) ou
+`uv run python tools/audit_results.py "<pasta>"` e apresente todos os erros,
+problemas, avisos, inconsistências e melhorias priorizadas com referências
+exatas (`arquivo:chave=valor`) e o `RESULTADOS_AUDITORIA.md` gerado.
+"""
 
 
 class SetupError(RuntimeError):
@@ -393,9 +404,9 @@ def _combined_agents(
     recipes: Sequence[Mapping[str, Any]] | None = None,
 ) -> str:
     lines = [
-        "# VideoFlow 1.0.5 — MCPs locais",
+        "# VideoFlow 1.0.6 — MCPs locais",
         "",
-        "Esta pasta reúne os MCPs do workspace VideoFlow 1.0.5:",
+        "Esta pasta reúne os MCPs do workspace VideoFlow 1.0.6:",
         "",
     ]
     for mcp in mcps:
@@ -412,12 +423,34 @@ def _combined_agents(
             "",
             "Para rodar o teste completo sobre o vídeo da pasta raiz, use",
             "`/teste-completo` ou siga `MCP_GUIDES/teste-completo.md`.",
+            "Para auditoria detalhada de resultados, use `/resultados <pasta>`.",
             "O orquestrador unificado também está disponível via `vf-studio`.",
             "Nunca altere o `opencode.json` global do usuário.",
             "",
         ]
     )
     return "\n".join(lines)
+
+
+def _install_resultados_command(
+    base: Path,
+    target: Path,
+) -> tuple[Path, Path]:
+    source = base / ".opencode" / "commands" / "resultados.md"
+    body = (
+        source.read_text(encoding="utf-8")
+        if source.is_file()
+        else _RESULTADOS_COMMAND_FALLBACK
+    )
+    commands_dir = target / ".opencode" / "commands"
+    commands_dir.mkdir(parents=True, exist_ok=True)
+    destination = commands_dir / "resultados.md"
+    destination.write_text(body, encoding="utf-8")
+    mirror_dir = target / ".opencode" / "command"
+    mirror_dir.mkdir(parents=True, exist_ok=True)
+    mirror = mirror_dir / "resultados.md"
+    mirror.write_text(body, encoding="utf-8")
+    return destination.resolve(), mirror.resolve()
 
 
 def register_mcps(
@@ -534,6 +567,12 @@ def register_mcps(
             "agents_md": None,
             "guides": [],
             "recipes": recipe_entries,
+            "resultados_command": str(
+                (target / ".opencode" / "commands" / "resultados.md").resolve()
+            ),
+            "resultados_command_mirror": str(
+                (target / ".opencode" / "command" / "resultados.md").resolve()
+            ),
             "warnings": [] if available else ["no_mcp_present"],
         }
 
@@ -624,6 +663,11 @@ def register_mcps(
             }
         )
 
+    resultado_command, resultado_mirror = _install_resultados_command(
+        base,
+        target,
+    )
+
     agents_path = target / "AGENTS.md"
     agents_created: str | None = None
     if available and not agents_path.exists():
@@ -644,6 +688,8 @@ def register_mcps(
         "agents_md": agents_created,
         "guides": guides,
         "recipes": installed_recipes,
+        "resultados_command": str(resultado_command),
+        "resultados_command_mirror": str(resultado_mirror),
         "warnings": [] if available else ["no_mcp_present"],
     }
 
@@ -678,7 +724,7 @@ def create_quick_test(
         seed_readme.write_text(
             "\n".join(
                 [
-                    "vault_seed do VideoFlow 1.0.5",
+                    "vault_seed do VideoFlow 1.0.6",
                     "",
                     "Coloque aqui assets locais (vídeos, fotos, SFX, músicas)",
                     "para ingerir no vf-vault durante o teste/showcase.",
@@ -692,7 +738,7 @@ def create_quick_test(
         readme.write_text(
             "\n".join(
                 [
-                    "TesteRapido do VideoFlow 1.0.5",
+                    "TesteRapido do VideoFlow 1.0.6",
                     "",
                     "Abra o OpenCode nesta pasta para testar os MCPs.",
                     "Config local: opencode.json | Guias: MCP_GUIDES/",

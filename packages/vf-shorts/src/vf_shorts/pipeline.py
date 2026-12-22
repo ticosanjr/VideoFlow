@@ -6,6 +6,7 @@ import json
 import re
 import statistics
 import time
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from math import ceil, gcd
 from pathlib import Path
@@ -63,9 +64,11 @@ from vf_core.workspace import (
 )
 
 from .face_tracker import (
+    SCENE_MAP_HINT_REASON,
     TRACKING_MODE_CENTER,
     TRACKING_MODE_FACE,
     TRACKING_MODE_SALIENCY,
+    TRACKING_MODE_SCENE_MAP,
     compute_safe_face_crop,
     manual_hint_for_tracking,
     track_speaker_from_segments_detailed,
@@ -100,6 +103,7 @@ def _select_auto_short_window(
     duration: float,
     scene_map: SceneMap | None,
     source_mode: ShortSourceMode,
+    exclude_windows: Sequence[tuple[float, float]] = (),
 ) -> tuple[float, float]:
     """Select an editorial hook window when bounds are omitted.
 
@@ -115,6 +119,7 @@ def _select_auto_short_window(
             min_duration_sec=20.0,
             max_duration_sec=45.0,
             scene_map=scene_map,
+            exclude_windows=exclude_windows,
         )
         if not hooks:
             hooks = suggest_short_hooks(
@@ -123,6 +128,7 @@ def _select_auto_short_window(
                 min_duration_sec=15.0,
                 max_duration_sec=55.0,
                 scene_map=scene_map,
+                exclude_windows=exclude_windows,
             )
         if hooks:
             hook = hooks[0]
@@ -137,6 +143,7 @@ def _select_auto_short_window(
             min_duration_sec=15.0,
             max_duration_sec=55.0,
             scene_map=scene_map,
+            exclude_windows=exclude_windows,
         )
         if hooks:
             hook = hooks[0]
@@ -625,59 +632,6 @@ def _zoom_cover_rect(
         "width": new_w,
         "height": new_h,
     }
-
-
-def _closeup_face_rect(
-    *,
-    source_width: int,
-    source_height: int,
-    area_width: int,
-    area_height: int,
-    cx: float,
-    cy: float,
-    bw: float,
-    bh: float,
-) -> dict[str, Any]:
-    """Close-up qtblend rect filling the upper half with the face.
-
-    No ``avfilter.crop`` on V1: the rect scales the uncropped
-    producer around the face box; V2 covers the bottom half at
-    full opacity so MLT never letterboxes the cropped producer.
-    """
-    if source_width <= 0 or source_height <= 0:
-        return _static_rect(0, 0, area_width, area_height)
-    eff_bw = float(bw) if float(bw) > 0 else 0.11
-    eff_bh = float(bh) if float(bh) > 0 else 0.16
-    face_w_px = max(eff_bw, 0.08) * float(source_width)
-    face_h_px = max(eff_bh, 0.12) * float(source_height)
-    base_cover = max(
-        float(area_width) / float(source_width),
-        float(area_height) / float(source_height),
-    )
-    target_scale = min(
-        float(area_width) / (face_w_px * 1.75),
-        float(area_height) / (face_h_px * 1.55),
-    )
-    # Speaker close-ups stay within 2.2x the canvas width (<= 2376
-    # at 1080 wide); wider rects were audited as broken zoom geometry.
-    scale_cap = min(
-        base_cover * 3.80,
-        2.2 * float(area_width) / float(source_width),
-    )
-    scale = min(
-        scale_cap,
-        max(
-            base_cover * 1.35,
-            min(target_scale, scale_cap),
-        ),
-    )
-    rect_w = int(round(float(source_width) * scale))
-    rect_h = int(round(float(source_height) * scale))
-    desired_x = int(round(float(area_width) * 0.50 - float(cx) * rect_w))
-    desired_y = int(round(float(area_height) * 0.48 - float(cy) * rect_h))
-    x = max(int(area_width) - rect_w, min(0, desired_x))
-    y = max(int(area_height) - rect_h, min(0, desired_y))
-    return _static_rect(x, y, rect_w, rect_h)
 
 
 def _segment_face_box(
@@ -1439,6 +1393,96 @@ def _sanitize_name(raw: str) -> str:
     return cleaned or "short_01"
 
 
+def _load_scene_map_for_job(
+    job: JobState | None,
+    job_path: Path,
+) -> SceneMap | None:
+    """Load scene map from the job or standard project locations."""
+    if job is not None:
+        scene_map = load_scene_map(job)
+        if scene_map is not None:
+            return scene_map
+    roots: list[Path] = []
+    if job is not None and str(job.project_dir or "").strip():
+        roots.append(Path(job.project_dir).expanduser())
+    roots.extend(
+        [
+            job_path.resolve().parent,
+            job_path.resolve().parent.parent,
+        ]
+    )
+    seen: set[Path] = set()
+    for root in roots:
+        for candidate in (
+            root / "_dados" / "state" / "scene_map.json",
+            root / "scene_map.json",
+        ):
+            resolved = candidate.resolve() if candidate.exists() else candidate
+            if resolved in seen or not candidate.is_file():
+                continue
+            seen.add(resolved)
+            scene_map = load_scene_map(candidate)
+            if scene_map is not None:
+                return scene_map
+    return None
+
+
+def _weighted_median_x(
+    samples: list[tuple[float, float]],
+) -> float | None:
+    if not samples:
+        return None
+    ordered = sorted(samples, key=lambda item: item[0])
+    total = sum(max(0.0, weight) for _value, weight in ordered)
+    if total <= 0:
+        return None
+    half = total / 2.0
+    cumulative = 0.0
+    for index, (value, weight) in enumerate(ordered):
+        cumulative += max(0.0, weight)
+        if cumulative > half + 1e-12:
+            return value
+        if abs(cumulative - half) <= 1e-12:
+            if index + 1 < len(ordered):
+                return (value + ordered[index + 1][0]) / 2.0
+            return value
+    return ordered[-1][0]
+
+
+def _scene_map_speaker_x(
+    scene_map: SceneMap | None,
+    *,
+    start_sec: float,
+    end_sec: float,
+) -> float | None:
+    """Window overlap-weighted speaker X, or the global dominant fallback."""
+    if scene_map is None:
+        return None
+    samples: list[tuple[float, float]] = []
+    for segment in scene_map.segments:
+        overlap = max(
+            0.0,
+            min(float(end_sec), float(segment.end_sec))
+            - max(float(start_sec), float(segment.start_sec)),
+        )
+        if (
+            overlap <= 0.0
+            or not segment.has_face
+            or segment.is_screen_recording
+        ):
+            continue
+        samples.append((float(segment.cx), overlap))
+    weighted = _weighted_median_x(samples)
+    if weighted is not None:
+        return round(min(1.0, max(0.0, weighted)), 6)
+    if scene_map.dominant_speaker_x is not None:
+        return round(
+            min(1.0, max(0.0, float(scene_map.dominant_speaker_x))),
+            6,
+        )
+    return None
+
+
 def _points_from_scene_map(
     scene_map: SceneMap,
     *,
@@ -2148,6 +2192,7 @@ def create_short_project(
     target_height: int = 1920,
     source_mode: ShortSourceMode = "from_long_job",
     pip_corner: str = "bottom_right",
+    exclude_windows: Sequence[tuple[float, float]] = (),
 ) -> ShortCreateResult:
     """Create a 9:16 Short envelope project without generating MP4."""
     _create_started = time.perf_counter()
@@ -2240,7 +2285,6 @@ def create_short_project(
             work_dir=output / "work",
         )
         source_video = video
-    speaker_x_hint_source = "explicit" if speaker_x_hint is not None else ""
     preserve_native_framing = source_mode == "standalone_vertical"
     if preserve_native_framing:
         if base.profile.height <= base.profile.width:
@@ -2268,19 +2312,14 @@ def create_short_project(
         raise ValueError("faceless_broll_requires_media")
 
     scene_map_obj: SceneMap | None = None
-    if original_job is not None:
+    if original_job is not None and original_job_path is not None:
         _job_profile = resolve_job_profile(original_job)
         if speaker_x_hint is None and _job_profile.speaker_x_hint is not None:
             speaker_x_hint = float(_job_profile.speaker_x_hint)
-            speaker_x_hint_source = "profile_speaker_x_hint"
-        scene_map_obj = load_scene_map(original_job)
-        if (
-            speaker_x_hint is None
-            and scene_map_obj is not None
-            and scene_map_obj.dominant_speaker_x is not None
-        ):
-            speaker_x_hint = float(scene_map_obj.dominant_speaker_x)
-            speaker_x_hint_source = "scene_map_dominant_speaker_x"
+        scene_map_obj = _load_scene_map_for_job(
+            original_job,
+            original_job_path,
+        )
     edited_duration = float(base.edited_duration_sec)
     if edited_duration <= 0:
         edited_duration = float(transcript.edited_duration_sec)
@@ -2291,6 +2330,7 @@ def create_short_project(
             edited_duration,
             scene_map_obj,
             source_mode,
+            exclude_windows,
         )
     else:
         start_value = float(start_sec)  # type: ignore[arg-type]
@@ -2304,6 +2344,15 @@ def create_short_project(
         raise ValueError("invalid_short_bounds")
     start_sec = start_value
     end_sec = end_value
+    scene_map_speaker_x = (
+        _scene_map_speaker_x(
+            scene_map_obj,
+            start_sec=float(start_sec),
+            end_sec=float(end_sec),
+        )
+        if speaker_x_hint is None
+        else None
+    )
 
     original_profile = base.profile
     source_asset = next(
@@ -2375,12 +2424,6 @@ def create_short_project(
             source_segments,
             speaker_x_hint=float(speaker_x_hint),
         )
-        if speaker_x_hint_source == "scene_map_dominant_speaker_x":
-            for _entry in segment_tracking:
-                if not isinstance(_entry, dict):
-                    continue
-                _entry["tracking_reason"] = "scene_map_dominant_speaker_x"
-                _entry["reason"] = "scene_map_dominant_speaker_x"
     elif track_face and layout != "faceless_broll":
         scene_points: list[FaceTrackPoint] = []
         scene_tracking: list[dict[str, Any]] = []
@@ -2390,7 +2433,12 @@ def create_short_project(
                 start_sec=float(start_sec),
                 end_sec=float(end_sec),
             )
-        if scene_points:
+        scene_reuse_valid = bool(scene_points) and bool(scene_tracking) and all(
+            isinstance(entry, dict)
+            and int(entry.get("frames_decoded") or 0) > 0
+            for entry in scene_tracking
+        )
+        if scene_reuse_valid:
             points = scene_points
             tracking_method = "scene_map"
             segment_tracking = scene_tracking
@@ -2403,6 +2451,7 @@ def create_short_project(
             points, tracking_method, segment_tracking = track_speaker_from_segments_detailed(
                 source_video,
                 source_segments,
+                scene_map_speaker_x=scene_map_speaker_x,
                 progress_dir=output / clean_name_early / "work",
             )
     if not segment_tracking:
@@ -2431,8 +2480,9 @@ def create_short_project(
                 float(_segment.get("duration_sec") or 0.0),
             )
             _fallback_reason = (
-                "scene_map_dominant_speaker_x"
-                if speaker_x_hint_source == "scene_map_dominant_speaker_x"
+                SCENE_MAP_HINT_REASON
+                if scene_map_speaker_x is not None
+                and tracking_method == "scene_map_hint"
                 else "manual_hint"
                 if tracking_method == "manual_hint"
                 else "static_frame_center"
@@ -2469,8 +2519,8 @@ def create_short_project(
         _entry.setdefault("tracking_mode", tracking_mode_for_method(_method))
         _entry.setdefault(
             "tracking_reason",
-            "scene_map_dominant_speaker_x"
-            if speaker_x_hint_source == "scene_map_dominant_speaker_x"
+            SCENE_MAP_HINT_REASON
+            if _method == "scene_map_hint"
             else "manual_hint"
             if _method == "manual_hint"
             else "static_frame_center"
@@ -2507,14 +2557,14 @@ def create_short_project(
             tracking_reason = "haar_profile"
         elif "haar_frontal" in tracking_reasons:
             tracking_reason = "haar_frontal"
-        elif "scene_map_dominant_speaker_x" in tracking_reasons:
-            tracking_reason = "scene_map_dominant_speaker_x"
         elif "manual_hint" in tracking_reasons:
             tracking_reason = "manual_hint"
         else:
             tracking_reason = "haar_frontal"
     elif tracking_mode == TRACKING_MODE_SALIENCY:
         tracking_reason = "motion_saliency"
+    elif tracking_mode == TRACKING_MODE_SCENE_MAP:
+        tracking_reason = SCENE_MAP_HINT_REASON
     else:
         tracking_reason = "static_frame_center"
     if tracking_mode == TRACKING_MODE_CENTER:
@@ -2775,7 +2825,9 @@ def create_short_project(
                     for _clip in _track.clips
                 ]
                 _framed_derived_tracks.append(
-                    _track.model_copy(update={"clips": _framed_clips})
+                    _track.model_copy(
+                        update={"clips": _framed_clips, "hide": True}
+                    )
                 )
             else:
                 _framed_derived_tracks.append(_track)
@@ -2903,7 +2955,15 @@ def create_short_project(
             center_x = 0.5
             center_y = 0.5
         presenter_crop: KdenliveCropSpec | None = None
-        if not is_speaker_split:
+        if is_speaker_split:
+            presenter_crop = _cover_crop_spec(
+                source_width=source_width,
+                source_height=source_height,
+                aspect=int(target_width) / top_h,
+                center_x_frac=center_x,
+                center_y_frac=0.5,
+            )
+        else:
             presenter_crop = _safe_face_crop_spec(
                 points,
                 source_width=source_width,
@@ -2943,10 +3003,10 @@ def create_short_project(
                     area_width=int(target_width),
                     area_height=top_h,
                 )
-        if layout == "split_screen" and presenter_crop is not None:
-            # The 9:8 presenter crop (1215x1080 for 1080x960) maps
-            # 1:1 onto the top half; a loose uncropped cover rect
-            # (-314 0 1707 960) rendered the wrong framing in Kdenlive.
+        if presenter_crop is not None:
+            # The 1080:960 presenter crop (1215x1080 for 1080x960)
+            # maps 1:1 onto the top half; a loose uncropped cover rect
+            # rendered the wrong framing in Kdenlive.
             top_rect = _static_rect(
                 0, 0, int(target_width), top_h
             )
@@ -2987,53 +3047,28 @@ def create_short_project(
                 continue
             clips = []
             for clip in track.clips:
-                if is_speaker_split:
-                    _clip_start = clip.timeline_in_frame / _fps
-                    _clip_end = (clip.timeline_in_frame + clip.duration_frames) / _fps
+                _seg_crop = presenter_crop
+                _seg_rect = top_rect
+                if is_speaker_split and (
+                    clip.timeline_in_frame,
+                    clip.duration_frames,
+                ) in _seg_full_face:
                     _seg_cx, _seg_cy, _seg_bw, _seg_bh = _segment_face_box(
                         points,
-                        clip_start=_clip_start,
-                        clip_end=_clip_end,
+                        clip_start=clip.timeline_in_frame / _fps,
+                        clip_end=(clip.timeline_in_frame + clip.duration_frames) / _fps,
                     )
-                    _seg_key = (
-                        clip.timeline_in_frame,
-                        clip.duration_frames,
+                    _seg_crop = None
+                    _seg_rect = _cover_area_rect(
+                        source_width=source_width,
+                        source_height=source_height,
+                        area_width=int(target_width),
+                        area_height=int(target_height),
+                        origin_x=0,
+                        origin_y=0,
+                        center_x_frac=_seg_cx,
+                        center_y_frac=_seg_cy,
                     )
-                    if _seg_key in _seg_full_face:
-                        # Genuine full-presenter camera segment:
-                        # cover the whole 9:16 frame.
-                        _seg_crop = None
-                        _seg_rect = _cover_area_rect(
-                            source_width=source_width,
-                            source_height=source_height,
-                            area_width=int(target_width),
-                            area_height=int(target_height),
-                            origin_x=0,
-                            origin_y=0,
-                            center_x_frac=_seg_cx,
-                            center_y_frac=_seg_cy,
-                        )
-                    else:
-                        # Screen/no-face segment: pure qtblend
-                        # close-up of the presenter face (no
-                        # avfilter.crop) using fallback PiP when
-                        # available; V2 covers the bottom half.
-                        if _fallback_pip is not None:
-                            _seg_cx, _seg_cy, _seg_bw, _seg_bh = _fallback_pip
-                        _seg_crop = None
-                        _seg_rect = _closeup_face_rect(
-                            source_width=source_width,
-                            source_height=source_height,
-                            area_width=int(target_width),
-                            area_height=top_h,
-                            cx=_seg_cx,
-                            cy=_seg_cy,
-                            bw=_seg_bw,
-                            bh=_seg_bh,
-                        )
-                else:
-                    _seg_crop = presenter_crop
-                    _seg_rect = top_rect
                 clips.append(
                     clip.model_copy(
                         update={

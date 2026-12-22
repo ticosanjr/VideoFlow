@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import subprocess
@@ -1728,9 +1729,21 @@ def test_phase2_review_patch_cli_dry_run_apply_and_rollback(
     )
     assert 1 in saved["confirm_verify_clip_ids"]
     assert 1 in saved["confirmed_keep_clip_ids"]
-    assert saved["review_patch_path"] == str(patch_path.resolve())
+    original_patch_bytes = patch_path.read_bytes()
+    expected_digest = hashlib.sha256(original_patch_bytes).hexdigest()
+    archived_patch = Path(saved["review_patch_path"])
+    assert archived_patch.is_file()
+    assert archived_patch.parent == (work / "review_patches").resolve()
+    assert archived_patch.name.startswith("review_patch_")
+    assert archived_patch.name.endswith(".applied.json")
+    assert archived_patch.name.split("_")[-1][:8] == expected_digest[:8]
+    assert archived_patch.read_bytes() == original_patch_bytes
+    assert saved["review_patch_sha256"] == expected_digest
     assert saved["revision_origin"] == "review_patch"
-    assert applied["review_patch_path"] == str(patch_path.resolve())
+    assert applied["review_patch_path"] == str(archived_patch)
+    assert applied["review_patch_sha256"] == expected_digest
+    assert patch_path.is_file()
+    assert patch_path.read_bytes() == original_patch_bytes
 
     applied_bytes = plan_path.read_bytes()
     invalid_patch = tmp_path / "invalid_patch.json"
@@ -1776,6 +1789,85 @@ def test_phase2_review_patch_cli_dry_run_apply_and_rollback(
     rollback_payload = json.loads(capsys.readouterr().out)
     assert rollback_payload["ok"] is False
     assert plan_path.read_bytes() == applied_bytes
+    assert archived_patch.is_file()
+    assert patch_path.is_file()
+    assert patch_path.read_bytes() == original_patch_bytes
+
+
+def test_merge_persists_applied_discard_ranges_across_rounds(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    info = _fake_media(tmp_path, total_frames=300)
+    clips = [
+        _word_clip(1, "primeira fala unica", 0.0, 1.0),
+        _word_clip(2, "segunda fala unica aqui", 1.2, 2.4),
+        _word_clip(3, "terceira fala unica", 2.6, 3.8),
+    ]
+    work = tmp_path / "work_merge_ranges"
+    _write_work_files(work, info, clips)
+    initial_ranges = [
+        {"start_sec": 0.20, "end_sec": 0.30, "reason": "manual_range"}
+    ]
+    assert (
+        cli.main(
+            [
+                "plan",
+                str(work),
+                "--no-inspect-long-gaps",
+                "--discard-ranges",
+                json.dumps(initial_ranges),
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+    saved = json.loads(
+        (work / "cut_plan.json").read_text(encoding="utf-8")
+    )
+    assert len(saved["applied_discard_ranges"]) == 1
+
+    for extra in (
+        {"start_sec": 1.30, "end_sec": 1.40, "reason": "manual_range"},
+        {"start_sec": 2.70, "end_sec": 2.80, "reason": "manual_range"},
+    ):
+        assert (
+            cli.main(
+                [
+                    "plan",
+                    str(work),
+                    "--update-mode",
+                    "merge",
+                    "--no-inspect-long-gaps",
+                    "--discard-ranges",
+                    json.dumps([extra]),
+                ]
+            )
+            == 0
+        )
+        capsys.readouterr()
+        saved = json.loads(
+            (work / "cut_plan.json").read_text(encoding="utf-8")
+        )
+    assert (
+        cli.main(
+            [
+                "plan",
+                str(work),
+                "--update-mode",
+                "merge",
+                "--no-inspect-long-gaps",
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+    saved = json.loads((work / "cut_plan.json").read_text(encoding="utf-8"))
+    ranges = saved["applied_discard_ranges"]
+    keys = [(item["start_sample"], item["end_sample"]) for item in ranges]
+    assert len(keys) == len(set(keys)) == 3
+    start_seconds = sorted(round(item["start_sec"], 2) for item in ranges)
+    assert start_seconds == [0.2, 1.3, 2.7]
 
 
 def test_protocol_needs_review_materializes_cache_and_resumes_hit(

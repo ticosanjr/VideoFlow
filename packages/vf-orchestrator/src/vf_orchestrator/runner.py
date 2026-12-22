@@ -441,8 +441,43 @@ def _report_error_fields(report: StudioRunReport) -> tuple[str, str]:
     return failed_stage, error_code
 
 
+def _load_final_validation_artifact(
+    report: StudioRunReport,
+) -> dict[str, Any] | None:
+    artifacts = report.artifacts if isinstance(report.artifacts, Mapping) else {}
+    candidates: list[Path] = []
+    for raw in (
+        artifacts.get("final_validation_report"),
+        artifacts.get("final_validation_report_path"),
+    ):
+        if isinstance(raw, str) and raw.strip():
+            candidates.append(Path(raw).expanduser())
+    if report.output_dir:
+        out_dir = Path(report.output_dir).expanduser()
+        candidates.extend(
+            [
+                out_dir / "_dados" / "relatorios" / "final_validation_report.json",
+                out_dir / "final_validation_report.json",
+            ]
+        )
+    for candidate in candidates:
+        if not candidate.is_file():
+            continue
+        try:
+            payload = json.loads(candidate.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError, json.JSONDecodeError):
+            continue
+        if isinstance(payload, dict) and "ok" in payload:
+            return payload
+    return None
+
+
 def _report_validation_fields(report: StudioRunReport) -> tuple[bool, list[str]]:
     validation = report.validation if isinstance(report.validation, Mapping) else {}
+    if not validation or "ok" not in validation:
+        artifact = _load_final_validation_artifact(report)
+        if artifact is not None:
+            validation = artifact
     ok = validation.get("ok") is True
     raw = validation.get("errors")
     errors = (
@@ -8086,6 +8121,49 @@ class StudioRunner:
                 )
         return counts
 
+    def _effective_validation_payload(
+        self,
+        report: StudioRunReport,
+        *,
+        job_path: Path | None,
+    ) -> dict[str, Any] | None:
+        artifact = _load_final_validation_artifact(report)
+        if artifact is not None:
+            return artifact
+        if isinstance(report.validation, Mapping) and report.validation:
+            return dict(report.validation)
+        if "finalize" not in report.stages_completed:
+            return None
+        artifacts = (
+            report.artifacts
+            if isinstance(report.artifacts, Mapping)
+            else {}
+        )
+        final_raw = str(report.final_kdenlive_path or "").strip()
+        if not final_raw:
+            final_raw = str(artifacts.get("kdenlive_path") or "").strip()
+        if not final_raw or job_path is None or not job_path.is_file():
+            return None
+        final_path = Path(final_raw).expanduser()
+        if not final_path.is_file():
+            return None
+        out_dir = (
+            Path(report.output_dir).expanduser()
+            if report.output_dir
+            else final_path.parent
+        )
+        try:
+            return validate_final_project(
+                final_path,
+                job_path,
+                output_dir=out_dir,
+                require_zero_mp4=True,
+                write_reports=False,
+                strict_editorial=False,
+            )
+        except Exception:  # noqa: BLE001 - summary keeps last valid payload
+            return None
+
     def _write_run_summary(
         self,
         report: StudioRunReport,
@@ -8096,6 +8174,12 @@ class StudioRunner:
     ) -> str:
         if not report.output_dir:
             return ""
+        effective_validation = self._effective_validation_payload(
+            report,
+            job_path=job_path,
+        )
+        if effective_validation is not None:
+            report.validation = effective_validation
         counts = self._summary_counts(
             report,
             layout=layout,

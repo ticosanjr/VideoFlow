@@ -1095,6 +1095,7 @@ def write_review_checklist(
     checklist_path = write_text_atomic(
         work / "review_checklist.md",
         "\n".join(lines),
+        encoding="utf-8",
     )
     template_path = work / "review_discard_template.json"
     if entries:
@@ -1103,6 +1104,7 @@ def write_review_checklist(
             write_text_atomic(
                 template_path,
                 json.dumps(ranges, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
             )
         else:
             template_path.unlink(missing_ok=True)
@@ -1123,13 +1125,27 @@ def write_plan_reports(
     write_text_atomic(
         work_path / "cut_plan.json",
         plan.model_dump_json(indent=2) + "\n",
+        encoding="utf-8",
     )
-    write_text_atomic(work_path / "cut_audit.md", _render_audit(plan))
-    write_text_atomic(work_path / "review_script.md", _render_review_script(plan, graph))
-    write_text_atomic(work_path / "cut_plan.csv", _render_csv(plan))
+    write_text_atomic(
+        work_path / "cut_audit.md",
+        _render_audit(plan),
+        encoding="utf-8",
+    )
+    write_text_atomic(
+        work_path / "review_script.md",
+        _render_review_script(plan, graph),
+        encoding="utf-8",
+    )
+    write_text_atomic(
+        work_path / "cut_plan.csv",
+        _render_csv(plan),
+        encoding="utf-8",
+    )
     write_text_atomic(
         work_path / "dropped_clips_diff.md",
         _render_dropped_diff(plan, graph),
+        encoding="utf-8",
     )
     transcript = build_edited_transcript(plan, graph)
     write_json_atomic(work_path / "edited_transcript.json", transcript)

@@ -63,6 +63,7 @@ from .ducking import (
     analyze_sfx_envelope,
     build_ducking_keyframes,
     build_looped_music_segments,
+    build_multi_track_music_segments,
     build_playlist_music_segments,
     build_speech_intervals,
 )
@@ -1119,6 +1120,14 @@ def apply_audio_project(
     review_items: list[ReviewItem] = []
     used_ids: set[str] = set()
 
+    auto_multi_track = bool(
+        music_tracks is not None
+        and len(resolved_music) >= 2
+        and all(
+            float(pl.start_sec) == 0.0 and float(pl.end_sec) == 0.0
+            for pl, _loc in resolved_music
+        )
+    )
     playlist_spans: dict[int, list[tuple[int, float, float, float, float]]] = {}
     if music_tracks is not None and len(resolved_music) >= 2:
         _durations = [
@@ -1130,14 +1139,26 @@ def apply_audio_project(
             for pl, _loc in resolved_music
         )
         _total_end = min(_total_end, edited_duration)
-        for _seg in build_playlist_music_segments(
-            _durations,
-            _total_start,
-            _total_end,
-            crossfade_sec=float(crossfade_sec),
-            fps_num=profile.fps_num,
-            fps_den=profile.fps_den,
-        ):
+        if auto_multi_track:
+            _playlist_segments = build_multi_track_music_segments(
+                _durations,
+                _total_start,
+                _total_end,
+                loop_fade_sec=0.05,
+                crossfade_sec=0.35,
+                fps_num=profile.fps_num,
+                fps_den=profile.fps_den,
+            )
+        else:
+            _playlist_segments = build_playlist_music_segments(
+                _durations,
+                _total_start,
+                _total_end,
+                crossfade_sec=float(crossfade_sec),
+                fps_num=profile.fps_num,
+                fps_den=profile.fps_den,
+            )
+        for _seg in _playlist_segments:
             playlist_spans.setdefault(_seg[0], []).append(_seg)
 
     for music_index, (placement, local) in enumerate(resolved_music):
@@ -1175,7 +1196,8 @@ def apply_audio_project(
                     "duration_sec": tiled_duration_sec,
                 }
             )
-        if music_index in playlist_spans:
+        _in_playlist = music_index in playlist_spans
+        if _in_playlist:
             raw_segments = playlist_spans[music_index]
             segments = [(seg[1], seg[2], seg[3], seg[4]) for seg in raw_segments]
         else:
@@ -1184,14 +1206,20 @@ def apply_audio_project(
                 end_sec,
                 float(music_probe.duration_sec),
                 loop=placement.loop,
-                loop_fade_sec=0.40,
+                loop_fade_sec=0.05,
                 fps_num=profile.fps_num,
                 fps_den=profile.fps_den,
             )
+        _playlist_first_track = _in_playlist and music_index == min(playlist_spans)
+        _playlist_last_track = _in_playlist and music_index == max(playlist_spans)
         for index, segment in enumerate(segments):
             seg_start, seg_end, seg_fade_in, seg_fade_out = segment
-            is_first = index == 0
-            is_last = index == len(segments) - 1
+            is_first = index == 0 and (
+                not _in_playlist or _playlist_first_track
+            )
+            is_last = index == len(segments) - 1 and (
+                not _in_playlist or _playlist_last_track
+            )
             fade_in_sec = placement.fade_in_sec if is_first else seg_fade_in
             fade_out_sec = placement.fade_out_sec if is_last else seg_fade_out
             effective_base_gain = max(
@@ -1279,25 +1307,31 @@ def apply_audio_project(
         )
 
     sfx_uids = [_unique_id(placement.asset_id, used_ids) for placement, _local in resolved_sfx]
-    sfx_jobs: dict[tuple[str, float], tuple[Path, Path]] = {}
-    sfx_keys: list[tuple[str, float]] = []
+    sfx_prepare_keys: list[tuple[str, bool]] = []
+    sfx_jobs: dict[tuple[str, bool], tuple[Path, Path, float]] = {}
     for (placement, local), uid in zip(resolved_sfx, sfx_uids, strict=True):
+        # SFX preparation is independent of gain/time placement; reuse
+        # one prepared WAV per resolved source in the Project Bin.
+        gain_normalize = False
         key = (
             os.path.normcase(str(local.resolve())),
-            round(float(placement.max_duration_sec), 3),
+            gain_normalize,
         )
-        sfx_keys.append(key)
-        if key not in sfx_jobs:
-            sfx_jobs[key] = (local, assets_dir / f"{uid}.wav")
+        sfx_prepare_keys.append(key)
+        max_duration = round(float(placement.max_duration_sec), 3)
+        existing = sfx_jobs.get(key)
+        if existing is None:
+            sfx_jobs[key] = (local, assets_dir / f"{uid}.wav", max_duration)
+        elif max_duration > existing[2]:
+            sfx_jobs[key] = (existing[0], existing[1], max_duration)
     sfx_cancel = threading.Event()
 
     def _prepare_sfx_job(
-        item: tuple[tuple[str, float], tuple[Path, Path]],
+        item: tuple[tuple[str, bool], tuple[Path, Path, float]],
     ) -> tuple[Path, Any, float, float]:
         if sfx_cancel.is_set():
             raise RuntimeError("sfx_prepare_cancelled")
-        _key, (src_path, dest_path) = item
-        max_duration = float(_key[1])
+        _key, (src_path, dest_path, max_duration) = item
         prepared_path, _probe = prepare_audio_wav(
             src_path,
             dest_path,
@@ -1376,12 +1410,12 @@ def apply_audio_project(
             round(float(peak_offset), 6),
         )
 
-    sfx_prepared: dict[tuple[str, float], tuple[Path, Any, float, float]] = {}
+    sfx_prepared: dict[tuple[str, bool], tuple[Path, Any, float, float]] = {}
     if len(sfx_jobs) <= 1:
         for item in sfx_jobs.items():
             sfx_prepared[item[0]] = _prepare_sfx_job(item)
     else:
-        sfx_errors: dict[tuple[str, float], BaseException] = {}
+        sfx_errors: dict[tuple[str, bool], BaseException] = {}
         with ThreadPoolExecutor(max_workers=3) as executor:
             futures = {
                 executor.submit(_prepare_sfx_job, item): item[0] for item in sfx_jobs.items()
@@ -1479,7 +1513,12 @@ def apply_audio_project(
                 )
         return conflicts
 
-    for (placement, _local), uid, sfx_key in zip(resolved_sfx, sfx_uids, sfx_keys, strict=True):
+    for (placement, _local), uid, sfx_key in zip(
+        resolved_sfx,
+        sfx_uids,
+        sfx_prepare_keys,
+        strict=True,
+    ):
         prepared, probe, leading_trimmed, peak_offset = sfx_prepared[sfx_key]
         vault_asset_id = _vault_asset_id_for(placement)
         effective_gain = float(placement.gain_db)
@@ -1750,6 +1789,11 @@ def apply_audio_project(
             "replay_spec": {
                 "output_dir": str(output.resolve()),
                 "music": [item.model_dump(mode="json") for item in parsed_music],
+                "music_tracks": (
+                    [item.model_dump(mode="json") for item in parsed_music]
+                    if music_tracks is not None
+                    else None
+                ),
                 "sfx": [item.model_dump(mode="json") for item in parsed_sfx],
                 "max_sfx": len(parsed_sfx),
                 "crossfade_sec": crossfade_sec,

@@ -35,14 +35,23 @@ SCALE_48K = SAMPLE_RATE // VERIFY_SAMPLE_RATE
 SEAM_WINDOW_HALF_SEC = 1.5
 SEAM_WINDOW_SEC = 3.0
 FULL_VERIFY_CHUNK_SEC = 25.0
-DEAD_RMS_MARGIN_DB = 4.5
+DEAD_RMS_MARGIN_DB = 6.0
 DEAD_HF_MARGIN_DB = 9.0
+DEAD_SILENCE_MIN_SEC = 0.70
 SEAM_RISKY_TOLERANCE_SEC = 0.35
 WINDOW_MERGE_TOLERANCE_SEC = 0.25
 _WORD_RE = re.compile(r"[a-z0-9]+")
 _STUTTER_STOPWORDS = frozenset(
     {"que", "muito", "bem", "mais", "ja", "devagar", "pouco", "nao", "sem", "nem", "nunca"}
 )
+
+
+def adaptive_dead_silence_threshold_db(noise_floor_db: float) -> float:
+    """Match the Golden adaptive silence floor (clamped to -55..-35 dB)."""
+    floor = float(noise_floor_db)
+    if not np.isfinite(floor):
+        floor = -55.0
+    return round(max(-55.0, min(-35.0, floor + DEAD_RMS_MARGIN_DB)), 3)
 
 
 def _fold(text: str) -> str:
@@ -181,6 +190,7 @@ def detect_dead_silences(
     max_allowed_silence_ms: int,
 ) -> list[dict[str, object]]:
     """Scan 100% of edited audio for continuous dead silences in both bands."""
+    _ = hf_floor_db
     audio = np.asarray(edited_audio_16k, dtype=np.float32)
     if audio.ndim != 1 or audio.size < BIN_SAMPLES_16K:
         return []
@@ -189,10 +199,8 @@ def detect_dead_silences(
     if size == 0:
         return []
     rms = rms[:size]
-    hf_rms = hf_rms[:size]
-    silent = (rms <= float(noise_floor_db) + DEAD_RMS_MARGIN_DB) & (
-        hf_rms <= float(hf_floor_db) + DEAD_HF_MARGIN_DB
-    )
+    threshold_db = adaptive_dead_silence_threshold_db(noise_floor_db)
+    silent = rms <= threshold_db
     min_bins = max(1, int(round(max_allowed_silence_ms / 10.0)))
     dead: list[dict[str, object]] = []
     start: int | None = None
@@ -805,6 +813,19 @@ def _active_clip_ids_between(
     return [nearest[1]] if nearest is not None else []
 
 
+def _edit_sec_to_source_sec(plan: CutPlan, edit_sec: float) -> float:
+    target = max(0.0, float(edit_sec))
+    for segment in plan.segments:
+        timeline_in = float(segment.audio_timeline_in_sample) / SAMPLE_RATE
+        timeline_out = float(segment.audio_timeline_out_sample) / SAMPLE_RATE
+        if timeline_out <= timeline_in:
+            continue
+        if timeline_in - 1e-6 <= target <= timeline_out + 1e-6:
+            local = max(0.0, min(target - timeline_in, timeline_out - timeline_in))
+            return float(segment.audio_source_in_sample) / SAMPLE_RATE + local
+    return target
+
+
 def _heard_repetitions(
     heard: Sequence[dict[str, object]],
     plan: CutPlan,
@@ -856,23 +877,40 @@ def _heard_repetitions(
         token = flat_tokens[index]
         if not token or token != flat_tokens[index - 1]:
             continue
-        if token in _STUTTER_STOPWORDS:
-            continue
         edit_sec = float(heard[index].get("start_sec", 0.0) or 0.0)
         previous_sec = float(
             heard[index - 1].get("start_sec", edit_sec) or edit_sec
         )
+        previous_end = float(
+            heard[index - 1].get("end_sec", previous_sec) or previous_sec
+        )
         end_sec = float(heard[index].get("end_sec", edit_sec) or edit_sec)
         phrase = f"{heard[index - 1]['word']} {heard[index]['word']}"
-        items.append(
-            _base_item(
-                "consecutive_word",
-                phrase,
-                edit_sec,
-                previous_sec,
-                max(end_sec, edit_sec),
-            )
+        item = _base_item(
+            "consecutive_word",
+            phrase,
+            edit_sec,
+            previous_sec,
+            max(end_sec, edit_sec),
         )
+        first_end = max(previous_end, previous_sec + 0.02)
+        source_start_sec = round(
+            _edit_sec_to_source_sec(plan, previous_sec), 6
+        )
+        source_end_sec = round(
+            _edit_sec_to_source_sec(plan, first_end), 6
+        )
+        if source_end_sec <= source_start_sec:
+            source_end_sec = round(source_start_sec + 0.02, 6)
+        item["discard_range_suggestion"] = [
+            source_start_sec,
+            source_end_sec,
+        ]
+        item["repeated_token"] = token
+        item["gap_sec"] = round(
+            max(0.0, edit_sec - previous_end), 3
+        )
+        items.append(item)
     for ngram_size in (2, 3):
         for position in range(0, len(flat_tokens) - 2 * ngram_size + 1):
             left = flat_tokens[position : position + ngram_size]
@@ -984,7 +1022,10 @@ def run_read_only_verify(
     texts: list[str] = []
     try:
         rendered, seams = render_edited_audio_16k(plan, audio)
-        max_allowed_ms = max(plan.spacing.sentence_gap_ms + 350, 750)
+        max_allowed_ms = max(
+            int(round(DEAD_SILENCE_MIN_SEC * 1000.0)),
+            int(plan.spacing.sentence_gap_ms),
+        )
         noise_floor_db = (
             graph.noise_floor_db
             if np.isfinite(graph.noise_floor_db)

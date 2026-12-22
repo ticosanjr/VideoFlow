@@ -175,6 +175,8 @@ class DecupEngineMetrics(BaseModel):
     residual_silences_above_gate: int = 0
     silence_gate_threshold_ms: int = 600
     silence_gate_passed: bool = True
+    effective_silence_gate_ms: int = 600
+    recipe_strict_silence_ms: int = 600
     max_residual_silence_ms: int = 0
     max_silence_ms: int = 0
     thresholds_used: dict[str, Any] = Field(default_factory=dict)
@@ -214,6 +216,10 @@ class DecupComparisonReport(BaseModel):
     html_path: str = ""
     pipeline_ok: bool = True
     all_gates_passed: bool = True
+    ok: bool = False
+    ok_with_golden_alert: bool = False
+    effective_silence_gate_ms: int = 600
+    recipe_strict_silence_ms: int = 600
     golden_passed: dict[str, bool] = Field(default_factory=dict)
     golden_failure_reasons: dict[str, list[str]] = Field(
         default_factory=dict
@@ -843,6 +849,10 @@ def _build_metrics(
         "reference_mode": reference_mode,
         "max_words_lost": max_lost,
         "max_silence_ms": residual_silence_limit_ms,
+        "effective_silence_gate_ms": residual_silence_limit_ms,
+        "recipe_strict_silence_ms": max(
+            0, int(golden.max_residual_silence_ms)
+        ),
         "silence_threshold_db": float(golden.silence_threshold_db),
     }
     passed = bool(
@@ -877,6 +887,10 @@ def _build_metrics(
         residual_silences_above_gate=residual_above_gate,
         silence_gate_threshold_ms=residual_silence_limit_ms,
         silence_gate_passed=silence_gate_passed,
+        effective_silence_gate_ms=residual_silence_limit_ms,
+        recipe_strict_silence_ms=max(
+            0, int(golden.max_residual_silence_ms)
+        ),
         max_residual_silence_ms=max_residual_ms,
         max_silence_ms=max_residual_ms,
         thresholds_used=thresholds_used,
@@ -2006,11 +2020,19 @@ def build_decup_comparison(
                 residual_silences_above_gate=0,
                 silence_gate_threshold_ms=missing_gate_threshold,
                 silence_gate_passed=False,
+                effective_silence_gate_ms=missing_gate_threshold,
+                recipe_strict_silence_ms=max(
+                    0, int(golden_model.max_residual_silence_ms)
+                ),
                 thresholds_used={
                     "profile": profile,
                     "reference_mode": reference_mode,
                     "max_words_lost": missing_max_lost,
                     "max_silence_ms": missing_gate_threshold,
+                    "effective_silence_gate_ms": missing_gate_threshold,
+                    "recipe_strict_silence_ms": max(
+                        0, int(golden_model.max_residual_silence_ms)
+                    ),
                     "silence_threshold_db": float(
                         golden_model.silence_threshold_db
                     ),
@@ -2077,6 +2099,13 @@ def build_decup_comparison(
         pipeline_ok,
         golden_passed,
     )
+    effective_silence_gate_ms = _effective_max_residual_silence_ms(
+        golden_model,
+        reference_mode,
+    )
+    recipe_strict_silence_ms = max(
+        0, int(golden_model.max_residual_silence_ms)
+    )
     golden_reference_path = ""
     if output_root is not None:
         persisted = write_json_atomic(
@@ -2101,6 +2130,10 @@ def build_decup_comparison(
         execution_notes=execution_notes,
         pipeline_ok=pipeline_ok,
         all_gates_passed=all_gates_passed,
+        ok=bool(pipeline_ok and all_gates_passed),
+        ok_with_golden_alert=bool(pipeline_ok and not all_gates_passed),
+        effective_silence_gate_ms=effective_silence_gate_ms,
+        recipe_strict_silence_ms=recipe_strict_silence_ms,
         golden_passed=golden_passed,
         golden_failure_reasons=golden_failure_reasons,
         silence_threshold_db=float(golden_model.silence_threshold_db),
@@ -2647,9 +2680,14 @@ def render_decup_comparison_html(
         else "—"
     )
     thresholds_payload = {
-        engine: dict(metrics[engine].thresholds_used)
-        for engine in ("vf_cut", "vf_decup")
-        if engine in metrics and metrics[engine].thresholds_used
+        "effective_silence_gate_ms": resolved_report.effective_silence_gate_ms,
+        "recipe_strict_silence_ms": resolved_report.recipe_strict_silence_ms,
+        "reference_mode": resolved_report.reference_mode,
+        "engines": {
+            engine: dict(metrics[engine].thresholds_used)
+            for engine in ("vf_cut", "vf_decup")
+            if engine in metrics and metrics[engine].thresholds_used
+        },
     }
     thresholds_html = (
         '<section class="thresholds-used">'

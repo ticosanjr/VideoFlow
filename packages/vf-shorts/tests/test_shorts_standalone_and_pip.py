@@ -1084,6 +1084,7 @@ def test_screen_speaker_split_limits_zoom_and_validates_without_v2_warning(
         transcript_path=transcript,
         layout="screen_speaker_split",
         track_face=False,
+        speaker_x_hint=0.85,
         short_name="short_speaker_clean",
     )
     payload = json.loads(
@@ -1093,11 +1094,40 @@ def test_screen_speaker_split_limits_zoom_and_validates_without_v2_warning(
         track for track in payload["tracks"]
         if track["kind"] == "video" and track["name"] == "V1"
     )
+    crop = v1["clips"][0]["crop"]
+    assert crop is not None
+    crop_width = 1920 - int(crop["left"]) - int(crop["right"])
+    crop_height = 1080 - int(crop["top"]) - int(crop["bottom"])
+    assert (crop_width, crop_height) == (1215, 1080)
+    assert int(crop["left"]) == 705
+    assert int(crop["right"]) == 0
+    assert int(crop["top"]) == 0
+    assert int(crop["bottom"]) == 0
     rect = v1["clips"][0]["transform_keyframes"][0]
-    assert int(rect["width"]) <= 2376
-    assert int(rect["width"]) > 1080
+    assert (
+        rect["x"],
+        rect["y"],
+        rect["width"],
+        rect["height"],
+    ) == (0, 0, 1080, 960)
+    v2 = next(
+        track
+        for track in payload["tracks"]
+        if track["kind"] == "video" and track["name"] == "V2"
+    )
+    assert v2.get("clips")
+    bottom_rect = v2["clips"][0]["transform_keyframes"][0]
+    assert (
+        bottom_rect["x"],
+        bottom_rect["y"],
+        bottom_rect["width"],
+        bottom_rect["height"],
+    ) == (0, 960, 1080, 960)
     raw = Path(result.kdenlive_path).read_text(encoding="utf-8")
     assert "4320" not in raw
+    assert "avfilter.crop" in raw
+    assert "=0 0 1080 960" in raw
+    assert "-648 -207 2376 1336" not in raw
     report = validate_final_project(
         Path(result.kdenlive_path),
         Path(result.job_state_path),
@@ -1152,6 +1182,7 @@ def test_broll_with_face_pip_frames_v1_and_validates_short(
         if track["kind"] == "video" and track["name"] == "V1"
     )
     assert v1["clips"]
+    assert v1["hide"] is True
     rect = v1["clips"][0]["transform_keyframes"][0]
     assert (
         rect["x"],
@@ -1159,6 +1190,8 @@ def test_broll_with_face_pip_frames_v1_and_validates_short(
         rect["width"],
         rect["height"],
     ) == (0, 0, 1080, 1920)
+    raw = Path(result.kdenlive_path).read_text(encoding="utf-8")
+    assert '<property name="kdenlive:hide">1</property>' in raw
     report = validate_final_project(
         Path(result.kdenlive_path),
         Path(result.job_state_path),
@@ -1170,3 +1203,117 @@ def test_broll_with_face_pip_frames_v1_and_validates_short(
         is False
     )
     assert "unplanned_v2_overlay_at_zero" not in report["warnings"]
+
+
+@pytest.mark.parametrize(
+    "short_name",
+    ["short_derived_9x16", "short_01"],
+)
+def test_scene_map_state_file_propagates_to_derived_and_short_01(
+    tmp_path: Path,
+    short_name: str,
+) -> None:
+    from vf_core.scene_map import SceneMap, SceneSegment
+    from vf_core.workspace import ensure_project_layout
+
+    project_dir = tmp_path / f"long_project_{short_name}"
+    layout = ensure_project_layout(project_dir)
+    video = _make_video(
+        tmp_path / f"long_{short_name}.mp4",
+        size="640x360",
+        seconds=3.0,
+        color="gray",
+    )
+    base = base_timeline_from_video(video)
+    base_path = layout.state_dir / "base_timeline.json"
+    write_json_atomic(base_path, base)
+    transcript = _vertical_transcript(
+        video,
+        width=640,
+        height=360,
+        duration=3.0,
+    )
+    scene_path = layout.state_dir / "scene_map.json"
+    write_json_atomic(
+        scene_path,
+        SceneMap(
+            source_video=str(video.resolve()),
+            segments=[
+                SceneSegment(
+                    start_sec=0.0,
+                    end_sec=3.0,
+                    has_face=False,
+                    is_screen_recording=False,
+                )
+            ],
+            dominant_speaker_x=0.64,
+        ),
+    )
+    job_path = layout.state_dir / "job_state.json"
+    write_json_atomic(
+        job_path,
+        JobState(
+            job_id=f"long-job-{short_name}",
+            project_dir=str(project_dir.resolve()),
+            source_video=str(video.resolve()),
+            base_timeline_path=str(base_path.resolve()),
+            edited_transcript_path=str(transcript.resolve()),
+            scene_map_path="",
+            completed_stages=["cut"],
+            manifests={},
+            layout_version=2,
+        ),
+    )
+    result = create_short_project(
+        output_dir=tmp_path / f"out_{short_name}",
+        start_sec=0.0,
+        end_sec=2.8,
+        job_state_path=job_path,
+        layout="full_face",
+        short_name=short_name,
+    )
+    assert result.tracking_method == "scene_map_hint"
+    assert result.tracking_mode == "scene_map_hint"
+    assert result.speaker_cx_median == pytest.approx(0.64)
+    assert "face_tracking_fallback_centered" not in result.warnings
+    entry = result.segment_tracking[0]
+    assert entry["tracking_mode"] == "scene_map_hint"
+    assert entry["tracking_reason"] == (
+        "inherited_scene_map_dominant_speaker_x"
+    )
+    assert entry["frames_decoded"] > 0
+    assert entry["mean_luma"] > 0.0
+    assert Path(result.kdenlive_path).is_file()
+
+
+def test_three_shorts_with_exclude_windows_are_disjoint_on_180s(
+    tmp_path: Path,
+) -> None:
+    job_path, transcript = _long_hook_job(tmp_path, seconds=180.0)
+    _ = transcript
+    exclude_windows: list[tuple[float, float]] = []
+    windows: list[tuple[float, float]] = []
+    for index in range(3):
+        result = create_short_project(
+            output_dir=tmp_path / f"out_{index}",
+            job_state_path=job_path,
+            layout="full_face",
+            track_face=False,
+            short_name=f"short_distinct_{index + 1}",
+            exclude_windows=list(exclude_windows),
+        )
+        window = (float(result.start_sec), float(result.end_sec))
+        windows.append(window)
+        exclude_windows.append(window)
+    for index, window in enumerate(windows):
+        assert 20.0 <= window[1] - window[0] <= 55.0
+        for other in windows[index + 1 :]:
+            overlap = max(
+                0.0,
+                min(window[1], other[1]) - max(window[0], other[0]),
+            )
+            shorter = min(
+                window[1] - window[0],
+                other[1] - other[0],
+            )
+            assert overlap / shorter < 0.20, (window, other)

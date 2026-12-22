@@ -445,8 +445,18 @@ def test_split_screen_short_project_and_melt(tmp_path: Path) -> None:
     assert v2_path.suffix == ".mkv"
     assert v2_path.parent == (short_dir / "_dados" / "assets" / "broll")
     assert (v2_asset.width, v2_asset.height) == (720, 640)
+    v1_clip = tracks["V1"].clips[0]
+    assert v1_clip.crop is not None
+    v1_crop_width = WIDTH - int(v1_clip.crop.left) - int(v1_clip.crop.right)
+    v1_crop_height = HEIGHT - int(v1_clip.crop.top) - int(v1_clip.crop.bottom)
+    assert (v1_crop_width, v1_crop_height) == (810, 720)
+    assert (v1_clip.transform_keyframes[0].x, v1_clip.transform_keyframes[0].y) == (0, 0)
+    assert (v1_clip.transform_keyframes[0].width, v1_clip.transform_keyframes[0].height) == (
+        720,
+        640,
+    )
     assert crop_services.count("avfilter.crop") == 1
-    assert any(rect.split("=", 1)[-1].startswith("-209 0 1138 640") for rect in rects)
+    assert any(rect.split("=", 1)[-1].startswith("0 0 720 640") for rect in rects)
 
     if find_melt() is None:
         return
@@ -1051,11 +1061,14 @@ def test_screen_speaker_split_project_and_melt(tmp_path: Path) -> None:
     assert "V2" in tracks
     top_rect = tracks["V1"].clips[0].transform_keyframes[0]
     bottom_rect = tracks["V2"].clips[0].transform_keyframes[0]
-    # V1 close-up is pure qtblend (no avfilter.crop) and
-    # overscans the upper half so MLT shows no letterbox bars.
-    assert tracks["V1"].clips[0].crop is None
-    assert top_rect.y <= 0
-    assert top_rect.y + top_rect.height >= 960
+    # V1 uses an exact 1080:960 presenter crop mapped 1:1 onto the
+    # static upper-half rect.
+    v1_crop = tracks["V1"].clips[0].crop
+    assert v1_crop is not None
+    v1_crop_width = WIDTH - int(v1_crop.left) - int(v1_crop.right)
+    v1_crop_height = HEIGHT - int(v1_crop.top) - int(v1_crop.bottom)
+    assert v1_crop_width * 960 == v1_crop_height * 1080
+    assert (top_rect.x, top_rect.y, top_rect.width, top_rect.height) == (0, 0, 1080, 960)
     # V2 is a pre-cut 1080x960 MKV (no avfilter.crop) placed at y=960.
     assert tracks["V2"].clips[0].crop is None
     assert (bottom_rect.x, bottom_rect.y) == (0, 960)
@@ -1073,7 +1086,7 @@ def test_screen_speaker_split_project_and_melt(tmp_path: Path) -> None:
         _xml_property(item, "mlt_service") for item in root.findall(".//playlist/entry/filter")
     }
     assert "qtblend" in services
-    assert "avfilter.crop" not in services
+    assert "avfilter.crop" in services
 
     if find_melt() is None:
         return
@@ -1187,11 +1200,18 @@ def test_screen_speaker_split_melt_pixels_no_facecam_leak(
     tracks = {track["name"]: track for track in payload["tracks"] if track["kind"] == "video"}
     v1_clip = tracks["V1"]["clips"][0]
     v2_clip = tracks["V2"]["clips"][0]
-    assert v1_clip.get("crop") is None
+    v1_crop = v1_clip.get("crop")
+    assert v1_crop is not None
+    assert 1920 - int(v1_crop["left"]) - int(v1_crop["right"]) == 1215
+    assert 1080 - int(v1_crop["top"]) - int(v1_crop["bottom"]) == 1080
     assert v2_clip.get("crop") is None
     top_rect = v1_clip["transform_keyframes"][0]
-    assert top_rect["y"] <= 0
-    assert top_rect["y"] + top_rect["height"] >= 960
+    assert (
+        top_rect["x"],
+        top_rect["y"],
+        top_rect["width"],
+        top_rect["height"],
+    ) == (0, 0, 1080, 960)
     bottom_rect = v2_clip["transform_keyframes"][0]
     assert (
         bottom_rect["x"],
@@ -1447,10 +1467,19 @@ def test_screen_speaker_split_per_segment_crops(
     v1 = next(track for track in payload["tracks"] if track["name"] == "V1")
     v2 = next(track for track in payload["tracks"] if track["name"] == "V2")
     assert len(v1["clips"]) == 2
-    assert all(clip.get("crop") is None for clip in v1["clips"])
+    assert all(clip.get("crop") is not None for clip in v1["clips"])
+    crop_specs = [clip["crop"] for clip in v1["clips"]]
+    assert all(
+        WIDTH - int(crop["left"]) - int(crop["right"]) == 810
+        and HEIGHT - int(crop["top"]) - int(crop["bottom"]) == 720
+        for crop in crop_specs
+    )
+    assert all(crop == crop_specs[0] for crop in crop_specs)
     rects = [clip["transform_keyframes"][0] for clip in v1["clips"]]
-    assert rects[0]["x"] != rects[1]["x"]
-    assert all(rect["width"] >= WIDTH for rect in rects)
+    assert all(
+        (rect["x"], rect["y"], rect["width"], rect["height"]) == (0, 0, 1080, 960)
+        for rect in rects
+    )
     assert len(v2["clips"]) == 2
     assert all(clip.get("crop") is None for clip in v2["clips"])
     assert v2["clips"][0]["asset_id"] != v2["clips"][1]["asset_id"]
@@ -2245,10 +2274,20 @@ def test_screen_speaker_split_only_mirrors_screen_segments(
     # Only the screen segment (first half) is mirrored in V2.
     assert len(v2_clips) == 1
     assert v2_clips[0]["timeline_in_frame"] == 0
-    # Screen segment uses pure qtblend close-up on V1 (no crop)...
-    assert v1_clips[0].get("crop") is None
+    # Screen segment uses the exact 1080:960 presenter crop on V1...
+    screen_crop = v1_clips[0].get("crop")
+    assert screen_crop is not None
+    assert (
+        WIDTH - int(screen_crop["left"]) - int(screen_crop["right"]),
+        HEIGHT - int(screen_crop["top"]) - int(screen_crop["bottom"]),
+    ) == (810, 720)
     closeup_rect = v1_clips[0]["transform_keyframes"][0]
-    assert closeup_rect["width"] > 1080
+    assert (
+        closeup_rect["x"],
+        closeup_rect["y"],
+        closeup_rect["width"],
+        closeup_rect["height"],
+    ) == (0, 0, 1080, 960)
     assert v2_clips[0].get("crop") is None
     # ...while the full-presenter segment covers the whole frame.
     assert v1_clips[1].get("crop") is None
@@ -2314,11 +2353,20 @@ def test_screen_speaker_split_fallback_pip_first_frame(
     assert len(tracks["V2"]["clips"]) == 2
     v1_clip = tracks["V1"]["clips"][0]
     v2_clip = tracks["V2"]["clips"][0]
-    assert v1_clip.get("crop") is None
+    v1_crop = v1_clip.get("crop")
+    assert v1_crop is not None
+    assert (
+        1920 - int(v1_crop["left"]) - int(v1_crop["right"]),
+        1080 - int(v1_crop["top"]) - int(v1_crop["bottom"]),
+    ) == (1215, 1080)
     assert v2_clip.get("crop") is None
     top_rect = v1_clip["transform_keyframes"][0]
-    assert top_rect["x"] < 0
-    assert top_rect["width"] > 1080
+    assert (
+        top_rect["x"],
+        top_rect["y"],
+        top_rect["width"],
+        top_rect["height"],
+    ) == (0, 0, 1080, 960)
     bottom_rect = v2_clip["transform_keyframes"][0]
     assert (
         bottom_rect["x"],

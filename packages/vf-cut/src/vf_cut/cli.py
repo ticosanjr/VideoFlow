@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import sys
 import time
 from collections.abc import Mapping
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -308,6 +310,49 @@ def _resolve_review_patch_path(raw: str | None) -> str:
         return ""
     candidate = Path(text).expanduser()
     return str(candidate.resolve()) if candidate.is_file() else ""
+
+
+def _archive_applied_review_patch(
+    work_dir: str | Path,
+    raw_arg: str,
+    parsed_patch: Mapping[str, object],
+) -> tuple[str, str]:
+    """Persist an immutable applied copy without touching the original patch."""
+    text = str(raw_arg or "").strip()
+    if text.startswith("@"):
+        text = text[1:].strip()
+    candidate = Path(text).expanduser() if text else None
+    if candidate is not None and candidate.is_file():
+        data = candidate.read_bytes()
+    else:
+        data = json.dumps(
+            dict(parsed_patch),
+            ensure_ascii=False,
+            sort_keys=True,
+            indent=2,
+        ).encode("utf-8")
+    digest = hashlib.sha256(data).hexdigest()
+    archive_dir = Path(work_dir) / "review_patches"
+    archive_dir.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
+    target = (
+        archive_dir
+        / f"review_patch_{stamp}_{digest[:8]}.applied.json"
+    )
+    suffix = 2
+    while target.exists():
+        target = (
+            archive_dir
+            / f"review_patch_{stamp}_{digest[:8]}_{suffix}.applied.json"
+        )
+        suffix += 1
+    temporary = archive_dir / f".{target.name}.{uuid4().hex}.tmp"
+    try:
+        temporary.write_bytes(data)
+        os.replace(temporary, target)
+    finally:
+        temporary.unlink(missing_ok=True)
+    return str(target.resolve()), digest
 
 
 def _analyze_cut_with_cache(
@@ -1002,6 +1047,11 @@ def _review_summary(
         "review_patch_path": str(
             plan_payload.get("review_patch_path")
             or saved_plan.get("review_patch_path")
+            or ""
+        ),
+        "review_patch_sha256": str(
+            plan_payload.get("review_patch_sha256")
+            or saved_plan.get("review_patch_sha256")
             or ""
         ),
         "revision_origin": str(
@@ -1720,12 +1770,34 @@ def main(argv: list[str] | None = None) -> int:
             if review_patch is not None and payload.get("ok") is not True:
                 _restore_plan_snapshot(plan_path, snapshot)
             payload = _plan_cli_payload(payload)
-            review_patch_path = _resolve_review_patch_path(
-                args.review_patch if getattr(args, "review_patch", None) else ""
+            raw_review_patch_arg = (
+                args.review_patch
+                if getattr(args, "review_patch", None)
+                else ""
             )
+            review_patch_path = ""
+            review_patch_sha256 = ""
+            if (
+                review_patch is not None
+                and not args.dry_run
+                and payload.get("ok") is True
+            ):
+                review_patch_path, review_patch_sha256 = (
+                    _archive_applied_review_patch(
+                        args.work_dir,
+                        raw_review_patch_arg,
+                        review_patch,
+                    )
+                )
+            else:
+                review_patch_path = _resolve_review_patch_path(
+                    raw_review_patch_arg
+                )
             if review_patch_path:
                 payload["review_patch_path"] = review_patch_path
                 payload["revision_origin"] = "review_patch"
+            if review_patch_sha256:
+                payload["review_patch_sha256"] = review_patch_sha256
             if (
                 review_patch is not None
                 and args.dry_run
@@ -1746,6 +1818,10 @@ def main(argv: list[str] | None = None) -> int:
                     if review_patch_path:
                         metadata_updates["review_patch_path"] = review_patch_path
                         metadata_updates["revision_origin"] = "review_patch"
+                        if review_patch_sha256:
+                            metadata_updates["review_patch_sha256"] = (
+                                review_patch_sha256
+                            )
                     if metadata_updates:
                         payload = _merge_plan_metadata(
                             Path(args.work_dir),
@@ -1768,6 +1844,7 @@ def main(argv: list[str] | None = None) -> int:
                             "blocking_reasons",
                             "applied_discard_ranges",
                             "review_patch_path",
+                            "review_patch_sha256",
                             "revision_origin",
                         ):
                             if key in saved_plan:

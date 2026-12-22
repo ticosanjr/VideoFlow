@@ -1,0 +1,3284 @@
+"""Deterministic audit of VideoFlow Studio execution artifacts.
+
+The auditor walks a showcase output or project directory, parses every
+relevant JSON/Markdown/Kdenlive artifact without crashing on corrupt files,
+performs the mandatory cross-checks and renders a structured JSON payload
+plus a detailed Markdown report (``RESULTADOS_AUDITORIA.md``).
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import re
+import xml.etree.ElementTree as ET
+from collections.abc import Iterable, Mapping, Sequence
+from pathlib import Path
+from typing import Any
+
+from .workspace import write_text_atomic
+
+MCP_NAMES: tuple[str, ...] = (
+    "vf-cut",
+    "vf-decup",
+    "vf-broll",
+    "vf-mograph",
+    "vf-captions",
+    "vf-audio",
+    "vf-shorts",
+    "vf-vault",
+    "vf-planner",
+    "vf-orchestrator",
+)
+
+_SKIP_DIRS = frozenset(
+    {
+        ".git",
+        ".venv",
+        "__pycache__",
+        ".pytest_cache",
+        ".ruff_cache",
+        ".mypy_cache",
+        "releases",
+        "Legado",
+        "_vf_cache",
+    }
+)
+_MOJIBAKE_RE = re.compile(r"\ufffd|Ã£|Ã§|Ã³")
+_REPORT_NAME = "RESULTADOS_AUDITORIA.md"
+_BOTTLENECK_SEC = 30.0
+_DRIFT_LIMIT_SEC = 1.0
+_GOLDEN_STRICT_SILENCE_MS = 600
+
+_MCP_BY_PREFIX = {
+    "vf-cut": "vf-cut",
+    "vf_cut": "vf-cut",
+    "vf-decup": "vf-decup",
+    "vf_decup": "vf-decup",
+    "vf-broll": "vf-broll",
+    "vf_broll": "vf-broll",
+    "vf-mograph": "vf-mograph",
+    "vf_mograph": "vf-mograph",
+    "vf-captions": "vf-captions",
+    "vf_captions": "vf-captions",
+    "vf-audio": "vf-audio",
+    "vf_audio": "vf-audio",
+    "vf-shorts": "vf-shorts",
+    "vf_shorts": "vf-shorts",
+    "vf-vault": "vf-vault",
+    "vf_vault": "vf-vault",
+    "vf-planner": "vf-planner",
+    "vf_planner": "vf-planner",
+    "vf-orchestrator": "vf-orchestrator",
+    "vf_orchestrator": "vf-orchestrator",
+}
+
+
+def _fmt_value(value: Any) -> str:
+    if isinstance(value, bool):
+        return "True" if value else "False"
+    if isinstance(value, (dict, list, tuple)):
+        return json.dumps(value, ensure_ascii=False, sort_keys=True)
+    if value is None:
+        return "None"
+    return str(value)
+
+
+def _join_path(prefix: str, key: str) -> str:
+    return f"{prefix}.{key}" if prefix else key
+
+
+def _infer_mcp(relative_path: str, default: str = "vf-orchestrator") -> str:
+    lower = relative_path.replace("\\", "/").lower()
+    parts = lower.split("/")
+    if "vf_decup" in lower or "vf-decup" in lower:
+        return "vf-decup"
+    if "vf_cut" in lower or "vf-cut" in lower:
+        return "vf-cut"
+    if "shorts" in parts or "short_" in lower:
+        return "vf-shorts"
+    if "vf_broll" in lower or "broll" in lower:
+        return "vf-broll"
+    if "captions" in lower or "legendas" in lower:
+        return "vf-captions"
+    if "audio" in lower:
+        return "vf-audio"
+    if "motion" in lower or "mograph" in lower:
+        return "vf-mograph"
+    if "planner" in lower or "edit_plan" in lower:
+        return "vf-planner"
+    if "vault" in lower:
+        return "vf-vault"
+    file_name = parts[-1] if parts else lower
+    if file_name in {"cut_plan.json", "verify_report.json", "review_checklist.md"}:
+        return "vf-cut"
+    if file_name == "scene_map.json":
+        return "vf-orchestrator"
+    return default
+
+
+def _infer_mcp_from_text(
+    text: str,
+    default: str = "vf-orchestrator",
+) -> str:
+    lower = str(text or "").casefold()
+    for prefix, mcp in _MCP_BY_PREFIX.items():
+        if lower.startswith(prefix) or f"{prefix}:" in lower:
+            return mcp
+    if any(token in lower for token in ("short_", "shorts", "face_track", "tracking")):
+        return "vf-shorts"
+    if any(token in lower for token in ("broll", "b_roll", "b-roll")):
+        return "vf-broll"
+    if any(token in lower for token in ("mograph", "motion", "camera_fx", "webm")):
+        return "vf-mograph"
+    if any(token in lower for token in ("audio", "lufs", "music", "sfx", "ducking")):
+        return "vf-audio"
+    if any(token in lower for token in ("caption", "subtitle", "ass_sidecar")):
+        return "vf-captions"
+    if any(token in lower for token in ("planner", "edit_plan")):
+        return "vf-planner"
+    if "vault" in lower:
+        return "vf-vault"
+    if any(token in lower for token in ("decup", "cut_plan", "verify")):
+        return "vf-decup" if "decup" in lower else "vf-cut"
+    return default
+
+
+def _mcp_for_engine(engine: str) -> str:
+    key = str(engine or "").strip().lower().replace("_", "-")
+    return _MCP_BY_PREFIX.get(key, "vf-orchestrator")
+
+
+def _iter_artifact_files(target: Path) -> list[tuple[Path, str]]:
+    selected: list[tuple[Path, str]] = []
+    for path in sorted(target.rglob("*")):
+        if not path.is_file() or path.is_symlink():
+            continue
+        relative = path.relative_to(target)
+        if any(part in _SKIP_DIRS for part in relative.parts):
+            continue
+        if path.name == _REPORT_NAME:
+            continue
+        suffix = path.suffix.lower()
+        if suffix in {".json", ".md", ".kdenlive"}:
+            selected.append((path, relative.as_posix()))
+    return selected
+
+
+def _read_json(path: Path) -> tuple[dict[str, Any] | list[Any] | None, str]:
+    try:
+        text = path.read_text(encoding="utf-8-sig")
+    except (OSError, UnicodeError) as exc:
+        return None, str(exc)
+    try:
+        payload = json.loads(text)
+    except (json.JSONDecodeError, ValueError) as exc:
+        return None, str(exc)
+    if not isinstance(payload, (dict, list)):
+        return None, "JSON root must be an object or array"
+    return payload, ""
+
+
+def _path_exists(raw: str, *, target: Path, artifact_path: Path) -> bool:
+    candidate = Path(raw).expanduser()
+    if candidate.is_absolute():
+        return candidate.is_file()
+    bases = [
+        target,
+        artifact_path.parent,
+        Path.cwd(),
+    ]
+    for base in bases:
+        if (base / candidate).is_file():
+            return True
+    return False
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _numeric(value: Any) -> float | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    return None
+
+
+def _transcript_duration(doc: Mapping[str, Any]) -> float | None:
+    direct = _numeric(doc.get("edited_duration_sec"))
+    if direct is not None:
+        return direct
+    direct = _numeric(doc.get("duration_sec"))
+    if direct is not None:
+        return direct
+    ends: list[float] = []
+    sentences = doc.get("sentences")
+    if isinstance(sentences, list):
+        for sentence in sentences:
+            if not isinstance(sentence, Mapping):
+                continue
+            for key in ("edited_end_sec", "source_end_sec"):
+                value = _numeric(sentence.get(key))
+                if value is not None:
+                    ends.append(value)
+                    break
+            words = sentence.get("words")
+            if isinstance(words, list):
+                for word in words:
+                    if not isinstance(word, Mapping):
+                        continue
+                    for key in ("edited_end_sec", "source_end_sec"):
+                        value = _numeric(word.get(key))
+                        if value is not None:
+                            ends.append(value)
+                            break
+    return max(ends) if ends else None
+
+
+def _project_root_for(cut_plan_path: Path, target: Path) -> Path:
+    current = cut_plan_path.parent
+    while True:
+        if (current / "_dados").is_dir():
+            return current
+        if current == target or current.parent == current:
+            break
+        current = current.parent
+    return target
+
+
+class _AuditBuilder:
+    def __init__(self, target: Path) -> None:
+        self.target = target
+        self.artifacts_scanned: list[str] = []
+        self.blocking_errors: list[dict[str, Any]] = []
+        self.problems_and_warnings: list[dict[str, Any]] = []
+        self.inconsistencies: list[dict[str, Any]] = []
+        self.improvements: list[dict[str, Any]] = []
+        self._blocking_seen: set[tuple[str, str, str, str]] = set()
+        self._warning_seen: set[tuple[str, str, str, str, str]] = set()
+        self._inconsistency_seen: set[tuple[str, str, tuple[str, ...]]] = set()
+        self._improvement_seen: set[tuple[str, str, str, str]] = set()
+
+    def add_blocking(
+        self,
+        *,
+        mcp: str,
+        code: str,
+        detail: str,
+        reference: str,
+    ) -> None:
+        key = (mcp, code, detail, reference)
+        if key in self._blocking_seen:
+            return
+        self._blocking_seen.add(key)
+        self.blocking_errors.append(
+            {
+                "mcp": mcp,
+                "code": code,
+                "detail": detail,
+                "reference": reference,
+            }
+        )
+
+    def add_warning(
+        self,
+        *,
+        mcp: str,
+        code: str,
+        detail: str,
+        reference: str,
+        severity: str = "warn",
+    ) -> None:
+        sev = "info" if str(severity) == "info" else "warn"
+        key = (mcp, sev, code, detail, reference)
+        if key in self._warning_seen:
+            return
+        self._warning_seen.add(key)
+        self.problems_and_warnings.append(
+            {
+                "mcp": mcp,
+                "severity": sev,
+                "code": code,
+                "detail": detail,
+                "reference": reference,
+            }
+        )
+
+    def add_inconsistency(
+        self,
+        *,
+        category: str,
+        detail: str,
+        references: Iterable[str],
+    ) -> None:
+        refs = tuple(str(item) for item in references if str(item))
+        if not refs:
+            refs = (category,)
+        key = (category, detail, refs)
+        if key in self._inconsistency_seen:
+            return
+        self._inconsistency_seen.add(key)
+        self.inconsistencies.append(
+            {
+                "category": category,
+                "detail": detail,
+                "references": list(refs),
+            }
+        )
+
+    def add_improvement(
+        self,
+        *,
+        priority: str,
+        mcp: str,
+        recommendation: str,
+        evidence: str,
+    ) -> None:
+        pr = str(priority).upper()
+        if pr not in {"P0", "P1", "P2"}:
+            pr = "P2"
+        key = (pr, mcp, recommendation, evidence)
+        if key in self._improvement_seen:
+            return
+        self._improvement_seen.add(key)
+        self.improvements.append(
+            {
+                "priority": pr,
+                "mcp": mcp,
+                "recommendation": recommendation,
+                "evidence": evidence,
+            }
+        )
+
+
+def _scan_mojibake(
+    builder: _AuditBuilder,
+    target: Path,
+    path: Path,
+    relative: str,
+) -> None:
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return
+    matches: list[tuple[int, str]] = []
+    for line_number, line in enumerate(text.splitlines(), start=1):
+        found = _MOJIBAKE_RE.search(line)
+        if found is None:
+            continue
+        matches.append((line_number, found.group(0)))
+    if not matches:
+        return
+    tokens = sorted({token for _line, token in matches})
+    line_refs = [
+        f"{relative}:line={line_number}:token={token}"
+        for line_number, token in matches[:20]
+    ]
+    builder.add_inconsistency(
+        category="mojibake_utf8",
+        detail=(
+            f"Mojibake UTF-8 detectado em {relative}: "
+            + ", ".join(f"linha {line}: '{token}'" for line, token in matches[:10])
+        ),
+        references=line_refs,
+    )
+    builder.add_improvement(
+        priority="P1",
+        mcp=_infer_mcp(relative, default="vf-orchestrator"),
+        recommendation=(
+            "Garantir escrita UTF-8 estrita em checklists/relatórios e "
+            "limpar os textos com mojibake."
+        ),
+        evidence=f"{relative}:tokens={','.join(tokens)}",
+    )
+    _ = target
+
+
+def _walk_tracking(
+    builder: _AuditBuilder,
+    obj: Any,
+    *,
+    relative: str,
+    path: str,
+    file_short_context: bool,
+) -> None:
+    if isinstance(obj, dict):
+        lower_path = path.lower()
+        short_context = (
+            file_short_context
+            or "short" in relative.lower()
+            or "shorts_tracking_summary" in lower_path
+            or "segment_tracking" in lower_path
+        )
+        tracking_context = short_context or "tracking" in lower_path
+        if "frames_decoded" in obj and tracking_context:
+            value = obj.get("frames_decoded")
+            numeric = _numeric(value)
+            if numeric is not None and numeric == 0:
+                field_path = _join_path(path, "frames_decoded")
+                builder.add_inconsistency(
+                    category="shorts_frames_decoded_zero",
+                    detail=(
+                        f"frames_decoded=0 detectado em "
+                        f"{relative}:{field_path}"
+                    ),
+                    references=[f"{relative}:{field_path}={_fmt_value(value)}"],
+                )
+                builder.add_improvement(
+                    priority="P0",
+                    mcp="vf-shorts",
+                    recommendation=(
+                        "Corrigir o fallback de decodificação do face_tracker "
+                        "(OpenCV -> FFmpeg) para garantir frames_decoded > 0."
+                    ),
+                    evidence=f"{relative}:{field_path}=0",
+                )
+        if "tracking_mode" in obj and tracking_context:
+            mode = str(obj.get("tracking_mode") or "").strip()
+            if mode == "center":
+                field_path = _join_path(path, "tracking_mode")
+                builder.add_inconsistency(
+                    category="shorts_tracking_mode_center",
+                    detail=(
+                        f"tracking_mode=center detectado em "
+                        f"{relative}:{field_path}"
+                    ),
+                    references=[f"{relative}:{field_path}=center"],
+                )
+                builder.add_improvement(
+                    priority="P0",
+                    mcp="vf-shorts",
+                    recommendation=(
+                        "Herdar SceneMap.dominant_speaker_x e priorizar "
+                        "saliency/scene_map_hint antes do fallback central."
+                    ),
+                    evidence=f"{relative}:{field_path}=center",
+                )
+        for key, value in obj.items():
+            _walk_tracking(
+                builder,
+                value,
+                relative=relative,
+                path=_join_path(path, str(key)),
+                file_short_context=file_short_context,
+            )
+    elif isinstance(obj, list):
+        for index, item in enumerate(obj):
+            _walk_tracking(
+                builder,
+                item,
+                relative=relative,
+                path=f"{path}[{index}]",
+                file_short_context=file_short_context,
+            )
+
+
+def _has_key_fragment(value: Any, fragment: str) -> bool:
+    if isinstance(value, Mapping):
+        for key, item in value.items():
+            if fragment in str(key).casefold():
+                return True
+            if _has_key_fragment(item, fragment):
+                return True
+    elif isinstance(value, list):
+        return any(_has_key_fragment(item, fragment) for item in value)
+    return False
+
+
+def _collect_manual_decision_entries(
+    docs: Sequence[tuple[str, Any]],
+) -> list[tuple[str, str, Mapping[str, Any]]]:
+    entries: list[tuple[str, str, Mapping[str, Any]]] = []
+    for relative, payload in docs:
+        if not isinstance(payload, Mapping):
+            continue
+        containers: list[tuple[str, Any]] = [
+            ("", payload),
+        ]
+        nested = payload.get("decup_needs_review")
+        if isinstance(nested, Mapping):
+            containers.append(("decup_needs_review.", nested))
+        for prefix, container in containers:
+            manual = container.get("manual_decisions")
+            if isinstance(manual, Mapping):
+                for engine, decision in manual.items():
+                    if isinstance(decision, Mapping):
+                        entries.append(
+                            (
+                                relative,
+                                f"{prefix}manual_decisions.{engine}",
+                                decision,
+                            )
+                        )
+            if (
+                "review_patch_path" in container
+                and isinstance(container.get("review_patch_path"), str)
+            ):
+                entries.append((relative, prefix.rstrip("."), container))
+    return entries
+
+
+def _check_review_patch_paths(
+    builder: _AuditBuilder,
+    target: Path,
+    docs: Sequence[tuple[str, Any]],
+) -> None:
+    checked_paths: set[str] = set()
+    for relative, prefix, decision in _collect_manual_decision_entries(docs):
+        raw = decision.get("review_patch_path")
+        if not isinstance(raw, str) or not raw.strip():
+            continue
+        raw_path = raw.strip()
+        key_path = _join_path(prefix, "review_patch_path")
+        reference = f"{relative}:{key_path}={raw_path}"
+        exists = _path_exists(
+            raw_path,
+            target=target,
+            artifact_path=target / relative,
+        )
+        if not exists:
+            if reference in checked_paths:
+                continue
+            checked_paths.add(reference)
+            builder.add_inconsistency(
+                category="review_patch_path_missing",
+                detail=(
+                    f"review_patch_path inexistente: {raw_path} "
+                    f"(referenciado em {relative}:{key_path})"
+                ),
+                references=[reference],
+            )
+            builder.add_improvement(
+                priority="P1",
+                mcp=_infer_mcp(relative, default="vf-orchestrator"),
+                recommendation=(
+                    "Garantir que review_patch_path aponte para um arquivo "
+                    "imutável existente em review_patches/ e reaplicar o patch."
+                ),
+                evidence=reference,
+            )
+            continue
+        raw_sha = decision.get("review_patch_sha256")
+        if isinstance(raw_sha, str) and raw_sha.strip():
+            patch_path = Path(raw_path).expanduser()
+            if not patch_path.is_absolute():
+                for base in (target, (target / relative).parent, Path.cwd()):
+                    candidate = base / patch_path
+                    if candidate.is_file():
+                        patch_path = candidate
+                        break
+            try:
+                actual = _sha256_file(patch_path)
+            except OSError:
+                actual = ""
+            if actual and actual != raw_sha.strip():
+                builder.add_inconsistency(
+                    category="review_patch_sha256_mismatch",
+                    detail=(
+                        f"review_patch_sha256 divergente para {raw_path}: "
+                        f"metadata={raw_sha.strip()} atual={actual}"
+                    ),
+                    references=[
+                        f"{relative}:{_join_path(prefix, 'review_patch_sha256')}="
+                        f"{raw_sha.strip()}",
+                        f"{relative}:{key_path}={raw_path}",
+                    ],
+                )
+
+
+def _check_validation_consistency(
+    builder: _AuditBuilder,
+    run_summaries: Sequence[tuple[str, Any]],
+    final_validations: Sequence[tuple[str, Any]],
+    showcase_reports: Sequence[tuple[str, Any]],
+) -> None:
+    final_oks: list[tuple[str, bool]] = []
+    for relative, payload in final_validations:
+        if not isinstance(payload, Mapping):
+            continue
+        ok_value = payload.get("ok")
+        if isinstance(ok_value, bool):
+            final_oks.append((relative, ok_value))
+    showcase_oks: list[tuple[str, str, bool]] = []
+    for relative, payload in showcase_reports:
+        if not isinstance(payload, Mapping):
+            continue
+        for container_key in ("validation", "long_validation"):
+            container = payload.get(container_key)
+            if not isinstance(container, Mapping):
+                continue
+            for engine, item in container.items():
+                if isinstance(item, Mapping):
+                    ok_value = item.get("ok")
+                    if isinstance(ok_value, bool):
+                        showcase_oks.append(
+                            (
+                                relative,
+                                f"{container_key}.{engine}.ok",
+                                ok_value,
+                            )
+                        )
+                elif isinstance(item, bool):
+                    showcase_oks.append(
+                        (relative, f"{container_key}.{engine}", item)
+                    )
+    for relative, payload in run_summaries:
+        if not isinstance(payload, Mapping):
+            continue
+        validation_ok = payload.get("validation_ok")
+        if not isinstance(validation_ok, bool):
+            continue
+        mismatch_refs = [f"{relative}:validation_ok={_fmt_value(validation_ok)}"]
+        mismatch_labels: list[str] = []
+        for final_rel, final_ok in final_oks:
+            if final_ok != validation_ok:
+                mismatch_labels.append(
+                    f"final_validation_report.ok={_fmt_value(final_ok)}"
+                )
+                mismatch_refs.append(
+                    f"{final_rel}:ok={_fmt_value(final_ok)}"
+                )
+        for showcase_rel, field, showcase_ok in showcase_oks:
+            if showcase_ok != validation_ok:
+                mismatch_labels.append(
+                    f"{field}={_fmt_value(showcase_ok)}"
+                )
+                mismatch_refs.append(
+                    f"{showcase_rel}:{field}={_fmt_value(showcase_ok)}"
+                )
+        if mismatch_labels:
+            validation_errors = payload.get("validation_errors")
+            errors_text = ""
+            if isinstance(validation_errors, list) and validation_errors:
+                errors_text = (
+                    f" (validation_errors={validation_errors})"
+                )
+            builder.add_inconsistency(
+                category="validation_status_mismatch",
+                detail=(
+                    f"run_summary.validation_ok={_fmt_value(validation_ok)} "
+                    "diverge de "
+                    + ", ".join(mismatch_labels)
+                    + errors_text
+                ),
+                references=mismatch_refs,
+            )
+            builder.add_improvement(
+                priority="P1",
+                mcp="vf-orchestrator",
+                recommendation=(
+                    "Atualizar run_summary.json após a validação final "
+                    "(refresh_run_summary) para refletir validation_ok real."
+                ),
+                evidence=mismatch_refs[0],
+            )
+        validation_errors = payload.get("validation_errors")
+        if (
+            validation_ok is True
+            and isinstance(validation_errors, list)
+            and validation_errors
+        ):
+            builder.add_inconsistency(
+                category="validation_errors_with_ok_true",
+                detail=(
+                    f"run_summary.validation_ok=True com "
+                    f"validation_errors={validation_errors}"
+                ),
+                references=[
+                    f"{relative}:validation_ok=True",
+                    f"{relative}:validation_errors={validation_errors}",
+                ],
+            )
+        if (
+            validation_ok is False
+            and not final_oks
+            and not showcase_oks
+        ):
+            errors = payload.get("validation_errors")
+            builder.add_blocking(
+                mcp="vf-orchestrator",
+                code="validation_failed",
+                detail=(
+                    "run_summary.validation_ok=False sem relatório de "
+                    f"validação positivo disponível: validation_errors={errors}"
+                ),
+                reference=f"{relative}:validation_ok=False",
+            )
+
+
+def _check_duration_drift(
+    builder: _AuditBuilder,
+    target: Path,
+    cut_plans: Sequence[tuple[str, Any]],
+    edited_transcripts: Sequence[tuple[str, Any]],
+) -> None:
+    for cut_rel, cut_doc in cut_plans:
+        if not isinstance(cut_doc, Mapping):
+            continue
+        cut_duration = _transcript_duration(cut_doc)
+        if cut_duration is None:
+            continue
+        cut_path = target / cut_rel
+        project_root = _project_root_for(cut_path, target)
+        for transcript_rel, transcript_doc in edited_transcripts:
+            if not isinstance(transcript_doc, Mapping):
+                continue
+            transcript_path = target / transcript_rel
+            try:
+                transcript_path.relative_to(project_root)
+            except ValueError:
+                continue
+            transcript_duration = _transcript_duration(transcript_doc)
+            if transcript_duration is None:
+                continue
+            drift = abs(cut_duration - transcript_duration)
+            if drift <= _DRIFT_LIMIT_SEC:
+                continue
+            refs = [
+                f"{cut_rel}:edited_duration_sec={_fmt_value(cut_duration)}",
+                (
+                    f"{transcript_rel}:edited_duration_sec="
+                    f"{_fmt_value(transcript_duration)}"
+                ),
+            ]
+            builder.add_inconsistency(
+                category="duration_drift_cut_plan_vs_edited_transcript",
+                detail=(
+                    "Drift de duração > 1.0s entre cut_plan e "
+                    f"edited_transcript: {cut_duration}s vs "
+                    f"{transcript_duration}s (diferença={drift:.3f}s)"
+                ),
+                references=refs,
+            )
+            builder.add_improvement(
+                priority="P1",
+                mcp=_infer_mcp(cut_rel, default="vf-orchestrator"),
+                recommendation=(
+                    "Recompilar edited_transcript a partir do cut_plan "
+                    "efetivo e eliminar o drift de duração."
+                ),
+                evidence=refs[0],
+            )
+
+
+def _check_golden_metrics(
+    builder: _AuditBuilder,
+    relative: str,
+    payload: Mapping[str, Any],
+    *,
+    container_key: str,
+    metrics_by_engine: Mapping[str, Any],
+) -> None:
+    for engine, raw_metrics in metrics_by_engine.items():
+        if not isinstance(raw_metrics, Mapping):
+            continue
+        engine_name = str(engine)
+        mcp = _mcp_for_engine(engine_name)
+        base_path = f"{container_key}.{engine_name}"
+        lost_value: Any = None
+        lost_key = ""
+        for candidate in (
+            "lost_words",
+            "words_lost_count",
+            "words_lost",
+            "lost_words_count",
+        ):
+            if candidate in raw_metrics:
+                lost_value = raw_metrics.get(candidate)
+                lost_key = candidate
+                break
+        lost_numeric = _numeric(lost_value)
+        if lost_numeric is not None and lost_numeric > 0:
+            ref = (
+                f"{relative}:{base_path}.{lost_key}="
+                f"{_fmt_value(lost_value)}"
+            )
+            builder.add_warning(
+                mcp=mcp,
+                code="golden_lost_words",
+                detail=(
+                    f"Golden alert em {engine_name}: "
+                    f"{lost_key}={_fmt_value(lost_value)}"
+                ),
+                reference=ref,
+            )
+            builder.add_improvement(
+                priority="P1",
+                mcp=mcp,
+                recommendation=(
+                    f"Reduzir perda de palavras no Golden ({engine_name})."
+                ),
+                evidence=ref,
+            )
+        residual_value = raw_metrics.get("residual_silences_gt_600ms")
+        residual_numeric = _numeric(residual_value)
+        if residual_numeric is not None and residual_numeric > 0:
+            ref = (
+                f"{relative}:{base_path}.residual_silences_gt_600ms="
+                f"{_fmt_value(residual_value)}"
+            )
+            builder.add_warning(
+                mcp=mcp,
+                code="golden_residual_silences",
+                detail=(
+                    f"Golden alert em {engine_name}: "
+                    f"residual_silences_gt_600ms={_fmt_value(residual_value)}"
+                ),
+                reference=ref,
+            )
+            builder.add_improvement(
+                priority="P1",
+                mcp=mcp,
+                recommendation=(
+                    f"Eliminar silêncios residuais >600ms no {engine_name}."
+                ),
+                evidence=ref,
+            )
+        max_residual = raw_metrics.get("max_residual_silence_ms")
+        max_residual_numeric = _numeric(max_residual)
+        gate_value = raw_metrics.get(
+            "effective_silence_gate_ms",
+            payload.get("effective_silence_gate_ms", _GOLDEN_STRICT_SILENCE_MS),
+        )
+        gate_numeric = _numeric(gate_value) or _GOLDEN_STRICT_SILENCE_MS
+        threshold = max(float(_GOLDEN_STRICT_SILENCE_MS), gate_numeric)
+        if (
+            max_residual_numeric is not None
+            and max_residual_numeric > threshold
+        ):
+            ref = (
+                f"{relative}:{base_path}.max_residual_silence_ms="
+                f"{_fmt_value(max_residual)}"
+            )
+            builder.add_warning(
+                mcp=mcp,
+                code="golden_max_residual_silence",
+                detail=(
+                    f"Golden alert em {engine_name}: "
+                    f"max_residual_silence_ms={_fmt_value(max_residual)} "
+                    f"(limite={threshold:.0f}ms)"
+                ),
+                reference=ref,
+            )
+            builder.add_improvement(
+                priority="P1",
+                mcp=mcp,
+                recommendation=(
+                    f"Reduzir max_residual_silence_ms do {engine_name} "
+                    "para dentro do gate."
+                ),
+                evidence=ref,
+            )
+        if raw_metrics.get("ok_with_golden_alert") is True:
+            ref = f"{relative}:{base_path}.ok_with_golden_alert=True"
+            builder.add_warning(
+                mcp=mcp,
+                code="golden_alert",
+                detail=f"Golden alert ativo em {engine_name}",
+                reference=ref,
+            )
+        passed = raw_metrics.get("passed")
+        if passed is False:
+            reasons = raw_metrics.get("failure_reasons")
+            ref = f"{relative}:{base_path}.passed=False"
+            builder.add_warning(
+                mcp=mcp,
+                code="golden_engine_failed",
+                detail=(
+                    f"Golden falhou em {engine_name}: "
+                    f"failure_reasons={_fmt_value(reasons)}"
+                ),
+                reference=ref,
+            )
+            builder.add_improvement(
+                priority="P1",
+                mcp=mcp,
+                recommendation=(
+                    f"Corrigir falhas Golden do {engine_name}: "
+                    f"{_fmt_value(reasons)}"
+                ),
+                evidence=ref,
+            )
+
+
+def _check_golden_reports(
+    builder: _AuditBuilder,
+    showcase_reports: Sequence[tuple[str, Any]],
+    decup_comparisons: Sequence[tuple[str, Any]],
+) -> None:
+    for relative, payload in showcase_reports:
+        if not isinstance(payload, Mapping):
+            continue
+        if payload.get("ok_with_golden_alert") is True:
+            ref = f"{relative}:ok_with_golden_alert=True"
+            builder.add_warning(
+                mcp="vf-orchestrator",
+                code="golden_alert",
+                detail="showcase_report.ok_with_golden_alert=True",
+                reference=ref,
+            )
+            builder.add_improvement(
+                priority="P1",
+                mcp="vf-orchestrator",
+                recommendation=(
+                    "Resolver os alerts Golden registrados no showcase "
+                    "antes de considerar os gates 100% aprovados."
+                ),
+                evidence=ref,
+            )
+        composite = payload.get("composite_status")
+        if isinstance(composite, str) and (
+            "GOLDEN" in composite.upper() or "ALERTA" in composite.upper()
+        ):
+            ref = f"{relative}:composite_status={composite}"
+            builder.add_warning(
+                mcp="vf-orchestrator",
+                code="golden_alert",
+                detail=f"composite_status={composite}",
+                reference=ref,
+            )
+            builder.add_improvement(
+                priority="P1",
+                mcp="vf-orchestrator",
+                recommendation=(
+                    "Eliminar o alerta Golden para que all_gates_passed "
+                    "e ok_with_golden_alert reflitam aprovação plena."
+                ),
+                evidence=ref,
+            )
+        golden_passed = payload.get("golden_passed")
+        if isinstance(golden_passed, Mapping):
+            failure_reasons = payload.get("golden_failure_reasons")
+            for engine, passed in golden_passed.items():
+                if passed is not False:
+                    continue
+                reasons = (
+                    failure_reasons.get(engine)
+                    if isinstance(failure_reasons, Mapping)
+                    else None
+                )
+                ref = f"{relative}:golden_passed.{engine}=False"
+                builder.add_warning(
+                    mcp=_mcp_for_engine(str(engine)),
+                    code="golden_engine_failed",
+                    detail=(
+                        f"Golden falhou em {engine}: "
+                        f"failure_reasons={_fmt_value(reasons)}"
+                    ),
+                    reference=ref,
+                )
+                builder.add_improvement(
+                    priority="P1",
+                    mcp=_mcp_for_engine(str(engine)),
+                    recommendation=(
+                        f"Corrigir falhas Golden do {engine}: "
+                        f"{_fmt_value(reasons)}"
+                    ),
+                    evidence=ref,
+                )
+        golden_metrics = payload.get("golden_metrics")
+        if isinstance(golden_metrics, Mapping):
+            _check_golden_metrics(
+                builder,
+                relative,
+                payload,
+                container_key="golden_metrics",
+                metrics_by_engine=golden_metrics,
+            )
+    for relative, payload in decup_comparisons:
+        if not isinstance(payload, Mapping):
+            continue
+        if payload.get("ok_with_golden_alert") is True:
+            ref = f"{relative}:ok_with_golden_alert=True"
+            builder.add_warning(
+                mcp="vf-decup",
+                code="golden_alert",
+                detail="decup_comparison.ok_with_golden_alert=True",
+                reference=ref,
+            )
+        engines = payload.get("engines")
+        if isinstance(engines, Mapping):
+            _check_golden_metrics(
+                builder,
+                relative,
+                payload,
+                container_key="engines",
+                metrics_by_engine=engines,
+            )
+
+
+def _effect_mcp_for_key(key: str, default: str) -> str:
+    lower = key.casefold()
+    if "camera_fx" in lower or "mograph" in lower or "webm" in lower or "matte" in lower:
+        return "vf-mograph"
+    if "broll" in lower or "b_roll" in lower or "narrator_pip" in lower:
+        return "vf-broll"
+    if "captions" in lower or "ass" in lower or "subtitle" in lower:
+        return "vf-captions"
+    if "audio" in lower or "lufs" in lower or "sfx" in lower or "music" in lower:
+        return "vf-audio"
+    if "short" in lower:
+        return "vf-shorts"
+    return default
+
+
+def _check_effect_coverage(
+    builder: _AuditBuilder,
+    relative: str,
+    payload: Mapping[str, Any],
+) -> None:
+    missing_effects = payload.get("missing_effects")
+    if isinstance(missing_effects, list) and missing_effects:
+        missing = [str(item) for item in missing_effects if str(item).strip()]
+        builder.add_blocking(
+            mcp="vf-orchestrator",
+            code="missing_effects",
+            detail="Efeitos obrigatórios ausentes: " + ", ".join(missing),
+            reference=f"{relative}:missing_effects={missing}",
+        )
+        for item in missing:
+            builder.add_warning(
+                mcp=_infer_mcp_from_text(item, default="vf-orchestrator"),
+                code="effect_missing",
+                detail=f"Efeito ausente: {item}",
+                reference=f"{relative}:missing_effects={item}",
+            )
+        builder.add_improvement(
+            priority="P0",
+            mcp="vf-orchestrator",
+            recommendation=(
+                "Restaurar a cobertura completa dos efeitos reportados em "
+                f"missing_effects: {', '.join(missing)}."
+            ),
+            evidence=f"{relative}:missing_effects={missing}",
+        )
+    effects = payload.get("effects")
+    if isinstance(effects, Mapping):
+        category_prefixes = {
+            "camera_fx": "vf-mograph",
+            "mograph": "vf-mograph",
+            "broll": "vf-broll",
+            "captions": "vf-captions",
+            "audio": "vf-audio",
+        }
+        for engine, raw_detail in effects.items():
+            if not isinstance(raw_detail, Mapping):
+                continue
+            engine_name = str(engine)
+            checks = raw_detail.get("checks")
+            if not isinstance(checks, Mapping):
+                continue
+            for key, value in checks.items():
+                if value is True or value == "not_applicable" or value is None:
+                    continue
+                key_text = str(key)
+                builder.add_warning(
+                    mcp=_effect_mcp_for_key(
+                        key_text,
+                        _mcp_for_engine(engine_name),
+                    ),
+                    code="effect_coverage_gap",
+                    detail=(
+                        f"Cobertura de efeito não confirmada em "
+                        f"{engine_name}: {key_text}={_fmt_value(value)}"
+                    ),
+                    reference=(
+                        f"{relative}:effects.{engine_name}.checks."
+                        f"{key_text}={_fmt_value(value)}"
+                    ),
+                )
+            for category, mcp in category_prefixes.items():
+                if category == "broll":
+                    present = any(
+                        "broll" in str(key).casefold()
+                        or "b_roll" in str(key).casefold()
+                        for key in checks
+                    )
+                else:
+                    present = any(
+                        str(key).casefold().startswith(category)
+                        for key in checks
+                    )
+                if present:
+                    continue
+                builder.add_warning(
+                    mcp=mcp,
+                    code="effect_coverage_missing",
+                    detail=(
+                        f"Categoria {category} ausente em effects."
+                        f"{engine_name}.checks"
+                    ),
+                    reference=f"{relative}:effects.{engine_name}.checks",
+                )
+                builder.add_improvement(
+                    priority="P1",
+                    mcp=mcp,
+                    recommendation=(
+                        f"Garantir cobertura de {category} no engine "
+                        f"{engine_name}."
+                    ),
+                    evidence=f"{relative}:effects.{engine_name}.checks",
+                )
+    if not _has_key_fragment(payload, "retention_pacing"):
+        ref = f"{relative}:retention_pacing=<missing>"
+        builder.add_warning(
+            mcp="vf-orchestrator",
+            code="retention_pacing_missing",
+            detail="retention_pacing não encontrado no showcase_report.json",
+            reference=ref,
+            severity="info",
+        )
+        builder.add_improvement(
+            priority="P2",
+            mcp="vf-orchestrator",
+            recommendation=(
+                "Adicionar retention_pacing ao relatório/recipe para medir "
+                "ritmo e retenção do corte."
+            ),
+            evidence=ref,
+        )
+    elif isinstance(payload.get("retention_pacing"), (list, dict)):
+        retention = payload.get("retention_pacing")
+        if not retention:
+            ref = f"{relative}:retention_pacing={_fmt_value(retention)}"
+            builder.add_warning(
+                mcp="vf-orchestrator",
+                code="retention_pacing_empty",
+                detail="retention_pacing presente porém vazio",
+                reference=ref,
+            )
+
+
+def _collect_timings_from_dict(
+    relative: str,
+    timings: Mapping[str, Any],
+    *,
+    container: str,
+    builder: _AuditBuilder,
+) -> None:
+    for stage, raw_value in timings.items():
+        elapsed = _numeric(raw_value)
+        if elapsed is None and isinstance(raw_value, Mapping):
+            elapsed = _numeric(
+                raw_value.get("elapsed_sec")
+                or raw_value.get("seconds")
+                or raw_value.get("duration_sec")
+            )
+        if elapsed is None or elapsed <= _BOTTLENECK_SEC:
+            continue
+        ref = f"{relative}:{container}.{stage}={_fmt_value(elapsed)}"
+        builder.add_warning(
+            mcp=_infer_mcp(relative, default="vf-orchestrator"),
+            code="slow_stage_bottleneck",
+            detail=(
+                f"Gargalo >30s: estágio {stage} levou {elapsed:.3f}s"
+            ),
+            reference=ref,
+        )
+        builder.add_improvement(
+            priority="P2",
+            mcp=_infer_mcp(relative, default="vf-orchestrator"),
+            recommendation=(
+                f"Otimizar o estágio {stage} ({elapsed:.1f}s > 30s) "
+                "ou avaliar cache/reuso."
+            ),
+            evidence=ref,
+        )
+
+
+def _check_timings(
+    builder: _AuditBuilder,
+    run_metrics: Sequence[tuple[str, Any]],
+    showcase_reports: Sequence[tuple[str, Any]],
+    run_summaries: Sequence[tuple[str, Any]],
+) -> None:
+    for relative, payload in run_metrics:
+        if not isinstance(payload, Mapping):
+            continue
+        entries: dict[str, tuple[float, str]] = {}
+        stages = payload.get("stages")
+        if isinstance(stages, Mapping):
+            for stage, raw_info in stages.items():
+                elapsed = _numeric(raw_info)
+                field = "elapsed_sec"
+                if elapsed is None and isinstance(raw_info, Mapping):
+                    elapsed = _numeric(
+                        raw_info.get("elapsed_sec")
+                        or raw_info.get("total_sec")
+                        or raw_info.get("seconds")
+                    )
+                    if "total_sec" in raw_info and elapsed is not None:
+                        field = "total_sec"
+                    elif "seconds" in raw_info and elapsed is not None:
+                        field = "seconds"
+                if elapsed is None:
+                    continue
+                ref = (
+                    f"{relative}:stages.{stage}.{field}="
+                    f"{_fmt_value(elapsed)}"
+                )
+                entries[str(stage)] = (elapsed, ref)
+        runs = payload.get("runs")
+        if isinstance(runs, list):
+            for index, run in enumerate(runs):
+                if not isinstance(run, Mapping):
+                    continue
+                elapsed = _numeric(run.get("elapsed_sec"))
+                if elapsed is None:
+                    continue
+                stage = str(run.get("stage") or f"run_{index}")
+                ref = (
+                    f"{relative}:runs[{index}].elapsed_sec="
+                    f"{_fmt_value(elapsed)}"
+                )
+                previous = entries.get(stage)
+                if previous is None or elapsed > previous[0]:
+                    entries[stage] = (elapsed, ref)
+        for _stage, (elapsed, ref) in sorted(entries.items()):
+            if elapsed <= _BOTTLENECK_SEC:
+                continue
+            stage_name = _stage
+            builder.add_warning(
+                mcp=_infer_mcp(relative, default="vf-orchestrator"),
+                code="slow_stage_bottleneck",
+                detail=(
+                    f"Gargalo >30s: estágio {stage_name} levou {elapsed:.3f}s"
+                ),
+                reference=ref,
+            )
+            builder.add_improvement(
+                priority="P2",
+                mcp=_infer_mcp(relative, default="vf-orchestrator"),
+                recommendation=(
+                    f"Otimizar o estágio {stage_name} ({elapsed:.1f}s > 30s) "
+                    "ou avaliar cache/reuso."
+                ),
+                evidence=ref,
+            )
+    for relative, payload in showcase_reports:
+        if not isinstance(payload, Mapping):
+            continue
+        for container in ("timings", "timings_sec"):
+            timings = payload.get(container)
+            if isinstance(timings, Mapping):
+                _collect_timings_from_dict(
+                    relative,
+                    timings,
+                    container=container,
+                    builder=builder,
+                )
+    for relative, payload in run_summaries:
+        if not isinstance(payload, Mapping):
+            continue
+        timings = payload.get("timings_sec")
+        if isinstance(timings, Mapping):
+            _collect_timings_from_dict(
+                relative,
+                timings,
+                container="timings_sec",
+                builder=builder,
+            )
+
+
+def _check_showcase_reports(
+    builder: _AuditBuilder,
+    showcase_reports: Sequence[tuple[str, Any]],
+) -> None:
+    for relative, payload in showcase_reports:
+        if not isinstance(payload, Mapping):
+            continue
+        error_details = payload.get("error_details")
+        if isinstance(error_details, list) and error_details:
+            for index, raw_error in enumerate(error_details):
+                if not isinstance(raw_error, Mapping):
+                    builder.add_blocking(
+                        mcp="vf-orchestrator",
+                        code="showcase_error",
+                        detail=str(raw_error),
+                        reference=(
+                            f"{relative}:error_details[{index}]={raw_error}"
+                        ),
+                    )
+                    continue
+                code = str(
+                    raw_error.get("error_code")
+                    or raw_error.get("code")
+                    or "showcase_error"
+                )
+                message = str(
+                    raw_error.get("message")
+                    or raw_error.get("detail")
+                    or raw_error.get("error")
+                    or ""
+                )
+                stage = str(raw_error.get("stage") or "")
+                mcp = _infer_mcp_from_text(
+                    f"{stage} {code} {message}",
+                    default="vf-orchestrator",
+                )
+                builder.add_blocking(
+                    mcp=mcp,
+                    code=code,
+                    detail=message or f"stage={stage} code={code}",
+                    reference=(
+                        f"{relative}:error_details[{index}].code={code}"
+                    ),
+                )
+        else:
+            errors = payload.get("errors")
+            if isinstance(errors, list):
+                for index, raw_error in enumerate(errors):
+                    text = str(raw_error)
+                    builder.add_blocking(
+                        mcp=_infer_mcp_from_text(text),
+                        code="showcase_error",
+                        detail=text,
+                        reference=f"{relative}:errors[{index}]={text}",
+                    )
+        warnings = payload.get("warnings")
+        if isinstance(warnings, list):
+            for index, raw_warning in enumerate(warnings):
+                text = str(raw_warning)
+                code = (
+                    text.split(":", 1)[-1].split()[0]
+                    if text.split(":", 1)[-1].split()
+                    else "showcase_warning"
+                )
+                builder.add_warning(
+                    mcp=_infer_mcp_from_text(text),
+                    code=code or "showcase_warning",
+                    detail=text,
+                    reference=f"{relative}:warnings[{index}]={text}",
+                )
+        stage_aborted = str(payload.get("stage_aborted") or "").strip()
+        if stage_aborted:
+            builder.add_blocking(
+                mcp=_infer_mcp_from_text(stage_aborted),
+                code="stage_aborted",
+                detail=f"Estágio abortado: {stage_aborted}",
+                reference=f"{relative}:stage_aborted={stage_aborted}",
+            )
+        if payload.get("ok") is False:
+            has_errors = bool(
+                (isinstance(error_details, list) and error_details)
+                or (
+                    isinstance(payload.get("errors"), list)
+                    and payload.get("errors")
+                )
+            )
+            if not has_errors:
+                builder.add_blocking(
+                    mcp="vf-orchestrator",
+                    code="showcase_failed",
+                    detail=(
+                        f"showcase_report.ok=False "
+                        f"composite_status={payload.get('composite_status')}"
+                    ),
+                    reference=f"{relative}:ok=False",
+                )
+        _check_effect_coverage(builder, relative, payload)
+        _check_golden_reports(builder, [(relative, payload)], [])
+
+
+def _check_final_validations(
+    builder: _AuditBuilder,
+    final_validations: Sequence[tuple[str, Any]],
+) -> None:
+    for relative, payload in final_validations:
+        if not isinstance(payload, Mapping):
+            continue
+        mcp = _infer_mcp(relative, default="vf-orchestrator")
+        errors = payload.get("errors")
+        if payload.get("ok") is False:
+            detail = "; ".join(str(item) for item in errors) if isinstance(errors, list) else (
+                "final_validation_report.ok=False"
+            )
+            builder.add_blocking(
+                mcp=mcp,
+                code="final_validation_failed",
+                detail=detail,
+                reference=f"{relative}:ok=False",
+            )
+        elif isinstance(errors, list) and errors:
+            builder.add_inconsistency(
+                category="validation_errors_with_ok_true",
+                detail=(
+                    f"{relative}:ok=True com errors={errors}"
+                ),
+                references=[
+                    f"{relative}:ok=True",
+                    f"{relative}:errors={errors}",
+                ],
+            )
+        missing_files = payload.get("missing_files")
+        if isinstance(missing_files, list) and missing_files:
+            builder.add_blocking(
+                mcp=mcp,
+                code="missing_referenced_files",
+                detail="Arquivos ausentes: " + ", ".join(
+                    str(item) for item in missing_files
+                ),
+                reference=f"{relative}:missing_files={missing_files}",
+            )
+        warnings = payload.get("warnings")
+        if isinstance(warnings, list):
+            for index, raw_warning in enumerate(warnings):
+                text = str(raw_warning)
+                builder.add_warning(
+                    mcp=_infer_mcp_from_text(text, default=mcp),
+                    code="final_validation_warning",
+                    detail=text,
+                    reference=f"{relative}:warnings[{index}]={text}",
+                )
+        editorial = payload.get("editorial_checks")
+        if isinstance(editorial, Mapping):
+            for key, value in editorial.items():
+                if value is False:
+                    builder.add_warning(
+                        mcp=_infer_mcp_from_text(str(key), default=mcp),
+                        code="editorial_check_failed",
+                        detail=f"Editorial check falhou: {key}=False",
+                        reference=(
+                            f"{relative}:editorial_checks.{key}=False"
+                        ),
+                    )
+        if payload.get("attributions_complete") is False:
+            builder.add_warning(
+                mcp="vf-broll",
+                code="attributions_incomplete",
+                detail="attributions_complete=False no relatório final",
+                reference=f"{relative}:attributions_complete=False",
+            )
+        audio = payload.get("audio")
+        if isinstance(audio, Mapping) and audio.get("target_reached") is False:
+            builder.add_warning(
+                mcp="vf-audio",
+                code="audio_loudness_target_missed",
+                detail=(
+                    "target_reached=False no áudio: "
+                    f"measured_lufs={audio.get('measured_lufs')} "
+                    f"effective_lufs={audio.get('effective_lufs')}"
+                ),
+                reference=f"{relative}:audio.target_reached=False",
+            )
+        mp4_count = _numeric(payload.get("mp4_count"))
+        if mp4_count is not None and mp4_count > 0:
+            builder.add_warning(
+                mcp="vf-orchestrator",
+                code="unexpected_mp4_files",
+                detail=f"mp4_count={_fmt_value(payload.get('mp4_count'))} (2b)",
+                reference=f"{relative}:mp4_count={_fmt_value(mp4_count)}",
+            )
+
+
+def _check_run_summaries(
+    builder: _AuditBuilder,
+    run_summaries: Sequence[tuple[str, Any]],
+) -> None:
+    for relative, payload in run_summaries:
+        if not isinstance(payload, Mapping):
+            continue
+        if payload.get("ok") is False:
+            failed_stage = str(payload.get("failed_stage") or "")
+            error_code = str(payload.get("error_code") or "")
+            builder.add_blocking(
+                mcp="vf-orchestrator",
+                code="run_summary_not_ok",
+                detail=(
+                    f"run_summary.ok=False failed_stage={failed_stage} "
+                    f"error_code={error_code}"
+                ),
+                reference=f"{relative}:ok=False",
+            )
+        warnings = payload.get("warnings")
+        if isinstance(warnings, list):
+            for index, raw_warning in enumerate(warnings):
+                text = str(raw_warning)
+                builder.add_warning(
+                    mcp=_infer_mcp_from_text(text, default="vf-orchestrator"),
+                    code="run_summary_warning",
+                    detail=text,
+                    reference=f"{relative}:warnings[{index}]={text}",
+                )
+
+
+def _check_decup_artifacts(
+    builder: _AuditBuilder,
+    verify_reports: Sequence[tuple[str, Any]],
+    cut_plans: Sequence[tuple[str, Any]],
+) -> None:
+    for relative, payload in verify_reports:
+        if not isinstance(payload, Mapping):
+            continue
+        mcp = _infer_mcp(relative, default="vf-cut")
+        dead = payload.get("dead_silences_count")
+        dead_list = payload.get("dead_silences")
+        dead_count = _numeric(dead)
+        if dead_count is None and isinstance(dead_list, list):
+            dead_count = float(len(dead_list))
+        if dead_count is not None and dead_count > 0:
+            builder.add_warning(
+                mcp=mcp,
+                code="dead_silences_remaining",
+                detail=f"dead_silences_count={_fmt_value(dead)}",
+                reference=(
+                    f"{relative}:dead_silences_count={_fmt_value(dead)}"
+                ),
+            )
+        heard = payload.get("heard_repetitions_count")
+        heard_list = payload.get("heard_repetitions")
+        heard_count = _numeric(heard)
+        if heard_count is None and isinstance(heard_list, list):
+            heard_count = float(len(heard_list))
+        if heard_count is not None and heard_count > 0:
+            builder.add_warning(
+                mcp=mcp,
+                code="heard_repetitions_remaining",
+                detail=f"heard_repetitions_count={_fmt_value(heard)}",
+                reference=(
+                    f"{relative}:heard_repetitions_count={_fmt_value(heard)}"
+                ),
+            )
+    for relative, payload in cut_plans:
+        if not isinstance(payload, Mapping):
+            continue
+        mcp = _infer_mcp(relative, default="vf-cut")
+        verify_summary = payload.get("verify_summary")
+        if isinstance(verify_summary, Mapping):
+            if verify_summary.get("export_blocked") is True:
+                builder.add_blocking(
+                    mcp=mcp,
+                    code="export_blocked",
+                    detail="verify_summary.export_blocked=True",
+                    reference=(
+                        f"{relative}:verify_summary.export_blocked=True"
+                    ),
+                )
+            if verify_summary.get("verify_passed") is False:
+                builder.add_blocking(
+                    mcp=mcp,
+                    code="verify_passed_false",
+                    detail="verify_summary.verify_passed=False",
+                    reference=(
+                        f"{relative}:verify_summary.verify_passed=False"
+                    ),
+                )
+            for key in ("dead_silences_count", "heard_repetitions_count"):
+                value = verify_summary.get(key)
+                numeric = _numeric(value)
+                if numeric is not None and numeric > 0:
+                    builder.add_warning(
+                        mcp=mcp,
+                        code=f"{key}_remaining",
+                        detail=(
+                            f"verify_summary.{key}={_fmt_value(value)}"
+                        ),
+                        reference=(
+                            f"{relative}:verify_summary.{key}="
+                            f"{_fmt_value(value)}"
+                        ),
+                    )
+        if payload.get("verify_passed") is False:
+            builder.add_blocking(
+                mcp=mcp,
+                code="verify_passed_false",
+                detail="cut_plan.verify_passed=False",
+                reference=f"{relative}:verify_passed=False",
+            )
+        for key in (
+            "review_flags",
+            "destructive_drop_warnings",
+            "long_silent_gaps",
+        ):
+            value = payload.get(key)
+            if isinstance(value, list) and value:
+                builder.add_warning(
+                    mcp=mcp,
+                    code=f"{key}_present",
+                    detail=f"{key} com {len(value)} item(ns)",
+                    reference=f"{relative}:{key}={value}",
+                    severity="info" if key == "review_flags" else "warn",
+                )
+
+
+def _check_motion_results(
+    builder: _AuditBuilder,
+    motion_results: Sequence[tuple[str, Any]],
+) -> None:
+    for relative, payload in motion_results:
+        if not isinstance(payload, Mapping):
+            continue
+        status = str(payload.get("status") or "").strip()
+        if status and status.casefold() not in {
+            "completed",
+            "complete",
+            "ok",
+            "success",
+        }:
+            mcp = "vf-mograph"
+            if status.casefold() in {"failed", "error", "blocked"}:
+                builder.add_blocking(
+                    mcp=mcp,
+                    code="motion_apply_failed",
+                    detail=f"motion_apply_result.status={status}",
+                    reference=f"{relative}:status={status}",
+                )
+            else:
+                builder.add_warning(
+                    mcp=mcp,
+                    code="motion_apply_status",
+                    detail=f"motion_apply_result.status={status}",
+                    reference=f"{relative}:status={status}",
+                )
+        warnings = payload.get("warnings")
+        if isinstance(warnings, list):
+            for index, raw_warning in enumerate(warnings):
+                text = str(raw_warning)
+                builder.add_warning(
+                    mcp="vf-mograph",
+                    code="motion_apply_warning",
+                    detail=text,
+                    reference=f"{relative}:warnings[{index}]={text}",
+                )
+        items_total = _numeric(payload.get("items_total"))
+        items_completed = _numeric(payload.get("items_completed"))
+        if (
+            items_total is not None
+            and items_completed is not None
+            and items_completed < items_total
+        ):
+            builder.add_warning(
+                mcp="vf-mograph",
+                code="motion_items_incomplete",
+                detail=(
+                    f"items_completed={_fmt_value(items_completed)}/"
+                    f"{_fmt_value(items_total)}"
+                ),
+                reference=(
+                    f"{relative}:items_completed="
+                    f"{_fmt_value(items_completed)}"
+                ),
+            )
+        items_status = payload.get("items_status")
+        if isinstance(items_status, list):
+            for index, item in enumerate(items_status):
+                if not isinstance(item, Mapping):
+                    continue
+                item_status = str(item.get("status") or "").strip()
+                if item_status.casefold() in {
+                    "",
+                    "ok",
+                    "completed",
+                    "success",
+                    "applied",
+                    "skipped",
+                }:
+                    continue
+                builder.add_warning(
+                    mcp="vf-mograph",
+                    code="motion_item_not_ok",
+                    detail=(
+                        f"Item {item.get('asset_id')} ({item.get('kind')}) "
+                        f"status={item_status}"
+                    ),
+                    reference=(
+                        f"{relative}:items_status[{index}].status="
+                        f"{item_status}"
+                    ),
+                )
+                if (
+                    item.get("kind") in {"mograph", "card", "site_3d"}
+                    and item.get("has_alpha") is False
+                ):
+                    builder.add_warning(
+                        mcp="vf-mograph",
+                        code="mograph_alpha_missing",
+                        detail=(
+                            f"Item {item.get('asset_id')} sem alpha "
+                            f"(has_alpha=False)"
+                        ),
+                        reference=(
+                            f"{relative}:items_status[{index}].has_alpha=False"
+                        ),
+                    )
+
+
+def _check_manifests(
+    builder: _AuditBuilder,
+    manifests: Sequence[tuple[str, Any]],
+) -> None:
+    for relative, payload in manifests:
+        if not isinstance(payload, Mapping):
+            continue
+        stage = str(payload.get("stage") or "")
+        mcp = _infer_mcp(relative, default="vf-orchestrator")
+        if "motion" in stage.casefold() or "mograph" in stage.casefold():
+            mcp = "vf-mograph"
+        elif stage == "broll":
+            mcp = "vf-broll"
+        elif stage == "audio":
+            mcp = "vf-audio"
+        elif stage == "captions":
+            mcp = "vf-captions"
+        elif stage == "shorts":
+            mcp = "vf-shorts"
+        elif stage in {"cut", "decup"}:
+            mcp = _infer_mcp(relative, default="vf-cut")
+        warnings = payload.get("warnings")
+        if isinstance(warnings, list):
+            for index, raw_warning in enumerate(warnings):
+                text = str(raw_warning)
+                builder.add_warning(
+                    mcp=mcp,
+                    code="manifest_warning",
+                    detail=text,
+                    reference=f"{relative}:warnings[{index}]={text}",
+                )
+        meta = payload.get("meta")
+        if isinstance(meta, Mapping):
+            if meta.get("has_alpha") is False:
+                builder.add_warning(
+                    mcp=mcp,
+                    code="mograph_alpha_missing",
+                    detail=f"{relative}:meta.has_alpha=False",
+                    reference=f"{relative}:meta.has_alpha=False",
+                )
+            for key in (
+                "warnings",
+                "error_code",
+                "blocking_reasons",
+            ):
+                value = meta.get(key)
+                if isinstance(value, list):
+                    for index, raw_item in enumerate(value):
+                        text = str(raw_item)
+                        if key == "warnings":
+                            builder.add_warning(
+                                mcp=mcp,
+                                code="manifest_warning",
+                                detail=text,
+                                reference=(
+                                    f"{relative}:meta.{key}[{index}]={text}"
+                                ),
+                            )
+                        elif text:
+                            builder.add_warning(
+                                mcp=mcp,
+                                code=str(raw_item),
+                                detail=text,
+                                reference=(
+                                    f"{relative}:meta.{key}[{index}]={text}"
+                                ),
+                            )
+                elif isinstance(value, str) and value.strip():
+                    builder.add_warning(
+                        mcp=mcp,
+                        code=key,
+                        detail=value,
+                        reference=f"{relative}:meta.{key}={value}",
+                    )
+
+
+def _check_decup_comparisons(
+    builder: _AuditBuilder,
+    decup_comparisons: Sequence[tuple[str, Any]],
+) -> None:
+    for relative, payload in decup_comparisons:
+        if not isinstance(payload, Mapping):
+            continue
+        if payload.get("ok") is False:
+            builder.add_blocking(
+                mcp="vf-orchestrator",
+                code="decup_comparison_failed",
+                detail=(
+                    f"decup_comparison.ok=False "
+                    f"winner={payload.get('winner')}"
+                ),
+                reference=f"{relative}:ok=False",
+            )
+        warnings = payload.get("warnings")
+        if isinstance(warnings, list):
+            for index, raw_warning in enumerate(warnings):
+                text = str(raw_warning)
+                builder.add_warning(
+                    mcp=_infer_mcp_from_text(text, default="vf-decup"),
+                    code="decup_comparison_warning",
+                    detail=text,
+                    reference=f"{relative}:warnings[{index}]={text}",
+                )
+
+
+_XML_TIME_RE = re.compile(
+    r"^(?P<h>\d+):(?P<m>\d{2}):(?P<s>\d{2})(?:[.,](?P<frac>\d{1,6}))?$"
+)
+_XML_SHORT_TIME_RE = re.compile(
+    r"^(?P<m>\d+):(?P<s>\d{2})(?:[.,](?P<frac>\d{1,6}))?$"
+)
+_XML_CHAPTER_STAMP_RE = re.compile(r"^\s*\d{1,2}:\d{2}(?::\d{2})?\s*")
+_XML_WORD_RE = re.compile(r"[A-Za-zÀ-ÿ0-9]+")
+_XML_CAMERA_FLASH_SEC = 2.0
+_XML_VISUAL_DROUGHT_SEC = 20.0
+_XML_LONG_VIDEO_SEC = 60.0
+_XML_FINDING_CODES = frozenset(
+    {
+        "track_name_mismatch",
+        "long_visual_drought",
+        "camera_fx_flash_gap",
+        "duplicate_bin_file_hash",
+        "short_duplicate_source_window",
+        "split_screen_missing_crop",
+        "truncated_chapter_guide",
+        "invalid_kdenlive_xml",
+    }
+)
+
+
+class _KdenliveFindings(list):
+    """List of XML findings with compatibility mapping accessors."""
+
+    def __init__(self, items: Iterable[dict[str, Any]] = (), *, path: str = "") -> None:
+        super().__init__(items)
+        self.path = path
+
+    def __getitem__(self, key: Any) -> Any:
+        if isinstance(key, str):
+            if key in {"findings", "inconsistencies"}:
+                return list(self)
+            if key == "ok":
+                return not any(
+                    str(item.get("code") or "") == "invalid_kdenlive_xml"
+                    for item in self
+                )
+            if key == "path":
+                return self.path
+            if key == "errors":
+                return [
+                    item for item in self if item.get("severity") == "error"
+                ]
+            if key == "count":
+                return len(self)
+            if key == "error_code":
+                for item in self:
+                    if str(item.get("code") or "") == "invalid_kdenlive_xml":
+                        return "invalid_kdenlive_xml"
+                return ""
+            if key == "improvements":
+                return [
+                    {
+                        "priority": item.get("priority", "P1"),
+                        "mcp": item.get("mcp", "vf-orchestrator"),
+                        "recommendation": item.get("recommendation", ""),
+                        "evidence": (
+                            (item.get("references") or [""])[0]
+                            if item.get("references")
+                            else item.get("reference", "")
+                        ),
+                    }
+                    for item in self
+                ]
+            raise KeyError(key)
+        return super().__getitem__(key)
+
+    def get(self, key: str, default: Any = None) -> Any:
+        try:
+            return self[key]
+        except KeyError:
+            return default
+
+
+def _xml_prop_text(element: ET.Element | None, name: str) -> str:
+    if element is None:
+        return ""
+    for prop in element.findall("property"):
+        if prop.get("name") == name:
+            return str(prop.text or "").strip()
+    return ""
+
+
+def _xml_time_seconds(raw: Any, fps: float) -> float | None:
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    numeric = _numeric(text)
+    if numeric is not None:
+        return max(0.0, numeric)
+    match = _XML_TIME_RE.match(text)
+    if match:
+        frac = str(match.group("frac") or "0").ljust(3, "0")[:3]
+        return (
+            int(match.group("h")) * 3600.0
+            + int(match.group("m")) * 60.0
+            + int(match.group("s"))
+            + int(frac) / 1000.0
+        )
+    match = _XML_SHORT_TIME_RE.match(text)
+    if match:
+        frac = str(match.group("frac") or "0").ljust(3, "0")[:3]
+        return (
+            int(match.group("m")) * 60.0
+            + int(match.group("s"))
+            + int(frac) / 1000.0
+        )
+    return None
+
+
+def _xml_parse_rect(raw: str) -> tuple[float, float, float, float] | None:
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    first = text.split(";", 1)[0]
+    payload = first.split("=", 1)[1] if "=" in first else first
+    numbers = re.findall(r"-?\d+(?:\.\d+)?", payload)
+    if len(numbers) < 4:
+        return None
+    try:
+        x, y, width, height = (float(value) for value in numbers[:4])
+    except ValueError:
+        return None
+    return x, y, width, height
+
+
+def _xml_entry_filters(
+    entry: ET.Element,
+) -> tuple[bool, bool, tuple[float, float, float, float] | None]:
+    has_qtblend = False
+    has_crop = False
+    rect: tuple[float, float, float, float] | None = None
+    for filter_element in entry.findall("filter"):
+        service = _xml_prop_text(filter_element, "mlt_service").casefold()
+        kdenlive_id = _xml_prop_text(filter_element, "kdenlive_id").casefold()
+        if service == "qtblend" or kdenlive_id == "qtblend":
+            has_qtblend = True
+            if rect is None:
+                rect = _xml_parse_rect(
+                    _xml_prop_text(filter_element, "rect")
+                )
+        if (
+            "avfilter.crop" in service
+            or service == "crop"
+            or kdenlive_id == "avfilter.crop"
+        ):
+            has_crop = True
+    return has_qtblend, has_crop, rect
+
+
+def _xml_playlist_entries(
+    playlist: ET.Element | None,
+    producers: Mapping[str, ET.Element],
+    fps: float,
+) -> list[dict[str, Any]]:
+    if playlist is None:
+        return []
+    entries: list[dict[str, Any]] = []
+    cursor = 0.0
+    for child in list(playlist):
+        if child.tag == "blank":
+            length = _xml_time_seconds(child.get("length"), fps)
+            if length and length > 0:
+                cursor += length
+            continue
+        if child.tag != "entry":
+            continue
+        in_raw = str(child.get("in") or "").strip()
+        out_raw = str(child.get("out") or "").strip()
+        in_sec = _xml_time_seconds(in_raw, fps)
+        out_sec = _xml_time_seconds(out_raw, fps)
+        if in_sec is not None and out_sec is not None and out_sec >= in_sec:
+            duration = out_sec - in_sec + 1.0 / max(1.0, fps)
+        else:
+            raw_length = _xml_prop_text(child, "length")
+            duration = _xml_time_seconds(raw_length, fps) or 0.0
+            if in_sec is None:
+                in_sec = 0.0
+            if out_sec is None:
+                out_sec = in_sec + max(0.0, duration)
+        start = cursor
+        end = start + max(0.0, duration)
+        producer_id = str(child.get("producer") or "")
+        producer_element = producers.get(producer_id)
+        resource = _xml_prop_text(producer_element, "resource")
+        clipname = _xml_prop_text(producer_element, "kdenlive:clipname")
+        has_qtblend, has_crop, rect = _xml_entry_filters(child)
+        entries.append(
+            {
+                "producer_id": producer_id,
+                "resource": resource,
+                "clipname": clipname,
+                "in_raw": in_raw,
+                "out_raw": out_raw,
+                "source_in": float(in_sec or 0.0),
+                "source_out": float(out_sec or 0.0),
+                "timeline_start": start,
+                "timeline_end": end,
+                "duration": max(0.0, duration),
+                "has_qtblend": has_qtblend,
+                "has_crop": has_crop,
+                "rect": rect,
+            }
+        )
+        cursor = end
+    return entries
+
+
+def _xml_document_model(
+    root: ET.Element,
+) -> dict[str, Any]:
+    profile = root.find("profile")
+    fps_num = 30.0
+    fps_den = 1.0
+    width = 1920
+    height = 1080
+    if profile is not None:
+        try:
+            fps_num = max(1.0, float(profile.get("frame_rate_num") or 30))
+            fps_den = max(1.0, float(profile.get("frame_rate_den") or 1))
+            width = int(float(profile.get("width") or 1920))
+            height = int(float(profile.get("height") or 1080))
+        except (TypeError, ValueError):
+            pass
+    fps = fps_num / fps_den
+    producers: dict[str, ET.Element] = {}
+    for element in root.iter():
+        if element.tag in {"chain", "producer"}:
+            element_id = str(element.get("id") or "")
+            if element_id:
+                producers.setdefault(element_id, element)
+    playlists = {
+        str(playlist.get("id")): playlist
+        for playlist in root.findall("playlist")
+        if playlist.get("id")
+    }
+    main_bin = root.find("playlist[@id='main_bin']")
+    tractors = {
+        str(tractor.get("id")): tractor
+        for tractor in root.findall("tractor")
+        if tractor.get("id")
+    }
+    sequence: ET.Element | None = None
+    for tractor in root.findall("tractor"):
+        if _xml_prop_text(tractor, "kdenlive:producer_type") == "17":
+            sequence = tractor
+            break
+    if sequence is None and main_bin is not None:
+        active = _xml_prop_text(
+            main_bin,
+            "kdenlive:docproperties.activetimeline",
+        )
+        sequence = tractors.get(active)
+    if sequence is None:
+        for tractor in root.findall("tractor"):
+            if _xml_prop_text(
+                tractor,
+                "kdenlive:sequenceproperties.guides",
+            ):
+                sequence = tractor
+                break
+    if sequence is None:
+        candidates = [
+            tractor
+            for tractor in root.findall("tractor")
+            if _xml_prop_text(tractor, "kdenlive:projectTractor") != "1"
+            and not _xml_prop_text(tractor, "kdenlive:track_name")
+            and any(
+                str(track.get("producer") or "") in tractors
+                for track in tractor.findall("track")
+            )
+        ]
+        if candidates:
+            sequence = candidates[-1]
+    track_elements: list[ET.Element] = []
+    if sequence is not None:
+        for track_element in sequence.findall("track"):
+            producer_id = str(track_element.get("producer") or "")
+            candidate = tractors.get(producer_id)
+            if candidate is not None and _xml_prop_text(
+                candidate,
+                "kdenlive:track_name",
+            ):
+                track_elements.append(candidate)
+    if not track_elements:
+        track_elements = [
+            tractor
+            for tractor in root.findall("tractor")
+            if tractor is not sequence
+            and _xml_prop_text(tractor, "kdenlive:projectTractor") != "1"
+            and _xml_prop_text(tractor, "kdenlive:track_name")
+        ]
+    tracks: list[dict[str, Any]] = []
+    for tractor in track_elements:
+        tractor_id = str(tractor.get("id") or "")
+        track_name = _xml_prop_text(tractor, "kdenlive:track_name") or tractor_id
+        is_audio = (
+            _xml_prop_text(tractor, "kdenlive:audio_track") == "1"
+            or track_name.strip().upper().startswith("A")
+        )
+        entries: list[dict[str, Any]] = []
+        for track_element in tractor.findall("track"):
+            playlist = playlists.get(str(track_element.get("producer") or ""))
+            entries.extend(
+                _xml_playlist_entries(playlist, producers, fps)
+            )
+        entries.sort(key=lambda item: float(item["timeline_start"]))
+        tracks.append(
+            {
+                "id": tractor_id,
+                "name": track_name,
+                "kind": "audio" if is_audio else "video",
+                "entries": entries,
+                "element": tractor,
+            }
+        )
+    return {
+        "fps": fps,
+        "width": width,
+        "height": height,
+        "producers": producers,
+        "playlists": playlists,
+        "main_bin": main_bin,
+        "tractors": tractors,
+        "sequence": sequence,
+        "tracks": tracks,
+    }
+
+
+def _xml_duration_seconds(model: Mapping[str, Any]) -> float:
+    sequence = model.get("sequence")
+    fps = float(model.get("fps") or 30.0)
+    if isinstance(sequence, ET.Element):
+        raw_max = _xml_prop_text(sequence, "kdenlive:maxduration")
+        numeric = _numeric(raw_max)
+        if numeric is not None and numeric > 0:
+            return numeric / fps
+        duration_sec = _xml_time_seconds(
+            _xml_prop_text(sequence, "kdenlive:duration"),
+            fps,
+        )
+        if duration_sec is not None and duration_sec > 0:
+            return duration_sec
+        out_sec = _xml_time_seconds(sequence.get("out"), fps)
+        if out_sec is not None:
+            return out_sec + 1.0 / max(1.0, fps)
+    return max(
+        (
+            float(entry["timeline_end"])
+            for track in model.get("tracks") or []
+            for entry in track.get("entries") or []
+        ),
+        default=0.0,
+    )
+
+
+def _xml_v1_track(tracks: Sequence[Mapping[str, Any]]) -> Mapping[str, Any] | None:
+    video_tracks = [
+        track for track in tracks if track.get("kind") == "video"
+    ]
+    if not video_tracks:
+        return None
+    for track in video_tracks:
+        name = str(track.get("name") or "").casefold()
+        if re.match(r"^v1(?:\b|\s|$)", name) or "principal" in name:
+            return track
+    return video_tracks[0]
+
+
+def _xml_source_window(
+    v1: Mapping[str, Any] | None,
+) -> tuple[tuple[str, str], ...]:
+    if v1 is None:
+        return ()
+    pairs: list[tuple[str, str]] = []
+    for entry in v1.get("entries") or []:
+        in_raw = str(entry.get("in_raw") or "").strip()
+        out_raw = str(entry.get("out_raw") or "").strip()
+        if in_raw or out_raw:
+            pairs.append((in_raw, out_raw))
+    return tuple(sorted(set(pairs)))
+
+
+def _xml_visual_gaps(
+    intervals: Sequence[tuple[float, float]],
+    duration: float,
+) -> tuple[float, float, float]:
+    if duration <= 0.0:
+        return 0.0, 0.0, 0.0
+    clipped = sorted(
+        (max(0.0, start), min(duration, end))
+        for start, end in intervals
+        if end > start and end > 0.0 and start < duration
+    )
+    merged: list[tuple[float, float]] = []
+    for start, end in clipped:
+        if merged and start <= merged[-1][1] + 1e-6:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    if not merged:
+        return duration, 0.0, duration
+    gaps: list[tuple[float, float, float]] = []
+    cursor = 0.0
+    for start, end in merged:
+        if start - cursor > 1e-6:
+            gaps.append((start - cursor, cursor, start))
+        cursor = max(cursor, end)
+    if duration - cursor > 1e-6:
+        gaps.append((duration - cursor, cursor, duration))
+    if not gaps:
+        return 0.0, 0.0, 0.0
+    gap, start, end = max(gaps, key=lambda item: (item[0], -item[1]))
+    return gap, start, end
+
+
+def _kdenlive_finding(
+    *,
+    code: str,
+    mcp: str,
+    detail: str,
+    references: Sequence[str],
+    recommendation: str,
+    priority: str = "P1",
+    severity: str = "warn",
+    tractor: str = "",
+    guide: str = "",
+) -> dict[str, Any]:
+    refs = [str(item) for item in references if str(item)]
+    return {
+        "code": code,
+        "category": code,
+        "mcp": mcp,
+        "severity": severity,
+        "detail": detail,
+        "description": detail,
+        "reference": refs[0] if refs else "",
+        "references": refs,
+        "recommendation": recommendation,
+        "fix_hint": recommendation,
+        "priority": priority,
+        "tractor": tractor,
+        "guide": guide,
+    }
+
+
+def _audit_kdenlive_document(
+    root: ET.Element,
+    *,
+    display_path: str,
+    file_hint: str,
+) -> list[dict[str, Any]]:
+    findings: list[dict[str, Any]] = []
+    model = _xml_document_model(root)
+    tracks = list(model["tracks"])
+    v1 = _xml_v1_track(tracks)
+    sequence = model.get("sequence")
+    sequence_id = (
+        str(sequence.get("id") or "sequence")
+        if isinstance(sequence, ET.Element)
+        else "sequence"
+    )
+    profile_height = float(model.get("height") or 1080)
+    fps = float(model.get("fps") or 30.0)
+    duration = _xml_duration_seconds(model)
+
+    for track in tracks:
+        if track.get("kind") != "video":
+            continue
+        track_name = str(track.get("name") or "")
+        track_id = str(track.get("id") or "")
+        resources = [
+            str(entry.get("resource") or entry.get("clipname") or "")
+            for entry in track.get("entries") or []
+            if str(entry.get("resource") or entry.get("clipname") or "")
+        ]
+        combined = " ".join(resources).casefold()
+        looks_broll = any(
+            token in combined
+            for token in ("broll", "b_roll", "b-roll")
+        )
+        looks_motion = any(
+            token in combined
+            for token in ("motion", "mograph")
+        ) or any(
+            str(resource).split("?", 1)[0].casefold().endswith(".webm")
+            for resource in resources
+        )
+        looks_pip = any(
+            token in combined
+            for token in ("pip", "facepip", "face_pip", "narrator_pip")
+        )
+        lowered_name = track_name.casefold()
+        name_says_motion = (
+            "motion" in lowered_name or "mograph" in lowered_name
+        )
+        name_says_pip = "pip" in lowered_name
+        name_says_broll = any(
+            token in lowered_name for token in ("b-roll", "broll", "b_roll")
+        )
+        reasons: list[str] = []
+        generic_match = re.fullmatch(r"v(\d+)", lowered_name.strip())
+        if generic_match and int(generic_match.group(1)) > 4:
+            reasons.append(f"nome genérico de trilha '{track_name}'")
+        if name_says_motion and looks_broll and not looks_motion:
+            reasons.append(
+                f"trilha '{track_name}' contém B-roll em vez de Motion"
+            )
+        if name_says_pip and looks_motion and not looks_pip:
+            reasons.append(
+                f"trilha '{track_name}' contém Motion em vez de PiP"
+            )
+        if name_says_broll and looks_motion and not looks_broll:
+            reasons.append(
+                f"trilha '{track_name}' contém Motion em vez de B-Roll"
+            )
+        if not reasons:
+            continue
+        sample_resources = ", ".join(resources[:3]) or "sem recursos"
+        findings.append(
+            _kdenlive_finding(
+                code="track_name_mismatch",
+                mcp="vf-orchestrator",
+                detail=(
+                    f"{display_path}: trilha {track_id} '{track_name}' "
+                    f"incompatível com a playlist ({'; '.join(reasons)}; "
+                    f"recursos: {sample_resources})"
+                ),
+                references=[
+                    f"{display_path}:tractor={track_id}:track_name={track_name}",
+                    f"{display_path}:tractor={track_id}:resources={sample_resources}",
+                ],
+                recommendation=(
+                    "Renomear a trilha conforme a banda semântica "
+                    "(V2 B-Roll, V3 Motion, V4 PiP) e mover os clipes "
+                    "para a trilha correta."
+                ),
+                tractor=track_id,
+            )
+        )
+
+    main_bin = model.get("main_bin")
+    producers = model.get("producers") or {}
+    if isinstance(main_bin, ET.Element):
+        hash_groups: dict[str, list[tuple[str, str]]] = {}
+        for entry in main_bin.findall("entry"):
+            producer_id = str(entry.get("producer") or "")
+            producer_element = producers.get(producer_id)
+            if producer_element is None or producer_element.tag != "chain":
+                continue
+            file_hash = _xml_prop_text(
+                producer_element,
+                "kdenlive:file_hash",
+            ) or _xml_prop_text(producer_element, "file_hash")
+            if not file_hash:
+                continue
+            resource = _xml_prop_text(producer_element, "resource")
+            hash_groups.setdefault(file_hash, []).append(
+                (producer_id, resource)
+            )
+        for file_hash, items in sorted(hash_groups.items()):
+            distinct_ids = sorted({item[0] for item in items})
+            if len(distinct_ids) <= 1:
+                continue
+            resources = sorted(
+                {
+                    Path(str(resource)).name or str(resource)
+                    for _pid, resource in items
+                    if str(resource).strip()
+                }
+            )
+            resources_text = ", ".join(resources) or "sem recurso"
+            media_lower = " ".join(resources).casefold()
+            mcp = (
+                "vf-audio"
+                if any(
+                    media_lower.endswith(ext)
+                    for ext in (
+                        ".wav",
+                        ".mp3",
+                        ".ogg",
+                        ".flac",
+                        ".m4a",
+                        ".opus",
+                    )
+                )
+                else "vf-orchestrator"
+            )
+            findings.append(
+                _kdenlive_finding(
+                    code="duplicate_bin_file_hash",
+                    mcp=mcp,
+                    detail=(
+                        f"{display_path}: main_bin contém {len(distinct_ids)} "
+                        f"<chain> com o mesmo file_hash={file_hash} "
+                        f"(chains: {', '.join(distinct_ids)}; "
+                        f"recursos: {resources_text})"
+                    ),
+                    references=[
+                        (
+                            f"{display_path}:main_bin:file_hash={file_hash}:"
+                            f"chains={','.join(distinct_ids)}"
+                        ),
+                        *[
+                            f"{display_path}:chain={producer_id}"
+                            for producer_id in distinct_ids
+                        ],
+                    ],
+                    recommendation=(
+                        "Reutilizar um único arquivo preparado no Project "
+                        "Bin por origem (deduplicar AssetEntry/chain) em "
+                        "vez de criar cópias com o mesmo hash."
+                    ),
+                    tractor="main_bin",
+                )
+            )
+
+    if duration >= _XML_LONG_VIDEO_SEC:
+        intervals: list[tuple[float, float]] = []
+        for track in tracks:
+            if track.get("kind") != "video":
+                continue
+            is_v1 = v1 is not None and track.get("id") == v1.get("id")
+            for entry in track.get("entries") or []:
+                if is_v1 and not entry.get("has_qtblend"):
+                    continue
+                intervals.append(
+                    (
+                        float(entry["timeline_start"]),
+                        float(entry["timeline_end"]),
+                    )
+                )
+        gap, gap_start, gap_end = _xml_visual_gaps(intervals, duration)
+        if gap > _XML_VISUAL_DROUGHT_SEC:
+            findings.append(
+                _kdenlive_finding(
+                    code="long_visual_drought",
+                    mcp="vf-mograph",
+                    detail=(
+                        f"{display_path}: lacuna de {gap:.2f}s sem estímulo "
+                        f"visual (B-roll/MoGraph/camera_fx) entre "
+                        f"{gap_start:.2f}s e {gap_end:.2f}s em vídeo de "
+                        f"{duration:.2f}s"
+                    ),
+                    references=[
+                        (
+                            f"{display_path}:tractor={sequence_id}:"
+                            f"gap={gap_start:.3f}-{gap_end:.3f}s"
+                        ),
+                    ],
+                    recommendation=(
+                        "Preencher a lacuna com B-roll, MoGraph ou "
+                        "camera_fx mantendo cadência contínua <= 12 s."
+                    ),
+                    tractor=sequence_id,
+                )
+            )
+
+    if v1 is not None:
+        v1_id = str(v1.get("id") or "")
+        v1_name = str(v1.get("name") or "")
+        v1_entries = list(v1.get("entries") or [])
+        for index in range(1, len(v1_entries) - 1):
+            previous = v1_entries[index - 1]
+            current = v1_entries[index]
+            following = v1_entries[index + 1]
+            if current.get("has_qtblend"):
+                continue
+            if not (
+                previous.get("has_qtblend")
+                and following.get("has_qtblend")
+            ):
+                continue
+            span = max(
+                0.0,
+                float(following["timeline_start"])
+                - float(previous["timeline_end"]),
+            )
+            current_duration = float(current.get("duration") or 0.0)
+            if current_duration >= _XML_CAMERA_FLASH_SEC and span >= _XML_CAMERA_FLASH_SEC:
+                continue
+            findings.append(
+                _kdenlive_finding(
+                    code="camera_fx_flash_gap",
+                    mcp="vf-mograph",
+                    detail=(
+                        f"{display_path}: clipe V1[{index}] sem qtblend "
+                        f"({current_duration:.3f}s) ladeado por clipes com "
+                        f"qtblend em intervalo {span:.3f}s "
+                        f"(< {_XML_CAMERA_FLASH_SEC:.1f}s)"
+                    ),
+                    references=[
+                        (
+                            f"{display_path}:tractor={v1_id}:clip={index}:"
+                            f"time={float(current['timeline_start']):.3f}-"
+                            f"{float(current['timeline_end']):.3f}s"
+                        ),
+                    ],
+                    recommendation=(
+                        "Estender ou remover o micro-clipe sem qtblend para "
+                        "eliminar o flash de camera_fx (< 2 s)."
+                    ),
+                    tractor=v1_id,
+                )
+            )
+
+        lowered_hint = f"{display_path} {file_hint}".casefold()
+        name_implies_split = any(
+            token in lowered_hint
+            for token in (
+                "short_03",
+                "split_screen",
+                "screen_speaker_split",
+                "split-screen",
+            )
+        )
+        has_half_rect = False
+        for entry in v1_entries:
+            rect = entry.get("rect")
+            if not rect:
+                continue
+            _x, _y, _width, rect_height = rect
+            if (
+                profile_height > 0
+                and 0.2 * profile_height
+                <= rect_height
+                <= 0.75 * profile_height
+            ):
+                has_half_rect = True
+                break
+        has_any_crop = any(
+            bool(entry.get("has_crop")) for entry in v1_entries
+        )
+        if (name_implies_split or has_half_rect) and not has_any_crop:
+            findings.append(
+                _kdenlive_finding(
+                    code="split_screen_missing_crop",
+                    mcp="vf-shorts",
+                    detail=(
+                        f"{display_path}: split-screen/short_03 sem filtro "
+                        f"avfilter.crop na metade superior da trilha V1 "
+                        f"({v1_id} '{v1_name}')"
+                    ),
+                    references=[
+                        (
+                            f"{display_path}:tractor={v1_id}:"
+                            f"track_name={v1_name}:missing=avfilter.crop"
+                        ),
+                    ],
+                    recommendation=(
+                        "Aplicar avfilter.crop 1080:960 (1215x1080 na fonte "
+                        "1920x1080) na V1 superior com qtblend 0 0 1080 960."
+                    ),
+                    tractor=v1_id,
+                )
+            )
+
+    guide_property_owner = sequence
+    guide_text = ""
+    if isinstance(guide_property_owner, ET.Element):
+        guide_text = _xml_prop_text(
+            guide_property_owner,
+            "kdenlive:sequenceproperties.guides",
+        )
+    if not guide_text:
+        for element in root.iter():
+            candidate = _xml_prop_text(
+                element,
+                "kdenlive:sequenceproperties.guides",
+            )
+            if candidate:
+                guide_text = candidate
+                guide_property_owner = element
+                break
+    if guide_text:
+        try:
+            guides = json.loads(guide_text)
+        except (ValueError, TypeError):
+            guides = []
+        if isinstance(guides, list):
+            for index, raw_guide in enumerate(guides):
+                if not isinstance(raw_guide, Mapping):
+                    continue
+                comment = str(raw_guide.get("comment") or "").strip()
+                if not comment or not _XML_CHAPTER_STAMP_RE.match(comment):
+                    continue
+                title = _XML_CHAPTER_STAMP_RE.sub("", comment).strip()
+                if not title:
+                    continue
+                if title.casefold() in {"início", "inicio"}:
+                    continue
+                words = _XML_WORD_RE.findall(title)
+                truncated = (
+                    len(words) < 3
+                    or title.endswith("...")
+                    or title.endswith("…")
+                )
+                if not truncated:
+                    continue
+                owner_id = (
+                    str(guide_property_owner.get("id") or sequence_id)
+                    if isinstance(guide_property_owner, ET.Element)
+                    else sequence_id
+                )
+                findings.append(
+                    _kdenlive_finding(
+                        code="truncated_chapter_guide",
+                        mcp="vf-orchestrator",
+                        detail=(
+                            f"{display_path}: guia de capítulo truncado "
+                            f"'{comment}' ({len(words)} palavra(s))"
+                        ),
+                        references=[
+                            (
+                                f"{display_path}:tractor={owner_id}:"
+                                f"guide[{index}]={comment}"
+                            ),
+                        ],
+                        recommendation=(
+                            "Regenerar o capítulo com ao menos 3 palavras "
+                            "e sem reticências no final (ex.: usar sentença "
+                            "completa ou fallback 'Parte N')."
+                        ),
+                        tractor=owner_id,
+                        guide=comment,
+                    )
+                )
+    _ = fps
+    return findings
+
+
+def _kdenlive_looks_short(path: Path) -> bool:
+    text = f"{path.name} {path.parent.name} {path.as_posix()}".casefold()
+    return "short" in text
+
+
+def _xml_source_window_for_path(
+    path: Path,
+) -> tuple[tuple[tuple[str, str], ...], str]:
+    try:
+        root = ET.parse(path).getroot()
+    except (ET.ParseError, OSError, UnicodeError):
+        return (), ""
+    model = _xml_document_model(root)
+    v1 = _xml_v1_track(model["tracks"])
+    if v1 is None:
+        return (), ""
+    return _xml_source_window(v1), str(v1.get("id") or "")
+
+
+def audit_kdenlive_xml(
+    kdenlive_path: str | Path,
+    *,
+    peer_paths: Sequence[str | Path] | None = None,
+    display_path: str = "",
+    peer_display_map: Mapping[str | Path, str] | None = None,
+) -> _KdenliveFindings:
+    """Inspect one ``.kdenlive`` XML and return actionable findings."""
+    path = Path(kdenlive_path).expanduser()
+    display = str(display_path or kdenlive_path)
+    try:
+        root = ET.parse(path).getroot()
+    except (ET.ParseError, OSError, UnicodeError) as exc:
+        return _KdenliveFindings(
+            [
+                _kdenlive_finding(
+                    code="invalid_kdenlive_xml",
+                    mcp="vf-orchestrator",
+                    detail=(
+                        f"XML inválido/corrompido em {display}: {exc}"
+                    ),
+                    references=[f"{display}:xml"],
+                    recommendation=(
+                        "Regenerar o .kdenlive a partir do job_state com "
+                        "compile_envelope_kdenlive e revalidar."
+                    ),
+                    priority="P1",
+                    severity="error",
+                    tractor="xml",
+                )
+            ],
+            path=str(path),
+        )
+    findings = _audit_kdenlive_document(
+        root,
+        display_path=display,
+        file_hint=path.name,
+    )
+    if _kdenlive_looks_short(path):
+        current_window, current_v1_id = _xml_source_window_for_path(path)
+        if current_window:
+            if peer_paths is None:
+                discovered: set[Path] = set()
+                for directory in (path.parent, path.parent.parent):
+                    if not directory.is_dir():
+                        continue
+                    if directory == path.parent:
+                        discovered.update(directory.glob("*.kdenlive"))
+                    elif len(directory.parts) >= 2:
+                        discovered.update(directory.rglob("*.kdenlive"))
+                peers = [
+                    candidate
+                    for candidate in sorted(discovered)
+                    if candidate.resolve() != path.resolve()
+                ]
+            else:
+                peers = [
+                    Path(candidate)
+                    for candidate in peer_paths
+                    if Path(candidate).expanduser().resolve() != path.resolve()
+                    and Path(candidate).is_file()
+                ]
+            duplicate_peers: list[tuple[str, str, str]] = []
+            for peer in peers:
+                if not _kdenlive_looks_short(peer):
+                    continue
+                peer_window, peer_v1_id = _xml_source_window_for_path(peer)
+                if peer_window != current_window:
+                    continue
+                peer_display = (
+                    str(peer_display_map.get(peer) or peer_display_map.get(str(peer)) or peer)
+                    if peer_display_map is not None
+                    else str(peer)
+                )
+                duplicate_peers.append(
+                    (peer_display, peer_v1_id, str(peer))
+                )
+            if duplicate_peers:
+                peer_items = sorted(
+                    [*duplicate_peers, (display, current_v1_id, str(path))]
+                )
+                window_text = ", ".join(
+                    f"in={in_raw or '-'} out={out_raw or '-'}"
+                    for in_raw, out_raw in current_window
+                )
+                names = ", ".join(item[0] for item in peer_items)
+                references = sorted(
+                    {
+                        (
+                            f"{item[0]}:tractor={item[1] or 'v1'}:"
+                            f"{window_text}"
+                        )
+                        for item in peer_items
+                    }
+                )
+                findings.append(
+                    _kdenlive_finding(
+                        code="short_duplicate_source_window",
+                        mcp="vf-shorts",
+                        detail=(
+                            f"Shorts derivados duplicam a mesma janela de "
+                            f"origem ({window_text}): {names}"
+                        ),
+                        references=references,
+                        recommendation=(
+                            "Gerar janelas distintas por Short via "
+                            "exclude_windows (overlap_ratio < 0.20) e "
+                            "reexportar os projetos afetados."
+                        ),
+                        tractor=current_v1_id or "v1",
+                    )
+                )
+    return _KdenliveFindings(findings, path=str(path))
+
+
+def _apply_kdenlive_findings(
+    builder: _AuditBuilder,
+    findings: Sequence[Mapping[str, Any]],
+) -> None:
+    for raw in findings:
+        if not isinstance(raw, Mapping):
+            continue
+        code = str(raw.get("code") or "").strip()
+        if not code:
+            continue
+        mcp = str(raw.get("mcp") or "vf-orchestrator")
+        detail = str(raw.get("detail") or code)
+        references = [
+            str(item)
+            for item in (raw.get("references") or [raw.get("reference")])
+            if str(item or "").strip()
+        ]
+        if not references:
+            references = [code]
+        recommendation = str(
+            raw.get("recommendation") or "Corrigir o defeito no .kdenlive."
+        )
+        priority = str(raw.get("priority") or "P1")
+        severity = str(raw.get("severity") or "warn")
+        if code == "invalid_kdenlive_xml" or severity == "error":
+            builder.add_blocking(
+                mcp=mcp,
+                code=code,
+                detail=detail,
+                reference=references[0],
+            )
+        else:
+            builder.add_warning(
+                mcp=mcp,
+                code=code,
+                detail=detail,
+                reference=references[0],
+            )
+        builder.add_inconsistency(
+            category=code,
+            detail=detail,
+            references=references,
+        )
+        builder.add_improvement(
+            priority=priority,
+            mcp=mcp,
+            recommendation=recommendation,
+            evidence=references[0],
+        )
+
+
+def _resolve_composite_status(
+    showcase_reports: Sequence[tuple[str, Any]],
+    run_summaries: Sequence[tuple[str, Any]],
+    blocking_errors: Sequence[Mapping[str, Any]],
+    *,
+    has_artifacts: bool,
+) -> str:
+    for _relative, payload in showcase_reports:
+        if not isinstance(payload, Mapping):
+            continue
+        status = payload.get("composite_status")
+        if isinstance(status, str) and status.strip():
+            return status.strip()
+    for _relative, payload in showcase_reports:
+        if not isinstance(payload, Mapping):
+            continue
+        if payload.get("ok_with_golden_alert") is True:
+            return "PASS_COM_ALERTA_GOLDEN"
+        if (
+            payload.get("pipeline_ok") is True
+            and payload.get("all_gates_passed") is False
+        ):
+            return "PASS_COM_ALERTA_GOLDEN"
+        if payload.get("ok") is True:
+            return "PASS"
+        if payload.get("ok") is False:
+            return "FAIL"
+    for _relative, payload in run_summaries:
+        if not isinstance(payload, Mapping):
+            continue
+        if payload.get("validation_ok") is False:
+            return "FAIL"
+        if payload.get("ok") is False:
+            return "FAIL"
+        if payload.get("ok") is True:
+            return "PASS"
+    if blocking_errors:
+        return "FAIL"
+    if not has_artifacts:
+        return "NO_ARTIFACTS"
+    return "PASS"
+
+
+def _sort_outputs(builder: _AuditBuilder) -> None:
+    builder.blocking_errors.sort(
+        key=lambda item: (
+            item.get("mcp", ""),
+            item.get("code", ""),
+            item.get("detail", ""),
+            item.get("reference", ""),
+        )
+    )
+    builder.problems_and_warnings.sort(
+        key=lambda item: (
+            item.get("mcp", ""),
+            item.get("severity", ""),
+            item.get("code", ""),
+            item.get("detail", ""),
+            item.get("reference", ""),
+        )
+    )
+    builder.inconsistencies.sort(
+        key=lambda item: (
+            item.get("category", ""),
+            item.get("detail", ""),
+            tuple(item.get("references") or []),
+        )
+    )
+    priority_order = {"P0": 0, "P1": 1, "P2": 2}
+    builder.improvements.sort(
+        key=lambda item: (
+            priority_order.get(str(item.get("priority")), 9),
+            item.get("mcp", ""),
+            item.get("recommendation", ""),
+            item.get("evidence", ""),
+        )
+    )
+
+
+def _render_markdown(payload: Mapping[str, Any]) -> str:
+    summary = payload.get("summary") if isinstance(payload.get("summary"), Mapping) else {}
+    lines: list[str] = [
+        "# RESULTADOS — Auditoria Detalhada",
+        "",
+        f"Diretório auditado: `{payload.get('target_dir', '')}`",
+        "",
+        "## 1. Resumo Executivo & Status",
+        "",
+        f"- Composite status: `{summary.get('composite_status', '')}`",
+        f"- Erros bloqueantes: {summary.get('blocking_errors_count', 0)}",
+        f"- Avisos/problemas: {summary.get('warnings_count', 0)}",
+        f"- Inconsistências: {summary.get('inconsistencies_count', 0)}",
+        f"- Melhorias priorizadas: {summary.get('improvements_count', 0)}",
+    ]
+    artifacts = payload.get("artifacts_scanned") or []
+    lines.append(
+        "- Artefatos analisados: "
+        + (", ".join(f"`{item}`" for item in artifacts) if artifacts else "nenhum")
+    )
+    lines.extend(["", "## 2. Erros Bloqueantes", ""])
+    blocking = payload.get("blocking_errors") or []
+    if blocking:
+        for item in blocking:
+            lines.append(
+                f"- **[{item.get('mcp')}] `{item.get('code')}`** — "
+                f"{item.get('detail')} "
+                f"(ref: `{item.get('reference')}`)"
+            )
+    else:
+        lines.append("Nenhum erro bloqueante detectado.")
+    lines.extend(["", "## 3. Problemas & Avisos por MCP", ""])
+    warnings = payload.get("problems_and_warnings") or []
+    by_mcp: dict[str, list[Mapping[str, Any]]] = {name: [] for name in MCP_NAMES}
+    for item in warnings:
+        if not isinstance(item, Mapping):
+            continue
+        mcp = str(item.get("mcp") or "vf-orchestrator")
+        by_mcp.setdefault(mcp, []).append(item)
+    for mcp in MCP_NAMES:
+        lines.extend([f"### {mcp}", ""])
+        entries = by_mcp.get(mcp) or []
+        if not entries:
+            lines.append("Nenhum problema ou aviso detectado.")
+        else:
+            for item in entries:
+                lines.append(
+                    f"- [{item.get('severity')}] `{item.get('code')}` — "
+                    f"{item.get('detail')} "
+                    f"(ref: `{item.get('reference')}`)"
+                )
+        lines.append("")
+    for mcp, entries in sorted(by_mcp.items()):
+        if mcp in MCP_NAMES or not entries:
+            continue
+        lines.extend([f"### {mcp}", ""])
+        for item in entries:
+            lines.append(
+                f"- [{item.get('severity')}] `{item.get('code')}` — "
+                f"{item.get('detail')} "
+                f"(ref: `{item.get('reference')}`)"
+            )
+        lines.append("")
+    lines.extend(["## 4. Inconsistências & Dificuldades Detectadas", ""])
+    inconsistencies = payload.get("inconsistencies_and_frictions") or []
+    if inconsistencies:
+        for item in inconsistencies:
+            refs = ", ".join(
+                f"`{reference}`" for reference in (item.get("references") or [])
+            )
+            lines.append(
+                f"- **{item.get('category')}** — {item.get('detail')} "
+                f"(refs: {refs})"
+            )
+    else:
+        lines.append("Nenhuma inconsistência detectada.")
+    lines.extend(["", "## 5. Melhorias Priorizadas (P0/P1/P2)", ""])
+    improvements = payload.get("improvements") or []
+    if improvements:
+        for item in improvements:
+            lines.append(
+                f"- **[{item.get('priority')}] {item.get('mcp')}** — "
+                f"{item.get('recommendation')} "
+                f"(evidência: `{item.get('evidence')}`)"
+            )
+    else:
+        lines.append("Nenhuma melhoria adicional detectada.")
+    lines.append("")
+    return "\n".join(lines)
+
+
+def audit_results(
+    target_dir: str | Path,
+    *,
+    write_markdown: bool = True,
+) -> dict[str, Any]:
+    """Audit ``target_dir`` and return the structured results payload."""
+    raw_target = Path(target_dir).expanduser()
+    try:
+        resolved_target = raw_target.resolve()
+    except OSError:
+        resolved_target = raw_target.absolute()
+    if not resolved_target.is_dir():
+        return {
+            "ok": False,
+            "error_code": "target_dir_not_found",
+            "message": f"diretório não encontrado: {resolved_target}",
+            "target_dir": str(resolved_target),
+            "artifacts_scanned": [],
+            "summary": {
+                "composite_status": "FAIL",
+                "blocking_errors_count": 0,
+                "warnings_count": 0,
+                "inconsistencies_count": 0,
+                "improvements_count": 0,
+            },
+            "blocking_errors": [],
+            "problems_and_warnings": [],
+            "inconsistencies_and_frictions": [],
+            "improvements": [],
+            "markdown_path": "",
+            "markdown": "",
+        }
+    builder = _AuditBuilder(resolved_target)
+    json_docs: list[tuple[str, Any]] = []
+    artifact_files = _iter_artifact_files(resolved_target)
+    kdenlive_entries = [
+        (path, relative)
+        for path, relative in artifact_files
+        if path.suffix.lower() == ".kdenlive"
+    ]
+    for path, relative in artifact_files:
+        builder.artifacts_scanned.append(relative)
+        suffix = path.suffix.lower()
+        if suffix == ".json":
+            payload, error = _read_json(path)
+            if payload is None:
+                builder.add_blocking(
+                    mcp=_infer_mcp(relative),
+                    code="corrupt_json_artifact",
+                    detail=f"JSON inválido/corrompido em {relative}: {error}",
+                    reference=f"{relative}:json",
+                )
+                continue
+            json_docs.append((relative, payload))
+            _scan_mojibake(builder, resolved_target, path, relative)
+        elif suffix == ".md":
+            _scan_mojibake(builder, resolved_target, path, relative)
+    kdenlive_peer_paths = [path for path, _relative in kdenlive_entries]
+    kdenlive_peer_display = {
+        path: relative for path, relative in kdenlive_entries
+    }
+    for path, relative in kdenlive_entries:
+        xml_findings = audit_kdenlive_xml(
+            path,
+            peer_paths=kdenlive_peer_paths,
+            display_path=relative,
+            peer_display_map=kdenlive_peer_display,
+        )
+        _apply_kdenlive_findings(builder, xml_findings)
+
+    if not builder.artifacts_scanned:
+        builder.add_warning(
+            mcp="vf-orchestrator",
+            code="no_studio_artifacts_found",
+            detail=(
+                "Nenhum artefato de execução encontrado. Gere uma execução "
+                "com `videoflow.bat test-showcase` ou aponte /resultados "
+                "para a pasta de saída do projeto."
+            ),
+            reference=str(resolved_target),
+        )
+
+    run_summaries = [
+        item for item in json_docs if Path(item[0]).name == "run_summary.json"
+    ]
+    showcase_reports = [
+        item for item in json_docs if Path(item[0]).name == "showcase_report.json"
+    ]
+    final_validations = [
+        item
+        for item in json_docs
+        if Path(item[0]).name == "final_validation_report.json"
+    ]
+    cut_plans = [
+        item for item in json_docs if Path(item[0]).name == "cut_plan.json"
+    ]
+    edited_transcripts = [
+        item
+        for item in json_docs
+        if Path(item[0]).name == "edited_transcript.json"
+        or Path(item[0]).name.endswith("_edited_transcript.json")
+    ]
+    verify_reports = [
+        item for item in json_docs if Path(item[0]).name == "verify_report.json"
+    ]
+    motion_results = [
+        item
+        for item in json_docs
+        if Path(item[0]).name == "motion_apply_result.json"
+    ]
+    run_metrics = [
+        item for item in json_docs if Path(item[0]).name == "run_metrics.json"
+    ]
+    decup_comparisons = [
+        item
+        for item in json_docs
+        if Path(item[0]).name == "decup_comparison.json"
+    ]
+    manifests = [
+        item
+        for item in json_docs
+        if "manifests" in Path(item[0]).parts
+    ]
+
+    _check_validation_consistency(
+        builder,
+        run_summaries,
+        final_validations,
+        showcase_reports,
+    )
+    _check_review_patch_paths(builder, resolved_target, json_docs)
+    for relative, payload in json_docs:
+        _walk_tracking(
+            builder,
+            payload,
+            relative=relative,
+            path="",
+            file_short_context="short" in relative.lower()
+            or "shorts" in relative.lower(),
+        )
+    _check_duration_drift(
+        builder,
+        resolved_target,
+        cut_plans,
+        edited_transcripts,
+    )
+    _check_golden_reports(builder, showcase_reports, decup_comparisons)
+    _check_showcase_reports(builder, showcase_reports)
+    _check_final_validations(builder, final_validations)
+    _check_run_summaries(builder, run_summaries)
+    _check_decup_artifacts(builder, verify_reports, cut_plans)
+    _check_motion_results(builder, motion_results)
+    _check_manifests(builder, manifests)
+    _check_decup_comparisons(builder, decup_comparisons)
+    _check_timings(builder, run_metrics, showcase_reports, run_summaries)
+
+    for item in builder.blocking_errors:
+        builder.add_improvement(
+            priority="P0",
+            mcp=str(item.get("mcp") or "vf-orchestrator"),
+            recommendation=(
+                f"Corrigir erro bloqueante `{item.get('code')}` e "
+                "revalidar o artefato."
+            ),
+            evidence=str(item.get("reference") or ""),
+        )
+    for item in builder.problems_and_warnings:
+        code = str(item.get("code") or "")
+        if code in _XML_FINDING_CODES:
+            continue
+        if code in {
+            "slow_stage_bottleneck",
+            "retention_pacing_missing",
+            "golden_lost_words",
+            "golden_residual_silences",
+            "golden_max_residual_silence",
+            "golden_engine_failed",
+            "golden_alert",
+        } or code.startswith("golden_"):
+            continue
+        if code in {"mograph_alpha_missing", "motion_item_not_ok"}:
+            priority = "P0"
+        else:
+            priority = "P2"
+        builder.add_improvement(
+            priority=priority,
+            mcp=str(item.get("mcp") or "vf-orchestrator"),
+            recommendation=(
+                f"Tratar o problema `{code}` reportado pelos artefatos."
+            ),
+            evidence=str(item.get("reference") or ""),
+        )
+    _sort_outputs(builder)
+    composite_status = _resolve_composite_status(
+        showcase_reports,
+        run_summaries,
+        builder.blocking_errors,
+        has_artifacts=bool(builder.artifacts_scanned),
+    )
+    report_path = resolved_target / _REPORT_NAME
+    payload: dict[str, Any] = {
+        "ok": True,
+        "target_dir": str(resolved_target),
+        "artifacts_scanned": sorted(builder.artifacts_scanned),
+        "summary": {
+            "composite_status": composite_status,
+            "blocking_errors_count": len(builder.blocking_errors),
+            "warnings_count": len(builder.problems_and_warnings),
+            "inconsistencies_count": len(builder.inconsistencies),
+            "improvements_count": len(builder.improvements),
+        },
+        "blocking_errors": builder.blocking_errors,
+        "problems_and_warnings": builder.problems_and_warnings,
+        "inconsistencies_and_frictions": builder.inconsistencies,
+        "improvements": builder.improvements,
+        "markdown_path": str(report_path.resolve()),
+        "markdown": "",
+    }
+    markdown = _render_markdown(payload)
+    payload["markdown"] = markdown
+    if write_markdown:
+        write_text_atomic(report_path, markdown, encoding="utf-8")
+    return payload
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="audit_results.py",
+        description="Auditoria detalhada de execuções/artefatos VideoFlow Studio",
+    )
+    parser.add_argument("target_dir", help="diretório de saída/projeto a auditar")
+    parser.add_argument(
+        "--format",
+        choices=("json", "markdown", "md", "both"),
+        default="json",
+        help="formato da saída no stdout (default: json)",
+    )
+    parser.add_argument(
+        "--no-write-markdown",
+        "--no-write",
+        dest="write_markdown",
+        action="store_false",
+        default=True,
+        help="não grava RESULTADOS_AUDITORIA.md no diretório auditado",
+    )
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(list(argv) if argv is not None else None)
+    payload = audit_results(
+        args.target_dir,
+        write_markdown=bool(args.write_markdown),
+    )
+    output_format = str(args.format).lower()
+    if not payload.get("ok"):
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 2 if payload.get("error_code") == "target_dir_not_found" else 1
+    if output_format in {"markdown", "md"}:
+        print(payload.get("markdown") or "")
+    elif output_format == "both":
+        print(payload.get("markdown") or "")
+        print()
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    return 0
+
+
+__all__ = [
+    "MCP_NAMES",
+    "audit_kdenlive_xml",
+    "audit_results",
+    "build_parser",
+    "main",
+]

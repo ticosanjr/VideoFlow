@@ -993,6 +993,127 @@ def test_apply_sfx_dedup_prepares_reused_sound_once(
     assert len(set(paths)) == 1
 
 
+def test_apply_sfx_dedup_project_bin_single_chain(tmp_path: Path) -> None:
+    video = _make_video(tmp_path / "base.mp4", speech=True)
+    tone = _make_tone_wav(tmp_path / "whoosh.wav", seconds=1.5, freq=880)
+    job_path, _ass = _job(tmp_path, video, with_layers=False)
+    output = tmp_path / "sfx bin dedup out"
+    result = apply_audio_project(
+        output_dir=output,
+        job_state_path=job_path,
+        sfx=[
+            {
+                "asset_id": "sfx_01",
+                "local_path": str(tone),
+                "at_sec": 0.5,
+                "gain_db": -16.0,
+                "max_duration_sec": 1.0,
+            },
+            {
+                "asset_id": "sfx_09",
+                "local_path": str(tone),
+                "at_sec": 3.0,
+                "gain_db": -20.0,
+                "max_duration_sec": 2.0,
+            },
+        ],
+        normalize_dialogue=False,
+        generate_review_html=False,
+    )
+    manifest = read_json_model(Path(result.manifest_path), StageManifest)
+    sfx_assets = [asset for asset in manifest.assets if asset.kind == "sfx"]
+    assert len(sfx_assets) == 2
+    paths = {Path(asset.path).resolve() for asset in sfx_assets}
+    assert len(paths) == 1
+    prepared_name = next(iter(paths)).name
+    # Exactly one prepared SFX WAV exists (no sfx_09 copy with same hash).
+    assert len(list(output.rglob("*.wav"))) == 1
+
+    root = ET.parse(result.kdenlive_path).getroot()
+    main_bin = root.find("playlist[@id='main_bin']")
+    assert main_bin is not None
+    chains = {
+        element.get("id") or "": element
+        for element in root
+        if element.tag in {"chain", "producer"}
+    }
+    bin_sfx_chains = []
+    for entry in main_bin.findall("entry"):
+        producer = chains.get(entry.get("producer") or "")
+        if producer is None:
+            continue
+        resource = _xml_property(producer, "resource")
+        if resource.endswith(".wav"):
+            bin_sfx_chains.append(resource)
+    assert len(bin_sfx_chains) == 1
+    assert bin_sfx_chains[0].endswith(prepared_name)
+
+
+def test_apply_music_tracks_auto_balances_and_microfades(tmp_path: Path) -> None:
+    video = _make_video(tmp_path / "base.mp4", speech=True)
+    tone_a = _make_tone_wav(tmp_path / "bed_a.wav", seconds=2.0, freq=220)
+    tone_b = _make_tone_wav(tmp_path / "bed_b.wav", seconds=2.0, freq=330)
+    job_path, _ass = _job(tmp_path, video, with_layers=False)
+    result = apply_audio_project(
+        output_dir=tmp_path / "auto music tracks out",
+        job_state_path=job_path,
+        music_tracks=[
+            {
+                "asset_id": "music_01",
+                "local_path": str(tone_a),
+                "start_sec": 0.0,
+                "end_sec": 0.0,
+            },
+            {
+                "asset_id": "music_02",
+                "local_path": str(tone_b),
+                "start_sec": 0.0,
+                "end_sec": 0.0,
+            },
+        ],
+        normalize_dialogue=False,
+    )
+    manifest = read_json_model(Path(result.manifest_path), StageManifest)
+    music_assets = [asset for asset in manifest.assets if asset.kind == "music"]
+    assert music_assets
+    spans: dict[str, float] = {}
+    for asset in music_assets:
+        base_id = asset.asset_id.rsplit("_s", 1)[0]
+        spans[base_id] = spans.get(base_id, 0.0) + float(asset.duration_sec)
+    assert spans["music_01"] == pytest.approx(3.0, abs=0.08)
+    assert spans["music_02"] == pytest.approx(3.0, abs=0.08)
+    track0_assets = sorted(
+        (
+            asset
+            for asset in music_assets
+            if asset.asset_id.startswith("music_01")
+        ),
+        key=lambda asset: float(asset.start_sec),
+    )
+    track1_assets = sorted(
+        (
+            asset
+            for asset in music_assets
+            if asset.asset_id.startswith("music_02")
+        ),
+        key=lambda asset: float(asset.start_sec),
+    )
+    assert len(track0_assets) >= 2
+    assert len(track1_assets) >= 2
+    assert track0_assets[0].start_sec == pytest.approx(0.0)
+    assert track0_assets[0].meta["fade_in_frames"] == 30
+    for asset in track0_assets[:-1]:
+        assert int(asset.meta["fade_out_frames"]) <= 2
+    for asset in track0_assets[1:]:
+        assert int(asset.meta["fade_in_frames"]) <= 2
+    for asset in track1_assets[:-1]:
+        assert int(asset.meta["fade_out_frames"]) <= 2
+    for asset in track1_assets[1:]:
+        assert int(asset.meta["fade_in_frames"]) <= 2
+    assert track1_assets[-1].end_sec == pytest.approx(6.0, abs=0.05)
+    assert track1_assets[-1].meta["fade_out_frames"] == 45
+
+
 def test_apply_playlist_tight_ducking_breathes(tmp_path: Path) -> None:
     video = _make_video(tmp_path / "base.mp4", speech=True)
     tone_a = _make_tone_wav(tmp_path / "bed_a.wav", seconds=8.0, freq=220)

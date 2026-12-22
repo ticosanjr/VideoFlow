@@ -12,6 +12,7 @@ from vf_core.cli_bridge import WorkerBridgeError
 from vf_core.env import configure_clean_cli, load_workspace_env
 from vf_core.envelope import strip_final_suffix
 from vf_core.melt import render_kdenlive_mp4
+from vf_core.results_audit import audit_results
 from vf_core.validator import validate_final_project
 
 from . import __version__
@@ -535,6 +536,29 @@ def build_parser() -> argparse.ArgumentParser:
         default="",
     )
     doctor_parser.add_argument("--json", action="store_true")
+
+    resultados_parser = subparsers.add_parser(
+        "resultados",
+        help="auditoria detalhada de artefatos e execuções MCP",
+    )
+    resultados_parser.add_argument(
+        "target_dir",
+        help="pasta de saída (showcase_out) ou projeto a auditar",
+    )
+    resultados_parser.add_argument(
+        "--format",
+        choices=("json", "markdown", "md", "both"),
+        default="json",
+        help="formato da saída no stdout (default: json)",
+    )
+    resultados_parser.add_argument(
+        "--no-write-markdown",
+        "--no-write",
+        dest="write_markdown",
+        action="store_false",
+        default=True,
+        help="não grava RESULTADOS_AUDITORIA.md no diretório auditado",
+    )
     return parser
 
 
@@ -811,6 +835,28 @@ def main(argv: list[str] | None = None) -> int:
             )
             _print(payload)
             return 0 if payload.get("ok") is True else 1
+        if args.command == "resultados":
+            payload = audit_results(
+                args.target_dir,
+                write_markdown=bool(args.write_markdown),
+            )
+            output_format = str(args.format).lower()
+            if not payload.get("ok"):
+                _print(payload)
+                return (
+                    2
+                    if payload.get("error_code") == "target_dir_not_found"
+                    else 1
+                )
+            if output_format in {"markdown", "md"}:
+                print(payload.get("markdown") or "")
+            elif output_format == "both":
+                print(payload.get("markdown") or "")
+                print()
+                _print(payload)
+            else:
+                _print(payload)
+            return 0
     except (WorkerBridgeError, ValueError, OSError) as exc:
         code = getattr(exc, "code", "") or type(exc).__name__
         _print({"ok": False, "error_code": code, "message": str(exc)})

@@ -705,6 +705,114 @@ def test_chapter_title_word_boundary() -> None:
     assert not title.endswith((",", ";", ":"))
     # Short titles untouched.
     assert _chapter_title("curto e direto") == "curto e direto"
+    assert (
+        _chapter_title("Frase limpa com ponto final.")
+        == "Frase limpa com ponto final"
+    )
+    assert "..." not in _chapter_title("Titulo com reticencias ...")
+
+
+def test_extract_chapters_rejects_fragments_and_selects_clean_adjacent(
+    tmp_path: Path,
+) -> None:
+    from vf_core.workspace import extract_chapters_from_job
+
+    transcript_path = tmp_path / "edited_transcript.json"
+    transcript_path.write_text(
+        json.dumps(
+            {
+                "edited_duration_sec": 600.0,
+                "sentences": [
+                    {"edited_start_sec": 0.0, "text": "Abertura do vídeo"},
+                    {"edited_start_sec": 140.0, "text": "Que são deixar..."},
+                    {
+                        "edited_start_sec": 150.0,
+                        "text": "Como configurar o ambiente local",
+                    },
+                    {"edited_start_sec": 230.0, "text": "Deep."},
+                    {
+                        "edited_start_sec": 250.0,
+                        "text": "Revisão completa dos resultados do projeto",
+                    },
+                    {"edited_start_sec": 330.0, "text": "Com..."},
+                    {
+                        "edited_start_sec": 345.0,
+                        "text": "Exportação final e validação do release",
+                    },
+                    {"edited_start_sec": 430.0, "text": "Riot"},
+                    {"edited_start_sec": 480.0, "text": "Sim."},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    job_path = tmp_path / "job_state.json"
+    job_path.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "job_id": "chapter-hygiene",
+                "project_dir": str(tmp_path),
+                "source_video": str(tmp_path / "source.mp4"),
+                "edited_transcript_path": str(transcript_path),
+            }
+        ),
+        encoding="utf-8",
+    )
+    chapters = extract_chapters_from_job(job_path)
+    assert chapters[0] == ("00:00", "Início")
+    titles = [title for _stamp, title in chapters]
+    for bad in ("Deep.", "Com...", "Riot", "Que são deixar..."):
+        assert all(bad not in title for title in titles)
+    assert ("02:30", "Como configurar o ambiente local") in chapters
+    assert (
+        "04:10",
+        "Revisão completa dos resultados do projeto",
+    ) in chapters
+    assert (
+        "05:45",
+        "Exportação final e validação do release",
+    ) in chapters
+    assert ("07:10", "Parte 4") in chapters
+    for _stamp, title in chapters[1:]:
+        assert "..." not in title
+        assert len(title.split()) >= 3 or title.startswith("Parte ")
+
+
+def test_extract_chapters_emits_part_fallback_for_only_fragments(
+    tmp_path: Path,
+) -> None:
+    from vf_core.workspace import extract_chapters_from_job
+
+    transcript_path = tmp_path / "edited_transcript.json"
+    transcript_path.write_text(
+        json.dumps(
+            {
+                "edited_duration_sec": 300.0,
+                "sentences": [
+                    {"edited_start_sec": 0.0, "text": "Abertura"},
+                    {"edited_start_sec": 120.0, "text": "Deep."},
+                    {"edited_start_sec": 121.0, "text": "Sim."},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    job_path = tmp_path / "job_state.json"
+    job_path.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "job_id": "chapter-fallback",
+                "project_dir": str(tmp_path),
+                "source_video": str(tmp_path / "source.mp4"),
+                "edited_transcript_path": str(transcript_path),
+            }
+        ),
+        encoding="utf-8",
+    )
+    chapters = extract_chapters_from_job(job_path)
+    assert chapters == [("00:00", "Início"), ("02:00", "Parte 1")]
 
 
 def test_load_workspace_env_empty_local_filled_from_user(

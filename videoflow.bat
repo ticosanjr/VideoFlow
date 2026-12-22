@@ -3,6 +3,7 @@ setlocal enabledelayedexpansion
 chcp 65001 >nul
 set "PYTHONUTF8=1"
 set "PYTHONIOENCODING=utf-8:replace"
+powershell -NoProfile -Command "$OutputEncoding = [Console]::InputEncoding = [Console]::OutputEncoding = [System.Text.Encoding]::UTF8" >nul 2>nul
 cd /d "%~dp0"
 if not defined HF_HUB_DISABLE_SYMLINKS_WARNING set "HF_HUB_DISABLE_SYMLINKS_WARNING=1"
 if not defined UV_LINK_MODE set "UV_LINK_MODE=copy"
@@ -38,6 +39,7 @@ if /I "%CMD%"=="test-showcase" goto :mode_test_showcase
 if /I "%CMD%"=="showcase" goto :mode_test_showcase
 if /I "%CMD%"=="test" goto :mode_test
 if /I "%CMD%"=="doctor" goto :mode_doctor
+if /I "%CMD%"=="resultados" goto :mode_resultados
 if /I "%CMD%"=="apis" goto :mode_apis
 if /I "%CMD%"=="configure-apis" goto :mode_apis
 if /I "%CMD%"=="repomix" goto :mode_repomix
@@ -48,7 +50,7 @@ goto :usage_error
 :menu
 set "INTERACTIVE=1"
 set "CMD="
-echo ==== VideoFlow 1.0.5 - videoflow.bat ====
+echo ==== VideoFlow 1.0.6 - videoflow.bat ====
 echo Pasta: %ROOT%
 echo [1] Instalar completo (extras + Playwright Chromium + TesteRapido)
 echo [2] Instalar leve (--lite, sem extras CUDA/SigLIP pesados)
@@ -61,6 +63,7 @@ echo [8] Diagnostico do ambiente (health/doctor)
 echo [9] Configurar chaves de API (.env)
 echo [10] Gerar repomix
 echo [11] Gerar release Windows (ZIP + SHA256)
+echo [12] Auditoria detalhada de resultados (/resultados)
 echo [0] Sair
 set "CHOICE="
 set /p "CHOICE=Escolha: "
@@ -75,12 +78,13 @@ if "%CHOICE%"=="8" goto :mode_doctor
 if "%CHOICE%"=="9" goto :mode_apis
 if "%CHOICE%"=="10" goto :mode_repomix
 if "%CHOICE%"=="11" goto :mode_release
+if "%CHOICE%"=="12" goto :mode_resultados
 if "%CHOICE%"=="0" exit /b 0
 echo Opcao invalida.
 goto :menu
 
 :usage_error
-echo Uso: videoflow.bat [install ^| install-lite ^| prepare ^<pasta^> ^| run ^<video^> [args] ^| vault-ui ^| vault-stop ^| vault-import ^| test-quick ^| test-showcase ^| showcase ^| test ^| doctor ^| apis ^| repomix ^| release ^| clean] 1>&2
+echo Uso: videoflow.bat [install ^| install-lite ^| prepare ^<pasta^> ^| run ^<video^> [args] ^| vault-ui ^| vault-stop ^| vault-import ^| test-quick ^| test-showcase ^| showcase ^| test ^| doctor ^| resultados ^<pasta^> ^| apis ^| repomix ^| release ^| clean] 1>&2
 exit /b 2
 
 :mode_install
@@ -106,7 +110,7 @@ goto :install_collect
 
 :install_common
 echo ============================================
-echo  VideoFlow 1.0.5 - instalacao unificada
+echo  VideoFlow 1.0.6 - instalacao unificada
 echo ============================================
 where uv >nul 2>nul
 if errorlevel 1 goto :install_install_uv
@@ -387,6 +391,24 @@ goto :doctor_collect
 
 :doctor_run
 uv run --project "%ROOT%\packages\vf-orchestrator" vf-studio doctor !DOCTOR_ARGS!
+set "RC=%errorlevel%"
+goto :finish
+
+:mode_resultados
+set "RESULTADOS_ARGS="
+:resultados_collect
+if "%~1"=="" goto :resultados_run
+if /I "%~1"=="--no-pause" (
+  set "NO_PAUSE=1"
+  shift
+  goto :resultados_collect
+)
+set "RESULTADOS_ARGS=!RESULTADOS_ARGS! %1"
+shift
+goto :resultados_collect
+
+:resultados_run
+uv run --project "%ROOT%\packages\vf-core" python "%ROOT%\tools\audit_results.py" !RESULTADOS_ARGS!
 set "RC=%errorlevel%"
 goto :finish
 

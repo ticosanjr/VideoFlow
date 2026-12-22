@@ -35,6 +35,14 @@ def _mograph_template_catalog() -> set[str]:
     return native | card_kinds | card_aliases | {"site_3d"}
 
 
+def _camera_fx_catalog() -> set[str]:
+    from typing import get_args
+
+    from vf_mograph.models import CameraFxKind
+
+    return {str(item) for item in get_args(CameraFxKind)}
+
+
 def test_all_recipe_allowed_mograph_templates_exist_in_vf_mograph_catalog() -> None:
     catalog = _mograph_template_catalog()
     recipes = _load_recipes()
@@ -45,6 +53,20 @@ def test_all_recipe_allowed_mograph_templates_exist_in_vf_mograph_catalog() -> N
                 invalid.append(f"{filename}: {template}")
     assert not invalid, (
         "allowed_mograph_templates inexistentes no catálogo do vf-mograph: "
+        + ", ".join(invalid)
+    )
+
+
+def test_all_recipe_allowed_camera_fx_exist_in_vf_mograph_catalog() -> None:
+    catalog = _camera_fx_catalog()
+    recipes = _load_recipes()
+    invalid: list[str] = []
+    for filename, spec in recipes.items():
+        for effect in spec.allowed_camera_fx:
+            if effect not in catalog:
+                invalid.append(f"{filename}: {effect}")
+    assert not invalid, (
+        "allowed_camera_fx inexistentes no catálogo do vf-mograph: "
         + ", ".join(invalid)
     )
 
@@ -120,16 +142,24 @@ def test_recipe_style_invariants_match_plan() -> None:
     assert completo.music_enabled is True
     assert completo.allow_pip_narrator is True
     assert completo.captions_mode != "off"
-    assert set(completo.allowed_camera_fx) == {
-        "zoom_in",
-        "zoom_out",
-        "pan_left",
-        "pan_right",
-        "punch_in",
-        "drift_pan",
-        "drop_in",
-        "drop_out",
-    }
+    assert completo.broll_cadence_sec == (4.0, 8.0)
+    assert completo.mograph_cadence_sec == (4.0, 8.0)
+    assert completo.camera_fx_cadence_sec == (4.0, 8.0)
+    assert set(completo.allowed_camera_fx) == _camera_fx_catalog()
+    assert len(completo.allowed_camera_fx) == 15
+    assert {
+        "lower_third",
+        "stat_card",
+        "metric_grid",
+        "list_timeline",
+        "comparison",
+        "quote",
+        "headline",
+        "code_card",
+        "chart_card",
+        "chapter_title",
+        "site_3d",
+    } <= set(completo.allowed_mograph_templates)
 
     decupar = recipes["decupar.md"]
     assert decupar.broll_enabled is False

@@ -6,10 +6,12 @@ import hashlib
 import html
 import json
 import os
+import re
 import shutil
 import subprocess
 import threading
 import time
+import unicodedata
 import xml.etree.ElementTree as ET
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
@@ -932,19 +934,54 @@ def _relative_link(output_dir: Path, path: Path) -> str:
         return os.path.relpath(target, base).replace(os.sep, "/")
 
 
+_CHAPTER_WORD_RE = re.compile(r"[A-Za-zÀ-ÿ0-9]+")
+_CHAPTER_TRAILING_PUNCTUATION = " .,;:!?…"
+_CHAPTER_BAD_START_WORDS = frozenset(
+    {
+        "que",
+        "com",
+        "e",
+        "mas",
+        "ou",
+        "porque",
+        "entao",
+        "enquanto",
+        "pronto",
+        "ta",
+        "ne",
+    }
+)
+
+
+def _chapter_words(text: str) -> list[str]:
+    return _CHAPTER_WORD_RE.findall(str(text or ""))
+
+
+def _fold_chapter_token(token: str) -> str:
+    decomposed = unicodedata.normalize("NFKD", str(token or ""))
+    stripped = "".join(
+        character
+        for character in decomposed
+        if not unicodedata.combining(character)
+    )
+    return stripped.casefold().strip(_CHAPTER_TRAILING_PUNCTUATION)
+
+
 def _chapter_title(text: str) -> str:
     """Chapter title cut at a word boundary (<= 60 chars).
 
     Never ends mid-word or on a dangling connector/preposition.
     """
-    normalized = " ".join(str(text or "").split())
+    normalized = " ".join(str(text or "").split()).rstrip(
+        _CHAPTER_TRAILING_PUNCTUATION
+    )
     if len(normalized) <= 60:
-        return normalized.rstrip(",;:") or "Capítulo"
+        return normalized or "Capítulo"
     cut = normalized[:60]
     boundary = cut.rfind(" ")
     if boundary > 0:
         cut = cut[:boundary]
-    cut = cut.rstrip(",;:")
+    cut = cut.rstrip(_CHAPTER_TRAILING_PUNCTUATION)
     dangling = {
         "de",
         "da",
@@ -967,8 +1004,63 @@ def _chapter_title(text: str) -> str:
         last = cut.rsplit(" ", 1)[-1].casefold().strip(",;:.")
         if last not in dangling or " " not in cut:
             break
-        cut = cut.rsplit(" ", 1)[0].rstrip(",;:")
-    return cut or "Capítulo"
+        cut = cut.rsplit(" ", 1)[0].rstrip(_CHAPTER_TRAILING_PUNCTUATION)
+    return cut.rstrip(_CHAPTER_TRAILING_PUNCTUATION) or "Capítulo"
+
+
+def _is_clean_chapter_candidate(text: str) -> bool:
+    normalized = " ".join(str(text or "").split()).strip()
+    if not normalized:
+        return False
+    if re.search(r"(?:\.{2,}|…)\s*$", normalized):
+        return False
+    words = _chapter_words(normalized)
+    if len(words) < 4:
+        return False
+    first = _fold_chapter_token(words[0])
+    return first not in _CHAPTER_BAD_START_WORDS
+
+
+def _clean_chapter_title(text: str) -> str:
+    if not _is_clean_chapter_candidate(text):
+        return ""
+    title = _chapter_title(text)
+    if not title or title.casefold() == "capítulo":
+        return ""
+    title = title.rstrip(_CHAPTER_TRAILING_PUNCTUATION)
+    if len(_chapter_words(title)) < 3:
+        return ""
+    return title
+
+
+def _select_clean_chapter_sentence(
+    sentences: Sequence[tuple[float, str]],
+    *,
+    target_start: float,
+    after_sec: float,
+    window_sec: float = 25.0,
+) -> tuple[float, str] | None:
+    best: tuple[float, float, str] | None = None
+    for start, text in sentences:
+        if start <= after_sec + 1e-6:
+            continue
+        distance = abs(start - target_start)
+        if distance > window_sec + 1e-9:
+            continue
+        title = _clean_chapter_title(text)
+        if not title:
+            continue
+        candidate = (distance, start, title)
+        if best is None or candidate[:2] < best[:2]:
+            best = candidate
+    if best is None:
+        return None
+    return best[1], best[2]
+
+
+def _chapter_stamp(seconds: float) -> str:
+    total = max(0, int(seconds))
+    return f"{total // 60:02d}:{total % 60:02d}"
 
 
 def _load_edited_transcript(job_state_path: Path | None) -> dict[str, Any]:
@@ -1010,25 +1102,40 @@ def extract_chapters_from_job(
     """Return ``(MM:SS, title)`` chapters spaced from the edited transcript."""
     transcript = _load_edited_transcript(job_state_path)
     duration = _edited_transcript_duration(transcript)
-    sentences = transcript.get("sentences")
-    if not (isinstance(sentences, list) and duration > 0):
+    raw_sentences = transcript.get("sentences")
+    if not (isinstance(raw_sentences, list) and duration > 0):
         return [("00:00", "Início")]
-    chapters: list[tuple[str, str]] = [("00:00", "Início")]
-    last_chapter_at = 0.0
-    spacing = max(60.0, duration / 8.0)
-    for sentence in sentences:
+    sentences: list[tuple[float, str]] = []
+    for sentence in raw_sentences:
         if not isinstance(sentence, dict):
             continue
         try:
             start = float(sentence.get("edited_start_sec") or 0.0)
         except (TypeError, ValueError):
             continue
+        text = str(sentence.get("text") or "").strip()
+        if not text:
+            continue
+        sentences.append((start, text))
+    sentences.sort(key=lambda item: item[0])
+    chapters: list[tuple[str, str]] = [("00:00", "Início")]
+    last_chapter_at = 0.0
+    spacing = max(60.0, duration / 8.0)
+    for start, _text in sentences:
         if start - last_chapter_at < spacing or start <= 0:
             continue
-        text = str(sentence.get("text") or "").strip()
-        title = _chapter_title(text)
-        chapters.append((f"{int(start // 60):02d}:{int(start % 60):02d}", title))
-        last_chapter_at = start
+        selected = _select_clean_chapter_sentence(
+            sentences,
+            target_start=start,
+            after_sec=last_chapter_at,
+        )
+        if selected is not None:
+            chosen_start, title = selected
+        else:
+            chosen_start = start
+            title = f"Parte {len(chapters)}"
+        chapters.append((_chapter_stamp(chosen_start), title))
+        last_chapter_at = chosen_start
     return chapters
 
 

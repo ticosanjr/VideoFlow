@@ -533,6 +533,7 @@ class CutPlan(BaseModel):
         default_factory=list
     )
     review_patch_path: str = ""
+    review_patch_sha256: str = ""
     revision_origin: str = ""
     analysis_cache_hit: bool = False
     asr_cache_hit: bool = False

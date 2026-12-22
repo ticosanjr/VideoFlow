@@ -1437,6 +1437,98 @@ def test_balanced_protects_glossary_and_content_words_from_auto_drop(
         assert token in kept
 
 
+def test_balanced_protects_multiword_content_node_without_overlap(
+    tmp_path: Path,
+) -> None:
+    media = _media(tmp_path, total_frames=900)
+    normal = [
+        _node(0, "alfa", 0, 4800, clip_id=0, index_in_clip=0),
+        _node(1, "gama", 4800, 9600, clip_id=0, index_in_clip=1),
+    ]
+    hallucination = [
+        _node(
+            2,
+            "deepseek",
+            14400,
+            19200,
+            clip_id=1,
+            index_in_clip=0,
+            flags=["HALLUCINATION"],
+        ),
+        _node(
+            3,
+            "v4",
+            19200,
+            24000,
+            clip_id=1,
+            index_in_clip=1,
+            flags=["HALLUCINATION"],
+        ),
+    ]
+    graph = models.WordGraph(
+        duration_samples=models.seconds_to_samples(media.duration_sec),
+        words=[*normal, *hallucination],
+        clips=[
+            _clip(0, normal),
+            _clip(1, hallucination, flags=["HALLUCINATION"]),
+        ],
+    )
+    work = _write_graph_work(tmp_path, media, graph)
+    plan = planner.build_cut_plan(
+        work,
+        aggressiveness="balanced",
+        auto_drop_hallucinations=True,
+        inspect_long_gaps=False,
+    )
+    assert plan.dropped_word_ids == []
+    assert plan.dropped_clip_ids == []
+    assert plan.stats.auto_dropped_hallucinations == 0
+
+    overlap_dir = tmp_path / "overlap"
+    overlap_dir.mkdir()
+    overlap_media = _media(overlap_dir, total_frames=900)
+    kept_dup = [
+        _node(0, "v4", 0, 4800, clip_id=0, index_in_clip=0),
+        _node(1, "ia", 4800, 9600, clip_id=0, index_in_clip=1),
+    ]
+    flagged_dup = [
+        _node(
+            2,
+            "v4",
+            14400,
+            19200,
+            clip_id=1,
+            index_in_clip=0,
+            flags=["HALLUCINATION"],
+        ),
+        _node(
+            3,
+            "ia",
+            19200,
+            24000,
+            clip_id=1,
+            index_in_clip=1,
+            flags=["HALLUCINATION"],
+        ),
+    ]
+    overlap_graph = models.WordGraph(
+        duration_samples=models.seconds_to_samples(overlap_media.duration_sec),
+        words=[*kept_dup, *flagged_dup],
+        clips=[
+            _clip(0, kept_dup),
+            _clip(1, flagged_dup, flags=["HALLUCINATION"]),
+        ],
+    )
+    overlap_work = _write_graph_work(overlap_dir, overlap_media, overlap_graph)
+    overlap_plan = planner.build_cut_plan(
+        overlap_work,
+        aggressiveness="balanced",
+        auto_drop_hallucinations=True,
+        inspect_long_gaps=False,
+    )
+    assert overlap_plan.dropped_clip_ids == [1]
+
+
 def test_graph_explicit_glossary_prevents_hotword_echo_flag(
     tmp_path: Path,
 ) -> None:
@@ -1497,3 +1589,163 @@ def test_planner_dry_run_and_errors(tmp_path: Path) -> None:
     with pytest.raises(planner.PlannerError, match="work_dir does not exist"):
         planner.build_cut_plan(tmp_path / "missing", inspect_long_gaps=False)
     json.loads(json.dumps(dry_plan.model_dump(mode="json")))
+
+def test_balanced_opening_protected_from_partial_retake_and_glossary_loss(
+    tmp_path: Path,
+) -> None:
+    media = _media(tmp_path, total_frames=900)
+    rms = np.full(900, -60.0, dtype=np.float64)
+    hf = np.full(900, -80.0, dtype=np.float64)
+    opening = ["hoje", "vamos", "usar", "deepseek", "v4", "flash"]
+    later = list(opening)
+    nodes: list[models.WordNode] = []
+    for token in opening:
+        start = len(nodes) * 4800
+        nodes.append(_node(len(nodes), token, start, start + 4800))
+    for token in later:
+        start = 48000 + (len(nodes) - len(opening)) * 4800
+        nodes.append(_node(len(nodes), token, start, start + 4800))
+    built = graph_module.build_word_graph(
+        nodes,
+        [],
+        rms,
+        hf,
+        media_samples=media.duration_samples,
+    )
+    speech = [clip for clip in built.clips if clip.kind == "speech"]
+    assert len(speech) >= 2
+    opening_clip = speech[0]
+    assert opening_clip.retake_group is not None
+    assert "ABORTED" not in opening_clip.flags
+    work = _write_graph_work(tmp_path, media, built)
+    plan = planner.build_cut_plan(
+        work,
+        aggressiveness="balanced",
+        auto_drop_retakes=True,
+        inspect_long_gaps=False,
+    )
+    assert plan.stats.auto_dropped_retakes == 0
+    assert opening_clip.clip_id not in plan.dropped_clip_ids
+    edited = EditedTranscript.model_validate_json(
+        (work / "edited_transcript.json").read_text(encoding="utf-8")
+    )
+    kept = [word.word for sentence in edited.sentences for word in sentence.words]
+    for token in ("deepseek", "v4", "flash"):
+        assert token in kept
+
+
+def test_balanced_opening_genuine_longer_retake_is_still_removed(
+    tmp_path: Path,
+) -> None:
+    media = _media(tmp_path, total_frames=900)
+    rms = np.full(900, -60.0, dtype=np.float64)
+    hf = np.full(900, -80.0, dtype=np.float64)
+    opening = ["hoje", "vamos", "usar", "deepseek", "v4"]
+    later = [*opening, "flash", "completo"]
+    nodes: list[models.WordNode] = []
+    for token in opening:
+        start = len(nodes) * 4800
+        nodes.append(_node(len(nodes), token, start, start + 4800))
+    for token in later:
+        start = 48000 + (len(nodes) - len(opening)) * 4800
+        nodes.append(_node(len(nodes), token, start, start + 4800))
+    built = graph_module.build_word_graph(
+        nodes,
+        [],
+        rms,
+        hf,
+        media_samples=media.duration_samples,
+    )
+    work = _write_graph_work(tmp_path, media, built)
+    plan = planner.build_cut_plan(
+        work,
+        aggressiveness="balanced",
+        auto_drop_retakes=True,
+        inspect_long_gaps=False,
+    )
+    assert plan.stats.auto_dropped_retakes == 1
+    assert set(plan.dropped_word_ids) == set(range(len(opening)))
+    edited = EditedTranscript.model_validate_json(
+        (work / "edited_transcript.json").read_text(encoding="utf-8")
+    )
+    kept = [word.word for sentence in edited.sentences for word in sentence.words]
+    assert kept == later
+
+
+def test_coalesce_short_internal_gaps_merges_brief_pause_only(
+    tmp_path: Path,
+) -> None:
+    short_dir = tmp_path / "short"
+    short_dir.mkdir()
+    _media_info, _graph, work = _single_word_graph(
+        short_dir,
+        [("um", 0, 12000), ("dois", 24000, 36000)],
+        total_frames=900,
+    )
+    merged = planner.build_cut_plan(
+        work,
+        aggressiveness="balanced",
+        word_gap_ms=100,
+        sentence_gap_ms=100,
+        min_cut_silence_ms=150,
+        inspect_long_gaps=False,
+    )
+    assert len(merged.segments) == 1
+    segment = merged.segments[0]
+    assert segment.audio_source_out_sample >= 36000
+    assert segment.source_in_frame == 0
+    assert segment.source_out_frame >= 22
+
+    long_dir = tmp_path / "long"
+    long_dir.mkdir()
+    _media_l, _graph_l, long_work = _single_word_graph(
+        long_dir,
+        [("um", 0, 12000), ("dois", 55200, 67200)],
+        total_frames=900,
+    )
+    split = planner.build_cut_plan(
+        long_work,
+        aggressiveness="balanced",
+        word_gap_ms=100,
+        sentence_gap_ms=100,
+        min_cut_silence_ms=150,
+        inspect_long_gaps=False,
+    )
+    assert len(split.segments) == 2
+
+    tight_dir = tmp_path / "tight"
+    tight_dir.mkdir()
+    _media_t, _graph_t, tight_work = _single_word_graph(
+        tight_dir,
+        [("um", 0, 12000), ("dois", 28800, 40800)],
+        total_frames=900,
+    )
+    tight_plan = planner.build_cut_plan(
+        tight_work,
+        aggressiveness="tight",
+        word_gap_ms=100,
+        sentence_gap_ms=100,
+        min_cut_silence_ms=150,
+        inspect_long_gaps=False,
+    )
+    assert len(tight_plan.segments) == 2
+
+    dropped_dir = tmp_path / "dropped"
+    dropped_dir.mkdir()
+    _media_d, _graph_d, dropped_work = _single_word_graph(
+        dropped_dir,
+        [("um", 0, 12000), ("no", 16000, 20000), ("dois", 24000, 36000)],
+        total_frames=900,
+    )
+    with_drop = planner.build_cut_plan(
+        dropped_work,
+        aggressiveness="balanced",
+        word_gap_ms=100,
+        sentence_gap_ms=100,
+        min_cut_silence_ms=150,
+        discard_word_ids=[1],
+        inspect_long_gaps=False,
+    )
+    assert len(with_drop.segments) == 2
+    assert with_drop.dropped_word_ids == [1]
+
