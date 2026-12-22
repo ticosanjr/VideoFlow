@@ -49,6 +49,110 @@ _REQUIRED_CAMERA_FX: tuple[str, ...] = (
 )
 
 
+_SHOWCASE_FIX_HINTS: dict[str, str] = {
+    "worker_timeout": (
+        "Aumente o timeout do estágio ou reduza o vídeo/particionamento."
+    ),
+    "worker_failed": (
+        "Verifique o detalhe do worker no relatório e rode o comando isolado."
+    ),
+    "worker_launch_failed": (
+        "Confira o ambiente uv/Python e os caminhos do workspace."
+    ),
+    "invalid_worker_response": (
+        "Garanta que o worker imprima apenas JSON objetivo no stdout."
+    ),
+    "invalid_job_state": (
+        "Gere/valide o JobState com caminhos existentes de base timeline e transcript."
+    ),
+    "multi_source_timeline_failed": (
+        "Confira os inputs a_roll/b_roll_source e rode novamente a timeline multi-source."
+    ),
+    "final_validation_failed": (
+        "Corrija os erros de validação do .kdenlive antes de republicar o showcase."
+    ),
+    "decup_needs_review": (
+        "Revise a decupagem e aplique o review patch indicado no review_summary."
+    ),
+    "invalid_edited_duration": (
+        "Regenere o transcript editado com duração maior que zero."
+    ),
+    "short_required_mograph_missing": (
+        "Rode vf-mograph apply-stage no Short e garanta um mograph_manifest_path existente."
+    ),
+    "review_patch_not_found": (
+        "Rode o showcase até NEEDS_REVIEW para gerar review_patch_template.json / "
+        "review_discard_template.json ou informe --cut-review-patch/--decup-review-patch."
+    ),
+    "review_patch_failed": (
+        "Corrija o arquivo de review patch e rode novamente com --resume-review."
+    ),
+    "file_not_found": "Informe um caminho existente e rode o showcase novamente.",
+    "invalid_golden_reference": (
+        "Corrija golden_reference.json conforme o schema GoldenReferenceSpec."
+    ),
+    "showcase_camera_fx_plan_invalid": (
+        "Ajuste o plano explícito de Camera FX para cobrir o catálogo obrigatório."
+    ),
+}
+
+
+def _default_fix_hint(code: str) -> str:
+    cleaned = str(code or "").strip()
+    if cleaned in _SHOWCASE_FIX_HINTS:
+        return _SHOWCASE_FIX_HINTS[cleaned]
+    return (
+        "Consulte o erro no showcase_report.json e rode novamente o estágio "
+        "com os caminhos corrigidos."
+    )
+
+
+def _structured_exception(
+    exc: BaseException,
+    *,
+    stage: str = "",
+    fallback_code: str = "",
+) -> dict[str, str]:
+    if isinstance(exc, ShowcaseError):
+        code = exc.error_code
+        message = exc.message
+        fix_hint = exc.fix_hint
+        exc_stage = exc.stage
+    else:
+        code = str(
+            getattr(exc, "error_code", "")
+            or getattr(exc, "code", "")
+            or fallback_code
+            or type(exc).__name__
+        )
+        message = str(
+            getattr(exc, "message", "")
+            or str(exc)
+            or code
+        )
+        fix_hint = str(
+            getattr(exc, "fix_hint", "")
+            or _default_fix_hint(code)
+        )
+        exc_stage = str(getattr(exc, "stage", "") or "")
+    if (not exc_stage or exc_stage == "showcase") and stage:
+        exc_stage = stage
+    resolved_stage = str(exc_stage or stage or "showcase").strip() or "showcase"
+    return {
+        "stage": resolved_stage,
+        "error_code": code,
+        "message": message,
+        "fix_hint": fix_hint or _default_fix_hint(code),
+    }
+
+
+def _structured_error_text(prefix: str, structured: Mapping[str, Any]) -> str:
+    return (
+        f"{prefix}:{structured.get('error_code', '')}:"
+        f"{structured.get('message', '')}"
+    )
+
+
 class ShowcaseError(RuntimeError):
     """Structured fail-closed showcase error."""
 
@@ -57,10 +161,13 @@ class ShowcaseError(RuntimeError):
         code: str,
         message: str = "",
         *,
+        stage: str = "",
+        fix_hint: str = "",
         details: Mapping[str, Any] | None = None,
         review_summary: Mapping[str, Any] | None = None,
     ) -> None:
         self.code = str(code)
+        self.error_code = self.code
         self.message = str(message or code)
         self.details = dict(details or {})
         raw_review = review_summary
@@ -71,7 +178,23 @@ class ShowcaseError(RuntimeError):
         self.review_summary = (
             dict(raw_review) if isinstance(raw_review, Mapping) else {}
         )
+        raw_stage = str(stage or self.details.get("stage") or "").strip()
+        self.stage = raw_stage or "showcase"
+        raw_hint = str(
+            fix_hint
+            or self.details.get("fix_hint")
+            or ""
+        ).strip()
+        self.fix_hint = raw_hint or _default_fix_hint(self.code)
         super().__init__(f"{self.code}: {self.message}")
+
+    def to_dict(self) -> dict[str, str]:
+        return {
+            "stage": self.stage,
+            "error_code": self.error_code,
+            "message": self.message,
+            "fix_hint": self.fix_hint,
+        }
 
 
 def _write_json_atomic(path: Path, payload: Any) -> Path:
@@ -502,12 +625,14 @@ def _run_decup_with_fallback(
             raise ShowcaseError(
                 retry_code,
                 retry_message,
+                stage="decup",
                 details=retry_details,
                 review_summary=retry_review,
             )
     raise ShowcaseError(
         code,
         message,
+        stage="decup",
         details=details,
         review_summary=review,
     )
@@ -524,6 +649,183 @@ def _vault_env_extra(
         return {}
     resolved = Path(str(vault_data_dir)).expanduser().resolve()
     return {"VF_VAULT_DATA_DIR": str(resolved)}
+
+
+_REVIEW_PATCH_TEMPLATES: dict[str, str] = {
+    "vf_cut": "review_patch_template.json",
+    "vf_decup": "review_discard_template.json",
+}
+
+
+def _normalize_review_patch_path(raw: Path | str | None) -> Path | None:
+    if raw is None:
+        return None
+    cleaned = str(raw).strip()
+    if not cleaned:
+        return None
+    if cleaned.startswith("@"):
+        cleaned = cleaned[1:].strip()
+    if not cleaned:
+        return None
+    path = Path(cleaned).expanduser()
+    if not path.is_absolute():
+        path = (Path.cwd() / path).resolve()
+    else:
+        path = path.resolve()
+    return path
+
+
+def _find_review_patch_template(
+    showcase_out: Path,
+    engine: str,
+) -> Path | None:
+    filename = _REVIEW_PATCH_TEMPLATES.get(engine, "")
+    if not filename:
+        return None
+    engine_out = _engine_output_dir(showcase_out, engine)
+    candidates = (
+        engine_out / "_dados" / "intermediarios" / "decup_work" / filename,
+        engine_out / "decup_work" / filename,
+        showcase_out / "inputs" / engine / filename,
+    )
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate.resolve()
+    return None
+
+
+def _resolve_review_patches(
+    *,
+    showcase_out: Path,
+    resume_review: bool,
+    cut_review_patch: Path | str | None,
+    decup_review_patch: Path | str | None,
+) -> dict[str, Path | None]:
+    resolved: dict[str, Path | None] = {
+        "vf_cut": None,
+        "vf_decup": None,
+    }
+    explicit = {
+        "vf_cut": _normalize_review_patch_path(cut_review_patch),
+        "vf_decup": _normalize_review_patch_path(decup_review_patch),
+    }
+    for engine, path in explicit.items():
+        if path is None:
+            continue
+        if not path.is_file():
+            raise ShowcaseError(
+                "review_patch_not_found",
+                f"Review patch explícito de {engine} não encontrado: {path}",
+                stage="review",
+            )
+        resolved[engine] = path
+    if resume_review:
+        for engine in ("vf_cut", "vf_decup"):
+            if resolved[engine] is None:
+                resolved[engine] = _find_review_patch_template(
+                    showcase_out,
+                    engine,
+                )
+        if not any(path is not None for path in resolved.values()):
+            raise ShowcaseError(
+                "review_patch_not_found",
+                "Nenhum review_patch_template.json/review_discard_template.json "
+                "nem patch explícito foi encontrado para --resume-review.",
+                stage="review",
+                fix_hint=_SHOWCASE_FIX_HINTS["review_patch_not_found"],
+            )
+    return resolved
+
+
+def _review_patch_work_dir(engine_out: Path) -> Path | None:
+    for candidate in (
+        engine_out / "_dados" / "intermediarios" / "decup_work",
+        engine_out / "decup_work",
+    ):
+        if candidate.is_dir() and (candidate / "cut_plan.json").is_file():
+            return candidate.resolve()
+    return None
+
+
+def _apply_review_patch_for_engine(
+    *,
+    workspace: Path,
+    engine: str,
+    engine_out: Path,
+    patch_path: Path,
+) -> dict[str, Any]:
+    work_dir = _review_patch_work_dir(engine_out)
+    if work_dir is None:
+        raise ShowcaseError(
+            "review_patch_not_found",
+            f"decup_work/cut_plan.json ausente para {engine}: "
+            f"{engine_out / '_dados' / 'intermediarios' / 'decup_work'}",
+            stage="review",
+            fix_hint=_SHOWCASE_FIX_HINTS["review_patch_not_found"],
+        )
+    if engine == "vf_cut":
+        package = "vf-cut"
+        binary = "vf-cut"
+        args = [
+            "plan",
+            str(work_dir),
+            "--review-patch",
+            f"@{patch_path}",
+            "--update-mode",
+            "merge",
+            "--no-inspect-long-gaps",
+        ]
+    else:
+        package = "vf-decup"
+        binary = "vf-decup"
+        args = [
+            "plan",
+            str(work_dir),
+            "--discard-ranges",
+            f"@{patch_path}",
+            "--update-mode",
+            "merge",
+            "--no-inspect-long-gaps",
+        ]
+    payload = _invoke_worker_json(
+        workspace,
+        package,
+        binary,
+        args,
+        timeout=600.0,
+    )
+    if payload.get("ok") is not True:
+        code = str(
+            payload.get("error_code")
+            or payload.get("code")
+            or "review_patch_failed"
+        )
+        message = str(
+            payload.get("error")
+            or payload.get("message")
+            or code
+        )
+        raise ShowcaseError(
+            code,
+            message,
+            stage="review",
+            fix_hint=str(payload.get("fix_hint") or ""),
+            details={"review_patch_path": str(patch_path)},
+        )
+    return {
+        "engine": engine,
+        "ok": True,
+        "work_dir": str(work_dir),
+        "review_patch_path": str(patch_path.resolve()),
+        "revision_origin": str(
+            payload.get("revision_origin") or "review_patch"
+        ),
+        "applied_discard_ranges": (
+            payload.get("applied_discard_ranges")
+            if isinstance(payload.get("applied_discard_ranges"), list)
+            else []
+        ),
+    }
 
 
 def _run_worker_json(
@@ -564,21 +866,50 @@ def _run_worker_json(
         raise ShowcaseError(
             "worker_timeout",
             f"{binary}: timeout após {timeout}s",
+            stage="worker",
         ) from exc
     except OSError as exc:
         raise ShowcaseError(
             "worker_launch_failed",
             f"{binary}: {exc}",
+            stage="worker",
         ) from exc
+    payload: Any = None
+    try:
+        payload = fixtures._extract_json(completed.stdout)
+    except fixtures.FixtureError:
+        payload = None
+    if isinstance(payload, dict):
+        error_code = str(payload.get("error_code") or "").strip()
+        if completed.returncode == 0:
+            return payload
+        if payload.get("ok") is False and error_code:
+            payload.setdefault(
+                "fix_hint",
+                str(
+                    payload.get("fix_hint")
+                    or _default_fix_hint(error_code)
+                ),
+            )
+            return payload
     if completed.returncode != 0:
         detail = (completed.stderr or completed.stdout or "").strip()
         raise ShowcaseError(
             "worker_failed",
             f"{binary}: exit {completed.returncode}: {detail[-800:]}",
+            stage=str(
+                payload.get("stage") if isinstance(payload, dict) else ""
+            ),
+            fix_hint=str(
+                payload.get("fix_hint") if isinstance(payload, dict) else ""
+            ),
         )
-    payload = fixtures._extract_json(completed.stdout)
     if not isinstance(payload, dict):
-        raise ShowcaseError("invalid_worker_response", f"{binary}: não é objeto")
+        raise ShowcaseError(
+            "invalid_worker_response",
+            f"{binary}: não é objeto",
+            stage="worker",
+        )
     return payload
 
 
@@ -900,6 +1231,7 @@ def _engine_inputs(
     a_roll: Path,
     b_roll_source: Path,
     stem: str,
+    include_b_roll_source: bool = True,
 ) -> list[Any]:
     from vf_core.contracts import MediaInputSpec
 
@@ -908,20 +1240,24 @@ def _engine_inputs(
         a_roll,
         input_dir / f"{stem}_{engine}{a_roll.suffix or '.mp4'}",
     )
-    return [
+    inputs: list[Any] = [
         MediaInputSpec(
             path=str(engine_input),
             role="a_roll",
             label="a_roll",
         ),
-        MediaInputSpec(
-            path=str(b_roll_source.resolve()),
-            role="b_roll_source",
-            label="broll_pool",
-            start_sec=0.0,
-            end_sec=3.0,
-        ),
     ]
+    if include_b_roll_source:
+        inputs.append(
+            MediaInputSpec(
+                path=str(b_roll_source.resolve()),
+                role="b_roll_source",
+                label="broll_pool",
+                start_sec=0.0,
+                end_sec=3.0,
+            )
+        )
+    return inputs
 
 
 def _camera_fx_catalog_slots(
@@ -1016,6 +1352,219 @@ def _plan_sfx_records(
             }
         )
     return records
+
+
+def _merge_intervals(
+    intervals: Sequence[tuple[float, float]],
+) -> list[tuple[float, float]]:
+    ordered = sorted(
+        (max(0.0, float(start)), max(0.0, float(end)))
+        for start, end in intervals
+        if float(end) > float(start)
+    )
+    merged: list[tuple[float, float]] = []
+    for start, end in ordered:
+        if not merged or start > merged[-1][1] + 1e-9:
+            merged.append((start, end))
+            continue
+        previous_start, previous_end = merged[-1]
+        merged[-1] = (previous_start, max(previous_end, end))
+    return merged
+
+
+def _subtract_intervals(
+    start: float,
+    end: float,
+    blockers: Sequence[tuple[float, float]],
+) -> list[tuple[float, float]]:
+    if end <= start:
+        return []
+    free: list[tuple[float, float]] = []
+    cursor = float(start)
+    for block_start, block_end in _merge_intervals(blockers):
+        if block_end <= start or block_start >= end:
+            continue
+        clipped_start = max(block_start, start)
+        clipped_end = min(block_end, end)
+        if clipped_start > cursor + 1e-9:
+            free.append((cursor, clipped_start))
+        cursor = max(cursor, clipped_end)
+        if cursor >= end:
+            break
+    if cursor < end - 1e-9:
+        free.append((cursor, end))
+    return free
+
+
+def _scene_map_screen_windows(
+    scene_map: Any,
+    duration: float,
+) -> list[tuple[float, float]]:
+    windows: list[tuple[float, float]] = []
+    for segment in getattr(scene_map, "segments", ()) or ():
+        if not bool(getattr(segment, "is_screen_recording", False)):
+            continue
+        start = max(0.0, float(getattr(segment, "start_sec", 0.0)))
+        end = min(float(duration), float(getattr(segment, "end_sec", 0.0)))
+        if end > start:
+            windows.append((start, end))
+    return _merge_intervals(windows)
+
+
+def _fit_plan_brolls_to_scene_map(
+    plan: Any,
+    scene_map: Any,
+    *,
+    duration: float | None = None,
+) -> Any:
+    """Move explicit-plan B-roll slots into non-screen_recording windows."""
+    if scene_map is None:
+        return plan
+    total = float(
+        duration
+        if duration is not None and float(duration) > 0
+        else getattr(plan, "edited_duration_sec", 0.0)
+    )
+    if total <= 0:
+        return plan
+    screen_windows = _scene_map_screen_windows(scene_map, total)
+    if not screen_windows:
+        return plan
+    free_windows = _subtract_intervals(0.0, total, screen_windows)
+    brolls = list(getattr(plan, "brolls", ()) or ())
+    if not brolls or not free_windows:
+        return plan
+    mograph_windows = [
+        (float(item.start_sec), float(item.end_sec))
+        for item in (getattr(plan, "mographs", ()) or ())
+        if float(item.end_sec) > float(item.start_sec)
+    ]
+    camera_windows = [
+        (float(item.start_sec), float(item.end_sec))
+        for item in (getattr(plan, "camera_fx", ()) or ())
+        if float(item.end_sec) > float(item.start_sec)
+    ]
+
+    def _overlaps_screen(start: float, end: float) -> bool:
+        return any(
+            start < screen_end - 1e-9 and end > screen_start + 1e-9
+            for screen_start, screen_end in screen_windows
+        )
+
+    fixed_windows = [*mograph_windows, *camera_windows]
+    overlapping_indexes: list[int] = []
+    for index, broll in enumerate(brolls):
+        start = float(broll.start_sec)
+        end = float(broll.end_sec)
+        if _overlaps_screen(start, end):
+            overlapping_indexes.append(index)
+        else:
+            fixed_windows.append((start, end))
+    if not overlapping_indexes:
+        return plan
+    blockers = list(fixed_windows)
+    adjusted: dict[int, Any] = {}
+    for index in overlapping_indexes:
+        broll = brolls[index]
+        start = float(broll.start_sec)
+        end = float(broll.end_sec)
+        span = max(0.0, end - start)
+        if span <= 0:
+            blockers.append((start, end))
+            continue
+        available = _subtract_intervals(0.0, total, [*screen_windows, *blockers])
+        best_start: float | None = None
+        best_distance: float | None = None
+        for gap_start, gap_end in available:
+            if gap_end - gap_start < span - 1e-9:
+                continue
+            candidate_start = max(
+                gap_start,
+                min(max(start, gap_start), gap_end - span),
+            )
+            distance = abs(candidate_start - start)
+            if (
+                best_distance is None
+                or distance < best_distance - 1e-9
+                or (
+                    abs(distance - best_distance) <= 1e-9
+                    and best_start is not None
+                    and candidate_start < best_start
+                )
+            ):
+                best_start = candidate_start
+                best_distance = distance
+        if best_start is None:
+            blockers.append((start, end))
+            continue
+        new_start = round(best_start, 6)
+        new_end = round(min(total, best_start + span), 6)
+        if new_end <= new_start:
+            blockers.append((start, end))
+            continue
+        adjusted[index] = broll.model_copy(
+            update={"start_sec": new_start, "end_sec": new_end}
+        )
+        blockers.append((new_start, new_end))
+    if not adjusted:
+        return plan
+    updated_brolls = [
+        adjusted.get(index, broll) for index, broll in enumerate(brolls)
+    ]
+    return plan.model_copy(update={"brolls": updated_brolls})
+
+
+def _ensure_showcase_scene_map(
+    engine_out: Path,
+    job_path: Path,
+    job: Any,
+) -> Any:
+    """Load or build scene_map.json before creating the explicit plan."""
+    from vf_core.contracts import JobState, read_json_model, write_json_atomic
+    from vf_core.envelope import BaseTimeline
+    from vf_core.scene_map import build_scene_map, load_scene_map
+    from vf_core.workspace import ensure_project_layout
+
+    if job is not None:
+        try:
+            existing = load_scene_map(job)
+        except Exception:  # noqa: BLE001 - fall through to rebuild
+            existing = None
+        if existing is not None:
+            return existing
+    raw_base = str(getattr(job, "base_timeline_path", "") or "").strip()
+    if not raw_base:
+        return None
+    base_path = Path(raw_base).expanduser()
+    if not base_path.is_absolute():
+        base_path = job_path.parent / base_path
+    if not base_path.is_file():
+        return None
+    try:
+        base = read_json_model(base_path, BaseTimeline)
+    except (OSError, ValueError):
+        return None
+    layout = ensure_project_layout(engine_out)
+    scene_path = layout.state_dir / "scene_map.json"
+    try:
+        from vf_core.ffmpeg import CoreMediaError
+
+        scene_map = build_scene_map(base, scene_path)
+    except (CoreMediaError, OSError, ValueError):
+        return None
+    try:
+        current_job = (
+            job
+            if isinstance(job, JobState)
+            else read_json_model(job_path, JobState)
+        )
+        updated = current_job.model_copy(
+            update={"scene_map_path": str(scene_path.resolve())}
+        )
+        write_json_atomic(job_path, updated)
+    except (OSError, ValueError):
+        pass
+    return scene_map
 
 
 def _augment_plan_with_broll_sfx(
@@ -1233,6 +1782,7 @@ def _install_pre_revised_job_state(
         raise ShowcaseError(
             "invalid_job_state",
             f"JobState inválido ou incompleto em {source_path}",
+            stage="decup",
         )
     job, asset_paths = loaded
     transcript_path = asset_paths.get("edited_transcript_path")
@@ -1241,6 +1791,7 @@ def _install_pre_revised_job_state(
         raise ShowcaseError(
             "invalid_job_state",
             f"JobState sem edited_transcript_path válido: {source_path}",
+            stage="decup",
         )
     base: BaseTimeline | None = None
     if base_path is not None and base_path.is_file():
@@ -1252,21 +1803,30 @@ def _install_pre_revised_job_state(
         raise ShowcaseError(
             "invalid_job_state",
             f"JobState sem base_timeline_path válido: {source_path}",
+            stage="decup",
         )
     profile = base.profile
     try:
-        timeline = attach_auxiliary_inputs(
+        timeline, consolidated_inputs = attach_auxiliary_inputs(
             base,
             list(inputs),
             profile,
+            return_inputs=True,
         )
     except Exception as exc:  # noqa: BLE001 - fail-closed multi-source
-        raise ShowcaseError("multi_source_timeline_failed", str(exc)) from exc
-    if not timeline.multi_source_mode:
+        raise ShowcaseError(
+            "multi_source_timeline_failed",
+            str(exc),
+            stage="decup",
+        ) from exc
+    if not timeline.multi_source or not timeline.multi_source_mode:
         timeline = timeline.model_copy(
             update={
                 "multi_source": True,
-                "multi_source_mode": "multi_source_single_project",
+                "multi_source_mode": (
+                    timeline.multi_source_mode
+                    or "multi_source_single_project"
+                ),
             }
         )
     timeline_path = layout.state_dir / f"{stem}_base_timeline.json"
@@ -1289,7 +1849,7 @@ def _install_pre_revised_job_state(
             "decup_engine": engine,
             "aspect_preset": "landscape_16_9",
             "safe_area": safe_area_for("landscape_16_9"),
-            "inputs": list(inputs),
+            "inputs": consolidated_inputs,
             "source_video": timeline.source_video,
             "base_video": timeline.source_video,
             "base_timeline_path": str(timeline_path.resolve()),
@@ -1306,6 +1866,65 @@ def _install_pre_revised_job_state(
     write_json_atomic(canonical, updated)
     (layout.state_dir / "studio_state.json").unlink(missing_ok=True)
     return canonical.resolve()
+
+
+def _ensure_engine_job_inputs(
+    job_path: Path,
+    inputs: Sequence[Any],
+) -> None:
+    """Persist consolidated inputs and ``multi_source`` timeline flags."""
+    from vf_core.contracts import JobState, MediaInputSpec, read_json_model, write_json_atomic
+    from vf_core.envelope import BaseTimeline
+    from vf_core.multi_source import merge_media_inputs
+
+    if not job_path.is_file():
+        return
+    try:
+        job = read_json_model(job_path, JobState)
+    except (OSError, ValueError):
+        return
+    normalized = [
+        item
+        if isinstance(item, MediaInputSpec)
+        else MediaInputSpec.model_validate(item)
+        for item in inputs
+    ]
+    merged = merge_media_inputs(job.inputs, normalized)
+    updates: dict[str, Any] = {}
+    if merged != job.inputs:
+        updates["inputs"] = merged
+    if job.base_timeline_path:
+        base_path = Path(job.base_timeline_path).expanduser()
+        if not base_path.is_absolute():
+            base_path = job_path.parent / base_path
+        if base_path.is_file():
+            try:
+                base = read_json_model(base_path, BaseTimeline)
+            except (OSError, ValueError):
+                base = None
+            if base is not None and any(
+                spec.role == "b_roll_source" for spec in merged
+            ):
+                base_updates: dict[str, Any] = {}
+                roles = list(base.input_roles)
+                for spec in merged:
+                    if spec.role not in roles:
+                        roles.append(spec.role)
+                if roles != base.input_roles:
+                    base_updates["input_roles"] = roles
+                if not base.multi_source:
+                    base_updates["multi_source"] = True
+                if not base.multi_source_mode:
+                    base_updates["multi_source_mode"] = (
+                        "multi_source_single_project"
+                    )
+                if base_updates:
+                    write_json_atomic(
+                        base_path,
+                        base.model_copy(update=base_updates),
+                    )
+    if updates:
+        write_json_atomic(job_path, job.model_copy(update=updates))
 
 
 def _run_engine(
@@ -1327,6 +1946,9 @@ def _run_engine(
     auto_approve_clean: bool = False,
     pre_revised_job_state: Path | None = None,
     decup_cache_dir: Path | str | None = None,
+    no_broll_source: bool = False,
+    resume_review: bool = False,
+    review_patch: Path | None = None,
 ) -> dict[str, Any]:
     _ = decup_cache_dir
     from vf_core.contracts import JobState, read_json_model
@@ -1341,6 +1963,7 @@ def _run_engine(
         a_roll=a_roll,
         b_roll_source=b_roll_source,
         stem=stem,
+        include_b_roll_source=not no_broll_source,
     )
     engine_input = Path(inputs[0].path)
     if llm_configured:
@@ -1370,7 +1993,7 @@ def _run_engine(
     ):
         studio.worker_runner = _structured_worker_runner
     base_kwargs: dict[str, Any] = {
-        "mode": "multi_source",
+        "mode": "single" if no_broll_source else "multi_source",
         "inputs": inputs,
         "output_dir": str(engine_out),
         "channel_profile": "bernardes_ai",
@@ -1414,6 +2037,15 @@ def _run_engine(
         )
 
     decup_work_dir = engine_out / "_dados" / "intermediarios" / "decup_work"
+    review_patch_info: dict[str, Any] | None = None
+    if review_patch is not None:
+        review_patch_info = _apply_review_patch_for_engine(
+            workspace=workspace,
+            engine=engine,
+            engine_out=engine_out,
+            patch_path=Path(review_patch).expanduser().resolve(),
+        )
+    _ = resume_review
     try:
         decup_report, execution_mode = _run_decup_with_fallback(
             studio=studio,
@@ -1437,12 +2069,18 @@ def _run_engine(
         else ("cache" if decup_cache_hit else "native")
     )
     job_path = Path(decup_report.job_state_path)
+    _ensure_engine_job_inputs(job_path, inputs)
     job = read_json_model(job_path, JobState)
     transcript_path = Path(job.edited_transcript_path)
     transcript = _read_json(transcript_path)
     duration = float(transcript.get("edited_duration_sec") or 0.0)
     if duration <= 0.0:
-        raise ShowcaseError("invalid_edited_duration", f"{duration}")
+        raise ShowcaseError(
+            "invalid_edited_duration",
+            f"{duration}",
+            stage="decup",
+        )
+    scene_map = _ensure_showcase_scene_map(engine_out, job_path, job)
     plan_path: Path | None = None
     planner_mode = "llm_api" if llm_configured else "explicit_plan"
     if not llm_configured:
@@ -1454,6 +2092,12 @@ def _run_engine(
             recipe_slug=RECIPE_SLUG,
             screenshot_path=screenshot_path,
         )
+        if scene_map is not None:
+            plan = _fit_plan_brolls_to_scene_map(
+                plan,
+                scene_map,
+                duration=duration,
+            )
         plan = _ensure_full_showcase_plan(
             plan,
             duration=duration,
@@ -1477,8 +2121,11 @@ def _run_engine(
         raise ShowcaseError(
             str(first.get("code") or "pipeline_failed"),
             str(first.get("message") or "media stages failed"),
+            stage=str(first.get("stage") or "pipeline"),
+            fix_hint=str(first.get("fix_hint") or ""),
         )
     job_path = Path(rest_report.job_state_path or job_path)
+    _ensure_engine_job_inputs(job_path, inputs)
     job = read_json_model(job_path, JobState)
     final_path = (
         Path(rest_report.final_kdenlive_path)
@@ -1497,6 +2144,7 @@ def _run_engine(
         raise ShowcaseError(
             "final_validation_failed",
             "; ".join(str(item) for item in validation.get("errors") or []),
+            stage="validation",
         )
     transcript_doc = _read_json(Path(job.edited_transcript_path))
     words_kept = 0
@@ -1547,6 +2195,12 @@ def _run_engine(
             if plan_path is not None
             else (job_path.parent / "edit_plan.json")
         ),
+        "review_patch": review_patch_info or {},
+        "review_patch_path": (
+            str(review_patch_info.get("review_patch_path") or "")
+            if isinstance(review_patch_info, Mapping)
+            else ""
+        ),
         "decup_report": decup_report.model_dump(mode="json"),
         "pipeline_report": rest_report.model_dump(mode="json"),
     }
@@ -1583,7 +2237,8 @@ def _audit_engine_effects(
     engine: str,
     summary: dict[str, Any],
     plan_path: Path,
-    b_roll_source: Path,
+    b_roll_source: Path | None = None,
+    include_b_roll_source: bool = True,
 ) -> dict[str, Any]:
     from vf_core.contracts import JobState, StageManifest, read_json_model
     from vf_core.envelope import BaseTimeline
@@ -1668,7 +2323,7 @@ def _audit_engine_effects(
     ]
     input_roles = [str(item.role) for item in job.inputs]
     base_has_pool = False
-    if base is not None:
+    if base is not None and b_roll_source is not None:
         for asset in base.assets:
             try:
                 if Path(asset.path).resolve() == b_roll_source.resolve():
@@ -1717,7 +2372,15 @@ def _audit_engine_effects(
             if effect:
                 camera_meta_effects.add(effect)
     v3_pip_entries = _count_v3_pip_entries(xml_text)
-    checks: dict[str, bool] = {
+    multi_source_check: bool | str = (
+        (
+            "b_roll_source" in input_roles
+            and ((base is not None and base.multi_source) or base_has_pool)
+        )
+        if include_b_roll_source and b_roll_source is not None
+        else "not_applicable"
+    )
+    checks: dict[str, Any] = {
         "camera_fx_v1": bool(camera_meta_effects),
         **{
             f"camera_fx_{effect}": (
@@ -1730,10 +2393,7 @@ def _audit_engine_effects(
         "broll_image_ken_burns": bool(broll_images) and bool(broll_ken_burns),
         "narrator_pip_v3": bool(pip_assets),
         "pip_v3_synthesized": v3_pip_entries >= 1,
-        "multi_source_b_roll_source": (
-            "b_roll_source" in input_roles
-            and ((base is not None and base.multi_source) or base_has_pool)
-        ),
+        "multi_source_b_roll_source": multi_source_check,
         "mograph_webm_alpha": len(has_alpha_motion) >= 1,
         "mograph_cards": bool(
             plan_templates.intersection({"lower_third", "kpi_counter"})
@@ -1747,10 +2407,26 @@ def _audit_engine_effects(
         "audio_sfx_peak_synced": len(audio_sfx) >= 2 and bool(sfx_aligned),
         "captions_ass_safe_area": captions_ok and "avfilter.subtitles" in xml_text,
     }
+    not_applicable_checks = [
+        key
+        for key, value in checks.items()
+        if value == "not_applicable"
+    ]
     return {
         "engine": engine,
-        "ok": all(bool(value) for value in checks.values()),
-        "checks": {key: bool(value) for key, value in checks.items()},
+        "ok": all(
+            value is True or value == "not_applicable"
+            for value in checks.values()
+        ),
+        "checks": {
+            key: (
+                "not_applicable"
+                if value == "not_applicable"
+                else bool(value)
+            )
+            for key, value in checks.items()
+        },
+        "not_applicable_checks": not_applicable_checks,
         "camera_fx_effects": sorted(camera_meta_effects),
         "plan_camera_fx_effects": sorted(plan_camera_effects),
         "counts": {
@@ -1922,13 +2598,14 @@ def _showcase_bottom_media_paths(
     fallback: Path,
 ) -> list[str]:
     discovered = _discover_applied_broll_paths(vf_cut_job_path)
-    if len(discovered) < 2:
-        raw_clips = shorts_media.get("vault_clips")
-        if isinstance(raw_clips, (list, tuple)):
-            for raw in raw_clips:
-                path = Path(str(raw)).expanduser()
-                if path.is_file() and str(path.resolve()) not in discovered:
-                    discovered.append(str(path.resolve()))
+    raw_clips = shorts_media.get("vault_clips")
+    if isinstance(raw_clips, (list, tuple)):
+        for raw in raw_clips:
+            path = Path(str(raw)).expanduser()
+            if path.is_file():
+                resolved = str(path.resolve())
+                if resolved not in discovered:
+                    discovered.append(resolved)
     if not discovered and fallback.is_file():
         discovered.append(str(fallback.resolve()))
     return discovered[:8]
@@ -1959,9 +2636,13 @@ def _short_audio_media_files(
     for key in (
         "sfx_files",
         "sfx_whoosh",
+        "sfx_whoosh_2",
         "sfx_pop",
+        "sfx_pop_2",
         "sfx_impact",
+        "sfx_hit_2",
         "sfx_click",
+        "sfx_click_2",
     ):
         _collect(shorts_media.get(key))
     return music_files, list(collected)
@@ -2023,6 +2704,7 @@ def _enrich_showcase_short(
     recipe: Any = None,
     fallback_duration: float = 8.0,
     fallback_source_video: str = "",
+    sfx_rotation_index: int | None = None,
 ) -> tuple[dict[str, Any], list[str], list[str]]:
     """Attach 9:16 MoGraph, captions and ducked Vault audio to one Short."""
     from vf_core.contracts import safe_area_for
@@ -2031,7 +2713,31 @@ def _enrich_showcase_short(
 
     errors: list[str] = []
     warnings: list[str] = []
-    info: dict[str, Any] = {}
+    info: dict[str, Any] = {
+        "mograph_manifest_path": "",
+        "error_details": [],
+    }
+    structured_errors: list[dict[str, str]] = []
+    info["error_details"] = structured_errors
+
+    def _push_error(
+        prefix: str,
+        *,
+        stage: str,
+        error_code: str,
+        message: str,
+        fix_hint: str = "",
+    ) -> dict[str, str]:
+        structured = {
+            "stage": stage,
+            "error_code": error_code,
+            "message": message,
+            "fix_hint": fix_hint or _default_fix_hint(error_code),
+        }
+        structured_errors.append(structured)
+        errors.append(_structured_error_text(prefix, structured))
+        return structured
+
     if vault_data_dir is not None and str(vault_data_dir).strip():
         vault_data_dir = Path(str(vault_data_dir)).expanduser().resolve()
     payload_map = payload if isinstance(payload, Mapping) else {}
@@ -2097,6 +2803,7 @@ def _enrich_showcase_short(
     mograph_enabled = (
         True if recipe is None else bool(getattr(recipe, "mograph_enabled", True))
     )
+    info["mograph_required"] = bool(mograph_enabled)
     mograph_asset_id = f"{short_name}_lower_third"
     if mograph_enabled:
         template = "lower_third"
@@ -2143,15 +2850,24 @@ def _enrich_showcase_short(
                 vault_data_dir=vault_data_dir,
             )
         except Exception as exc:  # noqa: BLE001 - fail-closed report
+            structured_exc = _structured_exception(
+                exc,
+                stage="short_mograph_render",
+            )
             render_payload = {
                 "ok": False,
-                "error_code": type(exc).__name__,
-                "message": str(exc),
+                "error_code": structured_exc["error_code"],
+                "message": structured_exc["message"],
+                "fix_hint": structured_exc["fix_hint"],
+                "stage": structured_exc["stage"],
             }
         warnings.extend(_payload_warnings(render_payload))
         if render_payload.get("ok") is True and render_payload.get("has_alpha") is False:
-            errors.append(
-                f"short_{short_name}_mograph_alpha_missing:mograph_alpha_missing"
+            info["mograph_error"] = _push_error(
+                f"short_{short_name}_mograph_alpha_missing",
+                stage="short_mograph_render",
+                error_code="mograph_alpha_missing",
+                message="WebM de MoGraph sem alpha VP9 real",
             )
         elif render_payload.get("ok") is not True:
             code = str(
@@ -2159,7 +2875,21 @@ def _enrich_showcase_short(
                 or render_payload.get("error")
                 or "render_failed"
             )
-            errors.append(f"short_{short_name}_mograph_failed:{code}")
+            message = str(
+                render_payload.get("message")
+                or render_payload.get("error")
+                or code
+            )
+            info["mograph_error"] = _push_error(
+                f"short_{short_name}_mograph_failed",
+                stage=str(
+                    render_payload.get("stage")
+                    or "short_mograph_render"
+                ),
+                error_code=code,
+                message=message,
+                fix_hint=str(render_payload.get("fix_hint") or ""),
+            )
         else:
             raw_path = str(
                 render_payload.get("path")
@@ -2177,9 +2907,11 @@ def _enrich_showcase_short(
                 from vf_core.ffmpeg import probe_webm_has_alpha
 
                 if not probe_webm_has_alpha(resolved_webm):
-                    errors.append(
-                        f"short_{short_name}_mograph_alpha_missing:"
-                        "mograph_alpha_missing"
+                    info["mograph_error"] = _push_error(
+                        f"short_{short_name}_mograph_alpha_missing",
+                        stage="short_mograph_render",
+                        error_code="mograph_alpha_missing",
+                        message="WebM de MoGraph sem alpha VP9 real",
                     )
                     render_payload = {"ok": False}
             if render_payload.get("ok") is True:
@@ -2225,7 +2957,6 @@ def _enrich_showcase_short(
                                 "end_sec": fx_end,
                                 "approved": True,
                                 "aspect_preset": "portrait_9_16",
-                                "reason": "camera_fx zoom_in curto",
                                 "provider": "vf-mograph",
                                 "creator": "vf-mograph",
                                 "license": "generated",
@@ -2233,14 +2964,13 @@ def _enrich_showcase_short(
                         )
                 _write_json_atomic(items_path, motion_items)
                 apply_args = [
-                    "apply",
+                    "apply-stage",
                     "--output-dir",
                     str(project_dir),
                     "--job-state",
                     str(job_state_path),
                     "--items",
                     str(items_path),
-                    "--review",
                     "--fallback-matte-error",
                 ]
                 if source_video:
@@ -2255,10 +2985,16 @@ def _enrich_showcase_short(
                         vault_data_dir=vault_data_dir,
                     )
                 except Exception as exc:  # noqa: BLE001 - fail-closed report
+                    structured_exc = _structured_exception(
+                        exc,
+                        stage="short_mograph_apply",
+                    )
                     apply_payload = {
                         "ok": False,
-                        "error_code": type(exc).__name__,
-                        "message": str(exc),
+                        "error_code": structured_exc["error_code"],
+                        "message": structured_exc["message"],
+                        "fix_hint": structured_exc["fix_hint"],
+                        "stage": structured_exc["stage"],
                     }
                 warnings.extend(_payload_warnings(apply_payload))
                 if apply_payload.get("ok") is not True:
@@ -2267,8 +3003,20 @@ def _enrich_showcase_short(
                         or apply_payload.get("error")
                         or "apply_failed"
                     )
-                    errors.append(
-                        f"short_{short_name}_mograph_apply_failed:{code}"
+                    message = str(
+                        apply_payload.get("message")
+                        or apply_payload.get("error")
+                        or code
+                    )
+                    info["mograph_error"] = _push_error(
+                        f"short_{short_name}_mograph_apply_failed",
+                        stage=str(
+                            apply_payload.get("stage")
+                            or "short_mograph_apply"
+                        ),
+                        error_code=code,
+                        message=message,
+                        fix_hint=str(apply_payload.get("fix_hint") or ""),
                     )
                 info["mograph_webm_path"] = str(resolved_webm.resolve())
                 info["mograph_manifest_path"] = str(
@@ -2312,10 +3060,16 @@ def _enrich_showcase_short(
                 vault_data_dir=vault_data_dir,
             )
         except Exception as exc:  # noqa: BLE001 - fail-closed report
+            structured_exc = _structured_exception(
+                exc,
+                stage="short_captions",
+            )
             captions_payload = {
                 "ok": False,
-                "error_code": type(exc).__name__,
-                "message": str(exc),
+                "error_code": structured_exc["error_code"],
+                "message": structured_exc["message"],
+                "fix_hint": structured_exc["fix_hint"],
+                "stage": structured_exc["stage"],
             }
         warnings.extend(_payload_warnings(captions_payload))
         if captions_payload.get("ok") is not True:
@@ -2324,7 +3078,20 @@ def _enrich_showcase_short(
                 or captions_payload.get("error")
                 or "captions_failed"
             )
-            errors.append(f"short_{short_name}_captions_failed:{code}")
+            message = str(
+                captions_payload.get("message")
+                or captions_payload.get("error")
+                or code
+            )
+            _push_error(
+                f"short_{short_name}_captions_failed",
+                stage=str(
+                    captions_payload.get("stage") or "short_captions"
+                ),
+                error_code=code,
+                message=message,
+                fix_hint=str(captions_payload.get("fix_hint") or ""),
+            )
         else:
             info["captions_ass_path"] = str(
                 captions_payload.get("ass_path") or ""
@@ -2368,8 +3135,17 @@ def _enrich_showcase_short(
         )
     sfx_placements: list[dict[str, Any]] = []
     if sfx_enabled and sfx_files:
+        if sfx_rotation_index is None:
+            _sfx_offset = sum(ord(ch) for ch in short_name) % len(sfx_files)
+        else:
+            _sfx_offset = (max(0, int(sfx_rotation_index)) * 2) % len(sfx_files)
+        _rotated_sfx = (
+            [*sfx_files[_sfx_offset:], *sfx_files[:_sfx_offset]]
+            if _sfx_offset
+            else list(sfx_files)
+        )
         _previous_sfx_at: float | None = None
-        for index, sfx_path in enumerate(sfx_files[:2]):
+        for index, sfx_path in enumerate(_rotated_sfx[:2]):
             fraction = 0.08 if index == 0 else 0.68
             at_sec = min(
                 max(0.1, duration * fraction),
@@ -2390,10 +3166,10 @@ def _enrich_showcase_short(
             category = (
                 "pop"
                 if "pop" in stem
-                else "impact"
-                if "impact" in stem
                 else "click"
                 if "click" in stem
+                else "hit"
+                if "hit" in stem or "impact" in stem
                 else "whoosh"
             )
             uses_mograph_event = bool(index == 0 and mograph_enabled)
@@ -2463,10 +3239,16 @@ def _enrich_showcase_short(
             vault_data_dir=vault_data_dir,
         )
     except Exception as exc:  # noqa: BLE001 - fail-closed report
+        structured_exc = _structured_exception(
+            exc,
+            stage="short_audio",
+        )
         audio_payload = {
             "ok": False,
-            "error_code": type(exc).__name__,
-            "message": str(exc),
+            "error_code": structured_exc["error_code"],
+            "message": structured_exc["message"],
+            "fix_hint": structured_exc["fix_hint"],
+            "stage": structured_exc["stage"],
         }
     warnings.extend(_payload_warnings(audio_payload))
     if audio_payload.get("ok") is not True:
@@ -2475,7 +3257,18 @@ def _enrich_showcase_short(
             or audio_payload.get("error")
             or "audio_failed"
         )
-        errors.append(f"short_{short_name}_audio_failed:{code}")
+        message = str(
+            audio_payload.get("message")
+            or audio_payload.get("error")
+            or code
+        )
+        _push_error(
+            f"short_{short_name}_audio_failed",
+            stage=str(audio_payload.get("stage") or "short_audio"),
+            error_code=code,
+            message=message,
+            fix_hint=str(audio_payload.get("fix_hint") or ""),
+        )
     else:
         info["audio_manifest_path"] = str(
             audio_payload.get("manifest_path") or ""
@@ -2509,7 +3302,13 @@ def _create_shorts(
     projects_dir.mkdir(parents=True, exist_ok=True)
     errors: list[str] = []
     outputs: dict[str, str] = {}
-    meta: dict[str, Any] = {"jobs": {}, "warnings": [], "effects": {}}
+    meta: dict[str, Any] = {
+        "jobs": {},
+        "warnings": [],
+        "effects": {},
+        "errors": [],
+        "error_details": [],
+    }
 
     def _payload_warnings(payload: Mapping[str, Any]) -> list[str]:
         raw = payload.get("warnings")
@@ -2579,8 +3378,10 @@ def _create_shorts(
                         max(0.2, float(vf_cut_duration or 9.0)),
                     ),
                     fallback_source_video=str(b_roll_source),
+                    sfx_rotation_index=0,
                 )
             )
+            derived_info.update(_short_tracking_fields(derived))
             meta["warnings"].extend(derived_warnings)
             errors.extend(derived_errors)
             meta["effects"]["derived"] = derived_info
@@ -2665,8 +3466,10 @@ def _create_shorts(
                     recipe=recipe,
                     fallback_duration=standalone_fallback_duration,
                     fallback_source_video=short_vertical_path,
+                    sfx_rotation_index=1,
                 )
             )
+            standalone_info.update(_short_tracking_fields(standalone))
             meta["warnings"].extend(standalone_warnings)
             errors.extend(standalone_errors)
             meta["effects"]["standalone"] = standalone_info
@@ -2684,7 +3487,10 @@ def _create_shorts(
         ("short_02", "split_screen"),
         ("short_03", "screen_speaker_split"),
     )
-    for short_name, legacy_layout in legacy_specs:
+    for legacy_index, (short_name, legacy_layout) in enumerate(
+        legacy_specs,
+        start=2,
+    ):
         legacy_command = [
             "create",
             "--output-dir",
@@ -2699,6 +3505,10 @@ def _create_shorts(
             short_name,
             "--no-track-face",
         ]
+        if legacy_layout == "split_screen" and len(bottom_paths) >= 6:
+            legacy_command.extend(
+                ["--bottom-media-paths", ",".join(bottom_paths)]
+            )
         legacy_payload = _invoke_worker_json(
             workspace,
             "vf-shorts",
@@ -2738,8 +3548,10 @@ def _create_shorts(
                     max(0.2, float(vf_cut_duration or 9.0)),
                 ),
                 fallback_source_video=str(b_roll_source),
+                sfx_rotation_index=legacy_index,
             )
         )
+        legacy_info.update(_short_tracking_fields(legacy_payload))
         meta["warnings"].extend(legacy_warnings)
         errors.extend(legacy_errors)
         meta["effects"][short_name] = legacy_info
@@ -2748,6 +3560,14 @@ def _create_shorts(
             outputs[short_name] = str(target.resolve())
         except Exception as exc:  # noqa: BLE001 - fail-closed report
             errors.append(f"{short_name}_compile_failed:{type(exc).__name__}")
+    meta["errors"] = list(errors)
+    meta["error_details"] = [
+        dict(entry)
+        for effect in (meta.get("effects") or {}).values()
+        if isinstance(effect, Mapping)
+        for entry in (effect.get("error_details") or [])
+        if isinstance(entry, Mapping)
+    ]
     _write_json_atomic(shorts_dir / "shorts_meta.json", meta)
     return outputs, errors
 
@@ -3116,8 +3936,20 @@ def _manual_decisions_for_engine(
     trims = plan.get("applied_trims")
     confirm_drop = plan.get("confirm_drop_clip_ids")
     confirm_verify = plan.get("confirm_verify_clip_ids")
+    raw_applied_ranges = plan.get("applied_discard_ranges")
+    applied_discard_ranges = (
+        [
+            dict(item)
+            for item in raw_applied_ranges
+            if isinstance(item, Mapping)
+        ]
+        if isinstance(raw_applied_ranges, list)
+        else []
+    )
     raw_ranges = plan.get("discard_ranges")
-    if isinstance(raw_ranges, list):
+    if isinstance(raw_applied_ranges, list):
+        discard_ranges_count = len(raw_applied_ranges)
+    elif isinstance(raw_ranges, list):
         discard_ranges_count = len(raw_ranges)
     else:
         removed = plan.get("removed_segments")
@@ -3141,10 +3973,13 @@ def _manual_decisions_for_engine(
     review_patch_path = ""
     if isinstance(raw_patch, str) and raw_patch.strip():
         patch_candidate = Path(raw_patch).expanduser()
-        if not patch_candidate.is_absolute() and plan_path is not None:
-            candidate = plan_path.parent / patch_candidate
-            if candidate.exists():
-                patch_candidate = candidate
+        if not patch_candidate.is_absolute():
+            if plan_path is not None:
+                candidate = plan_path.parent / patch_candidate
+                if candidate.exists():
+                    patch_candidate = candidate
+            if not patch_candidate.is_absolute():
+                patch_candidate = patch_candidate.resolve()
         review_patch_path = str(patch_candidate)
     return {
         "origin": str(origin or "native"),
@@ -3158,7 +3993,270 @@ def _manual_decisions_for_engine(
         ),
         "discard_ranges_count": discard_ranges_count,
         "review_patch_path": review_patch_path,
+        "applied_discard_ranges": applied_discard_ranges,
     }
+
+
+_STAGE_SUMMARY_KEYS: tuple[str, ...] = (
+    "audio",
+    "broll",
+    "mograph",
+    "captions",
+)
+_STAGE_ORDER_KEYS: tuple[str, ...] = (
+    "decup",
+    "plan",
+    "broll",
+    "mograph",
+    "audio",
+    "captions",
+    "shorts",
+    "finalize",
+)
+
+
+def _stage_order(name: str) -> tuple[int, str]:
+    try:
+        return (_STAGE_ORDER_KEYS.index(name), name)
+    except ValueError:
+        return (len(_STAGE_ORDER_KEYS), name)
+
+
+def _disabled_stages_from_warnings(
+    warnings: Sequence[Any],
+) -> set[str]:
+    disabled: set[str] = set()
+    for raw in warnings:
+        text = str(raw or "").casefold()
+        if not text:
+            continue
+        for stage in ("broll", "mograph", "audio", "captions"):
+            if (
+                f"{stage}_disabled_by_recipe" in text
+                or f"{stage}_disabled_by_profile" in text
+            ):
+                disabled.add(stage)
+    return disabled
+
+
+def _job_payload_from_summary(summary: Mapping[str, Any]) -> dict[str, Any]:
+    raw_job = str(summary.get("job_state_path") or "").strip()
+    if not raw_job:
+        return {}
+    return _read_json_object_safe(Path(raw_job))
+
+
+def _job_manifest_paths(job_payload: Mapping[str, Any]) -> dict[str, str]:
+    raw = job_payload.get("manifests")
+    if not isinstance(raw, Mapping):
+        return {}
+    return {
+        str(key): str(value)
+        for key, value in raw.items()
+        if str(value or "").strip()
+    }
+
+
+def _build_stage_transparency(
+    engines: Mapping[str, Mapping[str, Any]],
+) -> tuple[dict[str, Any], list[str], list[str]]:
+    stages_summary: dict[str, Any] = {
+        stage: {} for stage in _STAGE_SUMMARY_KEYS
+    }
+    disabled_all: set[str] = set()
+    reused_all: set[str] = set()
+    for engine in ("vf_cut", "vf_decup"):
+        raw_summary = engines.get(engine)
+        summary = raw_summary if isinstance(raw_summary, Mapping) else {}
+        raw_pipeline = summary.get("pipeline_report")
+        pipeline = (
+            raw_pipeline if isinstance(raw_pipeline, Mapping) else {}
+        )
+        raw_skipped: list[str] = []
+        for source in (
+            pipeline.get("stages_skipped"),
+            summary.get("stages_skipped"),
+        ):
+            if isinstance(source, list):
+                for item in source:
+                    text = str(item or "").strip()
+                    if text and text not in raw_skipped:
+                        raw_skipped.append(text)
+        explicit_reused: set[str] = set()
+        for source in (
+            pipeline.get("stages_reused_from_previous_run"),
+            summary.get("stages_reused_from_previous_run"),
+        ):
+            if isinstance(source, list):
+                explicit_reused.update(
+                    str(item).strip()
+                    for item in source
+                    if str(item or "").strip()
+                )
+        warnings: list[Any] = []
+        for source in (
+            pipeline.get("warnings"),
+            summary.get("warnings"),
+        ):
+            if isinstance(source, list):
+                warnings.extend(source)
+        job_payload = _job_payload_from_summary(summary)
+        job_skipped = {
+            str(item).strip()
+            for item in (job_payload.get("skipped_stages") or [])
+            if str(item or "").strip()
+        } if isinstance(job_payload.get("skipped_stages"), list) else set()
+        disabled = set(_disabled_stages_from_warnings(warnings))
+        disabled.update(job_skipped.intersection(raw_skipped))
+        reused = (set(raw_skipped) - disabled) | explicit_reused
+        disabled -= explicit_reused
+        disabled_all.update(disabled)
+        reused_all.update(reused)
+        raw_artifacts = pipeline.get("artifacts")
+        artifacts = (
+            raw_artifacts if isinstance(raw_artifacts, Mapping) else {}
+        )
+        manifest_paths = _job_manifest_paths(job_payload)
+        manifest_keys = {
+            "broll": "broll",
+            "mograph": "motion",
+            "audio": "audio",
+            "captions": "captions",
+        }
+        for stage in _STAGE_SUMMARY_KEYS:
+            raw_entry = artifacts.get(stage)
+            entry = dict(raw_entry) if isinstance(raw_entry, Mapping) else {}
+            entry["engine"] = engine
+            if stage in reused:
+                entry["status"] = (
+                    entry.get("status") or "reused_from_previous_run"
+                )
+                entry["reused_from_previous_run"] = True
+            elif stage in disabled:
+                entry["status"] = "skipped"
+                entry["skipped"] = True
+            else:
+                entry.setdefault(
+                    "status",
+                    "completed"
+                    if summary.get("ok") is True
+                    else "failed",
+                )
+            if not entry.get("manifest_path"):
+                manifest_path = manifest_paths.get(
+                    manifest_keys[stage], ""
+                )
+                if manifest_path:
+                    entry["manifest_path"] = manifest_path
+            stages_summary[stage][engine] = entry
+    reused_sorted = sorted(reused_all, key=_stage_order)
+    skipped_sorted = sorted(disabled_all - reused_all, key=_stage_order)
+    return stages_summary, skipped_sorted, reused_sorted
+
+
+def _discover_input_copies(showcase_out: Path) -> list[str]:
+    root = showcase_out / "inputs"
+    if not root.is_dir():
+        return []
+    copies: list[str] = []
+    for candidate in sorted(root.rglob("*.mp4")):
+        if not candidate.is_file():
+            continue
+        try:
+            copies.append(candidate.relative_to(showcase_out).as_posix())
+        except ValueError:
+            copies.append(str(candidate))
+    return copies
+
+
+def _short_tracking_fields(payload: Mapping[str, Any]) -> dict[str, Any]:
+    fields: dict[str, Any] = {}
+    for key in (
+        "tracking_method",
+        "tracking_mode",
+        "tracking_reason",
+        "segment_tracking",
+        "speaker_cx_median",
+        "speaker_x_hint",
+        "face_points",
+    ):
+        value = payload.get(key)
+        if value is not None and value != "":
+            fields[key] = value
+    return fields
+
+
+def _shorts_tracking_summary(
+    shorts_meta: Mapping[str, Any],
+    short_jobs: Mapping[str, Any],
+) -> dict[str, Any]:
+    summary: dict[str, Any] = {}
+    raw_effects = shorts_meta.get("effects")
+    effects = raw_effects if isinstance(raw_effects, Mapping) else {}
+    keys = [
+        "derived",
+        "standalone",
+        "short_01",
+        "short_02",
+        "short_03",
+    ]
+    for key in effects:
+        if str(key) not in keys:
+            keys.append(str(key))
+    tracking_keys = (
+        "tracking_method",
+        "tracking_mode",
+        "tracking_reason",
+        "segment_tracking",
+        "speaker_cx_median",
+        "speaker_x_hint",
+        "face_points",
+    )
+    for key in keys:
+        entry: dict[str, Any] = {}
+        info = effects.get(key)
+        if isinstance(info, Mapping):
+            for field in tracking_keys:
+                if field in info and info[field] is not None:
+                    entry[field] = info[field]
+        if not entry:
+            raw_job = str(short_jobs.get(key) or "").strip()
+            if raw_job:
+                job_payload = _read_json_object_safe(Path(raw_job))
+                raw_manifest = _job_manifest_paths(job_payload).get("shorts")
+                if raw_manifest:
+                    manifest_path = Path(raw_manifest).expanduser()
+                    if not manifest_path.is_absolute():
+                        job_parent = Path(raw_job).parent
+                        candidates = [
+                            job_parent / manifest_path,
+                            Path(
+                                str(job_payload.get("project_dir") or "")
+                            ).expanduser()
+                            / manifest_path,
+                        ]
+                        manifest_path = next(
+                            (
+                                candidate
+                                for candidate in candidates
+                                if candidate.is_file()
+                            ),
+                            manifest_path,
+                        )
+                    manifest_payload = _read_json_object_safe(
+                        manifest_path
+                    )
+                    raw_meta = manifest_payload.get("meta")
+                    if isinstance(raw_meta, Mapping):
+                        for field in tracking_keys:
+                            if (
+                                field in raw_meta
+                                and raw_meta[field] is not None
+                            ):
+                                entry[field] = raw_meta[field]
+        if entry:
+            summary[key] = entry
+    return summary
 
 
 def _review_checklist_path_from_summary(
@@ -3196,6 +4294,11 @@ def _finalize_needs_review_report(
     execution_modes: Mapping[str, str],
     cache: Mapping[str, Any],
     manual_decisions: Mapping[str, Any],
+    error_details: Sequence[Mapping[str, Any]] | None = None,
+    stages_summary: Mapping[str, Any] | None = None,
+    stages_skipped: Sequence[str] | None = None,
+    stages_reused_from_previous_run: Sequence[str] | None = None,
+    input_copies: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     review_summary = (
         dict(decup_needs_review_state.get("review_summary") or {})
@@ -3233,6 +4336,19 @@ def _finalize_needs_review_report(
         "decup_needs_review": dict(decup_needs_review_state),
         "decup_origin": dict(decup_origin),
         "manual_decisions": dict(manual_decisions),
+        "stages_summary": {
+            "audio": {},
+            "broll": {},
+            "mograph": {},
+            "captions": {},
+            **dict(stages_summary or {}),
+        },
+        "stages_skipped": list(stages_skipped or []),
+        "stages_reused_from_previous_run": list(
+            stages_reused_from_previous_run or []
+        ),
+        "input_copies": list(input_copies or []),
+        "shorts_tracking_summary": {},
         "planner_mode_used": planner_mode_used,
         "melt_executed": False,
         "melt_available": find_melt() is not None,
@@ -3257,6 +4373,9 @@ def _finalize_needs_review_report(
         "validation": {},
         "warnings": sorted(dict.fromkeys(str(item) for item in warnings)),
         "errors": list(errors),
+        "error_details": [
+            dict(item) for item in (error_details or [])
+        ],
         "outputs": {
             "showcase_report": str(
                 (showcase_out / "showcase_report.json").resolve()
@@ -3593,6 +4712,84 @@ def _validate_published_project(
         }
 
 
+def _short_requires_mograph(key: str, recipe: Any = None) -> bool:
+    if key not in {"derived", "standalone"}:
+        return False
+    if recipe is not None and hasattr(recipe, "mograph_enabled"):
+        if not bool(recipe.mograph_enabled):
+            return False
+    return True
+
+
+def _short_manifest_exists(
+    raw_path: str,
+    short_meta: Mapping[str, Any] | None,
+) -> bool:
+    cleaned = str(raw_path or "").strip()
+    if not cleaned:
+        return False
+    candidate = Path(cleaned).expanduser()
+    if not candidate.is_absolute():
+        base_raw = str((short_meta or {}).get("project_dir") or "").strip()
+        if base_raw:
+            candidate = Path(base_raw).expanduser() / candidate
+    return candidate.is_file()
+
+
+def _apply_short_validation_gate(
+    result: dict[str, Any],
+    *,
+    key: str,
+    short_meta: Mapping[str, Any] | None,
+    recipe: Any = None,
+) -> dict[str, Any]:
+    require_mograph = _short_requires_mograph(key, recipe)
+    result["require_mograph"] = require_mograph
+    if not require_mograph:
+        result["mograph_manifest_path"] = ""
+        return result
+    meta = short_meta if isinstance(short_meta, Mapping) else {}
+    raw_manifest = str(meta.get("mograph_manifest_path") or "").strip()
+    result["mograph_manifest_path"] = raw_manifest
+    if _short_manifest_exists(raw_manifest, meta):
+        return result
+    raw_error = meta.get("mograph_error")
+    error_payload = raw_error if isinstance(raw_error, Mapping) else {}
+    error_code = str(
+        error_payload.get("error_code")
+        or "short_required_mograph_missing"
+    )
+    message = str(
+        error_payload.get("message")
+        or f"MoGraph obrigatório ausente no Short {key}"
+    )
+    fix_hint = str(
+        error_payload.get("fix_hint")
+        or _default_fix_hint("short_required_mograph_missing")
+    )
+    existing = [
+        str(item)
+        for item in (result.get("errors") or [])
+        if str(item).strip()
+    ]
+    result["ok"] = False
+    result["errors"] = [
+        "short_required_mograph_missing",
+        *[
+            item
+            for item in existing
+            if item != "short_required_mograph_missing"
+        ],
+    ]
+    result["error_code"] = error_code
+    result["message"] = message
+    result["fix_hint"] = fix_hint
+    result["stage"] = str(
+        error_payload.get("stage") or "shorts_validation"
+    )
+    return result
+
+
 def _decup_origin_for_summary(summary: Any) -> str:
     if not isinstance(summary, Mapping):
         return "native"
@@ -3677,6 +4874,35 @@ def _dashboard_status_banner(report: Mapping[str, Any]) -> str:
         if stage_aborted
         else ""
     )
+    transparency_html_parts: list[str] = []
+    for key in (
+        "stages_summary",
+        "stages_skipped",
+        "stages_reused_from_previous_run",
+        "manual_decisions",
+        "input_copies",
+        "shorts_tracking_summary",
+    ):
+        value = report.get(key)
+        if value is None:
+            continue
+        rendered_value = _escape(
+            json.dumps(
+                value,
+                ensure_ascii=False,
+                sort_keys=True,
+                default=str,
+            )
+        )
+        transparency_html_parts.append(
+            f"<p><strong>{_escape(key)}:</strong> "
+            f"<code>{rendered_value}</code></p>"
+        )
+    transparency_html = (
+        f"<section class=\"transparency\">{''.join(transparency_html_parts)}</section>"
+        if transparency_html_parts
+        else ""
+    )
     return (
         f'<section class="composite-banner {css}" '
         f'data-composite-status="{_escape(status)}" '
@@ -3697,7 +4923,7 @@ def _dashboard_status_banner(report: Mapping[str, Any]) -> str:
         f"{_escape(report.get('planner_mode_used') or 'explicit_plan')} · "
         f"<strong>melt_executed:</strong> "
         f"{_escape(report.get('melt_executed'))}</p>"
-        f"{reasons_html}{review_html}</section>\n"
+        f"{reasons_html}{review_html}{transparency_html}</section>\n"
     )
 
 
@@ -3779,7 +5005,7 @@ def _write_dashboard(
     )
     content = (
         "<!doctype html>\n<html lang=\"pt-BR\"><head><meta charset=\"utf-8\">"
-        "<title>VideoFlow 1.0.4 — Showcase Dual</title>"
+        "<title>VideoFlow 1.0.5 — Showcase Dual</title>"
         "<style>body{font-family:system-ui,sans-serif;margin:24px;"
         "background:#0f172a;color:#f8fafc;}a{color:#38bdf8;}"
         "ul{line-height:1.9;}.composite-banner{padding:12px 16px;"
@@ -3789,7 +5015,7 @@ def _write_dashboard(
         ".composite-banner.fail{background:#fee2e2;}pre{white-space:pre-wrap;}"
         "</style></head><body>"
         f"{banner}"
-        "<h1>VideoFlow 1.0.4 — Showcase Dual</h1>"
+        "<h1>VideoFlow 1.0.5 — Showcase Dual</h1>"
         f"<p>Status composto: <strong>{_escape(composite_label)}</strong>"
         f" · melt_executed: {_escape(report.get('melt_executed'))}"
         f" · missing_effects: {_escape(report.get('missing_effects'))}</p>"
@@ -4484,16 +5710,174 @@ def _write_final_validation_report(
     return legacy_target, root_target, payload
 
 
+def _generate_synthetic_only_video(
+    target: Path,
+    *,
+    duration_sec: float = 6.0,
+) -> Path:
+    """Create a deterministic short synthetic video with spoken audio."""
+    ffmpeg = fixtures._require_tool("ffmpeg")
+    work_dir = Path(tempfile.mkdtemp(prefix="vf_showcase_synth_work_"))
+    try:
+        speech_wav = fixtures._generate_speech_wav(
+            ffmpeg,
+            work_dir / "speech.wav",
+            work_dir,
+        )
+        dest = Path(target)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        fixtures._run(
+            [
+                ffmpeg,
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                (
+                    f"testsrc2=size={fixtures.BROLL_WIDTH}x{fixtures.BROLL_HEIGHT}"
+                    f":rate=30:duration={float(duration_sec):.3f}"
+                ),
+                "-i",
+                str(speech_wav),
+                "-t",
+                f"{float(duration_sec):.3f}",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "128k",
+                "-ar",
+                str(fixtures.SAMPLE_RATE),
+                "-ac",
+                "2",
+                str(dest),
+            ],
+            timeout=120.0,
+        )
+        return dest
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
+
+
+def _validate_synthetic_only_smoke(
+    temp_root: Path,
+    *,
+    workspace: Path,
+) -> dict[str, Any]:
+    """Validate 6 s synthetic video + fixtures + vault + explicit plan."""
+    from vf_core import VaultEnumCatalog, validate_edit_plan
+    from vf_core.ffmpeg import probe_media
+    from vf_core.recipe_spec import load_recipe_spec
+
+    synthetic_video = temp_root / "synthetic_6s.mp4"
+    if not synthetic_video.is_file():
+        _generate_synthetic_only_video(synthetic_video, duration_sec=6.0)
+    video_probe = probe_media(synthetic_video)
+    video_duration = float(video_probe.duration_sec)
+    if video_duration < 5.3:
+        raise ShowcaseError(
+            "synthetic_only_video_too_short",
+            f"{video_duration:.3f}s",
+        )
+    if not video_probe.has_audio:
+        raise ShowcaseError(
+            "synthetic_only_video_missing_audio",
+            str(synthetic_video),
+        )
+    fixture_result = fixtures.generate_fixtures(
+        temp_root,
+        synthetic=True,
+        force=True,
+        seed_vault=True,
+        workspace_root=workspace,
+        duration_hint=6.0,
+    )
+    vault_info = fixture_result.get("vault")
+    if not isinstance(vault_info, Mapping):
+        raise ShowcaseError("synthetic_only_vault_missing", "vault_info")
+    vault_enum = VaultEnumCatalog.model_validate(vault_info["catalog"])
+    recipe = load_recipe_spec(workspace / "recipes" / f"{RECIPE_SLUG}.md")
+    plan = fixtures.build_showcase_edit_plan(
+        edited_duration_sec=6.0,
+        recipe=recipe,
+        vault_enum=vault_enum,
+        vault_info=dict(vault_info),
+        recipe_slug=RECIPE_SLUG,
+        screenshot_path=str(Path(fixture_result["media"]["site_screenshot"])),
+    )
+    violations = validate_edit_plan(plan, recipe, vault_enum, 6.0)
+    if violations:
+        detail = "; ".join(
+            f"{item.code}@{item.field_path}"
+            for item in violations[:8]
+        )
+        raise ShowcaseError("synthetic_only_plan_invalid", detail)
+    return {
+        "ok": True,
+        "synthetic_only": True,
+        "video": str(synthetic_video),
+        "video_duration_sec": round(video_duration, 3),
+        "video_has_audio": bool(video_probe.has_audio),
+        "fixture_manifest_path": str(
+            Path(fixture_result.get("manifest_path") or "")
+        ),
+        "vault_data_dir": str(fixture_result.get("vault_data_dir") or ""),
+        "plan_valid": True,
+        "brolls": len(plan.brolls),
+        "mographs": len(plan.mographs),
+        "sfx": len(plan.sfx),
+        "music": len(plan.music),
+        "warnings": [],
+        "errors": [],
+    }
+
+
+def run_synthetic_only_smoke(
+    *,
+    workspace_root: Path | str | None = None,
+    auto_approve_clean: bool = True,
+) -> dict[str, Any]:
+    """Generate a 6 s synthetic video in <tmp> and run the showcase smoke."""
+    temp_root = Path(tempfile.mkdtemp(prefix="vf_showcase_synthetic_"))
+    try:
+        _generate_synthetic_only_video(
+            temp_root / "synthetic_6s.mp4",
+            duration_sec=6.0,
+        )
+        return run_showcase(
+            temp_root,
+            synthetic=True,
+            workspace_root=workspace_root,
+            auto_approve_clean=auto_approve_clean,
+            synthetic_only=True,
+        )
+    finally:
+        shutil.rmtree(temp_root, ignore_errors=True)
+
+
 def run_showcase(
     target_dir: Path | str,
     *,
     synthetic: bool = False,
     workspace_root: Path | str | None = None,
-    auto_approve_clean: bool = False,
+    auto_approve_clean: bool = True,
     decup_cache_dir: Path | str | None = None,
     keep_out: bool = False,
     cut_job_state: Path | str | None = None,
     decup_job_state: Path | str | None = None,
+    no_broll_source: bool = False,
+    resume_review: bool = False,
+    cut_review_patch: Path | str | None = None,
+    decup_review_patch: Path | str | None = None,
+    synthetic_only: bool = False,
 ) -> dict[str, Any]:
     """Run the full dual showcase and write ``showcase_out/showcase_report.json``."""
     from vf_core.env import load_workspace_env
@@ -4513,6 +5897,8 @@ def run_showcase(
     if not target.is_absolute():
         target = (Path.cwd() / target).resolve()
     target.mkdir(parents=True, exist_ok=True)
+    if synthetic_only:
+        return _validate_synthetic_only_smoke(target, workspace=workspace)
 
     def _validated_job_state(
         raw: Path | str | None,
@@ -4535,6 +5921,12 @@ def run_showcase(
     cut_job_path = _validated_job_state(cut_job_state, "cut_job_state")
     decup_job_path = _validated_job_state(decup_job_state, "decup_job_state")
     showcase_out = target / "showcase_out"
+    review_patches = _resolve_review_patches(
+        showcase_out=showcase_out,
+        resume_review=bool(resume_review),
+        cut_review_patch=cut_review_patch,
+        decup_review_patch=decup_review_patch,
+    )
     cache_raw: Path | str | None
     if decup_cache_dir is not None and str(decup_cache_dir).strip():
         cache_raw = decup_cache_dir
@@ -4669,7 +6061,20 @@ def run_showcase(
     engines: dict[str, dict[str, Any]] = {}
     engine_effects: dict[str, Any] = {}
     errors: list[str] = []
+    error_details: list[dict[str, Any]] = []
     warnings: list[str] = []
+
+    def _capture_exception(
+        prefix: str,
+        exc: BaseException,
+        *,
+        stage: str = "",
+    ) -> dict[str, str]:
+        structured = _structured_exception(exc, stage=stage)
+        errors.append(_structured_error_text(prefix, structured))
+        error_details.append(dict(structured))
+        return structured
+
     previous_cache_env = os.environ.get("VF_STUDIO_VIDEO_CACHE_DIR")
     os.environ["VF_STUDIO_VIDEO_CACHE_DIR"] = str(cache_dir)
     cache_info = {
@@ -4702,10 +6107,15 @@ def run_showcase(
                         cut_job_path if engine == "vf_cut" else decup_job_path
                     ),
                     decup_cache_dir=str(cache_dir),
+                    no_broll_source=bool(no_broll_source),
+                    resume_review=bool(resume_review),
+                    review_patch=review_patches.get(engine),
                 )
             except Exception as exc:  # noqa: BLE001 - per-engine isolation
-                code = str(getattr(exc, "code", "") or type(exc).__name__)
-                message = str(exc)
+                structured = _structured_exception(exc, stage=engine)
+                error_details.append(dict(structured))
+                code = structured["error_code"]
+                message = structured["message"]
                 engine_out = _engine_output_dir(showcase_out, engine)
                 review_summary = _review_summary_from_exception(exc)
                 if code == "decup_needs_review" and not review_summary:
@@ -4743,7 +6153,7 @@ def run_showcase(
                         "pre_revised" if pre_revised else "native"
                     ),
                 }
-                error_text = f"{engine}:{code}: {message}"
+                error_text = _structured_error_text(engine, structured)
                 if code == "decup_needs_review":
                     summary["review_summary"] = dict(review_summary)
                     if not decup_needs_review_state:
@@ -4777,7 +6187,10 @@ def run_showcase(
                 engine=engine,
                 summary=summary,
                 plan_path=plan_path,
-                b_roll_source=b_roll_source,
+                b_roll_source=(
+                    None if no_broll_source else b_roll_source
+                ),
+                include_b_roll_source=not no_broll_source,
             )
             if not decup_needs_review_state and (
                 str(summary.get("error_code") or "") == "decup_needs_review"
@@ -4808,6 +6221,10 @@ def run_showcase(
                 }
             if decup_needs_review_state:
                 break
+        stages_summary, stages_skipped, stages_reused_from_previous_run = (
+            _build_stage_transparency(engines)
+        )
+        input_copies = _discover_input_copies(showcase_out)
         decup_origin = {
             engine_name: (
                 "pre_revised"
@@ -4886,6 +6303,11 @@ def run_showcase(
                 execution_modes=execution_modes,
                 cache=cache_info,
                 manual_decisions=manual_decisions,
+                error_details=error_details,
+                stages_summary=stages_summary,
+                stages_skipped=stages_skipped,
+                stages_reused_from_previous_run=stages_reused_from_previous_run,
+                input_copies=input_copies,
             )
         comparison_report: dict[str, Any] = {}
         html_path = showcase_out / "decup_comparison.html"
@@ -4900,8 +6322,12 @@ def run_showcase(
                 source_duration=_probe_duration(a_roll),
             )
         except Exception as exc:  # noqa: BLE001 - still render fail-closed
-            code = str(getattr(exc, "code", "") or type(exc).__name__)
-            errors.append(f"comparison:{code}: {exc}")
+            structured = _capture_exception(
+                "comparison",
+                exc,
+                stage="comparison",
+            )
+            code = structured["error_code"]
             html_path.write_text(
                 "<!doctype html><html><body><h1>Showcase FAILED</h1>"
                 f"<p>{_escape(code)}</p></body></html>\n",
@@ -4935,7 +6361,7 @@ def run_showcase(
                 )
                 errors.extend(short_errors)
             except Exception as exc:  # noqa: BLE001 - shorts fail-closed
-                errors.append(f"shorts:{type(exc).__name__}: {exc}")
+                _capture_exception("shorts", exc, stage="shorts")
         else:
             errors.append("shorts:vf_cut_job_missing")
         shorts_state = {
@@ -4972,6 +6398,10 @@ def run_showcase(
             for item in (shorts_meta.get("warnings") or [])
             if str(item).strip()
         ] if isinstance(shorts_meta.get("warnings"), list) else []
+        shorts_tracking_summary = _shorts_tracking_summary(
+            shorts_meta,
+            short_jobs,
+        )
 
         missing_effects: list[str] = []
         if not shorts_state["derived"]:
@@ -5050,6 +6480,11 @@ def run_showcase(
             return None
 
         shorts_validation: dict[str, Any] = {}
+        short_effects_meta = (
+            shorts_meta.get("effects")
+            if isinstance(shorts_meta.get("effects"), Mapping)
+            else {}
+        )
         short_validation_targets: list[tuple[str, str]] = [
             ("derived", "03_short_derivado_longo_9x16"),
             ("standalone", "04_short_standalone_9x16"),
@@ -5077,8 +6512,34 @@ def run_showcase(
             result["double_crop_detected"] = bool(
                 editorial.get("short_double_crop_detected", False)
             )
+            short_meta = (
+                short_effects_meta.get(key)
+                if isinstance(short_effects_meta, Mapping)
+                else {}
+            )
+            result = _apply_short_validation_gate(
+                result,
+                key=key,
+                short_meta=short_meta if isinstance(short_meta, Mapping) else {},
+                recipe=recipe,
+            )
             shorts_validation[key] = result
             if result.get("ok") is not True:
+                if result.get("error_code"):
+                    error_details.append(
+                        {
+                            "stage": str(
+                                result.get("stage")
+                                or "shorts_validation"
+                            ),
+                            "error_code": str(result.get("error_code")),
+                            "message": str(result.get("message") or ""),
+                            "fix_hint": str(
+                                result.get("fix_hint")
+                                or _default_fix_hint("shorts_validation_failed")
+                            ),
+                        }
+                    )
                 errors.append(
                     f"shorts_validation_failed:{key}:"
                     + "; ".join(str(item) for item in result.get("errors") or [])
@@ -5121,7 +6582,10 @@ def run_showcase(
                     missing_effects.append(f"{engine}:{item}")
                 continue
             for item in expected_checks:
-                if not bool(checks.get(item)):
+                value = checks.get(item)
+                if value == "not_applicable":
+                    continue
+                if value is not True:
                     missing_effects.append(f"{engine}:{item}")
 
         # Persist golden_reference.json and showcase_edit_plan_seed.json in showcase_out.
@@ -5383,6 +6847,11 @@ def run_showcase(
             "stage_aborted": "",
             "decup_origin": dict(decup_origin),
             "manual_decisions": manual_decisions,
+            "stages_summary": stages_summary,
+            "stages_skipped": stages_skipped,
+            "stages_reused_from_previous_run": stages_reused_from_previous_run,
+            "input_copies": input_copies,
+            "shorts_tracking_summary": shorts_tracking_summary,
             "planner_mode_used": planner_mode_used,
             "golden_passed": golden_passed,
             "golden_failure_reasons": golden_failure_reasons,
@@ -5468,6 +6937,7 @@ def run_showcase(
             "engines": engines,
             "warnings": final_warnings,
             "errors": errors,
+            "error_details": error_details,
             "scenario": {
                 "dir": str(target),
                 "video": str(a_roll),
@@ -5482,6 +6952,14 @@ def run_showcase(
                 "decup_cache_mode": cache_mode,
                 "decup_cache_enabled": True,
                 "keep_out": bool(keep_out),
+                "no_broll_source": bool(no_broll_source),
+                "resume_review": bool(resume_review),
+                "review_patches": {
+                    engine_name: (
+                        str(path.resolve()) if path is not None else ""
+                    )
+                    for engine_name, path in review_patches.items()
+                },
             },
             "validation": {
                 engine: published_validation.get(engine, {})
@@ -5569,14 +7047,26 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="força mídia sintética mesmo se houver vídeo real na pasta",
     )
     parser.add_argument(
+        "--synthetic-only",
+        action="store_true",
+        help=(
+            "mini-showcase rápido: gera vídeo sintético de 6 s em <tmp> "
+            "e valida o pipeline ponta-a-ponta sem vídeo externo"
+        ),
+    )
+    parser.add_argument(
         "--skip-melt",
         action="store_true",
         help="compatibilidade: o showcase nunca executa melt",
     )
     parser.add_argument(
         "--auto-approve-clean",
-        action="store_true",
-        help="promove decupagem limpa para ok sem revisão manual",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "promove decupagem limpa para ok sem revisão manual "
+            "(padrão: ativo; use --no-auto-approve-clean para desativar)"
+        ),
     )
     parser.add_argument(
         "--decup-cache-dir",
@@ -5598,25 +7088,61 @@ def main(argv: Sequence[str] | None = None) -> int:
         default="",
         help="JobState pré-revisado do vf-decoup para pular decupagem",
     )
+    parser.add_argument(
+        "--no-broll-source",
+        action="store_true",
+        help="executa single-source explícito sem pool b_roll_source",
+    )
+    parser.add_argument(
+        "--resume-review",
+        action="store_true",
+        help=(
+            "detecta e aplica review_patch_template.json / "
+            "review_discard_template.json pendentes antes de rodar"
+        ),
+    )
+    parser.add_argument(
+        "--cut-review-patch",
+        default="",
+        help="arquivo JSON de review patch explícito para o vf-cut",
+    )
+    parser.add_argument(
+        "--decup-review-patch",
+        default="",
+        help="arquivo JSON de review patch explícito para o vf-decoup",
+    )
     parser.add_argument("--workspace-root", default=str(ROOT))
     args = parser.parse_args(list(argv) if argv is not None else None)
     _ = args.skip_melt
     try:
-        report = run_showcase(
-            args.dir,
-            synthetic=bool(args.synthetic),
-            workspace_root=args.workspace_root,
-            auto_approve_clean=bool(args.auto_approve_clean),
-            decup_cache_dir=args.decup_cache_dir or None,
-            keep_out=bool(args.keep_out),
-            cut_job_state=args.cut_job_state or None,
-            decup_job_state=args.decup_job_state or None,
-        )
+        if args.synthetic_only:
+            report = run_synthetic_only_smoke(
+                workspace_root=args.workspace_root,
+                auto_approve_clean=bool(args.auto_approve_clean),
+            )
+        else:
+            report = run_showcase(
+                args.dir,
+                synthetic=bool(args.synthetic),
+                workspace_root=args.workspace_root,
+                auto_approve_clean=bool(args.auto_approve_clean),
+                decup_cache_dir=args.decup_cache_dir or None,
+                keep_out=bool(args.keep_out),
+                cut_job_state=args.cut_job_state or None,
+                decup_job_state=args.decup_job_state or None,
+                no_broll_source=bool(args.no_broll_source),
+                resume_review=bool(args.resume_review),
+                cut_review_patch=args.cut_review_patch or None,
+                decup_review_patch=args.decup_review_patch or None,
+            )
     except Exception as exc:  # noqa: BLE001 - CLI fail-closed
-        code = str(getattr(exc, "code", "") or type(exc).__name__)
+        structured = _structured_exception(exc, stage="cli")
         payload = {
             "ok": False,
-            "error_code": code,
+            "error_code": structured["error_code"],
+            "stage": structured["stage"],
+            "message": structured["message"],
+            "fix_hint": structured["fix_hint"],
             "error": str(exc),
             "melt_executed": False,
         }

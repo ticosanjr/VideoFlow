@@ -1,6 +1,6 @@
 # Motores de decupagem: `vf-cut` vs `vf-decup`
 
-O VideoFlow 1.0.4 traz dois motores intercambiáveis atrás do mesmo
+O VideoFlow 1.0.5 traz dois motores intercambiáveis atrás do mesmo
 protocolo (`vf_core.decup_protocol`). Ambos recebem `DecupRequest`, produzem
 `DecupResult` e exportam para Kdenlive por padrão (`targets=["kdenlive"]`).
 MP4 `preview`/`final` são opt-in via `melt`.
@@ -107,17 +107,23 @@ residuais e zero avisos destrutivos) para `ok`.
 (`residual_repetitions_count`, `heard_repetitions_count`,
 `destructive_warnings_count`, `dead_silences_count`), `blocking_reasons`
 (sempre não vazio em `needs_review`/`export_blocked=True`), `top_pending_clips`
-(até 5) e os caminhos `cut_plan_path`, `verify_report_path`,
-`verify_script_path` e `review_checklist_path`. O `JobState` exportado registra
-explicitamente `decup_engine` (`vf_cut` ou `vf_decup`).
+(até 5), `review_patch_path`, `revision_origin`, `applied_discard_ranges` e os
+caminhos `cut_plan_path`, `verify_report_path`, `verify_script_path` e
+`review_checklist_path`. O `JobState` exportado registra explicitamente
+`decup_engine` (`vf_cut` ou `vf_decup`).
 
 Todo `cut_plan.json` salvo por `vf-cut` e `vf-decup` persiste os campos de gate
 `verify_passed`, `export_blocked`, `blocking_reasons` e `profile_used`, com os
 mesmos valores da resposta JSON do CLI (exemplos de bloqueio:
 `residual_repetitions=55`, `heard_repetitions=42`, `dead_silences=2`,
-`verify_not_passed`). O default de perfil é `balanced`; em
-`update_mode="merge"` com plano compatível, o CLI herda
-`profile_used`/`aggressiveness` do plano existente quando o perfil não foi
+`verify_not_passed`). Também persiste a trilha de revisão:
+`review_patch_path`, `revision_origin` (`review_patch`,
+`auto_dead_silence_trim` ou `manual_discard_ranges`) e
+`applied_discard_ranges` (cada item com `start_sample`/`end_sample`,
+`start_sec`/`end_sec`, `source_start_sample`/`source_end_sample` e `reason`,
+cobrindo ranges manuais e dead silences aplicados automaticamente). O default
+de perfil é `balanced`; em `update_mode="merge"` com plano compatível, o CLI
+herda `profile_used`/`aggressiveness` do plano existente quando o perfil não foi
 passado explicitamente, sem drift silencioso para `tight`.
 
 Invocação direta pelos workers:
@@ -191,6 +197,16 @@ uv run --project packages/vf-core pytest -q packages/vf-core/tests/test_decup_pr
   limpo, o hash do plano repete (oscilação) ou o limite é atingido. Avisos
   destrutivos (`destructive_drop_warnings`) continuam fail-closed e nunca são
   auto-confirmados.
+- **Cache compartilhado `cut_work` reutilizável pós-`NEEDS_REVIEW`:** durante
+  `analyze`, o `vf-cut` grava atomicamente em `<video_cache>/cut_work` (slug do
+  `video_fingerprint` + nome do vídeo) `transcript.json`, `media.json`,
+  `analysis_16k.wav`, `rms_10ms.npy`, `aligned_words.json` e `asr_shared/`,
+  além de `cut_cache_meta.json` com fingerprint, idioma, modelo e backend ASR.
+  Um plano que termina em `needs_review` já materializa esse cache; a próxima
+  execução hidrata o `work_dir` a partir dele e reporta `analysis_cache_hit`,
+  `asr_cache_hit` e `decup_cache_hit` no plano/resumo sem re-rodar análise/ASR.
+  Fingerprint, idioma, modelo ou backend divergentes invalidam o reuso;
+  `VF_STUDIO_DISABLE_SHARED_CACHE=1` desliga leitura e gravação.
 - `verify_report.json` registra cada repetição ouvida com
   `discard_range_suggestion` (`{"start_sec", "end_sec", "reason"}`), fixado nas
   bordas exatas das palavras (sondagem local de ASR quando necessário); eco
@@ -230,19 +246,34 @@ uv run --project packages/vf-core pytest -q packages/vf-core/tests/test_decup_pr
 - **Status tripartido:** `ok` quando limpo; `ok_with_advisories` quando não há
   bloqueios mas existem `review_flags`/`risky_cuts` consultivos; `needs_review`
   apenas quando `export_blocked=True` ou `blocking_reasons` não está vazio.
-- **`dead_silences` com sugestão de descarte:** cada item de `dead_silences`
-  em `verify_report.json` inclui `edited_start_sec`, `edited_end_sec`,
-  `duration_sec`, `segment_id`, `source_start_sec`, `source_end_sec`,
-  `source_start_sample`, `source_end_sample` e
+- **`dead_silences` com sugestão de descarte e auto-convergência:** cada item
+  de `dead_silences` em `verify_report.json` inclui `edited_start_sec`,
+  `edited_end_sec`, `duration_sec`, `segment_id`, `source_start_sec`,
+  `source_end_sec`, `source_start_sample`, `source_end_sample` e
   `discard_range_suggestion: [source_start_sec, source_end_sec]`. Um silêncio
   morto que cruza segmentos adjacentes é mapeado para os intervalos exatos de
   origem, sem extrapolar fronteiras. Com `auto_approve_clean=True`, o loop
-  pós-verify (até 3 iterações, parando em convergência/estabilização) aplica
-  automaticamente o descarte somente se o intervalo de origem não intersectar
-  palavra ativa de alta confiança e permanecer abaixo do piso adaptativo + 6 dB
-  (margem de 80 ms nas bordas e fade de 15 ms); caso contrário, a sugestão fica
-  pendente para revisão humana (fail-closed) e `blocking_reasons` registra
+  pós-verify (até 3 iterações, parando em convergência/estabilização) recorta
+  as bordas para manter margem de **60 ms** de palavras ativas, exige duração
+  mínima de **0.25 s**, confirma RMS `<= noise_floor + 6 dB` em toda a janela
+  e aplica fade de **15 ms**; só então adiciona o range a
+  `applied_discard_ranges`. Caso contrário, a sugestão fica pendente para
+  revisão humana (fail-closed) e `blocking_reasons` registra
   `dead_silences=<n>`.
+- **Proteção de glossário e conteúdo:** tokens do glossário/hotwords do
+  `analyze` (lidos de `manifest.json`/`transcript.json`/`analysis.json`) e
+  palavras de conteúdo com `>= 3` caracteres cujo pico RMS esteja acima de
+  `noise_floor + 4 dB` não são removidos pelo auto-drop de alucinações/retakes
+  (desde que o clipe não tenha `no_speech_prob >= 0.75` nem pertençam a um
+  retake comprovado); ecos de hotword no grafo respeitam o glossário
+  explícito. Clipes curtos só recebem `ABORTED` quando a repetição/continuação
+  sobreposta é comprovada, evitando descarte silencioso de fala válida.
+- **Persistência de review patch/discard ranges:** `vf-decup plan` aceita
+  `--review-patch`/`--discard-ranges @arquivo.json` e grava em
+  `cut_plan.json` (e na resposta JSON/`review_summary`) `review_patch_path`,
+  `revision_origin` e `applied_discard_ranges`, incluindo os ranges automáticos
+  de `dead_silence` com `reason="auto_dead_silence_trim"`. Em
+  `update_mode="merge"` o metadata de revisão anterior é preservado.
 - **Flags/merge:** `vf-decup plan` aceita `--aggressiveness` (default
   `balanced`), `--crossfade-ms` (0..50 ms no espaçamento) e `--align-scope`
   (repassado ao alinhador, sem descarte silencioso); em `merge` com plano
@@ -292,8 +323,9 @@ descartados/abortados; no `golden_file`, o limite configurado (default
 - B-rolls com `pip_narrator=True` geram automaticamente clipes V3 sincronizados
   no envelope, com `source_in_frame` mapeado pela decupagem (inclusive cortes no
   meio do B-roll) e supressão quando `hide_v1=True`.
-- `--auto-approve-clean` aplica ações seguras durante o planejamento;
-  `--no-cache` desabilita reuso.
+- `--auto-approve-clean` aplica ações seguras durante o planejamento (no
+  showcase é o padrão para vídeos reais; desative com
+  `--no-auto-approve-clean`); `--no-cache` desabilita reuso.
 - O padrão nunca gera `.mp4`; `--render-melt` é o único gatilho de render no
   orquestrador.
 
@@ -344,10 +376,13 @@ B-roll/Ken Burns, MoGraph alpha/cards/site 3D, áudio e legendas).
   retoma um `JobState` revisado válido em `<showcase_out>` ou
   `<decup_cache_dir>` (incluindo snapshots com `base_timeline.json` e
   `edited_transcript.json` irmãos no slot de cache), registrando
-  `decup_origin="pre_revised"`. `_prepare_showcase_out` nunca apaga diretórios
-  que contenham ou sejam ancestrais de `--cut-job-state`, `--decup-job-state`,
-  `<decup_cache_dir>`, `decup_work` ou arquivos `job_state*.json`; o restante
-  dos alvos transitórios é limpo.
+  `decup_origin="pre_revised"`. `--resume-review` detecta e aplica
+  automaticamente `review_patch_template.json`/`review_discard_template.json`
+  pendentes (ou os patches explícitos `--cut-review-patch` e
+  `--decup-review-patch`) antes de rodar; `_prepare_showcase_out` nunca apaga
+  diretórios que contenham ou sejam ancestrais de `--cut-job-state`,
+  `--decup-job-state`, `<decup_cache_dir>`, `decup_work` ou arquivos
+  `job_state*.json`; o restante dos alvos transitórios é limpo.
 - **Parada limpa em `decup_needs_review`:** o showcase aborta a fase de
   decupagem imediatamente com exit code 1, `stage_aborted="decup"`,
   `composite_status="NEEDS_REVIEW"`, `ok=false`, `review_summary` detalhado,
@@ -356,8 +391,9 @@ B-roll/Ken Burns, MoGraph alpha/cards/site 3D, áudio e legendas).
   `review_artifact_missing` ou validações vazias).
 - **Trilha de decisões manuais:** `showcase_report.json["manual_decisions"]`
   registra por motor `origin`, `dropped_clips_count`, `trimmed_clips_count`,
-  `confirmed_drop_count`, `confirmed_verify_count`, `discard_ranges_count` e
-  `review_patch_path` (quando aplicado), lidos do plano revisado.
+  `confirmed_drop_count`, `confirmed_verify_count`, `discard_ranges_count`,
+  `review_patch_path` e `applied_discard_ranges` (quando aplicado), lidos do
+  plano revisado.
 - `--keep-out` preserva artefatos existentes de `<showcase_out>` fora dos
   alvos da rodada atual; o cache padrão `<showcase_out>/_decup_cache` também é
   preservado entre execuções. Combinado com `--decup-cache-dir`, evita apagar
@@ -373,7 +409,12 @@ B-roll/Ken Burns, MoGraph alpha/cards/site 3D, áudio e legendas).
 - No Windows, os três `.bat` (`videoflow.bat`, `instalar_videoflow.bat` e
   `preparar_pasta_videoflow.bat`) definem no topo `chcp 65001 >nul`,
   `PYTHONUTF8=1` e `PYTHONIOENCODING=utf-8:replace` (CRLF preservado),
-  evitando mojibake em acentos PT-BR no console. Exporte também
+  evitando mojibake em acentos PT-BR no console. Os três aceitam `--no-pause`
+  (ou `VF_NO_PAUSE=1`); o `videoflow.bat` remove a flag de qualquer posição
+  antes de repassar argumentos ao Python e nunca pausa em subcomandos CLI. O
+  `instalar_videoflow.bat` faz self-test integrado (`vf-studio doctor` +
+  `scripts/run_tests.py smoke`, com mini-showcase opcional via
+  `--with-showcase`) e propaga o exit code real. Exporte também
   `HF_HUB_DISABLE_SYMLINKS_WARNING=1` e `UV_LINK_MODE=copy` (os `.bat` já
   definem quando ausentes) para evitar avisos de symlink do cache
   Hugging Face/uv.

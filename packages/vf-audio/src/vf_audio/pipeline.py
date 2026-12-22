@@ -10,7 +10,7 @@ import re
 import threading
 import time
 import wave
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import UTC, datetime
 from pathlib import Path
@@ -500,6 +500,377 @@ def _vault_asset_id_for(placement: Any) -> int:
     return 0
 
 
+_SFX_CATEGORY_ALIASES: dict[str, str] = {
+    "swoosh": "whoosh",
+    "swish": "whoosh",
+    "impact": "hit",
+    "boom": "hit",
+    "mouse_click": "click",
+    "button": "click",
+    "bubble": "pop",
+    "blip": "pop",
+    "bell": "ding",
+    "chime": "ding",
+    "static": "glitch",
+    "sweep": "riser",
+    "swell": "riser",
+}
+_VALID_SFX_CATEGORIES: frozenset[str] = frozenset(
+    {
+        "whoosh",
+        "riser",
+        "hit",
+        "click",
+        "pop",
+        "typewriter",
+        "shutter",
+        "sub_drop",
+        "ding",
+        "glitch",
+        "ambience",
+    }
+)
+
+
+def _normalize_sfx_category(raw: object) -> str:
+    text = str(raw or "").strip().lower().replace("-", "_").replace(":", " ")
+    if not text:
+        return ""
+    if text.startswith("sfx:"):
+        text = text.split(":", 1)[1]
+    text = re.sub(r"[^a-z0-9_]+", "_", text).strip("_")
+    if text in _SFX_CATEGORY_ALIASES:
+        return _SFX_CATEGORY_ALIASES[text]
+    if text in _VALID_SFX_CATEGORIES:
+        return text
+    for token in re.split(r"[_\s]+", text):
+        if token in _SFX_CATEGORY_ALIASES:
+            return _SFX_CATEGORY_ALIASES[token]
+        if token in _VALID_SFX_CATEGORIES:
+            return token
+    return ""
+
+
+def _infer_sfx_category(
+    *,
+    placement_category: object = "",
+    entry: Mapping[str, Any] | None = None,
+    display_text: str = "",
+) -> str:
+    category = _normalize_sfx_category(placement_category)
+    if category:
+        return category
+    if isinstance(entry, Mapping):
+        for key in ("category", "query", "title"):
+            raw = entry.get(key)
+            if isinstance(raw, str):
+                category = _normalize_sfx_category(raw)
+                if category:
+                    return category
+        tags = entry.get("tags")
+        if isinstance(tags, (list, tuple)):
+            for tag in tags:
+                raw = str(tag or "").strip().lower()
+                if not raw.startswith("sfx:"):
+                    continue
+                category = _normalize_sfx_category(raw)
+                if category:
+                    return category
+        raw_local = str(entry.get("local_path") or "")
+        if raw_local:
+            category = _normalize_sfx_category(Path(raw_local).stem)
+            if category:
+                return category
+    raw_text = str(display_text or "").strip().lower()
+    if raw_text:
+        for candidate in (
+            "whoosh",
+            "riser",
+            "hit",
+            "impact",
+            "click",
+            "pop",
+            "typewriter",
+            "shutter",
+            "sub_drop",
+            "ding",
+            "glitch",
+            "ambience",
+        ):
+            if candidate in raw_text:
+                return _normalize_sfx_category(candidate)
+    return ""
+
+
+def _resolve_pool_path(
+    raw: str | Path,
+    *,
+    output: Path,
+    bases: Sequence[Path],
+) -> Path | None:
+    candidate = Path(str(raw)).expanduser()
+    if candidate.is_absolute():
+        return candidate.resolve() if candidate.is_file() else None
+    for base in [output, *bases]:
+        resolved = (Path(base) / candidate).expanduser()
+        if resolved.is_file():
+            return resolved.resolve()
+    return None
+
+
+def _sfx_alternatives_by_category(
+    *,
+    catalog: Mapping[str, Mapping[str, Any]],
+    output: Path,
+    bases: Sequence[Path],
+) -> dict[str, list[dict[str, Any]]]:
+    by_category: dict[str, list[dict[str, Any]]] = {}
+    seen: dict[str, set[str]] = {}
+
+    def _add(
+        category: str,
+        path: Path,
+        *,
+        candidate_id: str,
+        entry: Mapping[str, Any],
+    ) -> None:
+        if not category or category not in _VALID_SFX_CATEGORIES:
+            return
+        resolved_key = os.path.normcase(str(path.resolve()))
+        first = seen.setdefault(category, set())
+        if resolved_key in first:
+            return
+        first.add(resolved_key)
+        record = dict(entry)
+        record.setdefault("candidate_id", candidate_id)
+        record["local_path"] = str(path.resolve())
+        record["_resolved_local"] = str(path.resolve())
+        by_category.setdefault(category, []).append(record)
+
+    for key, raw_entry in catalog.items():
+        if not isinstance(raw_entry, Mapping):
+            continue
+        entry = dict(raw_entry)
+        kind = str(entry.get("kind") or "sfx").strip().lower()
+        if kind and kind != "sfx":
+            continue
+        local_raw = str(entry.get("local_path") or "").strip()
+        if not local_raw:
+            continue
+        local = _resolve_pool_path(local_raw, output=output, bases=bases)
+        if local is None:
+            continue
+        category = _infer_sfx_category(
+            placement_category=entry.get("category"),
+            entry=entry,
+            display_text=" ".join(
+                [
+                    str(entry.get("title") or ""),
+                    str(entry.get("query") or ""),
+                    local.stem,
+                ]
+            ),
+        )
+        _add(
+            category,
+            local,
+            candidate_id=str(entry.get("candidate_id") or key),
+            entry=entry,
+        )
+
+    for base in [output, *bases]:
+        pool_dir = Path(base) / "audio_pool"
+        if not pool_dir.is_dir():
+            continue
+        for candidate in sorted(pool_dir.iterdir()):
+            if not candidate.is_file():
+                continue
+            if candidate.suffix.casefold() not in {
+                ".wav",
+                ".mp3",
+                ".ogg",
+                ".flac",
+                ".m4a",
+                ".opus",
+            }:
+                continue
+            category = _normalize_sfx_category(candidate.stem)
+            if not category:
+                category = _infer_sfx_category(
+                    display_text=candidate.stem,
+                )
+            if not category:
+                continue
+            entry = {
+                "candidate_id": candidate.stem,
+                "kind": "sfx",
+                "title": candidate.stem,
+                "provider": "local",
+                "license": "local_curated",
+                "local_path": str(candidate.resolve()),
+                "category": category,
+            }
+            _add(category, candidate.resolve(), candidate_id=candidate.stem, entry=entry)
+    return by_category
+
+
+def _rotate_sfx_placements(
+    resolved_sfx: Sequence[tuple[SfxPlacement, Path]],
+    *,
+    catalog: Mapping[str, Mapping[str, Any]],
+    output: Path,
+    bases: Sequence[Path] = (),
+) -> list[tuple[SfxPlacement, Path]]:
+    """Rotate SFX files per category when duplicates have alternatives.
+
+    The rotation chooses the least-used same-category file (cooldown
+    of 2 placements for the same file when more options exist), keeping
+    deterministic order and preserving all timing/gain/credit fields.
+    With a single available category file the original placement is
+    preserved so the repeated-file warning still fires.
+    """
+    if not resolved_sfx:
+        return []
+    alternatives = _sfx_alternatives_by_category(
+        catalog=catalog,
+        output=output,
+        bases=bases,
+    )
+    categories = [
+        _infer_sfx_category(
+            placement_category=placement.category,
+            display_text=" ".join(
+                [Path(local).stem, placement.title, placement.reason]
+            ),
+        )
+        for placement, local in resolved_sfx
+    ]
+    category_indexes: dict[str, list[int]] = {}
+    for index, category in enumerate(categories):
+        category_indexes.setdefault(category or "whoosh", []).append(index)
+    result = list(resolved_sfx)
+    catalog_by_resolved: dict[str, dict[str, Any]] = {}
+    for entries in alternatives.values():
+        for entry in entries:
+            key = os.path.normcase(
+                str(Path(str(entry.get("_resolved_local") or entry["local_path"])).resolve())
+            )
+            catalog_by_resolved.setdefault(key, entry)
+    for category, indexes in category_indexes.items():
+        files: list[tuple[str, Path, dict[str, Any]]] = []
+        seen_files: set[str] = set()
+        for index in indexes:
+            placement, local = resolved_sfx[index]
+            resolved = local.resolve()
+            key = os.path.normcase(str(resolved))
+            if key in seen_files:
+                continue
+            seen_files.add(key)
+            entry = catalog_by_resolved.get(key)
+            if entry is None:
+                raw_local_path = str(placement.local_path or resolved)
+                entry = {
+                    "candidate_id": placement.candidate_id or "",
+                    "local_path": raw_local_path,
+                    "title": placement.title,
+                    "provider": placement.provider,
+                    "creator": placement.creator,
+                    "license": placement.license,
+                    "license_version": placement.license_version,
+                    "source_url": placement.source_url,
+                    "asset_id": placement.vault_asset_id,
+                    "peak_frame_ms": placement.peak_frame_ms or 0,
+                    "gain_jitter_db": placement.gain_jitter_db,
+                    "_resolved_local": str(resolved),
+                }
+            files.append((key, resolved, entry))
+        for entry in alternatives.get(category, []):
+            resolved = Path(
+                str(entry.get("_resolved_local") or entry["local_path"])
+            ).resolve()
+            key = os.path.normcase(str(resolved))
+            if key in seen_files:
+                continue
+            seen_files.add(key)
+            files.append((key, resolved, entry))
+        if len(files) <= 1:
+            continue
+        counts = {key: 0 for key, _path, _entry in files}
+        last_used: dict[str, int] = {}
+        order_index = {
+            key: idx for idx, (key, _path, _entry) in enumerate(files)
+        }
+        for sequence_index, resolved_index in enumerate(indexes):
+            placement, original_local = resolved_sfx[resolved_index]
+            original_key = os.path.normcase(str(original_local.resolve()))
+            chosen = files[0]
+            best_score: tuple[int, int, int, int] | None = None
+            for item in files:
+                item_key = item[0]
+                distance = sequence_index - last_used.get(item_key, -999)
+                recent_penalty = 0 if distance >= 3 else 1
+                original_penalty = 0 if item_key == original_key else 1
+                score = (
+                    counts.get(item_key, 0),
+                    recent_penalty,
+                    original_penalty,
+                    order_index[item_key],
+                )
+                if best_score is None or score < best_score:
+                    best_score = score
+                    chosen = item
+            chosen_key, chosen_path, chosen_entry = chosen
+            counts[chosen_key] = counts.get(chosen_key, 0) + 1
+            last_used[chosen_key] = sequence_index
+            if chosen_key == original_key:
+                result[resolved_index] = (placement, chosen_path)
+                continue
+            raw_asset = chosen_entry.get("asset_id")
+            try:
+                chosen_asset_id = int(raw_asset or 0)
+            except (TypeError, ValueError):
+                chosen_asset_id = 0
+            raw_peak = chosen_entry.get("peak_frame_ms")
+            try:
+                chosen_peak = (
+                    int(raw_peak)
+                    if raw_peak is not None
+                    else placement.peak_frame_ms
+                )
+            except (TypeError, ValueError):
+                chosen_peak = placement.peak_frame_ms
+            raw_jitter = chosen_entry.get("gain_jitter_db")
+            try:
+                chosen_jitter = (
+                    max(-2.0, min(2.0, float(raw_jitter)))
+                    if raw_jitter is not None
+                    else placement.gain_jitter_db
+                )
+            except (TypeError, ValueError):
+                chosen_jitter = placement.gain_jitter_db
+            source_url = _clean_source_url(chosen_entry.get("source_url"))
+            updated = placement.model_copy(
+                update={
+                    "candidate_id": str(chosen_entry.get("candidate_id") or ""),
+                    "local_path": str(chosen_path.resolve()),
+                    "vault_asset_id": chosen_asset_id,
+                    "title": str(chosen_entry.get("title") or placement.title),
+                    "provider": str(chosen_entry.get("provider") or placement.provider),
+                    "creator": str(chosen_entry.get("creator") or placement.creator),
+                    "license": str(chosen_entry.get("license") or placement.license),
+                    "license_version": str(
+                        chosen_entry.get("license_version")
+                        or placement.license_version
+                    ),
+                    "source_url": source_url or placement.source_url,
+                    "peak_frame_ms": chosen_peak,
+                    "gain_jitter_db": chosen_jitter,
+                }
+            )
+            result[resolved_index] = (updated, chosen_path)
+    return result
+
+
 def compute_sfx_aligned_start(
     visual_start_sec: float,
     visual_peak_frame_ms: int,
@@ -619,6 +990,13 @@ def apply_audio_project(
     resolved_sfx = [
         (placement, _resolve_local(placement.local_path, output)) for placement in parsed_sfx
     ]
+    resolved_sfx = _rotate_sfx_placements(
+        resolved_sfx,
+        catalog=catalog,
+        output=output,
+        bases=catalog_bases,
+    )
+    parsed_sfx = [placement for placement, _local in resolved_sfx]
     base = _load_base_timeline(job, job_path)
     profile = base.profile
     edited_duration = float(transcript.edited_duration_sec)
@@ -628,8 +1006,23 @@ def apply_audio_project(
     visual_events = _load_visual_events(job, job_path)
     measured_lufs: float | None = None
     true_peak_dbtp: float | None = None
+    use_normalized_wav = False
     if dialogue_gain_db_override is not None:
         dialogue_gain_db = float(dialogue_gain_db_override)
+        if dialogue_mode == "normalized_wav":
+            use_normalized_wav = True
+    elif (
+        dialogue_mode == "normalized_wav"
+        or (
+            dialogue_mode == "auto"
+            and normalize_dialogue
+            and voice_polish != "off"
+        )
+    ):
+        # build_normalized_dialogue_wav measures/sets both loudness fields
+        # in its own two-pass flow, so the extra loudnorm probe is redundant.
+        dialogue_gain_db = 0.0
+        use_normalized_wav = True
     elif normalize_dialogue:
         info = measure_dialogue_gain_db(
             base,
@@ -640,18 +1033,13 @@ def apply_audio_project(
         measured_lufs = float(raw_measured) if raw_measured is not None else None
         raw_peak = info.get("true_peak_dbtp")
         true_peak_dbtp = float(raw_peak) if raw_peak is not None else None
+        if dialogue_mode == "auto" and measured_lufs is not None:
+            projected = measured_lufs + dialogue_gain_db
+            if dialogue_target_lufs - projected > 1.5:
+                use_normalized_wav = True
     else:
         dialogue_gain_db = 0.0
 
-    use_normalized_wav = False
-    if dialogue_mode == "normalized_wav":
-        use_normalized_wav = True
-    elif (
-        dialogue_mode == "auto" and dialogue_gain_db_override is None and measured_lufs is not None
-    ):
-        projected = measured_lufs + dialogue_gain_db
-        if dialogue_target_lufs - projected > 1.5:
-            use_normalized_wav = True
     if use_normalized_wav:
         dialogue_mode_used = "normalized_wav"
     elif normalize_dialogue or dialogue_gain_db_override is not None:

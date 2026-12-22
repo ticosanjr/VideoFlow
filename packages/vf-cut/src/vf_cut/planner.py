@@ -3,11 +3,20 @@
 from __future__ import annotations
 
 import json
+import os
+import shutil
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any, Literal
+from uuid import uuid4
 
 import numpy as np
+from vf_core.contracts import write_json_atomic
+from vf_core.video_cache import (
+    compute_video_fingerprint,
+    is_shared_cache_disabled,
+    resolve_video_cache_dir,
+)
 
 from . import (
     aligner,  # noqa: F401  (re-exported: tests patch planner.aligner)
@@ -162,6 +171,160 @@ _clip_groups = planner_build._clip_groups
 _clip_padded_intervals = planner_build._clip_padded_intervals
 _subtract_clip_ranges = planner_build._subtract_clip_ranges
 _build_clip_plan = planner_build._build_clip_plan
+
+
+_CUT_WORK_CACHE_FILES = (
+    "transcript.json",
+    "clips.json",
+    "analysis.json",
+    "analysis_cache.json",
+    "manifest.json",
+    "media.json",
+    "analysis_16k.wav",
+    "rms_10ms.npy",
+    "aligned_words.json",
+)
+
+
+def _atomic_copy_file(source: Path, destination: Path) -> None:
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    temporary = destination.with_name(
+        f".{destination.name}.{uuid4().hex}.tmp"
+    )
+    try:
+        shutil.copy2(source, temporary)
+        os.replace(temporary, destination)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _copy_tree_atomic(source: Path, destination: Path) -> None:
+    if not source.is_dir():
+        return
+    destination.mkdir(parents=True, exist_ok=True)
+    for item in sorted(source.rglob("*")):
+        if not item.is_file():
+            continue
+        relative = item.relative_to(source)
+        _atomic_copy_file(item, destination / relative)
+
+
+def shared_cut_cache_dir(video: Path | str) -> Path:
+    return resolve_video_cache_dir(Path(video).expanduser().resolve()) / "cut_work"
+
+
+def shared_cut_cache_ready(
+    video: Path | str,
+    *,
+    language: str = "pt",
+    model_size: str = "large-v3",
+    asr_backend: str = "faster_whisper",
+) -> bool:
+    if is_shared_cache_disabled():
+        return False
+    video_path = Path(video).expanduser().resolve()
+    shared = shared_cut_cache_dir(video_path)
+    meta_path = shared / "cut_cache_meta.json"
+    if not meta_path.is_file():
+        return False
+    try:
+        meta = json.loads(meta_path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(meta, dict):
+        return False
+    try:
+        if meta.get("video_fingerprint") != compute_video_fingerprint(video_path):
+            return False
+    except OSError:
+        return False
+    if meta.get("language") not in (None, language):
+        return False
+    if meta.get("model_size") not in (None, model_size):
+        return False
+    if meta.get("asr_backend") not in (None, asr_backend):
+        return False
+    required = ("transcript.json", "media.json", "analysis_16k.wav", "rms_10ms.npy")
+    return all((shared / name).is_file() for name in required)
+
+
+def hydrate_cut_analysis_cache(
+    work: Path,
+    video: Path | str,
+    *,
+    language: str = "pt",
+    model_size: str = "large-v3",
+    asr_backend: str = "faster_whisper",
+) -> bool:
+    """Copy matching shared ``cut_work`` artifacts into ``work``."""
+    if is_shared_cache_disabled():
+        return False
+    video_path = Path(video).expanduser().resolve()
+    shared = shared_cut_cache_dir(video_path)
+    target = Path(work).expanduser().resolve()
+    if shared.resolve() == target.resolve():
+        return False
+    if not shared_cut_cache_ready(
+        video_path,
+        language=language,
+        model_size=model_size,
+        asr_backend=asr_backend,
+    ):
+        return False
+    target.mkdir(parents=True, exist_ok=True)
+    for name in _CUT_WORK_CACHE_FILES:
+        source = shared / name
+        if source.is_file():
+            _atomic_copy_file(source, target / name)
+    for asr_source in (
+        shared / "asr_shared",
+        resolve_video_cache_dir(video_path) / "asr_shared",
+    ):
+        if asr_source.is_dir():
+            _copy_tree_atomic(asr_source, target / "asr_shared")
+            break
+    return True
+
+
+def mirror_cut_analysis_cache(
+    work: Path,
+    video: Path | str,
+    *,
+    language: str = "pt",
+    model_size: str = "large-v3",
+    asr_backend: str = "faster_whisper",
+) -> None:
+    """Persist work-dir analysis artifacts in shared ``cut_work``."""
+    if is_shared_cache_disabled():
+        return
+    video_path = Path(video).expanduser().resolve()
+    shared_root = resolve_video_cache_dir(video_path)
+    shared = shared_root / "cut_work"
+    source = Path(work).expanduser().resolve()
+    shared.mkdir(parents=True, exist_ok=True)
+    if source.resolve() != shared.resolve():
+        for name in _CUT_WORK_CACHE_FILES:
+            candidate = source / name
+            if candidate.is_file():
+                _atomic_copy_file(candidate, shared / name)
+        asr_source = source / "asr_shared"
+        if asr_source.is_dir():
+            _copy_tree_atomic(asr_source, shared / "asr_shared")
+            _copy_tree_atomic(asr_source, shared_root / "asr_shared")
+    try:
+        fingerprint = compute_video_fingerprint(video_path)
+    except OSError:
+        return
+    write_json_atomic(
+        shared / "cut_cache_meta.json",
+        {
+            "video_fingerprint": fingerprint,
+            "language": language,
+            "model_size": model_size,
+            "asr_backend": asr_backend,
+            "analysis_cache_hit": True,
+        },
+    )
 
 
 def build_plan(
@@ -417,6 +580,8 @@ def build_cut_plan(
     ] = "trimmed",
     auto_apply_safe_actions: bool = False,
     force_verify: bool = False,
+    review_patch_path: str = "",
+    revision_origin: str = "",
 ) -> CutPlan:
     """Load a work directory, build the plan and write JSON + audit files."""
     work = Path(work_dir)
@@ -694,6 +859,40 @@ def build_cut_plan(
             aligner_error=aligner_error,
             skipped_tokenless=skipped_tokenless,
         )
+    applied_range_entries: list[dict[str, object]] = []
+    seen_applied_ranges: set[tuple[int, int, str]] = set()
+    for discard_range in resolved_discard_ranges:
+        start_sample, end_sample = discard_range.to_samples()
+        reason_value = str(discard_range.reason or "manual_range")
+        range_key = (int(start_sample), int(end_sample), reason_value)
+        if range_key in seen_applied_ranges:
+            continue
+        seen_applied_ranges.add(range_key)
+        applied_range_entries.append(
+            {
+                "start_sample": int(start_sample),
+                "end_sample": int(end_sample),
+                "start_sec": round(start_sample / 48000.0, 6),
+                "end_sec": round(end_sample / 48000.0, 6),
+                # vf-cut samples are 48 kHz (SAMPLE_RATE in models).
+                "reason": reason_value,
+            }
+        )
+    effective_review_patch = review_patch_path or (
+        previous.review_patch_path if previous is not None else ""
+    )
+    effective_revision_origin = revision_origin or (
+        previous.revision_origin if previous is not None else ""
+    )
+    if not effective_revision_origin and applied_range_entries:
+        effective_revision_origin = "discard_ranges"
+    build.plan = build.plan.model_copy(
+        update={
+            "applied_discard_ranges": applied_range_entries,
+            "review_patch_path": str(effective_review_patch or ""),
+            "revision_origin": str(effective_revision_origin or ""),
+        }
+    )
     build.plan = _plan_with_gate_fields(build.plan)
     if not dry_run:
         _write_outputs(

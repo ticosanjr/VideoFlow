@@ -270,6 +270,8 @@ def test_compile_kdenlive_v11_schema_and_rules(tmp_path: Path) -> None:
     assert video_tractor is not None
     assert _property(audio_tractor, "kdenlive:audio_track") == "1"
     assert _property(video_tractor, "kdenlive:audio_track") == ""
+    assert _property(audio_tractor, "kdenlive:track_name") == "A1"
+    assert _property(video_tractor, "kdenlive:track_name") == "V1"
     assert [track.get("hide") for track in audio_tractor.findall("track")] == ["video", "video"]
     assert [track.get("hide") for track in video_tractor.findall("track")] == ["audio", "audio"]
 
@@ -1916,6 +1918,158 @@ def test_qa_sheet_portrait_full_span_complement(tmp_path: Path) -> None:
     assert max(result["timestamps_sec"]) > 30.0
 
 
+def test_main_bin_native_folders_and_asset_folderids(tmp_path: Path) -> None:
+    source = _write_bytes(tmp_path / "source.mp4")
+    music = _write_bytes(tmp_path / "music.wav")
+    broll_dir = tmp_path / "assets" / "broll"
+    broll_dir.mkdir(parents=True)
+    broll = _write_bytes(broll_dir / "clip.mp4")
+    motion_dir = tmp_path / "assets" / "motion"
+    motion_dir.mkdir(parents=True)
+    motion = _write_bytes(motion_dir / "card.webm")
+    generic = _write_bytes(tmp_path / "overlay.png")
+    spec = KdenliveProjectSpec(
+        profile=_profile(1280, 720, 30),
+        assets=[
+            KdenliveAsset(
+                asset_id="source",
+                path=str(source),
+                kind="video",
+                duration_frames=90,
+            ),
+            KdenliveAsset(
+                asset_id="music",
+                path=str(music),
+                kind="audio",
+                duration_frames=90,
+            ),
+            KdenliveAsset(
+                asset_id="broll_clip",
+                path=str(broll),
+                kind="video",
+                duration_frames=90,
+            ),
+            KdenliveAsset(
+                asset_id="motion_clip",
+                path=str(motion),
+                kind="video",
+                duration_frames=90,
+            ),
+            KdenliveAsset(
+                asset_id="generic_asset",
+                path=str(generic),
+                kind="image",
+                duration_frames=90,
+            ),
+        ],
+        tracks=[
+            KdenliveTrackSpec(
+                name="A1",
+                kind="audio",
+                clips=[
+                    KdenliveClipItem(
+                        asset_id="music",
+                        timeline_in_frame=0,
+                        source_in_frame=0,
+                        duration_frames=90,
+                    )
+                ],
+            ),
+            KdenliveTrackSpec(
+                name="V1",
+                kind="video",
+                clips=[
+                    KdenliveClipItem(
+                        asset_id="source",
+                        timeline_in_frame=0,
+                        source_in_frame=0,
+                        duration_frames=90,
+                    )
+                ],
+            ),
+            KdenliveTrackSpec(
+                name="V2",
+                kind="video",
+                clips=[
+                    KdenliveClipItem(
+                        asset_id="broll_clip",
+                        timeline_in_frame=0,
+                        source_in_frame=0,
+                        duration_frames=90,
+                    )
+                ],
+            ),
+            KdenliveTrackSpec(
+                name="V3",
+                kind="video",
+                clips=[
+                    KdenliveClipItem(
+                        asset_id="motion_clip",
+                        timeline_in_frame=0,
+                        source_in_frame=0,
+                        duration_frames=90,
+                    )
+                ],
+            ),
+            KdenliveTrackSpec(
+                name="V4",
+                kind="video",
+                clips=[
+                    KdenliveClipItem(
+                        asset_id="generic_asset",
+                        timeline_in_frame=0,
+                        source_in_frame=0,
+                        duration_frames=90,
+                    )
+                ],
+            ),
+        ],
+    )
+    output = tmp_path / "folders.kdenlive"
+    compile_kdenlive_project(spec, output)
+    root = ET.parse(output).getroot()
+    main_bin = root.find("playlist[@id='main_bin']")
+    assert main_bin is not None
+    assert _property(main_bin, "kdenlive:folder.-1.2") == "Sequences"
+    assert _property(main_bin, "kdenlive:sequenceFolder") == "2"
+    expected_folders = {
+        "kdenlive:folder.-1.10": "A-Roll",
+        "kdenlive:folder.-1.11": "Audio",
+        "kdenlive:folder.-1.12": "B-Roll",
+        "kdenlive:folder.-1.13": "Motion",
+    }
+    for prop_name, folder_name in expected_folders.items():
+        assert _property(main_bin, prop_name) == folder_name
+    producers = {
+        element.get("id") or "": element
+        for element in root
+        if element.get("id")
+    }
+    folder_ids: dict[str, str] = {}
+    for entry in main_bin.findall("entry"):
+        producer = producers.get(entry.get("producer") or "")
+        if producer is None:
+            continue
+        resource = _property(producer, "resource")
+        if not resource:
+            continue
+        folder_ids[Path(resource).name] = _property(producer, "kdenlive:folderid")
+    assert folder_ids == {
+        "source.mp4": "10",
+        "music.wav": "11",
+        "clip.mp4": "12",
+        "card.webm": "13",
+        "overlay.png": "-1",
+    }
+    track_tractors = [
+        tractor
+        for tractor in root.findall("tractor")
+        if any(track.get("hide") for track in tractor.findall("track"))
+    ]
+    assert len(track_tractors) == 5
+    assert all(_property(tractor, "kdenlive:track_name") for tractor in track_tractors)
+
+
 def test_main_bin_prunes_assets_without_track_clips(tmp_path: Path) -> None:
     source = _write_bytes(tmp_path / "used.mp4")
     orphan = _write_bytes(tmp_path / "orphan.mp4")
@@ -1975,6 +2129,13 @@ def test_main_bin_prunes_assets_without_track_clips(tmp_path: Path) -> None:
     }
     assert not (set(main_producers) & orphan_ids)
     assert "orphan.mp4" not in output.read_text(encoding="utf-8")
+    for folder_prop in (
+        "kdenlive:folder.-1.10",
+        "kdenlive:folder.-1.11",
+        "kdenlive:folder.-1.12",
+        "kdenlive:folder.-1.13",
+    ):
+        assert main_bin.find(f"property[@name='{folder_prop}']") is None
 
 
 def test_audio_fades_omit_short_and_keep_level_within_bounds(

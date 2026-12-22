@@ -11,14 +11,14 @@ import subprocess
 import threading
 import time
 import xml.etree.ElementTree as ET
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from .contracts import JobState, read_json_model, write_json_atomic
+from .contracts import JobState, MediaInputSpec, read_json_model, write_json_atomic
 from .kdenlive import validate_kdenlive_file
 
 
@@ -605,6 +605,73 @@ _JOB_PATH_FIELDS = (
 )
 
 
+def _validated_input_specs(value: Any) -> list[MediaInputSpec]:
+    if isinstance(value, (MediaInputSpec,)):
+        return [value]
+    if isinstance(value, Mapping):
+        try:
+            return [MediaInputSpec.model_validate(value)]
+        except (TypeError, ValueError):
+            return []
+    if not isinstance(value, (list, tuple)):
+        return []
+    specs: list[MediaInputSpec] = []
+    for item in value:
+        if isinstance(item, MediaInputSpec):
+            specs.append(item)
+            continue
+        if not isinstance(item, Mapping):
+            continue
+        try:
+            specs.append(MediaInputSpec.model_validate(item))
+        except (TypeError, ValueError):
+            continue
+    return specs
+
+
+def _merge_input_specs(
+    primary: Sequence[MediaInputSpec | Mapping[str, Any]] | None,
+    fallback: Sequence[MediaInputSpec | Mapping[str, Any]] | None,
+) -> list[MediaInputSpec]:
+    from .multi_source import merge_media_inputs
+
+    first = _validated_input_specs(primary)
+    second = _validated_input_specs(fallback)
+    return merge_media_inputs(first, second)
+
+
+def prepare_job_state(
+    job: JobState | Mapping[str, Any] | Path | str,
+    updates: Mapping[str, Any] | None = None,
+    *,
+    preserve_inputs: Sequence[MediaInputSpec | Mapping[str, Any]] | None = None,
+) -> JobState:
+    """Return an updated ``JobState`` without dropping preserved inputs.
+
+    ``inputs`` (including ``b_roll_source``) are merged with the original
+    job and optional ``preserve_inputs``; an empty or partial update list
+    never erases the decup ``a_roll`` or the B-roll pool.
+    """
+    if isinstance(job, (str, Path)):
+        base_job = read_json_model(Path(job), JobState)
+    elif isinstance(job, JobState):
+        base_job = job
+    else:
+        base_job = JobState.model_validate(dict(job))
+    preserved = list(base_job.inputs)
+    if preserve_inputs is not None:
+        preserved = _merge_input_specs(preserved, list(preserve_inputs))
+    merged_updates = dict(updates or {})
+    if "inputs" in merged_updates:
+        candidate = _validated_input_specs(merged_updates.get("inputs"))
+        merged_updates["inputs"] = _merge_input_specs(candidate, preserved)
+    elif preserved and not base_job.inputs:
+        merged_updates["inputs"] = preserved
+    if not merged_updates:
+        return base_job
+    return base_job.model_copy(update=merged_updates)
+
+
 def _absolutize_job_paths(job: JobState, job_path: Path) -> JobState:
     """Resolve every path field of ``job`` against the project bases."""
     bases = [resolve_project_root(job_path), job_path.parent]
@@ -629,6 +696,16 @@ def _absolutize_job_paths(job: JobState, job_path: Path) -> JobState:
     manifests = {key: _abs(value) for key, value in (job.manifests or {}).items()}
     if manifests != (job.manifests or {}):
         updates["manifests"] = manifests
+    resolved_inputs: list[MediaInputSpec] = []
+    inputs_changed = False
+    for spec in job.inputs:
+        resolved_path = _abs(spec.path)
+        if resolved_path != spec.path:
+            spec = spec.model_copy(update={"path": resolved_path})
+            inputs_changed = True
+        resolved_inputs.append(spec)
+    if inputs_changed:
+        updates["inputs"] = resolved_inputs
     if not updates:
         return job
     return job.model_copy(update=updates)
@@ -660,6 +737,18 @@ def resolve_or_copy_job_state(
     dest = dest_dir / source_path.name
     if dest.resolve() == source_path:
         return source_path
+    if dest.is_file():
+        try:
+            existing = read_json_model(dest, JobState)
+        except (OSError, ValueError):
+            existing = None
+        if existing is not None:
+            merged_inputs = _merge_input_specs(
+                updated.inputs,
+                existing.inputs,
+            )
+            if merged_inputs != updated.inputs:
+                updated = updated.model_copy(update={"inputs": merged_inputs})
     write_json_atomic(dest, updated)
     return dest.resolve()
 
@@ -882,59 +971,65 @@ def _chapter_title(text: str) -> str:
     return cut or "Capítulo"
 
 
-def _youtube_chapters(
+def _load_edited_transcript(job_state_path: Path | None) -> dict[str, Any]:
+    if job_state_path is None:
+        return {}
+    try:
+        job_payload = json.loads(Path(job_state_path).read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return {}
+    raw = (
+        str(job_payload.get("edited_transcript_path") or "")
+        if isinstance(job_payload, dict)
+        else ""
+    )
+    if not raw:
+        return {}
+    candidate = Path(raw).expanduser()
+    if not candidate.is_absolute():
+        candidate = Path(job_state_path).parent / candidate
+    if not candidate.is_file():
+        return {}
+    try:
+        transcript = json.loads(candidate.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return {}
+    return transcript if isinstance(transcript, dict) else {}
+
+
+def _edited_transcript_duration(transcript: dict[str, Any]) -> float:
+    try:
+        return float(transcript.get("edited_duration_sec") or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def extract_chapters_from_job(
     job_state_path: Path | None,
-    output: Path,
-) -> tuple[list[tuple[str, str]], float]:
-    """(timestamp, title) chapters spaced from the edited transcript."""
-    transcript_path: Path | None = None
-    duration = 0.0
-    if job_state_path is not None:
+) -> list[tuple[str, str]]:
+    """Return ``(MM:SS, title)`` chapters spaced from the edited transcript."""
+    transcript = _load_edited_transcript(job_state_path)
+    duration = _edited_transcript_duration(transcript)
+    sentences = transcript.get("sentences")
+    if not (isinstance(sentences, list) and duration > 0):
+        return [("00:00", "Início")]
+    chapters: list[tuple[str, str]] = [("00:00", "Início")]
+    last_chapter_at = 0.0
+    spacing = max(60.0, duration / 8.0)
+    for sentence in sentences:
+        if not isinstance(sentence, dict):
+            continue
         try:
-            job_payload = json.loads(Path(job_state_path).read_text(encoding="utf-8-sig"))
-        except (OSError, ValueError):
-            job_payload = {}
-        raw = (
-            str(job_payload.get("edited_transcript_path") or "")
-            if isinstance(job_payload, dict)
-            else ""
-        )
-        if raw:
-            candidate = Path(raw).expanduser()
-            if not candidate.is_absolute():
-                candidate = Path(job_state_path).parent / candidate
-            if candidate.is_file():
-                transcript_path = candidate
-    if transcript_path is not None:
-        try:
-            transcript = json.loads(transcript_path.read_text(encoding="utf-8-sig"))
-        except (OSError, ValueError):
-            transcript = {}
-        if isinstance(transcript, dict):
-            try:
-                duration = float(transcript.get("edited_duration_sec") or 0.0)
-            except (TypeError, ValueError):
-                duration = 0.0
-            sentences = transcript.get("sentences")
-            if isinstance(sentences, list) and duration > 0:
-                chapters: list[tuple[str, str]] = [("00:00", "Início")]
-                last_chapter_at = 0.0
-                spacing = max(60.0, duration / 8.0)
-                for sentence in sentences:
-                    if not isinstance(sentence, dict):
-                        continue
-                    try:
-                        start = float(sentence.get("edited_start_sec") or 0.0)
-                    except (TypeError, ValueError):
-                        continue
-                    if start - last_chapter_at < spacing or start <= 0:
-                        continue
-                    text = str(sentence.get("text") or "").strip()
-                    title = _chapter_title(text)
-                    chapters.append((f"{int(start // 60):02d}:{int(start % 60):02d}", title))
-                    last_chapter_at = start
-                return chapters, duration
-    return [("00:00", "Início")], duration
+            start = float(sentence.get("edited_start_sec") or 0.0)
+        except (TypeError, ValueError):
+            continue
+        if start - last_chapter_at < spacing or start <= 0:
+            continue
+        text = str(sentence.get("text") or "").strip()
+        title = _chapter_title(text)
+        chapters.append((f"{int(start // 60):02d}:{int(start % 60):02d}", title))
+        last_chapter_at = start
+    return chapters
 
 
 def build_youtube_upload_md(
@@ -945,7 +1040,8 @@ def build_youtube_upload_md(
     """Write ``YOUTUBE_UPLOAD.md`` (chapters + credits + summary)."""
     output = Path(output_dir).expanduser()
     output.mkdir(parents=True, exist_ok=True)
-    chapters, duration = _youtube_chapters(job_state_path, output)
+    chapters = extract_chapters_from_job(job_state_path)
+    duration = _edited_transcript_duration(_load_edited_transcript(job_state_path))
     lines = ["# Upload — YouTube", ""]
     lines.append("## Capítulos")
     lines.append("")
@@ -1747,6 +1843,16 @@ def _merge_job_state_into(dest: Path, incoming: Path) -> None:
     for field in _JOB_PATH_FIELDS + ("project_dir", "channel_profile"):
         if not merged.get(field) and loser.get(field):
             merged[field] = loser[field]
+    merged_inputs = _merge_input_specs(
+        winner.get("inputs"),
+        loser.get("inputs"),
+    )
+    if merged_inputs:
+        merged["inputs"] = [
+            spec.model_dump(mode="json") for spec in merged_inputs
+        ]
+    elif not isinstance(merged.get("inputs"), list):
+        merged["inputs"] = []
     write_json_atomic(dest, merged)
     incoming.unlink(missing_ok=True)
 

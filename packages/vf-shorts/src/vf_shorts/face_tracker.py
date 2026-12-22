@@ -554,6 +554,47 @@ def tracking_reason_for_method(
     return "static_frame_center"
 
 
+def manual_hint_for_tracking(method: str) -> str:
+    """Actionable manual suggestion when tracking falls back to center."""
+    if method == TRACKING_CENTERED:
+        return (
+            "Sem rosto confiável; informe speaker_x_hint (0..1) "
+            "ou revise o enquadramento manualmente."
+        )
+    return ""
+
+
+def _fallback_segment_tracking(
+    segments: Sequence[tuple[float, float, float | None, float]],
+    *,
+    reason: str = "no_frames_decoded",
+) -> list[dict[str, Any]]:
+    entries: list[dict[str, Any]] = []
+    edited_cursor = 0.0
+    for seg_index, (_seg_start, _seg_end, seg_edited, seg_duration) in enumerate(segments):
+        edited_start = edited_cursor if seg_edited is None else seg_edited
+        entries.append(
+            {
+                "segment_index": seg_index,
+                "start_sec": round(float(edited_start), 6),
+                "end_sec": round(float(edited_start + seg_duration), 6),
+                "tracking_method": TRACKING_CENTERED,
+                "tracking_mode": TRACKING_MODE_CENTER,
+                "tracking_reason": "static_frame_center",
+                "frames_decoded": 0,
+                "mean_luma": 0.0,
+                "reason": reason,
+                "fallback_used": True,
+                "suggested_speaker_x_hint": 0.5,
+                "manual_hint": manual_hint_for_tracking(TRACKING_CENTERED),
+                "cx_median": None,
+                "points": 0,
+            }
+        )
+        edited_cursor = edited_start + seg_duration
+    return entries
+
+
 def _track_points_in_range(
     source: Path,
     detectors: dict[str, Any],
@@ -963,6 +1004,7 @@ def track_speaker_from_segments_detailed(
                     "reason": "manual_hint",
                     "fallback_used": False,
                     "suggested_speaker_x_hint": hint,
+                    "manual_hint": "",
                     "points": len(seg_points),
                     "cx_median": hint,
                 }
@@ -971,11 +1013,21 @@ def track_speaker_from_segments_detailed(
         hint_points.sort(key=lambda point: point.time_sec)
         return hint_points, TRACKING_MANUAL, segment_tracking
     source = Path(video_path).expanduser()
-    if not source.is_file() or not segments:
+    if not segments:
         return [], TRACKING_CENTERED, []
+    if not source.is_file():
+        return (
+            [],
+            TRACKING_CENTERED,
+            _fallback_segment_tracking(segments, reason="video_missing"),
+        )
     loaded = _load_detectors()
     if loaded is None:
-        return [], TRACKING_CENTERED, []
+        return (
+            [],
+            TRACKING_CENTERED,
+            _fallback_segment_tracking(segments, reason="detectors_unavailable"),
+        )
     detectors, ffmpeg = loaded
     points: list[FaceTrackPoint] = []
     total_counts = {
@@ -1023,6 +1075,7 @@ def track_speaker_from_segments_detailed(
                 "mean_luma": float(seg_stats.get("mean_luma") or 0.0),
                 "reason": _segment_reason(seg_method, seg_stats),
                 "fallback_used": seg_method == TRACKING_CENTERED,
+                "manual_hint": manual_hint_for_tracking(seg_method),
                 "suggested_speaker_x_hint": (
                     round(
                         float(statistics.median(p.cx for p in seg_points)),

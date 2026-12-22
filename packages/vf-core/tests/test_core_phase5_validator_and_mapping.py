@@ -51,6 +51,7 @@ from vf_core.qa_sheet import (
 from vf_core.review import build_review_html
 from vf_core.validator import (
     _catalog_lookup,
+    _check_subtitle_ass,
     _collect_attributions,
     _credits_markdown,
     _load_catalogs,
@@ -458,6 +459,111 @@ def test_validate_final_project_pass_and_credits(
     assert report_payload["kdenlive_path"] == str(kdenlive.resolve())
     assert report_payload["v3_v4_graphic_overlaps"] == []
     assert report_payload["cross_stage_duplicate_sources"] == []
+    assert report_payload["subtitle_checks"]["ok"] is True
+    assert report_payload["subtitle_checks"]["overlapping_dialogues_count"] == 0
+
+
+def _write_ass(
+    path: Path,
+    dialogues: list[tuple[int, str, str]],
+) -> Path:
+    lines = [
+        "[Script Info]",
+        "ScriptType: v4.00+",
+        "",
+        "[Events]",
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
+    ]
+    for layer, start, end in dialogues:
+        lines.append(f"Dialogue: {layer},{start},{end},Default,,0,0,0,,Texto")
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return path
+
+
+def test_subtitle_ass_overlap_by_layer_and_contiguous(tmp_path: Path) -> None:
+    overlapping = _write_ass(
+        tmp_path / "overlap.ass",
+        [
+            (0, "0:00:01.20", "0:00:02.50"),
+            (0, "0:00:02.00", "0:00:03.00"),
+        ],
+    )
+    overlap_result = _check_subtitle_ass(overlapping, 10.0, True)
+    assert overlap_result["ok"] is False
+    assert overlap_result["overlapping_dialogues_count"] == 1
+    assert "subtitle_overlap_detected" in overlap_result["errors"]
+
+    different_layers = _write_ass(
+        tmp_path / "layers.ass",
+        [
+            (0, "0:00:01.20", "0:00:02.50"),
+            (1, "0:00:02.00", "0:00:03.00"),
+        ],
+    )
+    layered = _check_subtitle_ass(different_layers, 10.0, True)
+    assert layered["overlapping_dialogues_count"] == 0
+    assert layered["ok"] is True
+
+    contiguous = _write_ass(
+        tmp_path / "contiguous.ass",
+        [
+            (0, "0:00:01.20", "0:00:01.50"),
+            (0, "0:00:01.50", "0:00:01.90"),
+        ],
+    )
+    adjacent = _check_subtitle_ass(contiguous, 10.0, True)
+    assert adjacent["overlapping_dialogues_count"] == 0
+    assert "subtitle_overlap_detected" not in adjacent["errors"]
+
+
+def test_subtitle_empty_with_speech_warning(tmp_path: Path) -> None:
+    empty = _write_ass(tmp_path / "empty.ass", [])
+    with_speech = _check_subtitle_ass(empty, 10.0, True)
+    assert with_speech["dialogue_count"] == 0
+    assert "subtitle_empty_with_speech" in with_speech["warnings"]
+    without_speech = _check_subtitle_ass(empty, 10.0, False)
+    assert "subtitle_empty_with_speech" not in without_speech["warnings"]
+
+
+def test_validate_final_project_flags_subtitle_overlap(
+    tmp_path: Path,
+) -> None:
+    kdenlive, job_path, _out_dir = _project(tmp_path)
+    sidecar = kdenlive.with_name(f"{kdenlive.name}.ass")
+    _write_ass(
+        sidecar,
+        [
+            (0, "0:00:01.00", "0:00:03.00"),
+            (0, "0:00:02.00", "0:00:03.50"),
+        ],
+    )
+
+    result = validate_final_project(kdenlive, job_path, write_reports=False)
+
+    assert result["ok"] is False
+    assert "subtitle_overlap_detected" in result["errors"]
+    checks = result["subtitle_checks"]
+    assert checks["dialogue_count"] == 2
+    assert checks["overlapping_dialogues_count"] == 1
+
+
+def test_validate_final_project_subtitle_out_of_bounds_warning(
+    tmp_path: Path,
+) -> None:
+    kdenlive, job_path, out_dir = _project(tmp_path)
+    sidecar = kdenlive.with_name(f"{kdenlive.name}.ass")
+    _write_ass(sidecar, [(0, "0:00:01.00", "0:00:10.00")])
+
+    result = validate_final_project(kdenlive, job_path)
+
+    assert result["ok"] is True, result["errors"]
+    assert "subtitle_exceeds_timeline" in result["warnings"]
+    checks = result["subtitle_checks"]
+    assert checks["out_of_bounds_dialogues_count"] == 1
+    report = json.loads(
+        (out_dir / "final_validation_report.json").read_text(encoding="utf-8")
+    )
+    assert report["subtitle_checks"]["out_of_bounds_dialogues_count"] == 1
 
 
 def test_validate_final_project_without_audio_manifest(

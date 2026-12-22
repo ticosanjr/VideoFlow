@@ -10,7 +10,6 @@ import re
 import tempfile
 import threading
 import time
-import unicodedata
 import wave
 from collections.abc import Callable, Sequence
 from difflib import SequenceMatcher
@@ -24,6 +23,22 @@ from vf_core.contracts import (
     EditedTranscript,
     EditedWord,
 )
+from vf_core.ctc_utils import (
+    ctc_char_id as _ctc_char_id,
+)
+from vf_core.ctc_utils import (
+    fold_text_for_ctc as _fold_text,
+)
+from vf_core.ctc_utils import (
+    normalize_word_for_ctc as _normalize_word_for_ctc,
+)
+from vf_core.ctc_utils import (
+    number_to_pt as _number_to_pt,  # noqa: F401 - compatibility alias
+)
+from vf_core.ctc_utils import release_cuda_cache
+from vf_core.ctc_utils import (
+    viterbi_align_tokens as _viterbi_align_tokens,
+)
 from vf_core.ffmpeg import find_ffmpeg, run_ffmpeg_safe
 from vf_core.progress import TaskProgress, compute_task_timeout
 
@@ -34,39 +49,6 @@ ALIGNER_PAD_SEC = 0.15
 DELIMITER = "|"
 CACHE_FILENAME = "aligned_captions_cache.json"
 AlignMode = Literal["off", "auto", "ctc"]
-
-_PT_DIGITS = (
-    "zero",
-    "um",
-    "dois",
-    "tres",
-    "quatro",
-    "cinco",
-    "seis",
-    "sete",
-    "oito",
-    "nove",
-    "dez",
-    "onze",
-    "doze",
-    "treze",
-    "quatorze",
-    "quinze",
-    "dezesseis",
-    "dezessete",
-    "dezoito",
-    "dezenove",
-)
-_PT_TENS = {
-    2: "vinte",
-    3: "trinta",
-    4: "quarenta",
-    5: "cinquenta",
-    6: "sessenta",
-    7: "setenta",
-    8: "oitenta",
-    9: "noventa",
-}
 
 
 def _dependencies_available() -> bool:
@@ -118,58 +100,6 @@ def aligner_status() -> dict[str, Any]:
     return result
 
 
-def _fold_text(text: str) -> str:
-    normalized = unicodedata.normalize("NFKD", text.casefold())
-    return "".join(character for character in normalized if not unicodedata.combining(character))
-
-
-def _number_to_pt(value: int) -> str:
-    if 0 <= value < len(_PT_DIGITS):
-        return _PT_DIGITS[value]
-    if 20 <= value < 100:
-        tens, remainder = divmod(value, 10)
-        prefix = _PT_TENS[tens]
-        if remainder == 0:
-            return prefix
-        return f"{prefix} e {_PT_DIGITS[remainder]}"
-    return " ".join(_PT_DIGITS[int(digit)] for digit in str(value))
-
-
-def _normalize_word_for_ctc(text: str) -> str:
-    """Keep letters and accents, spelling digits in Portuguese."""
-    parts: list[str] = []
-    for match in re.finditer(r"\d+|[^\W\d_]+", text, re.UNICODE):
-        chunk = match.group()
-        if chunk.isdigit():
-            parts.append(_number_to_pt(int(chunk)))
-        else:
-            parts.append(chunk.casefold())
-    return "".join(parts)
-
-
-def _ctc_char_id(
-    character: str,
-    vocab: dict[str, Any],
-    blank_id: int,
-) -> int | None:
-    candidates = (
-        character,
-        character.lower(),
-        character.upper(),
-        _fold_text(character),
-        _fold_text(character).upper(),
-    )
-    seen: set[str] = set()
-    for candidate in candidates:
-        if not candidate or candidate in seen:
-            continue
-        seen.add(candidate)
-        token_id = vocab.get(candidate)
-        if token_id is not None and int(token_id) != blank_id:
-            return int(token_id)
-    return None
-
-
 def _ctc_tokens_for_words(
     words: Sequence[str],
     vocab: dict[str, Any],
@@ -193,96 +123,6 @@ def _ctc_tokens_for_words(
         word_specs.append((len(token_ids), len(word_ids)))
         token_ids.extend(word_ids)
     return token_ids, word_specs
-
-
-def _viterbi_align_tokens(
-    log_probs: np.ndarray,
-    token_ids: Sequence[int],
-    blank_id: int,
-) -> list[tuple[int, int]]:
-    """Vectorized NumPy Viterbi; one frame span per CTC token."""
-    probs = np.asarray(log_probs, dtype=np.float64)
-    tokens = list(token_ids)
-    if probs.ndim != 2 or probs.shape[0] == 0 or not tokens:
-        return []
-    frames, vocab_size = probs.shape
-    if vocab_size <= 0:
-        return []
-    states = [blank_id]
-    for token in tokens:
-        states.extend([token, blank_id])
-    state_count = len(states)
-    if state_count > frames:
-        return []
-
-    score = np.full((frames, state_count), -np.inf, dtype=np.float64)
-    back = np.full((frames, state_count), -1, dtype=np.int16)
-    if 0 <= blank_id < vocab_size:
-        score[0, 0] = probs[0, blank_id]
-    if state_count > 1 and 0 <= tokens[0] < vocab_size:
-        score[0, 1] = probs[0, tokens[0]]
-
-    states_arr = np.asarray(states, dtype=np.int64)
-    state_indices = np.arange(state_count, dtype=np.int64)
-    skip_mask = np.zeros(state_count, dtype=bool)
-    skip_mask[2:] = states_arr[2:] != states_arr[:-2]
-    valid_states = (states_arr >= 0) & (states_arr < vocab_size)
-    clipped_states = np.clip(states_arr, 0, vocab_size - 1)
-
-    for frame in range(1, frames):
-        previous_scores = score[frame - 1]
-        stay = previous_scores
-        step1 = np.full(state_count, -np.inf, dtype=np.float64)
-        step1[1:] = previous_scores[:-1]
-        step2 = np.full(state_count, -np.inf, dtype=np.float64)
-        step2[2:] = np.where(
-            skip_mask[2:],
-            previous_scores[:-2],
-            -np.inf,
-        )
-        candidates = np.stack((stay, step1, step2), axis=0)
-        best_index = np.argmax(candidates, axis=0)
-        best = np.take_along_axis(
-            candidates,
-            best_index[None, :],
-            axis=0,
-        )[0]
-        previous = state_indices - best_index
-        valid = np.isfinite(best) & valid_states
-        score[frame] = np.where(
-            valid,
-            best + probs[frame, clipped_states],
-            -np.inf,
-        )
-        back[frame] = np.where(valid, previous, -1).astype(np.int16)
-
-    end_candidates = [state_count - 1]
-    if state_count > 1:
-        end_candidates.append(state_count - 2)
-    end_state = max(
-        end_candidates,
-        key=lambda state: score[frames - 1, state],
-    )
-    if not np.isfinite(score[frames - 1, end_state]):
-        return []
-
-    path = [0] * frames
-    path[-1] = end_state
-    for frame in range(frames - 1, 0, -1):
-        previous = int(back[frame, path[frame]])
-        if previous < 0:
-            return []
-        path[frame - 1] = previous
-
-    path_arr = np.asarray(path, dtype=np.int64)
-    spans: list[tuple[int, int]] = []
-    for token_index in range(len(tokens)):
-        token_state = 2 * token_index + 1
-        token_frames = np.flatnonzero(path_arr == token_state)
-        if token_frames.size == 0:
-            return []
-        spans.append((int(token_frames[0]), int(token_frames[-1]) + 1))
-    return spans
 
 
 def _aggregate_word_spans(
@@ -347,6 +187,15 @@ def _resolve_device(device: str) -> str:
     return "cuda" if torch.cuda.is_available() else "cpu"
 
 
+def _is_cuda_oom_error(error: BaseException) -> bool:
+    if "outofmemory" in type(error).__name__.lower():
+        return True
+    if not isinstance(error, RuntimeError):
+        return False
+    text = str(error).lower()
+    return "out of memory" in text or "cuda" in text or "oom" in text
+
+
 def _move_inputs_to_device(inputs: Any, device: Any) -> Any:
     if device is None:
         return inputs
@@ -406,7 +255,43 @@ class _CtcWordAligner:
             self.device = actual
             self.device_used = str(actual)
 
-    def _infer_log_probs(self, audio: np.ndarray, sample_rate: int) -> Any:
+    def _device_is_cuda(self) -> bool:
+        candidates = (
+            getattr(self, "device_used", ""),
+            getattr(getattr(self, "device", None), "type", ""),
+            getattr(self, "device", ""),
+        )
+        return any(str(item).lower().startswith("cuda") for item in candidates)
+
+    def _move_model_to_cpu(self) -> bool:
+        move = getattr(self.model, "to", None)
+        if not callable(move):
+            self.device = "cpu"
+            self.device_used = "cpu"
+            return True
+        try:
+            moved = move("cpu")
+        except (AttributeError, OSError, RuntimeError, TypeError):
+            return False
+        if moved is not None:
+            self.model = moved
+        device_factory = getattr(self.torch, "device", None)
+        if callable(device_factory):
+            try:
+                self.device = device_factory("cpu")
+            except (AttributeError, RuntimeError, TypeError):
+                self.device = "cpu"
+        else:
+            self.device = "cpu"
+        self.device_used = "cpu"
+        return True
+
+    def _forward_log_probs(
+        self,
+        audio: np.ndarray,
+        sample_rate: int,
+        device: Any,
+    ) -> Any:
         torch = self.torch
         inputs = self.processor(
             audio,
@@ -414,7 +299,7 @@ class _CtcWordAligner:
             return_tensors="pt",
             padding=True,
         )
-        inputs = _move_inputs_to_device(inputs, self.device)
+        inputs = _move_inputs_to_device(inputs, device)
 
         def _forward() -> Any:
             logits = self.model(**inputs).logits[0]
@@ -435,6 +320,17 @@ class _CtcWordAligner:
         with torch.no_grad():
             return _forward()
 
+    def _infer_log_probs(self, audio: np.ndarray, sample_rate: int) -> Any:
+        try:
+            return self._forward_log_probs(audio, sample_rate, self.device)
+        except Exception as exc:
+            if not _is_cuda_oom_error(exc) or not self._device_is_cuda():
+                raise
+            release_cuda_cache()
+            if not self._move_model_to_cpu():
+                raise
+            return self._forward_log_probs(audio, sample_rate, self.device)
+
     def align_words(
         self,
         audio: np.ndarray,
@@ -451,17 +347,7 @@ class _CtcWordAligner:
         token_ids, word_specs = _ctc_tokens_for_words(words, vocab, blank_id)
         if not token_ids:
             return [(start * duration, end * duration) for start, end in _even_spans(len(words))]
-        try:
-            log_probs = self._infer_log_probs(audio, sample_rate)
-        except RuntimeError as exc:
-            if "out of memory" not in str(exc).lower():
-                raise
-            if self.device_used == "cpu":
-                raise
-            self.model = self.model.to("cpu")
-            self.device = self.torch.device("cpu")
-            self.device_used = "cpu"
-            log_probs = self._infer_log_probs(audio, sample_rate)
+        log_probs = self._infer_log_probs(audio, sample_rate)
         token_spans = _viterbi_align_tokens(
             np.asarray(log_probs, dtype=np.float64),
             token_ids,
@@ -1401,6 +1287,8 @@ def align_transcript_ranges(
     finally:
         if shared_wav is not None:
             shared_wav.unlink(missing_ok=True)
+        release_cuda_cache()
+        device_used = str(getattr(aligner, "device_used", device_used))
     if cache_dirty:
         _write_cache(cache_path, cache)
     if aligned == 0:

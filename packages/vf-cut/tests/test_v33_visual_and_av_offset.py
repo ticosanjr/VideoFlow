@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import subprocess
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -62,6 +63,47 @@ def test_probe_gap_visual_motion_classifies_static_and_animated(
     assert static_kind == "static_pause"
     assert animated_score is not None
     assert animated_kind == "active_visual_broll"
+
+
+def test_probe_gap_visual_motion_uses_cv2_without_ffmpeg_spawns(
+    make_mp4,
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    animated = make_mp4("animated_cv2.mp4", seconds=2.0, audio="none")
+    spawns: list[list[str]] = []
+    original_run = media.run_ffmpeg_safe
+
+    def counting_run(argv: list[str], **kwargs: object) -> object:
+        spawns.append(list(argv))
+        return original_run(argv, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(media, "run_ffmpeg_safe", counting_run)
+    score, kind = media.probe_gap_visual_motion(animated, 0.2, 1.8)
+    assert score is not None
+    assert kind == "active_visual_broll"
+    assert spawns == []
+
+
+def test_probe_gap_visual_motion_falls_back_to_ffmpeg_without_cv2(
+    make_mp4,
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    animated = make_mp4("animated_fallback.mp4", seconds=2.0, audio="none")
+    monkeypatch.setitem(sys.modules, "cv2", None)
+    spawns: list[list[str]] = []
+    original_run = media.run_ffmpeg_safe
+
+    def counting_run(argv: list[str], **kwargs: object) -> object:
+        spawns.append(list(argv))
+        return original_run(argv, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(media, "run_ffmpeg_safe", counting_run)
+    score, kind = media.probe_gap_visual_motion(animated, 0.2, 1.8)
+    assert score is not None
+    assert kind == "active_visual_broll"
+    assert len(spawns) >= 2
 
 
 def test_probe_gap_visual_motion_missing_file_is_unchecked(

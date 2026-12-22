@@ -1675,23 +1675,24 @@ def _reposition_placements_out_of_screen(
     *,
     scene_map: SceneMap | None,
     duration_sec: float,
-) -> tuple[list[BrollPlacement], list[str]]:
+) -> tuple[list[BrollPlacement], list[str], list[dict[str, Any]]]:
     warnings: list[str] = []
+    repositioned_slots: list[dict[str, Any]] = []
     if scene_map is None:
-        return placements, warnings
+        return placements, warnings, repositioned_slots
     screen_windows = [
         (float(segment.start_sec), float(segment.end_sec))
         for segment in scene_map.segments
         if segment.is_screen_recording and float(segment.end_sec) > float(segment.start_sec)
     ]
     if not screen_windows:
-        return placements, warnings
+        return placements, warnings, repositioned_slots
     duration = max(
         float(duration_sec),
         max((float(item.end_sec) for item in placements), default=0.0),
     )
     if duration <= 0:
-        return placements, warnings
+        return placements, warnings, repositioned_slots
     result = list(placements)
     for index, placement in enumerate(placements):
         start = float(placement.start_sec)
@@ -1734,9 +1735,26 @@ def _reposition_placements_out_of_screen(
             ):
                 best_start = candidate_start
                 best_distance = distance
+        original_start = round(start, 6)
+        original_end = round(end, 6)
+        slot_asset_id = (
+            str(placement.asset_id or "")
+            or str(placement.candidate_id or "")
+            or f"broll_{index:02d}"
+        )
         if best_start is None:
             if "broll_over_screen_recording" not in warnings:
                 warnings.append("broll_over_screen_recording")
+            repositioned_slots.append(
+                {
+                    "asset_id": slot_asset_id,
+                    "original_start_sec": original_start,
+                    "original_end_sec": original_end,
+                    "new_start_sec": original_start,
+                    "new_end_sec": original_end,
+                    "reason": "no_non_screen_window_available",
+                }
+            )
             continue
         new_start = round(best_start, 6)
         new_end = round(best_start + span, 6)
@@ -1754,9 +1772,19 @@ def _reposition_placements_out_of_screen(
                 6,
             )
         result[index] = placement.model_copy(update=update)
+        repositioned_slots.append(
+            {
+                "asset_id": slot_asset_id,
+                "original_start_sec": original_start,
+                "original_end_sec": original_end,
+                "new_start_sec": new_start,
+                "new_end_sec": new_end,
+                "reason": "screen_recording_overlap",
+            }
+        )
         if "broll_repositioned_screen_recording" not in warnings:
             warnings.append("broll_repositioned_screen_recording")
-    return result, warnings
+    return result, warnings, repositioned_slots
 
 
 def _resolve_v2_overlaps(
@@ -2024,16 +2052,19 @@ def apply_broll_project(
     base = _load_base_timeline(job, job_path)
     profile = base.profile
     scene_map = load_scene_map(job)
+    repositioned_slots: list[dict[str, Any]] = []
     if avoid_screen_recording and scene_map is not None:
         screen_duration = (
             float(transcript.edited_duration_sec)
             if transcript is not None
             else float(base.edited_duration_sec)
         )
-        parsed, _screen_warnings = _reposition_placements_out_of_screen(
-            parsed,
-            scene_map=scene_map,
-            duration_sec=screen_duration,
+        parsed, _screen_warnings, repositioned_slots = (
+            _reposition_placements_out_of_screen(
+                parsed,
+                scene_map=scene_map,
+                duration_sec=screen_duration,
+            )
         )
         _overlap_warnings.extend(_screen_warnings)
     if any(placement.pip_narrator for placement in parsed):
@@ -2355,6 +2386,7 @@ def apply_broll_project(
             "asset_timings": asset_timings,
             "timings": asset_timings,
             "pip_assets": pip_assets,
+            "repositioned_slots": repositioned_slots,
         },
     )
     manifest_path = (

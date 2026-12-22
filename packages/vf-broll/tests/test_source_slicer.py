@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import sys
+import types
 from pathlib import Path
 
 import httpx
 from vf_core.contracts import JobState, MediaInputSpec
 from vf_core.ffmpeg import find_ffmpeg, run_ffmpeg_safe
 
+from vf_broll import source_slicer
 from vf_broll.pipeline import source_broll_paths_from_job_state
 from vf_broll.providers import search_broll
 from vf_broll.source_slicer import slice_broll_source
@@ -87,6 +90,71 @@ def test_slice_broll_source_12s_yields_at_least_two_local_candidates(
         assert candidate.width == 960
         assert candidate.height == 540
         assert candidate.source_url == str(source.resolve())
+
+
+def test_slice_broll_source_uses_single_cv2_open_and_keeps_order(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    import cv2
+
+    source = _make_video(tmp_path / "source_12s.mp4", duration=12.0)
+    output = tmp_path / "slices"
+    opens: list[str] = []
+    real_capture = cv2.VideoCapture
+
+    class CountingCapture:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            opens.append(str(args[0]) if args else "")
+            self._inner = real_capture(*args, **kwargs)
+
+        def __getattr__(self, name: str) -> object:
+            return getattr(self._inner, name)
+
+        def release(self) -> None:
+            self._inner.release()
+
+    fake_cv2 = types.SimpleNamespace(
+        VideoCapture=CountingCapture,
+        CAP_PROP_POS_MSEC=cv2.CAP_PROP_POS_MSEC,
+        COLOR_BGR2GRAY=cv2.COLOR_BGR2GRAY,
+        cvtColor=cv2.cvtColor,
+        resize=cv2.resize,
+    )
+    monkeypatch.setitem(sys.modules, "cv2", fake_cv2)
+    frame_spawns: list[list[str]] = []
+    original_run = source_slicer.run_ffmpeg_safe
+
+    def counting_run(argv: list[str], **kwargs: object) -> object:
+        if "-frames:v" in [str(item) for item in argv]:
+            frame_spawns.append(list(argv))
+        return original_run(argv, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(source_slicer, "run_ffmpeg_safe", counting_run)
+    monkeypatch.setattr(
+        source_slicer,
+        "_extract_center_gray",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            AssertionError("ffmpeg frame fallback used")
+        ),
+    )
+    candidates = slice_broll_source(
+        source,
+        output,
+        min_sec=3.0,
+        max_sec=6.0,
+    )
+    assert len(opens) == 1
+    assert frame_spawns == []
+    assert len(candidates) >= 2
+    starts = [
+        float(candidate.title.split()[-1].split("-")[0])
+        for candidate in candidates
+    ]
+    assert starts == sorted(starts)
+    assert [candidate.candidate_id.split("-")[-2] for candidate in candidates] == [
+        f"{index:02d}" for index in range(len(candidates))
+    ]
 
 
 def test_slice_broll_source_discards_black_segment(tmp_path: Path) -> None:

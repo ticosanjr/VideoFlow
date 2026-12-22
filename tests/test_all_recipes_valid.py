@@ -21,6 +21,34 @@ def _load_recipes() -> dict[str, RecipeSpec]:
     return loaded
 
 
+def _mograph_template_catalog() -> set[str]:
+    from vf_mograph.cards_engine.cards import CARD_REGISTRY
+    from vf_mograph.templates import list_templates
+
+    native = {str(item["name"]) for item in list_templates()}
+    card_kinds = {str(kind) for kind in CARD_REGISTRY}
+    card_aliases = {
+        str(info.template_name).removesuffix(".html")
+        for info in CARD_REGISTRY.values()
+    }
+    card_aliases.update(f"{kind}_card" for kind in card_kinds)
+    return native | card_kinds | card_aliases | {"site_3d"}
+
+
+def test_all_recipe_allowed_mograph_templates_exist_in_vf_mograph_catalog() -> None:
+    catalog = _mograph_template_catalog()
+    recipes = _load_recipes()
+    invalid: list[str] = []
+    for filename, spec in recipes.items():
+        for template in spec.allowed_mograph_templates:
+            if template not in catalog:
+                invalid.append(f"{filename}: {template}")
+    assert not invalid, (
+        "allowed_mograph_templates inexistentes no catálogo do vf-mograph: "
+        + ", ".join(invalid)
+    )
+
+
 def test_all_recipes_parse_with_unique_slugs_and_editorial_body() -> None:
     recipes = _load_recipes()
     assert len(recipes) == 15

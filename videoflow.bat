@@ -11,8 +11,17 @@ set "PIP_DISABLE_PIP_VERSION_CHECK=1"
 set "PIP_NO_INPUT=1"
 set "VAULT_PORT=64011"
 for %%I in ("%~dp0.") do set "ROOT=%%~fI"
+set "NO_PAUSE=0"
+if /I "%VF_NO_PAUSE%"=="1" set "NO_PAUSE=1"
+if not "%CI%"=="" set "NO_PAUSE=1"
 
+:parse_leading_flags
 if "%~1"=="" goto :menu
+if /I "%~1"=="--no-pause" (
+  set "NO_PAUSE=1"
+  shift
+  goto :parse_leading_flags
+)
 set "CLI_MODE=1"
 set "CMD=%~1"
 shift
@@ -39,7 +48,7 @@ goto :usage_error
 :menu
 set "INTERACTIVE=1"
 set "CMD="
-echo ==== VideoFlow 1.0.4 - videoflow.bat ====
+echo ==== VideoFlow 1.0.5 - videoflow.bat ====
 echo Pasta: %ROOT%
 echo [1] Instalar completo (extras + Playwright Chromium + TesteRapido)
 echo [2] Instalar leve (--lite, sem extras CUDA/SigLIP pesados)
@@ -86,13 +95,18 @@ goto :install_collect
 
 :install_collect
 if "%~1"=="" goto :install_common
+if /I "%~1"=="--no-pause" (
+  set "NO_PAUSE=1"
+  shift
+  goto :install_collect
+)
 set "INSTALL_EXTRA=!INSTALL_EXTRA! %1"
 shift
 goto :install_collect
 
 :install_common
 echo ============================================
-echo  VideoFlow 1.0.4 - instalacao unificada
+echo  VideoFlow 1.0.5 - instalacao unificada
 echo ============================================
 where uv >nul 2>nul
 if errorlevel 1 goto :install_install_uv
@@ -206,16 +220,28 @@ goto :finish
 
 :mode_prepare
 set "TARGET_DIR="
-if not "%~1"=="" (
-  set "TARGET_DIR=%~1"
+:prepare_parse_head
+if "%~1"=="" goto :prepare_prompt_target
+if /I "%~1"=="--no-pause" (
+  set "NO_PAUSE=1"
   shift
-) else (
-  set /p "TARGET_DIR=Digite o caminho completo da pasta de edicao: "
+  goto :prepare_parse_head
 )
+set "TARGET_DIR=%~1"
+shift
+goto :prepare_check_target
+:prepare_prompt_target
+set /p "TARGET_DIR=Digite o caminho completo da pasta de edicao: "
+:prepare_check_target
 if not defined TARGET_DIR goto :prepare_empty
 set "PREP_ARGS="
 :prepare_collect
 if "%~1"=="" goto :prepare_run
+if /I "%~1"=="--no-pause" (
+  set "NO_PAUSE=1"
+  shift
+  goto :prepare_collect
+)
 set "PREP_ARGS=!PREP_ARGS! %1"
 shift
 goto :prepare_collect
@@ -269,6 +295,11 @@ goto :finish
 set "VAULT_IMPORT_ARGS="
 :vault_import_collect
 if "%~1"=="" goto :vault_import_run
+if /I "%~1"=="--no-pause" (
+  set "NO_PAUSE=1"
+  shift
+  goto :vault_import_collect
+)
 set "VAULT_IMPORT_ARGS=!VAULT_IMPORT_ARGS! %1"
 shift
 goto :vault_import_collect
@@ -292,10 +323,15 @@ set "RC=1"
 goto :finish
 
 :mode_test_showcase
-rem Flags oficiais do showcase: --synthetic --auto-approve-clean --decup-cache-dir <dir> --keep-out --cut-job-state <path> --decup-job-state <path>
+rem Flags oficiais do showcase: --synthetic --synthetic-only --auto-approve-clean --decup-cache-dir <dir> --keep-out --cut-job-state <path> --decup-job-state <path>
 set "SHOWCASE_ARGS="
 :showcase_collect
 if "%~1"=="" goto :showcase_run
+if /I "%~1"=="--no-pause" (
+  set "NO_PAUSE=1"
+  shift
+  goto :showcase_collect
+)
 set "SHOWCASE_ARGS=!SHOWCASE_ARGS! %1"
 shift
 goto :showcase_collect
@@ -310,7 +346,7 @@ if "%RC%"=="0" (
   echo   "%ROOT%\TesteRapido\showcase_out\kdenlive\*.kdenlive"
   echo   "%ROOT%\TesteRapido\showcase_out\decup_comparison.html"
   echo   "%ROOT%\TesteRapido\showcase_out\dashboard.html"
-  echo   Flags: --auto-approve-clean --decup-cache-dir --keep-out --cut-job-state --decup-job-state
+  echo   Flags: --synthetic --synthetic-only --auto-approve-clean --decup-cache-dir --keep-out --cut-job-state --decup-job-state
 )
 goto :finish
 
@@ -318,6 +354,11 @@ goto :finish
 set "TEST_ARGS="
 :test_collect
 if "%~1"=="" goto :test_run
+if /I "%~1"=="--no-pause" (
+  set "NO_PAUSE=1"
+  shift
+  goto :test_collect
+)
 set "TEST_ARGS=!TEST_ARGS! %1"
 shift
 goto :test_collect
@@ -335,6 +376,11 @@ goto :finish
 set "DOCTOR_ARGS="
 :doctor_collect
 if "%~1"=="" goto :doctor_run
+if /I "%~1"=="--no-pause" (
+  set "NO_PAUSE=1"
+  shift
+  goto :doctor_collect
+)
 set "DOCTOR_ARGS=!DOCTOR_ARGS! %1"
 shift
 goto :doctor_collect
@@ -348,6 +394,11 @@ goto :finish
 set "RUN_ARGS="
 :run_collect
 if "%~1"=="" goto :run_exec
+if /I "%~1"=="--no-pause" (
+  set "NO_PAUSE=1"
+  shift
+  goto :run_collect
+)
 set "RUN_ARGS=!RUN_ARGS! %1"
 shift
 goto :run_collect
@@ -361,6 +412,11 @@ goto :finish
 set "API_ARGS="
 :apis_collect
 if "%~1"=="" goto :apis_run
+if /I "%~1"=="--no-pause" (
+  set "NO_PAUSE=1"
+  shift
+  goto :apis_collect
+)
 set "API_ARGS=!API_ARGS! %1"
 shift
 goto :apis_collect
@@ -374,6 +430,11 @@ goto :finish
 set "REPOMIX_ARGS="
 :repomix_collect
 if "%~1"=="" goto :repomix_run
+if /I "%~1"=="--no-pause" (
+  set "NO_PAUSE=1"
+  shift
+  goto :repomix_collect
+)
 set "REPOMIX_ARGS=!REPOMIX_ARGS! %1"
 shift
 goto :repomix_collect
@@ -387,6 +448,11 @@ goto :finish
 set "RELEASE_ARGS="
 :release_collect
 if "%~1"=="" goto :release_run
+if /I "%~1"=="--no-pause" (
+  set "NO_PAUSE=1"
+  shift
+  goto :release_collect
+)
 set "RELEASE_ARGS=!RELEASE_ARGS! %1"
 shift
 goto :release_collect
@@ -400,6 +466,11 @@ goto :finish
 set "CLEAN_ARGS="
 :clean_collect
 if "%~1"=="" goto :clean_run
+if /I "%~1"=="--no-pause" (
+  set "NO_PAUSE=1"
+  shift
+  goto :clean_collect
+)
 set "CLEAN_ARGS=!CLEAN_ARGS! %1"
 shift
 goto :clean_collect
@@ -413,8 +484,16 @@ goto :finish
 if not defined RC set "RC=0"
 if defined INTERACTIVE (
   echo.
-  if not "%RC%"=="0" if "%CI%"=="" pause
+  if not "%RC%"=="0" call :maybe_wait
   goto :menu
 )
-if not "%RC%"=="0" if "%CI%"=="" if "%~1"=="" pause
 endlocal & exit /b %RC%
+
+:maybe_wait
+if "%NO_PAUSE%"=="1" goto :eof
+if /I "%VF_NO_PAUSE%"=="1" goto :eof
+if not "%CI%"=="" goto :eof
+powershell -NoProfile -Command "if ([Console]::IsInputRedirected -or [Console]::IsOutputRedirected -or -not [Environment]::UserInteractive) { exit 0 } else { exit 1 }" 2>nul
+if not errorlevel 1 goto :eof
+pause
+goto :eof

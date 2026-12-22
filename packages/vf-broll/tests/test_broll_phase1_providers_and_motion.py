@@ -26,6 +26,7 @@ from vf_broll.providers import (
 
 ROOT = Path(__file__).resolve().parents[1]
 _ALLOWED_THIRD_PARTY = {
+    "cv2",
     "fastmcp",
     "httpx",
     "numpy",

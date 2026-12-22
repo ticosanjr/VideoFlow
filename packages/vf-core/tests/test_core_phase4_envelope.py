@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import wave
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -287,6 +288,12 @@ def test_compile_envelope_2b_with_captions_and_avsplit(
     assert groups is not None and groups.text
     assert '"data": "0:0:-1"' in groups.text
     assert '"data": "1:0:-1"' in groups.text
+    track_names = sorted(
+        _xml_property(tractor, "kdenlive:track_name")
+        for tractor in root.findall("tractor")
+        if any(track.get("hide") for track in tractor.findall("track"))
+    )
+    assert track_names == ["A1 Voz", "V1 Principal"]
 
 
 def test_compile_envelope_mp4_fallback_and_missing_source(
@@ -809,6 +816,17 @@ def test_dialogue_gain_and_audio_routing_a1_a2_a3(
     assert report["subtitle_file"] == f"{output.name}.ass"
 
     root = ET.parse(output).getroot()
+    track_names = sorted(
+        _xml_property(tractor, "kdenlive:track_name")
+        for tractor in root.findall("tractor")
+        if any(track.get("hide") for track in tractor.findall("track"))
+    )
+    assert track_names == [
+        "A1 Voz",
+        "A2 SFX",
+        "A3 Música",
+        "V1 Principal",
+    ]
     _a1_playlist, a1_entry = _entry_for_resource(root, "source.mp4")
     a1_tractor = _tractor_for_playlist(
         root,
@@ -1382,6 +1400,18 @@ def test_envelope_logical_bands_separate_z_hints(
     assert report["video_tracks"] == 4
 
     root = ET.parse(output).getroot()
+    track_names = sorted(
+        _xml_property(tractor, "kdenlive:track_name")
+        for tractor in root.findall("tractor")
+        if any(track.get("hide") for track in tractor.findall("track"))
+    )
+    assert track_names == [
+        "A1 Voz",
+        "V1 Principal",
+        "V2 B-Roll",
+        "V3 Motion",
+        "V4 PiP",
+    ]
     broll_playlist, _entry = _entry_for_resource(root, "band_broll.mp4")
     graphic_playlist, _entry = _entry_for_resource(root, "band_graphic.mp4")
     presenter_playlist, _entry = _entry_for_resource(root, "band_presenter.mp4")
@@ -1603,6 +1633,129 @@ def test_envelope_broll_guide_shows_provider_and_query() -> None:
     without_query = entry.model_copy(update={"meta": {"provider": "pexels"}})
     guides2 = _envelope_guides([("broll", without_query)], [], profile)
     assert "B-roll [pexels]" in [g.comment for g in guides2]
+
+
+def _chapter_project(
+    tmp_path: Path,
+    *,
+    duration_sec: float,
+    sentences: list[dict[str, object]],
+) -> tuple[Path, Path]:
+    source = tmp_path / "source.mp4"
+    source.write_bytes(b"chapter source")
+    profile = _profile()
+    frames = max(1, int(round(duration_sec * profile.fps_num / profile.fps_den)))
+    asset = KdenliveAsset(
+        asset_id="source",
+        path=str(source),
+        kind="video",
+        duration_frames=frames,
+        width=profile.width,
+        height=profile.height,
+        fps_num=profile.fps_num,
+        fps_den=profile.fps_den,
+    )
+    clip = KdenliveClipItem(
+        asset_id="source",
+        timeline_in_frame=0,
+        source_in_frame=0,
+        duration_frames=frames,
+        av_group_key="cut-1",
+    )
+    timeline = BaseTimeline(
+        source_video=str(source),
+        edited_duration_sec=duration_sec,
+        profile=profile,
+        assets=[asset],
+        tracks=[
+            KdenliveTrackSpec(name="A1", kind="audio", clips=[clip]),
+            KdenliveTrackSpec(name="V1", kind="video", clips=[clip]),
+        ],
+    )
+    base_path = tmp_path / "base_timeline.json"
+    write_json_atomic(base_path, timeline)
+    transcript_path = tmp_path / "edited_transcript.json"
+    write_json_atomic(
+        transcript_path,
+        {
+            "edited_duration_sec": duration_sec,
+            "sentences": sentences,
+        },
+    )
+    job = JobState(
+        job_id="chapter-job",
+        project_dir=str(tmp_path),
+        source_video=str(source),
+        base_timeline_path=str(base_path),
+        edited_transcript_path=str(transcript_path),
+        completed_stages=["cut"],
+    )
+    job_path = tmp_path / "job_state.json"
+    write_json_atomic(job_path, job)
+    output = tmp_path / "chapters.kdenlive"
+    compile_envelope_kdenlive(job_path, output)
+    return output, job_path
+
+
+def test_envelope_injects_chapter_guides_without_duplicate_zero(
+    tmp_path: Path,
+) -> None:
+    from vf_core.workspace import extract_chapters_from_job
+
+    output, job_path = _chapter_project(
+        tmp_path,
+        duration_sec=180.0,
+        sentences=[
+            {"edited_start_sec": 0.0, "text": "Abertura"},
+            {"edited_start_sec": 70.0, "text": "Bloco dois"},
+            {"edited_start_sec": 140.0, "text": "Bloco final"},
+        ],
+    )
+    expected_chapters = [
+        ("00:00", "Início"),
+        ("01:10", "Bloco dois"),
+        ("02:20", "Bloco final"),
+    ]
+    assert extract_chapters_from_job(job_path) == expected_chapters
+    root = ET.parse(output).getroot()
+    guides_prop = root.find(
+        ".//property[@name='kdenlive:sequenceproperties.guides']"
+    )
+    assert guides_prop is not None
+    guides = json.loads(guides_prop.text or "[]")
+    comments = [str(item.get("comment") or "") for item in guides]
+    assert comments.count("00:00 Início") == 1
+    for stamp, title in expected_chapters[1:]:
+        assert f"{stamp} {title}" in comments
+    for item in guides:
+        comment = str(item.get("comment") or "")
+        if comment in {f"{stamp} {title}" for stamp, title in expected_chapters}:
+            assert item.get("type") == 0
+    zero_guides = [
+        item for item in guides if str(item.get("comment") or "") == "00:00 Início"
+    ]
+    assert len(zero_guides) == 1
+    assert zero_guides[0].get("pos") == 0
+
+
+def test_envelope_short_video_does_not_duplicate_zero_chapter(
+    tmp_path: Path,
+) -> None:
+    output, _job_path = _chapter_project(
+        tmp_path,
+        duration_sec=25.0,
+        sentences=[
+            {"edited_start_sec": 0.0, "text": "Início"},
+        ],
+    )
+    root = ET.parse(output).getroot()
+    guides_prop = root.find(
+        ".//property[@name='kdenlive:sequenceproperties.guides']"
+    )
+    assert guides_prop is not None
+    guides = json.loads(guides_prop.text or "[]")
+    comments = [str(item.get("comment") or "") for item in guides]
+    assert comments.count("00:00 Início") == 1
 
 
 def test_timeline_occupancy_windows_and_subtraction(

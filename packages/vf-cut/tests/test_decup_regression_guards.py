@@ -1728,6 +1728,9 @@ def test_phase2_review_patch_cli_dry_run_apply_and_rollback(
     )
     assert 1 in saved["confirm_verify_clip_ids"]
     assert 1 in saved["confirmed_keep_clip_ids"]
+    assert saved["review_patch_path"] == str(patch_path.resolve())
+    assert saved["revision_origin"] == "review_patch"
+    assert applied["review_patch_path"] == str(patch_path.resolve())
 
     applied_bytes = plan_path.read_bytes()
     invalid_patch = tmp_path / "invalid_patch.json"
@@ -1773,3 +1776,104 @@ def test_phase2_review_patch_cli_dry_run_apply_and_rollback(
     rollback_payload = json.loads(capsys.readouterr().out)
     assert rollback_payload["ok"] is False
     assert plan_path.read_bytes() == applied_bytes
+
+
+def test_protocol_needs_review_materializes_cache_and_resumes_hit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    shared_root = tmp_path / "shared_video_cache"
+    monkeypatch.setenv("VF_STUDIO_VIDEO_CACHE_DIR", str(shared_root))
+    monkeypatch.delenv("VF_STUDIO_DISABLE_SHARED_CACHE", raising=False)
+    info = _fake_media(tmp_path)
+    clips = [_word_clip(1, "frase qualquer", 0.0, 1.0)]
+    work_one = tmp_path / "work_one"
+    _write_work_files(work_one, info, clips)
+    _write_verify_wav(work_one)
+    (work_one / "aligned_words.json").write_text(
+        json.dumps({"version": "4.2", "entries": {}}),
+        encoding="utf-8",
+    )
+    asr_dir = work_one / "asr_shared"
+    asr_dir.mkdir()
+    (asr_dir / "asr_fixture.json").write_text("{}\n", encoding="utf-8")
+
+    analyze_calls: list[str] = []
+
+    def fake_analyze(
+        _video_path: str,
+        work_dir: str = "",
+        **_kwargs: object,
+    ) -> dict[str, object]:
+        analyze_calls.append(work_dir)
+        return {
+            "ok": True,
+            "work_dir": work_dir,
+            "cached": len(analyze_calls) > 1,
+            "reused_from_shared_cache": len(analyze_calls) > 1,
+            "language": "pt",
+            "model_size": "large-v3",
+            "asr_backend": "faster_whisper",
+        }
+
+    def fake_plan(
+        work_dir: str,
+        **_kwargs: object,
+    ) -> dict[str, object]:
+        work = Path(work_dir)
+        plan_path = work / "cut_plan.json"
+        plan_path.write_text("{}", encoding="utf-8")
+        return {
+            "ok": True,
+            "status": "needs_review",
+            "verify_passed": False,
+            "export_blocked": True,
+            "blocking_reasons": ["verify_not_passed"],
+            "plan_path": str(plan_path),
+            "verify_summary": {
+                "verify_report_path": str(work / "verify_report.json")
+            },
+        }
+
+    monkeypatch.setattr(cli, "_analyze_impl", fake_analyze)
+    monkeypatch.setattr(cli, "_plan_impl", fake_plan)
+    request = DecupRequest(
+        engine="vf_cut",
+        video_path=info.path,
+        work_dir=str(work_one),
+        output_dir=str(tmp_path / "out_one"),
+        profile="balanced",
+        auto_approve_clean=True,
+        update_mode="merge",
+    )
+    first = cli._run_protocol(request)
+    assert first.ok is True
+    assert first.status == "needs_review"
+    assert first.review_summary["analysis_cache_hit"] is False
+    cache_dir = planner.shared_cut_cache_dir(info.path)
+    assert (cache_dir / "analysis_16k.wav").is_file()
+    assert (cache_dir / "rms_10ms.npy").is_file()
+    assert (cache_dir / "aligned_words.json").is_file()
+    assert (cache_dir / "asr_shared" / "asr_fixture.json").is_file()
+    saved_first = json.loads(
+        (work_one / "cut_plan.json").read_text(encoding="utf-8")
+    )
+    assert saved_first["analysis_cache_hit"] is False
+
+    work_two = tmp_path / "work_two"
+    second_request = request.model_copy(
+        update={
+            "work_dir": str(work_two),
+            "output_dir": str(tmp_path / "out_two"),
+        }
+    )
+    second = cli._run_protocol(second_request)
+    assert second.ok is True
+    assert second.status == "needs_review"
+    assert second.review_summary["analysis_cache_hit"] is True
+    assert second.review_summary["asr_cache_hit"] is True
+    assert second.review_summary["decup_cache_hit"] is True
+    assert (work_two / "analysis_16k.wav").is_file()
+    assert (work_two / "rms_10ms.npy").is_file()
+    assert (work_two / "aligned_words.json").is_file()
+    assert (work_two / "asr_shared" / "asr_fixture.json").is_file()

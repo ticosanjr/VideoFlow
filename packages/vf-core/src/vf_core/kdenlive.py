@@ -313,6 +313,49 @@ def _asset_file_size(asset: KdenliveAsset) -> int:
     return path.stat().st_size if path.is_file() else 0
 
 
+_BIN_FOLDERS = (
+    (10, "A-Roll"),
+    (11, "Audio"),
+    (12, "B-Roll"),
+    (13, "Motion"),
+)
+
+
+def _asset_folder_id(asset: KdenliveAsset) -> int:
+    if asset.kind == "audio":
+        return 11
+    path_text = asset.path.replace("\\", "/").casefold()
+    asset_id = asset.asset_id.casefold()
+    path_parts = {part.casefold() for part in Path(path_text).parts}
+    haystack = f"{path_text} {asset_id}"
+    if (
+        "motion" in path_parts
+        or "mograph" in path_parts
+        or "motion" in asset_id
+        or "mograph" in asset_id
+        or "motion" in Path(path_text).name.casefold()
+    ):
+        return 13
+    if (
+        "broll" in path_parts
+        or "b-roll" in path_parts
+        or "b_roll" in path_parts
+        or "broll" in asset_id
+        or "b-roll" in asset_id
+        or "b_roll" in asset_id
+        or any(
+            marker in Path(path_text).name.casefold()
+            for marker in ("broll", "b-roll", "b_roll")
+        )
+    ):
+        return 12
+    if asset_id == "source" or any(
+        marker in haystack for marker in ("a_roll", "a-roll", "aroll")
+    ):
+        return 10
+    return -1
+
+
 def _append_asset_element(
     parent: ET.Element,
     asset: KdenliveAsset,
@@ -322,6 +365,7 @@ def _append_asset_element(
     kdenlive_id: int,
     control_uuid: str,
     path_string: str,
+    folder_id: int = -1,
     clone: bool = False,
     test_audio: str = "0",
     test_image: str = "0",
@@ -359,7 +403,7 @@ def _append_asset_element(
     _property(element, "kdenlive:clipname", Path(path_string).name)
     _property(element, "kdenlive:id", kdenlive_id)
     _property(element, "kdenlive:control_uuid", control_uuid)
-    _property(element, "kdenlive:folderid", -1)
+    _property(element, "kdenlive:folderid", folder_id)
     _property(element, "kdenlive:clip_type", _asset_clip_type(asset))
     _property(element, "kdenlive:file_size", _asset_file_size(asset))
     _property(
@@ -885,6 +929,7 @@ def _append_track_tractor(
     parent: ET.Element,
     *,
     tractor_id: str,
+    track_name: str,
     playlists: tuple[str, str],
     kind: Literal["audio", "video"],
     mute: bool,
@@ -904,6 +949,7 @@ def _append_track_tractor(
     )
     if kind == "audio":
         _property(tractor, "kdenlive:audio_track", 1)
+    _property(tractor, "kdenlive:track_name", track_name)
     _property(tractor, "kdenlive:trackheight", 67)
     _property(tractor, "kdenlive:timeline_active", 1)
     _property(tractor, "kdenlive:collapsed", 0)
@@ -1073,6 +1119,7 @@ def _append_bin_assets(
             kdenlive_id=kdenlive_id,
             control_uuid=control_uuid,
             path_string=path_string,
+            folder_id=_asset_folder_id(asset),
         )
         bin_info[asset.asset_id] = (
             mlt_id,
@@ -1130,6 +1177,7 @@ def _clone_track_assets(
             kdenlive_id=kdenlive_id,
             control_uuid=control_uuid,
             path_string=path_string,
+            folder_id=_asset_folder_id(asset),
             clone=True,
             test_audio="1" if track.kind == "video" else "0",
             test_image="0" if track.kind == "video" else "1",
@@ -1185,6 +1233,7 @@ def _append_tracks(
         _append_track_tractor(
             root,
             tractor_id=tractor_id,
+            track_name=track.name.strip() or f"Track {track_index}",
             playlists=(playlist_a, playlist_b),
             kind=track.kind,
             mute=track.mute,
@@ -1380,6 +1429,16 @@ def _append_main_bin(
 ) -> None:
     main_bin = ET.SubElement(root, "playlist", id="main_bin")
     _property(main_bin, "kdenlive:folder.-1.2", "Sequences")
+    active_folder_ids = {
+        _asset_folder_id(asset) for asset in _referenced_assets(spec)
+    }
+    for folder_id, folder_name in _BIN_FOLDERS:
+        if folder_id in active_folder_ids:
+            _property(
+                main_bin,
+                f"kdenlive:folder.-1.{folder_id}",
+                folder_name,
+            )
     _property(main_bin, "kdenlive:sequenceFolder", 2)
     _property(
         main_bin,

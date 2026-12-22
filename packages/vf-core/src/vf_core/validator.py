@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
@@ -1054,6 +1055,176 @@ def _dialogue_a1_duration_seconds(
     return None
 
 
+def _ass_time_to_centiseconds(raw: str) -> int | None:
+    text = str(raw or "").strip().replace(",", ".")
+    match = re.fullmatch(
+        r"(\d+):(\d{1,2}):(\d{1,2})(?:\.(\d{1,3}))?",
+        text,
+    )
+    if match is None:
+        return None
+    hours = int(match.group(1))
+    minutes = int(match.group(2))
+    seconds = int(match.group(3))
+    fraction = match.group(4) or ""
+    fraction_seconds = (
+        int(fraction) / (10 ** len(fraction)) if fraction else 0.0
+    )
+    total_seconds = hours * 3600 + minutes * 60 + seconds + fraction_seconds
+    return int(round(total_seconds * 100))
+
+
+def _parse_ass_dialogues(text: str) -> list[tuple[int, int, int]]:
+    events: list[tuple[int, int, int]] = []
+    in_events = False
+    fields: list[str] = []
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith(";"):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            in_events = line.casefold() == "[events]"
+            fields = []
+            continue
+        if not in_events:
+            continue
+        lower = line.casefold()
+        if lower.startswith("format:"):
+            fields = [
+                item.strip().casefold()
+                for item in line.split(":", 1)[1].split(",")
+            ]
+            continue
+        if not lower.startswith("dialogue:"):
+            continue
+        payload = line.split(":", 1)[1].lstrip()
+        if fields:
+            parts = payload.split(",", len(fields) - 1)
+            if len(parts) < len(fields):
+                continue
+            mapping = dict(zip(fields, parts, strict=False))
+            layer_raw = mapping.get("layer", "0")
+            start_raw = mapping.get("start", "")
+            end_raw = mapping.get("end", "")
+        else:
+            parts = payload.split(",", 9)
+            if len(parts) < 3:
+                continue
+            layer_raw, start_raw, end_raw = parts[0], parts[1], parts[2]
+        try:
+            layer = int(str(layer_raw).strip() or "0")
+        except ValueError:
+            layer = 0
+        start_cs = _ass_time_to_centiseconds(start_raw)
+        end_cs = _ass_time_to_centiseconds(end_raw)
+        if start_cs is None or end_cs is None:
+            continue
+        events.append((layer, start_cs, end_cs))
+    return events
+
+
+def _check_subtitle_ass(
+    subtitle_path: Path | str | None,
+    kdenlive_duration_sec: float | None = None,
+    transcript_has_words: bool = False,
+) -> dict[str, Any]:
+    """Check dialogue overlap and out-of-bounds events in an .ass file."""
+    errors: list[str] = []
+    warnings: list[str] = []
+    result: dict[str, Any] = {
+        "checked": False,
+        "subtitle_path": "",
+        "dialogue_count": 0,
+        "overlapping_dialogues_count": 0,
+        "out_of_bounds_dialogues_count": 0,
+        "ok": True,
+        "errors": errors,
+        "warnings": warnings,
+    }
+    if subtitle_path is None or not str(subtitle_path).strip():
+        return result
+    path = Path(subtitle_path)
+    result["subtitle_path"] = str(path)
+    if not path.is_file():
+        return result
+    try:
+        raw_text = path.read_text(encoding="utf-8-sig")
+    except (OSError, UnicodeDecodeError) as exc:
+        result["checked"] = True
+        result["ok"] = False
+        result["read_error"] = str(exc)
+        errors.append("subtitle_unreadable")
+        return result
+    events = _parse_ass_dialogues(raw_text)
+    result["checked"] = True
+    result["dialogue_count"] = len(events)
+    by_layer: dict[int, list[tuple[int, int]]] = {}
+    for layer, start_cs, end_cs in events:
+        by_layer.setdefault(layer, []).append((start_cs, end_cs))
+    overlap_count = 0
+    for layer_events in by_layer.values():
+        ordered = sorted(layer_events, key=lambda item: (item[0], item[1]))
+        prev_end_cs: int | None = None
+        for start_cs, end_cs in ordered:
+            if prev_end_cs is not None and start_cs < prev_end_cs:
+                overlap_count += 1
+            if prev_end_cs is None or end_cs > prev_end_cs:
+                prev_end_cs = end_cs
+    result["overlapping_dialogues_count"] = overlap_count
+    if overlap_count:
+        errors.append("subtitle_overlap_detected")
+    bounds_count = 0
+    if kdenlive_duration_sec is not None:
+        limit_cs = (float(kdenlive_duration_sec) + 0.5) * 100.0
+        bounds_count = sum(
+            1 for _layer, _start_cs, end_cs in events if end_cs > limit_cs + 1e-9
+        )
+    result["out_of_bounds_dialogues_count"] = bounds_count
+    if bounds_count:
+        warnings.append("subtitle_exceeds_timeline")
+    if not events and transcript_has_words:
+        warnings.append("subtitle_empty_with_speech")
+    result["ok"] = not errors
+    return result
+
+
+def _transcript_has_words(
+    job: dict[str, Any],
+    bases: list[Path],
+) -> bool:
+    raw = str(job.get("edited_transcript_path") or "").strip()
+    if not raw:
+        return False
+    transcript_path = _resolve(raw, bases)
+    if not transcript_path.is_file():
+        return False
+    try:
+        payload = _load_json_object(transcript_path)
+    except (OSError, ValueError, json.JSONDecodeError):
+        return False
+    raw_words = payload.get("words")
+    if isinstance(raw_words, list):
+        for word in raw_words:
+            if isinstance(word, dict):
+                text = word.get("word") or word.get("text")
+            else:
+                text = word
+            if str(text or "").strip():
+                return True
+    sentences = payload.get("sentences")
+    if isinstance(sentences, list):
+        for sentence in sentences:
+            if not isinstance(sentence, dict):
+                continue
+            sentence_words = sentence.get("words")
+            if isinstance(sentence_words, list) and sentence_words:
+                return True
+            if str(sentence.get("text") or "").strip():
+                return True
+    text = payload.get("text")
+    return isinstance(text, str) and bool(text.strip())
+
+
 def _music_coverage_ratio(
     manifests: list[tuple[str, Path, dict[str, Any]]],
     kdenlive_duration_sec: float | None,
@@ -1558,24 +1729,46 @@ def validate_final_project(
         errors.append(f"missing_referenced_files: {len(missing)}")
 
     source_video = str(job.get("source_video") or "")
-    source_resolved = (
-        _resolve(source_video, [project_root, job_path.parent]).resolve() if source_video else None
-    )
-    mp4_files: list[str] = []
+    declared_input_identities: set[str] = set()
+    input_bases = [project_root, job_path.parent, kdenlive.parent, out_dir]
+    if source_video:
+        identity = _path_identity(source_video, input_bases)
+        if identity:
+            declared_input_identities.add(identity)
+    raw_job_inputs = job.get("inputs")
+    if isinstance(raw_job_inputs, list):
+        for item in raw_job_inputs:
+            if not isinstance(item, dict):
+                continue
+            raw_input_path = str(item.get("path") or "").strip()
+            if not raw_input_path:
+                continue
+            identity = _path_identity(raw_input_path, input_bases)
+            if identity:
+                declared_input_identities.add(identity)
+    input_mp4_copies: list[str] = []
+    unexpected_render_mp4s: list[str] = []
     if out_dir.is_dir():
         for candidate in sorted(out_dir.rglob("*")):
             if candidate.suffix.lower() != ".mp4" or not candidate.is_file():
-                continue
-            if source_resolved is not None and candidate.resolve() == source_resolved:
-                continue
-            if candidate.resolve() in referenced_mp4:
-                continue
-            if os.path.normcase(candidate.name) in motion_mp4_names:
                 continue
             try:
                 rel_parts = candidate.relative_to(out_dir).parts
             except ValueError:
                 rel_parts = ()
+            candidate_identity = _path_identity(str(candidate), [out_dir])
+            if candidate_identity and candidate_identity in declared_input_identities:
+                try:
+                    input_mp4_copies.append(
+                        candidate.relative_to(out_dir).as_posix()
+                    )
+                except ValueError:
+                    input_mp4_copies.append(str(candidate))
+                continue
+            if candidate.resolve() in referenced_mp4:
+                continue
+            if os.path.normcase(candidate.name) in motion_mp4_names:
+                continue
             if rel_parts[:1] in {
                 ("broll_pool",),
                 ("audio_pool",),
@@ -1586,12 +1779,17 @@ def validate_final_project(
             }:
                 continue
             try:
-                mp4_files.append(candidate.relative_to(out_dir).as_posix())
+                unexpected_render_mp4s.append(
+                    candidate.relative_to(out_dir).as_posix()
+                )
             except ValueError:
-                mp4_files.append(str(candidate))
-    mp4_ok = not require_zero_mp4 or not mp4_files
+                unexpected_render_mp4s.append(str(candidate))
+    mp4_files = list(unexpected_render_mp4s)
+    mp4_ok = not require_zero_mp4 or not unexpected_render_mp4s
     if not mp4_ok:
-        errors.append(f"unexpected_mp4_files: {len(mp4_files)}")
+        errors.append(
+            f"unexpected_mp4_files: {len(unexpected_render_mp4s)}"
+        )
 
     if audio_manifest_declared and not any(
         stage == "audio" for stage, _path, _payload in manifests
@@ -1680,6 +1878,18 @@ def validate_final_project(
     )
     errors.extend(timeline_sync["sync_errors"])
     warnings.extend(timeline_sync["sync_warnings"])
+    subtitle_path = (
+        _resource_local_path(subtitle_file.strip(), kdenlive.parent)
+        if subtitle_file.strip()
+        else None
+    )
+    subtitle_checks = _check_subtitle_ass(
+        subtitle_path,
+        timeline_sync.get("kdenlive_duration_sec"),
+        _transcript_has_words(job, _editorial_bases),
+    )
+    errors.extend(subtitle_checks["errors"])
+    warnings.extend(subtitle_checks["warnings"])
     editorial_checks = _editorial_checks(
         manifests,
         _editorial_bases,
@@ -1724,6 +1934,7 @@ def validate_final_project(
         and not editorial_checks["short_letterbox_crop_detected"]
         and not _dark_blocked
         and not timeline_sync["sync_errors"]
+        and not subtitle_checks["errors"]
         and not (strict_editorial and editorial_checks["motion_missing_alpha"])
     )
 
@@ -1749,8 +1960,12 @@ def validate_final_project(
         "missing_files": missing,
         "missing_files_count": len(missing),
         "files_ok": files_ok,
-        "mp4_count": len(mp4_files),
+        "mp4_count": len(unexpected_render_mp4s),
         "mp4_files": mp4_files,
+        "unexpected_render_mp4s": unexpected_render_mp4s,
+        "unexpected_render_mp4s_count": len(unexpected_render_mp4s),
+        "input_mp4_copies": input_mp4_copies,
+        "input_mp4_copies_count": len(input_mp4_copies),
         "mp4_ok": mp4_ok,
         "video_track_roles": video_track_roles,
         "audio_check": audio_check,
@@ -1760,6 +1975,7 @@ def validate_final_project(
         "incomplete_attributions": incomplete,
         "attributions_complete": not incomplete,
         "timeline_sync": timeline_sync,
+        "subtitle_checks": subtitle_checks,
         "editorial_checks": editorial_checks,
         "v3_v4_graphic_overlaps": editorial_checks.get(
             "v3_v4_graphic_overlaps", []
@@ -1808,11 +2024,19 @@ def build_validation_summary(result: dict[str, Any]) -> dict[str, Any]:
     return {
         "ok": result.get("ok"),
         "mp4_count": result.get("mp4_count"),
+        "unexpected_render_mp4s": result.get("unexpected_render_mp4s", []),
+        "unexpected_render_mp4s_count": result.get(
+            "unexpected_render_mp4s_count",
+            result.get("mp4_count", 0),
+        ),
+        "input_mp4_copies": result.get("input_mp4_copies", []),
+        "input_mp4_copies_count": result.get("input_mp4_copies_count", 0),
         "missing_files_count": missing_count,
         "attributions_complete": result.get("attributions_complete"),
         "incomplete_attributions": result.get("incomplete_attributions"),
         "audio_loudness": audio_loudness,
         "timeline_sync": result.get("timeline_sync"),
+        "subtitle_checks": result.get("subtitle_checks"),
         "editorial_checks": editorial,
         "motion_alpha_ok": checks.get("motion_alpha_ok"),
         "v3_v4_graphic_overlaps": checks.get("v3_v4_graphic_overlaps"),

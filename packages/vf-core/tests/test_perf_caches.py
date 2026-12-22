@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 import vf_core.ffmpeg as ffmpeg_module
@@ -84,6 +85,99 @@ def test_probe_media_cache_avoids_spawn_and_invalidates_on_mtime(
     third = probe_media(video)
     assert len(spawns) == 2
     assert third.width == original_width
+
+
+def _make_video_with_audio(path: Path) -> Path:
+    run_ffmpeg_safe(
+        [
+            find_ffmpeg(),
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=160x90:rate=10:duration=0.5",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000:duration=0.5",
+            "-shortest",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "96k",
+            str(path),
+        ],
+        timeout=60.0,
+        stage="perf_cache_test_video_audio",
+    )
+    return path
+
+
+def test_probe_media_fills_stream_extras_in_single_spawn(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    video = _make_video_with_audio(tmp_path / "probe_audio.mp4")
+    clear_probe_cache()
+    spawns: list[list[str]] = []
+    original_run = ffmpeg_module.run_ffmpeg_safe
+
+    def counting_run(argv: list[str], **kwargs: object) -> object:
+        if argv and "ffprobe" in Path(str(argv[0])).name:
+            spawns.append(list(argv))
+        return original_run(argv, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(ffmpeg_module, "run_ffmpeg_safe", counting_run)
+    first = probe_media(video)
+    assert len(spawns) == 1
+    assert first.has_audio is True
+    assert first.video_start_time_sec == pytest.approx(0.0, abs=0.1)
+    assert first.audio_start_time_sec == pytest.approx(0.0, abs=0.1)
+    assert first.audio_duration_samples > 0
+    assert first.audio_nb_frames > 0
+    second = probe_media(video)
+    assert len(spawns) == 1
+    assert second.audio_duration_samples == first.audio_duration_samples
+    assert second.audio_nb_frames == first.audio_nb_frames
+
+
+def test_ctc_utils_normalization_and_viterbi() -> None:
+    from vf_core.ctc_utils import (
+        ctc_char_id,
+        normalize_word_for_ctc,
+        number_to_pt,
+        release_cuda_cache,
+        viterbi_align_tokens,
+    )
+
+    assert number_to_pt(0) == "zero"
+    assert number_to_pt(21) == "vinte e um"
+    assert number_to_pt(2026) == "dois zero dois seis"
+    assert normalize_word_for_ctc("2026") == "dois zero dois seis"
+    assert normalize_word_for_ctc("30%") == "trinta"
+    assert normalize_word_for_ctc("ação público,") == "açãopúblico"
+    assert normalize_word_for_ctc("...") == ""
+    vocab = {"a": 1, "b": 2, "[pad]": 0}
+    assert ctc_char_id("A", vocab, 0) == 1
+    assert ctc_char_id("á", {"a": 1, "[pad]": 0}, 0) == 1
+    assert ctc_char_id("?", vocab, 0) is None
+    log_probs = np.full((12, 4), -20.0)
+    log_probs[0:3, 0] = 5.0
+    log_probs[3:6, 1] = 5.0
+    log_probs[6, 0] = 5.0
+    log_probs[7:11, 2] = 5.0
+    log_probs[11, 0] = 5.0
+    assert viterbi_align_tokens(log_probs, [1, 2], 0) == [
+        (3, 6),
+        (7, 11),
+    ]
+    release_cuda_cache()
 
 
 def test_compute_video_fingerprint_memory_persistent_and_invalidation(

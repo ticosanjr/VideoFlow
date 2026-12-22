@@ -1,4 +1,4 @@
-# Arquitetura — VideoFlow 1.0.4
+# Arquitetura — VideoFlow 1.0.5
 
 Este documento descreve as fronteiras, os contratos compartilhados e o fluxo
 de dados do monorepo. A regra central é: **pacotes irmãos nunca importam
@@ -67,6 +67,11 @@ JSON estrito em `stdout` e artefatos em disco.
   consolida `job_state.json` uma vez, `motion` depois `broll`, e restaura o
   snapshot em falha); sem `EditPlan`, executa `motion -> broll` sequencial.
   Registra `cache_stats` (`decup`/`mograph`/`vault`) em `run_summary.json`.
+  Emite progresso conciso em `stderr` (`[i/N] <stage>... inicio/ok/reused/FAIL`,
+  suprimível com `--quiet`) sem contaminar o JSON de `stdout`; `--resume`
+  valida fail-closed `video_fingerprint`, `edit_plan_hash`, manifestos e assets
+  aprovados antes de reaproveitar estágios e registra `stages_reused`/
+  `stages_executed` no relatório e em `run_summary.json`.
   `--render-mode none` mantém o modo `2b` puro (só `.kdenlive` validado);
   `preview`/`final` executam `validate_final_project` antes de chamar `melt`.
 
@@ -139,14 +144,26 @@ resolvidos e absolutizados ao copiar o estado para outra pasta
   `<projeto>.kdenlive.ass` com `avfilter.subtitles`.
 
 O envelope grava guias nativas (`kdenlive:sequenceproperties.guides`), incluindo
-a guia de `safe_area`, preserva créditos/licenças dos assets e valida o XML
-antes de substituir o arquivo final. O modo `hide_v1` oculta a V1 e exige
-cobertura de B-roll sem buracos pretos.
+a guia de `safe_area` e os capítulos extraídos do `edited_transcript.json` pelo
+helper `vf_core.workspace.extract_chapters_from_job` (sincronizados 1:1 com
+`YOUTUBE_UPLOAD.md`, sem duplicar `00:00 Início`), preserva créditos/licenças
+dos assets e valida o XML antes de substituir o arquivo final. Cada tractor de
+trilha recebe `kdenlive:track_name` com nomes legíveis (`A1 Voz`, `A2 SFX`,
+`A3 Música`, `V1 Principal`, `V2 B-Roll`, `V3 Motion`, `V4 PiP`), e o
+`main_bin` organiza os assets em pastas nativas (`A-Roll`, `Audio`, `B-Roll`,
+`Motion`) criadas apenas quando há assets ativos na categoria, mantendo
+`Sequences` e `kdenlive:sequenceFolder = 2`. O modo `hide_v1` oculta a V1 e
+exige cobertura de B-roll sem buracos pretos.
 
 O validador `vf_core.validator.validate_final_project` verifica XML Kdenlive,
 arquivos referenciados, ausência de `.mp4` inesperados, atribuições
-obrigatórias, métricas de loudness do estágio de áudio, alpha real dos WebMs e
-colisões entre faixas gráficas.
+obrigatórias, métricas de loudness do estágio de áudio, alpha real dos WebMs,
+colisões entre faixas gráficas e o gate de `.ass` (`subtitle_checks`):
+sobreposição de `Dialogue:` por camada `Layer` bloqueia com
+`subtitle_overlap_detected`, eventos que excedem `kdenlive_duration_sec + 0.5`
+geram warning `subtitle_exceeds_timeline` e legenda vazia com fala no
+transcript gera `subtitle_empty_with_speech`. Eventos contíguos
+(`start_cs == prev_end_cs`) e camadas distintas são válidos.
 
 ## Comunicação e cache
 
@@ -154,6 +171,34 @@ colisões entre faixas gráficas.
   env_extra=...)`: executa subprocesso sem shell com `PYTHONUTF8=1`, exige
   `stdout` JSON objeto e falha com `WorkerBridgeError` (`worker_timeout`,
   `worker_launch_failed`, `worker_failed`, `invalid_worker_json`).
+- `vf_core.ctc_utils` centraliza utilitários puros (stdlib + `numpy`, sem
+  `torch`/`transformers`) de normalização PT-BR e CTC: `number_to_pt`,
+  `normalize_word_for_ctc`, `ctc_char_id`, `viterbi_align_tokens`,
+  `fold_text_for_ctc` e `release_cuda_cache()`. `vf-captions` e `vf-decup`
+  reutilizam esses helpers e fazem fallback automático `CUDA OOM -> CPU` na
+  inferência CTC, liberando o cache CUDA ao final.
+- `MediaProbe`/`vf_core.ffmpeg.probe_media` preenchem na mesma leitura JSON
+  cacheada do `ffprobe` os campos `video_start_time_sec`,
+  `audio_start_time_sec`, `audio_duration_samples` e `audio_nb_frames`;
+  `vf_cut.media.probe_media` consome esses campos sem segundo spawn. O
+  `vf-audio` pula a medição redundante `measure_dialogue_gain_db` quando
+  `dialogue_mode == "normalized_wav"` ou `voice_polish != "off"` (sem override
+  explícito de `dialogue_gain_db`), usando `measured_lufs`/`true_peak_dbtp` de
+  `build_normalized_dialogue_wav`.
+- `vf_cut.media.classify_long_gap` usa fast-path de 1 única abertura
+  `cv2.VideoCapture` com seek dos frames `160x90` em escala de cinza e fallback
+  determinístico FFmpeg; `vf_broll.source_slicer.slice_broll_source` avalia os
+  frames centrais das janelas em 1 abertura OpenCV (fallback FFmpeg por
+  janela) e paraleliza encodes aprovados em `ThreadPoolExecutor` (máx. 4
+  workers) preservando ordem cronológica, com cancelamento e limpeza de
+  temporários em falha.
+- `vf-studio` (`vf-orchestrator`) mantém `stdout` exclusivamente JSON e envia
+  o progresso por estágio a `stderr` com `flush=True` (`--quiet` silencia).
+  `--resume` é idempotente e fail-closed: só reaproveita estágios cujo
+  `video_fingerprint` confere, cujo SHA-256 do `edit_plan.json` coincide com
+  `edit_plan_hash` salvo em `studio_state.json` e cujo manifesto e assets
+  aprovados existem em disco; qualquer divergência reexecuta o estágio e os
+  downstream.
 - O orquestrador usa cache por vídeo/fingerprint em
   `engine_<engine>/profile_<profile>/cache_entry.json`; misturar motores ou
   perfis nunca reutiliza o slot errado.
@@ -176,6 +221,11 @@ colisões entre faixas gráficas.
   stat-keyed `(path normalizado, st_mtime_ns, st_size)` com limite de 1024
   entradas e `clear_kdenlive_hash_cache()`, evitando releitura de assets a cada
   compilação do envelope.
+- O `validator.py` inclui `subtitle_checks` no `final_validation_report.json`
+  com contagem de diálogos, sobreposições por `Layer`, eventos fora da timeline
+  e aviso de `.ass` vazio quando há fala no transcript; o `--resume` do
+  orquestrador registra `stages_reused` e `stages_executed` no
+  `run_summary.json` ao lado de `cache_stats` e `timings_sec`.
 - `vf_core.ffmpeg.probe_webm_has_alpha` mantém `_ALPHA_CACHE` thread-safe
   stat-keyed `(normcase(path resolvido), st_mtime_ns, st_size)` (limite 512),
   inclusive para resultados `False`, limpo por `clear_probe_cache()` junto ao
@@ -321,7 +371,7 @@ no comparativo.
 - `Legado/` é referência histórica somente leitura e é excluído de Git,
   Repomix e do ZIP de release.
 - `scripts/pack_repomix.py` sincroniza `output.filePath` dos quatro configs
-  versionados (`1.0.4`) e falha fechado se `repomix`/`npx` faltar, se o
+  versionados (`1.0.5`) e falha fechado se `repomix`/`npx` faltar, se o
   arquivo sair vazio ou se o conteúdo incluir entradas de origem `Legado/`;
   os configs incluem `packages/vf-planner/src/**/*.py` e
   `packages/vf-planner/AGENTS.md`.
@@ -334,7 +384,7 @@ no comparativo.
   `videoflow.bat`, coleta os arquivos permitidos, normaliza `.bat` em CRLF,
   bloqueia `Legado/`, `.env`, caches, `TesteRapido/`, `releases/`,
   `packages/vf-vault/.../render/templates/` e `pipeline/export.py` (FCPXML),
-  gera o ZIP Windows `videoflow-studio-v1.0.4-windows.zip` e
+  gera o ZIP Windows `videoflow-studio-v1.0.5-windows.zip` e
   `SHA256SUMS.txt`, verifica o pacote com `--verify-zip` e publica o GitHub
   Release `v<versão>` via `gh` (ZIP + 4 Repomixes + `SHA256SUMS.txt`, marcado
   como Latest). No fluxo padrão de release, o script incrementa a versão

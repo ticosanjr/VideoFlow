@@ -318,6 +318,8 @@ class StudioRunReport(BaseModel):
     recipe_slug: str = ""
     aspect_preset: AspectPreset = "landscape_16_9"
     stages_skipped: list[str] = Field(default_factory=list)
+    stages_reused: list[str] = Field(default_factory=list)
+    stages_executed: list[str] = Field(default_factory=list)
     stages_failed: list[str] = Field(default_factory=list)
     errors: list[dict[str, Any]] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
@@ -408,6 +410,8 @@ class RunSummary(BaseModel):
     validation_errors: list[str] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
     artifacts: dict[str, str] = Field(default_factory=dict)
+    stages_reused: list[str] = Field(default_factory=list)
+    stages_executed: list[str] = Field(default_factory=list)
 
 
 __all__ = [

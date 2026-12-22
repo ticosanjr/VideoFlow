@@ -68,6 +68,10 @@ class MediaProbe(BaseModel):
     audio_codec: str = ""
     pix_fmt: str = ""
     file_size: int = Field(default=0, ge=0)
+    video_start_time_sec: float = 0.0
+    audio_start_time_sec: float = 0.0
+    audio_duration_samples: int = Field(default=0, ge=0)
+    audio_nb_frames: int = Field(default=0, ge=0)
 
 
 def find_ffmpeg() -> str:
@@ -366,6 +370,38 @@ def _parse_rate(value: object) -> tuple[int, int]:
     return (numerator, 1) if numerator > 0 else (0, 1)
 
 
+def _audio_duration_samples(
+    audio: dict[str, Any] | None,
+    sample_rate: int,
+) -> int:
+    if audio is None:
+        return 0
+    duration_ts = _as_int(audio.get("duration_ts"))
+    if (
+        str(audio.get("time_base", "")) == f"1/{sample_rate}"
+        and duration_ts > 0
+    ):
+        return duration_ts
+    duration = _as_float(audio.get("duration"))
+    if duration > 0:
+        return max(0, int(round(duration * sample_rate)))
+    return 0
+
+
+def _audio_nb_frames(
+    audio: dict[str, Any] | None,
+    audio_duration_samples: int,
+) -> int:
+    if audio is None:
+        return 0
+    nb_frames = _as_int(audio.get("nb_frames"))
+    if nb_frames > 0:
+        return nb_frames
+    if audio_duration_samples > 0:
+        return max(1, audio_duration_samples // 1024)
+    return 0
+
+
 _ALPHA_CACHE_LIMIT = 512
 _ALPHA_CACHE: dict[tuple[str, int, int], bool] = {}
 _ALPHA_CACHE_LOCK = threading.Lock()
@@ -633,6 +669,14 @@ def probe_media(path: str | Path) -> MediaProbe:
     audio_stream_index = _as_int(audio.get("index"), -1) if audio else -1
     audio_codec = str(audio.get("codec_name") or "") if audio else ""
     audio_bit_rate = _as_int(audio.get("bit_rate"), 0) if audio else 0
+    video_start_time_sec = (
+        _as_float(video.get("start_time"), 0.0) if video is not None else 0.0
+    )
+    audio_start_time_sec = (
+        _as_float(audio.get("start_time"), 0.0) if audio is not None else 0.0
+    )
+    audio_duration_samples = _audio_duration_samples(audio, sample_rate)
+    audio_nb_frames = _audio_nb_frames(audio, audio_duration_samples)
 
     file_size = _as_int(format_info.get("size"), 0)
     if file_size <= 0:
@@ -688,6 +732,10 @@ def probe_media(path: str | Path) -> MediaProbe:
         rotation=rotation,
         display_width=display_width,
         display_height=display_height,
+        video_start_time_sec=video_start_time_sec,
+        audio_start_time_sec=audio_start_time_sec,
+        audio_duration_samples=audio_duration_samples,
+        audio_nb_frames=audio_nb_frames,
     )
     if cache_key is not None:
         with _PROBE_CACHE_LOCK:

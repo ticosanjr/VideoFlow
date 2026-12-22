@@ -67,6 +67,7 @@ from .face_tracker import (
     TRACKING_MODE_FACE,
     TRACKING_MODE_SALIENCY,
     compute_safe_face_crop,
+    manual_hint_for_tracking,
     track_speaker_from_segments_detailed,
     tracking_mode_for_method,
 )
@@ -1453,6 +1454,16 @@ def _points_from_scene_map(
         if overlap_end <= overlap_start:
             continue
         midpoint = (overlap_start + overlap_end) / 2.0
+        dominant_hint = (
+            float(scene_map.dominant_speaker_x)
+            if scene_map.dominant_speaker_x is not None
+            else None
+        )
+        suggested_hint = (
+            float(segment.cx)
+            if segment.has_face
+            else (dominant_hint if dominant_hint is not None else 0.5)
+        )
         tracking.append(
             {
                 "segment_index": index,
@@ -1468,6 +1479,12 @@ def _points_from_scene_map(
                 "reason": "scene_map_reuse",
                 "frames_decoded": 1 if segment.has_face else 0,
                 "mean_luma": 0.0,
+                "suggested_speaker_x_hint": round(suggested_hint, 3),
+                "manual_hint": (
+                    ""
+                    if segment.has_face
+                    else manual_hint_for_tracking("centered_fallback")
+                ),
             }
         )
         if not segment.has_face:
@@ -2223,6 +2240,7 @@ def create_short_project(
             work_dir=output / "work",
         )
         source_video = video
+    speaker_x_hint_source = "explicit" if speaker_x_hint is not None else ""
     preserve_native_framing = source_mode == "standalone_vertical"
     if preserve_native_framing:
         if base.profile.height <= base.profile.width:
@@ -2254,7 +2272,15 @@ def create_short_project(
         _job_profile = resolve_job_profile(original_job)
         if speaker_x_hint is None and _job_profile.speaker_x_hint is not None:
             speaker_x_hint = float(_job_profile.speaker_x_hint)
+            speaker_x_hint_source = "profile_speaker_x_hint"
         scene_map_obj = load_scene_map(original_job)
+        if (
+            speaker_x_hint is None
+            and scene_map_obj is not None
+            and scene_map_obj.dominant_speaker_x is not None
+        ):
+            speaker_x_hint = float(scene_map_obj.dominant_speaker_x)
+            speaker_x_hint_source = "scene_map_dominant_speaker_x"
     edited_duration = float(base.edited_duration_sec)
     if edited_duration <= 0:
         edited_duration = float(transcript.edited_duration_sec)
@@ -2349,6 +2375,12 @@ def create_short_project(
             source_segments,
             speaker_x_hint=float(speaker_x_hint),
         )
+        if speaker_x_hint_source == "scene_map_dominant_speaker_x":
+            for _entry in segment_tracking:
+                if not isinstance(_entry, dict):
+                    continue
+                _entry["tracking_reason"] = "scene_map_dominant_speaker_x"
+                _entry["reason"] = "scene_map_dominant_speaker_x"
     elif track_face and layout != "faceless_broll":
         scene_points: list[FaceTrackPoint] = []
         scene_tracking: list[dict[str, Any]] = []
@@ -2373,6 +2405,94 @@ def create_short_project(
                 source_segments,
                 progress_dir=output / clean_name_early / "work",
             )
+    if not segment_tracking:
+        fallback_segments = map_edited_window_to_source(
+            base,
+            float(start_sec),
+            float(end_sec),
+        )
+        if not fallback_segments:
+            fallback_segments = [
+                {
+                    "edited_start_sec": 0.0,
+                    "duration_sec": short_duration,
+                }
+            ]
+        cursor = 0.0
+        for _seg_index, _segment in enumerate(fallback_segments):
+            _edited_start_raw = _segment.get("edited_start_sec")
+            _edited_start = (
+                cursor
+                if _edited_start_raw is None
+                else float(_edited_start_raw)
+            )
+            _seg_duration = max(
+                0.0,
+                float(_segment.get("duration_sec") or 0.0),
+            )
+            _fallback_reason = (
+                "scene_map_dominant_speaker_x"
+                if speaker_x_hint_source == "scene_map_dominant_speaker_x"
+                else "manual_hint"
+                if tracking_method == "manual_hint"
+                else "static_frame_center"
+            )
+            segment_tracking.append(
+                {
+                    "segment_index": _seg_index,
+                    "start_sec": round(_edited_start, 6),
+                    "end_sec": round(_edited_start + _seg_duration, 6),
+                    "tracking_method": tracking_method,
+                    "tracking_mode": tracking_mode_for_method(tracking_method),
+                    "tracking_reason": _fallback_reason,
+                    "frames_decoded": 0,
+                    "mean_luma": 0.0,
+                    "reason": _fallback_reason,
+                    "fallback_used": tracking_method == "centered_fallback",
+                    "suggested_speaker_x_hint": round(
+                        float(speaker_x_hint)
+                        if speaker_x_hint is not None
+                        else 0.5,
+                        3,
+                    ),
+                    "manual_hint": manual_hint_for_tracking(tracking_method),
+                    "cx_median": None,
+                    "points": 0,
+                }
+            )
+            cursor = _edited_start + _seg_duration
+    for _entry in segment_tracking:
+        if not isinstance(_entry, dict):
+            continue
+        _method = str(_entry.get("tracking_method") or tracking_method)
+        _entry.setdefault("tracking_method", _method)
+        _entry.setdefault("tracking_mode", tracking_mode_for_method(_method))
+        _entry.setdefault(
+            "tracking_reason",
+            "scene_map_dominant_speaker_x"
+            if speaker_x_hint_source == "scene_map_dominant_speaker_x"
+            else "manual_hint"
+            if _method == "manual_hint"
+            else "static_frame_center"
+            if _method == "centered_fallback"
+            else "detected",
+        )
+        _entry.setdefault("reason", str(_entry.get("tracking_reason") or ""))
+        _entry.setdefault("frames_decoded", 0)
+        _entry.setdefault("mean_luma", 0.0)
+        if _entry.get("suggested_speaker_x_hint") is None:
+            _cx_median = _entry.get("cx_median")
+            _suggested = (
+                float(_cx_median)
+                if isinstance(_cx_median, (int, float))
+                and not isinstance(_cx_median, bool)
+                else float(speaker_x_hint)
+                if speaker_x_hint is not None
+                else 0.5
+            )
+            _entry["suggested_speaker_x_hint"] = round(_suggested, 3)
+        if "manual_hint" not in _entry:
+            _entry["manual_hint"] = manual_hint_for_tracking(_method)
     tracking_mode = tracking_mode_for_method(tracking_method)
     tracking_reasons = [
         str(entry.get("tracking_reason") or "")
@@ -2387,6 +2507,8 @@ def create_short_project(
             tracking_reason = "haar_profile"
         elif "haar_frontal" in tracking_reasons:
             tracking_reason = "haar_frontal"
+        elif "scene_map_dominant_speaker_x" in tracking_reasons:
+            tracking_reason = "scene_map_dominant_speaker_x"
         elif "manual_hint" in tracking_reasons:
             tracking_reason = "manual_hint"
         else:

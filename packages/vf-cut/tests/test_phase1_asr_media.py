@@ -281,6 +281,45 @@ def test_compute_rms_db_10ms_truncates_partial_window(tmp_path: Path) -> None:
     assert len(rms) == 100
 
 
+def test_probe_media_single_ffprobe_and_cached_second_call(
+    make_mp4,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import vf_core.ffmpeg as core_ffmpeg
+
+    path = make_mp4(seconds=1.0, size="320x180", fps=30, audio="sine")
+    core_ffmpeg.clear_probe_cache()
+    ffprobe_spawns: list[list[str]] = []
+    media_spawns: list[list[str]] = []
+    original_core_run = core_ffmpeg.run_ffmpeg_safe
+    original_cut_run = media._run
+
+    def counting_core_run(argv: list[str], **kwargs: object) -> object:
+        if argv and "ffprobe" in Path(str(argv[0])).name:
+            ffprobe_spawns.append(list(argv))
+        return original_core_run(argv, **kwargs)  # type: ignore[arg-type]
+
+    def counting_cut_run(argv: list[str], **kwargs: object) -> object:
+        if argv and "ffprobe" in Path(str(argv[0])).name:
+            media_spawns.append(list(argv))
+        return original_cut_run(argv, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(core_ffmpeg, "run_ffmpeg_safe", counting_core_run)
+    monkeypatch.setattr(media, "_run", counting_cut_run)
+    first = media.probe_media(path)
+    assert len(ffprobe_spawns) + len(media_spawns) == 1
+    assert first.has_audio is True
+    assert first.audio_duration_samples > 0
+    assert first.audio_nb_frames > 0
+    assert first.video_start_time_sec == pytest.approx(0.0, abs=0.1)
+    assert first.audio_start_time_sec == pytest.approx(0.0, abs=0.1)
+    second = media.probe_media(path)
+    assert len(ffprobe_spawns) == 1
+    assert len(media_spawns) == 0
+    assert second.audio_duration_samples == first.audio_duration_samples
+    core_ffmpeg.clear_probe_cache()
+
+
 def test_probe_nvenc_contract() -> None:
     probe = media.probe_nvenc()
     assert probe.encoder in {"h264_nvenc", "libx264"}

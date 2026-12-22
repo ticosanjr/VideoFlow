@@ -529,6 +529,14 @@ class CutPlan(BaseModel):
     auto_applied_actions: list[dict[str, object]] = Field(
         default_factory=list
     )
+    applied_discard_ranges: list[dict[str, object]] = Field(
+        default_factory=list
+    )
+    review_patch_path: str = ""
+    revision_origin: str = ""
+    analysis_cache_hit: bool = False
+    asr_cache_hit: bool = False
+    decup_cache_hit: bool = False
     verify_cached: bool = False
     profile_used: Aggressiveness | None = None
     verify_passed: bool = False

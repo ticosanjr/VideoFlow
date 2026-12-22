@@ -670,6 +670,149 @@ def test_single_run_emits_strict_atomic_run_summary_and_qa_warning(
         RunSummary.model_validate({**raw, "extra_field": 1})
 
 
+def test_cli_progress_stderr_quiet_and_stdout_json_pure(
+    real_media: dict[str, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    media = _copy_media(real_media, tmp_path / "media")
+    monkeypatch.setattr(studio_cli, "load_workspace_env", lambda: [])
+    monkeypatch.setattr(
+        studio_runner,
+        "generate_qa_contact_sheet",
+        lambda *args, **kwargs: {
+            "ok": False,
+            "error_code": "melt_not_found",
+        },
+    )
+    studio, _fake = _make_summary_runner(media)
+
+    def fake_run_studio(spec: StudioRunSpec, **kwargs: Any) -> StudioRunReport:
+        return studio.run(
+            spec,
+            output_dir=kwargs.get("output_dir"),
+            resume=bool(kwargs.get("resume", False)),
+            quiet=bool(kwargs.get("quiet", False)),
+        )
+
+    monkeypatch.setattr(studio_cli, "run_studio", fake_run_studio)
+    stages = ["decup", "broll", "mograph", "audio", "captions", "finalize"]
+    out = tmp_path / "progress_out"
+    rc = studio_cli.main(
+        [
+            "run",
+            str(media["video"]),
+            "--output-dir",
+            str(out),
+            "--stages",
+            ",".join(stages),
+        ]
+    )
+    captured = capsys.readouterr()
+    assert rc == 0
+    payload = json.loads(captured.out)
+    assert payload["ok"] is True
+    assert "[1/6] decup... inicio" in captured.err
+    assert "[1/6] decup... ok (" in captured.err
+    assert "[6/6] finalize... ok (" in captured.err
+
+    quiet_out = tmp_path / "quiet_out"
+    rc_quiet = studio_cli.main(
+        [
+            "run",
+            str(media["video"]),
+            "--output-dir",
+            str(quiet_out),
+            "--stages",
+            ",".join(stages),
+            "--quiet",
+        ]
+    )
+    quiet_captured = capsys.readouterr()
+    assert rc_quiet == 0
+    assert json.loads(quiet_captured.out)["ok"] is True
+    assert quiet_captured.err == ""
+
+    parser = studio_cli.build_parser()
+    run_args = parser.parse_args(
+        ["run", str(media["video"]), "--resume", "--quiet"]
+    )
+    assert run_args.resume is True
+    assert run_args.quiet is True
+    batch_args = parser.parse_args(
+        ["batch", str(media["video"]), "--resume", "--quiet"]
+    )
+    assert batch_args.resume is True
+    assert batch_args.quiet is True
+
+
+def test_resume_reuses_valid_stages_and_invalidates_changed_edit_plan(
+    real_media: dict[str, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    media = _copy_media(real_media, tmp_path / "media")
+    monkeypatch.setattr(
+        studio_runner,
+        "generate_qa_contact_sheet",
+        lambda *args, **kwargs: {
+            "ok": False,
+            "error_code": "melt_not_found",
+        },
+    )
+    studio, _fake = _make_summary_runner(media, fail_audio_once=True)
+    out = tmp_path / "resume_summary_out"
+    layout = ensure_project_layout(out)
+    plan_path = layout.state_dir / "edit_plan.json"
+    write_json_atomic(plan_path, {"plan": "v1"})
+    stages = ["decup", "broll", "mograph", "audio", "captions", "finalize"]
+    spec = StudioRunSpec(
+        mode="single",
+        inputs=[str(media["video"])],
+        output_dir=str(out),
+        channel_profile="default",
+        recipe_slug="youtube",
+        decup_engine="vf_cut",
+        decup_profile="balanced",
+        aspect_preset="landscape_16_9",
+        planner_mode="off",
+        stages=stages,
+    )
+
+    first = studio.run(spec, resume=True, quiet=True)
+    assert first.ok is False
+    assert first.stages_failed == ["audio"]
+    assert first.stages_reused == []
+    assert capsys.readouterr().err == ""
+
+    second = studio.run(spec, resume=True, quiet=False)
+    second_err = capsys.readouterr().err
+    assert second.ok is True, second.errors
+    assert second.stages_reused == ["decup", "broll", "mograph"]
+    assert second.stages_executed == ["audio", "captions", "finalize"]
+    assert "decup... reused" in second_err
+    assert "audio... ok (" in second_err
+    summary = read_json_model(out / "run_summary.json", RunSummary)
+    assert summary.stages_reused == ["decup", "broll", "mograph"]
+    assert summary.stages_executed == ["audio", "captions", "finalize"]
+
+    write_json_atomic(plan_path, {"plan": "v2"})
+    third = studio.run(spec, resume=True, quiet=True)
+    assert third.ok is True, third.errors
+    assert third.stages_reused == []
+    assert third.stages_executed == stages
+
+    motion_manifest = layout.manifests_dir / "motion.json"
+    assert motion_manifest.is_file()
+    motion_manifest.unlink()
+    fourth = studio.run(spec, resume=True, quiet=True)
+    assert fourth.ok is True, fourth.errors
+    assert fourth.stages_reused == ["decup", "broll"]
+    assert fourth.stages_executed == ["mograph", "audio", "captions", "finalize"]
+
+
 def test_run_summary_written_on_mid_pipeline_failure(
     real_media: dict[str, Path],
     tmp_path: Path,

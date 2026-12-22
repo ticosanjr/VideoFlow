@@ -35,7 +35,7 @@ from vf_core.video_cache import compute_video_fingerprint
 # before they can reach stderr; main() re-applies the same setup.
 configure_clean_cli()
 
-from . import __version__  # noqa: E402
+from . import __version__, planner  # noqa: E402
 from .mcp_server import (  # noqa: E402
     ExportTarget,
     _analyze_impl,
@@ -296,6 +296,112 @@ def _parse_output_names(values: list[str]) -> dict[str, str]:
             raise ValueError("--output-name must use TARGET=NAME")
         names[target] = name
     return names
+
+
+def _resolve_review_patch_path(raw: str | None) -> str:
+    if not raw:
+        return ""
+    text = str(raw).strip()
+    if text.startswith("@"):
+        text = text[1:]
+    if not text:
+        return ""
+    candidate = Path(text).expanduser()
+    return str(candidate.resolve()) if candidate.is_file() else ""
+
+
+def _analyze_cut_with_cache(
+    video_path: str,
+    work_dir: str = "",
+    *args: Any,
+    **kwargs: Any,
+) -> dict[str, Any]:
+    video = Path(video_path).expanduser().resolve()
+    work_text = str(work_dir or "")
+    language = str(
+        kwargs.get("language") or (args[0] if len(args) > 0 else "pt")
+    )
+    model_size = str(
+        kwargs.get("model_size") or (args[1] if len(args) > 1 else "large-v3")
+    )
+    asr_backend = str(
+        kwargs.get("asr_backend")
+        or (args[4] if len(args) > 4 else "faster_whisper")
+    )
+    hydrated = False
+    if work_text.strip():
+        hydrated = planner.hydrate_cut_analysis_cache(
+            Path(work_text).expanduser().resolve(),
+            video,
+            language=language,
+            model_size=model_size,
+            asr_backend=asr_backend,
+        )
+    else:
+        hydrated = planner.shared_cut_cache_ready(
+            video,
+            language=language,
+            model_size=model_size,
+            asr_backend=asr_backend,
+        )
+    result = _analyze_impl(video_path, work_dir, *args, **kwargs)
+    if not isinstance(result, Mapping):
+        return {}
+    payload = dict(result)
+    if payload.get("ok") is True:
+        actual_raw = str(payload.get("work_dir") or work_text or "")
+        if actual_raw:
+            planner.mirror_cut_analysis_cache(
+                Path(actual_raw).expanduser().resolve(),
+                video,
+                language=str(payload.get("language") or language),
+                model_size=str(payload.get("model_size") or model_size),
+                asr_backend=str(payload.get("asr_backend") or asr_backend),
+            )
+        analysis_hit = bool(
+            hydrated
+            or payload.get("analysis_cache_hit")
+            or payload.get("cached")
+            or payload.get("reused_from_shared_cache")
+        )
+        asr_hit = bool(
+            hydrated
+            or payload.get("asr_cache_hit")
+            or payload.get("reused_from_shared_cache")
+            or payload.get("cached")
+        )
+        payload["analysis_cache_hit"] = analysis_hit
+        payload["asr_cache_hit"] = asr_hit
+        payload["decup_cache_hit"] = bool(
+            payload.get("decup_cache_hit") or analysis_hit
+        )
+    return payload
+
+
+def _merge_plan_metadata(
+    work: Path,
+    plan_payload: Mapping[str, Any],
+    updates: Mapping[str, object],
+) -> dict[str, Any]:
+    payload = dict(plan_payload)
+    payload.update(updates)
+    plan_path = work / "cut_plan.json"
+    if not plan_path.is_file():
+        return payload
+    try:
+        raw = json.loads(plan_path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return payload
+    if not isinstance(raw, dict):
+        return payload
+    changed = False
+    for key, value in updates.items():
+        if raw.get(key) != value:
+            raw[key] = value
+            changed = True
+    if changed:
+        write_json_atomic(plan_path, raw)
+    return payload
 
 
 def _failed_protocol_result(error_code: str) -> DecupResult:
@@ -878,6 +984,47 @@ def _review_summary(
     plan_payload: Mapping[str, object],
     work: Path,
 ) -> dict[str, object]:
+    saved_plan_path = work / "cut_plan.json"
+    saved_plan: Mapping[str, object] = {}
+    if saved_plan_path.is_file():
+        try:
+            loaded_plan = json.loads(
+                saved_plan_path.read_text(encoding="utf-8-sig")
+            )
+            if isinstance(loaded_plan, Mapping):
+                saved_plan = loaded_plan
+        except (OSError, ValueError):
+            saved_plan = {}
+    applied_ranges = plan_payload.get("applied_discard_ranges")
+    if not isinstance(applied_ranges, list):
+        applied_ranges = saved_plan.get("applied_discard_ranges")
+    plan_metadata = {
+        "review_patch_path": str(
+            plan_payload.get("review_patch_path")
+            or saved_plan.get("review_patch_path")
+            or ""
+        ),
+        "revision_origin": str(
+            plan_payload.get("revision_origin")
+            or saved_plan.get("revision_origin")
+            or ""
+        ),
+        "applied_discard_ranges": (
+            applied_ranges if isinstance(applied_ranges, list) else []
+        ),
+        "analysis_cache_hit": bool(
+            plan_payload.get("analysis_cache_hit", False)
+            or saved_plan.get("analysis_cache_hit", False)
+        ),
+        "asr_cache_hit": bool(
+            plan_payload.get("asr_cache_hit", False)
+            or saved_plan.get("asr_cache_hit", False)
+        ),
+        "decup_cache_hit": bool(
+            plan_payload.get("decup_cache_hit", False)
+            or saved_plan.get("decup_cache_hit", False)
+        ),
+    }
     (
         blocking_reasons,
         plan_path,
@@ -930,6 +1077,7 @@ def _review_summary(
         ),
         "top_pending_clips": _top_pending_clips(plan_payload),
         "artifacts": artifacts,
+        **plan_metadata,
     }
 
 
@@ -939,7 +1087,7 @@ def _run_protocol(request: DecupRequest) -> DecupResult:
         return _failed_protocol_result("file_not_found")
     started = time.perf_counter()
     preset = DECUP_PROFILE_PRESETS[request.profile]
-    analyze = _analyze_impl(
+    analyze = _analyze_cut_with_cache(
         str(video),
         request.work_dir,
         glossary=list(request.glossary),
@@ -949,6 +1097,8 @@ def _run_protocol(request: DecupRequest) -> DecupResult:
             str(analyze.get("error_code") or "analysis_failed")
         )
     work = Path(str(analyze.get("work_dir") or request.work_dir)).resolve()
+    analysis_cache_hit = bool(analyze.get("analysis_cache_hit", False))
+    asr_cache_hit = bool(analyze.get("asr_cache_hit", False))
     effective_update_mode = request.update_mode
     if (
         effective_update_mode == "merge"
@@ -960,6 +1110,19 @@ def _run_protocol(request: DecupRequest) -> DecupResult:
         )
     ):
         effective_update_mode = "replace"
+    decup_cache_hit = bool(
+        analyze.get("decup_cache_hit")
+        or analysis_cache_hit
+        or (
+            effective_update_mode == "merge"
+            and (work / "cut_plan.json").is_file()
+            and _plan_matches_video_fingerprint(
+                work,
+                video,
+                request.output_dir,
+            )
+        )
+    )
     requested_profile = str(preset["aggressiveness"])
     if (
         effective_update_mode == "merge"
@@ -993,6 +1156,15 @@ def _run_protocol(request: DecupRequest) -> DecupResult:
         return _failed_protocol_result(
             str(plan.get("error_code") or "planner_error")
         )
+    plan = _merge_plan_metadata(
+        work,
+        plan,
+        {
+            "analysis_cache_hit": analysis_cache_hit,
+            "asr_cache_hit": asr_cache_hit,
+            "decup_cache_hit": decup_cache_hit,
+        },
+    )
     blocking_reasons, plan_path, verify_report_path, _verify_script = (
         _protocol_plan_details(plan, work)
     )
@@ -1292,7 +1464,7 @@ def main(argv: list[str] | None = None) -> int:
                 overlap=args.overlap,
             )
         elif args.command == "analyze":
-            payload = _analyze_impl(
+            payload = _analyze_cut_with_cache(
                 args.video_path,
                 args.work_dir,
                 args.language,
@@ -1548,6 +1720,12 @@ def main(argv: list[str] | None = None) -> int:
             if review_patch is not None and payload.get("ok") is not True:
                 _restore_plan_snapshot(plan_path, snapshot)
             payload = _plan_cli_payload(payload)
+            review_patch_path = _resolve_review_patch_path(
+                args.review_patch if getattr(args, "review_patch", None) else ""
+            )
+            if review_patch_path:
+                payload["review_patch_path"] = review_patch_path
+                payload["revision_origin"] = "review_patch"
             if (
                 review_patch is not None
                 and args.dry_run
@@ -1564,6 +1742,16 @@ def main(argv: list[str] | None = None) -> int:
                 and not args.dry_run
             ):
                 if plan_path.is_file():
+                    metadata_updates: dict[str, object] = {}
+                    if review_patch_path:
+                        metadata_updates["review_patch_path"] = review_patch_path
+                        metadata_updates["revision_origin"] = "review_patch"
+                    if metadata_updates:
+                        payload = _merge_plan_metadata(
+                            Path(args.work_dir),
+                            payload,
+                            metadata_updates,
+                        )
                     try:
                         saved_plan = json.loads(
                             plan_path.read_text(
@@ -1578,6 +1766,9 @@ def main(argv: list[str] | None = None) -> int:
                             "verify_passed",
                             "export_blocked",
                             "blocking_reasons",
+                            "applied_discard_ranges",
+                            "review_patch_path",
+                            "revision_origin",
                         ):
                             if key in saved_plan:
                                 payload[key] = saved_plan[key]

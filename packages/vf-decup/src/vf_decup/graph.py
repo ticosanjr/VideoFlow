@@ -336,6 +336,47 @@ def _add_clip_flag(clip: AtomicClip, flag: ClipFlag) -> None:
         clip.flags = [*clip.flags, flag]
 
 
+def _glossary_token_set(glossary: str | Sequence[str] | None) -> frozenset[str]:
+    if glossary is None:
+        return frozenset()
+    raw_terms = [glossary] if isinstance(glossary, str) else list(glossary)
+    return frozenset(
+        token
+        for term in raw_terms
+        for token in _tokens(str(term))
+        if token
+    )
+
+
+def _short_clip_repeat_is_proven(
+    left_tokens: Sequence[str],
+    right_tokens: Sequence[str],
+) -> bool:
+    content_common = {
+        token
+        for token in left_tokens
+        if token not in STOPWORDS and len(token) >= 2
+    } & {
+        token
+        for token in right_tokens
+        if token not in STOPWORDS and len(token) >= 2
+    }
+    if len(content_common) < 2:
+        return False
+    ratio = SequenceMatcher(
+        None,
+        " ".join(left_tokens),
+        " ".join(right_tokens),
+        autojunk=False,
+    ).ratio()
+    if ratio >= SIMILAR_SENTENCE_RATIO:
+        return True
+    return (
+        _content_prefix_matches(left_tokens, right_tokens) >= 2
+        or _content_prefix_matches(right_tokens, left_tokens) >= 2
+    )
+
+
 def _mark_hallucinations(
     words: list[WordNode],
     clips: list[AtomicClip],
@@ -343,6 +384,7 @@ def _mark_hallucinations(
     hotwords: str | None,
     rms_db_10ms: np.ndarray,
     noise_floor_db: float,
+    glossary_tokens: frozenset[str] = frozenset(),
 ) -> None:
     words_by_clip: dict[int, list[int]] = {}
     for index, word in enumerate(words):
@@ -382,6 +424,8 @@ def _mark_hallucinations(
                 if len(span_tokens) < 2:
                     continue
                 if any(token in PT_GRAMMAR_WORDS for token in span_tokens):
+                    continue
+                if any(token in glossary_tokens for token in span_tokens):
                     continue
                 matched = sum(
                     1 for token in span_tokens if token in hotword_tokens
@@ -432,7 +476,7 @@ def _mark_hallucinations(
                 finite = segment[np.isfinite(segment)]
                 if finite.size:
                     peak = float(np.max(finite))
-            if isolated_any and peak <= noise_floor_db + 6.0:
+            if isolated_any and peak <= noise_floor_db + 4.0:
                 _add_word_flag(word, "HALLUCINATION")
 
 
@@ -617,8 +661,7 @@ def _mark_retakes(
             continue
         next_clip = speech_clips[index + 1]
         next_tokens = _tokens(next_clip.text)
-        common = len((set(text_tokens) & set(next_tokens)) - STOPWORDS)
-        if common >= 2:
+        if _short_clip_repeat_is_proven(text_tokens, next_tokens):
             clip_words = [
                 word for word in words if word.clip_id == clip.clip_id
             ]
@@ -658,6 +701,7 @@ def build_word_graph(
     vad_probs_10ms: np.ndarray | None = None,
     media_samples: int,
     hotwords: str | None = None,
+    glossary: str | Sequence[str] | None = None,
     av_start_offset_sec: float = 0.0,
 ) -> WordGraph:
     """Build a WordGraph with acoustic expansion, clips and Layer-1 flags."""
@@ -805,6 +849,7 @@ def build_word_graph(
         hotwords=hotwords,
         rms_db_10ms=rms,
         noise_floor_db=noise_floor_db,
+        glossary_tokens=_glossary_token_set(glossary),
     )
     _mark_stutters(words)
     _mark_retakes(words, clips)

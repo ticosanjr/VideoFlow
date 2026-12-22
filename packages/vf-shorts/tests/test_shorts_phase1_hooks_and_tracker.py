@@ -622,6 +622,11 @@ def test_static_video_without_face_is_centered_fallback(
     assert tracking[0]["tracking_mode"] == "center"
     assert tracking[0]["tracking_reason"] == "static_frame_center"
     assert tracking[0]["fallback_used"] is True
+    assert tracking[0]["frames_decoded"] >= 0
+    assert tracking[0]["mean_luma"] >= 0.0
+    assert tracking[0]["reason"]
+    assert tracking[0]["suggested_speaker_x_hint"] == pytest.approx(0.5)
+    assert tracking[0]["manual_hint"]
 
 
 class _CornerOnlyCascade:
@@ -825,6 +830,7 @@ def test_face_tracker_ffmpeg_fallback_skin_diagnostics(
     assert entry["mean_luma"] >= 12.0
     assert entry["reason"] == "skin_region_fallback"
     assert entry["suggested_speaker_x_hint"] == pytest.approx(0.5, abs=0.15)
+    assert entry["manual_hint"] == ""
 
 
 def test_face_tracker_fallback_single_spawn_and_cascade_cache(
@@ -1403,3 +1409,130 @@ def test_saliency_short_does_not_emit_centered_fallback_warning(
     shorts_manifest = read_json_model(shorts_manifest_path, StageManifest)
     assert shorts_manifest.meta["tracking_mode"] == "saliency"
     assert shorts_manifest.meta["tracking_reason"] == "motion_saliency"
+
+
+def test_scene_map_dominant_speaker_x_is_inherited_as_speaker_hint(
+    tmp_path: Path,
+) -> None:
+    from vf_core.contracts import (
+        JobState,
+        StageManifest,
+        read_json_model,
+        write_json_atomic,
+    )
+    from vf_core.scene_map import SceneMap, SceneSegment
+
+    from vf_shorts.pipeline import create_short_project
+
+    video = _make_black_then_white(tmp_path / "dominant.mp4")
+    work = tmp_path / "dominant_job"
+    work.mkdir(parents=True, exist_ok=True)
+    profile = KdenliveProfile(
+        width=640,
+        height=360,
+        fps_num=30,
+        fps_den=1,
+    )
+    clip = KdenliveClipItem(
+        asset_id="source",
+        timeline_in_frame=0,
+        source_in_frame=0,
+        duration_frames=240,
+        av_group_key="cut-1",
+    )
+    base = BaseTimeline(
+        source_video=str(video.resolve()),
+        edited_duration_sec=8.0,
+        profile=profile,
+        assets=[
+            KdenliveAsset(
+                asset_id="source",
+                path=str(video.resolve()),
+                kind="video",
+                duration_frames=240,
+                width=640,
+                height=360,
+                fps_num=30,
+                fps_den=1,
+            )
+        ],
+        tracks=[
+            KdenliveTrackSpec(name="A1", kind="audio", clips=[clip]),
+            KdenliveTrackSpec(name="V1", kind="video", clips=[clip]),
+        ],
+    )
+    base_path = work / "base_timeline.json"
+    write_json_atomic(base_path, base)
+    transcript_path = work / "edited_transcript.json"
+    write_json_atomic(
+        transcript_path,
+        _transcript(
+            [
+                _sentence(0, 0.0, 4.0, "short sem rosto detectado"),
+                _sentence(1, 4.0, 8.0, "mas com palco dominante"),
+            ],
+            duration=8.0,
+        ),
+    )
+    scene_map_path = work / "scene_map.json"
+    write_json_atomic(
+        scene_map_path,
+        SceneMap(
+            source_video=str(video.resolve()),
+            segments=[
+                SceneSegment(
+                    start_sec=0.0,
+                    end_sec=8.0,
+                    has_face=False,
+                    is_screen_recording=False,
+                )
+            ],
+            dominant_speaker_x=0.62,
+        ),
+    )
+    job = JobState(
+        job_id="dominant-job",
+        project_dir=str(work),
+        source_video=str(video.resolve()),
+        base_timeline_path=str(base_path.resolve()),
+        edited_transcript_path=str(transcript_path.resolve()),
+        scene_map_path=str(scene_map_path.resolve()),
+        completed_stages=["cut"],
+        manifests={},
+    )
+    job_path = work / "job_state.json"
+    write_json_atomic(job_path, job)
+
+    result = create_short_project(
+        output_dir=tmp_path / "dominant_out",
+        start_sec=0.0,
+        end_sec=4.0,
+        job_state_path=job_path,
+        layout="full_face",
+        track_face=True,
+        short_name="dominant_short",
+        target_width=720,
+        target_height=1280,
+    )
+
+    assert result.tracking_method == "manual_hint"
+    assert result.tracking_mode == "face"
+    assert result.speaker_cx_median == pytest.approx(0.62)
+    assert "face_tracking_fallback_centered" not in result.warnings
+    entry = result.segment_tracking[0]
+    assert entry["tracking_mode"] == "face"
+    assert entry["reason"] == "scene_map_dominant_speaker_x"
+    assert entry["tracking_reason"] == "scene_map_dominant_speaker_x"
+    assert entry["suggested_speaker_x_hint"] == pytest.approx(0.62)
+    assert entry["manual_hint"] == ""
+    assert "frames_decoded" in entry
+    assert "mean_luma" in entry
+    short_job = read_json_model(Path(result.job_state_path), JobState)
+    manifest = read_json_model(
+        Path(short_job.manifests["shorts"]),
+        StageManifest,
+    )
+    assert manifest.meta["tracking_reason"] == "scene_map_dominant_speaker_x"
+    assert manifest.meta["segment_tracking"][0]["reason"] == (
+        "scene_map_dominant_speaker_x"
+    )

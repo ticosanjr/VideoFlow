@@ -122,7 +122,10 @@ _METRIC_ROWS: tuple[tuple[str, str, str], ...] = (
     ("lost_words", "Palavras perdidas (alias)", "zero"),
     ("word_recall_pct", "Recall de palavras (%)", "recall"),
     ("retakes_remaining_count", "Retakes restantes", "zero"),
-    ("residual_silences_gt_600ms", "Silêncios residuais >600ms", "zero"),
+    ("residual_silences_gt_600ms", "Silêncios residuais >600ms", "neutral"),
+    ("residual_silences_above_gate", "Silêncios residuais acima do gate", "zero"),
+    ("silence_gate_threshold_ms", "Limiar do gate de silêncio (ms)", "neutral"),
+    ("silence_gate_passed", "Gate de silêncio", "bool"),
     ("max_residual_silence_ms", "Maior silêncio residual (ms)", "silence"),
     ("max_silence_ms", "Maior silêncio (ms) (alias)", "silence"),
     ("elapsed_sec", "Tempo de execução (s)", "neutral"),
@@ -169,8 +172,12 @@ class DecupEngineMetrics(BaseModel):
     word_recall_pct: float = 100.0
     retakes_remaining_count: int = 0
     residual_silences_gt_600ms: int = 0
+    residual_silences_above_gate: int = 0
+    silence_gate_threshold_ms: int = 600
+    silence_gate_passed: bool = True
     max_residual_silence_ms: int = 0
     max_silence_ms: int = 0
+    thresholds_used: dict[str, Any] = Field(default_factory=dict)
     kdenlive_valid: bool = False
     kdenlive_path: str = ""
     reference_mode: ReferenceMode = "golden_file"
@@ -740,15 +747,31 @@ def _build_metrics(
     )
     if envelope is None or not envelope.rms_db_10ms:
         warnings.append("envelope_missing")
-        residual_count, max_residual_ms = 0, 0
+        residual_gt_600_count, max_residual_ms = 0, 0
+        residual_above_gate = 0
     else:
-        residual_count, max_residual_ms, _missing = _detect_residual_silences(
-            envelope.rms_db_10ms,
-            hop_ms=int(envelope.hop_ms or 10),
-            threshold_db=float(golden.silence_threshold_db),
-            max_residual_silence_ms=residual_silence_limit_ms,
-            inclusive_limit=reference_mode == "golden_file",
+        residual_gt_600_count, max_residual_ms, _missing = (
+            _detect_residual_silences(
+                envelope.rms_db_10ms,
+                hop_ms=int(envelope.hop_ms or 10),
+                threshold_db=float(golden.silence_threshold_db),
+                max_residual_silence_ms=600,
+                inclusive_limit=False,
+            )
         )
+        residual_above_gate, _gate_longest, _gate_missing = (
+            _detect_residual_silences(
+                envelope.rms_db_10ms,
+                hop_ms=int(envelope.hop_ms or 10),
+                threshold_db=float(golden.silence_threshold_db),
+                max_residual_silence_ms=residual_silence_limit_ms,
+                inclusive_limit=reference_mode == "golden_file",
+            )
+        )
+    silence_gate_passed = bool(
+        residual_above_gate == 0
+        and max_residual_ms <= residual_silence_limit_ms
+    )
     kept_intervals = _kept_intervals_from_bundle(
         bundle,
         fallback_total=max(edited, source),
@@ -781,7 +804,7 @@ def _build_metrics(
             golden=golden,
             word_recall_pct=recall,
             words_lost_count=words_lost,
-            residual_silences=residual_count,
+            residual_silences=residual_above_gate,
             max_residual_silence_ms=max_residual_ms,
             compression_pct=compression,
             retakes_remaining=retakes,
@@ -804,20 +827,31 @@ def _build_metrics(
         failure_reasons.append(f"lost_words={words_lost}")
     if retakes > 0:
         failure_reasons.append(f"retakes_remaining={retakes}")
-    if residual_count > 0:
-        failure_reasons.append(
-            f"residual_silences_gt_600ms={residual_count}"
-        )
+    if residual_above_gate > 0:
+        if residual_gt_600_count > 0:
+            failure_reasons.append(
+                f"residual_silences_gt_600ms={residual_gt_600_count}"
+            )
+        else:
+            failure_reasons.append(
+                f"residual_silences_above_gate={residual_above_gate}"
+            )
     if max_residual_ms > residual_silence_limit_ms:
         failure_reasons.append(f"max_silence_ms={max_residual_ms}")
+    thresholds_used = {
+        "profile": profile,
+        "reference_mode": reference_mode,
+        "max_words_lost": max_lost,
+        "max_silence_ms": residual_silence_limit_ms,
+        "silence_threshold_db": float(golden.silence_threshold_db),
+    }
     passed = bool(
         ok
         and kdenlive_valid
         and edited > 0.0
         and words_lost <= max_lost
         and retakes == 0
-        and residual_count == 0
-        and max_residual_ms <= residual_silence_limit_ms
+        and silence_gate_passed
     )
     if not ok:
         passed = False
@@ -839,9 +873,13 @@ def _build_metrics(
         lost_words=words_lost,
         word_recall_pct=recall,
         retakes_remaining_count=retakes,
-        residual_silences_gt_600ms=residual_count,
+        residual_silences_gt_600ms=residual_gt_600_count,
+        residual_silences_above_gate=residual_above_gate,
+        silence_gate_threshold_ms=residual_silence_limit_ms,
+        silence_gate_passed=silence_gate_passed,
         max_residual_silence_ms=max_residual_ms,
         max_silence_ms=max_residual_ms,
+        thresholds_used=thresholds_used,
         kdenlive_valid=bool(kdenlive_valid) if ok else False,
         kdenlive_path=str(kdenlive_path or ""),
         reference_mode=reference_mode,
@@ -1944,6 +1982,15 @@ def build_decup_comparison(
     for engine in ("vf_cut", "vf_decup"):
         raw = normalized.get(engine)
         if raw is None:
+            missing_gate_threshold = _effective_max_residual_silence_ms(
+                golden_model,
+                reference_mode,
+            )
+            missing_max_lost = _max_words_lost_for_profile(
+                golden_model,
+                profile,
+                reference_mode=reference_mode,
+            )
             metrics[engine] = DecupEngineMetrics(
                 engine=engine,  # type: ignore[arg-type]
                 profile=profile,
@@ -1955,6 +2002,19 @@ def build_decup_comparison(
                 error_code="engine_missing",
                 score_total=0.0,
                 warnings=["engine_missing"],
+                residual_silences_gt_600ms=0,
+                residual_silences_above_gate=0,
+                silence_gate_threshold_ms=missing_gate_threshold,
+                silence_gate_passed=False,
+                thresholds_used={
+                    "profile": profile,
+                    "reference_mode": reference_mode,
+                    "max_words_lost": missing_max_lost,
+                    "max_silence_ms": missing_gate_threshold,
+                    "silence_threshold_db": float(
+                        golden_model.silence_threshold_db
+                    ),
+                },
             )
             warnings.append(f"{engine}:engine_missing")
             continue
@@ -2169,7 +2229,8 @@ def _criterion_status(
             else 600
         )
         passed = (
-            metrics.residual_silences_gt_600ms == 0
+            bool(metrics.silence_gate_passed)
+            and metrics.residual_silences_above_gate == 0
             and metrics.max_residual_silence_ms <= threshold
         )
         return "pass" if passed else "fail"
@@ -2406,7 +2467,8 @@ def render_decup_comparison_html(
         else:
             row_status = "pass"
         rows.append(
-            f'<tr class="row-{row_status}"><th scope="row">{_escape(label)}</th>'
+            f'<tr class="row-{row_status}"><th scope="row" '
+            f'data-field="{_escape(field)}">{_escape(label)}</th>'
             + "".join(cells)
             + f'<td class="metric-{row_status}">'
             f'<span class="status {row_status}">{row_status.upper()}</span></td></tr>'
@@ -2584,6 +2646,18 @@ def render_decup_comparison_html(
         if threshold_value is not None
         else "—"
     )
+    thresholds_payload = {
+        engine: dict(metrics[engine].thresholds_used)
+        for engine in ("vf_cut", "vf_decup")
+        if engine in metrics and metrics[engine].thresholds_used
+    }
+    thresholds_html = (
+        '<section class="thresholds-used">'
+        "<h2>thresholds_used — Thresholds usados</h2>"
+        "<pre>"
+        f"{_escape(json.dumps(thresholds_payload, ensure_ascii=False, indent=2, sort_keys=True))}"
+        "</pre></section>\n"
+    )
     generated = (
         "<!doctype html>\n"
         '<html lang="pt-BR">\n<head>\n<meta charset="utf-8">\n'
@@ -2614,7 +2688,11 @@ def render_decup_comparison_html(
         ".timeline-kept{fill:#2563eb;}.timeline-cut{fill:#fecaca;}"
         ".timeline-label{font-size:14px;font-weight:700;fill:#0f172a;}"
         ".timeline-caption,.timeline-empty{font-size:11px;fill:#475569;}\n"
-        ".summary,.empty{color:#475569;}.warnings{background:#fff7ed;"
+        ".summary,.empty{color:#475569;}.thresholds-used{background:#fff;"
+        "border:1px solid #cbd5e1;border-radius:10px;padding:10px 14px;"
+        "margin:12px 0 0;color:#0f172a;}"
+        ".thresholds-used pre{margin:6px 0 0;white-space:pre-wrap;}"
+        ".warnings{background:#fff7ed;"
         "padding:12px 20px;border-radius:10px;border:1px solid #fdba74;}\n"
         ".composite-banner{padding:12px 16px;border-radius:10px;"
         "margin:0 0 14px;border:1px solid transparent;color:#0f172a;}\n"
@@ -2643,6 +2721,7 @@ def render_decup_comparison_html(
         f"Limiar de silêncio: {_escape(threshold_label)} dB</p>\n"
         f'<p class="winner">Vencedor sugerido: <strong>'
         f"{_escape(winner_text)}</strong></p>\n"
+        f"{thresholds_html}"
         f"{execution_notes_html}"
         f'<nav class="actions">{"".join(engine_buttons)}</nav>\n'
         "</header>\n"

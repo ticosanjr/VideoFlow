@@ -39,7 +39,7 @@ from vf_core import (
 ROOT = Path(__file__).resolve().parent.parent
 RECIPE_SLUG = "teste_completo"
 SAMPLE_RATE = 48000
-FIXTURE_VERSION = 4
+FIXTURE_VERSION = 5
 BROLL_WIDTH = 1920
 BROLL_HEIGHT = 1080
 SHOWCASE_CAPTION_STYLE_ROTATION: tuple[str, ...] = (
@@ -109,6 +109,45 @@ BROLL_VIDEO_SPECS: tuple[dict[str, Any], ...] = (
         "shape": "grid",
         "tone_hz": 520.0,
     },
+    {
+        "key": "vault_clip_4",
+        "filename": "vault_clip_4.mp4",
+        "fps": 60,
+        "duration_sec": 5.0,
+        "title": "Vault Showcase Clip 4",
+        "label": "B-ROLL 4 · DADOS",
+        "subtitle": "Cobertura extra de Shorts",
+        "background": "#3b0764",
+        "accent": "#c084fc",
+        "shape": "bars",
+        "tone_hz": 610.0,
+    },
+    {
+        "key": "vault_clip_5",
+        "filename": "vault_clip_5.mp4",
+        "fps": 30,
+        "duration_sec": 5.0,
+        "title": "Vault Showcase Clip 5",
+        "label": "B-ROLL 5 · CENA",
+        "subtitle": "Rotação de mídia inferior",
+        "background": "#422006",
+        "accent": "#fbbf24",
+        "shape": "circles",
+        "tone_hz": 700.0,
+    },
+    {
+        "key": "vault_clip_6",
+        "filename": "vault_clip_6.mp4",
+        "fps": 30,
+        "duration_sec": 5.0,
+        "title": "Vault Showcase Clip 6",
+        "label": "B-ROLL 6 · FINAL",
+        "subtitle": "Encerramento sem loop",
+        "background": "#172554",
+        "accent": "#60a5fa",
+        "shape": "grid",
+        "tone_hz": 790.0,
+    },
 )
 
 BROLL_PHOTO_SPECS: tuple[dict[str, Any], ...] = (
@@ -156,6 +195,16 @@ SFX_SPECS: tuple[dict[str, Any], ...] = (
         "base_hz": 880.0,
     },
     {
+        "key": "sfx_whoosh_2",
+        "filename": "sfx_whoosh_2.wav",
+        "title": "Showcase SFX Whoosh 2",
+        "tag": "sfx:whoosh",
+        "category": "whoosh",
+        "duration_sec": 0.65,
+        "peak_offset_sec": 0.20,
+        "base_hz": 990.0,
+    },
+    {
         "key": "sfx_pop",
         "filename": "sfx_pop.wav",
         "title": "Showcase SFX Pop",
@@ -166,14 +215,34 @@ SFX_SPECS: tuple[dict[str, Any], ...] = (
         "base_hz": 620.0,
     },
     {
+        "key": "sfx_pop_2",
+        "filename": "sfx_pop_2.wav",
+        "title": "Showcase SFX Pop 2",
+        "tag": "sfx:pop",
+        "category": "pop",
+        "duration_sec": 0.28,
+        "peak_offset_sec": 0.03,
+        "base_hz": 740.0,
+    },
+    {
         "key": "sfx_impact",
         "filename": "sfx_impact.wav",
         "title": "Showcase SFX Impact",
         "tag": "sfx:impact",
-        "category": "impact",
+        "category": "hit",
         "duration_sec": 0.7,
         "peak_offset_sec": 0.05,
         "base_hz": 110.0,
+    },
+    {
+        "key": "sfx_hit_2",
+        "filename": "sfx_hit_2.wav",
+        "title": "Showcase SFX Hit 2",
+        "tag": "sfx:impact",
+        "category": "hit",
+        "duration_sec": 0.55,
+        "peak_offset_sec": 0.04,
+        "base_hz": 132.0,
     },
     {
         "key": "sfx_click",
@@ -184,6 +253,16 @@ SFX_SPECS: tuple[dict[str, Any], ...] = (
         "duration_sec": 0.22,
         "peak_offset_sec": 0.01,
         "base_hz": 1400.0,
+    },
+    {
+        "key": "sfx_click_2",
+        "filename": "sfx_click_2.wav",
+        "title": "Showcase SFX Click 2",
+        "tag": "sfx:click",
+        "category": "click",
+        "duration_sec": 0.18,
+        "peak_offset_sec": 0.01,
+        "base_hz": 1750.0,
     },
 )
 
@@ -561,7 +640,7 @@ def _generate_sfx_wave(path: Path, spec: dict[str, Any], index: int) -> Path:
             envelope = math.exp(-progress * 7.5)
             value = math.sin(2.0 * math.pi * base_hz * t) * envelope * 0.85
             pan = 0.0
-        elif category == "impact":
+        elif category in {"impact", "hit"}:
             envelope = math.exp(-progress * 4.2)
             noise = rng.uniform(-1.0, 1.0) * math.exp(-progress * 12.0)
             value = (
@@ -765,7 +844,7 @@ def _ffmpeg_media(
         duration=5.0,
         tone_hz=330.0,
     )
-    # Three distinct 1920x1080 B-roll videos, mixing 30 and 60 fps.
+    # Six distinct 1920x1080 B-roll videos, mixing 30 and 60 fps.
     for spec in BROLL_VIDEO_SPECS:
         still = _create_labeled_png(
             work_dir / f"{spec['key']}.png",
@@ -802,7 +881,7 @@ def _ffmpeg_media(
         accent="#22d3ee",
         shape="bars",
     )
-    # Four distinct SFX and two distinct music beds.
+    # Eight distinct SFX (2 variants per category) and two music beds.
     for index, spec in enumerate(SFX_SPECS):
         _generate_sfx_wave(paths[str(spec["key"])], spec, index)
     for index, spec in enumerate(MUSIC_SPECS):
@@ -1263,7 +1342,7 @@ def _finalize_vault_info(
     image_items = [
         _info(record, "image", "tema:tech") for record in images
     ]
-    sfx_by_category: dict[str, dict[str, Any]] = {}
+    sfx_items: list[dict[str, Any]] = []
     for index, record in enumerate(sfx_records):
         category = (
             str(SFX_SPECS[index]["category"])
@@ -1275,14 +1354,22 @@ def _finalize_vault_info(
             if index < len(SFX_SPECS)
             else "sfx:whoosh"
         )
-        sfx_by_category[category] = _info(record, "sfx", sfx_tag)
+        info = _info(record, "sfx", sfx_tag)
+        info["category"] = category
+        sfx_items.append(info)
+    sfx_by_category: dict[str, dict[str, Any]] = {}
+    for item in sfx_items:
+        category = str(item.get("category") or "")
+        if category and category not in sfx_by_category:
+            sfx_by_category[category] = item
+    if "impact" not in sfx_by_category and "hit" in sfx_by_category:
+        sfx_by_category["impact"] = sfx_by_category["hit"]
     music_items = [
         _info(record, "music", "music:tech") for record in music_records
     ]
     for index, item in enumerate(music_items):
         if index < len(MUSIC_SPECS):
             item["category_tag"] = str(MUSIC_SPECS[index]["tag"])
-    sfx_items = list(sfx_by_category.values())
     return {
         "data_dir": str(vault_data_dir.resolve()),
         "catalog": catalog.model_dump(mode="json"),
@@ -1342,66 +1429,77 @@ def _vault_image_records(vault_info: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def _sfx_record_category(item: dict[str, Any], fallback: str = "") -> str:
+    raw_category = str(item.get("category") or "").strip().lower()
+    if raw_category in {"whoosh", "pop", "click", "impact", "hit"}:
+        return "hit" if raw_category == "impact" else raw_category
     for tag in item.get("tags") or []:
         text = str(tag).strip().lower()
         if text.startswith("sfx:"):
             category = text.split(":", 1)[1]
-            if category in {"whoosh", "pop", "impact", "click"}:
-                return category
+            if category in {"whoosh", "pop", "click", "impact", "hit"}:
+                return "hit" if category == "impact" else category
     title = str(item.get("title") or "").lower()
-    for category in ("whoosh", "pop", "impact", "click"):
+    for category in ("whoosh", "pop", "click", "impact", "hit"):
         if category in title:
-            return category
+            return "hit" if category == "impact" else category
     return fallback
 
 
 def _vault_sfx_records(vault_info: dict[str, Any]) -> list[dict[str, Any]]:
+    raw_items = vault_info.get("sfx_items")
+    if isinstance(raw_items, list):
+        ordered_items: list[dict[str, Any]] = []
+        for item in raw_items:
+            if not isinstance(item, dict):
+                continue
+            if _record_asset_id(item) <= 0:
+                continue
+            category = _sfx_record_category(item)
+            record = dict(item)
+            if category:
+                record["category"] = category
+            ordered_items.append(record)
+        if ordered_items:
+            return _dedupe_records(ordered_items)
     by_category: dict[str, dict[str, Any]] = {}
     raw = vault_info.get("sfx")
     if isinstance(raw, dict):
-        for category in ("whoosh", "pop", "impact", "click"):
-            candidate = raw.get(category)
-            if isinstance(candidate, dict) and _record_asset_id(candidate) > 0:
-                by_category[category] = dict(candidate)
-        for key, candidate in raw.items():
+        for candidate in raw.values():
             if not isinstance(candidate, dict):
                 continue
             asset_id = _record_asset_id(candidate)
             if asset_id <= 0:
                 continue
-            category = _sfx_record_category(candidate, str(key))
-            if category in {"whoosh", "pop", "impact", "click"}:
-                by_category.setdefault(category, dict(candidate))
-    for item in vault_info.get("sfx_items") or []:
-        if not isinstance(item, dict):
-            continue
-        asset_id = _record_asset_id(item)
-        if asset_id <= 0:
-            continue
-        category = _sfx_record_category(item)
-        if category:
-            by_category.setdefault(category, dict(item))
-        else:
-            for _existing_category, existing in by_category.items():
-                if _record_asset_id(existing) == asset_id:
-                    break
-            else:
-                by_category[f"sfx_{asset_id}"] = dict(item)
+            category = _sfx_record_category(candidate)
+            if category and category not in by_category:
+                by_category[category] = dict(candidate)
+    ordered_categories = (
+        "whoosh",
+        "pop",
+        "click",
+        "hit",
+        "impact",
+        "riser",
+        "shutter",
+        "sub_drop",
+        "ding",
+        "glitch",
+        "ambience",
+    )
     ordered = [
         by_category[key]
-        for key in ("whoosh", "pop", "impact", "click")
+        for key in ordered_categories
         if key in by_category
     ]
     if len(ordered) < len(by_category):
         ordered.extend(
             item
             for key, item in by_category.items()
-            if key not in {"whoosh", "pop", "impact", "click"}
+            if key not in ordered_categories
         )
     if not ordered and isinstance(raw, list):
         ordered = _dedupe_records(raw)
     return _dedupe_records(ordered)
-
 
 def _vault_music_records(vault_info: dict[str, Any]) -> list[dict[str, Any]]:
     records: list[Any] = []
@@ -1848,7 +1946,7 @@ def _short_showcase_layout(
     ]
     sfx = _sfx_slots_with_gap(
         events=sfx_events,
-        sfx_records=sfx_records[:2] if sfx_records else [],
+        sfx_records=sfx_records,
         vault_enum=vault_enum,
         recipe=recipe,
         duration=duration,
@@ -2095,7 +2193,7 @@ def _compact_showcase_layout(
         )
     sfx = _sfx_slots_with_gap(
         events=sfx_events,
-        sfx_records=sfx_records[: len(sfx_events)] if sfx_records else [],
+        sfx_records=sfx_records,
         vault_enum=vault_enum,
         recipe=recipe,
         duration=duration,
@@ -2421,7 +2519,7 @@ def _full_showcase_layout(
     )
     sfx = _sfx_slots_with_gap(
         events=sfx_events,
-        sfx_records=sfx_records[: len(sfx_events)] if sfx_records else [],
+        sfx_records=sfx_records,
         vault_enum=vault_enum,
         recipe=recipe,
         duration=duration,

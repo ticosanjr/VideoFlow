@@ -7,12 +7,14 @@ package; it only composes ``vf_core`` contracts/helpers and worker CLIs.
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import inspect
 import json
 import os
 import shutil
 import subprocess
+import sys
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
@@ -61,6 +63,7 @@ from vf_core.multi_source import (
     attach_auxiliary_inputs,
     build_multi_source_timeline,
     build_narrator_pip_entry,
+    merge_media_inputs,
 )
 from vf_core.profiles import ChannelProfile, load_channel_profile
 from vf_core.qa_sheet import generate_qa_contact_sheet
@@ -323,6 +326,12 @@ def _utc_now() -> str:
     return datetime.now(UTC).isoformat()
 
 
+def _emit_progress(quiet: bool, message: str) -> None:
+    if quiet:
+        return
+    print(message, file=sys.stderr, flush=True)
+
+
 def default_workspace_root() -> Path:
     override = os.environ.get("VF_WORKSPACE_ROOT", "").strip()
     if override:
@@ -544,6 +553,8 @@ def _build_run_summary(
         ),
         warnings=warning_list,
         artifacts=_report_artifacts(report),
+        stages_reused=_dedupe_strings(report.stages_reused),
+        stages_executed=_dedupe_strings(report.stages_executed),
     )
 
 
@@ -645,6 +656,8 @@ def refresh_run_summary(report: StudioRunReport) -> str:
                     "validation_errors": val_errors,
                     "warnings": warnings,
                     "artifacts": _report_artifacts(report),
+                    "stages_reused": _dedupe_strings(report.stages_reused),
+                    "stages_executed": _dedupe_strings(report.stages_executed),
                 }
             )
         try:
@@ -693,6 +706,8 @@ def refresh_run_summary(report: StudioRunReport) -> str:
                 "validation_errors": val_errors,
                 "warnings": _dedupe_strings(report.warnings),
                 "artifacts": _report_artifacts(report),
+                "stages_reused": _dedupe_strings(report.stages_reused),
+                "stages_executed": _dedupe_strings(report.stages_executed),
             }
         )
     try:
@@ -745,6 +760,8 @@ class StudioRunner:
         self._vault_env_extra: dict[str, str] | None = None
         self._cache_stats_lock = threading.Lock()
         self._active_cache_stats: dict[str, dict[str, int]] | None = None
+        self._job_inputs_lock = threading.RLock()
+        self._job_inputs_guard: dict[str, list[MediaInputSpec]] = {}
 
     def _begin_cache_stats(self) -> None:
         with self._cache_stats_lock:
@@ -764,6 +781,157 @@ class StudioRunner:
             stats = _normalize_cache_stats(self._active_cache_stats)
             self._active_cache_stats = None
             return stats
+
+    # ------------------------------------------------------------------
+    # Multi-source job input guard (survives worker job_state rewrites)
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _validated_input_list(raw: object) -> list[MediaInputSpec]:
+        if not isinstance(raw, list):
+            return []
+        specs: list[MediaInputSpec] = []
+        for item in raw:
+            if isinstance(item, MediaInputSpec):
+                specs.append(item)
+                continue
+            if not isinstance(item, Mapping):
+                continue
+            try:
+                specs.append(MediaInputSpec.model_validate(item))
+            except (TypeError, ValueError):
+                continue
+        return specs
+
+    @staticmethod
+    def _job_guard_key(job_path: Path) -> str:
+        return str(Path(job_path).expanduser().resolve())
+
+    def _reset_job_inputs_guard(self, root: Path) -> None:
+        resolved_root = Path(root).expanduser().resolve()
+        with self._job_inputs_lock:
+            for key in list(self._job_inputs_guard):
+                candidate = Path(key)
+                if candidate == resolved_root or resolved_root in candidate.parents:
+                    self._job_inputs_guard.pop(key, None)
+
+    def _register_job_inputs(
+        self,
+        job_path: Path,
+        inputs: Sequence[MediaInputSpec | Mapping[str, Any]],
+    ) -> list[MediaInputSpec]:
+        key = self._job_guard_key(job_path)
+        with self._job_inputs_lock:
+            existing = self._job_inputs_guard.get(key, [])
+            merged = merge_media_inputs(existing, list(inputs))
+            self._job_inputs_guard[key] = merged
+            return list(merged)
+
+    def _preserved_inputs_for_job(self, job_path: Path) -> list[MediaInputSpec]:
+        key = self._job_guard_key(job_path)
+        with self._job_inputs_lock:
+            registered = self._job_inputs_guard.get(key)
+            if registered is not None:
+                return list(registered)
+        if not job_path.is_file():
+            return []
+        try:
+            job = read_json_model(job_path, JobState)
+        except (OSError, ValueError):
+            return []
+        if not job.inputs:
+            return []
+        return self._register_job_inputs(job_path, job.inputs)
+
+    def _persist_job_inputs(
+        self,
+        job_path: Path,
+        inputs: Sequence[MediaInputSpec],
+    ) -> None:
+        if not inputs or not job_path.is_file():
+            return
+        try:
+            payload = json.loads(job_path.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError, json.JSONDecodeError):
+            return
+        if not isinstance(payload, dict):
+            return
+        current = self._validated_input_list(payload.get("inputs"))
+        merged = merge_media_inputs(current, list(inputs))
+        serialized = [spec.model_dump(mode="json") for spec in merged]
+        if payload.get("inputs") == serialized:
+            return
+        payload["inputs"] = serialized
+        write_json_atomic(job_path, payload)
+
+    def _ensure_base_timeline_multi_source(
+        self,
+        job_path: Path,
+        inputs: Sequence[MediaInputSpec],
+    ) -> None:
+        if not any(spec.role == "b_roll_source" for spec in inputs):
+            return
+        if not job_path.is_file():
+            return
+        try:
+            payload = json.loads(job_path.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError, json.JSONDecodeError):
+            return
+        if not isinstance(payload, dict):
+            return
+        raw_base = str(payload.get("base_timeline_path") or "").strip()
+        if not raw_base:
+            return
+        base_path = Path(raw_base).expanduser()
+        if not base_path.is_absolute():
+            base_path = job_path.parent / base_path
+        if not base_path.is_file():
+            return
+        try:
+            base = read_json_model(base_path, BaseTimeline)
+        except (OSError, ValueError):
+            return
+        updates: dict[str, Any] = {}
+        roles = list(base.input_roles)
+        for spec in inputs:
+            if spec.role not in roles:
+                roles.append(spec.role)
+        if roles != base.input_roles:
+            updates["input_roles"] = roles
+        if not base.multi_source:
+            updates["multi_source"] = True
+        if not base.multi_source_mode:
+            updates["multi_source_mode"] = "multi_source_single_project"
+        if updates:
+            write_json_atomic(base_path, base.model_copy(update=updates))
+
+    def _restore_job_guard_state(
+        self,
+        job_path: Path,
+        inputs: Sequence[MediaInputSpec],
+    ) -> None:
+        self._persist_job_inputs(job_path, inputs)
+        self._ensure_base_timeline_multi_source(job_path, inputs)
+
+    @staticmethod
+    def _job_state_from_command(command: Sequence[str]) -> Path | None:
+        args = [str(item) for item in command]
+        raw = ""
+        for index, token in enumerate(args):
+            if token == "--job-state":
+                if index + 1 < len(args):
+                    raw = args[index + 1]
+                break
+            if token.startswith("--job-state="):
+                raw = token.split("=", 1)[1]
+                break
+        cleaned = raw.strip()
+        if not cleaned:
+            return None
+        candidate = Path(cleaned).expanduser()
+        if not candidate.is_absolute():
+            candidate = Path.cwd() / candidate
+        resolved = candidate.resolve()
+        return resolved if resolved.is_file() else None
 
     def _vault_env_for(
         self,
@@ -786,6 +954,8 @@ class StudioRunner:
         *,
         output_dir: Path | str | None = None,
         runner: WorkerRunner | None = None,
+        resume: bool = False,
+        quiet: bool = False,
     ) -> StudioRunReport:
         load_workspace_env()
         active = self
@@ -799,11 +969,18 @@ class StudioRunner:
             spec.vault_data_dir
         )
         if spec.mode == "batch_independent":
-            return active.run_batch(spec, output_dir=output_dir)
+            return active.run_batch(
+                spec,
+                output_dir=output_dir,
+                resume=resume,
+                quiet=quiet,
+            )
         if spec.mode == "short_from_long":
             return active._run_short_from_long(
                 spec,
                 output_dir=output_dir,
+                resume=resume,
+                quiet=quiet,
             )
         if spec.mode == "multi_source":
             return active._run_job(
@@ -811,6 +988,8 @@ class StudioRunner:
                 output_dir=output_dir,
                 inputs=list(spec.inputs),
                 mode="multi_source",
+                resume=resume,
+                quiet=quiet,
             )
         if spec.mode == "short_standalone":
             short_updates: dict[str, Any] = {
@@ -835,12 +1014,16 @@ class StudioRunner:
                 output_dir=output_dir,
                 inputs=list(spec.inputs),
                 mode="short_standalone",
+                resume=resume,
+                quiet=quiet,
             )
         return active._run_job(
             spec,
             output_dir=output_dir,
             inputs=list(spec.inputs),
             mode="single",
+            resume=resume,
+            quiet=quiet,
         )
 
     def run_spec(
@@ -849,8 +1032,16 @@ class StudioRunner:
         *,
         output_dir: Path | str | None = None,
         runner: WorkerRunner | None = None,
+        resume: bool = False,
+        quiet: bool = False,
     ) -> StudioRunReport:
-        return self.run(spec, output_dir=output_dir, runner=runner)
+        return self.run(
+            spec,
+            output_dir=output_dir,
+            runner=runner,
+            resume=resume,
+            quiet=quiet,
+        )
 
     def run_plan_only(
         self,
@@ -858,12 +1049,20 @@ class StudioRunner:
         *,
         output_dir: Path | str | None = None,
         runner: WorkerRunner | None = None,
+        resume: bool = False,
+        quiet: bool = False,
     ) -> StudioRunReport:
         """Run decup + plan only, producing ``edit_plan.json`` without media."""
         plan_spec = spec.model_copy(
             update={"stages": ["decup", "plan"], "render_melt": False}
         )
-        return self.run(plan_spec, output_dir=output_dir, runner=runner)
+        return self.run(
+            plan_spec,
+            output_dir=output_dir,
+            runner=runner,
+            resume=resume,
+            quiet=quiet,
+        )
 
     def run_single(
         self,
@@ -871,8 +1070,16 @@ class StudioRunner:
         *,
         output_dir: Path | str | None = None,
         runner: WorkerRunner | None = None,
+        resume: bool = False,
+        quiet: bool = False,
     ) -> StudioRunReport:
-        return self.run(spec, output_dir=output_dir, runner=runner)
+        return self.run(
+            spec,
+            output_dir=output_dir,
+            runner=runner,
+            resume=resume,
+            quiet=quiet,
+        )
 
     def run_batch(
         self,
@@ -880,6 +1087,8 @@ class StudioRunner:
         *,
         output_dir: Path | str | None = None,
         runner: WorkerRunner | None = None,
+        resume: bool = False,
+        quiet: bool = False,
     ) -> StudioRunReport:
         load_workspace_env()
         active = self
@@ -955,6 +1164,8 @@ class StudioRunner:
                     inputs=[item],
                     mode="single",
                     item_index=index,
+                    resume=resume,
+                    quiet=quiet,
                 )
             except Exception as exc:  # noqa: BLE001 - batch isolation boundary
                 child = StudioRunReport(
@@ -1015,6 +1226,30 @@ class StudioRunner:
                 stage
                 for item in report.items
                 for stage in item.stages_failed
+            },
+            key=lambda stage: (
+                FIXED_STAGE_ORDER.index(stage)
+                if stage in FIXED_STAGE_ORDER
+                else len(FIXED_STAGE_ORDER)
+            ),
+        )
+        report.stages_reused = sorted(
+            {
+                stage
+                for item in report.items
+                for stage in item.stages_reused
+            },
+            key=lambda stage: (
+                FIXED_STAGE_ORDER.index(stage)
+                if stage in FIXED_STAGE_ORDER
+                else len(FIXED_STAGE_ORDER)
+            ),
+        )
+        report.stages_executed = sorted(
+            {
+                stage
+                for item in report.items
+                for stage in item.stages_executed
             },
             key=lambda stage: (
                 FIXED_STAGE_ORDER.index(stage)
@@ -1697,6 +1932,8 @@ class StudioRunner:
         inputs: Sequence[MediaInputSpec],
         mode: str,
         item_index: int | None = None,
+        resume: bool = False,
+        quiet: bool = False,
     ) -> StudioRunReport:
         started = time.perf_counter()
         normalized_inputs = [
@@ -1748,6 +1985,7 @@ class StudioRunner:
                 or (primary_path.parent / f"{primary_path.stem}_studio_out")
             ).expanduser().resolve()
             report.output_dir = str(resolved_output)
+            self._reset_job_inputs_guard(resolved_output)
             layout = ensure_project_layout(resolved_output)
             try:
                 profile = load_channel_profile(
@@ -1776,15 +2014,36 @@ class StudioRunner:
                     current_job_path = existing
                     job = read_json_model(existing, JobState)
                     report.job_state_path = str(existing)
+                    self._register_job_inputs(
+                        existing,
+                        merge_media_inputs(job.inputs, normalized_inputs),
+                    )
                 except Exception:  # noqa: BLE001 - invalid pointer is ignored
                     current_job_path = None
                     job = None
             parallel_skip_stages: set[str] = set()
-            for stage in spec.ordered_stages():
+            ordered_stages = spec.ordered_stages()
+            total_stages = max(1, len(ordered_stages))
+            previous_state = (
+                self._load_studio_state(layout) if resume else {}
+            )
+            resume_chain_ok = True
+            for stage_index, stage in enumerate(ordered_stages, start=1):
                 stage_started = time.perf_counter()
+                progress_prefix = f"[{stage_index}/{total_stages}] {stage}..."
+                _emit_progress(quiet, f"{progress_prefix} inicio")
                 try:
                     if stage in parallel_skip_stages:
                         parallel_skip_stages.discard(stage)
+                        elapsed_parallel = round(
+                            time.perf_counter() - stage_started,
+                            3,
+                        )
+                        report.timings_sec[stage] = elapsed_parallel
+                        _emit_progress(
+                            quiet,
+                            f"{progress_prefix} ok ({elapsed_parallel:.2f}s)",
+                        )
                         continue
                     if stage != "decup" and current_job_path is None:
                         raise StageFailure(
@@ -1792,24 +2051,53 @@ class StudioRunner:
                             "job_state_missing",
                             "job_state not found; run the decup stage first",
                         )
+                    reusable = False
                     if (
                         current_job_path is not None
                         and job is not None
                         and self._stage_is_done(job, stage)
-                        and self._resume_artifacts_ready(spec, stage, layout)
                     ):
+                        if resume:
+                            reusable = (
+                                resume_chain_ok
+                                and self._resume_stage_valid(
+                                    spec=spec,
+                                    stage=stage,
+                                    job=job,
+                                    job_path=current_job_path,
+                                    layout=layout,
+                                    output_dir=resolved_output,
+                                    primary=primary_path,
+                                    previous_state=previous_state,
+                                )
+                            )
+                        else:
+                            reusable = self._resume_artifacts_ready(
+                                spec,
+                                stage,
+                                layout,
+                            )
+                    if reusable:
                         report.stages_skipped.append(stage)
                         report.stages_completed.append(stage)
+                        if stage not in report.stages_reused:
+                            report.stages_reused.append(stage)
                         self._hydrate_report_from_job(
                             report,
                             job,
                             current_job_path,
                         )
-                        report.timings_sec[stage] = round(
+                        elapsed_reused = round(
                             time.perf_counter() - stage_started,
                             3,
                         )
+                        report.timings_sec[stage] = elapsed_reused
+                        _emit_progress(quiet, f"{progress_prefix} reused")
                         continue
+                    if resume:
+                        resume_chain_ok = False
+                    if stage not in report.stages_executed:
+                        report.stages_executed.append(stage)
                     manifest_key = _MANIFEST_STAGE_KEY.get(stage)
                     stage_manifest_path = None
                     if (
@@ -1858,6 +2146,8 @@ class StudioRunner:
                             )
                             report.stages_completed.append("broll")
                             report.stages_completed.append("mograph")
+                            if "mograph" not in report.stages_executed:
+                                report.stages_executed.append("mograph")
                             parallel_skip_stages.add("mograph")
                             parallel_pair_ran = True
                             self._hydrate_report_from_job(
@@ -1908,6 +2198,8 @@ class StudioRunner:
                                     current_job_path,
                                     "mograph",
                                 )
+                            if "mograph" not in report.stages_executed:
+                                report.stages_executed.append("mograph")
                             report.timings_sec["mograph"] = round(
                                 time.perf_counter() - motion_started,
                                 3,
@@ -1951,6 +2243,19 @@ class StudioRunner:
                                     report=report,
                                 )
                             job = read_json_model(current_job_path, JobState)
+                            self._register_job_inputs(
+                                current_job_path,
+                                merge_media_inputs(
+                                    job.inputs,
+                                    normalized_inputs,
+                                ),
+                            )
+                            self._restore_job_guard_state(
+                                current_job_path,
+                                self._preserved_inputs_for_job(
+                                    current_job_path
+                                ),
+                            )
                             report.job_state_path = str(current_job_path)
                             report.cache_hit = bool(
                                 report.artifacts.get("decup", {}).get("cache_hit")
@@ -2039,6 +2344,12 @@ class StudioRunner:
                                     f"unknown stage: {stage}",
                                 )
                         if not parallel_pair_ran:
+                            self._restore_job_guard_state(
+                                current_job_path,
+                                self._preserved_inputs_for_job(
+                                    current_job_path
+                                ),
+                            )
                             job = self._mark_stage_done(current_job_path, stage)
                             report.stages_completed.append(stage)
                             if reordered_sequential_ran:
@@ -2065,9 +2376,14 @@ class StudioRunner:
                                 report,
                                 current_job_path,
                             )
-                    report.timings_sec[stage] = round(
+                    elapsed_stage = round(
                         time.perf_counter() - stage_started,
                         3,
+                    )
+                    report.timings_sec[stage] = elapsed_stage
+                    _emit_progress(
+                        quiet,
+                        f"{progress_prefix} ok ({elapsed_stage:.2f}s)",
                     )
                 except Exception as exc:  # noqa: BLE001 - structured per stage
                     elapsed_stage = round(
@@ -2084,6 +2400,15 @@ class StudioRunner:
                         error.setdefault("input", str(primary_path))
                     report.errors.append(error)
                     report.stages_failed.append(failed_stage_name)
+                    error_code = str(
+                        error.get("code")
+                        or error.get("error_code")
+                        or "failed"
+                    )
+                    _emit_progress(
+                        quiet,
+                        f"{progress_prefix} FAIL ({error_code})",
+                    )
                     break
             if current_job_path is not None:
                 try:
@@ -2602,7 +2927,7 @@ class StudioRunner:
             "decup_engine": engine,
             "aspect_preset": spec.aspect_preset,
             "safe_area": safe_area_for(spec.aspect_preset),
-            "inputs": list(inputs),
+            "inputs": merge_media_inputs(inputs),
             "channel_profile": profile.name,
             "hide_v1": bool(profile.hide_v1),
             "glossary": glossary,
@@ -2628,12 +2953,14 @@ class StudioRunner:
         rebuild_without_a_roll = bool(
             "audio_narrator" in roles and "a_roll" not in roles
         )
+        consolidated_inputs = merge_media_inputs(inputs)
         try:
             if existing is not None and not rebuild_without_a_roll:
-                timeline = attach_auxiliary_inputs(
+                timeline, consolidated_inputs = attach_auxiliary_inputs(
                     existing,
                     inputs,
                     base_profile,
+                    return_inputs=True,
                 )
             else:
                 timeline = build_multi_source_timeline(inputs, base_profile)
@@ -2662,7 +2989,7 @@ class StudioRunner:
                 "base_timeline_path": str(timeline_path.resolve()),
                 "source_video": timeline.source_video,
                 "base_video": timeline.source_video,
-                "inputs": list(inputs),
+                "inputs": consolidated_inputs,
                 "aspect_preset": timeline.aspect_preset,
                 "safe_area": timeline.safe_area
                 if timeline.safe_area is not None
@@ -2670,6 +2997,7 @@ class StudioRunner:
             }
         )
         write_json_atomic(job_path, updated)
+        self._register_job_inputs(job_path, consolidated_inputs)
         report.artifacts["multi_source"] = {
             "mode": timeline.multi_source_mode,
             "multi_source": timeline.multi_source,
@@ -2733,6 +3061,139 @@ class StudioRunner:
             return True
         plan_path, _brief_path = self._plan_state_paths(layout)
         return plan_path.is_file()
+
+    @staticmethod
+    def _load_studio_state(layout: Any) -> dict[str, Any]:
+        state_path = Path(layout.state_dir) / "studio_state.json"
+        if not state_path.is_file():
+            return {}
+        try:
+            payload = json.loads(
+                state_path.read_text(encoding="utf-8-sig")
+            )
+        except (OSError, ValueError, json.JSONDecodeError):
+            return {}
+        return payload if isinstance(payload, dict) else {}
+
+    @staticmethod
+    def _edit_plan_hash(layout: Any) -> str:
+        plan_path, _brief_path = StudioRunner._plan_state_paths(layout)
+        if not plan_path.is_file():
+            return ""
+        try:
+            return hashlib.sha256(plan_path.read_bytes()).hexdigest()
+        except OSError:
+            return ""
+
+    def _resume_manifest_assets_ready(
+        self,
+        *,
+        job: JobState,
+        job_path: Path,
+        layout: Any,
+        output_dir: Path,
+        manifest_key: str,
+    ) -> bool:
+        raw_manifest = str(
+            (job.manifests or {}).get(manifest_key) or ""
+        ).strip()
+        if not raw_manifest:
+            return False
+        manifest_path = Path(raw_manifest).expanduser()
+        if not manifest_path.is_absolute():
+            candidates = [
+                Path(layout.manifests_dir) / manifest_path,
+                job_path.parent / manifest_path,
+                output_dir / manifest_path,
+            ]
+            manifest_path = next(
+                (candidate for candidate in candidates if candidate.is_file()),
+                candidates[0],
+            )
+        if not manifest_path.is_file():
+            return False
+        try:
+            manifest = read_json_model(manifest_path, StageManifest)
+        except (OSError, ValueError, ValidationError):
+            return False
+        bases = [
+            manifest_path.parent,
+            job_path.parent,
+            output_dir,
+            Path(job.project_dir),
+        ]
+
+        def _asset_exists(raw: str) -> bool:
+            text = str(raw or "").strip()
+            if not text:
+                return False
+            path = Path(text).expanduser()
+            if path.is_absolute():
+                return path.is_file()
+            return any((base / path).is_file() for base in bases)
+
+        for asset in manifest.assets:
+            if not asset.approved:
+                continue
+            if not _asset_exists(asset.path):
+                return False
+        meta = manifest.meta if isinstance(manifest.meta, Mapping) else {}
+        raw_dialogue = str(meta.get("dialogue_wav_path") or "").strip()
+        if raw_dialogue and not _asset_exists(raw_dialogue):
+            return False
+        return True
+
+    def _resume_stage_valid(
+        self,
+        *,
+        spec: StudioRunSpec,
+        stage: str,
+        job: JobState,
+        job_path: Path,
+        layout: Any,
+        output_dir: Path,
+        primary: Path,
+        previous_state: Mapping[str, Any],
+    ) -> bool:
+        if not self._resume_artifacts_ready(spec, stage, layout):
+            return False
+        if not primary.is_file():
+            return False
+        current_fingerprint = compute_video_fingerprint(primary)
+        saved_fingerprint = str(job.video_fingerprint or "")
+        if not current_fingerprint or saved_fingerprint != current_fingerprint:
+            return False
+        if self._edit_plan_hash(layout) != str(
+            previous_state.get("edit_plan_hash") or ""
+        ):
+            return False
+        manifest_key = _MANIFEST_STAGE_KEY.get(stage)
+        if manifest_key is not None:
+            return self._resume_manifest_assets_ready(
+                job=job,
+                job_path=job_path,
+                layout=layout,
+                output_dir=output_dir,
+                manifest_key=manifest_key,
+            )
+        if stage == "decup":
+            for raw in (
+                job.base_timeline_path,
+                job.edited_transcript_path,
+            ):
+                if str(raw or "").strip() and self._resolve_job_file(
+                    job_path,
+                    str(raw),
+                ) is None:
+                    return False
+        if stage == "finalize":
+            raw_final = str(job.kdenlive_path or "").strip()
+            if not raw_final or self._resolve_job_file(
+                job_path,
+                raw_final,
+            ) is None:
+                return False
+        return True
 
     def _resolve_recipe_path(self, spec: StudioRunSpec) -> Path:
         raw = str(spec.recipe_slug or "").strip()
@@ -6241,8 +6702,11 @@ class StudioRunner:
         spec: StudioRunSpec,
         *,
         output_dir: Path | str | None = None,
+        resume: bool = False,
+        quiet: bool = False,
     ) -> StudioRunReport:
         """Derive portrait Shorts from an existing long JobState without decup."""
+        _ = (resume, quiet)
         started = time.perf_counter()
         report = StudioRunReport(
             ok=False,
@@ -6587,6 +7051,7 @@ class StudioRunner:
                     if isinstance(item, Mapping)
                 ):
                     report.stages_completed.append("audio")
+            report.stages_executed = list(report.stages_completed)
             report.ok = not report.errors and bool(created)
             if not created:
                 report.errors.append(
@@ -7053,13 +7518,38 @@ class StudioRunner:
         *,
         timeout_sec: float | None = None,
     ) -> dict[str, Any]:
-        return _call_runner(
-            self.worker_runner,
-            command,
-            cwd=self.workspace_root,
-            timeout_sec=timeout_sec if timeout_sec is not None else self.timeout_sec,
-            env_extra=self._vault_env_extra,
+        job_path = self._job_state_from_command(command)
+        preserved_inputs = (
+            self._preserved_inputs_for_job(job_path)
+            if job_path is not None
+            else []
         )
+        if job_path is not None and preserved_inputs:
+            self._restore_job_guard_state(job_path, preserved_inputs)
+        payload: dict[str, Any] | None = None
+        caught: BaseException | None = None
+        try:
+            payload = _call_runner(
+                self.worker_runner,
+                command,
+                cwd=self.workspace_root,
+                timeout_sec=(
+                    timeout_sec if timeout_sec is not None else self.timeout_sec
+                ),
+                env_extra=self._vault_env_extra,
+            )
+        except BaseException as exc:
+            caught = exc
+        if job_path is not None and preserved_inputs:
+            try:
+                self._restore_job_guard_state(job_path, preserved_inputs)
+            except Exception:
+                if caught is None:
+                    raise
+        if caught is not None:
+            raise caught
+        assert payload is not None
+        return payload
 
     @staticmethod
     def _check_worker_ok(stage: str, payload: Mapping[str, Any]) -> None:
@@ -7234,8 +7724,6 @@ class StudioRunner:
             except OSError:
                 digest = "missing"
             parts.append(f"{item.role}:{digest}")
-        import hashlib
-
         return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()
 
     @staticmethod
@@ -7693,7 +8181,10 @@ class StudioRunner:
             "cache_dir": report.cache_dir,
             "stages_completed": report.stages_completed,
             "stages_skipped": report.stages_skipped,
+            "stages_reused": report.stages_reused,
+            "stages_executed": report.stages_executed,
             "stages_failed": report.stages_failed,
+            "edit_plan_hash": self._edit_plan_hash(layout),
             "errors": report.errors,
             "warnings": report.warnings,
             "updated_at_utc": _utc_now(),
@@ -7787,6 +8278,8 @@ def run_studio(
     runner: WorkerRunner | None = None,
     workspace_root: Path | str | None = None,
     timeout_sec: float = 1800.0,
+    resume: bool = False,
+    quiet: bool = False,
 ) -> StudioRunReport:
     """Convenience function: run ``spec`` with a fresh ``StudioRunner``."""
     studio = StudioRunner(
@@ -7794,7 +8287,12 @@ def run_studio(
         worker_runner=runner,
         timeout_sec=timeout_sec,
     )
-    return studio.run(spec, output_dir=output_dir)
+    return studio.run(
+        spec,
+        output_dir=output_dir,
+        resume=resume,
+        quiet=quiet,
+    )
 
 
 def run_plan_only(
@@ -7804,6 +8302,8 @@ def run_plan_only(
     runner: WorkerRunner | None = None,
     workspace_root: Path | str | None = None,
     timeout_sec: float = 1800.0,
+    resume: bool = False,
+    quiet: bool = False,
 ) -> StudioRunReport:
     """Convenience function: run only decup + plan stages."""
     studio = StudioRunner(
@@ -7811,7 +8311,12 @@ def run_plan_only(
         worker_runner=runner,
         timeout_sec=timeout_sec,
     )
-    return studio.run_plan_only(spec, output_dir=output_dir)
+    return studio.run_plan_only(
+        spec,
+        output_dir=output_dir,
+        resume=resume,
+        quiet=quiet,
+    )
 
 
 run_studio_spec = run_studio
@@ -7823,6 +8328,8 @@ def run_batch(
     output_dir: Path | str | None = None,
     runner: WorkerRunner | None = None,
     workspace_root: Path | str | None = None,
+    resume: bool = False,
+    quiet: bool = False,
 ) -> StudioRunReport:
     batch_spec = spec if spec.mode == "batch_independent" else spec.model_copy(
         update={"mode": "batch_independent"}
@@ -7832,6 +8339,8 @@ def run_batch(
         output_dir=output_dir,
         runner=runner,
         workspace_root=workspace_root,
+        resume=resume,
+        quiet=quiet,
     )
 
 

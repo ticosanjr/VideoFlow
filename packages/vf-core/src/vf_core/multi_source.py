@@ -453,17 +453,89 @@ def _next_video_track_name(tracks: Sequence[KdenliveTrackSpec]) -> str:
     return f"V{index}"
 
 
+def _media_input_key(spec: MediaInputSpec) -> tuple[str, str]:
+    raw = str(spec.path or "").strip()
+    try:
+        resolved = str(
+            Path(raw).expanduser().resolve()
+            if raw
+            else ""
+        )
+    except (OSError, ValueError):
+        resolved = raw
+    return (str(spec.role), resolved)
+
+
+def merge_media_inputs(
+    *groups: Sequence[MediaInputSpec | Mapping[str, Any]] | None,
+) -> list[MediaInputSpec]:
+    """Merge ``MediaInputSpec`` groups deduplicating ``(role, resolved_path)``.
+
+    The first occurrence wins, preserving labels/bounds/metadata; later
+    duplicates are ignored. Empty groups are harmless.
+    """
+    merged: list[MediaInputSpec] = []
+    seen: set[tuple[str, str]] = set()
+    for group in groups:
+        if not group:
+            continue
+        for item in group:
+            spec = (
+                item
+                if isinstance(item, MediaInputSpec)
+                else MediaInputSpec.model_validate(item)
+            )
+            key = _media_input_key(spec)
+            if key in seen:
+                continue
+            seen.add(key)
+            merged.append(spec)
+    return merged
+
+
+def consolidate_auxiliary_inputs(
+    base_timeline: BaseTimeline,
+    aux_inputs: Sequence[MediaInputSpec | Mapping[str, Any]],
+) -> list[MediaInputSpec]:
+    """Return consolidated inputs preserving ``a_roll`` + ``b_roll_source``.
+
+    The primary ``a_roll`` is derived from ``base_timeline.source_video`` when
+    not supplied explicitly; auxiliary specs keep their labels and trim
+    bounds. Duplicates share the same ``(role, resolved_path)`` identity.
+    """
+    specs = list(aux_inputs)
+    base_source = str(base_timeline.source_video or "").strip()
+    if base_source:
+        specs.append(
+            MediaInputSpec(
+                path=base_source,
+                role="a_roll",
+                label="a_roll",
+            )
+        )
+    merged = merge_media_inputs(specs)
+    a_rolls = [spec for spec in merged if spec.role == "a_roll"]
+    others = [spec for spec in merged if spec.role != "a_roll"]
+    return [*a_rolls, *others]
+
+
 def attach_auxiliary_inputs(
     base_timeline: BaseTimeline,
     aux_inputs: Sequence[MediaInputSpec | Mapping[str, Any]],
     profile: KdenliveProfile | None = None,
-) -> BaseTimeline:
+    *,
+    return_inputs: bool = False,
+) -> BaseTimeline | tuple[BaseTimeline, list[MediaInputSpec]]:
     """Attach auxiliary media inputs without touching decup V1/A1 clips.
 
     ``b_roll_source`` media is registered in ``assets`` (project FPS) for pool
     slicing/slots and never becomes an automatic ``t=0`` overlay. Explicit
     ``screen`` inputs may populate ``V2``; all existing decup clips in
     ``V1``/``A1`` are preserved byte-for-byte.
+
+    When ``return_inputs`` is true, returns ``(timeline, consolidated_inputs)``
+    so callers can persist ``a_roll`` + ``b_roll_source`` in
+    ``JobState.inputs`` without losing the decup source.
     """
     result = base_timeline.model_copy(deep=True)
     specs = [
@@ -471,6 +543,22 @@ def attach_auxiliary_inputs(
         for item in aux_inputs
     ]
     if not specs:
+        consolidated = consolidate_auxiliary_inputs(result, specs)
+        if not result.multi_source:
+            roles = {spec.role for spec in consolidated}
+            mode = (
+                "single_video"
+                if roles and roles <= {"a_roll"}
+                else "multi_source_single_project"
+            )
+            result = result.model_copy(
+                update={
+                    "multi_source": True,
+                    "multi_source_mode": result.multi_source_mode or mode,
+                }
+            )
+        if return_inputs:
+            return result, consolidated
         return result
     active_profile = profile if profile is not None else result.profile
     used_ids = {asset.asset_id for asset in result.assets}
@@ -558,14 +646,22 @@ def attach_auxiliary_inputs(
             )
             result.tracks.append(target)
         target.clips.append(clip)
-    mode = result.multi_source_mode or "multi_source_single_project"
-    return result.model_copy(
+    mode = result.multi_source_mode or (
+        "single_video"
+        if input_roles and set(input_roles) <= {"a_roll"}
+        else "multi_source_single_project"
+    )
+    updated = result.model_copy(
         update={
             "input_roles": input_roles,
             "multi_source": True,
             "multi_source_mode": mode,
         }
     )
+    consolidated = consolidate_auxiliary_inputs(updated, specs)
+    if return_inputs:
+        return updated, consolidated
+    return updated
 
 
 def map_edited_window_to_source_clips(
@@ -908,5 +1004,7 @@ __all__ = [
     "build_narrator_pip_entry",
     "build_narrator_pip_track",
     "choose_safe_pip_corner",
+    "consolidate_auxiliary_inputs",
     "map_edited_window_to_source_clips",
+    "merge_media_inputs",
 ]

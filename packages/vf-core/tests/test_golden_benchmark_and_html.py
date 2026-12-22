@@ -223,9 +223,19 @@ def test_evaluate_exact_residual_silences_and_empty_envelope_warning() -> None:
         profile="balanced",
     )
     assert metrics.residual_silences_gt_600ms == 1
+    assert metrics.residual_silences_above_gate == 1
+    assert metrics.silence_gate_threshold_ms == 600
+    assert metrics.silence_gate_passed is False
     assert metrics.max_residual_silence_ms == 700
     assert metrics.warnings == []
     assert metrics.passed is False
+    assert metrics.thresholds_used == {
+        "profile": "balanced",
+        "reference_mode": "golden_file",
+        "max_words_lost": 1,
+        "max_silence_ms": 600,
+        "silence_threshold_db": -42.0,
+    }
 
     exact_sixty = _envelope([-60.0] * 60 + [-20.0] * 10)
     exact_metrics = evaluate_decup_against_golden(
@@ -234,8 +244,12 @@ def test_evaluate_exact_residual_silences_and_empty_envelope_warning() -> None:
         envelope=exact_sixty,
         profile="balanced",
     )
-    assert exact_metrics.residual_silences_gt_600ms == 1
+    assert exact_metrics.residual_silences_gt_600ms == 0
+    assert exact_metrics.residual_silences_above_gate == 1
+    assert exact_metrics.silence_gate_threshold_ms == 600
+    assert exact_metrics.silence_gate_passed is False
     assert exact_metrics.max_residual_silence_ms == 600
+    assert exact_metrics.passed is False
 
     empty = evaluate_decup_against_golden(
         transcript,
@@ -524,10 +538,15 @@ def test_failure_reasons_and_alias_metrics_for_silence_and_lost_words() -> None:
     assert metrics.passed is True
     assert metrics.lost_words == 2
     assert metrics.words_lost_count == 2
-    assert metrics.residual_silences_gt_600ms == 0
+    assert metrics.residual_silences_gt_600ms == 2
+    assert metrics.residual_silences_above_gate == 0
+    assert metrics.silence_gate_threshold_ms == 850
+    assert metrics.silence_gate_passed is True
     assert metrics.max_silence_ms == 700
     assert metrics.max_residual_silence_ms == 700
     assert metrics.reference_mode == "auto_baseline"
+    assert metrics.thresholds_used["reference_mode"] == "auto_baseline"
+    assert metrics.thresholds_used["max_silence_ms"] == 850
     assert metrics.failure_reasons == []
     strict_golden = evaluate_decup_against_golden(
         transcript,
@@ -538,6 +557,10 @@ def test_failure_reasons_and_alias_metrics_for_silence_and_lost_words() -> None:
         kdenlive_valid=True,
         reference_mode="golden_file",
     )
+    assert strict_golden.residual_silences_gt_600ms == 2
+    assert strict_golden.residual_silences_above_gate == 2
+    assert strict_golden.silence_gate_threshold_ms == 600
+    assert strict_golden.thresholds_used["reference_mode"] == "golden_file"
     assert strict_golden.failure_reasons == [
         "lost_words=2",
         "residual_silences_gt_600ms=2",
@@ -573,7 +596,10 @@ def test_auto_baseline_natural_pause_and_discarded_retakes() -> None:
         kdenlive_valid=True,
         reference_mode="auto_baseline",
     )
-    assert auto_metrics.residual_silences_gt_600ms == 0
+    assert auto_metrics.residual_silences_gt_600ms == 1
+    assert auto_metrics.residual_silences_above_gate == 0
+    assert auto_metrics.silence_gate_threshold_ms == 850
+    assert auto_metrics.silence_gate_passed is True
     assert auto_metrics.max_residual_silence_ms == 750
     assert auto_metrics.passed is True
     strict_metrics = evaluate_decup_against_golden(
@@ -585,6 +611,8 @@ def test_auto_baseline_natural_pause_and_discarded_retakes() -> None:
         reference_mode="golden_file",
     )
     assert strict_metrics.residual_silences_gt_600ms == 1
+    assert strict_metrics.residual_silences_above_gate == 1
+    assert strict_metrics.silence_gate_threshold_ms == 600
     assert strict_metrics.max_residual_silence_ms == 750
     assert strict_metrics.passed is False
     exact_850 = _envelope([-60.0] * 85 + [-20.0] * 10)
@@ -596,7 +624,10 @@ def test_auto_baseline_natural_pause_and_discarded_retakes() -> None:
         kdenlive_valid=True,
         reference_mode="auto_baseline",
     )
-    assert exact_auto.residual_silences_gt_600ms == 0
+    assert exact_auto.residual_silences_gt_600ms == 1
+    assert exact_auto.residual_silences_above_gate == 0
+    assert exact_auto.silence_gate_threshold_ms == 850
+    assert exact_auto.silence_gate_passed is True
     assert exact_auto.max_residual_silence_ms == 850
     assert exact_auto.passed is True
     long_pause = _envelope([-60.0] * 86 + [-20.0] * 10)
@@ -609,6 +640,8 @@ def test_auto_baseline_natural_pause_and_discarded_retakes() -> None:
         reference_mode="auto_baseline",
     )
     assert long_auto.residual_silences_gt_600ms == 1
+    assert long_auto.residual_silences_above_gate == 1
+    assert long_auto.silence_gate_passed is False
     assert long_auto.passed is False
 
     raw_transcript = {
@@ -933,3 +966,92 @@ def test_composite_status_json_and_html_banner(tmp_path: Path) -> None:
     ).read_text(encoding="utf-8")
     assert "composite-banner fail" in failed_html
     assert "FAIL" in failed_html
+
+
+def test_golden_residual_silence_790_auto_baseline_gate_850_has_no_contradiction(
+    tmp_path: Path,
+) -> None:
+    transcript = _transcript(["ola", "mundo"], edited_duration=2.0)
+    golden = GoldenReferenceSpec(
+        video_name="video.mp4",
+        expected_words=["ola", "mundo"],
+        silence_threshold_db=-42.0,
+        max_residual_silence_ms=600,
+    )
+    envelope = _envelope([-60.0] * 79 + [-20.0] * 10)
+    metrics = evaluate_decup_against_golden(
+        transcript,
+        golden=golden,
+        envelope=envelope,
+        profile="balanced",
+        kdenlive_valid=True,
+        reference_mode="auto_baseline",
+    )
+    assert metrics.max_residual_silence_ms == 790
+    assert metrics.residual_silences_gt_600ms == 1
+    assert metrics.residual_silences_above_gate == 0
+    assert metrics.silence_gate_threshold_ms == 850
+    assert metrics.silence_gate_passed is True
+    assert metrics.passed is True
+    assert metrics.thresholds_used == {
+        "profile": "balanced",
+        "reference_mode": "auto_baseline",
+        "max_words_lost": 5,
+        "max_silence_ms": 850,
+        "silence_threshold_db": -42.0,
+    }
+
+    engines = {
+        "vf_cut": {
+            "ok": True,
+            "engine": "vf_cut",
+            "edited_duration_sec": 2.0,
+            "source_duration_sec": 2.0,
+            "clip_count": 1,
+            "words_kept": 2,
+            "kdenlive_valid": True,
+            "transcript": transcript,
+            "envelope": envelope,
+        },
+        "vf_decup": {
+            "ok": True,
+            "engine": "vf_decup",
+            "edited_duration_sec": 2.0,
+            "source_duration_sec": 2.0,
+            "clip_count": 1,
+            "words_kept": 2,
+            "kdenlive_valid": True,
+            "transcript": transcript,
+            "envelope": envelope,
+        },
+    }
+    report = build_decup_comparison(
+        engines=engines,
+        profile="balanced",
+        video_name="video.mp4",
+        source_duration_sec=2.0,
+    )
+    assert report.reference_mode == "auto_baseline"
+    assert report.golden is not None
+    assert report.golden.silence_threshold_db == -49.0
+    for engine in ("vf_cut", "vf_decup"):
+        metric = report.engines[engine]
+        assert metric.residual_silences_gt_600ms >= 1
+        assert metric.residual_silences_above_gate == 0
+        assert metric.silence_gate_threshold_ms == 850
+        assert metric.thresholds_used["profile"] == "balanced"
+        assert metric.thresholds_used["reference_mode"] == "auto_baseline"
+        assert metric.thresholds_used["max_words_lost"] == 5
+        assert metric.thresholds_used["max_silence_ms"] == 850
+        assert metric.thresholds_used["silence_threshold_db"] == -49.0
+    html_path = render_decup_comparison_html(
+        report,
+        tmp_path / "golden_thresholds.html",
+    )
+    html_text = html_path.read_text(encoding="utf-8")
+    assert "thresholds_used" in html_text
+    assert "Thresholds usados" in html_text
+    assert "max_words_lost" in html_text
+    assert "max_silence_ms" in html_text
+    assert "850" in html_text
+    assert "residual_silences_above_gate" in html_text

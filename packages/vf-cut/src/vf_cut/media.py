@@ -14,7 +14,7 @@ import wave
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 from uuid import uuid4
 
 import numpy as np
@@ -466,23 +466,60 @@ def _audio_nb_frames(
     return 0
 
 
-def probe_gap_visual_motion(
-    video_path: str | Path,
+def _sample_gray_frames_cv2(
+    source: Path,
     start_sec: float,
     end_sec: float,
-    *,
-    samples: int = 5,
-) -> tuple[float | None, Literal["static_pause", "active_visual_broll", "unchecked"]]:
-    """Classify a long gap as static pause or active visual B-roll.
+    sample_count: int,
+) -> list[np.ndarray] | None:
+    """Sample gap frames with one OpenCV capture (seek by timestamp)."""
+    try:
+        import cv2
+    except ImportError:
+        return None
+    capture: Any = None
+    frames: list[np.ndarray] = []
+    try:
+        capture = cv2.VideoCapture(str(source))
+        is_opened = getattr(capture, "isOpened", None)
+        if not callable(is_opened) or not is_opened():
+            return None
+        for fraction in np.linspace(0.15, 0.85, sample_count):
+            sample_sec = start_sec + (end_sec - start_sec) * float(fraction)
+            capture.set(cv2.CAP_PROP_POS_MSEC, max(0.0, sample_sec) * 1000.0)
+            ok, frame = capture.read()
+            if not ok or frame is None:
+                continue
+            if getattr(frame, "ndim", 2) >= 3:
+                gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+            else:
+                gray = frame
+            resized = cv2.resize(
+                gray,
+                (160, 90),
+                interpolation=cv2.INTER_AREA,
+            )
+            frames.append(np.asarray(resized, dtype=np.uint8))
+        return frames
+    except Exception:  # noqa: BLE001 - optional OpenCV falls back to FFmpeg
+        return frames
+    finally:
+        if capture is not None:
+            release = getattr(capture, "release", None)
+            if callable(release):
+                try:
+                    release()
+                except Exception:  # noqa: BLE001 - handle cleanup best effort
+                    pass
 
-    Five 160x90 gray frames are extracted at 15%..85% of the gap. The mean
-    absolute difference between consecutive frames is measured on 0..255.
-    """
-    source = Path(video_path)
-    if not source.is_file() or end_sec <= start_sec:
-        return None, "unchecked"
 
-    sample_count = max(2, int(samples))
+def _sample_gray_frames_ffmpeg(
+    source: Path,
+    start_sec: float,
+    end_sec: float,
+    sample_count: int,
+) -> list[np.ndarray]:
+    """Legacy FFmpeg fallback sampling 160x90 gray frames."""
     frames: list[np.ndarray] = []
     try:
         ffmpeg = find_ffmpeg()
@@ -527,8 +564,40 @@ def probe_gap_visual_motion(
                     np.frombuffer(data, dtype=np.uint8).reshape(90, 160)
                 )
     except Exception:
+        return []
+    return frames
+
+
+def probe_gap_visual_motion(
+    video_path: str | Path,
+    start_sec: float,
+    end_sec: float,
+    *,
+    samples: int = 5,
+) -> tuple[float | None, Literal["static_pause", "active_visual_broll", "unchecked"]]:
+    """Classify a long gap as static pause or active visual B-roll.
+
+    Five 160x90 gray frames are extracted at 15%..85% of the gap. The mean
+    absolute difference between consecutive frames is measured on 0..255.
+    """
+    source = Path(video_path)
+    if not source.is_file() or end_sec <= start_sec:
         return None, "unchecked"
 
+    sample_count = max(2, int(samples))
+    frames = _sample_gray_frames_cv2(
+        source,
+        start_sec,
+        end_sec,
+        sample_count,
+    )
+    if frames is None or len(frames) < 2:
+        frames = _sample_gray_frames_ffmpeg(
+            source,
+            start_sec,
+            end_sec,
+            sample_count,
+        )
     if len(frames) < 2:
         return None, "unchecked"
     stacked = np.stack(frames).astype(np.float64)
@@ -598,6 +667,21 @@ def _probe_stream_extras(
     return (video or {}), audio
 
 
+def _core_probe_has_stream_extras(core_probe: object) -> bool:
+    fields = (
+        "video_start_time_sec",
+        "audio_start_time_sec",
+        "audio_duration_samples",
+        "audio_nb_frames",
+    )
+    if not all(hasattr(core_probe, field) for field in fields):
+        return False
+    fields_set = getattr(core_probe, "model_fields_set", None)
+    if isinstance(fields_set, (set, frozenset)):
+        return all(field in fields_set for field in fields)
+    return True
+
+
 def probe_media(path: str | Path) -> MediaInfo:
     source = Path(path).resolve()
     if not source.is_file():
@@ -608,9 +692,34 @@ def probe_media(path: str | Path) -> MediaInfo:
         raise _translate_core_error(exc) from exc
     if not core_probe.has_video or core_probe.width <= 0 or core_probe.height <= 0:
         raise MediaError(f"no video stream found in {source}")
-    video, audio = _probe_stream_extras(source, core_probe)
     sample_rate = core_probe.sample_rate or 48000
-    audio_samples = _audio_duration_samples(audio, sample_rate)
+    if _core_probe_has_stream_extras(core_probe):
+        video_start_time_sec = _as_float(
+            getattr(core_probe, "video_start_time_sec", 0.0),
+            0.0,
+        )
+        audio_start_time_sec = _as_float(
+            getattr(core_probe, "audio_start_time_sec", 0.0),
+            0.0,
+        )
+        audio_samples = max(
+            0,
+            _as_int(getattr(core_probe, "audio_duration_samples", 0), 0),
+        )
+        audio_nb_frames = max(
+            0,
+            _as_int(getattr(core_probe, "audio_nb_frames", 0), 0),
+        )
+    else:
+        video, audio = _probe_stream_extras(source, core_probe)
+        video_start_time_sec = _as_float(video.get("start_time"), 0.0)
+        audio_start_time_sec = (
+            _as_float(audio.get("start_time"), 0.0)
+            if audio is not None
+            else 0.0
+        )
+        audio_samples = _audio_duration_samples(audio, sample_rate)
+        audio_nb_frames = _audio_nb_frames(audio, audio_samples)
     return MediaInfo(
         path=core_probe.path,
         duration_sec=core_probe.duration_sec,
@@ -624,7 +733,7 @@ def probe_media(path: str | Path) -> MediaInfo:
         has_audio=core_probe.has_audio,
         bit_rate=core_probe.bit_rate,
         audio_duration_samples=audio_samples,
-        audio_nb_frames=_audio_nb_frames(audio, audio_samples),
+        audio_nb_frames=audio_nb_frames,
         video_stream_index=(
             core_probe.video_stream_index
             if core_probe.video_stream_index >= 0
@@ -635,12 +744,8 @@ def probe_media(path: str | Path) -> MediaInfo:
             if core_probe.audio_stream_index >= 0
             else 1
         ),
-        video_start_time_sec=_as_float(video.get("start_time"), 0.0),
-        audio_start_time_sec=(
-            _as_float(audio.get("start_time"), 0.0)
-            if audio is not None
-            else 0.0
-        ),
+        video_start_time_sec=video_start_time_sec,
+        audio_start_time_sec=audio_start_time_sec,
     )
 
 

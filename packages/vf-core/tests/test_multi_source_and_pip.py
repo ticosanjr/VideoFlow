@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import wave
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -13,6 +14,7 @@ from vf_core.contracts import (
     JobState,
     MediaInputSpec,
     StageManifest,
+    read_json_model,
     safe_area_for,
     write_json_atomic,
 )
@@ -35,6 +37,7 @@ from vf_core.multi_source import (
     choose_safe_pip_corner,
     map_edited_window_to_source_clips,
 )
+from vf_core.workspace import prepare_job_state
 
 
 def _make_video(
@@ -658,6 +661,166 @@ def test_attach_auxiliary_inputs_preserves_decup_and_avoids_v2_overlay(
             track for track in with_screen.tracks if track.name == "V1"
         ).clips
     ] == [clip.model_dump(mode="json") for clip in original_tracks["V1"].clips]
+
+
+def test_attach_auxiliary_inputs_returns_consolidated_inputs_deduped(
+    tmp_path: Path,
+) -> None:
+    clips = [
+        KdenliveClipItem(
+            asset_id="source",
+            timeline_in_frame=0,
+            source_in_frame=0,
+            duration_frames=60,
+        )
+    ]
+    base = _decup_base_timeline(tmp_path, fps_num=30, clips=clips)
+    broll = _make_video(
+        tmp_path / "broll_pool.mp4",
+        size="320x180",
+        seconds=2.0,
+        audio=False,
+        fps="30",
+    )
+    duplicate = MediaInputSpec(
+        path=str(broll),
+        role="b_roll_source",
+        label="duplicate_label",
+        start_sec=0.0,
+        end_sec=0.5,
+    )
+    attached, consolidated = attach_auxiliary_inputs(
+        base,
+        [
+            MediaInputSpec(
+                path=str(broll),
+                role="b_roll_source",
+                label="pool",
+                start_sec=0.0,
+                end_sec=1.0,
+            ),
+            duplicate,
+        ],
+        base.profile,
+        return_inputs=True,
+    )
+    assert attached.multi_source is True
+    assert attached.multi_source_mode == "multi_source_single_project"
+    assert [(spec.role, Path(spec.path).resolve()) for spec in consolidated] == [
+        ("a_roll", Path(base.source_video).resolve()),
+        ("b_roll_source", broll.resolve()),
+    ]
+    assert consolidated[1].label == "pool"
+    assert consolidated[1].end_sec == pytest.approx(1.0)
+
+
+def test_prepare_job_state_preserves_b_roll_source_on_empty_update(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "a_roll.mp4"
+    broll = tmp_path / "pool.mp4"
+    source.write_bytes(b"a")
+    broll.write_bytes(b"b")
+    inputs = [
+        MediaInputSpec(path=str(source), role="a_roll", label="host"),
+        MediaInputSpec(
+            path=str(broll),
+            role="b_roll_source",
+            label="pool",
+            start_sec=0.0,
+            end_sec=1.0,
+        ),
+    ]
+    job = JobState(
+        job_id="prepare-job",
+        project_dir=str(tmp_path),
+        source_video=str(source),
+        inputs=inputs,
+    )
+    updated = prepare_job_state(
+        job.model_dump(mode="json"),
+        {"inputs": []},
+    )
+    roles = [(spec.role, Path(spec.path).resolve()) for spec in updated.inputs]
+    assert roles == [
+        ("a_roll", source.resolve()),
+        ("b_roll_source", broll.resolve()),
+    ]
+    untouched = prepare_job_state(job, {"completed_stages": ["broll"]})
+    assert [spec.role for spec in untouched.inputs] == [
+        "a_roll",
+        "b_roll_source",
+    ]
+    extra = MediaInputSpec(
+        path=str(broll),
+        role="b_roll_source",
+        label="preserved",
+    )
+    preserved = prepare_job_state(
+        JobState(
+            job_id="no-inputs",
+            project_dir=str(tmp_path),
+            source_video=str(source),
+        ),
+        {"inputs": []},
+        preserve_inputs=[extra],
+    )
+    assert [spec.role for spec in preserved.inputs] == ["b_roll_source"]
+
+
+def test_merge_job_state_into_preserves_inputs_when_winner_empty(
+    tmp_path: Path,
+) -> None:
+    from vf_core.workspace import _merge_job_state_into
+
+    state_dir = tmp_path / "_dados" / "state"
+    state_dir.mkdir(parents=True)
+    dest_path = state_dir / "job_state.json"
+    incoming_path = tmp_path / "job_state.json"
+    source = tmp_path / "a_roll.mp4"
+    broll = tmp_path / "pool.mp4"
+    source.write_bytes(b"a")
+    broll.write_bytes(b"b")
+    base = dict(
+        job_id="merge-job",
+        project_dir=str(tmp_path),
+        source_video=str(source),
+    )
+    write_json_atomic(
+        dest_path,
+        JobState(
+            **base,
+            inputs=[
+                MediaInputSpec(path=str(source), role="a_roll"),
+                MediaInputSpec(
+                    path=str(broll),
+                    role="b_roll_source",
+                    label="pool",
+                ),
+            ],
+            completed_stages=["decup"],
+        ),
+    )
+    write_json_atomic(
+        incoming_path,
+        JobState(
+            **base,
+            inputs=[],
+            completed_stages=["decup", "broll", "audio"],
+        ),
+    )
+    _merge_job_state_into(dest_path, incoming_path)
+    assert not incoming_path.exists()
+    merged = read_json_model(dest_path, JobState)
+    assert [(spec.role, Path(spec.path).resolve()) for spec in merged.inputs] == [
+        ("a_roll", source.resolve()),
+        ("b_roll_source", broll.resolve()),
+    ]
+    payload = json.loads(dest_path.read_text(encoding="utf-8"))
+    assert [item["role"] for item in payload["inputs"]] == [
+        "a_roll",
+        "b_roll_source",
+    ]
 
 
 def test_map_edited_window_to_source_clips_across_three_cuts(

@@ -13,7 +13,10 @@ import hashlib
 import json
 import math
 import re
+import threading
 from collections.abc import Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -40,6 +43,19 @@ class _SlicedBrollCandidate(BrollCandidate):
     @property
     def license_safe(self) -> bool:
         return self.license == "local_curated"
+
+
+@dataclass(frozen=True)
+class _AcceptedSlice:
+    start_sec: float
+    end_sec: float
+    duration_sec: float
+    candidate_id: str
+    destination: Path
+    source: Path
+    width: int
+    height: int
+    query: str
 
 
 def _safe_stem(value: str) -> str:
@@ -113,6 +129,55 @@ def _extract_center_gray(source: Path, at_sec: float, temp_dir: Path) -> np.ndar
         return None
     finally:
         temporary.unlink(missing_ok=True)
+
+
+def _extract_center_grays(
+    source: Path,
+    timestamps: Sequence[float],
+    temp_dir: Path,
+) -> list[np.ndarray | None]:
+    """Extract quality frames in one OpenCV opening with FFmpeg fallback."""
+    results: list[np.ndarray | None] = [None] * len(timestamps)
+    pending = list(range(len(timestamps)))
+    try:
+        import cv2
+    except ImportError:
+        cv2 = None  # type: ignore[assignment]
+    if cv2 is not None and timestamps:
+        capture: Any = None
+        try:
+            capture = cv2.VideoCapture(str(source))
+            is_opened = getattr(capture, "isOpened", None)
+            if callable(is_opened) and is_opened():
+                for index in list(pending):
+                    at_sec = max(0.0, float(timestamps[index]))
+                    capture.set(cv2.CAP_PROP_POS_MSEC, at_sec * 1000.0)
+                    ok, frame = capture.read()
+                    if not ok or frame is None:
+                        continue
+                    if getattr(frame, "ndim", 2) >= 3:
+                        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+                    else:
+                        gray = frame
+                    results[index] = np.asarray(gray, dtype=np.float32)
+                    pending.remove(index)
+        except Exception:  # noqa: BLE001 - optional OpenCV falls back to FFmpeg
+            pass
+        finally:
+            if capture is not None:
+                release = getattr(capture, "release", None)
+                if callable(release):
+                    try:
+                        release()
+                    except Exception:  # noqa: BLE001 - handle cleanup best effort
+                        pass
+    for index in pending:
+        results[index] = _extract_center_gray(
+            source,
+            float(timestamps[index]),
+            temp_dir,
+        )
+    return results
 
 
 def _laplacian_variance(gray: np.ndarray) -> float:
@@ -219,6 +284,53 @@ def _encode_clip(
         temporary.replace(destination)
     finally:
         temporary.unlink(missing_ok=True)
+
+
+def _encode_accepted_slices(
+    source: Path,
+    accepted: Sequence[_AcceptedSlice],
+) -> None:
+    if not accepted:
+        return
+    cancel_event = threading.Event()
+    if len(accepted) == 1:
+        item = accepted[0]
+        _encode_clip(
+            source,
+            item.destination,
+            start_sec=item.start_sec,
+            duration_sec=item.duration_sec,
+        )
+        return
+
+    def _encode_one(item: _AcceptedSlice) -> None:
+        if cancel_event.is_set():
+            return
+        _encode_clip(
+            source,
+            item.destination,
+            start_sec=item.start_sec,
+            duration_sec=item.duration_sec,
+        )
+
+    primary_error: BaseException | None = None
+    workers = min(4, len(accepted))
+    with ThreadPoolExecutor(max_workers=workers) as executor:
+        futures = [executor.submit(_encode_one, item) for item in accepted]
+        for future in as_completed(futures):
+            exc = future.exception()
+            if exc is None:
+                continue
+            if primary_error is None:
+                primary_error = exc
+            cancel_event.set()
+            for pending in futures:
+                if pending is not future:
+                    pending.cancel()
+    if primary_error is not None:
+        for item in accepted:
+            item.destination.unlink(missing_ok=True)
+        raise primary_error
 
 
 def _cache_key(
@@ -329,14 +441,24 @@ def slice_broll_source(
     )
     width = int(probe.display_width or probe.width)
     height = int(probe.display_height or probe.height)
-    accepted_signatures: list[np.ndarray] = []
-    candidates: list[BrollCandidate] = []
+    window_items: list[tuple[float, float, float]] = []
     for start_sec, end_sec in windows:
         duration_sec = round(end_sec - start_sec, 6)
         if duration_sec <= 0.0:
             continue
-        center = start_sec + duration_sec / 2.0
-        gray = _extract_center_gray(source, center, output)
+        window_items.append((start_sec, end_sec, duration_sec))
+    grays = _extract_center_grays(
+        source,
+        [start + duration / 2.0 for start, _end, duration in window_items],
+        output,
+    )
+    accepted_signatures: list[np.ndarray] = []
+    accepted_slices: list[_AcceptedSlice] = []
+    for (
+        start_sec,
+        end_sec,
+        duration_sec,
+    ), gray in zip(window_items, grays, strict=True):
         if gray is None:
             continue
         if not _frame_is_usable(
@@ -349,37 +471,50 @@ def slice_broll_source(
         signature = _gray_signature(gray)
         if _is_duplicate(signature, accepted_signatures):
             continue
-        clip_index = len(candidates)
+        clip_index = len(accepted_slices)
         candidate_id = _candidate_id(source, clip_index, start_sec, end_sec)
         destination = output / f"{candidate_id}.mp4"
-        _encode_clip(
-            source,
-            destination,
-            start_sec=start_sec,
-            duration_sec=duration_sec,
-        )
         accepted_signatures.append(signature)
+        accepted_slices.append(
+            _AcceptedSlice(
+                start_sec=start_sec,
+                end_sec=end_sec,
+                duration_sec=duration_sec,
+                candidate_id=candidate_id,
+                destination=destination,
+                source=source,
+                width=width,
+                height=height,
+                query=query,
+            )
+        )
+        if max_clips > 0 and len(accepted_slices) >= max_clips:
+            break
+    _encode_accepted_slices(source, accepted_slices)
+    candidates: list[BrollCandidate] = []
+    for item in accepted_slices:
         candidates.append(
             _SlicedBrollCandidate(
-                candidate_id=candidate_id,
+                candidate_id=item.candidate_id,
                 kind="video",
                 provider="local",
-                title=f"{source.stem} {start_sec:.1f}-{end_sec:.1f}s",
+                title=(
+                    f"{source.stem} {item.start_sec:.1f}-"
+                    f"{item.end_sec:.1f}s"
+                ),
                 creator="",
                 license="local_curated",
                 license_version="local_source",
                 attribution_required=False,
-                source_url=str(source),
-                download_url=str(destination.resolve()),
-                local_path=str(destination.resolve()),
-                width=width,
-                height=height,
-                duration_sec=duration_sec,
-                query=query,
+                source_url=str(item.source),
+                download_url=str(item.destination.resolve()),
+                local_path=str(item.destination.resolve()),
+                width=item.width,
+                height=item.height,
+                duration_sec=item.duration_sec,
+                query=item.query,
             )
         )
-        if max_clips > 0 and len(candidates) >= max_clips:
-            break
     entries = manifest.setdefault("entries", {})
     if isinstance(entries, dict):
         entries[key] = [candidate.model_dump(mode="json") for candidate in candidates]

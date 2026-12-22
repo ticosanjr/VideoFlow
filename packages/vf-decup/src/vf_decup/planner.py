@@ -58,6 +58,8 @@ COARTICULATION_FADE_MIN_MS = 10
 DEAD_TAIL_FADE_MS = 15
 DEAD_SILENCE_FADE_MS = 15
 DEAD_SILENCE_EDGE_MARGIN_MS = 80
+AUTO_DEAD_SILENCE_MARGIN_MS = 60
+AUTO_DEAD_SILENCE_MIN_SEC = 0.25
 DEAD_SILENCE_RMS_MARGIN_DB = 6.0
 WORD_HIGH_CONFIDENCE_MIN = 0.5
 WORD_HIGH_CONFIDENCE_ALIGN_MIN = 0.15
@@ -255,6 +257,8 @@ class _PlannerState:
     discard_ranges: list[DiscardRange] = field(default_factory=list)
     dead_silence_ranges: list[DiscardRange] = field(default_factory=list)
     extra_dropped_word_ids: set[int] = field(default_factory=set)
+    review_patch_path: str = ""
+    revision_origin: str = ""
 
 
 def _ms_to_samples(ms: int) -> int:
@@ -441,6 +445,12 @@ def _prepare_state(
         state.confirm_drop_clip_ids.update(previous.confirm_drop_clip_ids)
         state.confirm_verify_clip_ids.update(previous.confirm_verify_clip_ids)
         state.trims = list(previous.applied_trims)
+        state.review_patch_path = str(
+            getattr(previous, "review_patch_path", "") or ""
+        )
+        state.revision_origin = str(
+            getattr(previous, "revision_origin", "") or ""
+        )
         state.discard_ranges = [
             DiscardRange(
                 start_sample=item.source_in_sample,
@@ -682,6 +692,90 @@ def _safe_dead_silence_ranges(
             rms,
             check_start,
             check_end,
+            noise_floor_db,
+        ):
+            continue
+        if any(
+            existing_start < end and existing_end > start
+            for existing_start, existing_end in safe
+        ):
+            continue
+        safe.append((start, end))
+    return safe
+
+
+def _auto_safe_dead_silence_ranges(
+    dead_silences: Sequence[Mapping[str, object]],
+    *,
+    active_words: Sequence[WordNode],
+    rms: np.ndarray,
+    noise_floor_db: float,
+    media_samples: int,
+    already_applied: Sequence[DiscardRange] = (),
+) -> list[tuple[int, int]]:
+    """Trim dead-silence suggestions away from active speech (60 ms margin)."""
+    margin = _ms_to_samples(AUTO_DEAD_SILENCE_MARGIN_MS)
+    min_duration = int(round(AUTO_DEAD_SILENCE_MIN_SEC * SAMPLE_RATE))
+    applied_samples = [
+        discard_range.to_samples(SAMPLE_RATE)
+        for discard_range in already_applied
+    ]
+    words = sorted(
+        (word for word in active_words if not word.dropped),
+        key=lambda item: (item.acoustic_start_sample, item.acoustic_end_sample),
+    )
+    safe: list[tuple[int, int]] = []
+    for item in dead_silences:
+        source_range = _dead_silence_source_samples(item, media_samples)
+        if source_range is None:
+            continue
+        start, end = source_range
+        if any(
+            applied_start < end and applied_end > start
+            for applied_start, applied_end in applied_samples
+        ):
+            continue
+        changed = True
+        while changed and end > start:
+            changed = False
+            for word in words:
+                word_start = int(word.acoustic_start_sample)
+                word_end = int(word.acoustic_end_sample)
+                if word_end <= start:
+                    if start - word_end < margin:
+                        start = word_end + margin
+                        changed = True
+                elif word_start >= end:
+                    if word_start - end < margin:
+                        end = word_start - margin
+                        changed = True
+                else:
+                    if word_start + word_end <= start + end:
+                        start = word_end + margin
+                    else:
+                        end = word_start - margin
+                    changed = True
+                if end <= start:
+                    break
+        start = max(0, min(start, media_samples))
+        end = max(0, min(end, media_samples))
+        if end - start < min_duration:
+            continue
+        if any(
+            applied_start < end and applied_end > start
+            for applied_start, applied_end in applied_samples
+        ):
+            continue
+        if any(
+            word.acoustic_end_sample > start
+            and word.acoustic_start_sample < end
+            for word in words
+        ):
+            continue
+        if not _rms_range_is_silent(
+            rms,
+            start,
+            end,
             noise_floor_db,
         ):
             continue
@@ -2111,6 +2205,174 @@ def _review_flags(
     return flags
 
 
+def _load_work_glossary_tokens(work: Path) -> set[str]:
+    tokens_found: set[str] = set()
+    for name, keys in (
+        ("manifest.json", ("glossary", "hotwords_used")),
+        ("transcript.json", ("glossary", "hotwords_used")),
+        ("analysis.json", ("glossary", "hotwords_used")),
+    ):
+        path = work / name
+        if not path.is_file():
+            continue
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(payload, dict):
+            continue
+        for key in keys:
+            raw = payload.get(key)
+            if isinstance(raw, str):
+                terms = [raw]
+            elif isinstance(raw, list):
+                terms = [str(item) for item in raw if str(item).strip()]
+            else:
+                continue
+            for term in terms:
+                tokens_found.update(_tokens(term))
+    return tokens_found
+
+
+def _word_rms_peak(word: WordNode, rms: np.ndarray) -> float:
+    values = np.asarray(rms, dtype=np.float64)
+    if values.size == 0:
+        return -20.0
+    start_bin = max(0, word.acoustic_start_sample // BIN_SAMPLES_48K)
+    end_bin = min(
+        int(values.size),
+        max(
+            start_bin + 1,
+            int(np.ceil(word.acoustic_end_sample / BIN_SAMPLES_48K)),
+        ),
+    )
+    if start_bin >= end_bin:
+        return -20.0
+    window = values[start_bin:end_bin]
+    finite = window[np.isfinite(window)]
+    return float(np.max(finite)) if finite.size else -20.0
+
+
+def _word_belongs_to_proven_take(
+    word: WordNode,
+    word_nodes: Sequence[WordNode],
+    graph: WordGraph,
+) -> bool:
+    clip_by_id = {clip.clip_id: clip for clip in graph.clips}
+    own_clip = clip_by_id.get(word.clip_id)
+    if own_clip is None:
+        return False
+    own_tokens = _tokens(own_clip.text)
+    if not own_tokens:
+        own_tokens = [
+            token
+            for node in word_nodes
+            if node.clip_id == word.clip_id
+            for token in _word_text_tokens(node)
+        ]
+    if len(own_tokens) < 2:
+        return False
+    max_time = 60 * SAMPLE_RATE
+    for other in graph.clips:
+        if other.kind != "speech" or other.clip_id == own_clip.clip_id:
+            continue
+        if other.start_sample <= own_clip.start_sample:
+            continue
+        if other.start_sample - own_clip.start_sample > max_time:
+            break
+        other_tokens = _tokens(other.text)
+        if len(other_tokens) < 2:
+            continue
+        ratio = SequenceMatcher(
+            None,
+            " ".join(own_tokens),
+            " ".join(other_tokens),
+            autojunk=False,
+        ).ratio()
+        if ratio >= 0.72:
+            return True
+    return False
+
+
+def _word_protected_from_auto_drop(
+    word: WordNode,
+    *,
+    word_nodes: Sequence[WordNode],
+    graph: WordGraph,
+    glossary_tokens: set[str],
+    rms: np.ndarray,
+    noise_floor_db: float,
+) -> bool:
+    token = _word_token(word)
+    if not token:
+        return False
+    if token not in glossary_tokens and len(token) < 3:
+        return False
+    clip = next(
+        (item for item in graph.clips if item.clip_id == word.clip_id),
+        None,
+    )
+    if clip is not None and float(clip.no_speech_prob) >= 0.75:
+        return False
+    if _word_rms_peak(word, rms) <= float(noise_floor_db) + 4.0:
+        return False
+    if _word_belongs_to_proven_take(word, word_nodes, graph):
+        return False
+    return True
+
+
+def _applied_discard_ranges_payload(
+    state: _PlannerState,
+    auto_applied_actions: Sequence[Mapping[str, object]],
+) -> list[dict[str, object]]:
+    entries: list[dict[str, object]] = []
+    seen: set[tuple[int, int, str]] = set()
+
+    def add_entry(
+        start_sample: int,
+        end_sample: int,
+        reason: str,
+    ) -> None:
+        if end_sample <= start_sample:
+            return
+        key = (int(start_sample), int(end_sample), reason)
+        if key in seen:
+            return
+        seen.add(key)
+        entries.append(
+            {
+                "start_sample": int(start_sample),
+                "end_sample": int(end_sample),
+                "start_sec": round(start_sample / SAMPLE_RATE, 6),
+                "end_sec": round(end_sample / SAMPLE_RATE, 6),
+                "source_start_sample": int(start_sample),
+                "source_end_sample": int(end_sample),
+                "reason": reason,
+            }
+        )
+
+    for discard_range in state.discard_ranges:
+        start, end = discard_range.to_samples(SAMPLE_RATE)
+        add_entry(start, end, discard_range.reason or "manual_range")
+    for action in auto_applied_actions:
+        if action.get("action") != "trim_dead_silence":
+            continue
+        start = action.get("source_start_sample")
+        end = action.get("source_end_sample")
+        if (
+            isinstance(start, int)
+            and not isinstance(start, bool)
+            and isinstance(end, int)
+            and not isinstance(end, bool)
+        ):
+            add_entry(
+                start,
+                end,
+                str(action.get("reason") or "auto_dead_silence_trim"),
+            )
+    return entries
+
+
 def _build_once(
     *,
     media: MediaInfo,
@@ -2127,6 +2389,7 @@ def _build_once(
     inspect_long_gaps: bool,
     dry_run: bool,
     auto_applied_actions: Sequence[dict[str, object]],
+    glossary_tokens: set[str] | None = None,
 ) -> tuple[CutPlan, WordGraph]:
     word_nodes = [word.model_copy(deep=True) for word in graph.words]
     for word in word_nodes:
@@ -2190,16 +2453,32 @@ def _build_once(
             unit.drop_reason = "discard"
 
     auto_hallucination_clips: set[int] = set()
+    effective_glossary = glossary_tokens or set()
+    noise_floor_db = float(
+        graph.noise_floor_db
+        if np.isfinite(graph.noise_floor_db)
+        else estimate_noise_floor_db(rms)
+    )
     if auto_drop_hallucinations:
         for word in word_nodes:
             if word.dropped or word.clip_id in state.keep_clip_ids:
                 continue
             clip = clip_by_id.get(word.clip_id)
             clip_flagged = clip is not None and "HALLUCINATION" in clip.flags
-            if "HALLUCINATION" in word.flags or clip_flagged:
-                word.dropped = True
-                word.drop_reason = "hallucination"
-                auto_hallucination_clips.add(word.clip_id)
+            if "HALLUCINATION" not in word.flags and not clip_flagged:
+                continue
+            if _word_protected_from_auto_drop(
+                word,
+                word_nodes=word_nodes,
+                graph=graph,
+                glossary_tokens=effective_glossary,
+                rms=rms,
+                noise_floor_db=noise_floor_db,
+            ):
+                continue
+            word.dropped = True
+            word.drop_reason = "hallucination"
+            auto_hallucination_clips.add(word.clip_id)
 
     auto_retake_clips = 0
     if auto_drop_retakes:
@@ -2351,6 +2630,12 @@ def _build_once(
         confirm_drop_clip_ids=sorted(state.confirm_drop_clip_ids),
         applied_trims=validated_trims,
         auto_applied_actions=list(auto_applied_actions),
+        applied_discard_ranges=_applied_discard_ranges_payload(
+            state,
+            auto_applied_actions,
+        ),
+        review_patch_path=str(state.review_patch_path or ""),
+        revision_origin=str(state.revision_origin or ""),
         long_silent_gaps=long_gaps,
         offset_status=(
             "hard"
@@ -2411,6 +2696,7 @@ def _apply_auto_actions(
     state: _PlannerState,
     inspect_long_gaps: bool,
     dry_run: bool,
+    glossary_tokens: set[str] | None = None,
 ) -> tuple[CutPlan, WordGraph]:
     applied_actions: list[dict[str, object]] = []
     plan, updated_graph = _build_once(
@@ -2428,6 +2714,7 @@ def _apply_auto_actions(
         inspect_long_gaps=inspect_long_gaps,
         dry_run=dry_run,
         auto_applied_actions=applied_actions,
+        glossary_tokens=glossary_tokens,
     )
     for pass_index in range(1, 4):
         if not plan.residual_repetitions:
@@ -2477,6 +2764,7 @@ def _apply_auto_actions(
                 inspect_long_gaps=inspect_long_gaps,
                 dry_run=dry_run,
                 auto_applied_actions=applied_actions,
+                glossary_tokens=glossary_tokens,
             )
         except PlannerError:
             state.extra_dropped_word_ids = previous_extra
@@ -2638,12 +2926,15 @@ def build_cut_plan(
     force_verify: bool = False,
     full_verify: bool = False,
     align_scope: str = "all_kept",
+    review_patch_path: str = "",
+    revision_origin: str = "",
 ) -> CutPlan:
     """Build and persist a Word-Atomic cut plan from the work directory."""
     if align_scope not in {"all_kept", "risky", "none", "trimmed"}:
         raise PlannerError(f"unknown align_scope: {align_scope!r}")
     work = Path(work_dir)
     media, graph, rms, _hf_rms = _load_work(work)
+    work_glossary_tokens = _load_work_glossary_tokens(work)
     spacing = resolve_spacing(
         aggressiveness,  # type: ignore[arg-type]
         word_gap_ms=word_gap_ms,
@@ -2675,6 +2966,10 @@ def build_cut_plan(
         remove_trim_clip_ids=remove_trim_clip_ids,
         discard_ranges=discard_ranges,
     )
+    if review_patch_path:
+        state.review_patch_path = str(review_patch_path)
+    if revision_origin:
+        state.revision_origin = str(revision_origin)
     if verify_audio and not dry_run:
         wav_path = work / "analysis_16k.wav"
         if not wav_path.is_file():
@@ -2695,6 +2990,7 @@ def build_cut_plan(
             state=state,
             inspect_long_gaps=inspect_long_gaps,
             dry_run=dry_run,
+            glossary_tokens=work_glossary_tokens,
         )
     else:
         plan, updated_graph = _build_once(
@@ -2712,6 +3008,7 @@ def build_cut_plan(
             inspect_long_gaps=inspect_long_gaps,
             dry_run=dry_run,
             auto_applied_actions=[],
+            glossary_tokens=work_glossary_tokens,
         )
     if verify_audio and not dry_run:
         wav_path = work / "analysis_16k.wav"
@@ -2732,7 +3029,7 @@ def build_cut_plan(
             current_summary: verify.VerifySummary,
         ) -> tuple[CutPlan, WordGraph, verify.VerifySummary]:
             for cycle in range(1, 4):
-                safe = _safe_dead_silence_ranges(
+                safe = _auto_safe_dead_silence_ranges(
                     current_summary.dead_silences,
                     active_words=current_graph.words,
                     rms=rms,
@@ -2757,6 +3054,7 @@ def build_cut_plan(
                         {
                             "pass": cycle,
                             "action": "trim_dead_silence",
+                            "reason": "auto_dead_silence_trim",
                             "source_start_sample": start_sample,
                             "source_end_sample": end_sample,
                             "source_start_sec": round(
@@ -2785,6 +3083,7 @@ def build_cut_plan(
                         inspect_long_gaps=inspect_long_gaps,
                         dry_run=dry_run,
                         auto_applied_actions=next_actions,
+                        glossary_tokens=work_glossary_tokens,
                     )
                 except PlannerError:
                     state.dead_silence_ranges = previous_ranges
@@ -2843,6 +3142,18 @@ def build_cut_plan(
                 updated_graph,
                 summary,
             )
+    if not state.revision_origin:
+        if any(
+            action.get("action") == "trim_dead_silence"
+            for action in plan.auto_applied_actions
+        ):
+            state.revision_origin = "auto_dead_silence_trim"
+        elif state.discard_ranges:
+            state.revision_origin = "manual_discard_ranges"
+    if state.revision_origin and plan.revision_origin != state.revision_origin:
+        plan = plan.model_copy(
+            update={"revision_origin": state.revision_origin}
+        )
     plan = _plan_with_gate_fields(plan)
     CutPlan.model_validate(plan.model_dump())
     if not dry_run:

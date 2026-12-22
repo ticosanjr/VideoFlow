@@ -2995,3 +2995,67 @@ def test_apply_repositions_placement_out_of_screen_recording(
     assert moved.end_sec <= 8.0 + 1e-6
     assert "broll_over_screen_recording" not in result.warnings
     assert "broll_repositioned_screen_recording" in result.warnings
+    repositioned = manifest.meta.get("repositioned_slots")
+    assert isinstance(repositioned, list) and len(repositioned) == 1
+    entry = repositioned[0]
+    assert entry["asset_id"] == "moved"
+    assert entry["reason"] == "screen_recording_overlap"
+    assert entry["original_start_sec"] == pytest.approx(0.5)
+    assert entry["original_end_sec"] == pytest.approx(1.5)
+    assert entry["new_start_sec"] == pytest.approx(moved.start_sec)
+    assert entry["new_end_sec"] == pytest.approx(moved.end_sec)
+    assert entry["new_start_sec"] >= 4.0 - 1e-6
+
+
+def test_apply_all_screen_map_records_no_non_screen_window_reason(
+    tmp_path: Path,
+) -> None:
+    from vf_core.scene_map import SceneMap, SceneSegment
+
+    video = _make_video(tmp_path / "base.mp4", seconds=8.0, color="blue")
+    job_path = _anchor_job(tmp_path, video)
+    scene_map = SceneMap(
+        source_video=str(video.resolve()),
+        segments=[
+            SceneSegment(
+                start_sec=0.0,
+                end_sec=8.0,
+                is_screen_recording=True,
+            )
+        ],
+    )
+    scene_path = job_path.parent / "scene_map.json"
+    write_json_atomic(scene_path, scene_map)
+    job = read_json_model(job_path, JobState).model_copy(
+        update={"scene_map_path": str(scene_path.resolve())}
+    )
+    write_json_atomic(job_path, job)
+    image = _make_small_png(tmp_path / "all_screen.png", (20, 200, 200))
+    result = apply_broll_project(
+        output_dir=tmp_path / "all_screen_out",
+        job_state_path=job_path,
+        placements=[
+            BrollPlacement(
+                asset_id="kept",
+                local_path=str(image),
+                kind="image",
+                start_sec=0.5,
+                end_sec=1.5,
+            )
+        ],
+        avoid_screen_recording=True,
+    )
+    manifest = read_json_model(Path(result.manifest_path), StageManifest)
+    kept = manifest.assets[0]
+    assert kept.start_sec == pytest.approx(0.5)
+    assert kept.end_sec == pytest.approx(1.5)
+    assert "broll_over_screen_recording" in result.warnings
+    repositioned = manifest.meta.get("repositioned_slots")
+    assert isinstance(repositioned, list) and len(repositioned) == 1
+    entry = repositioned[0]
+    assert entry["asset_id"] == "kept"
+    assert entry["original_start_sec"] == pytest.approx(0.5)
+    assert entry["original_end_sec"] == pytest.approx(1.5)
+    assert entry["new_start_sec"] == pytest.approx(0.5)
+    assert entry["new_end_sec"] == pytest.approx(1.5)
+    assert entry["reason"] == "no_non_screen_window_available"

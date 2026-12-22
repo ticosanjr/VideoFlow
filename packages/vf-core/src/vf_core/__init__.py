@@ -27,6 +27,14 @@ from .contracts import (
     load_audio_envelope,
     safe_area_for,
 )
+from .ctc_utils import (
+    ctc_char_id,
+    fold_text_for_ctc,
+    normalize_word_for_ctc,
+    number_to_pt,
+    release_cuda_cache,
+    viterbi_align_tokens,
+)
 from .edit_plan import (
     BrollIntent,
     CameraFxIntent,
@@ -194,6 +202,12 @@ from .workspace import (
 
 __all__ = [
     "__version__",
+    "ctc_char_id",
+    "fold_text_for_ctc",
+    "normalize_word_for_ctc",
+    "number_to_pt",
+    "release_cuda_cache",
+    "viterbi_align_tokens",
     "list_approved_media",
     "resolve_approved_dir",
     "default_approved_root",

@@ -267,6 +267,21 @@ def _add_common_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--strict-validation", action="store_true", default=True)
     parser.add_argument("--qa-timeout", type=float, default=0.0)
     parser.add_argument("--worker-timeout", type=float, default=1800.0)
+    parser.add_argument(
+        "--resume",
+        action="store_true",
+        default=False,
+        help=(
+            "reaproveita estágios concluídos somente se fingerprint do vídeo, "
+            "edit_plan.json, manifesto e assets continuarem válidos"
+        ),
+    )
+    parser.add_argument(
+        "--quiet",
+        action="store_true",
+        default=False,
+        help="suprime o progresso ao vivo em stderr (stdout continua JSON puro)",
+    )
 
 
 def _collect_role_inputs(args: argparse.Namespace) -> list[Any]:
@@ -712,6 +727,8 @@ def main(argv: list[str] | None = None) -> int:
                 spec,
                 output_dir=args.output_dir,
                 workspace_root=args.workspace_root,
+                resume=bool(getattr(args, "resume", False)),
+                quiet=bool(getattr(args, "quiet", False)),
             )
             report = _apply_render_mode(report, str(args.render_mode))
             refresh_run_summary(report)
@@ -734,6 +751,8 @@ def main(argv: list[str] | None = None) -> int:
                 spec,
                 output_dir=args.output_dir,
                 workspace_root=args.workspace_root,
+                resume=bool(getattr(args, "resume", False)),
+                quiet=bool(getattr(args, "quiet", False)),
             )
             refresh_run_summary(report)
             _print(_report_payload(report))
@@ -753,6 +772,8 @@ def main(argv: list[str] | None = None) -> int:
                 spec,
                 output_dir=args.output_dir,
                 workspace_root=args.workspace_root,
+                resume=bool(getattr(args, "resume", False)),
+                quiet=bool(getattr(args, "quiet", False)),
             )
             report = _apply_render_mode(report, str(args.render_mode))
             refresh_run_summary(report)

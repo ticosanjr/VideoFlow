@@ -694,6 +694,70 @@ def test_dialogue_auto_uses_normalized_wav_when_peak_limited(
     assert report["video_clips"] == 1
 
 
+def test_normalized_and_voice_polish_skip_redundant_dialogue_measure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import vf_audio.pipeline as pipeline_module
+
+    video = _make_video(tmp_path / "base.mp4", speech=True)
+    job_path, _ass = _job(tmp_path, video, with_layers=False)
+    measure_calls: list[object] = []
+    build_calls: list[dict[str, object]] = []
+    original_build = pipeline_module.build_normalized_dialogue_wav
+
+    def fail_measure(*args: object, **kwargs: object) -> object:
+        measure_calls.append((args, kwargs))
+        raise AssertionError("measure_dialogue_gain_db should be skipped")
+
+    def spy_build(*args: object, **kwargs: object) -> dict[str, object]:
+        build_calls.append(dict(kwargs))
+        return original_build(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(
+        pipeline_module,
+        "measure_dialogue_gain_db",
+        fail_measure,
+    )
+    monkeypatch.setattr(
+        pipeline_module,
+        "build_normalized_dialogue_wav",
+        spy_build,
+    )
+    explicit = apply_audio_project(
+        output_dir=tmp_path / "normalized out",
+        job_state_path=job_path,
+        normalize_dialogue=True,
+        dialogue_mode="normalized_wav",
+        generate_review_html=False,
+    )
+    assert explicit.dialogue_mode_used == "normalized_wav"
+    assert explicit.dialogue_gain_db == 0.0
+    assert explicit.measured_lufs is not None
+    assert explicit.true_peak_dbtp is not None
+    assert explicit.dialogue_wav_path.endswith("dialogue_a1_norm.wav")
+    assert len(build_calls) == 1
+    assert measure_calls == []
+
+    build_calls.clear()
+    polished = apply_audio_project(
+        output_dir=tmp_path / "voice polish out",
+        job_state_path=job_path,
+        normalize_dialogue=True,
+        dialogue_mode="auto",
+        voice_polish="broadcast",
+        generate_review_html=False,
+    )
+    assert polished.dialogue_mode_used == "normalized_wav"
+    assert polished.voice_polish == "broadcast"
+    assert polished.measured_lufs is not None
+    assert polished.true_peak_dbtp is not None
+    assert polished.dialogue_wav_path.endswith("dialogue_a1_norm.wav")
+    assert len(build_calls) == 1
+    assert build_calls[0].get("voice_polish") == "broadcast"
+    assert measure_calls == []
+
+
 def test_dialogue_track_gain_peak_limited_misses_target(
     tmp_path: Path,
 ) -> None:
@@ -1393,6 +1457,138 @@ def test_apply_sfx_repeated_same_file_warns(tmp_path: Path) -> None:
         normalize_dialogue=False,
     )
     assert "audio_sfx_repeated_same_file:click.wav:3x" in result.warnings
+
+
+def test_apply_sfx_rotates_catalog_same_category_zeroing_warning(
+    tmp_path: Path,
+) -> None:
+    video = _make_video(tmp_path / "base.mp4", speech=True)
+    whoosh_a = _make_tone_wav(tmp_path / "whoosh_a.wav", seconds=0.8, freq=880)
+    whoosh_b = _make_tone_wav(tmp_path / "whoosh_b.wav", seconds=0.8, freq=1040)
+    job_path, _ass = _job(tmp_path, video, with_layers=False)
+    output = tmp_path / "sfx rotation out"
+    output.mkdir(parents=True)
+    (output / "audio_catalog.json").write_text(
+        json.dumps(
+            {
+                "whoosh-a": {
+                    "candidate_id": "whoosh-a",
+                    "kind": "sfx",
+                    "provider": "local",
+                    "title": "Whoosh A",
+                    "license": "local_curated",
+                    "local_path": str(whoosh_a.resolve()),
+                    "duration_sec": 0.8,
+                    "tags": ["sfx:whoosh"],
+                },
+                "whoosh-b": {
+                    "candidate_id": "whoosh-b",
+                    "kind": "sfx",
+                    "provider": "local",
+                    "title": "Whoosh B",
+                    "license": "local_curated",
+                    "local_path": str(whoosh_b.resolve()),
+                    "duration_sec": 0.8,
+                    "tags": ["sfx:whoosh"],
+                },
+                "whoosh-c": {
+                    "candidate_id": "whoosh-c",
+                    "kind": "sfx",
+                    "provider": "local",
+                    "title": "Whoosh C",
+                    "license": "local_curated",
+                    "local_path": str(whoosh_a.resolve()),
+                    "duration_sec": 0.8,
+                    "tags": ["sfx:whoosh"],
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    placements = [
+        {
+            "asset_id": f"whoosh_{index}",
+            "candidate_id": "whoosh-a",
+            "at_sec": at_sec,
+            "max_duration_sec": 0.5,
+            "category": "whoosh",
+        }
+        for index, at_sec in enumerate((0.5, 2.0, 3.5, 5.0))
+    ]
+    result = apply_audio_project(
+        output_dir=output,
+        job_state_path=job_path,
+        sfx=placements,
+        normalize_dialogue=False,
+        generate_review_html=False,
+    )
+    assert not any(
+        "audio_sfx_repeated_same_file" in warning
+        for warning in result.warnings
+    )
+    manifest = json.loads(Path(result.manifest_path).read_text(encoding="utf-8"))
+    replay_sfx = manifest["meta"]["replay_spec"]["sfx"]
+    selected_paths = [
+        str(Path(item["local_path"]).resolve()) for item in replay_sfx
+    ]
+    assert set(selected_paths) == {
+        str(whoosh_a.resolve()),
+        str(whoosh_b.resolve()),
+    }
+    assert selected_paths.count(str(whoosh_a.resolve())) <= 2
+    assert selected_paths.count(str(whoosh_b.resolve())) <= 2
+    sfx_assets = [
+        asset for asset in manifest["assets"] if asset["kind"] == "sfx"
+    ]
+    assert len(sfx_assets) == 4
+
+
+def test_apply_sfx_single_catalog_file_keeps_repeated_warning(
+    tmp_path: Path,
+) -> None:
+    video = _make_video(tmp_path / "base.mp4", speech=True)
+    whoosh = _make_tone_wav(tmp_path / "only.wav", seconds=0.8, freq=880)
+    job_path, _ass = _job(tmp_path, video, with_layers=False)
+    output = tmp_path / "sfx single out"
+    output.mkdir(parents=True)
+    (output / "audio_catalog.json").write_text(
+        json.dumps(
+            {
+                "only": {
+                    "candidate_id": "only",
+                    "kind": "sfx",
+                    "provider": "local",
+                    "title": "Only Whoosh",
+                    "license": "local_curated",
+                    "local_path": str(whoosh.resolve()),
+                    "duration_sec": 0.8,
+                    "tags": ["sfx:whoosh"],
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    result = apply_audio_project(
+        output_dir=output,
+        job_state_path=job_path,
+        sfx=[
+            {
+                "asset_id": f"whoosh_{index}",
+                "candidate_id": "only",
+                "at_sec": at_sec,
+                "max_duration_sec": 0.5,
+                "category": "whoosh",
+            }
+            for index, at_sec in enumerate((0.5, 2.0, 3.5))
+        ],
+        normalize_dialogue=False,
+        generate_review_html=False,
+    )
+    assert any(
+        warning.startswith("audio_sfx_repeated_same_file:")
+        and warning.endswith(":3x")
+        for warning in result.warnings
+    )
 
 
 def test_replay_sfx_remap_rotates_files_per_category() -> None:

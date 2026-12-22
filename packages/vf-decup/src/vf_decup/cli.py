@@ -6,7 +6,7 @@ import argparse
 import json
 import sys
 import time
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -72,6 +72,63 @@ def _parse_json_items(value: str, label: str) -> list[Any]:
     if isinstance(parsed, list):
         return parsed
     return [parsed]
+
+
+def _review_patch_path_from_values(values: Sequence[str]) -> str:
+    for raw in values:
+        text = str(raw).strip()
+        if not text:
+            continue
+        if text.startswith("@"):
+            candidate = Path(text[1:]).expanduser()
+            return str(candidate.resolve())
+    return ""
+
+
+def _normalize_discard_range_payloads(items: Sequence[Any]) -> list[Any]:
+    normalized: list[Any] = []
+    for item in items:
+        if isinstance(item, Mapping):
+            nested = item.get("discard_ranges")
+            if isinstance(nested, list):
+                normalized.extend(nested)
+                continue
+        normalized.append(item)
+    return normalized
+
+
+def _merge_saved_plan_metadata(
+    work_dir: str | Path,
+    payload: Mapping[str, object],
+    updates: Mapping[str, object],
+) -> dict[str, object]:
+    merged = dict(payload)
+    merged.update(updates)
+    plan_path = Path(work_dir) / "cut_plan.json"
+    if not plan_path.is_file():
+        return merged
+    try:
+        saved = json.loads(plan_path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return merged
+    if not isinstance(saved, dict):
+        return merged
+    changed = False
+    for key, value in updates.items():
+        if saved.get(key) != value:
+            saved[key] = value
+            changed = True
+    saved.setdefault("applied_discard_ranges", [])
+    if changed or "applied_discard_ranges" not in saved:
+        write_json_atomic(plan_path, saved)
+    for key in (
+        "applied_discard_ranges",
+        "review_patch_path",
+        "revision_origin",
+    ):
+        if key in saved:
+            merged[key] = saved[key]
+    return merged
 
 
 _PROFILE_CHOICES = ("relaxed", "balanced", "tight")
@@ -289,10 +346,22 @@ def _plan_report_details(
     return blocking_reasons, plan_path, verify_report_path
 
 
+def _saved_plan_fields(work: Path) -> Mapping[str, object]:
+    plan_path = Path(work) / "cut_plan.json"
+    if not plan_path.is_file():
+        return {}
+    try:
+        payload = json.loads(plan_path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return {}
+    return payload if isinstance(payload, Mapping) else {}
+
+
 def _review_summary(
     plan_payload: Mapping[str, object],
     work: Path,
 ) -> dict[str, object]:
+    saved_plan = _saved_plan_fields(work)
     (
         blocking_reasons,
         plan_path,
@@ -316,8 +385,24 @@ def _review_summary(
         artifacts["review_checklist_path"] = raw_checklist
     else:
         artifacts["review_checklist_path"] = str(checklist.resolve())
+    applied_ranges = plan_payload.get("applied_discard_ranges")
+    if not isinstance(applied_ranges, list):
+        applied_ranges = saved_plan.get("applied_discard_ranges")
     return {
         "blocking_reasons": blocking_reasons,
+        "review_patch_path": str(
+            plan_payload.get("review_patch_path")
+            or saved_plan.get("review_patch_path")
+            or ""
+        ),
+        "applied_discard_ranges": (
+            applied_ranges if isinstance(applied_ranges, list) else []
+        ),
+        "revision_origin": str(
+            plan_payload.get("revision_origin")
+            or saved_plan.get("revision_origin")
+            or ""
+        ),
         "artifacts": artifacts,
     }
 
@@ -793,6 +878,12 @@ def _build_parser() -> argparse.ArgumentParser:
         help="DiscardRange JSON object/list or @caminho.json.",
     )
     plan.add_argument(
+        "--review-patch",
+        action="append",
+        default=[],
+        help="Arquivo JSON (@caminho.json) de discard_ranges de revisão.",
+    )
+    plan.add_argument(
         "--require-full-read",
         action=argparse.BooleanOptionalAction,
         default=False,
@@ -847,6 +938,12 @@ def _build_parser() -> argparse.ArgumentParser:
         action="append",
         default=[],
         help="DiscardRange JSON object/list or @caminho.json.",
+    )
+    apply.add_argument(
+        "--review-patch",
+        action="append",
+        default=[],
+        help="Arquivo JSON (@caminho.json) de discard_ranges de revisão.",
     )
     apply.add_argument(
         "--mode",
@@ -1036,6 +1133,23 @@ def main(argv: list[str] | None = None) -> int:
                 args.aggressiveness,
                 args.mode,
             )
+            apply_patch_values = [
+                *args.discard_ranges,
+                *args.review_patch,
+            ]
+            apply_review_patch_path = _review_patch_path_from_values(
+                apply_patch_values
+            )
+            apply_discard_ranges = _normalize_discard_range_payloads(
+                [
+                    item
+                    for value in apply_patch_values
+                    for item in _parse_json_items(
+                        value,
+                        "--discard-ranges",
+                    )
+                ]
+            )
             payload = _apply_impl(
                 args.work_dir,
                 aggressiveness=apply_aggressiveness,
@@ -1062,16 +1176,7 @@ def main(argv: list[str] | None = None) -> int:
                     else None
                 ),
                 discard_ranges=(
-                    [
-                        item
-                        for value in args.discard_ranges
-                        for item in _parse_json_items(
-                            value,
-                            "--discard-ranges",
-                        )
-                    ]
-                    if args.discard_ranges
-                    else None
+                    apply_discard_ranges if apply_patch_values else None
                 ),
                 mode=args.mode,
                 auto_clean=args.auto_clean,
@@ -1079,6 +1184,19 @@ def main(argv: list[str] | None = None) -> int:
                 full_verify=args.full_verify,
                 dry_run=args.dry_run,
             )
+            if (
+                payload.get("ok") is True
+                and not args.dry_run
+                and apply_review_patch_path
+            ):
+                payload = _merge_saved_plan_metadata(
+                    args.work_dir,
+                    payload,
+                    {
+                        "review_patch_path": apply_review_patch_path,
+                        "revision_origin": "review_patch",
+                    },
+                )
         elif args.command == "run":
             run_aggressiveness = _resolve_aggressiveness(
                 args.work_dir or None,
@@ -1112,6 +1230,26 @@ def main(argv: list[str] | None = None) -> int:
                 args.aggressiveness,
                 args.update_mode,
             )
+            review_patch_values = [
+                *args.discard_range,
+                *args.discard_ranges,
+                *args.review_patch,
+            ]
+            review_patch_path = _review_patch_path_from_values(
+                review_patch_values
+            )
+            revision_origin = (
+                "review_patch"
+                if (args.review_patch or review_patch_path)
+                else ""
+            )
+            discard_range_items = _normalize_discard_range_payloads(
+                [
+                    item
+                    for value in review_patch_values
+                    for item in _parse_json_items(value, "--discard-ranges")
+                ]
+            )
             payload = _plan_impl(
                 args.work_dir,
                 plan_aggressiveness,
@@ -1125,14 +1263,7 @@ def main(argv: list[str] | None = None) -> int:
                 not args.no_auto_drop_hallucinations,
                 args.auto_drop_retakes,
                 args.dry_run,
-                discard_ranges=[
-                    item
-                    for value in [
-                        *args.discard_range,
-                        *args.discard_ranges,
-                    ]
-                    for item in _parse_json_items(value, "--discard-ranges")
-                ],
+                discard_ranges=discard_range_items,
                 discard_clip_ids=args.discard_clip_id,
                 discard_word_ids=args.discard_word_id,
                 add_discard_word_ids=args.add_discard_word_id,
@@ -1188,11 +1319,22 @@ def main(argv: list[str] | None = None) -> int:
                     except (OSError, ValueError):
                         saved_plan = None
                     if isinstance(saved_plan, dict):
+                        if review_patch_path:
+                            saved_plan["review_patch_path"] = review_patch_path
+                        if revision_origin:
+                            saved_plan["revision_origin"] = revision_origin
+                        saved_plan.setdefault("review_patch_path", "")
+                        saved_plan.setdefault("revision_origin", "")
+                        saved_plan.setdefault("applied_discard_ranges", [])
+                        write_json_atomic(saved_plan_path, saved_plan)
                         for key in (
                             "profile_used",
                             "verify_passed",
                             "export_blocked",
                             "blocking_reasons",
+                            "applied_discard_ranges",
+                            "review_patch_path",
+                            "revision_origin",
                         ):
                             if key in saved_plan:
                                 payload[key] = saved_plan[key]

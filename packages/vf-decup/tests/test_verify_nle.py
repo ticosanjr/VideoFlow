@@ -1387,14 +1387,14 @@ def test_planner_auto_trims_safe_dead_silence_after_verify(
     calls: list[bool] = []
     dead_item = {
         "edited_start_sec": 1.08,
-        "edited_end_sec": 1.32,
-        "duration_sec": 0.24,
+        "edited_end_sec": 1.40,
+        "duration_sec": 0.32,
         "segment_id": "s1",
         "source_start_sec": 1.08,
-        "source_end_sec": 1.32,
+        "source_end_sec": 1.40,
         "source_start_sample": int(1.08 * models.SAMPLE_RATE),
-        "source_end_sample": int(1.32 * models.SAMPLE_RATE),
-        "discard_range_suggestion": [1.08, 1.32],
+        "source_end_sample": int(1.40 * models.SAMPLE_RATE),
+        "discard_range_suggestion": [1.08, 1.40],
     }
 
     def fake_verify(
@@ -1441,6 +1441,170 @@ def test_planner_auto_trims_safe_dead_silence_after_verify(
     assert saved["verify_passed"] is True
     assert saved["export_blocked"] is False
     assert saved["blocking_reasons"] == []
+    assert any(
+        entry.get("reason") == "auto_dead_silence_trim"
+        for entry in saved["applied_discard_ranges"]
+    )
+
+
+def test_auto_dead_silence_trims_edges_away_from_active_words(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import wave
+
+    media = _media(tmp_path, total_frames=300)
+    word_start = int(1.9 * models.SAMPLE_RATE)
+    word_end = int(2.0 * models.SAMPLE_RATE)
+    word = models.WordNode(
+        word_id=0,
+        clip_id=0,
+        index_in_clip=0,
+        text="fala",
+        norm_text="fala",
+        phonetic_start_sample=word_start,
+        phonetic_end_sample=word_end,
+        acoustic_start_sample=word_start,
+        acoustic_end_sample=word_end,
+    )
+    graph = models.WordGraph(
+        duration_samples=media.duration_samples,
+        words=[word],
+        clips=[
+            models.AtomicClip(
+                clip_id=0,
+                kind="speech",
+                start_sample=word_start,
+                end_sample=word_end,
+                text="fala",
+                words=[
+                    models.Word(
+                        index=0,
+                        text="fala",
+                        start_sample=word_start,
+                        end_sample=word_end,
+                    )
+                ],
+            )
+        ],
+    )
+    work = tmp_path / "work_trim_edges"
+    work.mkdir()
+    (work / "media.json").write_text(media.model_dump_json(), encoding="utf-8")
+    (work / "word_graph.json").write_text(
+        graph.model_dump_json(),
+        encoding="utf-8",
+    )
+    np.save(work / "rms_10ms.npy", np.full(1000, -60.0, dtype=np.float64))
+    np.save(work / "hf_rms_10ms.npy", np.full(1000, -80.0, dtype=np.float64))
+    wav_path = work / "analysis_16k.wav"
+    with wave.open(str(wav_path), "wb") as handle:
+        handle.setnchannels(1)
+        handle.setsampwidth(2)
+        handle.setframerate(16000)
+        handle.writeframes(np.zeros(16000 * 10, dtype="<i2").tobytes())
+    dead_item = {
+        "edited_start_sec": 1.7,
+        "edited_end_sec": 2.4,
+        "duration_sec": 0.7,
+        "segment_id": "s1",
+        "source_start_sec": 1.7,
+        "source_end_sec": 2.4,
+        "source_start_sample": int(1.7 * models.SAMPLE_RATE),
+        "source_end_sample": int(2.4 * models.SAMPLE_RATE),
+        "discard_range_suggestion": [1.7, 2.4],
+    }
+    calls = 0
+
+    def fake_verify(
+        plan: models.CutPlan,
+        _graph: models.WordGraph,
+        _audio: np.ndarray,
+        work_dir: Path,
+        **kwargs: object,
+    ) -> models.VerifySummary:
+        nonlocal calls
+        del kwargs
+        calls += 1
+        signature = verify.compute_plan_signature(plan)
+        dead = [dead_item] if calls == 1 else []
+        return models.VerifySummary(
+            dead_silences_count=len(dead),
+            dead_silences=dead,
+            plan_signature=signature,
+            verify_report_path=str(work_dir / "verify_report.json"),
+            verify_script_path=str(work_dir / "verify_script.md"),
+        )
+
+    monkeypatch.setattr(verify, "run_read_only_verify", fake_verify)
+    plan = planner.build_cut_plan(
+        work,
+        verify_audio=True,
+        auto_apply_safe_actions=True,
+        inspect_long_gaps=False,
+        auto_drop_hallucinations=False,
+    )
+    assert calls == 2
+    assert plan.dropped_word_ids == []
+    assert plan.verify_summary is not None
+    assert plan.verify_summary.dead_silences_count == 0
+    applied = [
+        item
+        for item in plan.applied_discard_ranges
+        if item.get("reason") == "auto_dead_silence_trim"
+    ]
+    assert len(applied) == 1
+    assert float(applied[0]["start_sec"]) >= 2.06 - 1e-6
+    assert float(applied[0]["end_sec"]) == pytest.approx(2.4, abs=1e-3)
+    assert (
+        int(applied[0]["start_sample"]) > word.acoustic_end_sample
+    )
+
+
+def test_cli_plan_discard_ranges_file_persists_review_patch_path(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _media_info, _graph, work = _verify_planner_work(tmp_path)
+    patch_path = tmp_path / "review_discard_template.json"
+    patch_path.write_text(
+        json.dumps(
+            [
+                {
+                    "start_sec": 1.08,
+                    "end_sec": 1.32,
+                    "reason": "dead_silence",
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+    assert (
+        cli.main(
+            [
+                "plan",
+                str(work),
+                "--discard-ranges",
+                f"@{patch_path}",
+                "--no-inspect-long-gaps",
+            ]
+        )
+        == 0
+    )
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is True
+    saved = json.loads(
+        (work / "cut_plan.json").read_text(encoding="utf-8")
+    )
+    expected_path = str(patch_path.resolve())
+    assert saved["review_patch_path"] == expected_path
+    assert saved["revision_origin"] == "review_patch"
+    assert payload["review_patch_path"] == expected_path
+    assert any(
+        item.get("start_sec") == pytest.approx(1.08, abs=1e-6)
+        and item.get("end_sec") == pytest.approx(1.32, abs=1e-6)
+        for item in saved["applied_discard_ranges"]
+    )
 
 
 def test_planner_preserves_unsafe_dead_silence_suggestion(

@@ -9,7 +9,6 @@ import inspect
 import json
 import os
 import time
-import unicodedata
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -17,6 +16,11 @@ from typing import Any
 from uuid import uuid4
 
 import numpy as np
+from vf_core.ctc_utils import (
+    fold_text_for_ctc,
+    release_cuda_cache,
+    viterbi_align_tokens,
+)
 
 from .models import ANALYSIS_SAMPLE_RATE, SAMPLE_RATE, WordNode
 from .phonetics import normalize_word_for_mms
@@ -84,17 +88,7 @@ def aligner_status() -> dict[str, object]:
 
 
 def _empty_cuda_cache() -> None:
-    try:
-        import torch
-    except ImportError:
-        return
-    cuda = getattr(torch, "cuda", None)
-    empty_cache = getattr(cuda, "empty_cache", None)
-    if callable(empty_cache):
-        try:
-            empty_cache()
-        except RuntimeError:
-            return
+    release_cuda_cache()
 
 
 def unload_aligner_models() -> None:
@@ -108,9 +102,7 @@ def _is_cuda_oom(error: str | None) -> bool:
     if not error:
         return False
     text = error.lower()
-    return "out of memory" in text or (
-        "cuda" in text and ("memory" in text or "oom" in text)
-    )
+    return "out of memory" in text or "oom" in text or "cuda" in text
 
 
 def normalize_token_for_mms(text: str, language: str = "pt") -> str:
@@ -119,12 +111,7 @@ def normalize_token_for_mms(text: str, language: str = "pt") -> str:
 
 
 def _fold_ascii(text: str) -> str:
-    folded = unicodedata.normalize("NFKD", str(text).casefold())
-    return "".join(
-        character
-        for character in folded
-        if not unicodedata.combining(character)
-    )
+    return fold_text_for_ctc(str(text))
 
 
 def _resolve_device(device: str) -> str:
@@ -535,61 +522,9 @@ def _viterbi_forced_align_spans(
     tokens: Sequence[int],
     blank_id: int,
 ) -> list[tuple[int, int]] | None:
-    frames = log_probs.shape[0]
-    states = [blank_id]
-    for token in tokens:
-        states.extend([token, blank_id])
-    state_count = len(states)
-    score = np.full((frames, state_count), -np.inf, dtype=np.float64)
-    back = np.full((frames, state_count), -1, dtype=np.int16)
-    score[0, 0] = log_probs[0, blank_id]
-    score[0, 1] = log_probs[0, tokens[0]]
-    states_array = np.asarray(states, dtype=np.int64)
-    skip_mask = np.zeros(state_count, dtype=bool)
-    skip_mask[2:] = states_array[2:] != states_array[:-2]
-    state_indices = np.arange(state_count, dtype=np.int64)
-
-    for frame in range(1, frames):
-        previous_scores = score[frame - 1]
-        step1 = np.full(state_count, -np.inf, dtype=np.float64)
-        step1[1:] = previous_scores[:-1]
-        step2 = np.full(state_count, -np.inf, dtype=np.float64)
-        step2[2:] = np.where(skip_mask[2:], previous_scores[:-2], -np.inf)
-        candidates = np.stack((previous_scores, step1, step2), axis=0)
-        best_index = np.argmax(candidates, axis=0)
-        best = np.take_along_axis(candidates, best_index[None, :], axis=0)[0]
-        valid = np.isfinite(best)
-        score[frame] = np.where(
-            valid,
-            best + log_probs[frame, states_array],
-            -np.inf,
-        )
-        back[frame] = np.where(valid, state_indices - best_index, -1).astype(
-            np.int16
-        )
-
-    end_candidates = [state_count - 1]
-    if state_count > 1:
-        end_candidates.append(state_count - 2)
-    end_state = max(end_candidates, key=lambda state: score[frames - 1, state])
-    if not np.isfinite(score[frames - 1, end_state]):
+    spans = viterbi_align_tokens(log_probs, tokens, blank_id)
+    if len(spans) != len(tokens):
         return None
-
-    path = np.empty(frames, dtype=np.int64)
-    path[-1] = end_state
-    for frame in range(frames - 1, 0, -1):
-        previous_state = int(back[frame, path[frame]])
-        if previous_state < 0:
-            return None
-        path[frame - 1] = previous_state
-
-    spans: list[tuple[int, int]] = []
-    for token_index in range(len(tokens)):
-        token_state = 2 * token_index + 1
-        token_frames = np.flatnonzero(path == token_state)
-        if token_frames.size == 0:
-            return None
-        spans.append((int(token_frames[0]), int(token_frames[-1]) + 1))
     return spans
 
 
@@ -1005,10 +940,13 @@ def align_words_global(
             and active_device.lower().startswith("cuda")
             and _is_cuda_oom(error)
         ):
+            release_cuda_cache()
             active_device = "cpu"
             move_to_cpu = getattr(bundle.model, "to", None)
             if callable(move_to_cpu):
-                bundle.model = move_to_cpu("cpu")
+                moved_model = move_to_cpu("cpu")
+                if moved_model is not None:
+                    bundle.model = moved_model
             window_aligned, error = _align_window(
                 word_list,
                 indices,
@@ -1026,6 +964,7 @@ def align_words_global(
         if error is not None:
             last_error = error
         aligned_by_index.update(window_aligned)
+    release_cuda_cache()
 
     raw_nodes: list[WordNode] = []
     for index, word in enumerate(word_list):

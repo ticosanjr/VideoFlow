@@ -334,6 +334,86 @@ def test_viterbi_vectorized_spans() -> None:
     assert spans == [(3, 6), (7, 11)]
 
 
+def test_ctc_word_aligner_cuda_oom_falls_back_to_cpu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from contextlib import nullcontext
+
+    from vf_captions import aligner as aligner_module
+
+    class FakeTensor:
+        def __init__(self, values: np.ndarray) -> None:
+            self.values = values
+
+        def cpu(self) -> FakeTensor:
+            return self
+
+        def numpy(self) -> np.ndarray:
+            return self.values
+
+    class FakeTorch:
+        @staticmethod
+        def no_grad() -> object:
+            return nullcontext()
+
+        @staticmethod
+        def log_softmax(logits: FakeTensor, dim: int = -1) -> FakeTensor:
+            del dim
+            return logits
+
+        @staticmethod
+        def device(name: str) -> str:
+            return name
+
+    class FakeModel:
+        def __init__(self) -> None:
+            self.device = "cuda"
+            self.moves: list[str] = []
+
+        def to(self, device: str) -> FakeModel:
+            self.moves.append(device)
+            self.device = device
+            return self
+
+        def __call__(self, **kwargs: object) -> object:
+            del kwargs
+            if self.device.startswith("cuda"):
+                raise RuntimeError("CUDA out of memory")
+            logits = FakeTensor(np.zeros((3, 4), dtype=np.float32))
+
+            class FakeOutput:
+                pass
+
+            output = FakeOutput()
+            output.logits = [logits]  # type: ignore[attr-defined]
+            return output
+
+    release_calls: list[int] = []
+    monkeypatch.setattr(
+        aligner_module,
+        "release_cuda_cache",
+        lambda: release_calls.append(1),
+    )
+    aligner = aligner_module._CtcWordAligner.__new__(
+        aligner_module._CtcWordAligner
+    )
+    model = FakeModel()
+    aligner.torch = FakeTorch()
+    aligner.device = "cuda"
+    aligner.device_used = "cuda"
+    aligner.model = model
+    aligner.processor = lambda audio, **kwargs: {"input_values": audio}
+
+    log_probs = aligner._infer_log_probs(np.zeros(160, dtype=np.float32), 16000)
+
+    assert isinstance(log_probs, np.ndarray)
+    assert log_probs.shape == (3, 4)
+    assert model.moves == ["cpu"]
+    assert aligner.device_used == "cpu"
+    assert aligner.device == "cpu"
+    assert len(release_calls) == 1
+
+
 def test_aggregate_spans_interpolates_punctuation_word() -> None:
     spans = _aggregate_word_spans(
         [(0, 2), (4, 6)],

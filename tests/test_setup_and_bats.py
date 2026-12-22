@@ -733,6 +733,7 @@ def test_bats_have_cli_contract_and_crlf() -> None:
     preparer_path = ROOT / "preparar_pasta_videoflow.bat"
     for path in (launcher_path, installer_path, preparer_path):
         raw = path.read_bytes()
+        assert not raw.startswith(b"\xef\xbb\xbf")
         assert b"\r\n" in raw
         assert b"\n" not in raw.replace(b"\r\n", b"")
         bat_text = path.read_text(encoding="utf-8").lower()
@@ -821,22 +822,154 @@ def test_bats_have_cli_contract_and_crlf() -> None:
     assert "pause" not in usage_block
     assert "1>&2" in usage_block
 
+    # Launcher CLI: --no-pause in any position, no pause for CLI subcommands,
+    # exact ERRORLEVEL propagation and pause only in interactive menu/helper.
+    assert "--no-pause" in lowered
+    assert "vf_no_pause" in lowered
+    assert ":parse_leading_flags" in lowered
+    assert ":maybe_wait" in lowered
+    assert lowered.count('if /i "%~1"=="--no-pause"') >= 12
+    showcase_collect_start = lowered.index("\n:showcase_collect")
+    showcase_collect_end = lowered.index("\n:showcase_run", showcase_collect_start)
+    showcase_collect_block = lowered[showcase_collect_start:showcase_collect_end]
+    assert 'if /i "%~1"=="--no-pause"' in showcase_collect_block
+    finish_start = lowered.index("\n:finish")
+    pause_helper_start = lowered.index("\n:maybe_wait", finish_start)
+    finish_block = lowered[finish_start:pause_helper_start]
+    assert "if defined interactive" in finish_block
+    assert "call :maybe_wait" in finish_block
+    assert "goto :menu" in finish_block
+    assert "endlocal & exit /b %rc%" in finish_block
+    assert all(line.strip() != "pause" for line in finish_block.splitlines())
+    pause_helper_block = lowered[pause_helper_start:]
+    assert any(line.strip() == "pause" for line in pause_helper_block.splitlines())
+    assert 'if "%no_pause%"=="1"' in pause_helper_block
+    assert "isinputredirected" in pause_helper_block
+    assert "isoutputredirected" in pause_helper_block
+
     installer = installer_path.read_text(encoding="utf-8").lower()
-    assert 'call "%~dp0videoflow.bat" install %*' in installer
-    assert "chcp 65001 >nul" in installer
-    assert 'set "pythonutf8=1"' in installer
-    assert 'set "pythonioencoding=utf-8:replace"' in installer
-    assert "pause" in installer
+    for token in (
+        "--no-pause",
+        "--force",
+        "--skip-test",
+        "--with-showcase",
+        "vf_no_pause",
+        "no_pause",
+        "parse_args",
+        ".venv\\.vf_install_stamp",
+        "pyproject.toml",
+        "packages",
+        "hashlib.sha256",
+        "uv sync",
+        "--all-packages",
+        "playwright",
+        "ms-playwright",
+        "chromium-*",
+        "chrome.exe",
+        "playwright install chromium",
+        "configure_apis.py",
+        "--import-legacy-auto",
+        "vf-studio doctor",
+        "scripts\\run_tests.py",
+        "smoke",
+        "run_full_showcase.py",
+        "--synthetic-only",
+        "maybe_wait",
+        "isinputredirected",
+        "isoutputredirected",
+        "set \"rc=1\"",
+        "set \"rc=%errorlevel%\"",
+        "if \"%rc%\"==\"0\" set \"rc=1\"",
+        "exit /b %rc%",
+        "where uv",
+        "where ffmpeg",
+        "where ffprobe",
+    ):
+        assert token in installer, token
+    assert "if errorlevel 1 goto :fail" in installer
+    assert "if \"%skip_test%\"==\"1\" goto :skip_self_test" in installer
+    assert ".venv\\.vf_install_stamp" in installer
+    stamp_index = installer.index(".venv\\.vf_install_stamp")
+    sync_index = installer.index("uv sync")
+    assert stamp_index < sync_index
+    chromium_cache_index = installer.index("chrome.exe")
+    chromium_download_index = installer.index("playwright install chromium")
+    assert chromium_cache_index < chromium_download_index
+    legacy_index = installer.index('configure_apis.py" --import-legacy-auto')
+    doctor_index = installer.index("vf-studio doctor")
+    smoke_index = installer.index("scripts\\run_tests.py")
+    showcase_index = installer.index("--synthetic-only")
+    assert legacy_index < doctor_index < smoke_index < showcase_index
+    installer_pause_start = installer.index("\n:maybe_wait")
+    installer_pause_block = installer[installer_pause_start:]
+    assert "pause" in installer_pause_block
+    assert 'if "%no_pause%"=="1"' in installer_pause_block
+    assert all(
+        line.strip() != "pause"
+        for line in installer[:installer_pause_start].splitlines()
+    )
 
     preparer = preparer_path.read_text(encoding="utf-8").lower()
-    assert 'call "%~dp0videoflow.bat" prepare' in preparer
-    assert "%*" in preparer
-    assert "%~1" in preparer
-    assert "set /p" in preparer
-    assert "chcp 65001 >nul" in preparer
-    assert 'set "pythonutf8=1"' in preparer
-    assert 'set "pythonioencoding=utf-8:replace"' in preparer
-    assert "pause" in preparer
+    for token in (
+        'call "%~dp0videoflow.bat" prepare',
+        "%*",
+        "%~1",
+        "set /p",
+        "--no-pause",
+        "vf_no_pause",
+        "maybe_wait",
+        "isinputredirected",
+        "set \"rc=%errorlevel%\"",
+        "exit /b %rc%",
+    ):
+        assert token in preparer, token
+    preparer_finish_start = preparer.index("\n:finish")
+    preparer_pause_start = preparer.index("\n:maybe_wait", preparer_finish_start)
+    preparer_finish_block = preparer[preparer_finish_start:preparer_pause_start]
+    assert 'if "%interactive_prompt%"=="1"' in preparer_finish_block
+    assert "call :maybe_wait" in preparer_finish_block
+    assert "endlocal & exit /b %rc%" in preparer_finish_block
+    assert all(
+        line.strip() != "pause"
+        for line in preparer_finish_block.splitlines()
+    )
+    preparer_pause_block = preparer[preparer_pause_start:]
+    assert any(line.strip() == "pause" for line in preparer_pause_block.splitlines())
+    assert 'if "%no_pause%"=="1"' in preparer_pause_block
+
+
+def test_showcase_synthetic_only_flag_uses_short_smoke(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    showcase = _load_module(
+        "vf_run_full_showcase_phase5",
+        ROOT / "tools" / "run_full_showcase.py",
+    )
+    calls: list[dict[str, Any]] = []
+
+    def fake_smoke(**kwargs: Any) -> dict[str, Any]:
+        calls.append(dict(kwargs))
+        return {
+            "ok": True,
+            "synthetic_only": True,
+            "video_duration_sec": 6.0,
+            "errors": [],
+        }
+
+    monkeypatch.setattr(showcase, "run_synthetic_only_smoke", fake_smoke)
+    rc = showcase.main(["--synthetic-only", "--workspace-root", str(ROOT)])
+    assert rc == 0
+    assert calls == [
+        {
+            "workspace_root": str(ROOT),
+            "auto_approve_clean": True,
+        }
+    ]
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is True
+    assert payload["synthetic_only"] is True
+    assert payload["video_duration_sec"] == 6.0
 
 
 def test_copied_tools_free_port_configure_and_fetch_assets(

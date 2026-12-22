@@ -35,6 +35,7 @@ from .kdenlive import (
     compile_kdenlive_project,
 )
 from .timeline_occupancy import subtract_windows
+from .workspace import extract_chapters_from_job
 
 
 class BaseTimeline(BaseModel):
@@ -1107,6 +1108,54 @@ def _envelope_guides(
     return sorted(guides, key=lambda guide: guide.pos)
 
 
+_READABLE_TRACK_NAMES = {
+    "A1": "A1 Voz",
+    "A2": "A2 SFX",
+    "A3": "A3 Música",
+    "V1": "V1 Principal",
+    "V2": "V2 B-Roll",
+    "V3": "V3 Motion",
+    "V4": "V4 PiP",
+}
+
+
+def _timestamp_seconds(stamp: str) -> float | None:
+    parts = str(stamp or "").strip().split(":")
+    if len(parts) not in {2, 3}:
+        return None
+    total = 0.0
+    try:
+        for part in parts:
+            total = total * 60.0 + float(part)
+    except ValueError:
+        return None
+    if not math.isfinite(total) or total < 0:
+        return None
+    return total
+
+
+def _chapter_guides(
+    job_state_path: Path,
+    profile: KdenliveProfile,
+    existing: Sequence[KdenliveGuide],
+) -> list[KdenliveGuide]:
+    """Chapter guides synchronized 1:1 with ``YOUTUBE_UPLOAD.md``."""
+    seen = {(guide.pos, guide.comment) for guide in existing}
+    guides: list[KdenliveGuide] = []
+    for stamp, title in extract_chapters_from_job(job_state_path):
+        seconds = _timestamp_seconds(stamp)
+        if seconds is None:
+            continue
+        pos = _frame_at(seconds, profile)
+        comment = f"{stamp} {title}".strip()
+        key = (pos, comment)
+        if key in seen:
+            continue
+        seen.add(key)
+        guides.append(KdenliveGuide(pos=pos, comment=comment, type=0))
+    return guides
+
+
 def _subtract_v2_windows(
     camera_fx_items: list[dict[str, Any]],
     v2_windows_sec: Sequence[tuple[float, float]],
@@ -1754,6 +1803,12 @@ def compile_envelope_kdenlive(
         return (1, video_order.get(track.name, 9), track.name)
 
     tracks = sorted(tracks, key=_track_order)
+    tracks = [
+        track.model_copy(
+            update={"name": _READABLE_TRACK_NAMES.get(track.name, track.name)}
+        )
+        for track in tracks
+    ]
     guides = list(_envelope_guides(video_entries, camera_fx_items, base.profile))
     try:
         safe = (
@@ -1774,9 +1829,10 @@ def compile_envelope_kdenlive(
                 type=0,
             )
         )
-        guides.sort(key=lambda guide: guide.pos)
     except ValueError:
         pass
+    guides.extend(_chapter_guides(job_path, base.profile, guides))
+    guides.sort(key=lambda guide: guide.pos)
     spec = KdenliveProjectSpec(
         profile=base.profile,
         assets=assets,

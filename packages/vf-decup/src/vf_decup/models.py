@@ -699,6 +699,9 @@ class CutPlan(BaseModel):
     aligned_clip_ids: list[int] = Field(default_factory=list)
     skipped_tokenless_clip_ids: list[int] = Field(default_factory=list)
     auto_applied_actions: list[dict[str, object]] = Field(default_factory=list)
+    applied_discard_ranges: list[dict[str, object]] = Field(default_factory=list)
+    review_patch_path: str = ""
+    revision_origin: str = ""
     verify_cached: bool = False
     profile_used: Aggressiveness | None = None
     verify_passed: bool = False

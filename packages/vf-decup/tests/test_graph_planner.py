@@ -1375,6 +1375,91 @@ def test_reports_build_vf_core_bridge_and_write_all_artifacts(
     )
 
 
+def test_balanced_protects_glossary_and_content_words_from_auto_drop(
+    tmp_path: Path,
+) -> None:
+    media = _media(tmp_path, total_frames=900)
+    tokens = [
+        "hoje",
+        "falamos",
+        "deepseek",
+        "v4",
+        "flash",
+        "unica",
+        "silencio",
+        "sobre",
+        "conteudo",
+    ]
+    words = []
+    for index, token in enumerate(tokens):
+        node = _node(index, token, index * 4800, (index + 1) * 4800)
+        if token in {"deepseek", "v4", "flash", "unica", "silencio"}:
+            node = node.model_copy(update={"flags": ["HALLUCINATION"]})
+        words.append(node)
+    graph = models.WordGraph(
+        duration_samples=models.seconds_to_samples(media.duration_sec),
+        words=words,
+        clips=[_clip(0, words, flags=["HALLUCINATION"])],
+    )
+    work = _write_graph_work(tmp_path, media, graph)
+    np.save(work / "rms_10ms.npy", np.full(900, -20.0, dtype=np.float64))
+    (work / "manifest.json").write_text(
+        json.dumps(
+            {
+                "glossary": [
+                    "deepseek",
+                    "v4",
+                    "flash",
+                    "unica",
+                    "silencio",
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    plan = planner.build_cut_plan(
+        work,
+        aggressiveness="balanced",
+        auto_drop_hallucinations=True,
+        inspect_long_gaps=False,
+    )
+    assert plan.dropped_word_ids == []
+    assert plan.stats.auto_dropped_hallucinations == 0
+    edited = EditedTranscript.model_validate_json(
+        (work / "edited_transcript.json").read_text(encoding="utf-8")
+    )
+    kept = [
+        word.word
+        for sentence in edited.sentences
+        for word in sentence.words
+    ]
+    for token in ("deepseek", "v4", "flash", "unica", "silencio"):
+        assert token in kept
+
+
+def test_graph_explicit_glossary_prevents_hotword_echo_flag(
+    tmp_path: Path,
+) -> None:
+    media = _media(tmp_path, total_frames=900)
+    rms = np.full(900, -20.0, dtype=np.float64)
+    hf = np.full(900, -80.0, dtype=np.float64)
+    built = graph_module.build_word_graph(
+        [
+            _node(0, "deepseek", 0, 4800),
+            _node(1, "v4", 4800, 9600),
+            _node(2, "flash", 9600, 14400),
+        ],
+        [],
+        rms,
+        hf,
+        media_samples=media.duration_samples,
+        hotwords="deepseek, v4, flash",
+        glossary=["deepseek", "v4", "flash"],
+    )
+    assert all("HALLUCINATION" not in word.flags for word in built.words)
+    assert all("HALLUCINATION" not in clip.flags for clip in built.clips)
+
+
 def test_planner_dry_run_and_errors(tmp_path: Path) -> None:
     _media_info, _graph, work = _single_word_graph(
         tmp_path,
