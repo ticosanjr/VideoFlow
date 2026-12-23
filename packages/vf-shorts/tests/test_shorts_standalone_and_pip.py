@@ -340,7 +340,7 @@ def test_from_long_job_missing_source_transcript_fails_closed(
         )
 
 
-def test_broll_with_face_pip_uses_v2_broll_and_v3_face_fallback(
+def test_broll_with_face_pip_uses_v2_broll_and_v4_face_fallback(
     tmp_path: Path,
 ) -> None:
     presenter = _make_video(tmp_path / "presenter.mp4", size="720x1280", seconds=3.0)
@@ -370,15 +370,35 @@ def test_broll_with_face_pip_uses_v2_broll_and_v3_face_fallback(
     assert "face_not_detected_center_fallback" in result.warnings
     payload = json.loads(Path(result.base_timeline_path).read_text(encoding="utf-8"))
     tracks = {track["name"]: track for track in payload["tracks"] if track["kind"] == "video"}
-    assert {"V1", "V2", "V3"}.issubset(tracks)
+    assert {"V1", "V2", "V4"}.issubset(tracks)
+    assert "V3" not in tracks
     assert tracks["V2"]["clips"]
-    assert tracks["V3"]["clips"]
-    rect = tracks["V3"]["clips"][0]["transform_keyframes"][0]
+    assert tracks["V4"]["clips"]
+    rect = tracks["V4"]["clips"][0]["transform_keyframes"][0]
     assert rect["x"] >= 0 and rect["y"] >= 0
     assert rect["x"] + rect["width"] <= 1080
     assert rect["y"] + rect["height"] <= 1920
     assert rect["width"] < 1080 and rect["height"] < 1920
     assert tracks["V2"]["clips"][0]["transform_keyframes"][0]["height"] == 1920
+    raw = Path(result.kdenlive_path).read_text(encoding="utf-8")
+    assert "V4 PiP" in raw
+    assert "V3 Motion" not in raw
+    short_job = read_json_model(Path(result.job_state_path), JobState)
+    manifest = read_json_model(
+        Path(short_job.manifests["shorts"]),
+        StageManifest,
+    )
+    pip_assets = [
+        asset
+        for asset in manifest.assets
+        if "facepip" in asset.asset_id
+    ]
+    assert pip_assets
+    assert all(
+        asset.z_hint == 35
+        and (asset.meta or {}).get("role") == "face_pip"
+        for asset in pip_assets
+    )
     report = validate_kdenlive_file(Path(result.kdenlive_path))
     assert report["ok"] is True
     assert report["video_tracks"] >= 3

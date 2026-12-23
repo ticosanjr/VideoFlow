@@ -1665,3 +1665,100 @@ def test_parallel_mograph_failure_rolls_back_job_state(
     layout = ensure_project_layout(out)
     assert not (layout.manifests_dir / "motion.json").exists()
     assert not (layout.manifests_dir / "broll.json").exists()
+
+
+def test_run_summary_validation_parity_with_final_report(
+    real_media: dict[str, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    media = _copy_media(real_media, tmp_path / "media")
+    monkeypatch.setattr(
+        studio_runner,
+        "generate_qa_contact_sheet",
+        lambda *args, **kwargs: {
+            "ok": False,
+            "error_code": "melt_not_found",
+        },
+    )
+    studio, _fake = _make_summary_runner(media)
+    out = tmp_path / "parity_ok_out"
+    stages = ["decup", "broll", "mograph", "audio", "captions", "finalize"]
+    report = studio.run(
+        StudioRunSpec(
+            mode="single",
+            inputs=[str(media["video"])],
+            output_dir=str(out),
+            channel_profile="default",
+            recipe_slug="youtube",
+            decup_engine="vf_cut",
+            decup_profile="balanced",
+            aspect_preset="landscape_16_9",
+            stages=stages,
+        )
+    )
+    assert report.ok is True, report.errors
+    summary = read_json_model(out / "run_summary.json", RunSummary)
+    final_report_path = (
+        out / "_dados" / "relatorios" / "final_validation_report.json"
+    )
+    assert final_report_path.is_file()
+    final_report = json.loads(
+        final_report_path.read_text(encoding="utf-8")
+    )
+    assert summary.validation_ok == final_report["ok"]
+    assert summary.validation_errors == final_report["errors"]
+
+    real_validate = studio_runner.validate_final_project
+
+    def failing_validate(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        result = dict(real_validate(*args, **kwargs))
+        result["ok"] = False
+        result["errors"] = ["forced_final_validation_error"]
+        if kwargs.get("write_reports"):
+            report_path = str(result.get("report_path") or "")
+            if report_path:
+                write_json_atomic(Path(report_path), result)
+        return result
+
+    monkeypatch.setattr(
+        studio_runner,
+        "validate_final_project",
+        failing_validate,
+    )
+    failed_out = tmp_path / "parity_failed_out"
+    failed = studio.run(
+        StudioRunSpec(
+            mode="single",
+            inputs=[str(media["video"])],
+            output_dir=str(failed_out),
+            channel_profile="default",
+            recipe_slug="youtube",
+            decup_engine="vf_cut",
+            decup_profile="balanced",
+            aspect_preset="landscape_16_9",
+            stages=stages,
+        )
+    )
+    assert failed.ok is False
+    failed_summary = read_json_model(
+        failed_out / "run_summary.json",
+        RunSummary,
+    )
+    failed_report_path = (
+        failed_out
+        / "_dados"
+        / "relatorios"
+        / "final_validation_report.json"
+    )
+    failed_report = json.loads(
+        failed_report_path.read_text(encoding="utf-8")
+    )
+    assert failed_report["ok"] is False
+    assert failed_summary.validation_ok == failed_report["ok"]
+    assert (
+        failed_summary.validation_errors == failed_report["errors"]
+    )
+    assert failed_summary.validation_errors == [
+        "forced_final_validation_error"
+    ]

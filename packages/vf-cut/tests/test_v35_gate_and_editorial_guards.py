@@ -245,7 +245,7 @@ def test_take_order_inversion_triggers_warning() -> None:
     )
 
 
-def test_take_order_inversion_suppressed_when_drop_confirmed() -> None:
+def test_take_order_inversion_is_inviolable() -> None:
     earlier = _clip(
         41,
         0.0,
@@ -266,14 +266,15 @@ def test_take_order_inversion_suppressed_when_drop_confirmed() -> None:
         source_clips=[earlier, later],
     )
 
-    assert not any(
+    assert any(
         warning.clip_id == 43
         and "Inversão de take" in warning.note
+        and "mantenha C43" in warning.note
         for warning in warnings
     )
 
 
-def test_build_plan_confirmed_take_drop_has_no_inversion_warning() -> None:
+def test_build_plan_take_order_inversion_is_inviolable() -> None:
     earlier = _clip(
         41,
         0.0,
@@ -306,9 +307,10 @@ def test_build_plan_confirmed_take_drop_has_no_inversion_warning() -> None:
         confirm_drop_clip_ids=[43],
     )
 
-    assert not any(
+    assert any(
         warning.clip_id == 43
         and "Inversão de take" in warning.note
+        and "mantenha C43" in warning.note
         for warning in plan.destructive_drop_warnings
     )
 

@@ -15,6 +15,7 @@ from .models import CameraFxKind, CameraFxSuggestion
 PUNCH_IN_INTENSITY = 1.14
 ZOOM_IN_END_SCALE = 1.12
 DRIFT_PAN_SCALE = 1.06
+MIN_CAMERA_FX_GAP_SEC = 2.5
 
 _PIVOT_PHRASES = (
     "mas na verdade",
@@ -481,6 +482,7 @@ def suggest_camera_fx(
     duration = float(transcript.edited_duration_sec)
     if duration <= 0:
         return []
+    min_gap_sec = max(MIN_CAMERA_FX_GAP_SEC, float(min_gap_sec))
     if max_effects is None:
         quota = max(3, min(10, int(duration // 75)))
     else:
@@ -598,6 +600,7 @@ def suggest_camera_fx(
     candidates.sort(key=lambda item: (item[0], -item[4]))
     suggestions: list[CameraFxSuggestion] = []
     last_start: float | None = None
+    last_end: float | None = None
     for (
         start,
         end,
@@ -617,7 +620,12 @@ def suggest_camera_fx(
         end = min(end, duration)
         if not usable(start, end):
             continue
-        if last_start is not None and start - last_start < min_gap_sec:
+        if (
+            last_start is not None
+            and start - last_start < min_gap_sec - 1e-9
+        ):
+            continue
+        if last_end is not None and start < last_end + min_gap_sec - 1e-9:
             continue
         suggestions.append(
             CameraFxSuggestion(
@@ -632,6 +640,7 @@ def suggest_camera_fx(
             )
         )
         last_start = float(start)
+        last_end = float(end)
 
     suggestions.sort(key=lambda item: item.start_sec)
     selected = suggestions[:quota]

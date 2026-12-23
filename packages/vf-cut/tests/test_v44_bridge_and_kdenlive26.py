@@ -353,6 +353,73 @@ def test_write_kdenlive_26_schema(
     assert validation.audio_offset_detected is expect_offset
 
 
+@pytest.mark.parametrize("fps_num", [30, 60])
+def test_audio_fades_are_emitted_at_30_and_60_fps(
+    tmp_path: Path,
+    fps_num: int,
+) -> None:
+    work = tmp_path / f"fps_{fps_num}"
+    work.mkdir()
+    plan = _plan_60(work, cut_mode="hard", fps_num=fps_num)
+    project = nle.write_kdenlive(
+        plan,
+        work / f"fades_{fps_num}.kdenlive",
+    )
+    report = validate_kdenlive_file(project)
+    assert report["ok"] is True
+    root = ET.parse(project).getroot()
+    filter_ids = {
+        item.find("property[@name='kdenlive_id']").text
+        for item in root.findall(".//playlist/entry/filter")
+        if item.find("property[@name='kdenlive_id']") is not None
+    }
+    assert {"fadein", "fadeout"} <= filter_ids
+
+
+def test_audio_fade_frames_minimum_and_one_frame_guard(
+    tmp_path: Path,
+) -> None:
+    plan = _plan_60(tmp_path, cut_mode="hard", fps_num=60)
+
+    assert nle._audio_fade_frames(0, 60, plan) == 0
+    assert nle._audio_fade_frames(576, 1, plan) == 0
+    assert nle._audio_fade_frames(576, 2, plan) == 2
+    assert nle._audio_fade_frames(576, 3, plan) == 2
+    assert nle._audio_fade_frames(576, 4, plan) == 2
+    assert nle._audio_fade_frames(576, 60, plan) == 2
+    assert nle._audio_fade_frames(4800, 60, plan) == 6
+
+    segment = plan.segments[0].model_copy(
+        update={
+            "audio_source_in_sample": 0,
+            "audio_source_out_sample": 800,
+            "audio_timeline_in_sample": 0,
+            "audio_timeline_out_sample": 800,
+            "fade_in_samples": 576,
+            "fade_out_samples": 576,
+        }
+    )
+    one_frame_plan = plan.model_copy(update={"segments": [segment]})
+    clips = nle._kdenlive_audio_clips(one_frame_plan)
+    assert len(clips) == 1
+    assert clips[0].duration_frames == 1
+    assert clips[0].fade_in_frames == 0
+    assert clips[0].fade_out_frames == 0
+
+    project = nle.write_kdenlive(
+        one_frame_plan,
+        tmp_path / "one_frame.kdenlive",
+    )
+    root = ET.parse(project).getroot()
+    filter_ids = {
+        item.find("property[@name='kdenlive_id']").text
+        for item in root.findall(".//playlist/entry/filter")
+        if item.find("property[@name='kdenlive_id']") is not None
+    }
+    assert "fadein" not in filter_ids
+    assert "fadeout" not in filter_ids
+
+
 def test_render_kdenlive_26_real(
     tmp_path: Path,
     make_mp4,
@@ -551,6 +618,11 @@ def test_concurrent_exports_bridge_and_check_html(
     tmp_path: Path,
     make_mp4,
 ) -> None:
+    if find_melt() is None:
+        pytest.skip(
+            "melt executable not found; set VF_MELT_PATH or install "
+            "Kdenlive to run the concurrent preview export test"
+        )
     source_a = make_mp4("a.mp4", seconds=1.2)
     source_b = make_mp4("b.mp4", seconds=1.0)
     work_a, _plan_a, _clips_a = _build_real_work(tmp_path, source_a)

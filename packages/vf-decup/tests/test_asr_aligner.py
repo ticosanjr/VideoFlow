@@ -1429,3 +1429,15 @@ def test_asr_helpers_build_hotwords_and_glossary_candidates() -> None:
     candidates = asr.extract_post_transcript_glossary_candidates(clips)
     assert "OpenCode" in candidates
     assert "MCP" in candidates
+
+
+def test_is_cuda_oom_is_strict() -> None:
+    assert aligner._is_cuda_oom("CUDA out of memory. Tried to allocate 2.00 GiB")
+    assert aligner._is_cuda_oom("RuntimeError: OOM")
+    assert aligner._is_cuda_oom("CUDA allocation failed")
+    assert not aligner._is_cuda_oom(
+        "CUDA driver version is insufficient for CUDA runtime version"
+    )
+    assert not aligner._is_cuda_oom("No CUDA GPUs are available")
+    assert not aligner._is_cuda_oom("generic runtime error")
+    assert not aligner._is_cuda_oom(None)

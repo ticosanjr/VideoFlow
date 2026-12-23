@@ -284,6 +284,42 @@ def test_short_boundary_echo_prefers_trimming_right_start() -> None:
     }
 
 
+def test_short_boundary_echo_keeps_tail_guard_protection() -> None:
+    left = _planner_clip(
+        93,
+        "vamos fazer para o",
+        words=[
+            _word(0, "vamos", 0.0, 0.18),
+            _word(1, "fazer", 0.2, 0.38),
+            _word(2, "para", 0.4, 0.58),
+            _word(3, "o", 0.58, 0.78),
+        ],
+    )
+    right = _planner_clip(
+        94,
+        "o teste agora",
+        start=1.0,
+        words=[
+            _word(0, "o", 1.0, 1.18),
+            _word(1, "teste", 1.4, 1.58),
+            _word(2, "agora", 1.6, 1.78),
+        ],
+    )
+
+    residuals = _residuals([left, right])
+    echo = next(
+        residual
+        for residual in residuals
+        if residual.kind == "short_boundary_echo"
+        and residual.sentence_ids == [93, 94]
+    )
+
+    assert echo.suggested_action is not None
+    assert echo.suggested_action["clip_id"] == 93
+    assert echo.suggested_action["trim_end_before_word_index"] == 2
+    assert echo.suggested_action["expected_end_before_word"] == "para"
+
+
 def _right_side_action(
     left: models.AtomicClip,
     right: models.AtomicClip,

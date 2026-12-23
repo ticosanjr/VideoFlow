@@ -20,6 +20,7 @@ from datetime import UTC, datetime
 from functools import wraps
 from pathlib import Path
 from typing import Any, Literal, get_type_hints
+from uuid import uuid4
 
 import numpy as np
 from fastmcp import Context, FastMCP
@@ -868,6 +869,29 @@ def _mirror_cut_cache_to_shared(
     )
 
 
+def _call_transcribe_audio_batched(
+    fn: Callable[..., Any],
+    *args: object,
+    video_path: str,
+    **kwargs: object,
+) -> Any:
+    """Call a transcriber only with kwargs supported by its signature."""
+    try:
+        parameters = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        parameters = {}
+    supports_video_path = (
+        "video_path" in parameters
+        or any(
+            parameter.kind == inspect.Parameter.VAR_KEYWORD
+            for parameter in parameters.values()
+        )
+    )
+    if supports_video_path:
+        kwargs["video_path"] = video_path
+    return fn(*args, **kwargs)
+
+
 def _analyze_impl(
     video_path: str,
     work_dir: str = "",
@@ -1124,9 +1148,11 @@ def _analyze_impl(
     ).ravel()
 
     try:
-        transcription = transcribe_audio_batched(
+        transcription = _call_transcribe_audio_batched(
+            transcribe_audio_batched,
             audio,
             rms,
+            video_path=str(video),
             language=language,
             model_size=model_size,
             glossary=glossary_terms,
@@ -1135,7 +1161,6 @@ def _analyze_impl(
             vad_threshold=vad_threshold,
             non_speech_min_sec=non_speech_min_sec,
             non_speech_min_db=non_speech_min_db,
-            video_path=str(video),
         )
     finally:
         unload_asr_models()
@@ -2955,6 +2980,137 @@ def _bus_hide_v1(bus: dict[str, object], profile_name: str) -> bool:
     return False
 
 
+def _recompile_edited_transcript(
+    work: Path,
+    plan: CutPlan,
+) -> EditedTranscript | None:
+    work_transcript = work / "edited_transcript.json"
+    graph = _load_work_graph(work)
+    if graph is not None:
+        dropped_word_ids = set(plan.dropped_word_ids)
+        dropped_clip_ids = set(plan.dropped_clip_ids)
+        graph = graph.model_copy(
+            update={
+                "words": [
+                    word.model_copy(
+                        update={
+                            "dropped": bool(
+                                word.word_id in dropped_word_ids
+                                or word.clip_id in dropped_clip_ids
+                            )
+                        }
+                    )
+                    for word in graph.words
+                ]
+            }
+        )
+        transcript = reports.build_edited_transcript(plan, graph)
+        write_json_atomic(work_transcript, transcript)
+        return transcript
+    if work_transcript.is_file():
+        return read_json_model(work_transcript, EditedTranscript)
+    return None
+
+
+def _transcript_duration_drift_payload(
+    plan: CutPlan,
+    transcript: EditedTranscript | None,
+) -> dict[str, object] | None:
+    if transcript is None:
+        return None
+    plan_duration = float(plan.edited_duration_sec)
+    transcript_duration = float(transcript.edited_duration_sec)
+    if abs(plan_duration - transcript_duration) <= 0.5:
+        return None
+    return {
+        "ok": False,
+        "error_code": "transcript_duration_drift",
+        "plan_edited_duration_sec": plan_duration,
+        "transcript_edited_duration_sec": transcript_duration,
+        "fix_hint": (
+            "Recompile edited_transcript.json a partir do cut_plan.json "
+            "efetivo antes de exportar."
+        ),
+    }
+
+
+def _archive_review_patch_snapshot(
+    work: Path,
+    plan: CutPlan,
+) -> tuple[CutPlan, str, str]:
+    raw = str(getattr(plan, "review_patch_path", "") or "").strip()
+    if not raw:
+        return plan, "", ""
+    archive_dir = (work / "review_patches").resolve()
+    source = Path(raw).expanduser()
+    if not source.is_absolute():
+        source = work / source
+    resolved_source = (
+        source.resolve() if source.is_file() else None
+    )
+    if (
+        resolved_source is not None
+        and archive_dir in resolved_source.parents
+        and resolved_source.name.endswith(".applied.json")
+    ):
+        digest = hashlib.sha256(resolved_source.read_bytes()).hexdigest()
+        update: dict[str, object] = {
+            "review_patch_path": str(resolved_source)
+        }
+        if hasattr(plan, "review_patch_sha256"):
+            update["review_patch_sha256"] = digest
+            if getattr(plan, "review_patch_sha256", "") != digest:
+                plan = plan.model_copy(update=update)
+                write_json_atomic(
+                    work / "cut_plan.json", plan.model_dump(mode="json")
+                )
+        return plan, str(resolved_source), digest
+    if resolved_source is not None:
+        data = resolved_source.read_bytes()
+    else:
+        data = json.dumps(
+            {
+                "source_patch_path": raw,
+                "applied_discard_ranges": list(
+                    getattr(plan, "applied_discard_ranges", []) or []
+                ),
+                "note": "source_patch_missing_snapshot",
+            },
+            ensure_ascii=False,
+            indent=2,
+        ).encode("utf-8")
+    digest = hashlib.sha256(data).hexdigest()
+    archive_dir.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
+    target = (
+        archive_dir / f"review_patch_{stamp}_{digest[:8]}.applied.json"
+    )
+    suffix = 2
+    while target.exists():
+        target = (
+            archive_dir
+            / f"review_patch_{stamp}_{digest[:8]}_{suffix}.applied.json"
+        )
+        suffix += 1
+    temporary = archive_dir / f".{target.name}.{uuid4().hex}.tmp"
+    try:
+        temporary.write_bytes(data)
+        os.replace(temporary, target)
+    finally:
+        temporary.unlink(missing_ok=True)
+    update = {
+        "review_patch_path": str(target.resolve()),
+        "revision_origin": str(
+            getattr(plan, "revision_origin", "") or "review_patch"
+        ),
+    }
+    if hasattr(plan, "review_patch_sha256"):
+        update["review_patch_sha256"] = digest
+    plan = plan.model_copy(update=update)
+    write_json_atomic(work / "cut_plan.json", plan.model_dump(mode="json"))
+    return plan, str(target.resolve()), digest
+
+
 def _bridge_export_artifacts(
     work: Path,
     output: Path,
@@ -2966,6 +3122,7 @@ def _bridge_export_artifacts(
     filename_prefix: str = "",
 ) -> dict[str, str]:
     work_transcript = work / "edited_transcript.json"
+    plan, _patch_path, _patch_sha = _archive_review_patch_snapshot(work, plan)
     result = {
         "edited_transcript_path": "",
         "base_timeline_path": "",
@@ -2974,8 +3131,10 @@ def _bridge_export_artifacts(
         "audio_envelope_path": "",
         "edited_script_path": "",
     }
-    if not work_transcript.is_file():
-        return result
+    transcript = _recompile_edited_transcript(work, plan)
+    if transcript is None:
+        if not work_transcript.is_file():
+            return result
     kdenlive = next(
         (
             item
@@ -3036,7 +3195,8 @@ def _bridge_export_artifacts(
     write_json_atomic(work_base, base_timeline)
     write_json_atomic(out_base, base_timeline)
 
-    transcript = read_json_model(work_transcript, EditedTranscript)
+    if transcript is None:
+        transcript = read_json_model(work_transcript, EditedTranscript)
     if text_corrections:
         from vf_core.transcript import sanitize_transcript_text
 
@@ -3594,6 +3754,12 @@ def _export_impl_locked(
             "kdenlive_stage_path": "",
             "kdenlive_final_path": "",
         }
+
+    recompiled = _recompile_edited_transcript(work, plan)
+    drift_error = _transcript_duration_drift_payload(plan, recompiled)
+    if drift_error is not None:
+        return drift_error
+    plan, _patch_path, _patch_sha = _archive_review_patch_snapshot(work, plan)
 
     output = Path(output_dir).resolve() if output_dir else work / "exports"
     output.mkdir(parents=True, exist_ok=True)

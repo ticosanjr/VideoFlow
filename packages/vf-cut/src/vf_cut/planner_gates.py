@@ -790,6 +790,7 @@ def _boundary_residuals(
             right_tokens,
         )
         edge_fallback: tuple[int, int] | None = None
+        overlap_right_start = 0
         if contiguous:
             if edge_left_numbers != edge_right_numbers:
                 full_left_numbers = set(
@@ -804,6 +805,7 @@ def _boundary_residuals(
                 len(left_tokens) - len(left_tail) + left_start
             )
             overlap_length = length
+            overlap_right_start = right_start
         else:
             if content_match is None:
                 edge_fallback = _edge_suffix_prefix_overlap(
@@ -888,6 +890,32 @@ def _boundary_residuals(
             left,
             rms_db_10ms,
         )
+        short_echo = next(
+            (
+                residual
+                for residual in _short_boundary_echo_residuals(
+                    [left, right],
+                    confirmed,
+                    rms_db_10ms=rms_db_10ms,
+                )
+                if residual.sentence_ids == [left.clip_id, right.clip_id]
+            ),
+            None,
+        )
+        if short_echo is not None and (
+            overlap_length <= 2 or overlap_right_start > 0
+        ):
+            boundary_signature = _trim_action_signature(action)
+            short_validated = _validate_suggested_action(
+                short_echo.suggested_action,
+                {left.clip_id: left, right.clip_id: right},
+            )
+            if (
+                boundary_signature is not None
+                and boundary_signature
+                == _trim_action_signature(short_validated)
+            ):
+                continue
         residuals.append(
             ResidualRepetition(
                 kind="boundary_overlap",
@@ -1926,7 +1954,6 @@ def _destructive_drop_warnings(
         clip.clip_id: clip
         for clip in ordered
         if clip.clip_id in dropped_ids
-        and clip.clip_id not in confirmed_drop
         and not any(
             flag in clip.flags
             for flag in ("HALLUCINATION", "FILLER")
@@ -3304,12 +3331,6 @@ def _repair_trim_boundaries(
 
     original_end_pos = end_pos
     guard_unresolved = False
-    if start_pos is not None:
-        while (
-            start_pos > 0
-            and _word_is_boundary_guard(words[start_pos - 1])
-        ):
-            start_pos -= 1
     if end_pos is not None:
         while end_pos > 0 and _word_is_boundary_guard(words[end_pos - 1]):
             end_pos -= 1

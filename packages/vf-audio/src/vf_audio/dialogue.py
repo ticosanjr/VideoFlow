@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import tempfile
 import time
 import wave
@@ -25,7 +26,6 @@ from vf_core.ffmpeg import (
 from vf_core.kdenlive import KdenliveClipItem
 from vf_core.progress import TaskProgress, compute_task_timeout
 from vf_core.video_cache import (
-    audio_cache_path,
     compute_video_fingerprint,
     is_shared_cache_disabled,
     link_or_copy_file,
@@ -38,6 +38,44 @@ _PCM48K_SAMPLE_RATE = 48000
 _PCM48K_CHANNELS = 2
 _PCM48K_BYTES_PER_FRAME = 4
 _STITCH_CHUNK_FRAMES = _PCM48K_SAMPLE_RATE * 5
+
+
+def _audio_cache_root(
+    source: Path,
+    *,
+    shared_cache_dir: str | Path | None = None,
+) -> Path:
+    explicit = (
+        str(shared_cache_dir).strip()
+        if shared_cache_dir is not None
+        else ""
+    )
+    if explicit:
+        return Path(explicit).expanduser() / "audio_cache"
+    env_value = os.environ.get("VF_STUDIO_VIDEO_CACHE_DIR", "").strip()
+    if env_value:
+        return Path(env_value).expanduser() / "audio_cache"
+    return source.resolve().parent / "_vf_cache" / "audio_cache"
+
+
+def _source_audio_cache_path(
+    source: Path,
+    *,
+    fingerprint: str,
+    shared_cache_dir: str | Path | None = None,
+) -> Path:
+    root = _audio_cache_root(source, shared_cache_dir=shared_cache_dir)
+    return root / f"source_{fingerprint[:16]}" / "source_48k.wav"
+
+
+def _dialogue_cache_path(
+    source: Path,
+    *,
+    key: str,
+    shared_cache_dir: str | Path | None = None,
+) -> Path:
+    root = _audio_cache_root(source, shared_cache_dir=shared_cache_dir)
+    return root / f"dialogue_{key[:24]}.wav"
 
 
 def _microfade_filter(duration_sec: float) -> str:
@@ -159,12 +197,18 @@ def _extract_source_pcm48k(
     work_dir: Path,
     *,
     timeout: float,
+    shared_cache_dir: str | Path | None = None,
 ) -> Path:
     """Extract the full source audio to PCM16 48 kHz stereo in one pass."""
     cache_path: Path | None = None
     if not is_shared_cache_disabled():
         try:
-            cache_path = audio_cache_path(source, "source_48k")
+            fingerprint = compute_video_fingerprint(source)
+            cache_path = _source_audio_cache_path(
+                source,
+                fingerprint=fingerprint,
+                shared_cache_dir=shared_cache_dir,
+            )
         except Exception:  # noqa: BLE001 - cache path is best-effort
             cache_path = None
     if cache_path is not None and _is_valid_pcm48k_wav(cache_path):
@@ -516,6 +560,7 @@ def build_normalized_dialogue_wav(
     true_peak_dbtp: float = -1.5,
     timeout_sec: float | None = None,
     voice_polish: str = "clean",
+    shared_cache_dir: str | Path | None = None,
 ) -> dict[str, Any]:
     """Stitch the full A1 audio in frame sync and normalize it.
 
@@ -557,6 +602,7 @@ def build_normalized_dialogue_wav(
     if not is_shared_cache_disabled():
         try:
             _fingerprint = compute_video_fingerprint(source)
+            _source_size = int(source.stat().st_size)
             _timeline_key = hashlib.sha256(
                 json.dumps(
                     [
@@ -572,12 +618,17 @@ def build_normalized_dialogue_wav(
                         float(target_lufs),
                         float(true_peak_dbtp),
                         _fingerprint,
+                        _source_size,
                         _DIALOGUE_MICROFADE_VERSION,
                     ],
                     ensure_ascii=False,
                 ).encode("utf-8")
             ).hexdigest()
-            _cache_path = audio_cache_path(source, f"dialogue_{_timeline_key[:24]}")
+            _cache_path = _dialogue_cache_path(
+                source,
+                key=_timeline_key,
+                shared_cache_dir=shared_cache_dir,
+            )
         except Exception:  # noqa: BLE001 - cache is best-effort
             _cache_path = None
     if _cache_path is not None and _cache_path.is_file():
@@ -677,6 +728,7 @@ def build_normalized_dialogue_wav(
                     source,
                     work_dir,
                     timeout=_remaining(),
+                    shared_cache_dir=shared_cache_dir,
                 )
                 progress.update(
                     len(clips),

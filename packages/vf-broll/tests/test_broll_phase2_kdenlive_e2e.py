@@ -3059,3 +3059,107 @@ def test_apply_all_screen_map_records_no_non_screen_window_reason(
     assert entry["new_start_sec"] == pytest.approx(0.5)
     assert entry["new_end_sec"] == pytest.approx(1.5)
     assert entry["reason"] == "no_non_screen_window_available"
+
+
+def test_apply_broll_deduplicates_identical_prepared_video(
+    tmp_path: Path,
+) -> None:
+    base = _make_video(tmp_path / "dedup_base.mp4", seconds=6.0, color="blue")
+    clip = _make_video(tmp_path / "dedup_clip.mp4", seconds=3.0, color="green")
+    job_path = _job_fixture(tmp_path, base, duration_sec=6.0)
+    output = tmp_path / "dedup_out"
+    result = apply_broll_project(
+        output_dir=output,
+        job_state_path=job_path,
+        placements=[
+            BrollPlacement(
+                asset_id="dedup_a",
+                local_path=str(clip),
+                kind="video",
+                start_sec=0.5,
+                end_sec=2.0,
+                source_in_sec=0.0,
+                motion="static",
+                fit_mode="cover",
+            ),
+            BrollPlacement(
+                asset_id="dedup_b",
+                local_path=str(clip),
+                kind="video",
+                start_sec=2.2,
+                end_sec=3.7,
+                source_in_sec=0.0,
+                motion="static",
+                fit_mode="cover",
+            ),
+        ],
+    )
+    manifest = read_json_model(Path(result.manifest_path), StageManifest)
+    video_assets = [asset for asset in manifest.assets if asset.kind == "video"]
+    assert len(video_assets) == 2
+    assert video_assets[0].path == video_assets[1].path
+    prepared_files = list(Path(video_assets[0].path).parent.glob("*.mkv"))
+    assert len(prepared_files) == 1
+    root = ET.parse(result.kdenlive_path).getroot()
+    main_bin = root.find("playlist[@id='main_bin']")
+    chains = {
+        str(chain.get("id")): chain
+        for chain in root.findall("chain")
+        if chain.get("id")
+    }
+    mkv_chain_ids = {
+        str(entry.get("producer"))
+        for entry in main_bin.findall("entry")
+        if str(entry.get("producer")) in chains
+        and any(
+            str(prop.text or "").endswith(".mkv")
+            for prop in chains[str(entry.get("producer"))].findall("property")
+            if prop.get("name") == "resource"
+        )
+    }
+    assert len(mkv_chain_ids) == 1
+    file_hashes = [
+        str(
+            next(
+                (
+                    prop.text
+                    for prop in chains[chain_id].findall("property")
+                    if prop.get("name") in {"kdenlive:file_hash", "file_hash"}
+                ),
+                "",
+            )
+            or ""
+        )
+        for chain_id in mkv_chain_ids
+    ]
+    assert len(set(file_hashes)) == len(file_hashes)
+
+    distinct_out = tmp_path / "dedup_distinct_out"
+    apply_broll_project(
+        output_dir=distinct_out,
+        job_state_path=job_path,
+        placements=[
+            BrollPlacement(
+                asset_id="distinct_a",
+                local_path=str(clip),
+                kind="video",
+                start_sec=0.5,
+                end_sec=1.5,
+                source_in_sec=0.0,
+                motion="static",
+                fit_mode="cover",
+            ),
+            BrollPlacement(
+                asset_id="distinct_b",
+                local_path=str(clip),
+                kind="video",
+                start_sec=2.0,
+                end_sec=3.0,
+                source_in_sec=1.0,
+                motion="static",
+                fit_mode="cover",
+            ),
+        ],
+    )
+    distinct_assets = list(distinct_out.rglob("distinct_*.mkv"))
+    assert len(distinct_assets) == 2

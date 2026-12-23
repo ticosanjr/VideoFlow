@@ -1,6 +1,6 @@
 [project]
 name = "videoflow-studio"
-version = "1.0.6"
+version = "1.0.7"
 description = "VideoFlow Studio monorepo workspace"
 requires-python = ">=3.11"
 dependencies = []

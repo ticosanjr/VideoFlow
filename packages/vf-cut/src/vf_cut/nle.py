@@ -50,6 +50,22 @@ def _samples_to_frames(sample: int, plan: CutPlan) -> int:
     )
 
 
+def _audio_fade_frames(
+    samples: int,
+    duration_frames: int,
+    plan: CutPlan,
+) -> int:
+    if samples <= 0 or duration_frames < 2:
+        return 0
+    requested = _samples_to_frames(samples, plan)
+    upper = (
+        max(2, duration_frames // 2)
+        if duration_frames >= 4
+        else duration_frames
+    )
+    return min(max(2, requested), upper)
+
+
 def _kdenlive_audio_clips(plan: CutPlan) -> list[KdenliveClipItem]:
     clips: list[KdenliveClipItem] = []
     previous_end = -1
@@ -77,15 +93,15 @@ def _kdenlive_audio_clips(plan: CutPlan) -> list[KdenliveClipItem]:
                 source_in_frame=source_in,
                 duration_frames=duration,
                 av_group_key=segment.clip_id,
-                fade_in_frames=(
-                    _samples_to_frames(segment.fade_in_samples, plan)
-                    if segment.fade_in_samples > 0
-                    else 0
+                fade_in_frames=_audio_fade_frames(
+                    segment.fade_in_samples,
+                    duration,
+                    plan,
                 ),
-                fade_out_frames=(
-                    _samples_to_frames(segment.fade_out_samples, plan)
-                    if segment.fade_out_samples > 0
-                    else 0
+                fade_out_frames=_audio_fade_frames(
+                    segment.fade_out_samples,
+                    duration,
+                    plan,
                 ),
             )
         )

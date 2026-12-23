@@ -912,6 +912,7 @@ def apply_audio_project(
     vault_data_dir: str | Path | None = None,
     vault_runner: object | None = None,
     record_vault_use: bool = True,
+    shared_cache_dir: str | Path | None = None,
 ) -> AudioApplyResult:
     """Apply dialogue gain, ducked music and SFX to a Kdenlive envelope."""
     _apply_started = time.perf_counter()
@@ -1083,6 +1084,7 @@ def apply_audio_project(
             target_lufs=dialogue_target_lufs,
             true_peak_dbtp=-1.5,
             voice_polish=voice_polish,
+            shared_cache_dir=shared_cache_dir,
         )
         dialogue_wav_path_str = str(dialogue_dest.resolve())
         raw_measured = built.get("measured_lufs")

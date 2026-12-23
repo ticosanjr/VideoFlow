@@ -1610,6 +1610,99 @@ def test_face_tracker_zero_frames_cv2_falls_back_to_ffmpeg(
     assert points
 
 
+def test_face_tracker_rawvideo_fallback_without_cv2(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    video = tmp_path / "fallback_raw.mp4"
+    run_ffmpeg_safe(
+        [
+            find_ffmpeg(),
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=gray:s=640x360:d=2:r=30",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            str(video),
+        ],
+        timeout=120.0,
+        stage="shorts_fallback_raw_video",
+    )
+    monkeypatch.setattr(face_tracker, "cv2", None)
+    points, method, tracking = track_speaker_from_segments_detailed(
+        video,
+        [
+            {
+                "source_start_sec": 0.0,
+                "source_end_sec": 2.0,
+                "edited_start_sec": 0.0,
+                "duration_sec": 2.0,
+            }
+        ],
+        scene_map_speaker_x=0.72,
+    )
+    assert method == "scene_map_hint"
+    assert points
+    assert all(point.cx == pytest.approx(0.72) for point in points)
+    entry = tracking[0]
+    assert entry["frames_decoded"] >= 1
+    assert entry["frames_decoded"] <= 6
+    assert entry["mean_luma"] > 0.0
+    assert entry["tracking_mode"] == "scene_map_hint"
+    assert entry["reason"] == "inherited_scene_map_dominant_speaker_x"
+
+
+def test_profile_hint_fallback_uses_profile_hint_mode(
+    tmp_path: Path,
+) -> None:
+    video = tmp_path / "static_profile_hint.mp4"
+    run_ffmpeg_safe(
+        [
+            find_ffmpeg(),
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=black:s=640x360:d=2:r=30",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            str(video),
+        ],
+        timeout=120.0,
+        stage="shorts_profile_hint_video",
+    )
+
+    points, method, tracking = track_speaker_from_segments_detailed(
+        video,
+        [
+            {
+                "source_start_sec": 0.0,
+                "source_end_sec": 2.0,
+                "edited_start_sec": 0.0,
+                "duration_sec": 2.0,
+            }
+        ],
+        speaker_x_hint=0.61,
+    )
+    assert method == "manual_hint"
+    assert points
+    assert all(point.cx == pytest.approx(0.61) for point in points)
+    entry = tracking[0]
+    assert entry["tracking_mode"] == "profile_hint"
+    assert entry["frames_decoded"] >= 1
+    assert entry["reason"] == "manual_hint"
+
+
 def test_scene_map_speaker_x_produces_scene_map_hint_mode(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

@@ -98,6 +98,54 @@ _HIGH_RETENTION_KEN_BURNS: tuple[str, ...] = (
     "slide_in_bottom",
     "static",
 )
+_MIN_CAMERA_FX_SPACING_SEC = 2.5
+_MOGRAPH_READABLE_FLOORS: dict[str, float] = {
+    "lower_third": 4.5,
+    "kpi_counter": 4.5,
+    "kinetic_title": 4.5,
+    "callout_box": 5.5,
+    "news_card": 5.5,
+    "quote_card": 5.5,
+    "bar_chart": 6.5,
+    "line_chart": 6.5,
+    "donut_chart": 6.5,
+    "bullet_checklist": 6.5,
+    "code_block": 6.5,
+    "terminal_command": 5.5,
+    "architecture_flow": 6.5,
+    "prompt_card": 5.5,
+    "comparison_table": 7.5,
+    "timeline_steps": 7.5,
+}
+_MOGRAPH_WORD_SKIP_KEYS = frozenset({"accent_color", "color"})
+
+
+def _mograph_param_word_count(value: Any) -> int:
+    if isinstance(value, str):
+        return sum(
+            1 for token in value.split()
+            if any(character.isalnum() for character in token)
+        )
+    if isinstance(value, Mapping):
+        return sum(
+            _mograph_param_word_count(item)
+            for key, item in value.items()
+            if str(key) not in _MOGRAPH_WORD_SKIP_KEYS
+        )
+    if isinstance(value, (list, tuple, set)):
+        return sum(_mograph_param_word_count(item) for item in value)
+    return 0
+
+
+def _mograph_min_reading_sec(
+    template: str,
+    params: Mapping[str, Any] | None = None,
+) -> float:
+    """Mirror ``vf_mograph.templates.compute_min_readable_duration``."""
+    floor = _MOGRAPH_READABLE_FLOORS.get(str(template), 4.5)
+    words = _mograph_param_word_count(dict(params or {}))
+    by_words = min(12.0, round(words / 2.5 + 1.8, 1))
+    return max(floor, by_words)
 _BROLL_API_ENV_KEYS: tuple[str, ...] = (
     "PEXELS_API_KEY",
     "PIXABAY_API_KEY",
@@ -1997,6 +2045,46 @@ def _normalize_api_brolls(raw: Any) -> list[dict[str, Any]]:
     return deduped
 
 
+def _api_candidate_source_key(candidate: Mapping[str, Any]) -> str:
+    for key in (
+        "candidate_id",
+        "source_url",
+        "download_url",
+        "local_path",
+    ):
+        raw = str(candidate.get(key) or "").strip()
+        if raw:
+            return f"{key}:{raw}"
+    return "query:" + str(
+        candidate.get("query") or candidate.get("title") or ""
+    ).strip()
+
+
+def _select_distinct_source_candidate(
+    pool: Sequence[dict[str, Any]],
+    *,
+    cursor: int,
+    used_keys: set[str],
+    reuse_counts: dict[str, int],
+) -> tuple[dict[str, Any] | None, int, float]:
+    if not pool:
+        return None, cursor, 0.0
+    size = len(pool)
+    for offset in range(size):
+        index = (cursor + offset) % size
+        candidate = pool[index]
+        key = _api_candidate_source_key(candidate)
+        if key in used_keys:
+            continue
+        used_keys.add(key)
+        return candidate, index + 1, 0.0
+    index = cursor % size
+    candidate = pool[index]
+    key = _api_candidate_source_key(candidate)
+    reuse_counts[key] = reuse_counts.get(key, 0) + 1
+    return candidate, index + 1, 5.0 * float(reuse_counts[key])
+
+
 def _mograph_context_params(
     template: str,
     excerpt_text: str,
@@ -2314,6 +2402,137 @@ def _high_retention_event_duration(
     return round(max(minimum, min(desired, max(minimum, available))), 3)
 
 
+def _high_retention_broll_windows(
+    *,
+    broll_slot_map: Mapping[int, str],
+    starts: Sequence[float],
+    duration: float,
+    recipe: Any,
+    screen_windows: Sequence[tuple[float, float]],
+) -> list[tuple[float, float]]:
+    windows: list[tuple[float, float]] = []
+    broll_index = 0
+    for slot_index in sorted(broll_slot_map):
+        start = float(starts[slot_index])
+        next_start = (
+            float(starts[slot_index + 1])
+            if slot_index + 1 < len(starts)
+            else None
+        )
+        end = start + _high_retention_event_duration(
+            kind="broll",
+            start=start,
+            next_start=next_start,
+            duration=duration,
+            recipe=recipe,
+            index=broll_index,
+        )
+        end = min(end, duration)
+        if screen_windows and _overlaps_windows(start, end, screen_windows):
+            next_screen = min(
+                (
+                    screen_start
+                    for screen_start, _screen_end in screen_windows
+                    if screen_start > start + 1e-9
+                ),
+                default=None,
+            )
+            if next_screen is not None:
+                end = min(end, next_screen - 0.02)
+            if end - start < float(recipe.broll_duration_sec[0]):
+                continue
+        if end <= start:
+            continue
+        windows.append((start, end))
+        broll_index += 1
+    return windows
+
+
+def _high_retention_mograph_window(
+    *,
+    template: str,
+    start: float,
+    next_start: float | None,
+    duration: float,
+    recipe: Any,
+    index: int,
+    sentence_excerpt: Callable[[float, float], str],
+    screenshot_path: str,
+) -> tuple[float, str, dict[str, Any]] | None:
+    planned = _high_retention_event_duration(
+        kind="mograph",
+        start=start,
+        next_start=next_start,
+        duration=duration,
+        recipe=recipe,
+        index=index,
+    )
+    planned_end = min(duration, start + planned)
+    if planned_end <= start:
+        return None
+    excerpt = sentence_excerpt(start, planned_end)
+    params = _mograph_context_params(
+        template,
+        excerpt,
+        screenshot_path=screenshot_path,
+    )
+    minimum = _mograph_min_reading_sec(template, params)
+    maximum = float(recipe.mograph_duration_sec[1])
+    target = min(maximum, max(planned, minimum))
+    end = min(duration, start + target)
+    if end <= start:
+        return None
+    return end, excerpt, params
+
+
+def _select_high_retention_mograph_slots(
+    *,
+    candidates: Sequence[int],
+    starts: Sequence[float],
+    templates: Sequence[str],
+    broll_windows: Sequence[tuple[float, float]],
+    duration: float,
+    recipe: Any,
+    sentence_excerpt: Callable[[float, float], str],
+    screenshot_path: str,
+) -> list[int]:
+    selected: list[int] = []
+    previous_end = -1.0e9
+    for slot_index in candidates:
+        if len(selected) >= len(templates):
+            break
+        start = float(starts[slot_index])
+        if start < previous_end + 0.15 - 1e-9:
+            continue
+        template = templates[len(selected) % len(templates)]
+        next_start = (
+            float(starts[slot_index + 1])
+            if slot_index + 1 < len(starts)
+            else None
+        )
+        planned = _high_retention_mograph_window(
+            template=template,
+            start=start,
+            next_start=next_start,
+            duration=duration,
+            recipe=recipe,
+            index=len(selected),
+            sentence_excerpt=sentence_excerpt,
+            screenshot_path=screenshot_path,
+        )
+        if planned is None:
+            continue
+        end = planned[0]
+        if any(
+            start < broll_end - 1e-9 and end > broll_start + 1e-9
+            for broll_start, broll_end in broll_windows
+        ):
+            continue
+        selected.append(slot_index)
+        previous_end = end
+    return selected
+
+
 def _high_retention_windows(
     duration: float,
     screen_windows: Sequence[tuple[float, float]],
@@ -2397,6 +2616,8 @@ def build_api_broll_queries(
                 }
             )
             selected = [sentences[index] for index in indexes]
+    from vf_broll.slot_selector import sanitize_search_query_en
+
     queries: list[dict[str, Any]] = []
     seen: set[str] = set()
     for _start, _end, text in selected:
@@ -2408,7 +2629,11 @@ def build_api_broll_queries(
         ]
         if not words:
             continue
-        query = " ".join(words[:3]).strip()[:80]
+        raw_query = " ".join(words[:3]).strip()[:80]
+        query = sanitize_search_query_en(
+            raw_query,
+            fallback_index=len(queries),
+        )
         key = query.casefold()
         if not key or key in seen:
             continue
@@ -2417,7 +2642,7 @@ def build_api_broll_queries(
             {
                 "query": query,
                 "kind": "video" if len(queries) % 2 == 0 else "image",
-                "limit": 3,
+                "limit": 6,
                 "orientation": "landscape",
                 "context_text": text[:200],
             }
@@ -2427,9 +2652,12 @@ def build_api_broll_queries(
     if not queries:
         queries.append(
             {
-                "query": "video editing technology b-roll",
+                "query": sanitize_search_query_en(
+                    "video editing technology b-roll",
+                    fallback_index=0,
+                ),
                 "kind": "video",
-                "limit": 3,
+                "limit": 6,
                 "orientation": "landscape",
                 "context_text": "",
             }
@@ -2507,7 +2735,7 @@ def search_showcase_api_brolls(
         "--orientation",
         "landscape",
         "--limit",
-        "3",
+        "6",
         "--source-mode",
         "vault_first",
         "--allow-external-fallback",
@@ -3481,38 +3709,46 @@ def build_high_retention_showcase_plan(
             )
             remaining_indices.remove(chosen)
         remaining_sorted = sorted(remaining_indices, key=lambda idx: starts[idx])
+        mograph_templates = [
+            template_sequence[index % len(template_sequence)]
+            for index in range(mograph_min)
+        ]
+        broll_windows = _high_retention_broll_windows(
+            broll_slot_map=broll_slot_map,
+            starts=starts,
+            duration=resolved_duration,
+            recipe=recipe,
+            screen_windows=screen_windows,
+        )
+        mograph_slots = _select_high_retention_mograph_slots(
+            candidates=remaining_sorted,
+            starts=starts,
+            templates=mograph_templates,
+            broll_windows=broll_windows,
+            duration=resolved_duration,
+            recipe=recipe,
+            sentence_excerpt=_sentence_excerpt,
+            screenshot_path=screenshot_path,
+        )
+        if len(mograph_slots) < mograph_min:
+            mograph_slots = remaining_sorted[:mograph_min]
+        mograph_set = set(mograph_slots)
         if overlap_mograph:
             camera_slots = list(remaining_sorted)
-            mograph_slots = remaining_sorted[:mograph_min]
         else:
-            mograph_slots = remaining_sorted[:mograph_min]
-            camera_slots = remaining_sorted[mograph_min:]
-            extra_needed = max(0, camera_count - len(camera_slots))
-            if extra_needed:
-                camera_slots = remaining_sorted[-camera_count:]
-                mograph_slots = remaining_sorted[:mograph_min]
-        mograph_templates: list[str] = []
-        for index in range(mograph_min):
-            mograph_templates.append(
-                template_sequence[index % len(template_sequence)]
-            )
-        if mograph_slots:
-            # Anchor lower_third on a spoken sentence so captions collide
-            # deliberately and motion_apply records caption_collisions_avoided.
-            for position, slot_index in enumerate(mograph_slots):
-                slot_start = starts[slot_index]
-                if any(
-                    slot_start < sentence_end
-                    and slot_start + 3.0 > sentence_start
-                    for sentence_start, sentence_end, _text in sentences
-                ):
-                    if position != 0:
-                        mograph_slots = [
-                            slot_index,
-                            *mograph_slots[:position],
-                            *mograph_slots[position + 1 :],
-                        ]
-                    break
+            camera_slots = [
+                slot_index
+                for slot_index in remaining_sorted
+                if slot_index not in mograph_set
+            ]
+            if len(camera_slots) < camera_count:
+                for slot_index in remaining_sorted:
+                    if slot_index in camera_slots:
+                        continue
+                    camera_slots.append(slot_index)
+                    if len(camera_slots) >= camera_count:
+                        break
+                camera_slots.sort(key=lambda idx: starts[idx])
         api_candidates_by_kind: dict[str, list[dict[str, Any]]] = {}
         for candidate in api_pool:
             candidate_kind = str(candidate.get("kind") or "").casefold()
@@ -3521,6 +3757,8 @@ def build_high_retention_showcase_plan(
                     candidate
                 )
         api_used_by_kind: dict[str, int] = {}
+        used_source_keys: set[str] = set()
+        source_reuse_counts: dict[str, int] = {}
         broll_index = 0
         for slot_index in sorted(broll_slot_map):
             kind = broll_slot_map[slot_index]
@@ -3558,18 +3796,45 @@ def build_high_retention_showcase_plan(
             if end <= start:
                 continue
             records = videos if kind == "video" else images
-            record = records[broll_index % len(records)] if records else {
-                "id": 13 if kind == "video" else 23,
-                "tags": [],
-            }
+            if records:
+                unused_record = next(
+                    (
+                        item
+                        for offset in range(len(records))
+                        for item in (
+                            records[(broll_index + offset) % len(records)],
+                        )
+                        if f"vault:{item.get('id')}" not in used_source_keys
+                    ),
+                    None,
+                )
+                if unused_record is not None:
+                    record = unused_record
+                    used_source_keys.add(f"vault:{record.get('id')}")
+                else:
+                    record = records[broll_index % len(records)]
+                    key = f"vault:{record.get('id')}"
+                    source_reuse_counts[key] = (
+                        source_reuse_counts.get(key, 0) + 1
+                    )
+            else:
+                record = {
+                    "id": 13 if kind == "video" else 23,
+                    "tags": [],
+                }
             kind_api_candidates = api_candidates_by_kind.get(kind, [])
             api_candidate: dict[str, Any] | None = None
+            source_in_sec = 0.0
             if kind_api_candidates:
-                api_index = api_used_by_kind.get(kind, 0)
-                api_candidate = kind_api_candidates[
-                    api_index % len(kind_api_candidates)
-                ]
-                api_used_by_kind[kind] = api_index + 1
+                api_candidate, next_cursor, source_in_sec = (
+                    _select_distinct_source_candidate(
+                        kind_api_candidates,
+                        cursor=api_used_by_kind.get(kind, 0),
+                        used_keys=used_source_keys,
+                        reuse_counts=source_reuse_counts,
+                    )
+                )
+                api_used_by_kind[kind] = next_cursor
             if api_candidate is not None:
                 query = str(
                     api_candidate.get("query")
@@ -3577,6 +3842,25 @@ def build_high_retention_showcase_plan(
                     or _sentence_excerpt(start, end)
                 )
                 provider = str(api_candidate.get("provider") or "api")
+                if source_in_sec > 0.0:
+                    raw_duration = _as_float(
+                        api_candidate.get("duration_sec"),
+                        0.0,
+                    )
+                    if raw_duration > 0.0:
+                        source_in_sec = min(
+                            source_in_sec,
+                            max(0.0, raw_duration - (end - start)),
+                        )
+                    else:
+                        source_in_sec = 0.0
+                reason = (
+                    f"API b-roll {provider} "
+                    f"{'foto' if kind == 'image' else 'vídeo'} "
+                    f"{query}"
+                )
+                if source_in_sec > 0.0:
+                    reason += f" source_in_sec={source_in_sec:.3f}"
                 payload = {
                     "slot_id": f"broll_{broll_index + 1:02d}",
                     "start_sec": round(start, 3),
@@ -3592,11 +3876,7 @@ def build_high_retention_showcase_plan(
                     "pip_corner": (
                         "top_right" if broll_index % 2 == 0 else "top_left"
                     ),
-                    "reason": (
-                        f"API b-roll {provider} "
-                        f"{'foto' if kind == 'image' else 'vídeo'} "
-                        f"{query}"
-                    ),
+                    "reason": reason,
                 }
             else:
                 tag = _pick_allowed_tag(
@@ -3636,33 +3916,29 @@ def build_high_retention_showcase_plan(
                 if slot_index + 1 < slot_count
                 else None
             )
-            end = start + _high_retention_event_duration(
-                kind="mograph",
+            template = mograph_templates[
+                mograph_index % len(mograph_templates)
+            ]
+            planned = _high_retention_mograph_window(
+                template=template,
                 start=start,
                 next_start=next_start,
                 duration=resolved_duration,
                 recipe=recipe,
                 index=mograph_index,
+                sentence_excerpt=_sentence_excerpt,
+                screenshot_path=screenshot_path,
             )
-            if end > resolved_duration:
-                end = resolved_duration
-            if end <= start:
+            if planned is None:
                 continue
-            template = mograph_templates[
-                mograph_index % len(mograph_templates)
-            ]
-            excerpt = _sentence_excerpt(start, end)
+            end, excerpt, params = planned
             mographs_payload.append(
                 {
                     "slot_id": f"mograph_{mograph_index + 1:02d}",
                     "start_sec": round(start, 3),
                     "end_sec": round(end, 3),
                     "template": template,
-                    "params": _mograph_context_params(
-                        template,
-                        excerpt,
-                        screenshot_path=screenshot_path,
-                    ),
+                    "params": params,
                     "dock": (
                         "bottom"
                         if template in {"lower_third", "lower_third_card"}
@@ -3694,6 +3970,13 @@ def build_high_retention_showcase_plan(
             )
             if end > resolved_duration:
                 end = resolved_duration
+            if camera_index + 1 < len(camera_slots):
+                next_camera_start = float(starts[camera_slots[camera_index + 1]])
+                max_end = (
+                    next_camera_start - _MIN_CAMERA_FX_SPACING_SEC - 0.01
+                )
+                if max_end > start:
+                    end = min(end, max_end)
             if end <= start:
                 continue
             effect = effects_pool[camera_index % len(effects_pool)]
@@ -4948,6 +5231,21 @@ def _run_engine(
         job_payload=job.model_dump(mode="json"),
         api_info=api_broll_info,
     )
+    real_plan_path = _plan_path_for_job_state(job_path)
+    real_plan_payload = (
+        _read_json_object_safe(real_plan_path)
+        if real_plan_path is not None
+        else {}
+    )
+    raw_verify_passed = real_plan_payload.get("verify_passed")
+    if not isinstance(raw_verify_passed, bool):
+        verify_summary_raw = real_plan_payload.get("verify_summary")
+        raw_verify_passed = (
+            verify_summary_raw.get("verify_passed")
+            if isinstance(verify_summary_raw, Mapping)
+            else None
+        )
+    real_verify_passed = raw_verify_passed is True
     return {
         "ok": True,
         "engine": engine,
@@ -4975,6 +5273,8 @@ def _run_engine(
             3,
         ),
         "kdenlive_valid": True,
+        "verify_passed": bool(real_verify_passed),
+        "cut_plan_path": str(real_plan_path or ""),
         "metrics": {
             "edited_duration_sec": round(duration, 6),
             "segment_count": len(transcript_doc.get("sentences") or []),
@@ -5346,6 +5646,13 @@ def _build_comparison(
         "decup_origin": {
             engine_name: _decup_origin_for_summary(
                 engines.get(engine_name) or {}
+            )
+            for engine_name in ("vf_cut", "vf_decup")
+        },
+        "verify_passed": {
+            engine_name: bool(
+                (engines.get(engine_name) or {}).get("verify_passed")
+                is True
             )
             for engine_name in ("vf_cut", "vf_decup")
         },
@@ -8317,7 +8624,7 @@ def _write_dashboard(
     )
     content = (
         "<!doctype html>\n<html lang=\"pt-BR\"><head><meta charset=\"utf-8\">"
-        "<title>VideoFlow 1.0.6 — Showcase Dual</title>"
+        "<title>VideoFlow 1.0.7 — Showcase Dual</title>"
         "<style>body{font-family:system-ui,sans-serif;margin:24px;"
         "background:#0f172a;color:#f8fafc;}a{color:#38bdf8;}"
         "ul{line-height:1.9;}.composite-banner{padding:12px 16px;"
@@ -8327,7 +8634,7 @@ def _write_dashboard(
         ".composite-banner.fail{background:#fee2e2;}pre{white-space:pre-wrap;}"
         "</style></head><body>"
         f"{banner}"
-        "<h1>VideoFlow 1.0.6 — Showcase Dual</h1>"
+        "<h1>VideoFlow 1.0.7 — Showcase Dual</h1>"
         f"<p>Status composto: <strong>{_escape(composite_label)}</strong>"
         f" · melt_executed: {_escape(report.get('melt_executed'))}"
         f" · missing_effects: {_escape(report.get('missing_effects'))}</p>"
@@ -8891,6 +9198,38 @@ def _write_legacy_deliverables(
         "youtube_upload_root": str(youtube_root.resolve()),
     }
     return paths, attributions
+
+
+def _sync_showcase_run_summaries(
+    showcase_out: Path,
+    validation_payload: Mapping[str, Any],
+) -> list[str]:
+    """Sync engine run_summary validation verdict with showcase final report."""
+    validation_ok = validation_payload.get("ok") is True
+    raw_errors = validation_payload.get("errors")
+    validation_errors = (
+        [str(item) for item in raw_errors]
+        if isinstance(raw_errors, list)
+        else []
+    )
+    updated: list[str] = []
+    for engine in ("vf_cut", "vf_decup"):
+        summary_path = showcase_out / engine / "run_summary.json"
+        if not summary_path.is_file():
+            continue
+        try:
+            payload = json.loads(
+                summary_path.read_text(encoding="utf-8-sig")
+            )
+        except (OSError, ValueError, json.JSONDecodeError):
+            continue
+        if not isinstance(payload, dict):
+            continue
+        payload["validation_ok"] = validation_ok
+        payload["validation_errors"] = list(validation_errors)
+        _write_json_atomic(summary_path, payload)
+        updated.append(str(summary_path.resolve()))
+    return updated
 
 
 def _write_final_validation_report(
@@ -9476,6 +9815,8 @@ def run_showcase(
                     "words_kept": 0,
                     "elapsed_sec": 0.0,
                     "kdenlive_valid": False,
+                    "verify_passed": False,
+                    "cut_plan_path": "",
                     "metrics": {},
                     "decup_origin": (
                         "pre_revised" if pre_revised else "native"
@@ -10174,6 +10515,10 @@ def run_showcase(
         legacy_paths["final_validation_report_root"] = str(
             final_validation_root.resolve()
         )
+        _sync_showcase_run_summaries(
+            showcase_out,
+            final_validation_payload,
+        )
         for key, value in legacy_paths.items():
             if key == "thumbnails":
                 outputs["thumbnails"] = value
@@ -10206,6 +10551,18 @@ def run_showcase(
             "ok": bool(pipeline_ok and all_gates_passed),
             "ok_with_golden_alert": ok_with_golden_alert,
             "pipeline_ok": pipeline_ok,
+            "validation_ok": bool(final_validation_payload.get("ok")),
+            "validation_errors": [
+                str(item)
+                for item in (
+                    final_validation_payload.get("errors") or []
+                )
+            ]
+            if isinstance(
+                final_validation_payload.get("errors"),
+                list,
+            )
+            else [],
             "composite_status": composite_status,
             "allow_golden_alert": bool(allow_golden_alert),
             "retention_pacing": retention_pacing,

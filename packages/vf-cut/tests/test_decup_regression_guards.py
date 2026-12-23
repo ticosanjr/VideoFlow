@@ -173,7 +173,7 @@ def _auto_apply_with_action(
     )
 
 
-def test_confirmed_drop_suppresses_take_inversion_warning() -> None:
+def test_confirmed_drop_keeps_take_inversion_warning() -> None:
     earlier = _word_clip(
         105,
         "a empresa nao sabia do problema",
@@ -207,10 +207,68 @@ def test_confirmed_drop_suppresses_take_inversion_warning() -> None:
         {106},
         source_clips=[earlier, later],
     )
-    assert not any(
+    assert any(
         warning.clip_id == 106 and "Inversão de take" in warning.note
         for warning in confirmed
     )
+
+
+def test_confirmed_take_inversion_still_blocks_export(
+    tmp_path: Path,
+) -> None:
+    earlier = _word_clip(
+        1,
+        "a empresa nao sabia do problema",
+        0.0,
+        2.0,
+    )
+    later = _word_clip(
+        2,
+        "a empresa nao sabia do problema e o advogado respondeu "
+        "que o contrato tinha sido assinado",
+        2.5,
+        6.0,
+    )
+    info = _fake_media(tmp_path, total_frames=240)
+    work = tmp_path / "work_inversion_export"
+    _write_work_files(work, info, [earlier, later])
+
+    payload = mcp_server._plan_impl(
+        str(work),
+        "balanced",
+        "hard",
+        120,
+        True,
+        None,
+        None,
+        None,
+        None,
+        True,
+        False,
+        False,
+        discard_clip_ids=[2],
+        confirm_drop_clip_ids=[2],
+        require_full_read=False,
+    )
+
+    assert payload["ok"] is True
+    assert payload["status"] == "needs_confirmation"
+    warnings = payload["destructive_drop_warnings"]
+    assert isinstance(warnings, list)
+    assert any(
+        warning["clip_id"] == 2
+        and "Inversão de take" in warning["note"]
+        for warning in warnings
+    )
+
+    export = mcp_server._export_impl(
+        str(work),
+        str(tmp_path / "exports"),
+        ["preview"],
+        dry_run=True,
+    )
+    assert export["ok"] is False
+    assert export["error_code"] == "destructive_drop_unconfirmed"
 
 
 def test_clean_plan_status_is_promoted_from_needs_review(
@@ -1275,7 +1333,7 @@ def test_phase2_fluent_emphatic_and_parallel_lists_not_internal_restart() -> Non
     ) == []
 
 
-def test_phase2_trim_guard_moves_determiner_and_trailing_connector() -> None:
+def test_phase2_trim_guard_preserves_start_and_moves_trailing_connector() -> None:
     start_clip = _word_clip(
         71,
         "texto anterior Um modelo completo Um modelo melhor",
@@ -1291,8 +1349,8 @@ def test_phase2_trim_guard_moves_determiner_and_trailing_connector() -> None:
         {71: start_clip},
     )
     assert start_validated is not None
-    assert start_validated["trim_start_at_word_index"] == 5
-    assert start_validated["expected_start_word"] == "Um"
+    assert start_validated["trim_start_at_word_index"] == 6
+    assert start_validated["expected_start_word"] == "modelo"
 
     end_clip = _word_clip(
         94,

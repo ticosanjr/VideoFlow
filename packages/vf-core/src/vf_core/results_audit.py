@@ -593,42 +593,58 @@ def _check_review_patch_paths(
                 )
 
 
+def _is_showcase_aggregate_validation(
+    payload: Mapping[str, Any],
+) -> bool:
+    return "pipeline_ok" in payload and "all_gates_passed" in payload
+
+
 def _check_validation_consistency(
     builder: _AuditBuilder,
     run_summaries: Sequence[tuple[str, Any]],
     final_validations: Sequence[tuple[str, Any]],
     showcase_reports: Sequence[tuple[str, Any]],
 ) -> None:
+    aggregate_validations = [
+        (relative, payload)
+        for relative, payload in final_validations
+        if isinstance(payload, Mapping)
+        and _is_showcase_aggregate_validation(payload)
+    ]
+    has_aggregate = bool(aggregate_validations)
     final_oks: list[tuple[str, bool]] = []
     for relative, payload in final_validations:
         if not isinstance(payload, Mapping):
+            continue
+        if has_aggregate and not _is_showcase_aggregate_validation(payload):
             continue
         ok_value = payload.get("ok")
         if isinstance(ok_value, bool):
             final_oks.append((relative, ok_value))
     showcase_oks: list[tuple[str, str, bool]] = []
-    for relative, payload in showcase_reports:
-        if not isinstance(payload, Mapping):
-            continue
-        for container_key in ("validation", "long_validation"):
-            container = payload.get(container_key)
-            if not isinstance(container, Mapping):
+    if not has_aggregate:
+        for relative, payload in showcase_reports:
+            if not isinstance(payload, Mapping):
                 continue
-            for engine, item in container.items():
-                if isinstance(item, Mapping):
-                    ok_value = item.get("ok")
-                    if isinstance(ok_value, bool):
-                        showcase_oks.append(
-                            (
-                                relative,
-                                f"{container_key}.{engine}.ok",
-                                ok_value,
+            for container_key in ("validation", "long_validation"):
+                container = payload.get(container_key)
+                if not isinstance(container, Mapping):
+                    continue
+                for engine, item in container.items():
+                    if isinstance(item, Mapping):
+                        ok_value = item.get("ok")
+                        if isinstance(ok_value, bool):
+                            showcase_oks.append(
+                                (
+                                    relative,
+                                    f"{container_key}.{engine}.ok",
+                                    ok_value,
+                                )
                             )
+                    elif isinstance(item, bool):
+                        showcase_oks.append(
+                            (relative, f"{container_key}.{engine}", item)
                         )
-                elif isinstance(item, bool):
-                    showcase_oks.append(
-                        (relative, f"{container_key}.{engine}", item)
-                    )
     for relative, payload in run_summaries:
         if not isinstance(payload, Mapping):
             continue
@@ -1440,15 +1456,30 @@ def _check_final_validations(
         editorial = payload.get("editorial_checks")
         if isinstance(editorial, Mapping):
             for key, value in editorial.items():
-                if value is False:
-                    builder.add_warning(
-                        mcp=_infer_mcp_from_text(str(key), default=mcp),
-                        code="editorial_check_failed",
-                        detail=f"Editorial check falhou: {key}=False",
-                        reference=(
-                            f"{relative}:editorial_checks.{key}=False"
-                        ),
-                    )
+                if not isinstance(value, bool):
+                    continue
+                key_text = str(key)
+                key_lower = key_text.casefold()
+                is_defect_key = (
+                    key_lower.endswith("_detected")
+                    or key_lower.startswith("has_")
+                )
+                failed = value is True if is_defect_key else value is False
+                if not failed:
+                    continue
+                value_text = _fmt_value(value)
+                builder.add_warning(
+                    mcp=_infer_mcp_from_text(key_text, default=mcp),
+                    code="editorial_check_failed",
+                    detail=(
+                        f"Editorial check falhou: "
+                        f"{key_text}={value_text}"
+                    ),
+                    reference=(
+                        f"{relative}:editorial_checks.{key_text}="
+                        f"{value_text}"
+                    ),
+                )
         if payload.get("attributions_complete") is False:
             builder.add_warning(
                 mcp="vf-broll",
@@ -2295,22 +2326,25 @@ def _audit_kdenlive_document(
             for entry in track.get("entries") or []
             if str(entry.get("resource") or entry.get("clipname") or "")
         ]
-        combined = " ".join(resources).casefold()
-        looks_broll = any(
-            token in combined
-            for token in ("broll", "b_roll", "b-roll")
-        )
-        looks_motion = any(
-            token in combined
-            for token in ("motion", "mograph")
-        ) or any(
-            str(resource).split("?", 1)[0].casefold().endswith(".webm")
-            for resource in resources
-        )
-        looks_pip = any(
-            token in combined
-            for token in ("pip", "facepip", "face_pip", "narrator_pip")
-        )
+        looks_broll = False
+        looks_motion = False
+        looks_pip = False
+        for resource in resources:
+            lowered = str(resource).split("?", 1)[0].casefold()
+            if "facepip" in lowered or "face_pip" in lowered:
+                # facepip resources live under assets/broll in some
+                # projects but are semantically V4 PiP, never B-roll.
+                looks_pip = True
+                continue
+            if any(token in lowered for token in ("broll", "b_roll", "b-roll")):
+                looks_broll = True
+            if (
+                any(token in lowered for token in ("motion", "mograph"))
+                or lowered.endswith(".webm")
+            ):
+                looks_motion = True
+            if any(token in lowered for token in ("pip", "narrator_pip")):
+                looks_pip = True
         lowered_name = track_name.casefold()
         name_says_motion = (
             "motion" in lowered_name or "mograph" in lowered_name
@@ -2326,6 +2360,10 @@ def _audit_kdenlive_document(
         if name_says_motion and looks_broll and not looks_motion:
             reasons.append(
                 f"trilha '{track_name}' contém B-roll em vez de Motion"
+            )
+        if name_says_motion and looks_pip and not looks_motion:
+            reasons.append(
+                f"trilha '{track_name}' contém PiP em vez de Motion"
             )
         if name_says_pip and looks_motion and not looks_pip:
             reasons.append(
@@ -2655,6 +2693,47 @@ def _kdenlive_looks_short(path: Path) -> bool:
     return "short" in text
 
 
+_SHORT_IDENTITY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "short_derived_9x16",
+        re.compile(r"short[_-]?(?:derived|derivado)"),
+    ),
+    ("short_standalone_9x16", re.compile(r"short[_-]?standalone")),
+    ("short_01", re.compile(r"short[_-]?0?1(?![0-9])")),
+    ("short_02", re.compile(r"short[_-]?0?2(?![0-9])")),
+    ("short_03", re.compile(r"short[_-]?0?3(?![0-9])")),
+)
+
+
+def _is_intermediate_kdenlive_path(path: str | Path) -> bool:
+    parts = [part.casefold() for part in Path(path).parts]
+    return any(part == "stages" for part in parts[:-1])
+
+
+def _short_canonical_identity(path: Path) -> str:
+    candidates = [path.stem.casefold()]
+    candidates.extend(
+        part.casefold() for part in reversed(path.parent.parts)
+    )
+    for candidate in candidates:
+        for canonical, pattern in _SHORT_IDENTITY_PATTERNS:
+            if pattern.search(candidate):
+                return canonical
+    try:
+        return f"path:{path.resolve()}"
+    except OSError:
+        return f"path:{path}"
+
+
+def _short_representative_key(path: Path) -> tuple[int, str]:
+    try:
+        resolved = path.resolve()
+    except OSError:
+        resolved = path
+    parent_parts = {part.casefold() for part in resolved.parts[:-1]}
+    return (1 if "kdenlive" in parent_parts else 0, str(resolved))
+
+
 def _xml_source_window_for_path(
     path: Path,
 ) -> tuple[tuple[tuple[str, str], ...], str]:
@@ -2731,21 +2810,69 @@ def audit_kdenlive_xml(
                     if Path(candidate).expanduser().resolve() != path.resolve()
                     and Path(candidate).is_file()
                 ]
+            peers = [
+                peer
+                for peer in peers
+                if not _is_intermediate_kdenlive_path(peer)
+                and _kdenlive_looks_short(peer)
+            ]
+            current_identity = _short_canonical_identity(path)
+            same_identity_paths = [
+                path,
+                *[
+                    peer
+                    for peer in peers
+                    if _short_canonical_identity(peer) == current_identity
+                ],
+            ]
+            representative_path = min(
+                same_identity_paths,
+                key=_short_representative_key,
+            )
+            try:
+                is_representative = (
+                    path.resolve() == representative_path.resolve()
+                )
+            except OSError:
+                is_representative = path == representative_path
             duplicate_peers: list[tuple[str, str, str]] = []
-            for peer in peers:
-                if not _kdenlive_looks_short(peer):
-                    continue
-                peer_window, peer_v1_id = _xml_source_window_for_path(peer)
-                if peer_window != current_window:
-                    continue
-                peer_display = (
-                    str(peer_display_map.get(peer) or peer_display_map.get(str(peer)) or peer)
-                    if peer_display_map is not None
-                    else str(peer)
-                )
-                duplicate_peers.append(
-                    (peer_display, peer_v1_id, str(peer))
-                )
+            if is_representative:
+                peers_by_identity: dict[
+                    str,
+                    tuple[tuple[int, str], str, str, str],
+                ] = {}
+                for peer in peers:
+                    peer_identity = _short_canonical_identity(peer)
+                    if peer_identity == current_identity:
+                        continue
+                    peer_window, peer_v1_id = _xml_source_window_for_path(peer)
+                    if peer_window != current_window:
+                        continue
+                    peer_display = (
+                        str(
+                            peer_display_map.get(peer)
+                            or peer_display_map.get(str(peer))
+                            or peer
+                        )
+                        if peer_display_map is not None
+                        else str(peer)
+                    )
+                    candidate = (
+                        _short_representative_key(peer),
+                        peer_display,
+                        peer_v1_id,
+                        str(peer),
+                    )
+                    previous = peers_by_identity.get(peer_identity)
+                    if previous is None or candidate[0] < previous[0]:
+                        peers_by_identity[peer_identity] = candidate
+                duplicate_peers = [
+                    (display, v1_id, raw_path)
+                    for _key, display, v1_id, raw_path in sorted(
+                        peers_by_identity.values(),
+                        key=lambda item: (item[1], item[3]),
+                    )
+                ]
             if duplicate_peers:
                 peer_items = sorted(
                     [*duplicate_peers, (display, current_v1_id, str(path))]
@@ -3044,10 +3171,13 @@ def audit_results(
         (path, relative)
         for path, relative in artifact_files
         if path.suffix.lower() == ".kdenlive"
+        and not _is_intermediate_kdenlive_path(relative)
     ]
     for path, relative in artifact_files:
-        builder.artifacts_scanned.append(relative)
         suffix = path.suffix.lower()
+        if suffix == ".kdenlive" and _is_intermediate_kdenlive_path(relative):
+            continue
+        builder.artifacts_scanned.append(relative)
         if suffix == ".json":
             payload, error = _read_json(path)
             if payload is None:

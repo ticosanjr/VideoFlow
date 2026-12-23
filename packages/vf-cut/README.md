@@ -5,36 +5,38 @@ vídeos falados. Detecta fala com gate dual-band, transcreve apenas os clipes,
 planeja cortes determinísticos, aplica guardas editoriais, exporta o
 projeto Kdenlive e, opt-in, MP4 `preview`/`final` renderizado via melt.
 
-## Instalação em 2 passos
+## Instalação no monorepo VideoFlow Studio
 
-O fluxo oficial é o instalador unificado da raiz
-(`instalar_videoflow.bat`), que instala `vf-core[asr]`, `vf-cut[align]` e
-`vf-captions[asr]`, valida os três e configura `TesteRapido/` com todos os
-MCPs. Os bats deste pacote são wrappers de compatibilidade.
+O fluxo oficial é o instalador unificado da raiz (`instalar_videoflow.bat`),
+que valida `uv`, FFmpeg/ffprobe e as dependências do workspace, e o preparador
+`preparar_pasta_videoflow.bat`. O health prova um forward real do CTC e mostra
+`aligner.probe.ok`/`device_used`; ele **não** pergunta pasta de projeto e
+**não** instala Qwen.
 
 1. **Instalar o motor (uma única vez):**
-   dê duplo clique em `instalar_vf_cut.bat`.
-   O script instala/valida `uv`, roda `uv sync --extra align`, verifica
-   FFmpeg/ffprobe e executa `vf-cut health`. O health agora prova um forward
-   real do CTC e mostra `aligner.probe.ok`/`device_used`; ele **não** pergunta
-   pasta de projeto e **não** instala Qwen.
+   execute `instalar_videoflow.bat` na raiz do monorepo.
 
 2. **Preparar cada pasta de edição:**
    execute:
    ```bat
-   preparar_pasta_vf_cut.bat "C:\Edicao\Meu Video"
+   preparar_pasta_videoflow.bat "C:\Edicao\Meu Video"
    ```
-   Sem argumento, o script pede o caminho. Ele registra o MCP apenas em
-   `<pasta>\opencode.json`, copia o `AGENTS.md` e preserva configurações
+   Sem argumento, o script pede o caminho. O preparador registra o MCP apenas
+   em `<pasta>\opencode.json`, copia o `AGENTS.md` e preserva configurações
    existentes.
 
 Requisitos: Windows 11 x64 ou Linux, Python >= 3.11, `uv`, FFmpeg/ffprobe no
 PATH e internet na primeira execução. O modelo Whisper `large-v3` é baixado no
 primeiro `cut_analyze`.
 
-No Windows, o instalador encerra `vf-cut-mcp.exe`, seta `PYTHONUTF8=1` e
-`PYTHONIOENCODING=utf-8` e grava essas variáveis no `opencode.json`; o
-`setup_local.py` preserva outras configurações existentes.
+No Windows, o instalador unificado encerra `vf-cut-mcp.exe`, seta
+`PYTHONUTF8=1` e `PYTHONIOENCODING=utf-8`; o `setup_local.py` preserva outras
+configurações existentes.
+
+Os antigos wrappers de pacote `instalar_vf_cut.bat` e
+`preparar_pasta_vf_cut.bat` não são distribuídos neste monorepo; use os
+scripts unificados da raiz (`instalar_videoflow.bat`,
+`preparar_pasta_videoflow.bat` e `videoflow.bat`).
 
 ## Arquitetura real v5.5.0
 
@@ -104,7 +106,10 @@ No Windows, o instalador encerra `vf-cut-mcp.exe`, seta `PYTHONUTF8=1` e
    `preview`/`final` MP4 opt-in renderizando o `.kdenlive` gerado via
    melt — fail-closed `melt_missing` sem melt — com validação de
    frames/duração; exports concorrentes são serializados por lock de
-   `work_dir`. Targets legados retornam `unsupported_export_target`.
+   `work_dir`. Targets legados retornam `unsupported_export_target`. No
+   Kdenlive, `nle._audio_fade_frames` garante mínimo de 2 frames para fades de
+   áudio positivos (compatível com `vf_core.kdenlive`); clipes de 1 frame não
+   recebem filtro inválido.
 10. **Autonomia**: `AGENTS.md` define um único bloco inicial com
     `tight` + `hard` + `kdenlive` (`preview`/`final` são opt-in via melt); depois disso, zero perguntas até
     o export.
@@ -114,9 +119,10 @@ No Windows, o instalador encerra `vf-cut-mcp.exe`, seta `PYTHONUTF8=1` e
 `planner.py` ficou como orquestrador (<= 650 linhas) e delega para módulos sem
 import circular: `planner_trims.py` (cortes acústicos e trims),
 `planner_gates.py` (gate triplo, guardas e cobertura), `planner_reports.py`
-(auditoria, review script e CSV) e `planner_build.py` (quantização, grupos,
-J/L-cut e montagem do `CutPlan`). Todos os símbolos continuam re-exportados
-por `vf_cut.planner`.
+(auditoria, review script e CSV), `planner_build.py` (quantização, grupos,
+J/L-cut e montagem do `CutPlan`) e `planner_cache.py` (cache compartilhado de
+análise, cache visual de long gaps e campos de gate). Todos os símbolos
+continuam re-exportados por `vf_cut.planner` sem quebrar monkeypatch.
 
 Ajustes editoriais/acústicos da v4.3.0:
 
@@ -143,21 +149,18 @@ Ajustes editoriais/acústicos da v4.3.0:
 6. `planner_gates` blinda `C56`, `C88`, `C90`, `C98`, `C61`, `C89`, `C34`,
    `C69`, `C10`, `C58` e `C120→C124`.
 
-### Instaladores separados v5.5.0
+### Instalação no monorepo
 
-O core e o cut têm instaladores e pastas independentes:
+A instalação é única na raiz do monorepo: `instalar_videoflow.bat`,
+`preparar_pasta_videoflow.bat` e `videoflow.bat`. Não há wrappers `.bat`
+próprios dentro de `packages/vf-cut`; o fluxo separado anterior com
+`instalar_vf_cut.bat`/`preparar_pasta_vf_cut.bat` e instaladores próprios de
+`vf-core` foi substituído pelo instalador unificado. A ponte entre motores
+continua sendo feita pelos arquivos `edited_transcript.json` e `job_state.json`
+gerados no `cut_plan`/`cut_export`.
 
-- **vf-core:** `instalar_vf_core.bat` e `preparar_pasta_vf_core.bat`
-  instalam/validam o `vf-core` e criam `work/`, `output/`, `vf_core.json` e
-  `VF_CORE_GUIDE.md`, sem registrar MCP e sem tocar no `opencode.json` global.
-- **vf-cut:** `instalar_vf_cut.bat` e `preparar_pasta_vf_cut.bat` continuam
-  responsáveis pelo motor de decupagem, MCP local e projeto de edição.
-
-A ponte entre os dois é feita pelos arquivos `edited_transcript.json` e
-`job_state.json` gerados no `cut_plan`/`cut_export`.
-
-**Aplicando o preset v5.5.0:** rode `instalar_vf_cut.bat` e
-`preparar_pasta_vf_cut.bat` uma vez; depois rode
+**Aplicando o preset v5.5.0:** rode `instalar_videoflow.bat` e
+`preparar_pasta_videoflow.bat` uma vez; depois rode
 `cut_health(work_dir, probe_aligner=True)` e confirme `aligner.probe.ok: true`.
 O `opencode.json` deve conter `PYTHONUTF8=1` e `PYTHONIOENCODING=utf-8`.
 Use `cut_analyze(..., force=True)` se o extra `align` tiver mudado; nas
@@ -234,24 +237,24 @@ O comando grava `benchmark_report.json` e `benchmark_report.md`.
 ## Instalação manual
 
 ```bash
-uv sync --extra align
-uv run vf-cut health
+uv sync --all-packages --all-extras --all-groups
+uv run --project packages/vf-cut vf-cut health
 ```
 
 O alinhador CTC usa o extra `align` (PyTorch + transformers) e monta o
 processor com `Wav2Vec2FeatureExtractor` + `Wav2Vec2CTCTokenizer`; não usa
 `pyctcdecode` nem `kenlm`. Há fallback CPU, mas CUDA é recomendado para os
-clipes aparados. O backend opcional `crisper_whisper` usa:
+clipes aparados. O backend opcional `crisper_whisper` é instalado pelo mesmo
+sync do workspace:
 
 ```bash
-uv sync --extra crisper
+uv sync --all-packages --all-extras --all-groups
 ```
 
 ## Validação
 
 ```bash
-uv run ruff check src tests
-uv run pytest -q
-uv run vf-cut health
-uv sync --dry-run --extra align --python-platform x86_64-pc-windows-msvc
+uv run --project packages/vf-cut ruff check src tests
+uv run --project packages/vf-cut pytest -q
+uv run --project packages/vf-cut vf-cut health
 ```

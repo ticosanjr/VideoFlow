@@ -1,4 +1,4 @@
-# VideoFlow 1.0.6
+# VideoFlow 1.0.7
 
 Monorepo modular para edição editorial automatizada com Kdenlive-first
 (`2b`, sem MP4 intermediário por padrão): decupagem por dois motores
@@ -9,8 +9,43 @@ ducking/SFX, legendas nativas `.ass`, Shorts `9:16`, showcase contínuo de alta
 retenção (4–8 s, sem buracos > 12 s), auditoria XML de `.kdenlive` no
 `/resultados` e orquestração em CLI JSON.
 
-### Entregas da versão 1.0.6
+### Entregas principais
 
+- **Tracking e PiP em Shorts (`vf-shorts`/`vf-core`):** cascata
+  `face -> saliency -> scene_map_hint -> profile_hint -> center` com fallback
+  FFmpeg `rawvideo rgb24` (`-ss` antes de `-i`, `scale=320:-2`, timestamps
+  clampados e até 6 amostras); `SceneMap.dominant_speaker_x` é herdado em todos
+  os modos, o tracking é cacheado por janela e `facepip` vira `AssetEntry` da
+  trilha `V4 PiP` (`z_hint=35`, `meta["role"]="face_pip"`).
+- **Anti-flash de `camera_fx` (`vf-core`/`vf-mograph`/showcase):**
+  `_heal_camera_fx_flash_gaps` fecha lacunas `< 2.0 s` (inclusive corridas de
+  clipes sem `qtblend` e clipes de 1 frame) sem tocar descansos `>= 2.0 s`;
+  `MIN_CAMERA_FX_GAP_SEC=2.5`, janelas contínuas espaçadas e piso de tempo de
+  leitura dos MoGraphs.
+- **Decupagem robusta (`vf-cut`/`vf-decup`):**
+  `_coalesce_short_internal_gaps` com teto `0,32 s` e checagem acústica
+  obrigatória; `_split_internal_dead_silences` remove silêncios internos
+  contínuos `> 0,55 s`; patches de revisão arquivados atomicamente em
+  `review_patches/` com `review_patch_sha256` (arquivo original preservado) e
+  recompilação de `edited_transcript.json` com falha fechada
+  `transcript_duration_drift` se a duração divergir.
+- **B-roll e Project Bin (`vf-broll`/showcase):**
+  `sanitize_search_query_en` gera queries EN com termos de cena preservando a
+  original no candidato; Unsplash envia/filtra `orientation`; circuit breaker
+  abre no primeiro `429` para `openverse`/`wikimedia`; assets preparados
+  `.mkv` são deduplicados por chave determinística com
+  registry/pending/lock (zero `duplicate_bin_file_hash`) e o `search-batch` usa
+  `limit=6` com seleção distinta de fontes.
+- **`/resultados`, validação e áudio (`vf-core`/`vf-orchestrator`/`vf-audio`):**
+  polaridade correta de `editorial_checks` (`*_detected`/`has_*` falham só em
+  `True`), snapshots `_dados/intermediarios/stages/*.kdenlive` ignorados,
+  identidade canônica de Shorts deduplicada antes de
+  `short_duplicate_source_window`, `facepip` classificado como PiP no
+  `track_name_mismatch`, paridade estrita
+  `run_summary.validation_ok == final_validation_report.ok` (sincronizada
+  também no showcase) e cache de diálogo estável por fingerprint de
+  conteúdo/tamanho + `(voice_polish, target_lufs, true_peak, timeline)`,
+  independente de `output_dir`/diretórios temporários.
 - **Kdenlive/trilhas:** nomes semânticos `V1 Principal`, `V2 B-Roll`,
   `V3 Motion`, `V4 PiP` (excedentes `V2b`/`V3b`/`V4b`, sem `V6`), `camera_fx`
   contínuo em micro-clipes, `drop_out` órfão suavizado e guias de capítulos
@@ -34,7 +69,7 @@ retenção (4–8 s, sem buracos > 12 s), auditoria XML de `.kdenlive` no
 
 ## Instalação rápida (Windows)
 
-1. Extraia o ZIP de release (`releases/videoflow-studio-v1.0.6-windows.zip`).
+1. Extraia o ZIP de release (`releases/videoflow-studio-v1.0.7-windows.zip`).
 2. Execute `instalar_videoflow.bat` (duplo clique) na raiz extraída. O instalador otimizado:
    - faz pré-check fail-fast de `uv`, `ffmpeg` e `ffprobe`;
    - importa chaves legadas de `Legado/VF_Studio/.env` e `Legado/BRolling/.env` para `~/.vf-studio/.env` sem sobrescrever chaves existentes (`configure_apis.py --import-legacy-auto`);
@@ -465,18 +500,26 @@ arquivo ausente/corrompido, cruza os contratos entre MCPs (`vf-cut`,
 - `summary`, `blocking_errors`, `problems_and_warnings`,
   `inconsistencies_and_frictions` e `improvements` priorizados (`P0`/`P1`/`P2`);
 - referências exatas (`arquivo:campo=valor`) para cada achado, incluindo
-  `run_summary.validation_ok != validation.ok`, `review_patch_path`
-  inexistente, `frames_decoded == 0`, drift entre `cut_plan.json` e
-  `edited_transcript.json`, alerta Golden, mojibake UTF-8 e gargalos `> 30 s`;
-- **auditoria XML de cada `.kdenlive`** via `audit_kdenlive_xml`: nome de
-  trilha incompatível (`track_name_mismatch`), lacuna visual `> 20 s` em vídeo
-  `>= 60 s` (`long_visual_drought`), flash de `camera_fx` `< 2 s`
-  (`camera_fx_flash_gap`), `<chain>` duplicado no `main_bin` com mesmo
-  `file_hash` (`duplicate_bin_file_hash`), Shorts com mesma janela de origem
-  (`short_duplicate_source_window`), split-screen/short_03 sem `avfilter.crop`
-  na V1 (`split_screen_missing_crop`), capítulo truncado
+  `run_summary.validation_ok != final_validation_report.ok`,
+  `review_patch_path` inexistente, `frames_decoded == 0`, drift entre
+  `cut_plan.json` e `edited_transcript.json`, alerta Golden, mojibake UTF-8 e
+  gargalos `> 30 s`;
+- **auditoria XML de cada `.kdenlive` final** via `audit_kdenlive_xml`: nome de
+  trilha incompatível (`track_name_mismatch`, com `facepip` sempre tratado como
+  PiP mesmo sob `/broll/` e alerta se estiver em `V3 Motion`), lacuna visual
+  `> 20 s` em vídeo `>= 60 s` (`long_visual_drought`), flash de `camera_fx`
+  `< 2 s` (`camera_fx_flash_gap`), `<chain>` duplicado no `main_bin` com mesmo
+  `file_hash` (`duplicate_bin_file_hash`), Shorts **distintos** com mesma janela
+  de origem (`short_duplicate_source_window`, após deduplicar cópias canônicas
+  do mesmo Short), split-screen/short_03 sem `avfilter.crop` na V1
+  (`split_screen_missing_crop`), capítulo truncado
   (`truncated_chapter_guide`) e XML malformado (`invalid_kdenlive_xml`, sem
   abortar a auditoria), sempre com `arquivo:tractor/guia` e recomendação;
+- snapshots intermediários `_dados/intermediarios/stages/*.kdenlive` são
+  ignorados (sem multiplicar achados dos projetos finais) e
+  `editorial_checks` usa polaridade correta: chaves `*_detected`/`has_*`
+  falham apenas quando `True`, enquanto `*_ok`/`*_passed`/`*_valid` falham
+  quando `False`;
 - relatório Markdown `RESULTADOS_AUDITORIA.md` na pasta auditada (desativável
   com `--no-write-markdown`); o arquivo temporário fica fora do ZIP de release.
 
@@ -557,13 +600,18 @@ Planos limpos geram apenas o status limpo, sem template vazio. O caminho
   `auto_dead_silence_trim` ou `manual_discard_ranges`) e
   `applied_discard_ranges` (ranges manuais + dead silences aplicados), também
   refletidos em `manual_decisions` no showcase.
-- **Abertura e coalescing (`vf-decup`):** retakes na abertura exigem prova
-  estrita (similaridade `>= 0,80`, take posterior `>= 1,2x` maior e cobertura
-  `>= 0,85`); `_coalesce_short_internal_gaps` une pausas internas curtas por
-  perfil (`tight 0,22 s` / `balanced 0,32 s` / `relaxed 0,42 s`, teto `0,45 s`)
-  sem atravessar `discard_ranges`, palavras descartadas, finais de frase ou
-  não-fala, reconstruindo timeline/lip-sync; a proteção de conteúdo usa janela
-  de `45 s` e razão de sobreposição `0,70`.
+- **Abertura, coalescing e silêncios internos (`vf-decup`):** retakes na
+  abertura exigem prova estrita (similaridade `>= 0,80`, take posterior
+  `>= 1,2x` maior e cobertura `>= 0,85`); `_coalesce_short_internal_gaps` une
+  pausas internas curtas com teto rígido de `0,32 s` e checagem acústica
+  obrigatória (nunca atravessa `discard_ranges`, palavras descartadas, finais
+  de frase ou não-fala), reconstruindo timeline/lip-sync;
+  `_split_internal_dead_silences` divide segmentos mantidos com silêncio
+  interno contínuo `> 0,55 s` (RMS `<= noise_floor + 4.5 dB`, `vad < 0,25`);
+  a proteção de conteúdo usa janela de `45 s` e razão de sobreposição `0,70`.
+  O `cut_export`/exportação recompila `edited_transcript.json` a partir do
+  `cut_plan.json` efetivo e falha fechado com `transcript_duration_drift` se a
+  duração divergir mais de `0,5 s`.
 
 ### Encoding UTF-8 no Windows
 
@@ -612,9 +660,12 @@ para exibir acentos PT-BR (`Inversão`, `revisão`, etc.) sem mojibake.
 - O `vf-audio` costura a A1 em 1 única extração PCM16 48 kHz + fatiamento e
   rampa cosine anti-click de 6 ms em NumPy (precisão de sample), grava
   `dialogue_a1_norm.wav` e mantém cache SHA-256 de SFX/música preparados com
-  sidecar de envelope (`leading_silence_sec`/`peak_offset_sec`). O `vf-decup`
-  exporta `aligned_words.json` a 48 kHz reaproveitado pelo `vf-captions` sem
-  rodar CTC novamente.
+  sidecar de envelope (`leading_silence_sec`/`peak_offset_sec`). O WAV
+  normalizado também é cacheado por fingerprint de conteúdo/tamanho do vídeo
+  fonte + `(voice_polish, target_lufs, true_peak, timeline)` em
+  `<shared_cache>/audio_cache/`, reutilizado entre `output_dir` distintos e
+  recompilações. O `vf-decup` exporta `aligned_words.json` a 48 kHz
+  reaproveitado pelo `vf-captions` sem rodar CTC novamente.
 - O `vf-captions` extrai a fonte 16 kHz uma única vez para alinhamento CTC e
   `_load_edited_audio_16k`, fatia janelas via `wave.setpos()`/NumPy, usa
   `torch.inference_mode()` com cache de modelo por `(model_id, device)` e
@@ -629,7 +680,10 @@ para exibir acentos PT-BR (`Inversão`, `revisão`, etc.) sem mojibake.
   expondo `dominant_speaker_x`/`screen_recording_ratio`, e o `qa_sheet`
   compartilha 1 MKV de fallback por chamada, adiciona telemetria `visual_qa`
   (frames pretos/baixo contraste) no JSON/HTML e usa seek OpenCV no
-  `extract_thumbnail_candidates` com fallback FFmpeg.
+  `extract_thumbnail_candidates` com fallback FFmpeg. O `vf-shorts` consome
+  `dominant_speaker_x` na cascata `face -> saliency -> scene_map_hint ->
+  profile_hint -> center` (fallback FFmpeg `rawvideo rgb24` com `scale=320:-2`
+  e até 6 amostras) e roteia `facepip` para `V4 PiP`.
 - B-rolls preparados (`.mkv`/`.png`/`.webm`) são cacheados em
   `<shared_cache>/prepared_broll/<sha256>.<ext>` por hash da origem + geometria/
   fps/recorte/fit_mode, materializados por `link_or_copy_file` e desligados por
@@ -764,17 +818,17 @@ releases existentes nunca são reutilizados; cada release sobe a versão. Em
 falha de validação, `git`, `repomix` ou `gh`, o comando retorna exit code `1`
 fail-closed.
 
-Os arquivos gerados usam a versão de `pyproject.toml` (`1.0.6`):
+Os arquivos gerados usam a versão de `pyproject.toml` (`1.0.7`):
 
-- `releases/repomix-videoflow-v1.0.6.md` (consolidado);
-- `releases/repomix-videoflow-v1.0.6-src.md` (src/docs/contratos);
-- `releases/repomix-videoflow-v1.0.6-src-core-decup.md` (inclui `vf-planner`);
-- `releases/repomix-videoflow-v1.0.6-src-media-vault.md`;
-- `releases/repomix-videoflow-v1.0.6-pkg-<subprojeto>.md` (um para cada
+- `releases/repomix-videoflow-v1.0.7.md` (consolidado);
+- `releases/repomix-videoflow-v1.0.7-src.md` (src/docs/contratos);
+- `releases/repomix-videoflow-v1.0.7-src-core-decup.md` (inclui `vf-planner`);
+- `releases/repomix-videoflow-v1.0.7-src-media-vault.md`;
+- `releases/repomix-videoflow-v1.0.7-pkg-<subprojeto>.md` (um para cada
   subprojeto em `packages/*/pyproject.toml`: `vf-core`, `vf-cut`, `vf-decup`,
   `vf-vault`, `vf-planner`, `vf-mograph`, `vf-broll`, `vf-audio`,
   `vf-captions`, `vf-shorts`, `vf-orchestrator`);
-- `releases/videoflow-studio-v1.0.6-windows.zip`;
+- `releases/videoflow-studio-v1.0.7-windows.zip`;
 - `releases/SHA256SUMS.txt`.
 
 `Legado/`, `.venv/`, `.git/`, caches, `.env` real, `TesteRapido/`, artefatos de

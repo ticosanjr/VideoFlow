@@ -354,7 +354,7 @@ def test_v41_low_confidence_clip_without_gap_stays_clean() -> None:
     assert "HALLUCINATION" not in clips[1].flags
 
 
-def test_v41_take_order_inversion_suppressed_by_confirmation() -> None:
+def test_v41_take_order_inversion_survives_confirmation() -> None:
     cases = [
         (
             27,
@@ -407,11 +407,40 @@ def test_v41_take_order_inversion_suppressed_by_confirmation() -> None:
             source_clips=[earlier, later],
         )
 
-        assert not any(
+        assert any(
             warning.clip_id == later_id
             and "Inversão de take" in warning.note
+            and f"mantenha C{later_id}" in warning.note
             for warning in warnings
         ), (earlier_id, later_id)
+
+
+def test_v41_complete_earlier_take_exempts_later_fragment() -> None:
+    earlier = _clip(
+        105,
+        "A empresa não sabia do problema e o advogado respondeu "
+        "que o contrato foi assinado.",
+        start=0.0,
+    )
+    later = _clip(
+        106,
+        "A empresa não sabia do problema",
+        start=6.2,
+    )
+
+    for confirmed in (set(), {106}):
+        warnings = planner._destructive_drop_warnings(
+            [earlier, later],
+            {106},
+            {105},
+            confirmed,
+            source_clips=[earlier, later],
+        )
+        assert not any(
+            warning.clip_id == 106
+            and "Inversão de take" in warning.note
+            for warning in warnings
+        )
 
 
 def test_v41_trim_start_inversion_is_detected() -> None:

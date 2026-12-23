@@ -3926,3 +3926,124 @@ def test_search_negative_mismatch_filter_drops_woodworking_tool(
     )
     assert [candidate.candidate_id for candidate in candidates] == ["openverse-ov-good"]
     assert "broll_negative_mismatch_filtered" in warnings
+
+
+def test_sanitize_search_query_en_portuguese_examples() -> None:
+    from vf_broll.slot_selector import (
+        _query_is_clean_english,
+        sanitize_search_query_en,
+    )
+
+    for raw in ("Eles mantiveram preço", "Pensa nisso", "", "!!! ..."):
+        query = sanitize_search_query_en(raw)
+        assert query
+        assert query.isascii()
+        assert len(query.split()) >= 2
+        assert _query_is_clean_english(query)
+        folded = query.casefold()
+        for forbidden in ("mantiveram", "preco", "preço", "pensa", "nisso"):
+            assert forbidden not in folded
+
+
+def test_unsplash_orientation_landscape_skips_portrait_silently(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("UNSPLASH_ACCESS_KEY", "test-key")
+    monkeypatch.delenv("PEXELS_API_KEY", raising=False)
+    monkeypatch.delenv("PIXABAY_API_KEY", raising=False)
+    image_bytes = _png_bytes(1280, 720)
+    seen_orientation: list[str] = []
+    downloads: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "api.unsplash.com/search/photos" in url:
+            seen_orientation.append(
+                str(request.url.params.get("orientation") or "")
+            )
+            return httpx.Response(
+                200,
+                json={
+                    "results": [
+                        {
+                            "id": "portrait1",
+                            "alt_description": "Ocean portrait",
+                            "width": 600,
+                            "height": 900,
+                            "user": {"name": "Portrait"},
+                            "urls": {"raw": "https://cdn.test/portrait.png"},
+                            "links": {"html": "https://unsplash.test/p"},
+                        },
+                        {
+                            "id": "landscape1",
+                            "alt_description": "Ocean landscape",
+                            "width": 1280,
+                            "height": 720,
+                            "user": {"name": "Landscape"},
+                            "urls": {"raw": "https://cdn.test/landscape.png"},
+                            "links": {"html": "https://unsplash.test/l"},
+                        },
+                    ]
+                },
+            )
+        if url.startswith("https://cdn.test/"):
+            downloads.append(url)
+            return httpx.Response(200, content=image_bytes)
+        return httpx.Response(404)
+
+    candidates, warnings = search_broll(
+        "ocean",
+        tmp_path / "out",
+        kind="image",
+        orientation="landscape",
+        limit=2,
+        providers=["unsplash"],
+        transport=httpx.MockTransport(handler),
+        use_cache=False,
+        source_mode="online_only",
+    )
+    assert seen_orientation == ["landscape"]
+    assert [candidate.candidate_id for candidate in candidates] == [
+        "unsplash-landscape1"
+    ]
+    assert downloads == ["https://cdn.test/landscape.png"]
+    assert not any("asset_orientation_mismatch" in item for item in warnings)
+
+
+def test_openverse_429_opens_breaker_on_first_hit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vf_broll.providers import _RateLimitBreaker
+
+    monkeypatch.delenv("PEXELS_API_KEY", raising=False)
+    monkeypatch.delenv("PIXABAY_API_KEY", raising=False)
+    calls = {"openverse": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "api.openverse.org" in str(request.url):
+            calls["openverse"] += 1
+            return httpx.Response(429, json={"error": "rate limited"})
+        return httpx.Response(404)
+
+    breaker = _RateLimitBreaker()
+    transport = httpx.MockTransport(handler)
+    all_warnings: list[str] = []
+    for index in range(3):
+        candidates, warnings = search_broll(
+            f"city street people {index}",
+            tmp_path / f"out_{index}",
+            kind="image",
+            orientation="landscape",
+            limit=1,
+            providers=["openverse"],
+            transport=transport,
+            use_cache=False,
+            source_mode="online_only",
+            rate_limit_state=breaker,
+        )
+        assert candidates == []
+        all_warnings.extend(warnings)
+    assert calls["openverse"] == 1
+    assert "openverse_rate_limited_circuit_open" in all_warnings

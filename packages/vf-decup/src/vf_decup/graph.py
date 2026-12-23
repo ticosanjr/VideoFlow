@@ -261,6 +261,40 @@ def _content_coverage_ratio(
     return len(content & _content_tokens(later_tokens)) / len(content)
 
 
+def retake_content_preserved(
+    tokens: Sequence[str],
+    reference_tokens: Sequence[str],
+    *,
+    min_coverage: float = 0.75,
+    min_similarity: float = STRONG_RETAKE_SIMILARITY,
+) -> bool:
+    """True when nearby speech already covers the clip's unique content."""
+    content = _content_tokens(tokens)
+    if len(content) < 2:
+        return True
+    if _content_coverage_ratio(tokens, reference_tokens) + 1e-9 >= min_coverage:
+        return True
+    left = [
+        token
+        for token in tokens
+        if token in content and token
+    ]
+    right = [
+        token
+        for token in reference_tokens
+        if token in content and token
+    ]
+    if not left or not right:
+        return False
+    similarity = SequenceMatcher(
+        None,
+        left,
+        right,
+        autojunk=False,
+    ).ratio()
+    return similarity + 1e-9 >= min_similarity
+
+
 def opening_retake_is_proven(
     opening_tokens: Sequence[str],
     later_tokens: Sequence[str],

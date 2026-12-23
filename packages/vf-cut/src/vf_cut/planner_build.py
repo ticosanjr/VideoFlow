@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import sys
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from difflib import SequenceMatcher
@@ -914,12 +915,75 @@ def _trial_stub_clip_id(trial: Any, trim: Any) -> int | None:
     return None
 
 
+def _auto_discard_static_long_gaps(
+    build: Any,
+    *,
+    work: Path | None,
+    dry_run: bool,
+) -> Any:
+    current_plan = build.plan
+    if work is None or not current_plan.long_silent_gaps:
+        return build
+    if not any(
+        gap.visual_kind == "unchecked"
+        for gap in current_plan.long_silent_gaps
+    ):
+        return build
+    from .planner_cache import _probe_long_silent_gaps
+
+    planner_module = sys.modules.get(f"{__package__}.planner")
+    probe_fn = getattr(planner_module, "probe_gap_visual_motion", None)
+    probed = _probe_long_silent_gaps(
+        current_plan,
+        work,
+        dry_run=dry_run,
+        probe_fn=probe_fn if callable(probe_fn) else None,
+    )
+    static_gaps = [
+        gap
+        for gap in probed.long_silent_gaps
+        if gap.visual_kind == "static_pause"
+        and float(gap.duration_sec) > 2.0
+    ]
+    if not static_gaps:
+        build.plan = probed
+        return build
+    remaining = [
+        gap
+        for gap in probed.long_silent_gaps
+        if not (
+            gap.visual_kind == "static_pause"
+            and float(gap.duration_sec) > 2.0
+        )
+    ]
+    actions = list(probed.auto_applied_actions)
+    actions.extend(
+        {
+            "action": "discard_long_silent_gap",
+            "reason": "static_pause_auto_discard",
+            "source_start_sec": round(float(gap.source_start_sec), 6),
+            "source_end_sec": round(float(gap.source_end_sec), 6),
+            "duration_sec": round(float(gap.duration_sec), 6),
+        }
+        for gap in static_gaps
+    )
+    build.plan = probed.model_copy(
+        update={
+            "long_silent_gaps": remaining,
+            "auto_applied_actions": actions,
+        }
+    )
+    return build
+
+
 def _auto_apply_safe_actions(
     build: Any,
     *,
     build_kwargs: dict[str, Any],
     base_drop: list[int],
     base_trims: list[Any],
+    work: Path | None = None,
+    dry_run: bool = False,
 ) -> Any:
     """Apply deterministic suggested actions with rollback (<=3 passes).
 
@@ -1091,7 +1155,11 @@ def _auto_apply_safe_actions(
         build.plan = build.plan.model_copy(
             update={"auto_applied_actions": []}
         )
-    return build
+    return _auto_discard_static_long_gaps(
+        build,
+        work=work,
+        dry_run=dry_run,
+    )
 
 def _auto_apply_and_realign(
     build: Any,
@@ -1112,6 +1180,8 @@ def _auto_apply_and_realign(
         build_kwargs=build_kwargs,
         base_drop=base_drop,
         base_trims=base_trims,
+        work=work,
+        dry_run=dry_run,
     )
     build.plan = build.plan.model_copy(
         update={
@@ -1571,6 +1641,7 @@ def _converge_verify_actions(
             build_kwargs=trial_kwargs,
             base_drop=list(base_drop),
             base_trims=list(base_trims),
+            work=work,
         )
         trial.plan = trial.plan.model_copy(
             update={

@@ -67,6 +67,7 @@ from .face_tracker import (
     SCENE_MAP_HINT_REASON,
     TRACKING_MODE_CENTER,
     TRACKING_MODE_FACE,
+    TRACKING_MODE_PROFILE_HINT,
     TRACKING_MODE_SALIENCY,
     TRACKING_MODE_SCENE_MAP,
     compute_safe_face_crop,
@@ -84,6 +85,95 @@ from .models import (
 
 _IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp"}
 _VIDEO_EXTENSIONS = {".mp4", ".mkv", ".webm", ".mov", ".m4v"}
+_TRACKING_CACHE_LIMIT = 64
+_TRACKING_WINDOW_CACHE: dict[
+    tuple[object, ...],
+    tuple[list[FaceTrackPoint], str, list[dict[str, Any]]],
+] = {}
+
+
+def _tracking_cache_key(
+    video_path: Path,
+    source_segments: Sequence[dict[str, Any]],
+    *,
+    speaker_x_hint: float | None,
+    scene_map_speaker_x: float | None,
+) -> tuple[object, ...] | None:
+    windows: list[tuple[float, float, float]] = []
+    for segment in source_segments:
+        if not isinstance(segment, dict):
+            return None
+        start_raw = segment.get("source_start_sec")
+        end_raw = segment.get("source_end_sec")
+        edited_raw = segment.get("edited_start_sec")
+        if start_raw is None or end_raw is None:
+            return None
+        try:
+            edited_start = (
+                0.0 if edited_raw is None else float(edited_raw)
+            )
+            windows.append(
+                (
+                    round(float(start_raw), 2),
+                    round(float(end_raw), 2),
+                    round(edited_start, 2),
+                )
+            )
+        except (TypeError, ValueError):
+            return None
+    if not windows:
+        return None
+    return (
+        str(Path(video_path).expanduser().resolve()),
+        tuple(windows),
+        speaker_x_hint,
+        scene_map_speaker_x,
+    )
+
+
+def _track_segments_cached(
+    video_path: Path,
+    source_segments: Sequence[dict[str, Any]],
+    *,
+    speaker_x_hint: float | None = None,
+    scene_map_speaker_x: float | None = None,
+    progress_dir: Path | None = None,
+) -> tuple[list[FaceTrackPoint], str, list[dict[str, Any]]]:
+    key = _tracking_cache_key(
+        video_path,
+        source_segments,
+        speaker_x_hint=speaker_x_hint,
+        scene_map_speaker_x=scene_map_speaker_x,
+    )
+    if key is not None and key in _TRACKING_WINDOW_CACHE:
+        cached_points, cached_method, cached_tracking = (
+            _TRACKING_WINDOW_CACHE[key]
+        )
+        return (
+            [point.model_copy() for point in cached_points],
+            cached_method,
+            [dict(entry) for entry in cached_tracking],
+        )
+    points, method, segment_tracking = (
+        track_speaker_from_segments_detailed(
+            video_path,
+            source_segments,
+            speaker_x_hint=speaker_x_hint,
+            scene_map_speaker_x=scene_map_speaker_x,
+            progress_dir=progress_dir,
+        )
+    )
+    if key is not None:
+        _TRACKING_WINDOW_CACHE[key] = (
+            [point.model_copy() for point in points],
+            method,
+            [dict(entry) for entry in segment_tracking],
+        )
+        while len(_TRACKING_WINDOW_CACHE) > _TRACKING_CACHE_LIMIT:
+            _TRACKING_WINDOW_CACHE.pop(
+                next(iter(_TRACKING_WINDOW_CACHE))
+            )
+    return points, method, segment_tracking
 
 
 def _resolve_path(base: Path, raw: str) -> Path:
@@ -1483,6 +1573,32 @@ def _scene_map_speaker_x(
     return None
 
 
+def _scene_map_segment_cx(
+    scene_map: SceneMap | None,
+    *,
+    start_sec: float,
+    end_sec: float,
+    fallback: float,
+) -> float:
+    """Overlap-weighted scene-map speaker X for one clip window."""
+    if scene_map is None or end_sec <= start_sec:
+        return fallback
+    samples: list[tuple[float, float]] = []
+    for segment in scene_map.segments:
+        overlap = max(
+            0.0,
+            min(float(end_sec), float(segment.end_sec))
+            - max(float(start_sec), float(segment.start_sec)),
+        )
+        if overlap <= 0.0:
+            continue
+        samples.append((float(segment.cx), overlap))
+    weighted = _weighted_median_x(samples)
+    if weighted is None:
+        return fallback
+    return round(min(1.0, max(0.0, weighted)), 6)
+
+
 def _points_from_scene_map(
     scene_map: SceneMap,
     *,
@@ -2344,14 +2460,10 @@ def create_short_project(
         raise ValueError("invalid_short_bounds")
     start_sec = start_value
     end_sec = end_value
-    scene_map_speaker_x = (
-        _scene_map_speaker_x(
-            scene_map_obj,
-            start_sec=float(start_sec),
-            end_sec=float(end_sec),
-        )
-        if speaker_x_hint is None
-        else None
+    scene_map_speaker_x = _scene_map_speaker_x(
+        scene_map_obj,
+        start_sec=float(start_sec),
+        end_sec=float(end_sec),
     )
 
     original_profile = base.profile
@@ -2395,6 +2507,7 @@ def create_short_project(
     bottom_media_repeat_factor = 0.0
     adapted_non_screen_segments_count = 0
     pip_segments_count = 0
+    pip_asset_entries: list[AssetEntry] = []
     if layout in {"split_screen", "faceless_broll", "broll_with_face_pip"} and bottom_paths:
         _unique_bottom_duration = 0.0
         for _bottom in bottom_paths:
@@ -2419,10 +2532,11 @@ def create_short_project(
             float(start_sec),
             float(end_sec),
         )
-        points, tracking_method, segment_tracking = track_speaker_from_segments_detailed(
+        points, tracking_method, segment_tracking = _track_segments_cached(
             source_video,
             source_segments,
             speaker_x_hint=float(speaker_x_hint),
+            scene_map_speaker_x=scene_map_speaker_x,
         )
     elif track_face and layout != "faceless_broll":
         scene_points: list[FaceTrackPoint] = []
@@ -2448,7 +2562,7 @@ def create_short_project(
                 float(start_sec),
                 float(end_sec),
             )
-            points, tracking_method, segment_tracking = track_speaker_from_segments_detailed(
+            points, tracking_method, segment_tracking = _track_segments_cached(
                 source_video,
                 source_segments,
                 scene_map_speaker_x=scene_map_speaker_x,
@@ -2565,6 +2679,8 @@ def create_short_project(
         tracking_reason = "motion_saliency"
     elif tracking_mode == TRACKING_MODE_SCENE_MAP:
         tracking_reason = SCENE_MAP_HINT_REASON
+    elif tracking_mode == TRACKING_MODE_PROFILE_HINT:
+        tracking_reason = "profile_hint"
     else:
         tracking_reason = "static_frame_center"
     if tracking_mode == TRACKING_MODE_CENTER:
@@ -2793,6 +2909,22 @@ def create_short_project(
                     audio_index=-1,
                 )
             )
+            _pip_start_sec = source_clip.timeline_in_frame / _fps_pip
+            _pip_duration_sec = source_clip.duration_frames / _fps_pip
+            pip_asset_entries.append(
+                AssetEntry(
+                    asset_id=asset_id,
+                    stage="shorts",
+                    kind="video",
+                    path=str(prepared_pip),
+                    start_sec=_pip_start_sec,
+                    end_sec=_pip_start_sec + _pip_duration_sec,
+                    duration_sec=_pip_duration_sec,
+                    z_hint=35,
+                    provider="vf-shorts",
+                    meta={"role": "face_pip"},
+                )
+            )
             pip_clips.append(
                 KdenliveClipItem(
                     asset_id=asset_id,
@@ -2805,6 +2937,22 @@ def create_short_project(
                 )
             )
         pip_segments_count = len(pip_clips)
+        if pip_asset_entries:
+            for _bottom_asset in _assets:
+                pip_asset_entries.append(
+                    AssetEntry(
+                        asset_id=_bottom_asset.asset_id,
+                        stage="shorts",
+                        kind="video",
+                        path=_bottom_asset.path,
+                        start_sec=0.0,
+                        end_sec=float(short_duration),
+                        duration_sec=float(short_duration),
+                        z_hint=10,
+                        provider="vf-shorts",
+                        meta={"role": "broll"},
+                    )
+                )
         _v1_cover_rect = _static_rect(
             0, 0, int(target_width), int(target_height)
         )
@@ -2846,7 +2994,7 @@ def create_short_project(
                         clips=_clips,
                     ),
                     KdenliveTrackSpec(
-                        name="V3",
+                        name="V4",
                         kind="video",
                         clips=pip_clips,
                     ),
@@ -3014,7 +3162,7 @@ def create_short_project(
         new_tracks = []
         _fps = sliced_base.profile.fps_num / sliced_base.profile.fps_den
         _fallback_pip: tuple[float, float, float, float] | None = None
-        _seg_full_face: set[tuple[int, int]] = set()
+        _seg_non_screen: set[tuple[int, int]] = set()
         if is_speaker_split:
             _fallback_pip = _compute_fallback_pip(
                 scene_map_obj,
@@ -3033,14 +3181,14 @@ def create_short_project(
                         _clip.timeline_in_frame,
                         _clip.duration_frames,
                     )
-                    _clip_screen, _clip_face, _clip_corner = _clip_scene_flags(
+                    _clip_screen, _, _ = _clip_scene_flags(
                         scene_map_obj,
                         start_sec=_abs_start,
                         end_sec=_abs_end,
                     )
-                    if not _clip_screen and _clip_face and not _clip_corner:
-                        _seg_full_face.add(_key)
-            adapted_non_screen_segments_count = len(_seg_full_face)
+                    if not _clip_screen:
+                        _seg_non_screen.add(_key)
+            adapted_non_screen_segments_count = len(_seg_non_screen)
         for track in sliced_base.tracks:
             if track.kind != "video":
                 new_tracks.append(track)
@@ -3049,26 +3197,47 @@ def create_short_project(
             for clip in track.clips:
                 _seg_crop = presenter_crop
                 _seg_rect = top_rect
-                if is_speaker_split and (
-                    clip.timeline_in_frame,
-                    clip.duration_frames,
-                ) in _seg_full_face:
+                if is_speaker_split:
+                    _clip_start = clip.timeline_in_frame / _fps
+                    _clip_end = _clip_start + (clip.duration_frames / _fps)
                     _seg_cx, _seg_cy, _seg_bw, _seg_bh = _segment_face_box(
                         points,
-                        clip_start=clip.timeline_in_frame / _fps,
-                        clip_end=(clip.timeline_in_frame + clip.duration_frames) / _fps,
+                        clip_start=_clip_start,
+                        clip_end=_clip_end,
                     )
-                    _seg_crop = None
-                    _seg_rect = _cover_area_rect(
-                        source_width=source_width,
-                        source_height=source_height,
-                        area_width=int(target_width),
-                        area_height=int(target_height),
-                        origin_x=0,
-                        origin_y=0,
-                        center_x_frac=_seg_cx,
-                        center_y_frac=_seg_cy,
-                    )
+                    if scene_map_obj is not None and not points:
+                        _seg_cx = _scene_map_segment_cx(
+                            scene_map_obj,
+                            start_sec=float(start_sec) + _clip_start,
+                            end_sec=float(start_sec) + _clip_end,
+                            fallback=_seg_cx,
+                        )
+                    if (
+                        clip.timeline_in_frame,
+                        clip.duration_frames,
+                    ) in _seg_non_screen:
+                        _seg_crop = None
+                        _seg_rect = _cover_area_rect(
+                            source_width=source_width,
+                            source_height=source_height,
+                            area_width=int(target_width),
+                            area_height=int(target_height),
+                            origin_x=0,
+                            origin_y=0,
+                            center_x_frac=_seg_cx,
+                            center_y_frac=_seg_cy,
+                        )
+                    else:
+                        _seg_crop = _cover_crop_spec(
+                            source_width=source_width,
+                            source_height=source_height,
+                            aspect=int(target_width) / top_h,
+                            center_x_frac=_seg_cx,
+                            center_y_frac=0.5,
+                        )
+                        _seg_rect = _static_rect(
+                            0, 0, int(target_width), top_h
+                        )
                 clips.append(
                     clip.model_copy(
                         update={
@@ -3271,13 +3440,13 @@ def create_short_project(
                             seg_clip.timeline_in_frame,
                             seg_clip.duration_frames,
                         )
-                        not in _seg_full_face
+                        not in _seg_non_screen
                     ]
                     if not _mirror_clips:
                         short_warnings.append(
                             "screen_speaker_split_no_screen_segments_used_full_face"
                         )
-                    elif _seg_full_face:
+                    elif _seg_non_screen:
                         short_warnings.append("screen_speaker_split_adapted_non_screen_segments")
                 pip_segments_count = len(_mirror_clips)
                 _screen_rect = KdenliveTransformKeyframe.model_validate(
@@ -3285,11 +3454,20 @@ def create_short_project(
                 )
                 bottom_clips: list[KdenliveClipItem] = []
                 for _screen_index, seg_clip in enumerate(_mirror_clips, start=1):
+                    _clip_start = seg_clip.timeline_in_frame / _fps
+                    _clip_end = _clip_start + (seg_clip.duration_frames / _fps)
                     _seg_cx, _seg_cy, _seg_bw, _seg_bh = _segment_face_box(
                         points,
-                        clip_start=(seg_clip.timeline_in_frame / _fps),
-                        clip_end=(seg_clip.timeline_in_frame + seg_clip.duration_frames) / _fps,
+                        clip_start=_clip_start,
+                        clip_end=_clip_end,
                     )
+                    if scene_map_obj is not None and not points:
+                        _seg_cx = _scene_map_segment_cx(
+                            scene_map_obj,
+                            start_sec=float(start_sec) + _clip_start,
+                            end_sec=float(start_sec) + _clip_end,
+                            fallback=_seg_cx,
+                        )
                     if _fallback_pip is not None:
                         _seg_cx, _seg_cy, _seg_bw, _seg_bh = _fallback_pip
                     _crop_rect = _compute_screen_only_crop(
@@ -3423,7 +3601,7 @@ def create_short_project(
     shorts_manifest = StageManifest(
         stage="shorts",
         base_video=base.source_video,
-        assets=[],
+        assets=list(pip_asset_entries),
         kdenlive_path=str(kdenlive_path.resolve()),
         created_at_utc=datetime.now(UTC).isoformat(),
         meta={

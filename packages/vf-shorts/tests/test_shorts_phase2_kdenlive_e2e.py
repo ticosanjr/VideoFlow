@@ -1474,7 +1474,9 @@ def test_screen_speaker_split_per_segment_crops(
         and HEIGHT - int(crop["top"]) - int(crop["bottom"]) == 720
         for crop in crop_specs
     )
-    assert all(crop == crop_specs[0] for crop in crop_specs)
+    assert int(crop_specs[0]["left"]) == 0
+    assert int(crop_specs[1]["left"]) == WIDTH - 810
+    assert crop_specs[0] != crop_specs[1]
     rects = [clip["transform_keyframes"][0] for clip in v1["clips"]]
     assert all(
         (rect["x"], rect["y"], rect["width"], rect["height"]) == (0, 0, 1080, 960)
@@ -2293,6 +2295,79 @@ def test_screen_speaker_split_only_mirrors_screen_segments(
     assert v1_clips[1].get("crop") is None
     rect = v1_clips[1]["transform_keyframes"][0]
     assert rect["height"] == 1920
+
+
+def test_screen_speaker_split_uses_per_segment_scene_centers(
+    tmp_path: Path,
+) -> None:
+    from vf_core.scene_map import SceneSegment
+
+    video = _make_video(tmp_path / "base.mp4", color="blue")
+    job_path = _job_multi_cut(tmp_path, video, cuts=2)
+    job_path = _with_scene_map(
+        job_path,
+        [
+            SceneSegment(
+                start_sec=0.0,
+                end_sec=4.0,
+                cx=0.35,
+                has_face=True,
+                is_screen_recording=False,
+            ),
+            SceneSegment(
+                start_sec=4.0,
+                end_sec=8.0,
+                cx=0.72,
+                has_face=True,
+                is_screen_recording=True,
+            ),
+        ],
+        video,
+    )
+    result = create_short_project(
+        output_dir=tmp_path / "shorts out",
+        start_sec=0.0,
+        end_sec=8.0,
+        job_state_path=job_path,
+        layout="screen_speaker_split",
+        track_face=False,
+        short_name="short_scene_centers",
+    )
+    assert any(
+        warning == "screen_speaker_split_adapted_non_screen_segments"
+        for warning in result.warnings
+    )
+    assert result.adapted_non_screen_segments_count == 1
+    assert result.pip_segments_count == 1
+    payload = json.loads(
+        Path(result.base_timeline_path).read_text(encoding="utf-8-sig")
+    )
+    tracks = {
+        track["name"]: track
+        for track in payload["tracks"]
+        if track["kind"] == "video"
+    }
+    v1_clips = tracks["V1"]["clips"]
+    v2_clips = tracks["V2"]["clips"]
+    assert len(v1_clips) == 2
+    assert len(v2_clips) == 1
+    assert v1_clips[0].get("crop") is None
+    assert v1_clips[0]["transform_keyframes"][0]["height"] == 1920
+    screen_crop = v1_clips[1].get("crop")
+    assert screen_crop is not None
+    assert (
+        WIDTH - int(screen_crop["left"]) - int(screen_crop["right"]),
+        HEIGHT - int(screen_crop["top"]) - int(screen_crop["bottom"]),
+    ) == (810, 720)
+    assert int(screen_crop["left"]) == WIDTH - 810
+    assert int(screen_crop["right"]) == 0
+    assert (
+        v1_clips[1]["transform_keyframes"][0]["x"],
+        v1_clips[1]["transform_keyframes"][0]["y"],
+        v1_clips[1]["transform_keyframes"][0]["width"],
+        v1_clips[1]["transform_keyframes"][0]["height"],
+    ) == (0, 0, 1080, 960)
+    assert v2_clips[0].get("crop") is None
 
 
 @pytest.mark.integration

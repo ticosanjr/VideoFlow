@@ -31,7 +31,11 @@ from vf_core.workspace import SearchCache, resolve_shared_cache_dir
 
 from . import vault_adapter
 from .models import BrollCandidate
-from .slot_selector import _GENERIC_BANNED_FOLDED, _scene_for_folded
+from .slot_selector import (
+    _GENERIC_BANNED_FOLDED,
+    _scene_for_folded,
+    sanitize_search_query_en,
+)
 from .source_slicer import slice_broll_source
 
 USER_AGENT = "VFStudio/2.0 (https://github.com/ticosanjr/vf-studio; contact@bernardes.ai) httpx"
@@ -109,11 +113,12 @@ _WIKIMEDIA_API = "https://commons.wikimedia.org/w/api.php"
 RETRY_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
 RETRY_DELAYS = (0.4, 1.2)
 _RATE_LIMIT_THRESHOLD = 3
+_KEYLESS_RATE_LIMIT_PROVIDERS = frozenset({"openverse", "wikimedia"})
 _MAX_BATCH_WARNINGS = 25
 
 
 class _RateLimitBreaker:
-    """Per-batch circuit breaker: opens after 3 HTTP 429 per provider."""
+    """Per-batch circuit breaker: 1st 429 opens keyless providers."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
@@ -130,7 +135,12 @@ class _RateLimitBreaker:
             if provider in self._open:
                 return False
             self._counts[provider] = self._counts.get(provider, 0) + 1
-            if self._counts[provider] >= _RATE_LIMIT_THRESHOLD:
+            threshold = (
+                1
+                if provider in _KEYLESS_RATE_LIMIT_PROVIDERS
+                else _RATE_LIMIT_THRESHOLD
+            )
+            if self._counts[provider] >= threshold:
                 self._open.add(provider)
                 return True
             return False
@@ -218,6 +228,7 @@ def _request_with_retry(
     headers: dict[str, str] | None = None,
     retry_delays: Sequence[float] | None = None,
     timeout: float | None = None,
+    retry_rate_limit: bool = True,
 ) -> httpx.Response:
     delays = list(RETRY_DELAYS if retry_delays is None else retry_delays)
     while True:
@@ -234,6 +245,8 @@ def _request_with_retry(
                 raise
             time.sleep(delays.pop(0))
             continue
+        if response.status_code == 429 and not retry_rate_limit:
+            return response
         if response.status_code in RETRY_STATUS_CODES and delays:
             time.sleep(delays.pop(0))
             continue
@@ -247,6 +260,7 @@ def _get_json(
     params: dict[str, Any] | None = None,
     headers: dict[str, str] | None = None,
     retry_delays: Sequence[float] | None = None,
+    retry_rate_limit: bool = True,
 ) -> Any:
     response = _request_with_retry(
         client,
@@ -254,6 +268,7 @@ def _get_json(
         params=params,
         headers=headers,
         retry_delays=retry_delays,
+        retry_rate_limit=retry_rate_limit,
     )
     response.raise_for_status()
     return response.json()
@@ -823,6 +838,7 @@ def _openverse_candidates(
             "license": ",".join(_OPENVERSE_LICENSES),
             "page_size": max(1, limit),
         },
+        retry_rate_limit=False,
     )
     candidates: list[BrollCandidate] = []
     for item in (payload.get("results") or [])[:limit]:
@@ -873,7 +889,12 @@ def _wikimedia_candidates(
     }
     info_key = "imageinfo"
     mime_prefix = "video/" if kind == "video" else "image/"
-    payload = _get_json(client, _WIKIMEDIA_API, params=params)
+    payload = _get_json(
+        client,
+        _WIKIMEDIA_API,
+        params=params,
+        retry_rate_limit=False,
+    )
     pages = (payload.get("query") or {}).get("pages") or {}
     candidates: list[BrollCandidate] = []
     for page in pages.values():
@@ -1467,14 +1488,21 @@ def _unsplash_candidates(
     client: httpx.Client,
     query: str,
     limit: int,
+    orientation: Orientation = "any",
 ) -> list[BrollCandidate]:
     key = os.environ.get("UNSPLASH_ACCESS_KEY", "")
     if not key:
         return []
+    params: dict[str, Any] = {
+        "query": query,
+        "per_page": max(1, limit),
+    }
+    if orientation in {"landscape", "portrait"}:
+        params["orientation"] = orientation
     payload = _get_json(
         client,
         "https://api.unsplash.com/search/photos",
-        params={"query": query, "per_page": max(1, limit)},
+        params=params,
         headers={
             "Authorization": f"Client-ID {key}",
             "Accept-Version": "v1",
@@ -1483,6 +1511,10 @@ def _unsplash_candidates(
     candidates: list[BrollCandidate] = []
     for item in (payload.get("results") or [])[:limit]:
         if not isinstance(item, dict):
+            continue
+        width = int(item.get("width") or 0)
+        height = int(item.get("height") or 0)
+        if not _orientation_matches(width, height, orientation):
             continue
         urls = item.get("urls") or {}
         download_url = urls.get("raw") or urls.get("full") or urls.get("regular")
@@ -1506,8 +1538,8 @@ def _unsplash_candidates(
                 source_url=_clean_source_url(links.get("html")),
                 download_url=str(download_url),
                 download_location=str(links.get("download_location") or ""),
-                width=int(item.get("width") or 0),
-                height=int(item.get("height") or 0),
+                width=width,
+                height=height,
                 query=query,
             )
         )
@@ -2758,6 +2790,13 @@ def search_broll(
         client: httpx.Client,
     ) -> None:
         order = _provider_order(current_kind, providers, query=effective_query)
+        fallback_index = sum(
+            ord(character) for character in effective_query.casefold()
+        ) % 5
+        provider_query = sanitize_search_query_en(
+            effective_query,
+            fallback_index=fallback_index,
+        )
         for provider in order:
             if len(results) >= limit:
                 break
@@ -2767,10 +2806,13 @@ def search_broll(
                 continue
             remaining = limit - len(results)
             fetch_limit = min(50, max(remaining * 6, 12))
+            query_for_provider = (
+                effective_query if provider == "local" else provider_query
+            )
             try:
                 if provider == "local":
                     candidates = _local_candidates(
-                        effective_query,
+                        query_for_provider,
                         current_kind,
                         orientation,
                         remaining,
@@ -2780,7 +2822,7 @@ def search_broll(
                 elif provider == "pexels":
                     candidates = _pexels_candidates(
                         client,
-                        effective_query,
+                        query_for_provider,
                         current_kind,
                         orientation,
                         fetch_limit,
@@ -2788,7 +2830,7 @@ def search_broll(
                 elif provider == "pixabay":
                     candidates = _pixabay_candidates(
                         client,
-                        effective_query,
+                        query_for_provider,
                         current_kind,
                         orientation,
                         fetch_limit,
@@ -2797,20 +2839,21 @@ def search_broll(
                 elif provider == "openverse":
                     candidates = _openverse_candidates(
                         client,
-                        effective_query,
+                        query_for_provider,
                         fetch_limit,
                     )
                 elif provider == "archive":
                     candidates = _archive_video_candidates(
                         client,
-                        effective_query,
+                        query_for_provider,
                         fetch_limit,
                     )
                 elif provider == "unsplash":
                     candidates = _unsplash_candidates(
                         client,
-                        effective_query,
+                        query_for_provider,
                         fetch_limit,
+                        orientation=orientation,
                     )
                 elif provider == "coverr":
                     (
@@ -2818,7 +2861,7 @@ def search_broll(
                         filtered_ai,
                     ) = _coverr_candidates(
                         client,
-                        effective_query,
+                        query_for_provider,
                         fetch_limit,
                         allow_ai_generated=allow_ai_generated,
                     )
@@ -2827,13 +2870,13 @@ def search_broll(
                 elif provider == "nasa":
                     candidates = _nasa_video_candidates(
                         client,
-                        effective_query,
+                        query_for_provider,
                         fetch_limit,
                     )
                 else:
                     candidates = _wikimedia_candidates(
                         client,
-                        effective_query,
+                        query_for_provider,
                         current_kind,
                         fetch_limit,
                     )
@@ -2849,16 +2892,27 @@ def search_broll(
                     if rate_limit_state.record_rate_limit(provider):
                         warnings.append(f"{provider}_rate_limited_circuit_open")
                 continue
+            if provider != "local" and provider_query != effective_query:
+                candidates = [
+                    candidate.model_copy(update={"query": effective_query})
+                    for candidate in candidates
+                ]
             mismatched = [
                 candidate
                 for candidate in candidates
                 if _negative_mismatch_hits(effective_query, candidate.title)
+                or _negative_mismatch_hits(provider_query, candidate.title)
             ]
             if mismatched:
                 candidates = [
                     candidate
                     for candidate in candidates
-                    if not _negative_mismatch_hits(effective_query, candidate.title)
+                    if not _negative_mismatch_hits(
+                        effective_query, candidate.title
+                    )
+                    and not _negative_mismatch_hits(
+                        provider_query, candidate.title
+                    )
                 ]
                 if "broll_negative_mismatch_filtered" not in warnings:
                     warnings.append("broll_negative_mismatch_filtered")
@@ -2876,9 +2930,15 @@ def search_broll(
                 candidates = [
                     candidate.model_copy(
                         update={
-                            "relevance_score": _relevance_score(
-                                effective_query,
-                                candidate.title,
+                            "relevance_score": max(
+                                _relevance_score(
+                                    effective_query,
+                                    candidate.title,
+                                ),
+                                _relevance_score(
+                                    provider_query,
+                                    candidate.title,
+                                ),
                             )
                         }
                     )
@@ -2895,11 +2955,14 @@ def search_broll(
                         relevant,
                         key=lambda item: -item.relevance_score,
                     )
-                _specific_tokens = [
+                _original_tokens = [
                     token
-                    for token in _fold_tokens(effective_query)
+                    for token in dict.fromkeys(_fold_tokens(effective_query))
                     if token not in _GENERIC_BANNED_FOLDED
                 ]
+                _specific_tokens = (
+                    _original_tokens if len(_original_tokens) >= 2 else []
+                )
                 if len(_specific_tokens) >= 2 and min_relevance_score > 0:
 
                     def _passes_relevance(

@@ -4871,3 +4871,89 @@ def test_allow_golden_alert_exit_zero_and_dashboard_banner(
 
 class ShowcaseRunnerNetworkError(RuntimeError):
     pass
+
+
+def test_build_high_retention_180s_camera_gap_and_mograph_reading_time() -> None:
+    from vf_mograph.models import MotionPlacement
+    from vf_mograph.pipeline import _normalize_placements
+    from vf_mograph.templates import compute_min_readable_duration
+
+    from vf_core.contracts import EditedTranscript
+
+    recipe = load_recipe_spec(ROOT / "recipes" / "teste_completo.md")
+    vault = _full_vault_catalog()
+    vault_info = _full_vault_info()
+    transcript = _high_retention_transcript(180.0)
+    plan = showcase_runner.build_high_retention_showcase_plan(
+        transcript,
+        None,
+        vault_info,
+        [],
+        duration=180.0,
+        recipe=recipe,
+        vault_enum=vault,
+        screenshot_path="/tmp/vf_site.png",
+    )
+    assert validate_edit_plan(plan, recipe, vault, 180.0) == []
+    camera_windows = sorted(
+        (float(item.start_sec), float(item.end_sec))
+        for item in plan.camera_fx
+    )
+    assert len(camera_windows) >= 8
+    min_gap_between_camera_fx = min(
+        next_start - previous_end
+        for (_previous_start, previous_end), (
+            next_start,
+            _next_end,
+        ) in zip(camera_windows, camera_windows[1:], strict=False)
+    )
+    assert min_gap_between_camera_fx >= 2.5 - 1e-6
+
+    placements: list[MotionPlacement] = []
+    for mograph in plan.mographs:
+        minimum = compute_min_readable_duration(
+            mograph.template,
+            mograph.params,
+        )
+        assert (
+            showcase_runner._mograph_min_reading_sec(
+                mograph.template,
+                mograph.params,
+            )
+            == pytest.approx(minimum)
+        )
+        assert float(mograph.end_sec) - float(mograph.start_sec) >= (
+            minimum - 1e-3
+        )
+        placements.append(
+            MotionPlacement.model_construct(
+                asset_id=mograph.slot_id,
+                kind="graphic",
+                template=mograph.template,
+                start_sec=float(mograph.start_sec),
+                end_sec=float(mograph.end_sec),
+                params=dict(mograph.params),
+                enforce_reading_time=True,
+            )
+        )
+
+    class _EmptyOccupancy:
+        def intervals(self, *, tracks: Sequence[str] = ()) -> list[Any]:
+            del tracks
+            return []
+
+    _normalized, warnings = _normalize_placements(
+        placements,
+        EditedTranscript.model_construct(
+            source_video="showcase_video.mp4",
+            edited_duration_sec=180.0,
+            sentences=[],
+        ),
+        180.0,
+        occupancy=_EmptyOccupancy(),
+    )
+    assert not [
+        warning
+        for warning in warnings
+        if warning.startswith("motion_reading_time_extended:")
+    ]

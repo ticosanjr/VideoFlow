@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 import subprocess
+import sys
+import tomllib
 import wave
 from dataclasses import replace
 from pathlib import Path
@@ -1419,3 +1421,214 @@ def test_cli_v2_review_apply_and_run(
     assert applied["spacing_applied"]["word_gap_ms"] == 40
     assert word_id in applied["dropped_word_ids"]
 
+
+def test_analyze_accepts_legacy_transcriber_without_video_path(
+    synthetic_video: Path,
+    tmp_path: Path,
+    fake_models: dict[str, list[str]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    del fake_models
+    legacy_calls: list[str] = []
+
+    def legacy_transcribe(
+        audio: np.ndarray,
+        rms: np.ndarray,
+        *,
+        language: str = "pt",
+        model_size: str = "large-v3",
+        glossary: object = (),
+        topic: str = "",
+        initial_prompt: str = "",
+        vad_probs_fn: object = None,
+        model_factory: object = None,
+        vad_threshold: float = 0.5,
+        non_speech_min_sec: float = 1.2,
+        non_speech_min_db: float = -24.0,
+    ) -> asr.AsrTranscriptionResult:
+        legacy_calls.append("called")
+        return _fake_transcribe(
+            audio,
+            rms,
+            language=language,
+            model_size=model_size,
+            glossary=glossary,
+            topic=topic,
+            initial_prompt=initial_prompt,
+            vad_probs_fn=vad_probs_fn,
+            model_factory=model_factory,
+            vad_threshold=vad_threshold,
+            non_speech_min_sec=non_speech_min_sec,
+            non_speech_min_db=non_speech_min_db,
+        )
+
+    monkeypatch.setattr(
+        mcp_server,
+        "transcribe_audio_batched",
+        legacy_transcribe,
+    )
+    analyzed = mcp_server._analyze_impl(
+        str(synthetic_video),
+        str(tmp_path / "legacy_transcribe_work"),
+        force=True,
+    )
+    assert analyzed["ok"] is True
+    assert analyzed["clip_count"] >= 1
+    assert legacy_calls == ["called"]
+
+
+def test_analyze_forwards_video_path_when_transcriber_accepts_it(
+    synthetic_video: Path,
+    tmp_path: Path,
+    fake_models: dict[str, list[str]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    del fake_models
+    captured: dict[str, object] = {}
+
+    def transcribe_with_video_path(
+        audio: np.ndarray,
+        rms: np.ndarray,
+        *,
+        video_path: object = None,
+        **kwargs: object,
+    ) -> asr.AsrTranscriptionResult:
+        captured["video_path"] = video_path
+        return _fake_transcribe(audio, rms, video_path=video_path, **kwargs)
+
+    monkeypatch.setattr(
+        mcp_server,
+        "transcribe_audio_batched",
+        transcribe_with_video_path,
+    )
+    analyzed = mcp_server._analyze_impl(
+        str(synthetic_video),
+        str(tmp_path / "video_path_work"),
+        force=True,
+    )
+    assert analyzed["ok"] is True
+    assert captured["video_path"] == str(synthetic_video.resolve())
+
+
+def test_analyze_propagates_internal_transcriber_type_error(
+    synthetic_video: Path,
+    tmp_path: Path,
+    fake_models: dict[str, list[str]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    del fake_models
+
+    def broken_transcribe(
+        *_args: object,
+        **_kwargs: object,
+    ) -> asr.AsrTranscriptionResult:
+        raise TypeError("cannot unpack non-iterable NoneType")
+
+    monkeypatch.setattr(
+        mcp_server,
+        "transcribe_audio_batched",
+        broken_transcribe,
+    )
+    with pytest.raises(TypeError, match="cannot unpack non-iterable"):
+        mcp_server._analyze_impl(
+            str(synthetic_video),
+            str(tmp_path / "broken_transcribe_work"),
+            force=True,
+        )
+
+
+def test_version_consistency_and_supported_plan_versions(
+    tmp_path: Path,
+    fake_models: dict[str, list[str]],
+) -> None:
+    from vf_decup import __version__
+
+    del fake_models
+    root = Path(__file__).resolve().parents[1]
+    pyproject = tomllib.loads(
+        (root / "pyproject.toml").read_text(encoding="utf-8")
+    )
+    readme = (root / "README.md").read_text(encoding="utf-8")
+    assert __version__ == "0.5.0"
+    assert pyproject["project"]["version"] == __version__
+    assert f"# vf_decup {__version__}" in readme
+    completed = subprocess.run(
+        [sys.executable, "-m", "vf_decup.cli", "--version"],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert completed.returncode == 0
+    assert completed.stdout.strip() == __version__
+    health = mcp_server._health_impl(str(tmp_path / "health_version"))
+    assert health["ok"] is True
+    assert health["package_version"] == __version__
+    assert models.SUPPORTED_PLAN_VERSIONS == frozenset({"0.5", "6.0"})
+
+
+
+def test_review_patch_snapshot_and_export_transcript_sync(
+    synthetic_video: Path,
+    tmp_path: Path,
+    fake_models: dict[str, list[str]],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    del fake_models
+    work = tmp_path / "review_patch_work"
+    output = tmp_path / "review_patch_output"
+    assert mcp_server._analyze_impl(str(synthetic_video), str(work))["ok"] is True
+    assert mcp_server.cut_transcript.fn(str(work), compact=True)["ok"] is True
+    patch_path = tmp_path / "review_discard_template.json"
+    patch_path.write_text(
+        json.dumps(
+            [
+                {
+                    "start_sec": 0.90,
+                    "end_sec": 1.30,
+                    "reason": "dead_silence",
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+    assert (
+        cli.main(
+            [
+                "plan",
+                str(work),
+                "--review-patch",
+                f"@{patch_path}",
+                "--no-inspect-long-gaps",
+            ]
+        )
+        == 0
+    )
+    planned = json.loads(capsys.readouterr().out)
+    assert planned["ok"] is True
+
+    exported = mcp_server._export_impl(
+        str(work),
+        str(output),
+        ["kdenlive"],
+    )
+    assert exported["ok"] is True
+    saved = json.loads(
+        (work / "cut_plan.json").read_text(encoding="utf-8")
+    )
+    archived = Path(str(saved["review_patch_path"]))
+    assert archived.is_file()
+    assert archived.parent == (work / "review_patches").resolve()
+    assert archived.name.startswith("review_patch_")
+    assert archived.name.endswith(".applied.json")
+    import hashlib
+
+    digest = hashlib.sha256(archived.read_bytes()).hexdigest()
+    assert archived.name.split("_")[-1][:8] == digest[:8]
+    plan = models.CutPlan.model_validate_json(
+        (work / "cut_plan.json").read_text(encoding="utf-8")
+    )
+    edited = EditedTranscript.model_validate_json(
+        (work / "edited_transcript.json").read_text(encoding="utf-8")
+    )
+    assert abs(plan.edited_duration_sec - edited.edited_duration_sec) <= 0.5

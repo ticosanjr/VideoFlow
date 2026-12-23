@@ -10,7 +10,7 @@ import sqlite3
 import tempfile
 import threading
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import UTC, datetime
 from pathlib import Path
@@ -277,6 +277,69 @@ def _store_prepared_broll_cache(
                 temporary.unlink(missing_ok=True)
     except OSError:
         return
+
+
+PreparedAssetKey = tuple[object, ...]
+
+
+def _prepared_asset_cache_key(
+    source: Path,
+    *,
+    source_in_sec: float,
+    duration_sec: float,
+    fit_mode: str,
+    profile: KdenliveProfile,
+    background_path: Path | None = None,
+) -> PreparedAssetKey:
+    return (
+        str(Path(source).expanduser().resolve()),
+        round(float(source_in_sec), 3),
+        round(float(duration_sec), 3),
+        str(fit_mode),
+        int(profile.width),
+        int(profile.height),
+        int(profile.fps_num),
+        int(profile.fps_den),
+        (
+            str(Path(background_path).expanduser().resolve())
+            if background_path is not None
+            else ""
+        ),
+    )
+
+
+def _prepare_deduplicated_asset(
+    key: PreparedAssetKey,
+    *,
+    registry: dict[PreparedAssetKey, Path] | None,
+    pending: dict[PreparedAssetKey, threading.Event] | None,
+    lock: threading.Lock | None,
+    prepare_fn: Callable[[], Path],
+) -> Path:
+    if registry is None or pending is None or lock is None:
+        return Path(prepare_fn()).resolve()
+    event: threading.Event
+    while True:
+        with lock:
+            existing = registry.get(key)
+            if existing is not None and existing.is_file():
+                return existing.resolve()
+            current = pending.get(key)
+            if current is None:
+                event = threading.Event()
+                pending[key] = event
+                break
+            event = current
+        event.wait(timeout=420.0)
+    try:
+        prepared = Path(prepare_fn()).resolve()
+        with lock:
+            registry[key] = prepared
+        return prepared
+    finally:
+        with lock:
+            pending.pop(key, None)
+        event.set()
 
 
 _VAULT_RECORD_PROVIDERS = frozenset({"vf_vault", "vault"})
@@ -968,6 +1031,9 @@ def _asset_from_placement(
     background_path: Path | None = None,
     probe_cache: dict[str, Any] | None = None,
     probe_lock: threading.Lock | None = None,
+    prepared_registry: dict[PreparedAssetKey, Path] | None = None,
+    prepared_pending: dict[PreparedAssetKey, threading.Event] | None = None,
+    prepared_lock: threading.Lock | None = None,
 ) -> tuple[AssetEntry, AssetEntry | None]:
     duration_frames = max(
         1,
@@ -1042,18 +1108,42 @@ def _asset_from_placement(
     bg_entry: AssetEntry | None = None
     if placement.kind == "image":
         if fit_mode == "blur_bg":
-            prepared = _prepare_blur_bg_image(
-                local,
-                prepared_dir / f"{asset_id}.png",
-                profile,
+            prepared = _prepare_deduplicated_asset(
+                _prepared_asset_cache_key(
+                    local,
+                    source_in_sec=0.0,
+                    duration_sec=0.0,
+                    fit_mode="blur_bg_image",
+                    profile=profile,
+                ),
+                registry=prepared_registry,
+                pending=prepared_pending,
+                lock=prepared_lock,
+                prepare_fn=lambda: _prepare_blur_bg_image(
+                    local,
+                    prepared_dir / f"{asset_id}.png",
+                    profile,
+                ),
             )
         elif fit_mode == "custom_bg":
             if background_path is None or not background_path.is_file():
                 raise FileNotFoundError("broll_background_missing")
-            bg_prepared = _prepare_cover_image(
-                background_path,
-                prepared_dir / f"{asset_id}_bg.png",
-                profile,
+            bg_prepared = _prepare_deduplicated_asset(
+                _prepared_asset_cache_key(
+                    background_path,
+                    source_in_sec=0.0,
+                    duration_sec=0.0,
+                    fit_mode="background_cover",
+                    profile=profile,
+                ),
+                registry=prepared_registry,
+                pending=prepared_pending,
+                lock=prepared_lock,
+                prepare_fn=lambda: _prepare_cover_image(
+                    background_path,
+                    prepared_dir / f"{asset_id}_bg.png",
+                    profile,
+                ),
             )
             bg_entry = _background_asset_entry(
                 placement,
@@ -1062,16 +1152,40 @@ def _asset_from_placement(
                 asset_id=f"{asset_id}_bg"[:64],
                 duration_frames=duration_frames,
             )
-            prepared = _prepare_contain_rgba(
-                local,
-                prepared_dir / f"{asset_id}.png",
-                profile,
+            prepared = _prepare_deduplicated_asset(
+                _prepared_asset_cache_key(
+                    local,
+                    source_in_sec=0.0,
+                    duration_sec=0.0,
+                    fit_mode="contain_rgba",
+                    profile=profile,
+                ),
+                registry=prepared_registry,
+                pending=prepared_pending,
+                lock=prepared_lock,
+                prepare_fn=lambda: _prepare_contain_rgba(
+                    local,
+                    prepared_dir / f"{asset_id}.png",
+                    profile,
+                ),
             )
         else:
-            prepared = _prepare_cover_image(
-                local,
-                prepared_dir / f"{asset_id}.png",
-                profile,
+            prepared = _prepare_deduplicated_asset(
+                _prepared_asset_cache_key(
+                    local,
+                    source_in_sec=0.0,
+                    duration_sec=0.0,
+                    fit_mode="cover_image",
+                    profile=profile,
+                ),
+                registry=prepared_registry,
+                pending=prepared_pending,
+                lock=prepared_lock,
+                prepare_fn=lambda: _prepare_cover_image(
+                    local,
+                    prepared_dir / f"{asset_id}.png",
+                    profile,
+                ),
             )
         width, height = _image_size(prepared)
         meta.update(
@@ -1110,10 +1224,22 @@ def _asset_from_placement(
         if fit_mode == "custom_bg":
             if background_path is None or not background_path.is_file():
                 raise FileNotFoundError("broll_background_missing")
-            bg_prepared = _prepare_cover_image(
-                background_path,
-                prepared_dir / f"{asset_id}_bg.png",
-                profile,
+            bg_prepared = _prepare_deduplicated_asset(
+                _prepared_asset_cache_key(
+                    background_path,
+                    source_in_sec=0.0,
+                    duration_sec=0.0,
+                    fit_mode="background_cover",
+                    profile=profile,
+                ),
+                registry=prepared_registry,
+                pending=prepared_pending,
+                lock=prepared_lock,
+                prepare_fn=lambda: _prepare_cover_image(
+                    background_path,
+                    prepared_dir / f"{asset_id}_bg.png",
+                    profile,
+                ),
             )
             bg_entry = _background_asset_entry(
                 placement,
@@ -1122,31 +1248,68 @@ def _asset_from_placement(
                 asset_id=f"{asset_id}_bg"[:64],
                 duration_frames=duration_frames,
             )
-            prepared = _prepare_custom_fg_video(
-                local,
-                prepared_dir / f"{asset_id}.webm",
-                source_in_sec=source_in_sec,
-                duration_sec=clip_seconds,
-                profile=profile,
-                probe=probe,
+            prepared = _prepare_deduplicated_asset(
+                _prepared_asset_cache_key(
+                    local,
+                    source_in_sec=source_in_sec,
+                    duration_sec=clip_seconds,
+                    fit_mode="custom_bg",
+                    profile=profile,
+                    background_path=background_path,
+                ),
+                registry=prepared_registry,
+                pending=prepared_pending,
+                lock=prepared_lock,
+                prepare_fn=lambda: _prepare_custom_fg_video(
+                    local,
+                    prepared_dir / f"{asset_id}.webm",
+                    source_in_sec=source_in_sec,
+                    duration_sec=clip_seconds,
+                    profile=profile,
+                    probe=probe,
+                ),
             )
         elif fit_mode == "blur_bg":
-            prepared = _prepare_blur_bg_video(
-                local,
-                prepared_dir / f"{asset_id}.mkv",
-                source_in_sec=source_in_sec,
-                duration_sec=clip_seconds,
-                profile=profile,
-                probe=probe,
+            prepared = _prepare_deduplicated_asset(
+                _prepared_asset_cache_key(
+                    local,
+                    source_in_sec=source_in_sec,
+                    duration_sec=clip_seconds,
+                    fit_mode="blur_bg",
+                    profile=profile,
+                ),
+                registry=prepared_registry,
+                pending=prepared_pending,
+                lock=prepared_lock,
+                prepare_fn=lambda: _prepare_blur_bg_video(
+                    local,
+                    prepared_dir / f"{asset_id}.mkv",
+                    source_in_sec=source_in_sec,
+                    duration_sec=clip_seconds,
+                    profile=profile,
+                    probe=probe,
+                ),
             )
         else:
-            prepared = _prepare_video_clip(
-                local,
-                prepared_dir / f"{asset_id}.mkv",
-                source_in_sec=source_in_sec,
-                duration_sec=clip_seconds,
-                probe=probe,
-                profile=profile,
+            prepared = _prepare_deduplicated_asset(
+                _prepared_asset_cache_key(
+                    local,
+                    source_in_sec=source_in_sec,
+                    duration_sec=clip_seconds,
+                    fit_mode="cover",
+                    profile=profile,
+                ),
+                registry=prepared_registry,
+                pending=prepared_pending,
+                lock=prepared_lock,
+                prepare_fn=lambda: _prepare_video_clip(
+                    local,
+                    prepared_dir / f"{asset_id}.mkv",
+                    source_in_sec=source_in_sec,
+                    duration_sec=clip_seconds,
+                    probe=probe,
+                    profile=profile,
+                ),
             )
         prepared_probe = _probe_cached(prepared, probe_cache, probe_lock)
         meta.update(
@@ -1241,6 +1404,9 @@ def _prepare_single_placement(
     progress: TaskProgress,
     probe_cache: dict[str, Any] | None = None,
     probe_lock: threading.Lock | None = None,
+    prepared_registry: dict[PreparedAssetKey, Path] | None = None,
+    prepared_pending: dict[PreparedAssetKey, threading.Event] | None = None,
+    prepared_lock: threading.Lock | None = None,
 ) -> tuple[AssetEntry, AssetEntry | None, str | None]:
     """Prepare one placement in isolation (safe for worker threads).
 
@@ -1286,6 +1452,9 @@ def _prepare_single_placement(
         background_path=bg_path,
         probe_cache=probe_cache,
         probe_lock=probe_lock,
+        prepared_registry=prepared_registry,
+        prepared_pending=prepared_pending,
+        prepared_lock=prepared_lock,
     )
     progress.update(
         index + 1,
@@ -2172,6 +2341,9 @@ def apply_broll_project(
 
     probe_cache: dict[str, Any] = {}
     probe_lock = threading.Lock()
+    prepared_registry: dict[PreparedAssetKey, Path] = {}
+    prepared_pending: dict[PreparedAssetKey, threading.Event] = {}
+    prepared_lock = threading.Lock()
 
     def _run_one(
         task_index: int,
@@ -2193,6 +2365,9 @@ def apply_broll_project(
             progress=progress,
             probe_cache=probe_cache,
             probe_lock=probe_lock,
+            prepared_registry=prepared_registry,
+            prepared_pending=prepared_pending,
+            prepared_lock=prepared_lock,
         )
 
     if len(tasks) <= 1:

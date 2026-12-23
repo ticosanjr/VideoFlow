@@ -1,6 +1,6 @@
 {
   "schema_version": 2,
-  "workspace_version": "1.0.6",
+  "workspace_version": "1.0.7",
   "packages": [
     {
       "name": "vf-core",

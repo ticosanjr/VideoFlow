@@ -102,7 +102,11 @@ def _is_cuda_oom(error: str | None) -> bool:
     if not error:
         return False
     text = error.lower()
-    return "out of memory" in text or "oom" in text or "cuda" in text
+    return (
+        "out of memory" in text
+        or "oom" in text
+        or ("cuda" in text and ("memory" in text or "alloc" in text))
+    )
 
 
 def normalize_token_for_mms(text: str, language: str = "pt") -> str:

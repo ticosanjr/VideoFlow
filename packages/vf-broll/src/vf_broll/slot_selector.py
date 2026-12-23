@@ -590,6 +590,9 @@ _PT_EN_TERMS: dict[str, str] = {
     "reta": "straight line",
     "modelagem": "computer monitor interface workspace",
     "3d": "computer monitor interface workspace",
+    "preco": "price tag",
+    "edicao": "video editing timeline",
+    "conteudo": "content creation studio",
 }
 
 _CONCEPT_QUERIES: tuple[tuple[str, str], ...] = (
@@ -689,6 +692,7 @@ _ABSTRACT_SINGLE_NOUNS = frozenset(
 )
 
 _SCENE_RULES: tuple[tuple[tuple[str, ...], str], ...] = (
+    (("pensa", "pensar", "thinking"), "person thinking workspace"),
     (("ferramenta", "ferramentas"), "developer typing laptop code"),
     (("modelagem", "3d"), "computer monitor interface workspace"),
     (("integracao", "integracoes"), "software workflow"),
@@ -881,7 +885,7 @@ def _scene_for_folded(folded_text: str) -> str | None:
     padded = f" {_fold(folded_text)} "
     for keys, scene in _SCENE_RULES:
         for key in keys:
-            if f" {key} " in padded or key in padded:
+            if f" {key} " in padded:
                 return scene
     return None
 
@@ -918,6 +922,86 @@ def _ensure_concrete_queries(
         scene = _scene_for_folded(folded_text)
         out.append(scene or _fallback_query(window_index))
     return out[:3]
+
+
+def _looks_like_english_visual(tokens: list[str]) -> bool:
+    if len(tokens) < 2:
+        return False
+    if any(
+        not token.isascii() or not token.isalpha()
+        for token in tokens
+    ):
+        return False
+    return not any(
+        token in _STOPWORDS_FOLDED
+        or token in _PT_EN_TERMS
+        or token in _GENERIC_BANNED_FOLDED
+        for token in tokens
+    )
+
+
+def sanitize_search_query_en(
+    query: str,
+    *,
+    fallback_index: int = 0,
+) -> str:
+    """Return a concrete English visual query safe for provider APIs."""
+    raw = " ".join(str(query or "").strip().split())
+    folded = _fold(raw)
+    tokens = _TOKEN_RE.findall(folded)
+    if not tokens:
+        return _fallback_query(fallback_index)
+    if _query_is_clean_english(raw) and len(raw.split()) >= 2:
+        concrete = _ensure_concrete_queries(
+            [raw],
+            folded,
+            window_index=fallback_index,
+        )
+        for candidate in concrete:
+            if (
+                _query_is_clean_english(candidate)
+                and len(candidate.split()) >= 2
+            ):
+                return candidate
+    if (
+        len(tokens) == 1
+        and tokens[0].isascii()
+        and tokens[0].isalpha()
+        and tokens[0] not in _STOPWORDS_FOLDED
+        and tokens[0] not in _PT_EN_TERMS
+        and tokens[0] not in _GENERIC_BANNED_FOLDED
+    ):
+        return raw
+    scene = _scene_for_folded(folded)
+    if scene is not None and _query_is_clean_english(scene):
+        return scene
+    if _looks_like_english_visual(tokens):
+        return raw
+    translated: list[str] = []
+    for token in tokens:
+        if token in _GENERIC_BANNED_FOLDED:
+            continue
+        if token in _PT_EN_TERMS:
+            for word in _PT_EN_TERMS[token].split():
+                if word not in translated:
+                    translated.append(word)
+        elif _is_allowed_untranslated_token(token):
+            translated.append(token)
+    candidates: list[str] = []
+    if translated:
+        candidates.append(" ".join(translated[:5]))
+    concrete = _ensure_concrete_queries(
+        candidates,
+        folded,
+        window_index=fallback_index,
+    )
+    for candidate in concrete:
+        if (
+            _query_is_clean_english(candidate)
+            and len(candidate.split()) >= 2
+        ):
+            return candidate
+    return _fallback_query(fallback_index)
 
 
 def _queries(

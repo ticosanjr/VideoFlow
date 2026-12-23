@@ -8,6 +8,7 @@ from vf_cut import (
     models,
     planner,
     planner_build,
+    planner_cache,
     planner_gates,
     planner_reports,
     planner_trims,
@@ -306,6 +307,30 @@ def test_v43_planner_is_compact_orchestrator() -> None:
     source = Path(planner.__file__).read_text(encoding="utf-8")
 
     assert len(source.splitlines()) <= 650
+
+
+def test_v43_planner_cache_has_no_planner_import() -> None:
+    source = Path(planner_cache.__file__).read_text(encoding="utf-8")
+
+    assert "from .planner import" not in source
+    assert "from . import planner" not in source
+    assert "vf_cut.planner" not in source
+
+
+def test_v43_planner_cache_reexports_are_preserved() -> None:
+    for name in (
+        "shared_cut_cache_dir",
+        "shared_cut_cache_ready",
+        "hydrate_cut_analysis_cache",
+        "mirror_cut_analysis_cache",
+        "_atomic_copy_file",
+        "_copy_tree_atomic",
+        "probe_gap_visual_motion",
+        "_plan_verify_passed",
+        "_plan_blocking_reasons",
+        "_plan_with_gate_fields",
+    ):
+        assert getattr(planner, name) is getattr(planner_cache, name)
 
 
 def test_v43_planner_reexports_report_and_build_symbols() -> None:

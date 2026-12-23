@@ -652,3 +652,203 @@ def test_audit_kdenlive_xml_malformed_records_error_without_abort(
     assert blocking
     assert "broken.kdenlive" in blocking[0]["reference"]
     assert "invalid_kdenlive_xml" in json.dumps(payload, ensure_ascii=False)
+
+
+def test_audit_results_editorial_checks_negative_polarity(tmp_path: Path) -> None:
+    target = tmp_path / "editorial_out"
+    report = _write_json(
+        target / "final_validation_report.json",
+        {
+            "ok": True,
+            "errors": [],
+            "warnings": [],
+            "editorial_checks": {
+                "short_double_crop_detected": False,
+                "short_letterbox_crop_detected": False,
+                "motion_alpha_ok": True,
+            },
+        },
+    )
+    clean = audit_tool.audit_results(target, write_markdown=False)
+    assert all(
+        item["code"] != "editorial_check_failed"
+        for item in clean["problems_and_warnings"]
+    )
+
+    _write_json(
+        report,
+        {
+            "ok": True,
+            "errors": [],
+            "warnings": [],
+            "editorial_checks": {
+                "short_double_crop_detected": True,
+                "short_letterbox_crop_detected": False,
+                "motion_alpha_ok": False,
+            },
+        },
+    )
+    broken = audit_tool.audit_results(target, write_markdown=False)
+    editorial_warnings = [
+        item
+        for item in broken["problems_and_warnings"]
+        if item["code"] == "editorial_check_failed"
+    ]
+    assert len(editorial_warnings) == 2
+    serialized = json.dumps(broken, ensure_ascii=False)
+    assert (
+        "final_validation_report.json:"
+        "editorial_checks.short_double_crop_detected=True"
+    ) in serialized
+    assert (
+        "final_validation_report.json:"
+        "editorial_checks.motion_alpha_ok=False"
+    ) in serialized
+    assert "short_letterbox_crop_detected" not in serialized
+
+
+def test_audit_results_dedupes_short_copies_but_flags_distinct_shorts(
+    tmp_path: Path,
+) -> None:
+    target = tmp_path / "shorts_out"
+    short_01_copy = _write_short_kdenlive(
+        target / "kdenlive" / "05_short_01_full_face_9x16.kdenlive",
+        source_in="00:00:54.000",
+        source_out="00:01:57.000",
+        maxduration_frames=1890,
+    )
+    _write_short_kdenlive(
+        target / "short_01" / "short_01.kdenlive",
+        source_in="00:00:54.000",
+        source_out="00:01:57.000",
+        maxduration_frames=1890,
+    )
+    stage_copy = _write_short_kdenlive(
+        target
+        / "short_01"
+        / "_dados"
+        / "intermediarios"
+        / "stages"
+        / "short_01_audio.kdenlive",
+        source_in="00:00:54.000",
+        source_out="00:01:57.000",
+        maxduration_frames=1890,
+    )
+    assert short_01_copy.is_file()
+
+    same_short = audit_tool.audit_results(target, write_markdown=False)
+    same_codes = {
+        item["code"] for item in same_short["problems_and_warnings"]
+    } | {
+        item["category"]
+        for item in same_short["inconsistencies_and_frictions"]
+    }
+    assert "short_duplicate_source_window" not in same_codes
+    assert "short_01_audio.kdenlive" not in json.dumps(
+        same_short,
+        ensure_ascii=False,
+    )
+    assert str(stage_copy.relative_to(target)) not in same_short[
+        "artifacts_scanned"
+    ]
+
+    _write_short_kdenlive(
+        target / "short_02" / "short_02.kdenlive",
+        source_in="00:00:54.000",
+        source_out="00:01:57.000",
+        maxduration_frames=1890,
+    )
+    distinct = audit_tool.audit_results(target, write_markdown=False)
+    distinct_warnings = [
+        item
+        for item in distinct["problems_and_warnings"]
+        if item["code"] == "short_duplicate_source_window"
+    ]
+    assert distinct_warnings
+    assert any(
+        "short_02.kdenlive" in item["detail"]
+        for item in distinct_warnings
+    )
+    assert "short_01_audio.kdenlive" not in json.dumps(
+        distinct,
+        ensure_ascii=False,
+    )
+
+
+def test_audit_results_ignores_stage_kdenlive_snapshots(tmp_path: Path) -> None:
+    target = tmp_path / "stages_out"
+    final_long = _write_bad_long_kdenlive(target / "long_final.kdenlive")
+    snapshot_dir = (
+        target
+        / "long_project"
+        / "_dados"
+        / "intermediarios"
+        / "stages"
+    )
+    snapshot_dir.mkdir(parents=True, exist_ok=True)
+    (snapshot_dir / "long_audio.kdenlive").write_text(
+        final_long.read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    payload = audit_tool.audit_results(target, write_markdown=False)
+    serialized = json.dumps(payload, ensure_ascii=False)
+    assert "long_project/_dados/intermediarios/stages/long_audio.kdenlive" not in (
+        serialized
+    )
+    assert "long_audio.kdenlive" not in serialized
+    track_mismatch = [
+        item
+        for item in payload["problems_and_warnings"]
+        if item["code"] == "track_name_mismatch"
+    ]
+    assert track_mismatch
+    assert all(
+        "long_final.kdenlive" in item["detail"]
+        for item in track_mismatch
+    )
+
+
+def test_audit_kdenlive_facepip_is_pip_not_broll(tmp_path: Path) -> None:
+    from vf_core.results_audit import audit_kdenlive_xml
+
+    path = tmp_path / "facepip.kdenlive"
+    xml = f"""<mlt LC_NUMERIC="en_US.UTF-8">
+  <profile frame_rate_num="30" frame_rate_den="1" width="1080" height="1920"/>
+  <chain id="chain_facepip">
+    {_xml_prop("resource", "/tmp/assets/broll/facepip_1.mkv")}
+    {_xml_prop("kdenlive:file_hash", "hash-facepip")}
+  </chain>
+  <playlist id="main_bin">
+    <entry producer="chain_facepip" in="00:00:00.000" out="00:00:02.000"/>
+  </playlist>
+  <playlist id="pl_motion">
+    <entry producer="chain_facepip" in="00:00:00.000" out="00:00:02.000"/>
+  </playlist>
+  <playlist id="pl_pip">
+    <entry producer="chain_facepip" in="00:00:00.000" out="00:00:02.000"/>
+  </playlist>
+  <tractor id="tractor_motion">
+    {_xml_prop("kdenlive:track_name", "V3 Motion")}
+    <track producer="pl_motion"/>
+  </tractor>
+  <tractor id="tractor_pip">
+    {_xml_prop("kdenlive:track_name", "V4 PiP")}
+    <track producer="pl_pip"/>
+  </tractor>
+  <tractor id="sequence_main">
+    {_xml_prop("kdenlive:producer_type", "17")}
+    {_xml_prop("kdenlive:maxduration", "120")}
+    <track producer="tractor_motion"/>
+    <track producer="tractor_pip"/>
+  </tractor>
+</mlt>
+"""
+    path.write_text(xml, encoding="utf-8")
+    findings = audit_kdenlive_xml(path)
+    mismatches = [
+        item for item in findings if item["code"] == "track_name_mismatch"
+    ]
+    assert len(mismatches) == 1
+    assert "tractor_motion" in mismatches[0]["references"][0]
+    assert "PiP em vez de Motion" in mismatches[0]["detail"]
+    assert "tractor_pip" not in mismatches[0]["detail"]

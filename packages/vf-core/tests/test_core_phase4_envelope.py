@@ -30,6 +30,7 @@ from vf_core.kdenlive import (
     KdenliveClipItem,
     KdenliveProfile,
     KdenliveTrackSpec,
+    KdenliveTransformKeyframe,
     frames_to_mlt_timecode,
     validate_kdenlive_file,
 )
@@ -2840,3 +2841,206 @@ def test_apply_v1_camera_fx_covers_micro_clips_and_smooths_drop_out() -> None:
     assert drop_out_clip.transform_keyframes
     assert drop_out_clip.transform_keyframes[0].width > profile.width
 
+
+
+def test_apply_v1_camera_fx_heals_flash_gap_and_audits_clean(
+    tmp_path: Path,
+) -> None:
+    from vf_core.envelope import _heal_camera_fx_flash_gaps
+    from vf_core.results_audit import audit_kdenlive_xml
+
+    profile = KdenliveProfile(
+        width=1280,
+        height=720,
+        fps_num=25,
+        fps_den=1,
+    )
+    source = tmp_path / "gap_source.mp4"
+    source.write_bytes(b"gap source")
+    clip_specs = [
+        (0, 30, 0),
+        (30, 30, 30),
+        (60, 37, 60),
+        (97, 30, 97),
+        (127, 30, 127),
+    ]
+    clips = [
+        KdenliveClipItem(
+            asset_id="source",
+            timeline_in_frame=start,
+            source_in_frame=source_in,
+            duration_frames=duration,
+            av_group_key=f"cut-{index}",
+        )
+        for index, (start, duration, source_in) in enumerate(clip_specs)
+    ]
+    timeline = BaseTimeline(
+        source_video=str(source),
+        edited_duration_sec=round(157 / 25, 6),
+        profile=profile,
+        assets=[
+            KdenliveAsset(
+                asset_id="source",
+                path=str(source),
+                kind="video",
+                duration_frames=157,
+                width=1280,
+                height=720,
+                fps_num=25,
+                fps_den=1,
+            )
+        ],
+        tracks=[
+            KdenliveTrackSpec(name="A1", kind="audio", clips=clips),
+            KdenliveTrackSpec(name="V1", kind="video", clips=clips),
+        ],
+    )
+    camera_items = [
+        {
+            "start_sec": 10 / 25,
+            "end_sec": 60 / 25,
+            "effect": "zoom_in",
+            "keyframes": [
+                {
+                    "frame_offset": 0,
+                    "x": 0,
+                    "y": 0,
+                    "width": 1280,
+                    "height": 720,
+                },
+                {
+                    "frame_offset": 200,
+                    "x": -64,
+                    "y": -36,
+                    "width": 1408,
+                    "height": 792,
+                },
+            ],
+        },
+        {
+            "start_sec": 97 / 25,
+            "end_sec": 150 / 25,
+            "effect": "zoom_out",
+            "keyframes": [
+                {
+                    "frame_offset": 0,
+                    "x": -64,
+                    "y": -36,
+                    "width": 1408,
+                    "height": 792,
+                },
+                {
+                    "frame_offset": 200,
+                    "x": 0,
+                    "y": 0,
+                    "width": 1280,
+                    "height": 720,
+                },
+            ],
+        },
+    ]
+    applied = _apply_v1_camera_fx(
+        timeline.tracks[1],
+        camera_items,
+        profile,
+    )
+    central = [
+        clip
+        for clip in applied.clips
+        if clip.timeline_in_frame == 60
+        and clip.duration_frames == 37
+    ]
+    assert central
+    assert central[0].transform_keyframes
+    assert central[0].transform_keyframes[0].frame_offset == 0
+    assert central[0].transform_keyframes[-1].frame_offset == 36
+
+    base_path = tmp_path / "base_gap.json"
+    write_json_atomic(base_path, timeline)
+    motion = _manifest(
+        stage="motion",
+        base_video=str(source),
+        assets=[],
+        meta={"v1_camera_fx": camera_items},
+    )
+    motion_path = _write_manifest(tmp_path, "motion_gap.json", motion)
+    _job, job_path = _job_state(
+        tmp_path,
+        base_timeline_path=base_path,
+        source_video=source,
+        manifests={"motion": str(motion_path)},
+    )
+    output = tmp_path / "gap.kdenlive"
+    compile_envelope_kdenlive(job_path, output)
+    findings = audit_kdenlive_xml(output)
+    assert "camera_fx_flash_gap" not in {
+        str(item.get("code") or "") for item in findings
+    }
+
+    def _clip(start: int, duration: int) -> KdenliveClipItem:
+        return KdenliveClipItem(
+            asset_id="source",
+            timeline_in_frame=start,
+            source_in_frame=start,
+            duration_frames=duration,
+        )
+
+    start_rect = KdenliveTransformKeyframe.model_validate(
+        {
+            "frame_offset": 0,
+            "x": 0,
+            "y": 0,
+            "width": 1280,
+            "height": 720,
+        }
+    )
+    end_rect = KdenliveTransformKeyframe.model_validate(
+        {
+            "frame_offset": 0,
+            "x": -64,
+            "y": -36,
+            "width": 1408,
+            "height": 792,
+        }
+    )
+    transformed_prev = _clip(0, 30).model_copy(
+        update={"transform_keyframes": [start_rect]}
+    )
+    transformed_next = _clip(150, 30).model_copy(
+        update={"transform_keyframes": [end_rect]}
+    )
+    run_result = _heal_camera_fx_flash_gaps(
+        [
+            transformed_prev,
+            _clip(30, 15),
+            _clip(45, 15),
+            transformed_next,
+        ],
+        profile,
+    )
+    assert all(
+        run_result[index].transform_keyframes
+        for index in (1, 2)
+    )
+    single_frame = _heal_camera_fx_flash_gaps(
+        [
+            transformed_prev,
+            _clip(30, 1),
+            _clip(31, 119).model_copy(
+                update={"transform_keyframes": [end_rect]}
+            ),
+        ],
+        profile,
+    )
+    assert len(single_frame[1].transform_keyframes) == 1
+    preserved = _heal_camera_fx_flash_gaps(
+        [
+            transformed_prev,
+            _clip(30, 80),
+            _clip(110, 40).model_copy(
+                update={"transform_keyframes": [end_rect]}
+            ),
+        ],
+        profile,
+    )
+    assert not preserved[1].transform_keyframes

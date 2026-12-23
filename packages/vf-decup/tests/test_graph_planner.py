@@ -1749,3 +1749,131 @@ def test_coalesce_short_internal_gaps_merges_brief_pause_only(
     assert len(with_drop.segments) == 2
     assert with_drop.dropped_word_ids == [1]
 
+
+
+def _cut_segment_for_split(
+    *,
+    duration_sec: float = 6.0,
+    first_word_sec: float = 0.5,
+    last_word_sec: float = 5.5,
+) -> models.CutSegment:
+    samples = int(round(duration_sec * models.SAMPLE_RATE))
+    frames = int(round(duration_sec * 30))
+    return models.CutSegment(
+        clip_id="split-clip",
+        source_in_frame=0,
+        source_out_frame=frames,
+        timeline_in_frame=0,
+        timeline_out_frame=frames,
+        audio_source_in_sample=0,
+        audio_source_out_sample=samples,
+        audio_timeline_in_sample=0,
+        audio_timeline_out_sample=samples,
+        fade_in_samples=0,
+        fade_out_samples=0,
+        first_word_start_sample=int(round(first_word_sec * models.SAMPLE_RATE)),
+        last_word_end_sample=int(round(last_word_sec * models.SAMPLE_RATE)),
+    )
+
+
+def test_split_internal_dead_silences_clears_2180ms_and_keeps_breath() -> None:
+    rms = np.full(600, -15.0, dtype=np.float64)
+    vad = np.ones(600, dtype=np.float64)
+    rms[200:418] = -60.0
+    vad[200:418] = 0.05
+    segment = _cut_segment_for_split()
+    pieces = planner._split_internal_dead_silences([segment], rms, vad)
+    assert len(pieces) == 2
+    assert pieces[0].audio_source_out_sample == pytest.approx(
+        int(2.0 * models.SAMPLE_RATE),
+        abs=480,
+    )
+    assert pieces[1].audio_source_in_sample == pytest.approx(
+        int(4.18 * models.SAMPLE_RATE),
+        abs=480,
+    )
+    assert pieces[0].timeline_out_frame == pieces[1].timeline_in_frame
+    assert pieces[0].fade_out_samples > 0
+    assert pieces[1].fade_in_samples > 0
+    assert pieces[0].force_fade_out is True
+    assert pieces[1].force_fade_in is True
+    kept_sec = sum(
+        (item.audio_source_out_sample - item.audio_source_in_sample)
+        / models.SAMPLE_RATE
+        for item in pieces
+    )
+    assert kept_sec == pytest.approx(6.0 - 2.18, abs=0.02)
+
+    breath_rms = np.full(400, -15.0, dtype=np.float64)
+    breath_vad = np.ones(400, dtype=np.float64)
+    breath_rms[100:125] = -60.0
+    breath_vad[100:125] = 0.05
+    breath_segment = _cut_segment_for_split(
+        duration_sec=4.0,
+        first_word_sec=0.4,
+        last_word_sec=3.6,
+    )
+    kept = planner._split_internal_dead_silences(
+        [breath_segment],
+        breath_rms,
+        breath_vad,
+    )
+    assert len(kept) == 1
+    assert kept[0].audio_source_in_sample == 0
+    assert kept[0].audio_source_out_sample == breath_segment.audio_source_out_sample
+
+
+def test_balanced_retake_drop_preserves_unique_content_words() -> None:
+    shared = [
+        f"compartilhada{index}" + "x" * 90
+        for index in range(8)
+    ]
+    unique = [
+        "alfaunica",
+        "betaunica",
+        "gamaunica",
+        "deltaunica",
+        "epsilonunica",
+        "zetaunica",
+    ]
+    candidate_tokens = [*shared, *unique]
+    assert graph_module.retake_content_preserved(candidate_tokens, shared) is False
+    assert graph_module.retake_content_preserved(shared, shared) is True
+
+    def _nodes(clip_id: int, tokens: list[str], start: int) -> list[models.WordNode]:
+        result: list[models.WordNode] = []
+        cursor = start
+        for index, token in enumerate(tokens):
+            result.append(
+                _node(
+                    len(result) + clip_id * 100,
+                    token,
+                    cursor,
+                    cursor + 4800,
+                    clip_id=clip_id,
+                    index_in_clip=index,
+                )
+            )
+            cursor += 4800
+        return result
+
+    dummy = _nodes(0, ["abertura", "fala", "inicial"], 0)
+    candidate = _nodes(1, candidate_tokens, 24000)
+    keeper = _nodes(2, shared, 48000 + len(candidate_tokens) * 4800)
+    clips = [
+        _clip(0, dummy),
+        _clip(1, candidate, retake_group=1),
+        _clip(2, keeper, retake_group=1),
+    ]
+    word_nodes = [
+        word.model_copy(update={"word_id": index})
+        for index, word in enumerate([*dummy, *candidate, *keeper])
+    ]
+    dropped = planner._auto_drop_retakes(
+        word_nodes,
+        clips,
+        set(),
+        aggressiveness="balanced",
+    )
+    assert dropped == 0
+    assert all(not word.dropped for word in word_nodes)

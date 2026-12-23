@@ -7008,6 +7008,7 @@ class StudioRunner:
                             "errors": validation_errors,
                         },
                     )
+                report.validation = validation
                 raw_record["kdenlive_path"] = str(
                     short_final_path.resolve()
                 )
@@ -8127,6 +8128,11 @@ class StudioRunner:
         *,
         job_path: Path | None,
     ) -> dict[str, Any] | None:
+        if (
+            isinstance(report.validation, Mapping)
+            and "ok" in report.validation
+        ):
+            return dict(report.validation)
         artifact = _load_final_validation_artifact(report)
         if artifact is not None:
             return artifact
@@ -8180,6 +8186,9 @@ class StudioRunner:
         )
         if effective_validation is not None:
             report.validation = effective_validation
+        validation_ok, validation_errors = _report_validation_fields(
+            report
+        )
         counts = self._summary_counts(
             report,
             layout=layout,
@@ -8191,6 +8200,8 @@ class StudioRunner:
             counts=counts,
             timings=dict(report.timings_sec),
             cache_stats=_report_cache_stats(report),
+            validation_ok=validation_ok,
+            validation_errors=validation_errors,
         )
         path = Path(report.output_dir).expanduser().resolve() / "run_summary.json"
         write_json_atomic(path, summary)

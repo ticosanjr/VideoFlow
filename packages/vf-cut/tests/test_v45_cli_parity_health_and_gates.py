@@ -3060,3 +3060,96 @@ def test_glossary_filters_common_words_and_single_uppercase_noise() -> None:
     assert "agenttab" in folded
     for noise in ("esse", "modelo", "neve", "swi", "bent"):
         assert noise not in folded
+
+
+def test_auto_apply_safe_actions_rejects_destructive_drop(tmp_path: Path) -> None:
+    clips = [
+        _word_clip(1, "alfa beta gama delta unico", 0.0, 2.0),
+        _word_clip(2, "outra coisa completamente diferente", 2.2, 4.0),
+    ]
+    build = _auto_apply_with_action(
+        tmp_path,
+        clips,
+        {"drop_clip_ids": [1]},
+    )
+    assert build.plan.dropped_clip_ids == []
+    assert build.plan.destructive_drop_warnings == []
+    assert build.plan.auto_applied_actions == []
+
+
+def test_auto_apply_discards_static_long_silent_gaps(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vf_cut import planner_build
+
+    info = _fake_media(tmp_path)
+    source = Path(info.path)
+    work = tmp_path / "work_static_gap"
+    work.mkdir(parents=True, exist_ok=True)
+    plan = _synthetic_plan(tmp_path).model_copy(
+        update={
+            "long_silent_gaps": [
+                models.LongSilentGap(
+                    source_start_sec=1.0,
+                    source_end_sec=33.0,
+                    duration_sec=32.0,
+                    edit_sec=0.0,
+                    visual_kind="unchecked",
+                )
+            ]
+        }
+    )
+    monkeypatch.setattr(
+        planner,
+        "probe_gap_visual_motion",
+        lambda *_args, **_kwargs: (0.0, "static_pause"),
+    )
+    build = SimpleNamespace(plan=plan)
+    updated = planner_build._auto_discard_static_long_gaps(
+        build,
+        work=work,
+        dry_run=False,
+    )
+    assert source.is_file()
+    assert updated.plan.long_silent_gaps == []
+    assert any(
+        entry.get("action") == "discard_long_silent_gap"
+        for entry in updated.plan.auto_applied_actions
+    )
+
+
+def test_cut_export_fails_closed_on_stale_transcript_drift(
+    tmp_path: Path,
+) -> None:
+    from vf_core.contracts import EditedTranscript
+
+    info = _fake_media(tmp_path)
+    clips = [
+        _word_clip(1, "primeiro assunto", 0.1, 0.45),
+        _word_clip(2, "segundo topico", 0.5, 0.9),
+    ]
+    work = tmp_path / "work_drift"
+    _write_work_files(work, info, clips)
+    plan = planner.build_cut_plan(work, clips=clips)
+    transcript_path = work / "edited_transcript.json"
+    stale = EditedTranscript.model_validate_json(
+        transcript_path.read_text(encoding="utf-8")
+    ).model_copy(
+        update={
+            "edited_duration_sec": float(plan.edited_duration_sec) + 2.0
+        }
+    )
+    transcript_path.write_text(
+        stale.model_dump_json(indent=2),
+        encoding="utf-8",
+    )
+    (work / "transcript.json").unlink()
+    payload = mcp_server._export_impl(
+        str(work),
+        str(tmp_path / "out_drift"),
+        ["kdenlive"],
+        False,
+    )
+    assert payload["ok"] is False
+    assert payload["error_code"] == "transcript_duration_drift"

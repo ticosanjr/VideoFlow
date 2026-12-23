@@ -9,44 +9,32 @@ espaçamento por palavra/frase, descarte/trims por palavra e gates editoriais; a
 verificação cirúrgica audita a timeline editada e o exportador gera Kdenlive
 (default) e, opt-in, MP4 `preview`/`final` via melt.
 
-## Instalação em 2 passos (Windows)
+## Instalação no monorepo VideoFlow Studio
 
-Use o `.bat` unificado `vf_decup.bat` (menu interativo) ou os comandos diretos:
+A instalação oficial é sempre pelos scripts unificados da raiz do monorepo:
 
 ```bat
-vf_decup.bat install
-vf_decup.bat prepare "C:\Edicao\Meu Video"
-vf_decup.bat test "C:\Edicao\Meu Video"
+instalar_videoflow.bat
+preparar_pasta_videoflow.bat "C:\Edicao\Meu Video"
+videoflow.bat doctor
 ```
 
-1. **Instalar o motor (uma única vez):** rode `vf_decup.bat install` (ou dê
-   duplo clique em `instalar_vf_decup.bat`, que delega para ele). O script
-   instala/valida `uv` e FFmpeg/ffprobe, sincroniza `uv sync --extra align`
-   com `torch`, `torchaudio` (MMS-300M) e `transformers`, e confirma
-   `vf_decup --version` + `vf_decup-mcp --check`. Os entrypoints
-   `vf_decup`, `vf-decup` e `vf-cut` (e respectivos `*-mcp`) são equivalentes.
+O instalador unificado valida `uv`, FFmpeg/ffprobe e as dependências do
+workspace; o preparador registra os MCPs no `opencode.json` local da pasta
+preparada (nunca no global), preserva configurações existentes e instala o
+comando OpenCode **`/testarVFDecup`**.
 
-2. **Preparar cada pasta de edição:** rode
-   `vf_decup.bat prepare "C:\Edicao\Meu Video"` (ou
-   `preparar_pasta_vf_decup.bat "C:\Edicao\Meu Video"`). Sem argumento, o
-   script pede o caminho. Ele registra o MCP apenas em
-   `<pasta>\opencode.json`, copia o `AGENTS.md`, preserva configurações
-   existentes e instala o comando OpenCode **`/testarVFDecup`** em
-   `<pasta>\.opencode\commands\testarVFDecup.md` (e compatibilidade em
-   `.opencode\command\`). Abra o OpenCode na pasta e digite
-   `/testarVFDecup` para rodar o teste completo de ponta a ponta.
-
-O modo `vf_decup.bat` sem argumentos abre o menu com instalar/atualizar,
-preparar pasta para o MCP e teste completo local (`pytest -q` + health +
-validação dos arquivos preparados).
+Entrypoints instalados pelo pacote: `vf_decup`/`vf_decup-mcp` (canônicos) e
+`vf-decup`/`vf-decup-mcp` (aliases equivalentes). `vf-cut`/`vf-cut-mcp`
+pertencem ao pacote separado `vf-cut` e não são aliases do `vf_decup`.
 
 Requisitos: Windows 11 x64 ou Linux, Python >= 3.11, `uv`, FFmpeg/ffprobe no
 PATH e internet na primeira execução. O modelo Whisper `large-v3` e o pacote
 MMS-300M são baixados na primeira execução do alinhamento.
 
-No Windows, o instalador encerra `vf_decup-mcp.exe`, seta `PYTHONUTF8=1` e
-`PYTHONIOENCODING=utf-8` e grava essas variáveis no `opencode.json`; o
-`setup_local.py` preserva outras configurações existentes.
+No Windows, o fluxo unificado encerra `vf_decup-mcp.exe`, define
+`PYTHONUTF8=1` e `PYTHONIOENCODING=utf-8` e preserva outras configurações do
+`opencode.json` via `setup_local.py`.
 
 ## Arquitetura Word-Atomic 0.5.0
 
@@ -75,7 +63,9 @@ No Windows, o instalador encerra `vf_decup-mcp.exe`, seta `PYTHONUTF8=1` e
    máximo 25 palavras), intercalação de `non_speech_audio` e Camada 1
    determinística: `HALLUCINATION`, `FILLER`, `INTERNAL_STUTTER`,
    `RETAKE_CANDIDATE`, `INTERNAL_RESTART`, `ABORTED` e `retake_group`, com
-   proteção de enumerações retóricas.
+   proteção de enumerações retóricas, prova estrita de retake de abertura
+   (`opening_retake_is_proven`) e proteção de conteúdo/glossário
+   (`should_protect_content_node`).
 6. **Planejador Word-Atomic** (`planner.py`): espaçamento simples por
    `word_gap_ms`, `sentence_gap_ms`, `min_cut_silence_ms`, `edge_guard_ms` e
    `crossfade_ms` (presets `tight`/`balanced`/`relaxed` + overrides legados);
@@ -84,18 +74,26 @@ No Windows, o instalador encerra `vf_decup-mcp.exe`, seta `PYTHONUTF8=1` e
    (`trim_clips`/`excise_ranges`), quantização por frame mais próximo com
    guarda de fonema, fades seletivos (`force_fade_in`/`force_fade_out`),
    micro-slip sub-frame com lip-sync e continuidade exata, `RemovedSegment`,
-   `LongSilentGap` >= 30 s, gates de repetição/destreza/continuidade e
-   `auto_apply_safe_actions` (até 3 passadas com rollback).
+   `LongSilentGap` >= 30 s, gates de repetição/destreza/continuidade,
+   proteção da abertura e de conteúdo/glossário, `_coalesce_short_internal_gaps`
+   (limiares `0.22 s`/`0.32 s`/`0.42 s`, teto `0.45 s`) e
+   `auto_apply_safe_actions` (até 3 passadas com rollback). `PLAN_VERSION` é
+   `"0.5"` e `SUPPORTED_PLAN_VERSIONS` aceita `{"0.5", "6.0"}` — planos
+   legados `6.0` são aceitos em `update_mode="merge"` e regravados como
+   `0.5`.
 7. **Relatórios `vf_core`** (`reports.py`): `EditedTranscript` editado e de
    origem, `AudioEnvelope`, `cut_plan.json`, `cut_audit.md`,
    `review_script.md`, `cut_plan.csv`, `dropped_clips_diff.md` e
    `edited_transcript.json`.
 8. **Micro-verify cirúrgico** (`verify.py`): auditoria acústica determinística
-   em 100% da timeline editada, detecção de silêncios mortos em duas bandas,
-   ASR apenas em janelas de 3 s ao redor de emendas de risco (fades forçados,
-   trims, descarte de palavras, retakes ou `risky_cuts`; ou timeline completa
-   com `full_verify=True`), cache por `plan_signature`, gravação de
-   `verify_report.json` + `verify_script.md` e descarregamento de VRAM.
+   em 100% da timeline editada, detecção de silêncios mortos em duas bandas com
+   limiar adaptativo (`adaptive_dead_silence_threshold_db`), ASR apenas em
+   janelas de 3 s ao redor de emendas de risco (fades forçados, trims, descarte
+   de palavras, retakes ou `risky_cuts`; ou timeline completa com
+   `full_verify=True`), cache por `plan_signature`, auto-convergência de
+   pendências seguras (`auto_dead_silence_trim`/`auto_consecutive_word_trim`),
+   gravação de `verify_report.json` + `verify_script.md`, patches de revisão
+   imutáveis em `review_patches/` e descarregamento de VRAM.
 9. **Exportação** (`nle.py` + `vf_core.melt`): Kdenlive (default) e
    `preview`/`final` MP4 opt-in renderizando o `.kdenlive` via melt
    (`melt_missing` sem melt); validação de frames/duração, lock por
@@ -114,8 +112,10 @@ dos artefatos `vf_core`/Kdenlive:
 | `decup_review` | Leitura completa em uma chamada: clipes com `w0`/`w1`, flags, `editorial_candidates`, `editorial_counts`, palavras opcionais (`include_clean_words=True`) e `read_progress.complete=true` (marca `read_state.json` como 100% lido). |
 | `decup_apply` | Aplica `drop_word_ids`/`keep_word_ids`, `drop_clip_ids`/`keep_clip_ids`, `confirm_*`, `trim_clips`, `discard_ranges`, espaçamento e `crossfade_ms`, devolvendo `protocol_version="2.0"` e `spacing_applied`. |
 
-Entrypoints instalados: `vf_decup`/`vf_decup-mcp` (canônicos),
-`vf-decup`/`vf-decup-mcp` e `vf-cut`/`vf-cut-mcp` (aliases compatíveis).
+Entrypoints instalados: `vf_decup`/`vf_decup-mcp` (canônicos) e
+`vf-decup`/`vf-decup-mcp` (aliases equivalentes). O `vf-cut` pertence ao
+pacote `vf-cut`. Planos legados `6.0` são aceitos em
+`SUPPORTED_PLAN_VERSIONS` e regravados como `0.5` no merge.
 O CLI expõe `review`, `apply` e `run` além dos 7 subcomandos legados.
 
 ## Tools MCP legadas (`cut_*`)
@@ -158,14 +158,14 @@ vf_decup run video.mp4 ./work --output-dir ./exports --glossary "OpenCode"
 ## Instalação manual e validação
 
 ```bash
-uv sync --extra align
-uv run vf_decup health
-uv run ruff check src tests
-uv run pytest -m "not real_media" -q
-uv run pytest -m real_media -s
-uv run vf_decup --version
-uv run vf-cut --version
-uv run vf_decup-mcp --check
+uv sync --all-packages --all-extras --all-groups
+uv run --project packages/vf-decup vf_decup health
+uv run --project packages/vf-decup ruff check src tests
+uv run --project packages/vf-decup pytest -q -m "not real_media"
+uv run --project packages/vf-decup pytest -q -m real_media -s
+uv run --project packages/vf-decup vf_decup --version
+uv run --project packages/vf-decup vf-decup --version
+uv run --project packages/vf-decup vf_decup-mcp --check
 ```
 
 O extra `align` usa PyTorch CUDA (`cu128`) + `torchaudio` (`MMS_FA`) e
@@ -174,7 +174,8 @@ O extra `align` usa PyTorch CUDA (`cu128`) + `torchaudio` (`MMS_FA`) e
 usa:
 
 ```bash
-uv sync --extra crisper
+uv sync --all-packages --all-extras --all-groups
+uv run --project packages/vf-decup vf_decup --version
 ```
 
 O golden smoke `pytest -m real_media` é opt-in e usa `VF_DECUP_GOLDEN_VIDEO` se

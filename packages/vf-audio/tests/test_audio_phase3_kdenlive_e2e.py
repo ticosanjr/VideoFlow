@@ -1830,3 +1830,66 @@ def test_short_music_bed_is_tiled_on_long_timeline(
     assert all_dbs
     assert all(-30.0 <= db <= -18.0 for db in all_dbs)
     assert not list(tiled_path.parent.glob("*.tmp.*.wav"))
+
+
+def test_apply_audio_reuses_dialogue_cache_across_output_dirs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import vf_core.audio as core_audio
+
+    video = _make_video(tmp_path / "cache_video.mp4", speech=True)
+    job_path, _ass = _job(tmp_path, video, with_layers=False)
+    shared_cache = tmp_path / "shared_audio_cache"
+    loudnorm_commands: list[list[str]] = []
+    real_run = core_audio.run_ffmpeg_safe
+
+    def counting_run(
+        command: list[str],
+        **kwargs: object,
+    ) -> object:
+        command_text = " ".join(str(part) for part in command)
+        if "loudnorm" in command_text:
+            loudnorm_commands.append(list(command))
+        return real_run(command, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(core_audio, "run_ffmpeg_safe", counting_run)
+
+    first = apply_audio_project(
+        output_dir=tmp_path / "cache_out_one",
+        job_state_path=job_path,
+        normalize_dialogue=True,
+        dialogue_mode="normalized_wav",
+        generate_review_html=False,
+        shared_cache_dir=shared_cache,
+    )
+    first_calls = len(loudnorm_commands)
+    assert first_calls >= 1
+    assert Path(first.dialogue_wav_path).is_file()
+
+    second = apply_audio_project(
+        output_dir=tmp_path / "cache_out_two",
+        job_state_path=job_path,
+        normalize_dialogue=True,
+        dialogue_mode="normalized_wav",
+        generate_review_html=False,
+        shared_cache_dir=shared_cache,
+    )
+    assert Path(second.dialogue_wav_path).is_file()
+    assert len(loudnorm_commands) == first_calls
+    assert second.dialogue_mode_used == "normalized_wav"
+    assert second.measured_lufs == first.measured_lufs
+    cached_dialogue = list(
+        (shared_cache / "audio_cache").glob("dialogue_*.wav")
+    )
+    assert len(cached_dialogue) == 1
+
+    third = apply_audio_project(
+        output_dir=tmp_path / "cache_out_three",
+        job_state_path=job_path,
+        normalize_dialogue=True,
+        dialogue_mode="normalized_wav",
+        generate_review_html=False,
+    )
+    assert Path(third.dialogue_wav_path).is_file()
+    assert third.measured_lufs == first.measured_lufs

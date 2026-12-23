@@ -971,6 +971,122 @@ def _smooth_orphan_drop_out_keyframes(
     ]
 
 
+_CAMERA_FX_FLASH_MIN_GAP_SEC = 2.0
+
+
+def _bridge_rect_keyframe(
+    start: KdenliveTransformKeyframe,
+    end: KdenliveTransformKeyframe,
+    fraction: float,
+) -> KdenliveTransformKeyframe:
+    value = min(1.0, max(0.0, float(fraction)))
+    return start.model_copy(
+        update={
+            "frame_offset": 0,
+            "x": int(round(float(start.x) + (float(end.x) - float(start.x)) * value)),
+            "y": int(round(float(start.y) + (float(end.y) - float(start.y)) * value)),
+            "width": max(
+                1,
+                int(
+                    round(
+                        float(start.width)
+                        + (float(end.width) - float(start.width)) * value
+                    )
+                ),
+            ),
+            "height": max(
+                1,
+                int(
+                    round(
+                        float(start.height)
+                        + (float(end.height) - float(start.height)) * value
+                    )
+                ),
+            ),
+            "opacity": float(start.opacity)
+            + (float(end.opacity) - float(start.opacity)) * value,
+            "rotation": float(start.rotation)
+            + (float(end.rotation) - float(start.rotation)) * value,
+        }
+    )
+
+
+def _continuity_bridge_keyframes(
+    start_rect: KdenliveTransformKeyframe,
+    end_rect: KdenliveTransformKeyframe,
+    duration_frames: int,
+    start_fraction: float,
+    end_fraction: float,
+) -> list[KdenliveTransformKeyframe]:
+    frames = max(1, int(duration_frames))
+    if frames <= 1:
+        return [_bridge_rect_keyframe(start_rect, end_rect, start_fraction)]
+    first = _bridge_rect_keyframe(start_rect, end_rect, start_fraction)
+    last = _bridge_rect_keyframe(start_rect, end_rect, end_fraction)
+    return [
+        first,
+        last.model_copy(update={"frame_offset": frames - 1}),
+    ]
+
+
+def _heal_camera_fx_flash_gaps(
+    clips: Sequence[KdenliveClipItem],
+    profile: KdenliveProfile,
+    *,
+    min_gap_sec: float = _CAMERA_FX_FLASH_MIN_GAP_SEC,
+) -> list[KdenliveClipItem]:
+    """Bridge short V1 runs without qtblend between two transformed clips."""
+    fps = profile.fps_num / max(1, profile.fps_den)
+    min_gap_frames = max(1, int(round(float(min_gap_sec) * fps)))
+    result = list(clips)
+    index = 0
+    while index < len(result):
+        if result[index].transform_keyframes:
+            index += 1
+            continue
+        run_start = index
+        while index < len(result) and not result[index].transform_keyframes:
+            index += 1
+        run_end = index
+        if run_start == 0 or run_end >= len(result):
+            continue
+        previous = result[run_start - 1]
+        following = result[run_end]
+        if not previous.transform_keyframes or not following.transform_keyframes:
+            continue
+        run_clips = result[run_start:run_end]
+        run_frames = sum(
+            max(1, int(clip.duration_frames)) for clip in run_clips
+        )
+        previous_end = int(previous.timeline_in_frame) + int(
+            previous.duration_frames
+        )
+        following_start = int(following.timeline_in_frame)
+        span_frames = max(0, following_start - previous_end)
+        if run_frames >= min_gap_frames and span_frames >= min_gap_frames:
+            continue
+        start_rect = previous.transform_keyframes[-1]
+        end_rect = following.transform_keyframes[0]
+        total_frames = max(1, run_frames)
+        cumulative = 0
+        for offset, clip in enumerate(run_clips, start=run_start):
+            clip_frames = max(1, int(clip.duration_frames))
+            start_fraction = cumulative / total_frames
+            cumulative += clip_frames
+            end_fraction = cumulative / total_frames
+            keyframes = _continuity_bridge_keyframes(
+                start_rect,
+                end_rect,
+                int(clip.duration_frames),
+                start_fraction,
+                end_fraction,
+            )
+            result[offset] = clip.model_copy(
+                update={"transform_keyframes": keyframes}
+            )
+    return result
+
+
 def _apply_v1_camera_fx(
     v1_track: KdenliveTrackSpec,
     fx_items: Sequence[Any],
@@ -1104,7 +1220,8 @@ def _apply_v1_camera_fx(
             if not fx_applied and clip.transform_keyframes:
                 update["transform_keyframes"] = _remap_original_keyframes(clip, seg_start, seg_end)
             new_clips.append(clip.model_copy(update=update))
-    return v1_track.model_copy(update={"clips": new_clips})
+    healed = _heal_camera_fx_flash_gaps(new_clips, profile)
+    return v1_track.model_copy(update={"clips": healed})
 
 
 def _video_z_band(z_hint: int) -> str:
@@ -1129,7 +1246,17 @@ def _is_semantic_pip_entry(entry: AssetEntry) -> bool:
     if kind in {"narrator_pip", "face_pip"}:
         return True
     asset_id = str(entry.asset_id or "").casefold()
-    return "pip" in asset_id
+    filename = (
+        str(entry.path or "")
+        .replace("\\", "/")
+        .rsplit("/", 1)[-1]
+        .casefold()
+    )
+    return (
+        "pip" in asset_id
+        or "facepip" in filename
+        or "_pip" in filename
+    )
 
 
 def _semantic_video_band(entry: AssetEntry) -> str:
