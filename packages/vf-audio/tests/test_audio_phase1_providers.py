@@ -2288,3 +2288,95 @@ def test_coverr_404_falls_back_to_keyless_wikimedia(
     assert second[0].provider == "wikimedia"
     assert hits["coverr"] == 1
     assert providers_module._COVERR_MUSIC_UNAVAILABLE is True
+
+def test_keyless_429_and_timeout_open_circuit_breaker_and_cap_timeout(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import vf_audio.providers as providers_module
+
+    _clear_keys(monkeypatch)
+    providers_module._clear_keyless_circuits()
+    calls = {"openverse": 0, "wikimedia": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "api.openverse.org" in url:
+            calls["openverse"] += 1
+            return httpx.Response(429, json={"error": "slow down"})
+        if "commons.wikimedia.org" in url:
+            calls["wikimedia"] += 1
+            return httpx.Response(429, json={"error": "slow down"})
+        return httpx.Response(404)
+
+    try:
+        candidates, warnings = search_audio(
+            "whoosh",
+            tmp_path / "out_429",
+            kind="sfx",
+            limit=1,
+            providers=["openverse", "wikimedia"],
+            transport=httpx.MockTransport(handler),
+            use_cache=False,
+            source_mode="online_only",
+        )
+        assert candidates == []
+        assert calls == {"openverse": 1, "wikimedia": 1}
+        assert any("openverse" in item for item in warnings)
+        second_candidates, second_warnings = search_audio(
+            "whoosh",
+            tmp_path / "out_429_b",
+            kind="sfx",
+            limit=1,
+            providers=["openverse", "wikimedia"],
+            transport=httpx.MockTransport(handler),
+            use_cache=False,
+            source_mode="online_only",
+        )
+        assert second_candidates == []
+        assert calls == {"openverse": 1, "wikimedia": 1}
+        assert any("circuit_open" in item for item in second_warnings)
+    finally:
+        providers_module._clear_keyless_circuits()
+
+    timeout_calls = {"openverse": 0, "wikimedia": 0}
+
+    def timeout_handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "api.openverse.org" in url:
+            timeout_calls["openverse"] += 1
+            raise httpx.ReadTimeout("slow", request=request)
+        if "commons.wikimedia.org" in url:
+            timeout_calls["wikimedia"] += 1
+            raise httpx.ConnectTimeout("slow", request=request)
+        return httpx.Response(404)
+
+    try:
+        candidates, warnings = search_audio(
+            "ambient",
+            tmp_path / "out_timeout",
+            kind="music",
+            limit=1,
+            providers=["openverse", "wikimedia"],
+            transport=httpx.MockTransport(timeout_handler),
+            use_cache=False,
+            source_mode="online_only",
+        )
+        assert candidates == []
+        assert timeout_calls == {"openverse": 1, "wikimedia": 1}
+        assert any(
+            "openverse" in item or "wikimedia" in item
+            for item in warnings
+        )
+    finally:
+        providers_module._clear_keyless_circuits()
+
+    assert providers_module.HTTP_TIMEOUT_SEC <= 10.0
+    client = providers_module._build_client()
+    try:
+        assert client.timeout.connect <= 5.0 + 1e-9
+        assert client.timeout.read <= 10.0 + 1e-9
+        assert client.timeout.write <= 10.0 + 1e-9
+        assert providers_module._http_timeout(120.0).read <= 10.0
+    finally:
+        client.close()

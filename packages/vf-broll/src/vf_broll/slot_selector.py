@@ -635,6 +635,13 @@ _FALLBACK_QUERIES = (
     "minimalist workspace computer screen",
     "office desk notebook coffee laptop",
     "smartphone screen hands desk",
+    "team collaboration meeting office",
+    "server rack data center lights",
+    "city skyline traffic evening",
+    "coffee cup notebook desk",
+    "warehouse boxes delivery worker",
+    "developer coding dual monitor",
+    "camera lens studio setup",
 )
 
 
@@ -1545,7 +1552,7 @@ def _paired_slots(
                 variable_pacing=variable_pacing,
                 min_slot_duration_sec=min_slot_duration_sec,
                 max_slot_duration_sec=max_slot_duration_sec,
-                window_index=window,
+                window_index=window * 2 + (0 if kind == "video" else 1),
             )
             if slot is None:
                 slot = _anchor_slot(
@@ -1560,7 +1567,7 @@ def _paired_slots(
                     variable_pacing=variable_pacing,
                     min_slot_duration_sec=min_slot_duration_sec,
                     max_slot_duration_sec=max_slot_duration_sec,
-                    window_index=window,
+                    window_index=window * 2 + (0 if kind == "video" else 1),
                 )
             if (
                 slot is not None
@@ -2061,6 +2068,251 @@ def _fill_paired_window_slots(
     return sorted(filled, key=lambda item: item.start_sec)
 
 
+def _slot_shift(
+    slot: BrollSlotSuggestion,
+    start: float,
+) -> BrollSlotSuggestion:
+    duration = max(0.2, float(slot.end_sec) - float(slot.start_sec))
+    new_start = round(max(0.0, float(start)), 6)
+    new_end = round(new_start + duration, 6)
+    anchor_sec = min(
+        max(float(slot.anchor_word_sec), new_start),
+        new_end,
+    )
+    return slot.model_copy(
+        update={
+            "start_sec": new_start,
+            "end_sec": new_end,
+            "anchor_word_sec": anchor_sec,
+            "anchor_lead_sec": _anchor_lead_for(
+                slot.anchor_word,
+                anchor_sec,
+                new_start,
+            ),
+        }
+    )
+
+
+def _unique_query_variant(
+    base: str,
+    *,
+    used: set[str],
+    start_index: int,
+) -> str:
+    normalized = " ".join(str(base).split()).strip()
+    if not normalized:
+        normalized = _FALLBACK_QUERIES[0]
+    counter = max(1, int(start_index))
+    while True:
+        candidate = f"{normalized} scene {counter}"
+        if not _query_is_clean_english(candidate):
+            candidate = f"office desk scene {counter}"
+        if candidate.casefold() not in used:
+            return candidate
+        counter += 1
+
+
+def _dedupe_slot_queries(
+    ordered: list[BrollSlotSuggestion],
+) -> list[BrollSlotSuggestion]:
+    used: set[str] = set()
+    result: list[BrollSlotSuggestion] = []
+    variant_seed = 1
+    for slot in ordered:
+        queries = list(slot.suggested_queries)
+        cleaned: list[str] = []
+        for query_index, query in enumerate(queries):
+            raw = str(query or "").strip()
+            if not raw:
+                continue
+            key = raw.casefold()
+            if key in used:
+                candidates = [
+                    candidate
+                    for candidate in queries[query_index + 1 :]
+                    if str(candidate or "").strip()
+                    and str(candidate).casefold() not in used
+                ]
+                if query_index == 0 and candidates:
+                    raw = str(candidates[0]).strip()
+                else:
+                    fallback = next(
+                        (
+                            item
+                            for item in _FALLBACK_QUERIES
+                            if item.casefold() not in used
+                        ),
+                        None,
+                    )
+                    if query_index == 0 and fallback is not None:
+                        raw = fallback
+                    else:
+                        raw = _unique_query_variant(
+                            raw,
+                            used=used,
+                            start_index=variant_seed,
+                        )
+                        variant_seed += 1
+                key = raw.casefold()
+                while key in used:
+                    raw = _unique_query_variant(
+                        raw,
+                        used=used,
+                        start_index=variant_seed,
+                    )
+                    variant_seed += 1
+                    key = raw.casefold()
+            if key in used:
+                continue
+            used.add(key)
+            cleaned.append(raw)
+        if not cleaned:
+            cleaned = [
+                _unique_query_variant(
+                    _FALLBACK_QUERIES[len(result) % len(_FALLBACK_QUERIES)],
+                    used=used,
+                    start_index=variant_seed,
+                )
+            ]
+            variant_seed += 1
+            used.add(cleaned[0].casefold())
+        if cleaned != queries:
+            slot = slot.model_copy(update={"suggested_queries": cleaned[:3]})
+        result.append(slot)
+    return result
+
+
+def _enforce_pair_kind_alternation(
+    ordered: list[BrollSlotSuggestion],
+    *,
+    duration: float,
+    density_sec: float,
+) -> list[BrollSlotSuggestion]:
+    if len(ordered) < 2:
+        return ordered
+    windows = _window_bounds(duration, density_sec)
+    previous_kind: str | None = None
+    for window_start, window_end in windows:
+        indexes = [
+            index
+            for index, slot in enumerate(ordered)
+            if window_start - 1e-9 <= slot.start_sec < window_end - 1e-9
+        ]
+        if not indexes:
+            continue
+        for offset, index in enumerate(indexes):
+            expected = (
+                "video"
+                if previous_kind is None
+                else ("image" if previous_kind == "video" else "video")
+            )
+            current = ordered[index]
+            if current.recommended_kind == expected:
+                previous_kind = expected
+                continue
+            swap_index = next(
+                (
+                    candidate_index
+                    for candidate_index in indexes[offset + 1 :]
+                    if ordered[candidate_index].recommended_kind == expected
+                ),
+                None,
+            )
+            if swap_index is not None:
+                other = ordered[swap_index]
+                ordered[index] = current.model_copy(
+                    update={"recommended_kind": expected}
+                )
+                ordered[swap_index] = other.model_copy(
+                    update={"recommended_kind": current.recommended_kind}
+                )
+                previous_kind = expected
+            else:
+                ordered[index] = current.model_copy(
+                    update={"recommended_kind": expected}
+                )
+                previous_kind = expected
+    return ordered
+
+
+def _postprocess_sparse_pair_slots(
+    slots: list[BrollSlotSuggestion],
+    *,
+    duration: float,
+    density_sec: float,
+    scene_map: SceneMap | None,
+    occupancy: Any,
+) -> list[BrollSlotSuggestion]:
+    if not slots:
+        return []
+    blockers = [
+        *(_screen_windows(scene_map) or []),
+        *_occupancy_windows(occupancy),
+    ]
+    ordered = sorted(slots, key=lambda item: item.start_sec)
+    if duration >= 30.0:
+        first = ordered[0]
+        if not (10.0 - 1e-9 <= first.start_sec <= 25.0 + 1e-9):
+            slot_duration = max(
+                0.5,
+                float(first.end_sec) - float(first.start_sec),
+            )
+            upper = min(25.0, max(10.0, float(duration) - slot_duration))
+            start = 10.0
+            test_starts: list[float] = []
+            while start <= upper + 1e-9:
+                test_starts.append(round(start, 3))
+                start += 0.5
+            if first.start_sec > 25.0:
+                test_starts = sorted(set(test_starts), reverse=False)
+            candidates = [
+                value
+                for value in test_starts
+                if 10.0 - 1e-9 <= value <= max(10.0, upper) + 1e-9
+                and not _hits_windows(
+                    value,
+                    min(duration, value + slot_duration),
+                    blockers,
+                )
+                and all(
+                    float(value) + slot_duration <= other.start_sec + 1e-9
+                    for other in ordered[1:]
+                )
+            ]
+            if candidates:
+                ordered[0] = _slot_shift(first, candidates[0])
+    for index in range(1, len(ordered)):
+        previous = ordered[index - 1]
+        current = ordered[index]
+        gap = float(current.start_sec) - float(previous.end_sec)
+        if gap <= 32.0 + 1e-9:
+            continue
+        if _hits_windows(
+            float(previous.end_sec),
+            float(current.start_sec),
+            blockers,
+        ):
+            continue
+        target_start = float(previous.end_sec) + 32.0
+        if target_start >= float(current.start_sec) - 1e-9:
+            continue
+        if target_start + (float(current.end_sec) - float(current.start_sec)) > duration + 1e-6:
+            continue
+        shifted = _slot_shift(current, target_start)
+        if _hits_windows(shifted.start_sec, shifted.end_sec, blockers):
+            continue
+        if target_start < float(previous.end_sec) + 0.8:
+            continue
+        ordered[index] = shifted
+    ordered = _enforce_pair_kind_alternation(
+        ordered,
+        duration=duration,
+        density_sec=density_sec,
+    )
+    ordered = _dedupe_slot_queries(ordered)
+    return sorted(ordered, key=lambda item: item.start_sec)
+
+
 def suggest_broll_slots(
     transcript: EditedTranscript,
     *,
@@ -2173,6 +2425,13 @@ def suggest_broll_slots(
             avoid_screen_recording=avoid_screen_recording,
             occupancy=occupancy,
             warnings_out=warnings_out,
+        )
+        slots = _postprocess_sparse_pair_slots(
+            slots,
+            duration=duration,
+            density_sec=density_sec,
+            scene_map=scene_map,
+            occupancy=occupancy,
         )
         return _truncate_balanced(slots, max_slots)
     legacy = _legacy_slots(

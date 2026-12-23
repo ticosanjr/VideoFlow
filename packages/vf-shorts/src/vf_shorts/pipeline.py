@@ -197,12 +197,94 @@ def _transcript_has_speech(transcript: EditedTranscript) -> bool:
     )
 
 
+def _screen_recording_ranges(
+    scene_map: SceneMap | None,
+) -> list[tuple[float, float]]:
+    if scene_map is None:
+        return []
+    ranges: list[tuple[float, float]] = []
+    for segment in scene_map.segments:
+        if not bool(getattr(segment, "is_screen_recording", False)):
+            continue
+        start = max(0.0, float(getattr(segment, "start_sec", 0.0)))
+        end = float(getattr(segment, "end_sec", 0.0))
+        if end > start:
+            ranges.append((start, end))
+    return ranges
+
+
+def _window_screen_overlap(
+    start_sec: float,
+    end_sec: float,
+    ranges: Sequence[tuple[float, float]],
+) -> float:
+    return sum(
+        max(0.0, min(end_sec, range_end) - max(start_sec, range_start))
+        for range_start, range_end in ranges
+    )
+
+
+def _prefer_screen_recording_window(
+    *,
+    transcript: EditedTranscript,
+    duration: float,
+    scene_map: SceneMap | None,
+    exclude_windows: Sequence[tuple[float, float]],
+    min_duration_sec: float,
+    max_duration_sec: float,
+    fallback: tuple[float, float],
+) -> tuple[float, float]:
+    ranges = _screen_recording_ranges(scene_map)
+    if not ranges or scene_map is None:
+        return fallback
+    if _window_screen_overlap(fallback[0], fallback[1], ranges) > 0.0:
+        return fallback
+    hooks = suggest_short_hooks(
+        transcript,
+        max_hooks=25,
+        min_duration_sec=min_duration_sec,
+        max_duration_sec=max_duration_sec,
+        scene_map=scene_map,
+        exclude_windows=exclude_windows,
+    )
+    overlapping = [
+        hook
+        for hook in hooks
+        if _window_screen_overlap(
+            float(hook.start_sec),
+            float(hook.end_sec),
+            ranges,
+        )
+        > 0.0
+    ]
+    if not overlapping:
+        return fallback
+    best = max(
+        overlapping,
+        key=lambda hook: (
+            _window_screen_overlap(
+                float(hook.start_sec),
+                float(hook.end_sec),
+                ranges,
+            ),
+            -float(hook.start_sec),
+        ),
+    )
+    start = max(0.0, min(float(best.start_sec), max(0.0, duration - 0.05)))
+    end = min(duration, float(best.end_sec))
+    if end - start >= 1.0:
+        return start, end
+    return fallback
+
+
 def _select_auto_short_window(
     transcript: EditedTranscript,
     duration: float,
     scene_map: SceneMap | None,
     source_mode: ShortSourceMode,
     exclude_windows: Sequence[tuple[float, float]] = (),
+    *,
+    layout: str = "full_face",
 ) -> tuple[float, float]:
     """Select an editorial hook window when bounds are omitted.
 
@@ -234,7 +316,18 @@ def _select_auto_short_window(
             start = max(0.0, min(float(hook.start_sec), max(0.0, duration - 0.05)))
             end = min(duration, float(hook.end_sec))
             if end - start >= 1.0:
-                return start, end
+                selected = (start, end)
+                if layout == "screen_speaker_split":
+                    return _prefer_screen_recording_window(
+                        transcript=transcript,
+                        duration=duration,
+                        scene_map=scene_map,
+                        exclude_windows=exclude_windows,
+                        min_duration_sec=20.0,
+                        max_duration_sec=45.0,
+                        fallback=selected,
+                    )
+                return selected
     if duration >= 15.0:
         hooks = suggest_short_hooks(
             transcript,
@@ -249,7 +342,18 @@ def _select_auto_short_window(
             start = max(0.0, min(float(hook.start_sec), max(0.0, duration - 0.05)))
             end = min(duration, float(hook.end_sec))
             if end - start >= 1.0:
-                return start, end
+                selected = (start, end)
+                if layout == "screen_speaker_split":
+                    return _prefer_screen_recording_window(
+                        transcript=transcript,
+                        duration=duration,
+                        scene_map=scene_map,
+                        exclude_windows=exclude_windows,
+                        min_duration_sec=15.0,
+                        max_duration_sec=55.0,
+                        fallback=selected,
+                    )
+                return selected
     return 0.0, duration
 
 
@@ -753,6 +857,104 @@ def _segment_face_box(
     )
 
 
+_FACE_PIP_ZOOM_FACTOR = 1.35
+_FACE_PIP_HEADROOM_FRAC = 0.18
+_FACE_PIP_BORDER_COLOR_DEFAULT = "#38BDF8"
+_FACE_PIP_OUTER_BORDER_COLOR = "#0F172A"
+
+
+def _resolve_facepip_accent_color(original_job: JobState | None) -> str:
+    try:
+        from vf_core.themes import load_brand_theme
+
+        profile = resolve_job_profile(original_job)
+        theme_name = str(getattr(profile, "theme", "") or "default").strip()
+        search_from: Path | None = None
+        if original_job is not None:
+            raw_project = str(original_job.project_dir or "").strip()
+            if raw_project:
+                candidate = Path(raw_project).expanduser()
+                search_from = candidate if candidate.is_dir() else None
+        theme = load_brand_theme(theme_name or "default", search_from=search_from)
+        accent = str(theme.accent_color or "").strip()
+        if re.fullmatch(r"#[0-9A-Fa-f]{6}", accent):
+            return accent
+    except Exception:  # noqa: BLE001 - decorative theme fallback
+        pass
+    return _FACE_PIP_BORDER_COLOR_DEFAULT
+
+
+def _ffmpeg_drawbox_color(raw_color: str, alpha: float) -> str:
+    base = str(raw_color or "").split("@", 1)[0].strip()
+    if not re.fullmatch(r"(#[0-9A-Fa-f]{6}|0x[0-9A-Fa-f]{6})", base):
+        base = _FACE_PIP_BORDER_COLOR_DEFAULT
+    return f"{base}@{max(0.0, min(1.0, float(alpha))):.2f}"
+
+
+def _closer_facepip_crop(
+    source_width: int,
+    source_height: int,
+    target_width: int,
+    target_height: int,
+    *,
+    cx: float,
+    cy: float,
+    bw: float,
+    bh: float,
+    zoom_factor: float = _FACE_PIP_ZOOM_FACTOR,
+    headroom_frac: float = _FACE_PIP_HEADROOM_FRAC,
+) -> tuple[int, int, int, int]:
+    """Closer 9:16 face crop centered on the face with top headroom."""
+    sw = max(2, int(source_width))
+    sh = max(2, int(source_height))
+    center_x = min(1.0, max(0.0, float(cx)))
+    center_y = min(1.0, max(0.0, float(cy)))
+    base_w, base_h, _base_x, _base_y = compute_safe_face_crop(
+        sw,
+        sh,
+        int(target_width),
+        int(target_height),
+        cx=center_x,
+        cy=center_y,
+        bw=float(bw),
+        bh=float(bh),
+    )
+    divisor = gcd(max(1, int(target_width)), max(1, int(target_height)))
+    ratio_w = max(1, int(target_width) // divisor)
+    ratio_h = max(1, int(target_height) // divisor)
+    if ratio_w % 2 or ratio_h % 2:
+        ratio_w *= 2
+        ratio_h *= 2
+    zoom = max(1.01, float(zoom_factor))
+    desired_h = max(1.0, float(base_h) / zoom)
+    steps = max(1, int(round(desired_h / max(1, ratio_h))))
+    crop_w = max(2, min(sw, int(ratio_w) * steps))
+    crop_h = max(2, min(sh, int(ratio_h) * steps))
+    if crop_w % 2:
+        crop_w -= 1
+    if crop_h % 2:
+        crop_h -= 1
+    if crop_w > sw:
+        crop_w = sw - (sw % 2)
+    if crop_h > sh:
+        crop_h = sh - (sh % 2)
+    crop_w = max(2, crop_w)
+    crop_h = max(2, crop_h)
+    crop_x = int(round(center_x * sw - crop_w / 2.0))
+    crop_x = max(0, min(max(0, sw - crop_w), crop_x))
+    face_h = (
+        float(bh) * sh
+        if float(bh) > 0
+        else (0.25 * sh if float(bw) <= 0 else float(bw) * sw)
+    )
+    face_top = center_y * sh - face_h / 2.0
+    crop_y = int(
+        round(face_top - max(0.0, min(0.5, float(headroom_frac))) * crop_h)
+    )
+    crop_y = max(0, min(max(0, sh - crop_h), crop_y))
+    return crop_w, crop_h, crop_x, crop_y
+
+
 def _compute_screen_only_crop(
     *,
     source_width: int,
@@ -863,17 +1065,35 @@ def _prepare_screen_split_clip(
     target_width: int,
     bottom_h: int,
     fps: float,
+    border_color: str = "",
+    border_thickness: int = 0,
+    border_outer_color: str = "",
+    border_outer_thickness: int = 0,
 ) -> Path:
     """Extract a 1080x960 screen-only clip cropped away from the facecam."""
     dest_mkv.parent.mkdir(parents=True, exist_ok=True)
     temporary = dest_mkv.with_name(f"{dest_mkv.stem}.tmp.{uuid4().hex}{dest_mkv.suffix}")
     crop_w, crop_h, crop_x, crop_y = crop_rect
     prepare_sec = max(0.0, float(duration_sec)) + 0.12
-    graph = (
-        f"crop={int(crop_w)}:{int(crop_h)}:{int(crop_x)}:{int(crop_y)},"
-        f"scale={int(target_width)}:{int(bottom_h)}:flags=lanczos,"
-        f"fps={float(fps):.6f},format=yuv420p"
-    )
+    graph_parts = [
+        f"crop={int(crop_w)}:{int(crop_h)}:{int(crop_x)}:{int(crop_y)}",
+        f"scale={int(target_width)}:{int(bottom_h)}:flags=lanczos",
+        f"fps={float(fps):.6f}",
+    ]
+    if border_color and int(border_thickness) > 0:
+        graph_parts.append(
+            "drawbox=x=0:y=0:w=iw:h=ih:"
+            f"color={_ffmpeg_drawbox_color(border_color, 0.95)}:"
+            f"t={int(border_thickness)}"
+        )
+    if border_outer_color and int(border_outer_thickness) > 0:
+        graph_parts.append(
+            "drawbox=x=0:y=0:w=iw:h=ih:"
+            f"color={_ffmpeg_drawbox_color(border_outer_color, 0.70)}:"
+            f"t={int(border_outer_thickness)}"
+        )
+    graph_parts.append("format=yuv420p")
+    graph = ",".join(graph_parts)
     args: list[str] = [
         find_ffmpeg(),
         "-y",
@@ -1517,6 +1737,19 @@ def _load_scene_map_for_job(
         scene_map = load_scene_map(job)
         if scene_map is not None:
             return scene_map
+        raw_scene_path = str(getattr(job, "scene_map_path", "") or "").strip()
+        if raw_scene_path:
+            direct = Path(raw_scene_path).expanduser()
+            candidates = [direct] if direct.is_absolute() else [
+                job_path.resolve().parent / direct,
+                job_path.resolve().parent.parent / direct,
+            ]
+            for candidate in candidates:
+                if not candidate.is_file():
+                    continue
+                scene_map = load_scene_map(candidate)
+                if scene_map is not None:
+                    return scene_map
     roots: list[Path] = []
     if job is not None and str(job.project_dir or "").strip():
         roots.append(Path(job.project_dir).expanduser())
@@ -2533,6 +2766,16 @@ def create_short_project(
         original_job_path = Path(job_state_path).expanduser()
         original_job_dir = original_job_path.resolve().parent
         original_job = read_json_model(original_job_path, JobState)
+        raw_parent_project = str(original_job.project_dir or "").strip()
+        if raw_parent_project:
+            parent_project_dir = Path(raw_parent_project).expanduser()
+            if not parent_project_dir.is_absolute():
+                parent_project_dir = original_job_path.parent / parent_project_dir
+            if (
+                output.expanduser().resolve()
+                == parent_project_dir.resolve()
+            ):
+                raise ValueError("short_output_collides_with_parent_job")
         if not str(original_job.edited_transcript_path or "").strip():
             raise ValueError("missing_source_transcript")
         try:
@@ -2605,6 +2848,7 @@ def create_short_project(
             scene_map_obj,
             source_mode,
             exclude_windows,
+            layout=layout,
         )
     else:
         start_value = float(start_sec)  # type: ignore[arg-type]
@@ -2865,6 +3109,7 @@ def create_short_project(
     else:
         speaker_cx_median = 0.5
 
+    facepip_accent_color = _resolve_facepip_accent_color(original_job)
     video_tracks = [track for track in sliced_base.tracks if track.kind == "video"]
     if layout == "faceless_broll":
         _assets, _clips, _unused_bottoms = _rotating_bottom_clips(
@@ -2991,7 +3236,7 @@ def create_short_project(
                 )
             else:
                 _seg_cx, _seg_cy, _seg_bw, _seg_bh = pip_face_box
-            pip_crop = compute_safe_face_crop(
+            pip_crop = _closer_facepip_crop(
                 source_width,
                 source_height,
                 pip_w,
@@ -3020,6 +3265,10 @@ def create_short_project(
                     target_width=pip_w,
                     bottom_h=pip_h,
                     fps=_fps_pip,
+                    border_color=facepip_accent_color,
+                    border_thickness=10,
+                    border_outer_color=_FACE_PIP_OUTER_BORDER_COLOR,
+                    border_outer_thickness=3,
                 )
                 pip_probe = probe_media(prepared_pip)
                 return {
@@ -3172,9 +3421,6 @@ def create_short_project(
                         meta={"role": "broll"},
                     )
                 )
-        _v1_cover_rect = _static_rect(
-            0, 0, int(target_width), int(target_height)
-        )
         _framed_derived_tracks: list[KdenliveTrackSpec] = []
         for _track in sliced_base.tracks:
             if _track.kind == "video" and _track.name == "V1":
@@ -3182,11 +3428,7 @@ def create_short_project(
                     _clip.model_copy(
                         update={
                             "crop": None,
-                            "transform_keyframes": [
-                                KdenliveTransformKeyframe.model_validate(
-                                    dict(_v1_cover_rect)
-                                )
-                            ],
+                            "transform_keyframes": [],
                         }
                     )
                     for _clip in _track.clips
@@ -3382,6 +3624,7 @@ def create_short_project(
         _fps = sliced_base.profile.fps_num / sliced_base.profile.fps_den
         _fallback_pip: tuple[float, float, float, float] | None = None
         _seg_non_screen: set[tuple[int, int]] = set()
+        _any_screen_clip = False
         if is_speaker_split:
             _fallback_pip = _compute_fallback_pip(
                 scene_map_obj,
@@ -3405,9 +3648,17 @@ def create_short_project(
                         start_sec=_abs_start,
                         end_sec=_abs_end,
                     )
-                    if not _clip_screen:
+                    if _clip_screen:
+                        _any_screen_clip = True
+                    else:
                         _seg_non_screen.add(_key)
             adapted_non_screen_segments_count = len(_seg_non_screen)
+        _force_screen_crop_fallback = bool(
+            is_speaker_split
+            and scene_map_obj is not None
+            and _seg_non_screen
+            and not _any_screen_clip
+        )
         for track in sliced_base.tracks:
             if track.kind != "video":
                 new_tracks.append(track)
@@ -3434,7 +3685,7 @@ def create_short_project(
                     if (
                         clip.timeline_in_frame,
                         clip.duration_frames,
-                    ) in _seg_non_screen:
+                    ) in _seg_non_screen and not _force_screen_crop_fallback:
                         _seg_crop = None
                         _seg_rect = _cover_area_rect(
                             source_width=source_width,
@@ -3652,21 +3903,29 @@ def create_short_project(
                 # full_face in V1 and stay out of V2.
                 _mirror_clips = list(video_tracks[0].clips)
                 if scene_map_obj is not None:
-                    _mirror_clips = [
-                        seg_clip
-                        for seg_clip in _mirror_clips
-                        if (
-                            seg_clip.timeline_in_frame,
-                            seg_clip.duration_frames,
-                        )
-                        not in _seg_non_screen
-                    ]
-                    if not _mirror_clips:
+                    if _force_screen_crop_fallback:
                         short_warnings.append(
-                            "screen_speaker_split_no_screen_segments_used_full_face"
+                            "screen_speaker_split_no_screen_segments_used_screen_crop"
                         )
-                    elif _seg_non_screen:
-                        short_warnings.append("screen_speaker_split_adapted_non_screen_segments")
+                    else:
+                        _mirror_clips = [
+                            seg_clip
+                            for seg_clip in _mirror_clips
+                            if (
+                                seg_clip.timeline_in_frame,
+                                seg_clip.duration_frames,
+                            )
+                            not in _seg_non_screen
+                        ]
+                        if not _mirror_clips:
+                            short_warnings.append(
+                                "screen_speaker_split_no_screen_segments_used_screen_crop"
+                            )
+                            _mirror_clips = list(video_tracks[0].clips)
+                        elif _seg_non_screen:
+                            short_warnings.append(
+                                "screen_speaker_split_adapted_non_screen_segments"
+                            )
                 pip_segments_count = len(_mirror_clips)
                 _screen_rect = KdenliveTransformKeyframe.model_validate(
                     dict(_static_rect(0, top_h, int(target_width), bottom_h))

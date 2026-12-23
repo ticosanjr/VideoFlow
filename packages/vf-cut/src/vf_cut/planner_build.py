@@ -988,6 +988,27 @@ def _auto_discard_static_long_gaps(
     return build
 
 
+def _auto_apply_over_prunes(
+    all_clips: Sequence[AtomicClip],
+    drop_ids: Sequence[int],
+    trial: Any,
+) -> bool:
+    """Fail closed when auto-discards keep <30% of >=10 original speech clips."""
+    speech_ids = {
+        clip.clip_id for clip in all_clips if clip.kind == "speech"
+    }
+    if len(speech_ids) < 10:
+        return False
+    dropped = set(int(item) for item in drop_ids)
+    dropped.update(
+        int(item)
+        for item in (getattr(trial.plan, "dropped_clip_ids", ()) or ())
+        if isinstance(item, int) and not isinstance(item, bool)
+    )
+    kept = len(speech_ids - dropped)
+    return kept * 100 < len(speech_ids) * 30
+
+
 def _auto_apply_safe_actions(
     build: Any,
     *,
@@ -1007,6 +1028,7 @@ def _auto_apply_safe_actions(
     applied: list[dict[str, Any]] = []
     cur_drop = list(base_drop)
     cur_trims = list(base_trims)
+    all_clips = list(build_kwargs.get("clips") or build.clips or ())
 
     def _trial(drop: list[int], trims: list[Any]) -> Any | None:
         try:
@@ -1021,6 +1043,8 @@ def _auto_apply_safe_actions(
         except (PlannerError, ValueError):
             return None
         if trial.plan.destructive_drop_warnings:
+            return None
+        if _auto_apply_over_prunes(all_clips, drop, trial):
             return None
         if any(
             item.kind == "take_order_inversion"

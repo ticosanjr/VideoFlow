@@ -1,4 +1,4 @@
-# Arquitetura — VideoFlow 1.0.8
+# Arquitetura — VideoFlow 1.0.9
 
 Este documento descreve as fronteiras, os contratos compartilhados e o fluxo
 de dados do monorepo. A regra central é: **pacotes irmãos nunca importam
@@ -116,7 +116,7 @@ resolvidos e absolutizados ao copiar o estado para outra pasta
 | `EditedTranscript` / `EditedSentence` / `EditedWord` | `vf_core.contracts` | Transcrição editada em timeline e tempo-fonte, com `origin` (`vf_cut`/`vf_decup`/`fallback_asr`), palavras, confiança e duração |
 | `AudioEnvelope` | `vf_core.contracts` | Envelope de áudio (`rms_db_10ms`, etc.) usado por legendas e validação |
 | `RecipeSpec` | `vf_core.recipe_spec` | Bloco `recipe_spec:json` das receitas Markdown: cadências, durações, templates/efeitos permitidos, regras de SFX/música/legendas |
-| `EditPlan` (`BrollIntent`, `MoGraphIntent`, `CameraFxIntent`, `SfxIntent`, `MusicIntent`, `CaptionIntent`) | `vf_core.edit_plan` | Plano editorial restrito e validado por `validate_edit_plan` contra receita, duração real e `VaultEnumCatalog` |
+| `EditPlan` (`BrollIntent`, `MoGraphIntent`, `CameraFxIntent`, `SfxIntent`, `MusicIntent`, `CaptionIntent`) | `vf_core.edit_plan` | Plano editorial restrito e validado por `validate_edit_plan` contra receita, duração real e `VaultEnumCatalog`; `BrollIntent.kind: Literal["video", "image", "auto"] = "auto"` mantém `extra="forbid"` e é propagado por `plan_translator.to_broll_payload` para os placements (`video`/`image` explícitos ou `auto`) |
 | `GoldenReferenceSpec` / `DecupComparisonReport` | `vf_core.golden_benchmark` | Golden Set determinístico, avaliação de recall/silêncios e comparativo HTML/JSON `vf-cut` vs `vf-decup` (inclui `execution_notes` por motor, com aviso visual de fallback) |
 | `BaseTimeline` | `vf_core.envelope` | Timeline base compilável com perfil Kdenlive, assets e tracks (A1/V1 e multi-fonte) |
 | `DecupRequest` / `DecupResult` | `vf_core.decup_protocol` | Contrato agnóstico de execução dos motores de decupagem |
@@ -151,9 +151,15 @@ resolvidos e absolutizados ao copiar o estado para outra pasta
 - **V4 PiP** PiP do narrador/presentador e sobreposições; excedentes vão para
   `V4b PiP` (nunca é criada uma trilha genérica `V6`). Sub-segmentos residuais
   `< 0.35 s` são descartados, o primeiro/último segmento de cada janela recebe
-  `fade_from_black`/`fade_to_black` sincronizado ao B-roll de V2 e o crop
-  horizontal usa `SceneMap.dominant_speaker_x` (clampado à largura da fonte) em
-  vez de centro fixo;
+  `fade_from_black`/`fade_to_black` sincronizado ao B-roll de V2; o crop é
+  `0.54` com dimensões pares (`1036x582` em 1920x1080, `692x388` em 1280x720),
+  centralizado em `(cx, cy)` por `SceneMap.dominant_speaker_x`/
+  `dominant_speaker_y` (fallback `0.50`/`0.36`, âncora vertical `42%`,
+  clampado à fonte), e um filtro `avfilter.drawbox` nativo é inserido após
+  `avfilter.crop` e antes de `qtblend` (`x/y=0`, `w/h=iw/ih`, espessura
+  `max(8, round(crop_w*0.012))`, cor `BrandTheme.accent_color@0.95`, default
+  `#38BDF8@0.95`). `SceneMap.dominant_speaker_y` é opcional e JSONs legados
+  sem o campo carregam com `None`;
 - **V5** legendas nativas `.ass` referenciadas como sidecar
   `<projeto>.kdenlive.ass` com `avfilter.subtitles`.
 
@@ -165,10 +171,13 @@ helper `vf_core.workspace.extract_chapters_from_job` (sincronizados 1:1 com
 `sanitize_transcript_text` com `glossary`/`text_corrections` do `JobState`,
 descarta candidatos com menos de 4 palavras limpas, reticências, conectivo
 inicial, frase iniciada em minúscula ou CTA (`se inscreve`, `membro do canal`,
-`comenta aqui`, `deixa o like`), procura uma sentença limpa em `±25 s`, garante
-inicial maiúscula e usa fallback `Parte N` (ou capitaliza a sentença limpa mais
-próxima quando todo o transcript ASR vier sem maiúsculas); o título final remove
-pontuação final solta. O envelope preserva créditos/licenças dos assets
+`comenta aqui`, `deixa o like`) e procura uma sentença limpa em `±25 s` com
+inicial maiúscula; quando não há título limpo, seleciona a sentença falada mais
+informativa na janela `±45 s` (limpando pontuação/reticências, capitalizando a
+primeira palavra e exigindo `>= 3` palavras) e só recorre a
+`Parte N — Continuação` (`>= 3` palavras, nunca o fallback de 2 palavras
+`Parte N`) quando não existe cláusula falada válida na janela. O título final
+remove pontuação final solta. O envelope preserva créditos/licenças dos assets
 e valida o XML antes de substituir o arquivo final. Cada tractor de trilha
 recebe `kdenlive:track_name` com nomes legíveis (`A1 Voz`, `A2 SFX`,
 `A3 Música`, `V1 Principal`, `V2 B-Roll`, `V3 Motion`, `V4 PiP`), e o
@@ -180,10 +189,12 @@ exige cobertura de B-roll sem buracos pretos.
 ### Decupagem: abertura, coalescing e proteção de conteúdo
 
 O `vf-decup` aplica prova estrita de retake na abertura (similaridade
-`>= 0,80`, take posterior com comprimento `>= 1,2x` e cobertura `>= 0,85`,
-obrigatoriamente dentro dos primeiros `30 s`) e protege integralmente a 1ª frase
-real de fala (`<= 10 s`, `>= 2` palavras de conteúdo) contra descarte
-automático por `retake`/`ABORTED`/baixa confiança; o `planner.py` garante que o
+`>= 0,80`, take posterior com comprimento `>= 1,2x` e cobertura lexical
+`>= 0,90`, obrigatoriamente dentro dos primeiros `25 s`) e protege
+integralmente o 1º bloco de fala real (`start_sec < 12 s`, `>= 2` palavras de
+conteúdo) contra descarte automático por `retake`/`ABORTED`/baixa confiança,
+hallucination, ranges automáticos, repetições consecutivas e palavras extras;
+o `planner.py` garante que o
 1º segmento mantido não tenha palavras iniciais podadas por ranges
 automáticos, hallucination/low-prob ou repetições consecutivas quando o bloco
 de abertura foi preservado. Em
@@ -211,7 +222,10 @@ fragmentos decimais quebrados (`"1 .1"`/`"4 .1"` → `1.1`/`4.1`) antes da
 comparação de tokens adjacentes em ambos os motores, preservando gagueiras
 lexicais reais (`"do do modelo"`), e só dispara com repetição adjacente real de
 tokens normalizados com `len >= 2` caracteres alfabéticos (ignorando pontuação
-solta, reticências, dígitos/versões e artefatos descartados); no `vf-decup`,
+solta, reticências, dígitos/versões e artefatos descartados); payloads de cache
+ASR do `vf-decup` carregam `flag_hygiene_version` e passam por
+`sanitize_internal_stutter_flags` ao restaurar, removendo `INTERNAL_STUTTER`
+obsoleto de frases limpas (clips 52/109) sem apagar gagueiras reais; no `vf-decup`,
 clipes compostos apenas por repetições de `{"ahem","aham","uhm","hmm"}`
 (`>= 2` tokens) recebem `HALLUCINATION` e são descartados, sem notas legadas
 `"Recut"` nos `review_flags` do `vf-cut`. No `vf-cut`, o detector de
@@ -258,25 +272,45 @@ derivando `errors` explícitos quando `ok=False`.
   `tools/run_full_showcase.py` cobre 100% do vídeo longo com cadência variável
   `4.0..8.0 s`, `max_visual_gap_sec <= 12 s`, `camera_fx` limitado a
   `2.5..5.5 s` com `MIN_CAMERA_FX_GAP_SEC=2.5` e espaçamento mínimo entre
-  janelas no plano contínuo, MoGraphs variados (12 templates distintos
+  janelas no plano contínuo; `_camera_fx_catalog_slots` e
+  `_guard_camera_fx_slots` ordenam as janelas, garantem
+  `end_sec + 2.5 <= próximo start_sec` e `end_sec <= duração - 0.5 s`,
+  descartando/deslocando janelas fora dos limites, e o `EditPlan` é validado
+  fail-closed (`_validate_showcase_plan_or_raise`) antes de disparar
+  `vf_cut`/`vf_decup` (com limpeza prévia de `manual_patch_*.json` órfãos e
+  `kdenlive/` antigo), MoGraphs variados (12 templates distintos
   disponíveis, com piso de tempo de leitura e meta proporcional à duração) e
   `10..24` SFX sincronizados em vídeos longos. Os MoGraphs longos são
   distribuídos em buckets/4 quartis cobrindo 100% da duração (sem concentração
   no 1º minuto) e o `vf-broll` deduplica imagens preparadas `.png` por caminho
-  resolvido/fit/geometria (um único `<producer mlt_service="qimage">` no Bin).
-  B-rolls com `pip_narrator=True` usam cantos seguros `top_left`/`top_right` quando há
-  legendas; `vf-broll search-batch` recebe consultas derivadas do transcript
-  proporcionais às janelas elegíveis de `45 s`, alternando `video` e `image`,
-  com fallback determinístico para Vault/`b_roll_source` quando `--offline`,
-  `--synthetic-only` ou sem chaves. O bloco `retention_pacing` expõe contagens,
-  cobertura de janelas, estilos de `camera_fx`, templates de MoGraph,
-  `max_visual_gap_sec`, `max_camera_fx_duration_sec` e `sfx_count`. As queries
-  de B-roll enviadas às APIs passam por `sanitize_search_query_en` (termos EN
-  + contexto de cena, preservando a query original no candidato), o Unsplash
-  envia/filtra `orientation`, o circuit breaker abre no primeiro `429` para
-  `openverse`/`wikimedia` e o `search-batch` usa `limit=6` com seleção distinta
-  de fontes; assets preparados `.mkv` são deduplicados por chave determinística
-  com registry/pending/lock, evitando `duplicate_bin_file_hash` no Project Bin.
+  resolvido/fit/geometria (um único `<producer mlt_service="qimage">` no Bin)
+  com `producer.out >= entry.out` para todos os placements e
+  `length >= producer_out_frames + 1` (mínimo 300 frames, máximo entre todos os
+  placements). O plano longo não repete nenhum `vault_asset_id`/`candidate_id`/
+  `file_hash` (`forbid_any_source_reuse=True` no apply do showcase), mantém
+  paridade `abs(video_count - image_count) <= 1` e 1º B-roll `<= 25 s`; se o
+  pool único limita os pares, emite `broll_pool_limited` em vez de repetir.
+  `vf-broll search-batch` aceita `media_kind` dedicado (`video`/`image`),
+  `min_pool` e `limit=8` com paginação `page=1,2` e expansão de variações de
+  cena EN; consultas derivadas do transcript cobrem as janelas elegíveis de
+  `45 s`, alternando `video` e `image`, com fallback determinístico para
+  Vault/`b_roll_source` quando `--offline`, `--synthetic-only` ou sem chaves.
+  B-rolls com `pip_narrator=True` usam cantos seguros `top_left`/`top_right`
+  quando há legendas e `V4 PiP` com borda `drawbox`. O bloco
+  `retention_pacing` expõe contagens, cobertura de janelas, estilos de
+  `camera_fx`, templates de MoGraph, `max_visual_gap_sec`,
+  `max_camera_fx_duration_sec` e `sfx_count`. As queries de B-roll enviadas às
+  APIs passam por `sanitize_search_query_en` (termos EN + contexto de cena,
+  preservando a query original no candidato), o Unsplash envia/filtra
+  `orientation`, o circuit breaker abre no primeiro `429` para
+  `openverse`/`wikimedia`; assets preparados `.mkv` são deduplicados por chave
+  determinística com registry/pending/lock, evitando `duplicate_bin_file_hash`
+  no Project Bin. Legendas longas rotacionam os 12 estilos elegantes
+  (`DEFAULT_STYLE_ROTATION` em `vf_captions.presets`: os 5 históricos +
+  `minimal_clean`, `viral_box`, `studio_serif`, `bold_impact`, `podcast_warm`,
+  `crimson_alert`, `mint_glass`, todos 16:9/9:16 com safe area e regras
+  anti-artefato ASS); os 5 Shorts do showcase usam presets distintos
+  (`viral_box`, `bold_impact`, `opus_punch`, `podcast_warm`, `crimson_alert`).
 - **Shorts (`vf-shorts`):** `hook_selector` aceita `exclude_windows` com
   separação mínima de `10 s`/zero sobreposição e fallback gradual em vídeos
   curtos; o showcase gera 4 janelas disjuntas (`overlap_ratio < 0,20`) para
@@ -285,7 +319,13 @@ derivando `errors` explícitos quando `ok=False`.
   `< 1,0 s`: sobras finais são absorvidas pelo clipe anterior ou
   redistribuídas entre os dois últimos clipes; em `broll_with_face_pip` o
   `facepip` fica na safe area superior-direita (`x=596`, `y=200`, `w=324`,
-  `h=576` em `1080x1920`, ocupando `y=200..776` acima da zona `lower_third`).
+  `h=576` em `1080x1920`, ocupando `y=200..776` acima da zona `lower_third`),
+  com crop mais próximo (`zoom_factor=1.35x`), centralizado no rosto e headroom
+  superior de ~18%, e borda FFmpeg `drawbox` accent `@0.95:t=10` + externa
+  escura `#0F172A@0.70:t=3` no `*_facepip_*.mkv`. A saída do Short é isolada
+  em `shorts/_projects/<short>` e `vf-shorts` rejeita
+  `short_output_collides_with_parent_job`; Shorts legados gravam em
+  `<showcase_out>/<short>/` sem colidir com o job pai.
   Cada Short do showcase gera MoGraphs (`lower_third`, `stat_card`,
   `callout_box`) com título/métrica/callout extraídos da transcrição real do
   Short (fallback determinístico específico do slug) e o `short_01` agenda 4
@@ -294,11 +334,17 @@ derivando `errors` explícitos quando `ok=False`.
   `screen_speaker_split` (`short_03`), a V1 recebe `avfilter.crop` exato
   `1080:960` (1215x1080 em fonte 1920x1080, `av.x` clampado em `[0, 705]`,
   `av.y=0`) com `qtblend` em `0 0 1080 960` e a tela em V2 `0 960 1080 960`;
-  `broll_with_face_pip` marca a V1 com `hide=True` sob B-roll opaco. O tracking
+  sem segmento de tela no `SceneMap`, V1 mantém crop `0 0 1080 960` e V2 recebe
+  `0 960 1080 960`; `broll_with_face_pip` marca a V1 com `hide=True` sob
+  B-roll opaco. O tracking
   de rosto usa cascata explícita `face -> saliency -> scene_map_hint ->
-  profile_hint -> center`, com fallback FFmpeg `rawvideo rgb24` (`-ss` antes de
-  `-i`, `scale=320:-2`, timestamps clampados e até 6 amostras) quando OpenCV
-  está ausente/falha; o pipeline herda `SceneMap.dominant_speaker_x`, cacheia
+  profile_hint -> center`, com fallback FFmpeg+PIL em `TemporaryDirectory`
+  (até 6 PNGs com `-ss` antes de `-i`, `scale=320:180` fixo, lidos por
+  `PIL.Image` → NumPy, sem `rawvideo`/altura implícita) quando OpenCV está
+  ausente/falha; saliência estática/movimento e pele têm fallback NumPy para
+  `cv2=None`, a V1 oculta (`hide_v1`/`track.hide`) não recebe `qtblend`
+  identidade e `screen_speaker_split` sem `screen_recording` mantém
+  `avfilter.crop` + split V1/V2; o pipeline herda `SceneMap.dominant_speaker_x`, cacheia
   o tracking por janela, resolve `probe_media` uma única vez por vídeo fonte
   (repassado como `probe=` ao `face_tracker`, com fallback sob demanda para
   callers antigos) e executa o tracking de segmentos independentes em
@@ -321,16 +367,29 @@ derivando `errors` explícitos quando `ok=False`.
   `1,0 s`/`1,5 s` e emenda entre faixas com `crossfade <= 0,35 s` por lado
   (nunca sobrescrita por `placement.fade_out_sec`/`fade_in_sec`). Em Shorts
   (`<= 60 s`), `tight_adaptive` aplica breath suave de `+4,5 dB` em pausas
-  reais `>= 0,45 s` (sem pumping em fala contínua) e os SFX recebem ganho por
-  categoria (`whoosh`/`click`/`pop`/`hit`) + jitter determinístico `±1,5 dB`
-  clampado em `[-21,0, -14,0] dB`, com `base_gain_db=-18.0`,
+  reais `>= 0,45 s`; quando a curva ficaria plana, respirações `>= 0,28 s`
+  (`>= 0,45 s` não é obrigatório) e rampas de intro/outro garantem dinâmica
+  audível sem pumping sobre fala contínua (fala 100% contínua permanece ducked).
+  Os SFX recebem ganho por categoria (`whoosh`/`click`/`pop`/`hit`) + jitter
+  determinístico `±1,5 dB` clampado em `[-21,0, -14,0] dB`, com `base_gain_db=-18.0`,
   `duck_gain_db=-28.0` e envelope/transcrição dos Shorts carregados via
-  fallback de diretório. O diálogo normalizado
+  fallback de diretório. `suggest_audio_cues` distribui SFX em todos os eventos
+  de entrada de V2 B-Roll/V3 Motion respeitando espaçamento mínimo `>= 4 s` e
+  preenche janelas visuais `> 35 s` quando há eventos visuais distribuídos. O diálogo normalizado
   usa cache estável por fingerprint de conteúdo/tamanho do vídeo fonte +
   `(voice_polish, target_lufs, true_peak, timeline)` em
   `<shared_cache>/audio_cache/`, independente de `output_dir`, nome de cópia ou
   diretório temporário, com fallback local quando o cache compartilhado está
-  desligado.
+  desligado. Diálogo longo (`> 120 s`) usa medição BS.1770 integrada em NumPy,
+  `voice_polish`, ganho linear e `alimiter` numa passada (com probe curto do
+  delta de polish e correção opcional), sem `normalize_loudness_2pass`, mantendo
+  duração sample-exact e cache hit sem spawn FFmpeg; `apply_audio_project`
+  registra `dialogue_sec`/`music_sec`/`sfx_sec` em `manifest.meta.timings_sec` e
+  nas métricas do estágio, propaga `shared_cache_dir` ao `replay_spec`; os
+  provedores HTTP usam timeout `10 s` (`connect=5 s`, `read=10 s`) e abrem
+  circuit-breaker imediato no primeiro `429`/timeout keyless
+  (`openverse`/`wikimedia`/`archive`), sem consultas redundantes quando
+  local/Vault já suprem o `limit`.
 - **Auditoria XML no `/resultados`:** `vf_core.results_audit.audit_kdenlive_xml`
   inspeciona cada `.kdenlive` encontrado e reporta com referência
   `arquivo:tractor/guia` e recomendação acionável:
@@ -339,8 +398,17 @@ derivando `errors` explícitos quando `ok=False`.
   no `main_bin`), `mograph_timeline_clustered` (vídeos `>= 180 s` com `>= 75%`
   dos MoGraphs antes de 30% ou últimos 40% vazios), `camera_fx_noop_filter`
   (`qtblend` 100% identidade em V1), `short_duplicate_source_window`,
-  `split_screen_missing_crop`, `truncated_chapter_guide` e
-  `invalid_kdenlive_xml` (XML malformado não aborta a auditoria). O auditor
+  `split_screen_missing_crop`, `truncated_chapter_guide`, `invalid_kdenlive_xml`
+  (XML malformado não aborta a auditoria), além dos novos checks:
+  `orientation_mismatch` (bloqueante: nome `16x9` com profile retrato, `9x16`
+  com profile paisagem ou guia `safe_area` divergente do canvas/profile) e
+  `entry_exceeds_producer_out` (bloqueante: `<entry out>` maior que o `out` do
+  `<chain>`/`<producer>` referenciado, pegando o bug `qimage`); ambos viram
+  `blocking_errors` e forçam `composite_status="FAILED"`; e os avisos
+  `v2_broll_repeated_resource` (mesma mídia `>= 2` vezes em `V2 B-Roll` de
+  vídeo longo `16:9` com `>= 120 s`, sem falso positivo em Shorts split-screen)
+  e `camera_fx_micro_gap` (clipe V1 `< 0,50 s` sem FX entre dois clipes com
+  `qtblend`). O auditor
   ignora snapshots intermediários `_dados/intermediarios/stages/*.kdenlive`,
   deduplica cópias canônicas do mesmo Short
   (`short_01`/`short_02`/`short_03`/`short_derived_9x16`/`short_standalone_9x16`)
@@ -353,8 +421,14 @@ derivando `errors` explícitos quando `ok=False`.
   sincronizados ao relatório final).
 - **Higiene do `/resultados`:** `results_audit.py` exclui caches internos
   `_decup_cache/` e `_vf_cache/` de `artifacts_scanned`; deduplica `.kdenlive`
-  e `final_validation_report.json` byte-a-byte idênticos por SHA-256
-  (preferindo o caminho canônico em `kdenlive/` sobre cópias em subpastas);
+  e `final_validation_report.json` byte-a-byte idênticos por SHA-256 e também
+  cópias canônicas do mesmo Short com bytes diferentes (preferindo o
+  entregável em `kdenlive/` ou `shorts/` sobre `shorts/_projects/<short>/`),
+  evitando achados XML duplicados; `long_silent_gaps_present` ignora gaps já
+  resolvidos (`reason="discard"` com `visual_kind != "unchecked"`), mantendo
+  aviso apenas para gaps `unchecked` ou mantidos; `tools/audit_results.py`
+  força stdout/stderr UTF-8 (`errors="replace"`) e o Markdown é gravado em
+  UTF-8 explícito sem mojibake;
   consolida achados de tracking (`shorts_frames_decoded_zero` e
   `shorts_tracking_mode_center`) em 1 entrada por `(short_slug, code)` com
   `segments=[0..6]`, contagem e referência primária ao manifesto
@@ -367,8 +441,10 @@ derivando `errors` explícitos quando `ok=False`.
   `caption_mode != "off"` gera `captions_empty_dialogues`; `.kdenlive` cujo
   `job_state.json` do mesmo projeto tenha `manifests.captions` exige sidecar
   `<arquivo>.kdenlive.ass` não-vazio, senão `captions_sidecar_missing`),
-  `vf-planner` (`edit_plan.json` sem `segments`/`blocks`/`actions` gera
-  `planner_empty_edit_plan`; `fallback_used=True` ou
+  `vf-planner` (`edit_plan.json` inspeciona os campos reais do contrato
+  (`brolls`/`mographs`/`camera_fx`/`captions`/`music`/`sfx`/`shorts`) e legados
+  (`segments`/`blocks`/`actions`), emitindo `planner_empty_edit_plan` somente
+  quando todos estão vazios; `fallback_used=True` ou
   `source="deterministic_seed"` gera `planner_fallback_used` como `info`) e
   `vf-vault` (`vault_enum.json` com `tags_by_type`/`audio_ids` vazios gera
   `vault_catalog_empty` como `info`). `progress*.json` saudáveis/concluídos
@@ -479,9 +555,10 @@ transcript gera `subtitle_empty_with_speech`. Eventos contíguos
   `warnings`.
 - `vf_core.scene_map` redimensiona frames para largura `<= 640px` antes de
   CLAHE/Canny/Haar (coordenadas normalizadas preservadas) e preenche
-  `SceneMap.dominant_speaker_x` (mediana ponderada por duração dos segmentos
-  com rosto não-screen) e `screen_recording_ratio`, com defaults
-  retrocompatíveis para `scene_map.json` antigos. `choose_safe_pip_corner`
+  `SceneMap.dominant_speaker_x` e `dominant_speaker_y` (medianas ponderadas por
+  duração dos segmentos com rosto não-screen) e `screen_recording_ratio`, com
+  defaults retrocompatíveis para `scene_map.json` antigos (sem `y` carrega
+  `dominant_speaker_y=None`). `choose_safe_pip_corner`
   usa esses segmentos para `pip_corner="auto"`.
 - `vf_core.qa_sheet` compartilha 1 único render MKV de fallback por chamada de
   `generate_qa_contact_sheet` (cache protegido por lock), extrai timestamps em
@@ -505,7 +582,10 @@ transcript gera `subtitle_empty_with_speech`. Eventos contíguos
   mantém checagem estrita para imagens pelo mesmo caminho resolvido e, para
   vídeos, só alerta/rejeita quando duas janelas do mesmo vídeo se sobrepõem ou
   têm `abs(source_in_a - source_in_b) < max(3.0, min(dur_a, dur_b))`, permitindo
-  fatias disjuntas (`>= 3.0 s`) sem falso aviso. O `vf-broll` também aplica
+  fatias disjuntas (`>= 3.0 s`) sem falso aviso; com
+  `forbid_any_source_reuse=True` qualquer reutilização de
+  `resolved_source_path`/`candidate_id`/`source_url` levanta
+  `ValueError("broll_duplicate_source_forbidden")`. O `vf-broll` também aplica
   fallback em cascata quando a busca primária de um slot retorna
   vazia/filtrada/rate-limited (query visual genérica EN rotativa +
   `local_media_dir`/pool disponível), emitindo `gap_unfilled` apenas quando
@@ -629,7 +709,7 @@ no comparativo.
 - `Legado/` é referência histórica somente leitura e é excluído de Git,
   Repomix e do ZIP de release.
 - `scripts/pack_repomix.py` sincroniza `output.filePath` dos quatro configs
-  versionados (`1.0.8`), gera ainda um repomix individual
+  versionados (`1.0.9`), gera ainda um repomix individual
   `repomix-videoflow-v<versão>-pkg-<pacote>.md` para cada subprojeto
   `packages/*/pyproject.toml` (src, testes, docs, templates e configs do
   subprojeto, sem mídia/caches/`Legado/`) e falha fechado se
@@ -645,7 +725,7 @@ no comparativo.
   `videoflow.bat`, coleta os arquivos permitidos, normaliza `.bat` em CRLF,
   bloqueia `Legado/`, `.env`, caches, `TesteRapido/`, `releases/`,
   `packages/vf-vault/.../render/templates/` e `pipeline/export.py` (FCPXML),
-  gera o ZIP Windows `videoflow-studio-v1.0.8-windows.zip` e
+  gera o ZIP Windows `videoflow-studio-v1.0.9-windows.zip` e
   `SHA256SUMS.txt`, verifica o pacote com `--verify-zip` e publica o GitHub
   Release `v<versão>` via `gh` (ZIP + Repomixes consolidados e por
   subprojeto + `SHA256SUMS.txt`, marcado como Latest). No fluxo padrão de

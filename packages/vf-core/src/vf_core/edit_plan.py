@@ -53,6 +53,7 @@ class BrollIntent(BaseModel):
     start_sec: float
     end_sec: float
     source: Literal["vault_id", "vault_tags", "b_roll_source"]
+    kind: Literal["video", "image", "auto"] = "auto"
     vault_asset_id: int | None = None
     required_tags: list[str] = Field(default_factory=list)
     query: str = ""

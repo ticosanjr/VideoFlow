@@ -12,6 +12,7 @@ import argparse
 import hashlib
 import json
 import re
+import sys
 import xml.etree.ElementTree as ET
 from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
@@ -192,7 +193,7 @@ def _dedupe_identical_artifacts(
 ) -> list[tuple[Path, str]]:
     """Drop byte-identical duplicate .kdenlive/final_validation_report files."""
     representatives: dict[
-        tuple[str, str, str],
+        tuple[str, ...],
         tuple[tuple[int, int, str], Path, str],
     ] = {}
     for path, relative in artifact_files:
@@ -211,17 +212,29 @@ def _dedupe_identical_artifacts(
         kind = "kdenlive" if is_kdenlive else "final_validation"
         short_slug = ""
         if is_kdenlive and _kdenlive_looks_short(path):
-            short_slug = _short_identity_from_text(relative)
-        key = (kind, digest, short_slug)
-        parent_parts = {
-            part.casefold() for part in Path(relative).parts[:-1]
-        }
-        if is_kdenlive:
-            rank = (
-                0 if "kdenlive" in parent_parts else 1,
-                len(relative),
-                relative,
+            short_slug = (
+                _short_identity_from_text(relative)
+                or _short_canonical_identity(path)
             )
+        key = (
+            (kind, f"short:{short_slug}", "")
+            if is_kdenlive and short_slug
+            else (kind, digest, "")
+        )
+        relative_parts = [
+            part.casefold() for part in Path(relative).parts[:-1]
+        ]
+        parent_parts = set(relative_parts)
+        if is_kdenlive:
+            if "kdenlive" in parent_parts:
+                tier = 0
+            elif "shorts" in parent_parts and "_projects" not in parent_parts:
+                tier = 1
+            elif "_projects" in parent_parts:
+                tier = 3
+            else:
+                tier = 2
+            rank = (tier, len(relative), relative)
         else:
             rank = (0, len(relative), relative)
         existing = representatives.get(key)
@@ -1811,6 +1824,14 @@ def _check_run_summaries(
                 )
 
 
+def _is_resolved_long_silent_gap(item: Any) -> bool:
+    if not isinstance(item, Mapping):
+        return False
+    reason = str(item.get("reason") or "").strip().casefold()
+    visual_kind = str(item.get("visual_kind") or "").strip().casefold()
+    return reason == "discard" and visual_kind != "unchecked"
+
+
 def _check_decup_artifacts(
     builder: _AuditBuilder,
     verify_reports: Sequence[tuple[str, Any]],
@@ -1907,6 +1928,12 @@ def _check_decup_artifacts(
             "long_silent_gaps",
         ):
             value = payload.get(key)
+            if key == "long_silent_gaps" and isinstance(value, list):
+                value = [
+                    item
+                    for item in value
+                    if not _is_resolved_long_silent_gap(item)
+                ]
             if isinstance(value, list) and value:
                 builder.add_warning(
                     mcp=mcp,
@@ -2145,12 +2172,26 @@ def _edit_plan_has_content(payload: Mapping[str, Any]) -> bool:
         nested = payload.get(key)
         if isinstance(nested, Mapping):
             containers.append(nested)
+    content_keys = (
+        "brolls",
+        "mographs",
+        "camera_fx",
+        "captions",
+        "music",
+        "sfx",
+        "shorts",
+        "segments",
+        "blocks",
+        "actions",
+    )
     for container in containers:
-        for key in ("segments", "blocks", "actions"):
+        for key in content_keys:
             value = container.get(key)
             if isinstance(value, Mapping) and value:
                 return True
             if isinstance(value, (list, tuple)) and len(value) > 0:
+                return True
+            if isinstance(value, str) and value.strip():
                 return True
     return False
 
@@ -2167,10 +2208,14 @@ def _check_planner_artifacts(
                 mcp="vf-planner",
                 code="planner_empty_edit_plan",
                 detail=(
-                    "edit_plan sem segmentos/blocos nem ações "
-                    "(segments/blocks/actions vazios)"
+                    "edit_plan sem brolls/mographs/camera_fx/captions/music/"
+                    "sfx/shorts nem segmentos/blocos/ações "
+                    "(campos do contrato e legados vazios)"
                 ),
-                reference=f"{relative}:segments,blocks,actions=<empty>",
+                reference=(
+                    f"{relative}:brolls,mographs,camera_fx,captions,music,"
+                    "sfx,shorts,segments,blocks,actions=<empty>"
+                ),
             )
         fallback_flag = payload.get("fallback_used") is True
         source = str(payload.get("source") or "").strip()
@@ -2365,6 +2410,10 @@ _XML_FINDING_CODES = frozenset(
         "split_screen_missing_crop",
         "truncated_chapter_guide",
         "invalid_kdenlive_xml",
+        "orientation_mismatch",
+        "entry_exceeds_producer_out",
+        "v2_broll_repeated_resource",
+        "camera_fx_micro_gap",
     }
 )
 
@@ -2382,7 +2431,7 @@ class _KdenliveFindings(list):
                 return list(self)
             if key == "ok":
                 return not any(
-                    str(item.get("code") or "") == "invalid_kdenlive_xml"
+                    str(item.get("severity") or "") == "error"
                     for item in self
                 )
             if key == "path":
@@ -2395,8 +2444,8 @@ class _KdenliveFindings(list):
                 return len(self)
             if key == "error_code":
                 for item in self:
-                    if str(item.get("code") or "") == "invalid_kdenlive_xml":
-                        return "invalid_kdenlive_xml"
+                    if str(item.get("severity") or "") == "error":
+                        return str(item.get("code") or "")
                 return ""
             if key == "improvements":
                 return [
@@ -2881,6 +2930,45 @@ def _kdenlive_finding(
     }
 
 
+def _xml_safe_area_guide_comments(
+    root: ET.Element,
+    sequence: ET.Element | None,
+) -> list[str]:
+    owner = sequence
+    guide_text = ""
+    if isinstance(owner, ET.Element):
+        guide_text = _xml_prop_text(
+            owner,
+            "kdenlive:sequenceproperties.guides",
+        )
+    if not guide_text:
+        for element in root.iter():
+            candidate = _xml_prop_text(
+                element,
+                "kdenlive:sequenceproperties.guides",
+            )
+            if candidate:
+                guide_text = candidate
+                owner = element
+                break
+    if not guide_text:
+        return []
+    try:
+        guides = json.loads(guide_text)
+    except (ValueError, TypeError):
+        return []
+    if not isinstance(guides, list):
+        return []
+    comments: list[str] = []
+    for raw_guide in guides:
+        if not isinstance(raw_guide, Mapping):
+            continue
+        comment = str(raw_guide.get("comment") or "").strip()
+        if "safe_area" in comment:
+            comments.append(comment)
+    return comments
+
+
 def _audit_kdenlive_document(
     root: ET.Element,
     *,
@@ -2898,8 +2986,97 @@ def _audit_kdenlive_document(
         else "sequence"
     )
     profile_height = float(model.get("height") or 1080)
+    profile_width = float(model.get("width") or 1920)
     fps = float(model.get("fps") or 30.0)
     duration = _xml_duration_seconds(model)
+
+    orientation_reasons: list[str] = []
+    lowered_hint = f"{display_path} {file_hint}".casefold()
+    if "16x9" in lowered_hint and profile_width < profile_height:
+        orientation_reasons.append(
+            f"nome indica 16x9 mas profile é {int(profile_width)}x{int(profile_height)}"
+        )
+    if "9x16" in lowered_hint and profile_width > profile_height:
+        orientation_reasons.append(
+            f"nome indica 9x16 mas profile é {int(profile_width)}x{int(profile_height)}"
+        )
+    expected_aspect = (
+        "landscape_16_9"
+        if profile_width > profile_height
+        else "portrait_9_16"
+        if profile_height > profile_width
+        else "square_1_1"
+    )
+    safe_guides = _xml_safe_area_guide_comments(root, sequence)
+    safe_references: list[str] = []
+    if profile_width > 0 and profile_height > 0:
+        try:
+            from .contracts import safe_area_for
+
+            safe_spec = safe_area_for(expected_aspect)  # type: ignore[arg-type]
+        except Exception:  # noqa: BLE001 - invalid profile aspect
+            safe_spec = None
+        if safe_spec is not None:
+            expected_margins = (
+                int(safe_spec.top_px),
+                int(safe_spec.bottom_px),
+                int(safe_spec.left_px),
+                int(safe_spec.right_px),
+            )
+            for comment in safe_guides:
+                match = re.search(
+                    r"safe_area\s+(\S+)(?:\s+(\d+)\s*/\s*(\d+)\s*/\s*(\d+)\s*/\s*(\d+))?",
+                    comment,
+                )
+                if match is None:
+                    continue
+                guide_aspect = match.group(1)
+                guide_ref = (
+                    f"{display_path}:tractor={sequence_id}:guide={comment}"
+                )
+                if guide_aspect != expected_aspect:
+                    orientation_reasons.append(
+                        f"safe_area {guide_aspect} diverge do profile "
+                        f"{int(profile_width)}x{int(profile_height)} ({expected_aspect})"
+                    )
+                    safe_references.append(guide_ref)
+                if match.group(2) is not None:
+                    actual_margins = tuple(
+                        int(match.group(index))
+                        for index in range(2, 6)
+                    )
+                    if actual_margins != expected_margins:
+                        orientation_reasons.append(
+                            f"safe_area {actual_margins} diverge de "
+                            f"{expected_margins} para {expected_aspect}"
+                        )
+                        safe_references.append(guide_ref)
+    if orientation_reasons:
+        findings.append(
+            _kdenlive_finding(
+                code="orientation_mismatch",
+                mcp="vf-core",
+                detail=(
+                    f"{display_path}: orientação/safe_area incompatível "
+                    f"({'; '.join(orientation_reasons)})"
+                ),
+                references=[
+                    (
+                        f"{display_path}:profile="
+                        f"{int(profile_width)}x{int(profile_height)}"
+                    ),
+                    f"{display_path}:file_hint={file_hint}",
+                    *safe_references,
+                ],
+                recommendation=(
+                    "Regenerar o .kdenlive com o profile/aspect_preset "
+                    "coerente com o nome e com a guia safe_area do canvas."
+                ),
+                priority="P0",
+                severity="error",
+                tractor=sequence_id,
+            )
+        )
 
     for track in tracks:
         if track.get("kind") != "video":
@@ -3141,6 +3318,54 @@ def _audit_kdenlive_document(
                 )
             )
 
+    seen_exceeds: set[tuple[str, str, str]] = set()
+    for entry_element in root.iter("entry"):
+        producer_id = str(entry_element.get("producer") or "")
+        producer_element = producers.get(producer_id)
+        if producer_element is None:
+            continue
+        entry_out_raw = str(entry_element.get("out") or "").strip()
+        producer_out_raw = str(producer_element.get("out") or "").strip()
+        if not entry_out_raw or not producer_out_raw:
+            continue
+        entry_out = _xml_time_seconds(entry_out_raw, fps)
+        producer_out = _xml_time_seconds(producer_out_raw, fps)
+        if entry_out is None or producer_out is None:
+            continue
+        if entry_out <= producer_out + 1e-6:
+            continue
+        key = (producer_id, entry_out_raw, producer_out_raw)
+        if key in seen_exceeds:
+            continue
+        seen_exceeds.add(key)
+        findings.append(
+            _kdenlive_finding(
+                code="entry_exceeds_producer_out",
+                mcp="vf-core",
+                detail=(
+                    f"{display_path}: entry producer={producer_id} "
+                    f"out={entry_out_raw} excede producer "
+                    f"out={producer_out_raw} "
+                    f"({entry_out:.3f}s > {producer_out:.3f}s)"
+                ),
+                references=[
+                    (
+                        f"{display_path}:producer={producer_id}:"
+                        f"entry_out={entry_out_raw}:"
+                        f"producer_out={producer_out_raw}"
+                    )
+                ],
+                recommendation=(
+                    "Recalcular o out/length do producer para cobrir o "
+                    "maior placement do mesmo resource (mínimo 300 frames "
+                    "em qimage)."
+                ),
+                priority="P0",
+                severity="error",
+                tractor=producer_id,
+            )
+        )
+
     if v1 is not None:
         v1_id = str(v1.get("id") or "")
         v1_name = str(v1.get("name") or "")
@@ -3188,6 +3413,34 @@ def _audit_kdenlive_document(
                     tractor=v1_id,
                 )
             )
+            if current_duration < 0.50 - 1e-9:
+                findings.append(
+                    _kdenlive_finding(
+                        code="camera_fx_micro_gap",
+                        mcp="vf-mograph",
+                        detail=(
+                            f"{display_path}: micro-clipe V1[{index}] sem "
+                            f"qtblend com {current_duration:.3f}s entre "
+                            f"clipes com camera_fx em "
+                            f"{float(current['timeline_start']):.3f}-"
+                            f"{float(current['timeline_end']):.3f}s"
+                        ),
+                        references=[
+                            (
+                                f"{display_path}:tractor={v1_id}:clip={index}:"
+                                f"duration={current_duration:.3f}s:"
+                                f"time={float(current['timeline_start']):.3f}-"
+                                f"{float(current['timeline_end']):.3f}s"
+                            ),
+                        ],
+                        recommendation=(
+                            "Remover ou estender o micro-clipe V1 sem FX "
+                            "para >= 0.50 s, evitando micro-gap de camera_fx."
+                        ),
+                        priority="P1",
+                        tractor=v1_id,
+                    )
+                )
 
         lowered_hint = f"{display_path} {file_hint}".casefold()
         name_implies_split = any(
@@ -3241,9 +3494,80 @@ def _audit_kdenlive_document(
             )
 
 
-    profile_width = float(model.get("width") or 0)
-    profile_height = float(model.get("height") or 0)
-    duration = _xml_duration_seconds(model)
+    if profile_width > profile_height and duration >= 120.0:
+        for track in tracks:
+            if track.get("kind") != "video":
+                continue
+            track_name = str(track.get("name") or "")
+            folded_name = track_name.casefold()
+            if not (
+                re.match(r"^v2(?:\b|\s|$)", folded_name)
+                or any(
+                    token in folded_name
+                    for token in ("b-roll", "broll", "b_roll")
+                )
+            ):
+                continue
+            occurrences: dict[str, list[tuple[float, float, str]]] = {}
+            for entry in track.get("entries") or []:
+                producer_id = str(entry.get("producer_id") or "")
+                producer_element = producers.get(producer_id)
+                file_hash = _xml_prop_text(
+                    producer_element,
+                    "kdenlive:file_hash",
+                ) or _xml_prop_text(producer_element, "file_hash")
+                resource = str(
+                    entry.get("resource") or entry.get("clipname") or ""
+                )
+                key = file_hash or resource or producer_id
+                if not key:
+                    continue
+                occurrences.setdefault(key, []).append(
+                    (
+                        float(entry.get("timeline_start") or 0.0),
+                        float(entry.get("timeline_end") or 0.0),
+                        resource or producer_id,
+                    )
+                )
+            for key, uses in sorted(occurrences.items()):
+                if len(uses) < 2:
+                    continue
+                resource_name = (
+                    Path(uses[0][2]).name or uses[0][2] or key
+                )
+                times = ", ".join(
+                    f"{start:.2f}-{end:.2f}s" for start, end, _res in uses
+                )
+                track_id = str(track.get("id") or "")
+                findings.append(
+                    _kdenlive_finding(
+                        code="v2_broll_repeated_resource",
+                        mcp="vf-broll",
+                        detail=(
+                            f"{display_path}: mídia '{resource_name}' usada "
+                            f"{len(uses)} vezes em {track_id} '{track_name}' "
+                            f"em vídeo longo ({duration:.1f}s; {times})"
+                        ),
+                        references=[
+                            (
+                                f"{display_path}:tractor={track_id}:"
+                                f"track_name={track_name}:"
+                                f"resource={resource_name}:uses={len(uses)}"
+                            ),
+                            (
+                                f"{display_path}:tractor={track_id}:"
+                                f"times={times}"
+                            ),
+                        ],
+                        recommendation=(
+                            "Usar mídia única por slot de B-roll em vídeos "
+                            "longos (pool único sem repetição)."
+                        ),
+                        priority="P1",
+                        tractor=track_id,
+                    )
+                )
+
     if v1 is not None:
         v1_id = str(v1.get("id") or "")
         v1_name = str(v1.get("name") or "")
@@ -3703,6 +4027,12 @@ def _resolve_composite_status(
     *,
     has_artifacts: bool,
 ) -> str:
+    if any(
+        str(item.get("code") or "")
+        in {"orientation_mismatch", "entry_exceeds_producer_out"}
+        for item in blocking_errors
+    ):
+        return "FAILED"
     for _relative, payload in showcase_reports:
         if not isinstance(payload, Mapping):
             continue
@@ -3903,18 +4233,13 @@ def audit_results(
     ignored_progress = False
     raw_artifact_files = _iter_artifact_files(resolved_target)
     artifact_files = _dedupe_identical_artifacts(raw_artifact_files)
-    all_kdenlive_entries = [
-        (path, relative)
-        for path, relative in raw_artifact_files
-        if path.suffix.lower() == ".kdenlive"
-        and not _is_intermediate_kdenlive_path(relative)
-    ]
     kdenlive_entries = [
         (path, relative)
         for path, relative in artifact_files
         if path.suffix.lower() == ".kdenlive"
         and not _is_intermediate_kdenlive_path(relative)
     ]
+    all_kdenlive_entries = list(kdenlive_entries)
     for path, relative in artifact_files:
         suffix = path.suffix.lower()
         if suffix == ".kdenlive" and _is_intermediate_kdenlive_path(relative):
@@ -4192,7 +4517,19 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _configure_utf8_stdio() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if not callable(reconfigure):
+            continue
+        try:
+            reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, OSError, ValueError):
+            continue
+
+
 def main(argv: Sequence[str] | None = None) -> int:
+    _configure_utf8_stdio()
     parser = build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
     payload = audit_results(

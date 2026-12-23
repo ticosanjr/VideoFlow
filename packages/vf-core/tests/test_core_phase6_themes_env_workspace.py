@@ -773,7 +773,7 @@ def test_extract_chapters_rejects_fragments_and_selects_clean_adjacent(
         "05:45",
         "Exportação final e validação do release",
     ) in chapters
-    assert ("07:10", "Parte 4") in chapters
+    assert ("07:10", "Parte 4 — Continuação") in chapters
     for _stamp, title in chapters[1:]:
         assert "..." not in title
         assert len(title.split()) >= 3 or title.startswith("Parte ")
@@ -812,7 +812,7 @@ def test_extract_chapters_emits_part_fallback_for_only_fragments(
         encoding="utf-8",
     )
     chapters = extract_chapters_from_job(job_path)
-    assert chapters == [("00:00", "Início"), ("02:00", "Parte 1")]
+    assert chapters == [("00:00", "Início"), ("02:00", "Parte 1 — Continuação")]
 
 
 def test_load_workspace_env_empty_local_filled_from_user(
@@ -2590,3 +2590,156 @@ def test_envelope_safe_area_guide_uses_type_4(tmp_path: Path) -> None:
     assert safe_guides
     assert all(int(guide.get("type", -1)) == 4 for guide in safe_guides)
     assert all(int(guide.get("type", -1)) != 0 for guide in safe_guides)
+
+
+def test_extract_chapters_capitalizes_lowercase_window_instead_of_parte(
+    tmp_path: Path,
+) -> None:
+    from vf_core.workspace import extract_chapters_from_job
+
+    transcript_path = tmp_path / "edited_transcript.json"
+    transcript_path.write_text(
+        json.dumps(
+            {
+                "edited_duration_sec": 420.0,
+                "sentences": [
+                    {"edited_start_sec": 0.0, "text": "Abertura oficial do vídeo completo"},
+                    {
+                        "edited_start_sec": 70.0,
+                        "text": "aqui uma explicação detalhada sobre o processo completo",
+                    },
+                    {
+                        "edited_start_sec": 75.0,
+                        "text": "continua o assunto com muitos detalhes importantes",
+                    },
+                    {
+                        "edited_start_sec": 170.0,
+                        "text": "se inscreva no canal agora mesmo",
+                    },
+                    {
+                        "edited_start_sec": 175.0,
+                        "text": "configuração final aprovada sem erros graves",
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    job_path = tmp_path / "job_state.json"
+    job_path.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "job_id": "chapter-lowercase-window",
+                "project_dir": str(tmp_path),
+                "source_video": str(tmp_path / "source.mp4"),
+                "edited_transcript_path": str(transcript_path),
+            }
+        ),
+        encoding="utf-8",
+    )
+    chapters = extract_chapters_from_job(job_path)
+    titles = [title for _stamp, title in chapters]
+    assert chapters[0] == ("00:00", "Início")
+    assert all(not title.startswith("Parte ") for title in titles)
+    assert any(
+        "explicação detalhada" in title.casefold() for title in titles
+    )
+    assert all(title[:1].isupper() for title in titles[1:])
+
+def test_extract_chapters_long_fallback_never_emits_two_word_parte(
+    tmp_path: Path,
+) -> None:
+    from vf_core.workspace import _chapter_words, extract_chapters_from_job
+
+    transcript_path = tmp_path / "edited_transcript_long.json"
+    transcript_path.write_text(
+        json.dumps(
+            {
+                "edited_duration_sec": 620.0,
+                "sentences": [
+                    {
+                        "edited_start_sec": 0.0,
+                        "text": "Abertura oficial do vídeo completo",
+                    },
+                    {
+                        "edited_start_sec": 120.0,
+                        "text": "frase inicial minúscula sem título limpo aqui",
+                    },
+                    {
+                        "edited_start_sec": 132.0,
+                        "text": (
+                            "esta é a sentença falada mais longa da janela "
+                            "ampliada com muitos detalhes úteis"
+                        ),
+                    },
+                    {
+                        "edited_start_sec": 420.0,
+                        "text": "sim.",
+                    },
+                    {
+                        "edited_start_sec": 480.0,
+                        "text": "não.",
+                    },
+                    {
+                        "edited_start_sec": 580.0,
+                        "text": "fim.",
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    job_path = tmp_path / "job_long.json"
+    job_path.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "job_id": "chapter-long-fallback",
+                "project_dir": str(tmp_path),
+                "source_video": str(tmp_path / "source.mp4"),
+                "edited_transcript_path": str(transcript_path),
+            }
+        ),
+        encoding="utf-8",
+    )
+    chapters = extract_chapters_from_job(job_path)
+    assert chapters[0] == ("00:00", "Início")
+    assert any(
+        "sentença falada mais longa" in title.casefold()
+        for _stamp, title in chapters
+    )
+    for stamp, title in chapters[1:]:
+        assert stamp != "00:00"
+        assert "..." not in title
+        assert len(_chapter_words(title)) >= 3, (stamp, title)
+        assert not title.strip().casefold().startswith("parte ") or (
+            "continuação" in title.casefold()
+            and len(_chapter_words(title)) >= 3
+        )
+
+
+def test_extract_chapters_missing_speech_only_emits_inicio(
+    tmp_path: Path,
+) -> None:
+    from vf_core.workspace import extract_chapters_from_job
+
+    transcript_path = tmp_path / "empty_transcript.json"
+    transcript_path.write_text(
+        json.dumps({"edited_duration_sec": 300.0, "sentences": []}),
+        encoding="utf-8",
+    )
+    job_path = tmp_path / "empty_job.json"
+    job_path.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "job_id": "chapter-empty",
+                "project_dir": str(tmp_path),
+                "source_video": str(tmp_path / "source.mp4"),
+                "edited_transcript_path": str(transcript_path),
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert extract_chapters_from_job(job_path) == [("00:00", "Início")]

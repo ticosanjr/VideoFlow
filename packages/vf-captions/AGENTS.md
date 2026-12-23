@@ -1,21 +1,22 @@
 # vf-captions v1.19.0 — Legendas karaoke Kdenlive-first
 
-Você opera o `vf-captions` via MCP. O padrão é **modo `2b`**: trabalhe sobre
-`job_state.json` + `edited_transcript.json` e **não gere MP4**.
+Você opera o `vf-captions` via MCP no padrão **modo `2b`**:
+`job_state.json` + `edited_transcript.json`, **sem MP4**.
 
 ## Pergunta única no início
 
-Confirme: pasta do projeto (`job_state.json`) ou vídeo avulso; modo de legenda
-(`full`, `first_30s`, `smart` ou `ranges`); orientação 16:9/9:16; preset ou
-`auto`; `active_word` (padrão) ou `karaoke_fill`.
+Confirme: pasta (`job_state.json`) ou vídeo avulso; modo (`full`, `first_30s`,
+`smart` ou `ranges`); orientação 16:9/9:16; preset/`auto`; `active_word`
+(padrão) ou `karaoke_fill`.
 
 ## Fluxo obrigatório
 
 1. `captions_health`: confira FFmpeg/ffprobe, `melt_ok`, fontes e ASR.
-2. `captions_presets`: 5 estilos elegantes (`editorial_gold`, `opus_punch`,
-   `cyber_neon`, `cinema_pill`, `mono_terminal`). `auto` = `editorial_gold`
-   16:9 e `opus_punch` 9:16; legados `yt_*`/`short_*` via
-   `include_legacy=True`.
+2. `captions_presets`: 12 estilos elegantes (`editorial_gold`, `opus_punch`,
+   `cyber_neon`, `cinema_pill`, `mono_terminal`, `minimal_clean`, `viral_box`,
+   `studio_serif`, `bold_impact`, `podcast_warm`, `crimson_alert`, `mint_glass`;
+   rotação em `DEFAULT_STYLE_ROTATION`). `auto` = `editorial_gold` 16:9 e
+   `opus_punch` 9:16; legados `yt_*`/`short_*` via `include_legacy=True`.
 3. `captions_suggest_smart` (somente leitura): peça momentos-chave antes de
    gerar; retorna `moments`, `suggested_ranges`, `hook_count` e cobertura.
 4. `captions_generate`:
@@ -23,8 +24,8 @@ Confirme: pasta do projeto (`job_state.json`) ou vídeo avulso; modo de legenda
    - `caption_mode="full"|"first_30s"|"smart"|"ranges"` (vazio infere);
    - `smart_*` ajusta gancho/corpo (`smart_max_moments=0` auto-escala);
      `ranges` seletivos com `range_presets` por trecho;
-   - `style_rotation` alterna os 5 estilos nos momentos do corpo
-     (gancho preserva o preset); animação pop/quique via preset;
+   - `style_rotation` alterna os 12 estilos no corpo (gancho preserva o
+     preset; `DEFAULT_STYLE_ROTATION` cobre todos); pop/quique via preset;
    - `theme`/`theme_path` (BrandTheme) recolorem a palavra ativa e
      priorizam a fonte do tema; `channel_profile` (`bernardes_ai`/
      `canal_principal`) preenche tema/preset quando vazios; vazio = padrão;

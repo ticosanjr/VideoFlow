@@ -1203,15 +1203,18 @@ def test_broll_with_face_pip_frames_v1_and_validates_short(
     )
     assert v1["clips"]
     assert v1["hide"] is True
-    rect = v1["clips"][0]["transform_keyframes"][0]
-    assert (
-        rect["x"],
-        rect["y"],
-        rect["width"],
-        rect["height"],
-    ) == (0, 0, 1080, 1920)
+    for clip in v1["clips"]:
+        assert clip.get("crop") is None
+        assert not clip.get("transform_keyframes")
     raw = Path(result.kdenlive_path).read_text(encoding="utf-8")
     assert '<property name="kdenlive:hide">1</property>' in raw
+    from vf_core.results_audit import audit_kdenlive_xml
+
+    xml_codes = {
+        str(item.get("code") or "")
+        for item in audit_kdenlive_xml(Path(result.kdenlive_path))
+    }
+    assert "camera_fx_noop_filter" not in xml_codes
     report = validate_final_project(
         Path(result.kdenlive_path),
         Path(result.job_state_path),
@@ -1583,3 +1586,251 @@ def test_broll_with_face_pip_places_facepip_in_upper_safe_area(
         int(first["width"]),
         int(first["height"]),
     ) == (596, 200, 324, 576)
+
+
+def test_short_output_dir_collides_with_parent_job_is_rejected(
+    tmp_path: Path,
+) -> None:
+    parent = tmp_path / "parent_project"
+    parent.mkdir()
+    job_path = parent / "job_state.json"
+    write_json_atomic(
+        job_path,
+        JobState(
+            job_id="parent-job",
+            project_dir=str(parent.resolve()),
+            source_video=str(parent / "source.mp4"),
+            completed_stages=["cut"],
+            layout_version=2,
+        ),
+    )
+    before = sorted(path.name for path in parent.iterdir())
+    with pytest.raises(
+        ValueError,
+        match="short_output_collides_with_parent_job",
+    ):
+        create_short_project(
+            output_dir=parent,
+            start_sec=0.0,
+            end_sec=1.0,
+            job_state_path=job_path,
+            layout="full_face",
+            track_face=False,
+            short_name="short_collision",
+        )
+    assert sorted(path.name for path in parent.iterdir()) == before
+
+
+def test_screen_speaker_split_without_screen_segments_keeps_v2_crop(
+    tmp_path: Path,
+) -> None:
+    from vf_core.scene_map import SceneMap, SceneSegment
+
+    video = _make_video(
+        tmp_path / "no_screen_source.mp4",
+        size="1280x720",
+        seconds=3.0,
+        color="blue",
+        audio=False,
+    )
+    transcript_path = _vertical_transcript(
+        video,
+        width=1280,
+        height=720,
+        duration=3.0,
+    )
+    base = base_timeline_from_video(video)
+    base_path = tmp_path / "base_timeline.json"
+    write_json_atomic(base_path, base)
+    scene_path = tmp_path / "scene_map.json"
+    write_json_atomic(
+        scene_path,
+        SceneMap(
+            source_video=str(video.resolve()),
+            segments=[
+                SceneSegment(
+                    start_sec=0.0,
+                    end_sec=3.0,
+                    cx=0.5,
+                    cy=0.4,
+                    has_face=True,
+                    is_screen_recording=False,
+                )
+            ],
+        ),
+    )
+    job_path = tmp_path / "job_state.json"
+    write_json_atomic(
+        job_path,
+        JobState(
+            job_id="no-screen",
+            project_dir=str((tmp_path / "parent").resolve()),
+            source_video=str(video.resolve()),
+            base_timeline_path=str(base_path.resolve()),
+            edited_transcript_path=str(transcript_path.resolve()),
+            scene_map_path=str(scene_path.resolve()),
+            completed_stages=["cut"],
+            layout_version=2,
+        ),
+    )
+    result = create_short_project(
+        output_dir=tmp_path / "out_no_screen",
+        start_sec=0.0,
+        end_sec=2.5,
+        job_state_path=job_path,
+        layout="screen_speaker_split",
+        track_face=False,
+        short_name="short_no_screen",
+    )
+    assert "screen_speaker_split_no_screen_segments_used_screen_crop" in result.warnings
+    payload = json.loads(
+        Path(result.base_timeline_path).read_text(encoding="utf-8")
+    )
+    tracks = {
+        track["name"]: track
+        for track in payload["tracks"]
+        if track["kind"] == "video"
+    }
+    v1 = tracks["V1"]["clips"]
+    v2 = tracks["V2"]["clips"]
+    assert v1
+    assert v2
+    for clip in v1:
+        assert clip.get("crop") is not None
+        rect = clip["transform_keyframes"][0]
+        assert (
+            rect["x"],
+            rect["y"],
+            rect["width"],
+            rect["height"],
+        ) == (0, 0, 1080, 960)
+    for clip in v2:
+        assert clip.get("crop") is None
+        rect = clip["transform_keyframes"][0]
+        assert (
+            rect["x"],
+            rect["y"],
+            rect["width"],
+            rect["height"],
+        ) == (0, 960, 1080, 960)
+    assert validate_kdenlive_file(Path(result.kdenlive_path))["ok"] is True
+    raw = Path(result.kdenlive_path).read_text(encoding="utf-8")
+    assert "avfilter.crop" in raw
+    assert "=0 0 1080 960" in raw
+    from vf_core.results_audit import audit_kdenlive_xml
+
+    xml_codes = {
+        str(item.get("code") or "")
+        for item in audit_kdenlive_xml(Path(result.kdenlive_path))
+    }
+    assert "split_screen_missing_crop" not in xml_codes
+
+
+def test_broll_with_face_pip_uses_closer_centered_crop_and_drawbox_border(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import vf_shorts.pipeline as pipeline_module
+
+    presenter = _make_video(
+        tmp_path / "facepip_zoom_source.mp4",
+        size="1920x1080",
+        seconds=3.0,
+        color="blue",
+        audio=False,
+    )
+    broll = _make_video(
+        tmp_path / "facepip_zoom_broll.mp4",
+        size="1280x720",
+        seconds=3.0,
+        color="green",
+        audio=False,
+    )
+    transcript = _vertical_transcript(
+        presenter,
+        width=1920,
+        height=1080,
+        duration=3.0,
+    )
+    captured_calls: list[dict[str, object]] = []
+    captured_graphs: list[str] = []
+    original_prepare = pipeline_module._prepare_screen_split_clip
+    original_ffmpeg = pipeline_module.run_ffmpeg_safe
+
+    def spy_prepare(*args: object, **kwargs: object):
+        captured_calls.append(dict(kwargs))
+        return original_prepare(*args, **kwargs)  # type: ignore[arg-type]
+
+    def spy_ffmpeg(args: object, **kwargs: object):
+        text = " ".join(str(item) for item in args)  # type: ignore[union-attr]
+        if "drawbox=" in text:
+            captured_graphs.append(text)
+        return original_ffmpeg(args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(
+        pipeline_module,
+        "_prepare_screen_split_clip",
+        spy_prepare,
+    )
+    monkeypatch.setattr(pipeline_module, "run_ffmpeg_safe", spy_ffmpeg)
+
+    result = create_short_project(
+        output_dir=tmp_path / "out_facepip_zoom",
+        start_sec=0.0,
+        end_sec=2.5,
+        video_path=presenter,
+        transcript_path=transcript,
+        layout="broll_with_face_pip",
+        bottom_media_path=str(broll),
+        track_face=False,
+        short_name="short_facepip_zoom",
+    )
+    assert result.pip_segments_count >= 1
+    assert captured_calls
+    call = captured_calls[0]
+    assert call.get("border_color") == "#38BDF8"
+    assert int(call.get("border_thickness") or 0) == 10
+    assert call.get("border_outer_color") == "#0F172A"
+    assert int(call.get("border_outer_thickness") or 0) == 3
+    crop_rect = call["crop_rect"]
+    assert isinstance(crop_rect, tuple)
+    crop_w, crop_h, crop_x, crop_y = (int(value) for value in crop_rect)
+    base_w, base_h, _base_x, _base_y = pipeline_module.compute_safe_face_crop(
+        1920,
+        1080,
+        324,
+        576,
+        cx=0.5,
+        cy=0.35,
+        bw=0.22,
+        bh=0.30,
+    )
+    assert crop_w < base_w and crop_h < base_h
+    assert abs(crop_w / base_w - 1.0 / 1.35) <= 0.06
+    assert abs(crop_w / crop_h - 324 / 576) <= 0.02
+    assert abs((crop_x + crop_w / 2.0) / 1920 - 0.5) <= 0.03
+    face_top = (0.35 - 0.30 / 2.0) * 1080
+    assert abs((face_top - crop_y) / crop_h - 0.18) <= 0.03
+    assert captured_graphs
+    graph = captured_graphs[0]
+    assert (
+        "drawbox=x=0:y=0:w=iw:h=ih:color=#38BDF8@0.95:t=10"
+        in graph
+    )
+    assert (
+        "drawbox=x=0:y=0:w=iw:h=ih:color=#0F172A@0.70:t=3"
+        in graph
+    )
+    assert validate_kdenlive_file(Path(result.kdenlive_path))["ok"] is True
+
+    theme_job = JobState(
+        job_id="theme-job",
+        project_dir=str(tmp_path),
+        source_video=str(presenter),
+        channel_profile="canal_principal",
+    )
+    assert (
+        pipeline_module._resolve_facepip_accent_color(theme_job)
+        == "#F59E0B"
+    )
+    assert pipeline_module._resolve_facepip_accent_color(None) == "#38BDF8"

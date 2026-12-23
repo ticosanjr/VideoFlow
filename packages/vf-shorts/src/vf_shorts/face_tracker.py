@@ -17,6 +17,7 @@ try:
 except ImportError:  # pragma: no cover - optional OpenCV runtime
     cv2 = None  # type: ignore[assignment]
 import numpy as np
+from PIL import Image
 from vf_core.ffmpeg import (
     CoreMediaError,
     MediaProbe,
@@ -48,6 +49,7 @@ TRACKING_MODE_PROFILE_HINT = "profile_hint"
 TRACKING_MODE_CENTER = "center"
 SCENE_MAP_HINT_REASON = "inherited_scene_map_dominant_speaker_x"
 FALLBACK_FRAME_WIDTH = 320
+FALLBACK_FRAME_HEIGHT = 180
 FALLBACK_MIN_FRAMES = 3
 FALLBACK_MAX_FRAMES = 6
 
@@ -249,21 +251,39 @@ def _frame_saliency_variance(gray: Any) -> float:
 
 def _static_saliency_centroid(gray: Any) -> tuple[float, float] | None:
     """Centroid of local contrast/brightness for a static salient frame."""
-    if cv2 is None:
-        return None
-    height, width = gray.shape[:2]
-    if width <= 0 or height <= 0:
+    if gray is None:
         return None
     try:
+        array = np.asarray(gray, dtype=np.float32)
+    except (TypeError, ValueError):
+        return None
+    if array.ndim == 3 and array.shape[2] >= 1:
+        array = array[:, :, :3].mean(axis=2)
+    if array.ndim != 2:
+        return None
+    height, width = array.shape[:2]
+    if width <= 0 or height <= 0:
+        return None
+    weights: Any = None
+    if cv2 is not None:
+        try:
+            grad_x = np.abs(
+                cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
+            )
+            grad_y = np.abs(
+                cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
+            )
+            weights = (grad_x + grad_y).astype(np.float32)
+        except Exception:  # noqa: BLE001 - numpy gradient fallback below
+            weights = None
+    if weights is None or weights.shape[:2] != (height, width):
         grad_x = np.abs(
-            cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
+            np.diff(array, axis=1, prepend=array[:, :1])
         )
         grad_y = np.abs(
-            cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
+            np.diff(array, axis=0, prepend=array[:1, :])
         )
         weights = (grad_x + grad_y).astype(np.float32)
-    except Exception:  # noqa: BLE001
-        return None
     total = float(weights.sum())
     if not np.isfinite(total) or total <= 0.0:
         return None
@@ -352,33 +372,77 @@ def _saliency_centroid(
     previous_gray: Any,
     gray: Any,
 ) -> tuple[float, float] | None:
-    """Weighted centroid of inter-frame motion energy + horizontal edges."""
-    if cv2 is None:
+    """Weighted centroid of inter-frame motion energy + edges."""
+    if gray is None or previous_gray is None:
         return None
-    height, width = gray.shape[:2]
-    if width <= 0 or height <= 0:
+    try:
+        previous_arr = np.asarray(previous_gray)
+        current_arr = np.asarray(gray)
+    except (TypeError, ValueError):
         return None
-    previous_arr = np.asarray(previous_gray)
-    current_arr = np.asarray(gray)
     if previous_arr.shape != current_arr.shape or previous_arr.size == 0:
         return None
-    if current_arr.dtype != np.uint8:
-        current_u8 = cv2.convertScaleAbs(current_arr)
+    if current_arr.dtype != np.uint8 and cv2 is not None:
+        try:
+            current_u8 = cv2.convertScaleAbs(current_arr)
+        except Exception:  # noqa: BLE001
+            current_u8 = np.clip(current_arr, 0, 255).astype(np.uint8)
+    elif current_arr.dtype != np.uint8:
+        current_u8 = np.clip(current_arr, 0, 255).astype(np.uint8)
     else:
         current_u8 = current_arr
-    if previous_arr.dtype != np.uint8:
-        previous_u8 = cv2.convertScaleAbs(previous_arr)
+    if previous_arr.dtype != np.uint8 and cv2 is not None:
+        try:
+            previous_u8 = cv2.convertScaleAbs(previous_arr)
+        except Exception:  # noqa: BLE001
+            previous_u8 = np.clip(previous_arr, 0, 255).astype(np.uint8)
+    elif previous_arr.dtype != np.uint8:
+        previous_u8 = np.clip(previous_arr, 0, 255).astype(np.uint8)
     else:
         previous_u8 = previous_arr
-    motion = cv2.absdiff(current_u8, previous_u8).astype(np.float32)
+    current_float = current_u8.astype(np.float32)
+    previous_float = previous_u8.astype(np.float32)
+    if current_float.ndim == 3:
+        current_float = current_float.mean(axis=2)
+    if previous_float.ndim == 3:
+        previous_float = previous_float.mean(axis=2)
+    if (
+        current_float.ndim != 2
+        or previous_float.shape != current_float.shape
+    ):
+        return None
+    height, width = current_float.shape[:2]
+    if width <= 0 or height <= 0:
+        return None
+    motion = np.abs(current_float - previous_float).astype(np.float32)
     motion_mask = motion > 15.0
     changed = int(np.count_nonzero(motion_mask))
     minimum = max(30, int(height * width * 0.0005))
     if changed < minimum:
         return None
-    grad_x = np.abs(cv2.Sobel(current_u8, cv2.CV_32F, 1, 0, ksize=3))
-    edge_scale = float(np.percentile(grad_x, 99.0)) or float(grad_x.max()) or 1.0
-    edge_weight = np.clip(grad_x / max(edge_scale, 1.0), 0.0, 1.0)
+    gradient: Any = None
+    if cv2 is not None:
+        try:
+            current_gray = (
+                current_u8
+                if current_u8.ndim == 2
+                else current_float.astype(np.uint8)
+            )
+            gradient = np.abs(
+                cv2.Sobel(current_gray, cv2.CV_32F, 1, 0, ksize=3)
+            )
+        except Exception:  # noqa: BLE001 - numpy gradient fallback below
+            gradient = None
+    if gradient is None or gradient.shape[:2] != (height, width):
+        gradient = np.abs(
+            np.diff(current_float, axis=1, prepend=current_float[:, :1])
+        )
+    edge_scale = (
+        float(np.percentile(gradient, 99.0))
+        or float(gradient.max())
+        or 1.0
+    )
+    edge_weight = np.clip(gradient / max(edge_scale, 1.0), 0.0, 1.0)
     weights = np.where(
         motion_mask,
         motion * (1.0 + 2.0 * edge_weight),
@@ -408,50 +472,84 @@ def _motion_centroid(
     return _saliency_centroid(previous_gray, gray)
 
 
-def _detect_skin_region(image: Any) -> tuple[float, float] | None:
-    """Largest skin-tone cluster centroid in the upper 70% band.
-
-    YCrCb skin range (Cr 133-173, Cb 77-127); requires the largest
-    blob to cover at least 1% of the searched region.
-    """
-    if cv2 is None:
+def _skin_centroid_numpy(image: Any) -> tuple[float, float] | None:
+    """Pure-NumPy skin-tone centroid used when OpenCV is unavailable."""
+    try:
+        array = np.asarray(image, dtype=np.float32)
+    except (TypeError, ValueError):
         return None
-    height, width = image.shape[:2]
+    if array.ndim != 3 or array.shape[2] < 3:
+        return None
+    height, width = array.shape[:2]
     if width <= 0 or height <= 0:
         return None
     region_h = max(1, int(height * 0.7))
-    region = image[:region_h]
-    converted = cv2.cvtColor(region, cv2.COLOR_BGR2YCrCb)
-    mask = cv2.inRange(converted, (0, 133, 77), (255, 173, 127))
-    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
-    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel, iterations=2)
-    contours, _hier = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    if not contours:
+    region = array[:region_h]
+    blue = region[:, :, 0]
+    green = region[:, :, 1]
+    red = region[:, :, 2]
+    mask = (
+        (red > 95.0)
+        & (green > 40.0)
+        & (blue > 20.0)
+        & (red > green)
+        & (red > blue)
+        & (np.abs(red - green) > 15.0)
+    )
+    if int(np.count_nonzero(mask)) < 0.01 * region_h * width:
         return None
-    largest = max(contours, key=cv2.contourArea)
-    if cv2.contourArea(largest) < 0.01 * region_h * width:
+    ys, xs = np.nonzero(mask)
+    if xs.size == 0:
         return None
-    moments = cv2.moments(largest)
-    total = float(moments.get("m00", 0.0) or 0.0)
-    if total <= 0:
-        return None
-    cx = float(moments["m10"]) / total / width
-    cy = float(moments["m01"]) / total / height
+    cx = float(xs.mean()) / float(width)
+    cy = float(ys.mean()) / float(height)
     return (
         min(1.0, max(0.0, cx)),
         min(1.0, max(0.0, cy)),
     )
 
 
-def _fallback_scaled_height(source_width: int, source_height: int) -> int:
-    if source_width <= 0 or source_height <= 0:
-        return 180
-    scaled = (
-        float(source_height)
-        * float(FALLBACK_FRAME_WIDTH)
-        / float(source_width)
-    )
-    return max(2, int(round(scaled / 2.0)) * 2)
+def _detect_skin_region(image: Any) -> tuple[float, float] | None:
+    """Largest skin-tone cluster centroid in the upper 70% band.
+
+    YCrCb skin range (Cr 133-173, Cb 77-127); requires the largest
+    blob to cover at least 1% of the searched region.
+    """
+    if image is None:
+        return None
+    if cv2 is None:
+        return _skin_centroid_numpy(image)
+    try:
+        height, width = image.shape[:2]
+    except (AttributeError, TypeError, ValueError):
+        return _skin_centroid_numpy(image)
+    if width <= 0 or height <= 0:
+        return None
+    try:
+        region_h = max(1, int(height * 0.7))
+        region = image[:region_h]
+        converted = cv2.cvtColor(region, cv2.COLOR_BGR2YCrCb)
+        mask = cv2.inRange(converted, (0, 133, 77), (255, 173, 127))
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel, iterations=2)
+        contours, _hier = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        if not contours:
+            return None
+        largest = max(contours, key=cv2.contourArea)
+        if cv2.contourArea(largest) < 0.01 * region_h * width:
+            return None
+        moments = cv2.moments(largest)
+        total = float(moments.get("m00", 0.0) or 0.0)
+        if total <= 0:
+            return None
+        cx = float(moments["m10"]) / total / width
+        cy = float(moments["m01"]) / total / height
+        return (
+            min(1.0, max(0.0, cx)),
+            min(1.0, max(0.0, cy)),
+        )
+    except Exception:  # noqa: BLE001 - pure numpy fallback
+        return _skin_centroid_numpy(image)
 
 
 def _extract_frames_fallback(
@@ -464,18 +562,14 @@ def _extract_frames_fallback(
     expected_frames: int,
     probe: MediaProbe | None = None,
 ) -> list[tuple[int, Any]]:
-    """Extract up to 6 small frames as rawvideo rgb24 in one FFmpeg spawn."""
+    """Extract up to 6 fixed-size PNG frames and decode them with Pillow."""
     frames: list[tuple[int, Any]] = []
     if sample_fps <= 0:
         return frames
     try:
         probed = probe if probe is not None else probe_media(source)
-        source_width = int(probed.width or 0)
-        source_height = int(probed.height or 0)
         media_duration = max(0.0, float(probed.duration_sec or 0.0))
     except (CoreMediaError, OSError, ValueError):
-        source_width = 0
-        source_height = 0
         media_duration = 0.0
     requested_start = max(0.0, float(source_start_sec))
     requested_end = max(requested_start, float(source_end_sec))
@@ -503,7 +597,8 @@ def _extract_frames_fallback(
         with tempfile.TemporaryDirectory(
             prefix="vf_shorts_frames_"
         ) as raw:
-            raw_path = Path(raw) / "frames.rgb"
+            frames_dir = Path(raw)
+            output_pattern = frames_dir / "frame_%03d.png"
             command = [
                 ffmpeg,
                 "-y",
@@ -514,63 +609,36 @@ def _extract_frames_fallback(
                 "-t",
                 f"{duration_sec:.6f}",
                 "-vf",
-                f"fps={fallback_fps:.6f},scale={FALLBACK_FRAME_WIDTH}:-2",
+                (
+                    f"fps={fallback_fps:.6f},"
+                    f"scale={FALLBACK_FRAME_WIDTH}:{FALLBACK_FRAME_HEIGHT}"
+                ),
                 "-an",
-                "-f",
-                "rawvideo",
-                "-pix_fmt",
-                "rgb24",
                 "-frames:v",
                 str(target_frames),
-                str(raw_path),
+                str(output_pattern),
             ]
             run_ffmpeg_safe(
                 command,
                 timeout=600.0,
                 stage="shorts_face_tracker_fallback",
             )
-            if not raw_path.is_file():
-                return frames
-            raw_data = raw_path.read_bytes()
-            if not raw_data:
-                return frames
-            height = _fallback_scaled_height(source_width, source_height)
-            frame_bytes = FALLBACK_FRAME_WIDTH * height * 3
-            if len(raw_data) % frame_bytes != 0:
-                for candidate in range(
-                    max(2, height - 8),
-                    height + 10,
-                    2,
-                ):
-                    candidate_bytes = (
-                        FALLBACK_FRAME_WIDTH * candidate * 3
-                    )
-                    if (
-                        raw_data
-                        and len(raw_data) % candidate_bytes == 0
-                    ):
-                        count = len(raw_data) // candidate_bytes
-                        if 1 <= count <= target_frames:
-                            height = candidate
-                            frame_bytes = candidate_bytes
-                            break
-            available = min(
-                target_frames,
-                len(raw_data) // max(1, frame_bytes),
-            )
-            for index in range(available):
-                chunk = raw_data[
-                    index * frame_bytes : (index + 1) * frame_bytes
-                ]
-                rgb = np.frombuffer(
-                    chunk,
-                    dtype=np.uint8,
-                ).reshape((height, FALLBACK_FRAME_WIDTH, 3))
+            png_files = sorted(frames_dir.glob("frame_*.png"))
+            for index, png_path in enumerate(png_files[:target_frames]):
+                try:
+                    with Image.open(png_path) as image:
+                        rgb = np.asarray(
+                            image.convert("RGB"),
+                            dtype=np.uint8,
+                        )
+                except (OSError, ValueError):
+                    continue
+                if rgb.ndim != 3 or rgb.shape[0] <= 0 or rgb.shape[1] <= 0:
+                    continue
                 frames.append((index, rgb[:, :, ::-1].copy()))
     except (CoreMediaError, OSError, ValueError):
         return frames
     return frames
-
 
 def _capture_fps(
     capture: Any,

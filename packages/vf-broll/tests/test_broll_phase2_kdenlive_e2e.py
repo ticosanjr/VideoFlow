@@ -3526,3 +3526,194 @@ def test_apply_deduplicates_prepared_images_and_qimage_producer(
         and str(prop.text or "").strip()
     }
     assert len(hashes) <= 1
+
+
+def test_forbid_any_source_reuse_rejects_duplicate_video_and_image(
+    tmp_path: Path,
+) -> None:
+    video = _make_video(tmp_path / "reuse_base.mp4", seconds=6.5, color="blue")
+    job_path = _job_fixture(tmp_path, video, duration_sec=6.0)
+    clip = _make_video(tmp_path / "reuse_clip.mp4", seconds=3.0, color="green")
+    image = _make_small_png(tmp_path / "reuse_image.png", (20, 140, 220))
+    with pytest.raises(ValueError, match="broll_duplicate_source_forbidden"):
+        apply_broll_project(
+            output_dir=tmp_path / "reuse_video_out",
+            job_state_path=job_path,
+            placements=[
+                {
+                    "asset_id": "clip_a",
+                    "local_path": str(clip),
+                    "kind": "video",
+                    "start_sec": 0.5,
+                    "end_sec": 1.5,
+                    "source_in_sec": 0.0,
+                },
+                {
+                    "asset_id": "clip_b",
+                    "local_path": str(clip),
+                    "kind": "video",
+                    "start_sec": 3.0,
+                    "end_sec": 4.0,
+                    "source_in_sec": 2.0,
+                },
+            ],
+            forbid_any_source_reuse=True,
+        )
+    with pytest.raises(ValueError, match="broll_duplicate_source_forbidden"):
+        apply_broll_project(
+            output_dir=tmp_path / "reuse_image_out",
+            job_state_path=job_path,
+            placements=[
+                {
+                    "asset_id": "img_a",
+                    "local_path": str(image),
+                    "kind": "image",
+                    "start_sec": 0.5,
+                    "end_sec": 1.5,
+                },
+                {
+                    "asset_id": "img_b",
+                    "local_path": str(image),
+                    "kind": "image",
+                    "start_sec": 3.0,
+                    "end_sec": 4.0,
+                },
+            ],
+            forbid_any_source_reuse=True,
+        )
+
+
+def _mlt_seconds(raw: str) -> float:
+    hours, minutes, seconds = str(raw).split(":")
+    return int(hours) * 3600.0 + int(minutes) * 60.0 + float(seconds)
+
+
+def test_qimage_producer_out_covers_longest_entry(
+    tmp_path: Path,
+) -> None:
+    video = _make_video(tmp_path / "qimage_long_base.mp4", seconds=9.5, color="blue")
+    job_path = _job_fixture(tmp_path, video, duration_sec=9.0)
+    image = _make_small_png(tmp_path / "long_photo.png", (120, 60, 180))
+    result = apply_broll_project(
+        output_dir=tmp_path / "qimage_long_out",
+        job_state_path=job_path,
+        placements=[
+            BrollPlacement(
+                asset_id="img_short",
+                local_path=str(image),
+                kind="image",
+                start_sec=0.5,
+                end_sec=2.0,
+                motion="static",
+                fit_mode="cover",
+            ),
+            BrollPlacement(
+                asset_id="img_long",
+                local_path=str(image),
+                kind="image",
+                start_sec=3.0,
+                end_sec=8.0,
+                motion="static",
+                fit_mode="cover",
+            ),
+        ],
+        allow_duplicates=True,
+    )
+    root = ET.parse(result.kdenlive_path).getroot()
+    producers = {
+        str(element.get("id") or ""): element
+        for element in root
+        if element.tag == "producer"
+        and (
+            element.get("mlt_service") == "qimage"
+            or any(
+                prop.get("name") == "mlt_service" and prop.text == "qimage"
+                for prop in element.findall("property")
+            )
+        )
+    }
+    assert producers
+    entries_by_producer: dict[str, list[float]] = {}
+    for playlist in root.findall("playlist"):
+        for entry in playlist.findall("entry"):
+            producer_id = str(entry.get("producer") or "")
+            if producer_id in producers:
+                entries_by_producer.setdefault(producer_id, []).append(
+                    _mlt_seconds(str(entry.get("out") or "00:00:00.000"))
+                )
+    assert entries_by_producer
+    for producer_id, producer in producers.items():
+        producer_out = _mlt_seconds(str(producer.get("out") or "00:00:00.000"))
+        length_node = next(
+            (
+                prop
+                for prop in producer.findall("property")
+                if prop.get("name") == "length"
+            ),
+            None,
+        )
+        assert length_node is not None
+        length_frames = int(length_node.text or 0)
+        assert length_frames >= 300
+        assert length_frames >= round(producer_out * FPS) + 1
+        producer_entries = entries_by_producer.get(producer_id, [])
+        if producer_entries:
+            assert producer_out >= max(producer_entries) - 1e-6
+
+
+def test_search_broll_batch_dedicated_kind_paginates_for_pool(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import io
+
+    from vf_broll.providers import search_broll_batch
+
+    monkeypatch.setenv("PIXABAY_API_KEY", "test-key")
+    buffer = io.BytesIO()
+    Image.new("RGB", (1280, 720), (30, 150, 80)).save(buffer, format="PNG")
+    image_bytes = buffer.getvalue()
+    seen_pages: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url.startswith("https://pixabay.com/api/"):
+            query = request.url.params.get("q", "")
+            page = request.url.params.get("page", "1")
+            seen_pages.append(page)
+            hits = [
+                {
+                    "id": f"{query}-{page}-{index}",
+                    "tags": f"{query} scene {index}",
+                    "user": "Ada",
+                    "pageURL": f"https://pixabay.test/{query}/{page}/{index}",
+                    "fullHDURL": (
+                        f"https://cdn.test/{page}-{index}-"
+                        f"{abs(hash(query))}.png"
+                    ),
+                    "imageWidth": 1280,
+                    "imageHeight": 720,
+                }
+                for index in range(2)
+            ]
+            return httpx.Response(200, json={"hits": hits})
+        if url.startswith("https://cdn.test/"):
+            return httpx.Response(200, content=image_bytes)
+        return httpx.Response(404)
+
+    results, _warnings = search_broll_batch(
+        [{"query": "office desk", "limit": 8}],
+        tmp_path / "batch_pool_out",
+        media_kind="image",
+        providers=["pixabay"],
+        transport=httpx.MockTransport(handler),
+        use_cache=False,
+        source_mode="online_only",
+    )
+    assert results
+    items = results[0]["items"]
+    assert len(items) == 8
+    assert all(item.kind == "image" for item in items)
+    assert len({item.candidate_id for item in items}) == len(items)
+    assert "1" in seen_pages
+    assert "2" in seen_pages

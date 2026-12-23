@@ -1389,3 +1389,457 @@ def test_audit_kdenlive_xml_detects_qimage_cluster_and_camera_noop(
     assert "camera_fx_noop_filter" not in {
         item["code"] for item in audit_kdenlive_xml(non_identity_path)
     }
+
+
+def _minimal_kdenlive(
+    *,
+    width: int,
+    height: int,
+    maxduration: int,
+    body: str,
+    guides: list[dict[str, object]] | None = None,
+) -> str:
+    guides_json = json.dumps(guides or [], ensure_ascii=False)
+    return f"""<mlt LC_NUMERIC="en_US.UTF-8">
+  <profile frame_rate_num="30" frame_rate_den="1" width="{width}" height="{height}"/>
+  <playlist id="main_bin"/>
+  <playlist id="pl_empty"/>
+  <tractor id="sequence_main">
+    <property name="kdenlive:producer_type">17</property>
+    <property name="kdenlive:maxduration">{maxduration}</property>
+    <property name="kdenlive:sequenceproperties.guides">{guides_json}</property>
+    {body}
+  </tractor>
+</mlt>
+"""
+
+
+def test_audit_kdenlive_xml_new_blocking_and_warning_checks(
+    tmp_path: Path,
+) -> None:
+    from vf_core.results_audit import audit_kdenlive_xml
+
+    bad_orientation = tmp_path / "showcase_out" / "long_16x9.kdenlive"
+    bad_orientation.parent.mkdir(parents=True)
+    bad_orientation.write_text(
+        _minimal_kdenlive(width=1080, height=1920, maxduration=2700, body=""),
+        encoding="utf-8",
+    )
+    orientation_findings = audit_kdenlive_xml(bad_orientation)
+    orientation = [
+        item for item in orientation_findings
+        if item["code"] == "orientation_mismatch"
+    ]
+    assert len(orientation) == 1
+    assert orientation[0]["severity"] == "error"
+    assert orientation_findings["ok"] is False
+
+    bad_safe_area = tmp_path / "video_final.kdenlive"
+    bad_safe_area.write_text(
+        _minimal_kdenlive(
+            width=1920,
+            height=1080,
+            maxduration=2700,
+            body="",
+            guides=[
+                {
+                    "pos": 0,
+                    "comment": "safe_area portrait_9_16 180/480/60/160",
+                    "type": 4,
+                }
+            ],
+        ),
+        encoding="utf-8",
+    )
+    safe_findings = audit_kdenlive_xml(bad_safe_area)
+    assert "orientation_mismatch" in {item["code"] for item in safe_findings}
+
+    good_safe_area = tmp_path / "video_ok.kdenlive"
+    good_safe_area.write_text(
+        _minimal_kdenlive(
+            width=1920,
+            height=1080,
+            maxduration=2700,
+            body="",
+            guides=[
+                {
+                    "pos": 0,
+                    "comment": "safe_area landscape_16_9 54/54/96/96",
+                    "type": 4,
+                }
+            ],
+        ),
+        encoding="utf-8",
+    )
+    assert "orientation_mismatch" not in {
+        item["code"] for item in audit_kdenlive_xml(good_safe_area)
+    }
+
+    exceeds = tmp_path / "qimage_exceeds.kdenlive"
+    exceeds.write_text(
+        """<mlt LC_NUMERIC="en_US.UTF-8">
+  <profile frame_rate_num="30" frame_rate_den="1" width="1920" height="1080"/>
+  <producer id="qimage1" mlt_service="qimage" out="00:00:03.633">
+    <property name="resource">/tmp/photo.png</property>
+    <property name="kdenlive:file_hash">photo-hash</property>
+  </producer>
+  <playlist id="main_bin">
+    <entry producer="qimage1" in="00:00:00.000" out="00:00:05.083"/>
+  </playlist>
+  <tractor id="sequence_main">
+    <property name="kdenlive:producer_type">17</property>
+    <property name="kdenlive:maxduration">180</property>
+  </tractor>
+</mlt>
+""",
+        encoding="utf-8",
+    )
+    exceeds_findings = audit_kdenlive_xml(exceeds)
+    entry_errors = [
+        item for item in exceeds_findings
+        if item["code"] == "entry_exceeds_producer_out"
+    ]
+    assert len(entry_errors) == 1
+    assert entry_errors[0]["severity"] == "error"
+    assert "qimage1" in entry_errors[0]["reference"]
+
+    long_repeat = tmp_path / "long_broll_repeat.kdenlive"
+    long_repeat.write_text(
+        """<mlt LC_NUMERIC="en_US.UTF-8">
+  <profile frame_rate_num="30" frame_rate_den="1" width="1920" height="1080"/>
+  <chain id="chain_broll">
+    <property name="resource">/tmp/assets/broll/clip.mp4</property>
+    <property name="kdenlive:file_hash">broll-same</property>
+  </chain>
+  <playlist id="main_bin">
+    <entry producer="chain_broll" in="00:00:00.000" out="00:00:04.000"/>
+  </playlist>
+  <playlist id="pl_v2">
+    <entry producer="chain_broll" in="00:00:00.000" out="00:00:04.000"/>
+    <entry producer="chain_broll" in="00:00:00.000" out="00:00:04.000"/>
+  </playlist>
+  <tractor id="tractor_v2">
+    <property name="kdenlive:track_name">V2 B-Roll</property>
+    <track producer="pl_v2"/>
+  </tractor>
+  <tractor id="tractor_v1">
+    <property name="kdenlive:track_name">V1 Principal</property>
+  </tractor>
+  <tractor id="sequence_main">
+    <property name="kdenlive:producer_type">17</property>
+    <property name="kdenlive:maxduration">5400</property>
+    <track producer="tractor_v2"/>
+    <track producer="tractor_v1"/>
+  </tractor>
+</mlt>
+""",
+        encoding="utf-8",
+    )
+    repeat_codes = {
+        item["code"] for item in audit_kdenlive_xml(long_repeat)
+    }
+    assert "v2_broll_repeated_resource" in repeat_codes
+
+    short_repeat = tmp_path / "short_split_repeat.kdenlive"
+    short_repeat.write_text(
+        long_repeat.read_text(encoding="utf-8")
+        .replace('width="1920" height="1080"', 'width="1080" height="1920"')
+        .replace(
+            '<property name="kdenlive:maxduration">5400</property>',
+            '<property name="kdenlive:maxduration">270</property>',
+        ),
+        encoding="utf-8",
+    )
+    assert "v2_broll_repeated_resource" not in {
+        item["code"] for item in audit_kdenlive_xml(short_repeat)
+    }
+
+    micro_gap = tmp_path / "camera_micro_gap.kdenlive"
+    micro_gap.write_text(
+        """<mlt LC_NUMERIC="en_US.UTF-8">
+  <profile frame_rate_num="30" frame_rate_den="1" width="1920" height="1080"/>
+  <chain id="chain_v1">
+    <property name="resource">/tmp/source.mp4</property>
+    <property name="kdenlive:file_hash">source-hash</property>
+  </chain>
+  <playlist id="main_bin">
+    <entry producer="chain_v1" in="00:00:00.000" out="00:00:06.000"/>
+  </playlist>
+  <playlist id="pl_v1">
+    <entry producer="chain_v1" in="00:00:00.000" out="00:00:03.000">
+      <filter id="filter1">
+        <property name="mlt_service">qtblend</property>
+        <property name="rect">00:00:00.000=-40 0 2000 1080 1.000000</property>
+      </filter>
+    </entry>
+    <entry producer="chain_v1" in="00:00:03.100" out="00:00:03.500"/>
+    <entry producer="chain_v1" in="00:00:03.600" out="00:00:06.000">
+      <filter id="filter2">
+        <property name="mlt_service">qtblend</property>
+        <property name="rect">00:00:03.600=-40 0 2000 1080 1.000000</property>
+      </filter>
+    </entry>
+  </playlist>
+  <tractor id="tractor_v1">
+    <property name="kdenlive:track_name">V1 Principal</property>
+    <track producer="pl_v1"/>
+  </tractor>
+  <tractor id="sequence_main">
+    <property name="kdenlive:producer_type">17</property>
+    <property name="kdenlive:maxduration">180</property>
+    <track producer="tractor_v1"/>
+  </tractor>
+</mlt>
+""",
+        encoding="utf-8",
+    )
+    gap_findings = audit_kdenlive_xml(micro_gap)
+    micro = [
+        item for item in gap_findings
+        if item["code"] == "camera_fx_micro_gap"
+    ]
+    assert micro
+    assert micro[0]["severity"] == "warn"
+
+    audit_root = tmp_path / "audit_new_checks"
+    audit_root.mkdir()
+    (audit_root / "long_16x9.kdenlive").write_text(
+        bad_orientation.read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    payload = audit_tool.audit_results(audit_root, write_markdown=False)
+    blocking_codes = {item["code"] for item in payload["blocking_errors"]}
+    assert "orientation_mismatch" in blocking_codes
+    assert payload["summary"]["composite_status"] == "FAILED"
+
+    audit_entry_root = tmp_path / "audit_entry_exceeds"
+    audit_entry_root.mkdir()
+    (audit_entry_root / "qimage_exceeds.kdenlive").write_text(
+        exceeds.read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    entry_payload = audit_tool.audit_results(
+        audit_entry_root,
+        write_markdown=False,
+    )
+    assert "entry_exceeds_producer_out" in {
+        item["code"] for item in entry_payload["blocking_errors"]
+    }
+    assert entry_payload["summary"]["composite_status"] == "FAILED"
+
+
+def test_audit_results_edit_plan_uses_real_contract_fields(
+    tmp_path: Path,
+) -> None:
+    target = tmp_path / "planner_contract_out"
+    _write_json(
+        target / "planner" / "populated" / "edit_plan.json",
+        {
+            "schema_version": 1,
+            "recipe_slug": "teste_completo",
+            "aspect_preset": "landscape_16_9",
+            "edited_duration_sec": 60.0,
+            "brolls": [
+                {
+                    "slot_id": "b1",
+                    "start_sec": 5.0,
+                    "end_sec": 10.0,
+                    "source": "vault_id",
+                    "kind": "video",
+                    "vault_asset_id": 10,
+                    "query": "tecnologia",
+                }
+            ],
+            "mographs": [],
+            "camera_fx": [],
+            "captions": {"enabled": True, "mode": "smart"},
+            "music": [],
+            "sfx": [],
+            "shorts": [],
+        },
+    )
+    _write_json(
+        target / "planner" / "empty" / "edit_plan.json",
+        {
+            "schema_version": 1,
+            "recipe_slug": "teste_completo",
+            "aspect_preset": "landscape_16_9",
+            "edited_duration_sec": 60.0,
+            "brolls": [],
+            "mographs": [],
+            "camera_fx": [],
+            "captions": {},
+            "music": [],
+            "sfx": [],
+            "shorts": [],
+            "segments": [],
+            "blocks": [],
+            "actions": [],
+        },
+    )
+    payload = audit_tool.audit_results(target, write_markdown=False)
+    empty_plan = [
+        item
+        for item in payload["problems_and_warnings"]
+        if item.get("code") == "planner_empty_edit_plan"
+    ]
+    assert len(empty_plan) == 1
+    assert "planner/empty/edit_plan.json" in str(
+        empty_plan[0]["reference"]
+    )
+    assert "planner/populated/edit_plan.json" not in json.dumps(
+        empty_plan,
+        ensure_ascii=False,
+    )
+
+def test_audit_results_ignores_discarded_inspected_long_silent_gaps(
+    tmp_path: Path,
+) -> None:
+    target = tmp_path / "long_gaps_out"
+    gap_path = _write_json(
+        target
+        / "vf_cut"
+        / "_dados"
+        / "intermediarios"
+        / "decup_work"
+        / "cut_plan.json",
+        {
+            "verify_passed": True,
+            "long_silent_gaps": [
+                {
+                    "duration_sec": 15.0,
+                    "reason": "discard",
+                    "visual_kind": "active_visual_broll",
+                }
+            ],
+        },
+    )
+    cleared = audit_tool.audit_results(target, write_markdown=False)
+    cleared_codes = {
+        item.get("code")
+        for item in cleared["problems_and_warnings"]
+    }
+    assert "long_silent_gaps_present" not in cleared_codes
+
+    _write_json(
+        gap_path,
+        {
+            "verify_passed": True,
+            "long_silent_gaps": [
+                {
+                    "duration_sec": 15.0,
+                    "reason": "discard",
+                    "visual_kind": "active_visual_broll",
+                },
+                {
+                    "duration_sec": 18.0,
+                    "reason": "keep",
+                    "visual_kind": "unchecked",
+                },
+            ],
+        },
+    )
+    warned = audit_tool.audit_results(target, write_markdown=False)
+    findings = [
+        item
+        for item in warned["problems_and_warnings"]
+        if item.get("code") == "long_silent_gaps_present"
+    ]
+    assert len(findings) == 1
+    serialized = json.dumps(findings, ensure_ascii=False)
+    assert "reason': 'keep'" in serialized
+    assert "active_visual_broll" not in serialized
+
+
+def test_audit_results_dedupes_canonical_short_copies_prefer_deliverable(
+    tmp_path: Path,
+) -> None:
+    target = tmp_path / "short_copies_out"
+    deliverable = _write_bad_long_kdenlive(
+        target / "shorts" / "short_derived_9x16.kdenlive"
+    )
+    nested = _write_bad_long_kdenlive(
+        target
+        / "shorts"
+        / "_projects"
+        / "short_derived_9x16"
+        / "short_derived_9x16.kdenlive"
+    )
+    nested.write_text(
+        nested.read_text(encoding="utf-8") + "\n<!-- nested copy -->\n",
+        encoding="utf-8",
+    )
+    assert deliverable.is_file()
+    payload = audit_tool.audit_results(target, write_markdown=False)
+    scanned = payload["artifacts_scanned"]
+    assert "shorts/short_derived_9x16.kdenlive" in scanned
+    assert (
+        "shorts/_projects/short_derived_9x16/short_derived_9x16.kdenlive"
+        not in scanned
+    )
+    findings = [
+        item
+        for item in payload["problems_and_warnings"]
+        if item.get("code") == "track_name_mismatch"
+        and "short_derived_9x16" in str(item.get("detail"))
+    ]
+    assert findings
+    assert all(
+        "shorts/short_derived_9x16.kdenlive" in str(item.get("detail"))
+        for item in findings
+    )
+    serialized = json.dumps(payload, ensure_ascii=False)
+    assert "shorts/_projects/short_derived_9x16/short_derived_9x16.kdenlive" not in serialized
+
+
+def test_audit_results_preserves_utf8_without_mojibake(
+    tmp_path: Path,
+) -> None:
+    import os
+    import subprocess
+    import sys
+
+    target = tmp_path / "saída_auditoria"
+    _write_json(
+        target / "vf_cut" / "run_summary.json",
+        {"ok": True, "warnings": ["Decodificação — Diretório"]},
+    )
+    (target / "relatorio.md").write_text(
+        "# Inconsistências — Diretório\n",
+        encoding="utf-8",
+    )
+    markdown = target / "RESULTADOS_AUDITORIA.md"
+    payload = audit_tool.audit_results(target, write_markdown=True)
+    assert payload["ok"] is True
+    assert markdown.is_file()
+    markdown_text = markdown.read_text(encoding="utf-8")
+    assert "Diretório auditado" in markdown_text
+    assert "Inconsistências" in markdown_text
+    assert "—" in markdown_text
+    for mojibake in ("├", "ΓÇ", "Ã§", "Ã£"):
+        assert mojibake not in markdown_text
+
+    env = os.environ.copy()
+    env["PYTHONIOENCODING"] = "cp1252"
+    completed = subprocess.run(
+        [
+            sys.executable,
+            str(ROOT / "tools" / "audit_results.py"),
+            str(target),
+            "--format",
+            "both",
+            "--no-write-markdown",
+        ],
+        cwd=str(ROOT),
+        env=env,
+        capture_output=True,
+        check=False,
+        timeout=120,
+    )
+    assert completed.returncode == 0, completed.stderr
+    stdout_text = completed.stdout.decode("utf-8")
+    assert "Diretório auditado" in stdout_text
+    assert "Inconsistências" in stdout_text
+    assert "—" in stdout_text
+    assert "├" not in stdout_text
+    assert "ΓÇ" not in stdout_text

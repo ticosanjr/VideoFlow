@@ -1535,3 +1535,123 @@ def test_multi_track_seam_fades_and_short_pause_breath() -> None:
     )
     continuous_dbs = {float(item["db"]) for item in continuous}  # type: ignore[arg-type]
     assert continuous_dbs == {-28.0}
+
+
+def test_ducking_short_24s_breath_pause_and_continuous_edge() -> None:
+    from vf_core.contracts import AudioEnvelope
+
+    pausy = build_ducking_keyframes(
+        0.0,
+        24.0,
+        [(0.0, 10.0), (10.32, 24.0)],
+        fps_num=30,
+        fps_den=1,
+        base_gain_db=-18.0,
+        duck_gain_db=-28.0,
+        ducking_mode="tight_adaptive",
+    )
+    dbs = [float(item["db"]) for item in pausy]  # type: ignore[arg-type]
+    assert len(pausy) >= 3
+    assert len(set(dbs)) >= 2
+    assert -28.0 in dbs
+    assert any(value > -28.0 for value in dbs)
+
+    bins = [-20.0] * 1000 + [-60.0] * 32 + [-20.0] * 1368
+    envelope = AudioEnvelope(noise_floor_db=-55.0, rms_db_10ms=bins)
+    with_envelope = build_ducking_keyframes(
+        0.0,
+        24.0,
+        [(0.0, 24.0)],
+        fps_num=30,
+        fps_den=1,
+        base_gain_db=-18.0,
+        duck_gain_db=-28.0,
+        ducking_mode="tight_adaptive",
+        audio_envelope=envelope,
+    )
+    envelope_dbs = {
+        float(item["db"]) for item in with_envelope  # type: ignore[arg-type]
+    }
+    assert len(with_envelope) >= 3
+    assert -28.0 in envelope_dbs
+    assert any(value > -28.0 for value in envelope_dbs)
+
+    continuous_bins = [-20.0] * 2400
+    continuous_envelope = AudioEnvelope(
+        noise_floor_db=-55.0,
+        rms_db_10ms=continuous_bins,
+    )
+    continuous = build_ducking_keyframes(
+        0.0,
+        24.0,
+        [(0.0, 24.0)],
+        fps_num=30,
+        fps_den=1,
+        base_gain_db=-18.0,
+        duck_gain_db=-28.0,
+        ducking_mode="tight_adaptive",
+        audio_envelope=continuous_envelope,
+    )
+    assert {float(item["db"]) for item in continuous} == {-28.0}  # type: ignore[arg-type]
+
+
+def test_suggest_audio_cues_covers_all_visual_entries_without_large_gaps() -> None:
+    transcript = _transcript(
+        [_sentence(0, 0.0, 4.0, "abertura do video completa")],
+        duration=180.0,
+    )
+    broll = StageManifest(
+        stage="broll",
+        base_video="/tmp/x.mp4",
+        assets=[
+            AssetEntry(
+                asset_id=f"b{index}",
+                stage="broll",
+                kind="video",
+                path=f"/tmp/b{index}.mp4",
+                start_sec=start,
+                end_sec=start + 4.0,
+                duration_sec=4.0,
+                z_hint=10,
+                approved=True,
+            )
+            for index, start in enumerate((10.0, 50.0))
+        ],
+        created_at_utc="2026-01-01T00:00:00Z",
+    )
+    motion = StageManifest(
+        stage="motion",
+        base_video="/tmp/x.mp4",
+        assets=[
+            AssetEntry(
+                asset_id=f"m{index}",
+                stage="motion",
+                kind="video",
+                path=f"/tmp/m{index}.webm",
+                start_sec=start,
+                end_sec=start + 4.0,
+                duration_sec=4.0,
+                z_hint=20,
+                approved=True,
+                meta={"template": "kpi_counter"},
+            )
+            for index, start in enumerate((90.0, 130.0))
+        ],
+        created_at_utc="2026-01-01T00:00:00Z",
+    )
+    cues = suggest_audio_cues(
+        transcript,
+        broll_manifest=broll,
+        motion_manifest=motion,
+        max_sfx=12,
+        min_sfx_gap_sec=6.0,
+    )
+    sfx = sorted(
+        (cue for cue in cues if cue.kind == "sfx"),
+        key=lambda cue: cue.start_sec,
+    )
+    starts = [cue.start_sec for cue in sfx]
+    assert {10.0, 50.0, 90.0, 130.0} <= set(starts)
+    for previous, following in zip(starts, starts[1:], strict=False):
+        assert following - previous >= 4.0 - 1e-6
+        assert following - previous <= 35.0 + 1e-6

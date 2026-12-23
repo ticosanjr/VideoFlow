@@ -499,6 +499,88 @@ def suggest_audio_cues(
             )
         accepted.append(chosen)
 
+    min_visual_gap = max(float(min_sfx_gap_sec), 4.0)
+    visual_entry_anchors = [
+        anchor
+        for anchor in valid_anchors
+        if str(anchor[3])
+        in {
+            "broll_transition",
+            "motion_kpi",
+            "motion_graphic",
+            "motion_perspective",
+        }
+    ]
+    if has_visual_events and visual_entry_anchors:
+        for anchor in sorted(
+            visual_entry_anchors,
+            key=lambda item: (float(item[0]), str(item[3])),
+        ):
+            if len(accepted) >= effective_max_sfx:
+                break
+            anchor_start = float(anchor[0])
+            if any(
+                abs(anchor_start - float(item[0])) < min_visual_gap - 1e-9
+                for item in accepted
+            ):
+                continue
+            accepted.append(anchor)
+    if has_visual_events and len(visual_entry_anchors) >= 3:
+        max_visual_gap = 35.0
+        while len(accepted) < effective_max_sfx:
+            starts = sorted(float(item[0]) for item in accepted)
+            gaps: list[tuple[float, float]] = []
+            cursor = 0.0
+            for moment in starts:
+                if moment - cursor > max_visual_gap + 1e-9:
+                    gaps.append((cursor, moment))
+                cursor = max(cursor, moment)
+            if duration - cursor > max_visual_gap + 1e-9:
+                gaps.append((cursor, duration))
+            if not gaps:
+                break
+            gap_start, gap_end = max(
+                gaps,
+                key=lambda item: (item[1] - item[0], -item[0]),
+            )
+            if gap_start <= 1e-9:
+                candidate = min(
+                    max_visual_gap,
+                    gap_end - min_visual_gap,
+                )
+                candidate = max(0.5, candidate)
+            elif gap_end >= duration - 1e-9:
+                candidate = min(
+                    gap_start + max_visual_gap,
+                    duration - 0.5,
+                )
+            else:
+                candidate = min(
+                    gap_start + max_visual_gap,
+                    gap_end - min_visual_gap,
+                )
+            if (
+                candidate <= gap_start + min_visual_gap - 1e-9
+                or candidate >= duration - 1e-9
+            ):
+                break
+            if any(
+                abs(candidate - float(item[0])) < min_visual_gap - 1e-9
+                for item in accepted
+            ):
+                break
+            accepted.append(
+                (
+                    round(candidate, 3),
+                    1.0,
+                    fallback_categories[
+                        len(accepted) % len(fallback_categories)
+                    ],
+                    "visual_gap_fill",
+                    ["visual_gap"],
+                )
+            )
+
     sfx_cues = [
         AudioCueSuggestion(
             start_sec=start,

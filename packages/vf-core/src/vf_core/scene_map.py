@@ -44,6 +44,7 @@ class SceneMap(BaseModel):
     source_video: str = ""
     segments: list[SceneSegment] = Field(default_factory=list)
     dominant_speaker_x: float | None = Field(default=None, ge=0.0, le=1.0)
+    dominant_speaker_y: float | None = Field(default=None, ge=0.0, le=1.0)
     screen_recording_ratio: float = Field(default=0.0, ge=0.0, le=1.0)
 
 
@@ -102,31 +103,38 @@ def _weighted_median(values: list[tuple[float, float]]) -> float | None:
 
 def _scene_summary(
     segments: list[SceneSegment],
-) -> tuple[float | None, float]:
+) -> tuple[float | None, float | None, float]:
     durations = [
         max(0.0, float(segment.end_sec) - float(segment.start_sec))
         for segment in segments
     ]
     total_duration = sum(durations)
     if total_duration <= 0:
-        return None, 0.0
+        return None, None, 0.0
     screen_duration = sum(
         duration
         for segment, duration in zip(segments, durations, strict=True)
         if segment.is_screen_recording
     )
     ratio = min(1.0, max(0.0, screen_duration / total_duration))
-    speaker_samples = [
-        (float(segment.cx), duration)
-        for segment, duration in zip(segments, durations, strict=True)
-        if segment.has_face
-        and not segment.is_screen_recording
-        and duration > 0
-    ]
-    dominant = _weighted_median(speaker_samples)
-    if dominant is not None:
-        dominant = round(min(1.0, max(0.0, float(dominant))), 6)
-    return dominant, round(float(ratio), 6)
+    speaker_samples_x: list[tuple[float, float]] = []
+    speaker_samples_y: list[tuple[float, float]] = []
+    for segment, duration in zip(segments, durations, strict=True):
+        if (
+            not segment.has_face
+            or segment.is_screen_recording
+            or duration <= 0
+        ):
+            continue
+        speaker_samples_x.append((float(segment.cx), duration))
+        speaker_samples_y.append((float(segment.cy), duration))
+    dominant_x = _weighted_median(speaker_samples_x)
+    dominant_y = _weighted_median(speaker_samples_y)
+    if dominant_x is not None:
+        dominant_x = round(min(1.0, max(0.0, float(dominant_x))), 6)
+    if dominant_y is not None:
+        dominant_y = round(min(1.0, max(0.0, float(dominant_y))), 6)
+    return dominant_x, dominant_y, round(float(ratio), 6)
 
 
 def _classify_segment(
@@ -432,11 +440,16 @@ def build_scene_map(
                 )
     finally:
         capture.release()
-    dominant_speaker_x, screen_recording_ratio = _scene_summary(segments)
+    (
+        dominant_speaker_x,
+        dominant_speaker_y,
+        screen_recording_ratio,
+    ) = _scene_summary(segments)
     scene_map = SceneMap(
         source_video=str(base_timeline.source_video),
         segments=segments,
         dominant_speaker_x=dominant_speaker_x,
+        dominant_speaker_y=dominant_speaker_y,
         screen_recording_ratio=screen_recording_ratio,
     )
     write_json_atomic(Path(output_path), scene_map)

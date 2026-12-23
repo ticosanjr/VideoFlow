@@ -46,7 +46,12 @@ from .ducking import analyze_sfx_envelope
 from .models import AudioCandidate, AudioKind, AudioProvider
 
 USER_AGENT = "VFStudio/2.0 (https://github.com/ticosanjr/vf-studio; contact@bernardes.ai) httpx"
-HTTP_TIMEOUT_SEC = 20.0
+HTTP_TIMEOUT_SEC = 10.0
+HTTP_CONNECT_TIMEOUT_SEC = 5.0
+_KEYLESS_PROVIDERS = frozenset({"openverse", "wikimedia", "archive"})
+_KEYLESS_CIRCUIT_COOLDOWN_SEC = 60.0
+_KEYLESS_CIRCUIT_LOCK = threading.Lock()
+_KEYLESS_CIRCUIT_OPEN_UNTIL: dict[tuple[str, object], float] = {}
 MAX_SFX_DURATION_SEC = 45.0
 SFX_MAX_SOURCE_DURATION_SEC = 3.5
 SFX_TRIM_FALLBACK_MAX_SEC = 12.0
@@ -285,6 +290,17 @@ def _online_candidate(
     )
 
 
+def _http_timeout(value: float | None = None) -> httpx.Timeout:
+    capped = HTTP_TIMEOUT_SEC if value is None else min(
+        HTTP_TIMEOUT_SEC,
+        max(0.1, float(value)),
+    )
+    return httpx.Timeout(
+        capped,
+        connect=min(HTTP_CONNECT_TIMEOUT_SEC, capped),
+    )
+
+
 def _build_client(
     transport: httpx.BaseTransport | None = None,
 ) -> httpx.Client:
@@ -293,10 +309,73 @@ def _build_client(
             "User-Agent": USER_AGENT,
             "Api-User-Agent": USER_AGENT,
         },
-        timeout=HTTP_TIMEOUT_SEC,
+        timeout=_http_timeout(),
         follow_redirects=True,
         transport=transport,
     )
+
+
+def _keyless_circuit_key(
+    provider: str,
+    client: httpx.Client | None,
+) -> tuple[str, object]:
+    transport = getattr(client, "_transport", None) if client is not None else None
+    handler = getattr(transport, "handler", None)
+    if handler is not None:
+        try:
+            hash(handler)
+        except TypeError:
+            handler = id(handler)
+        return provider, handler
+    return provider, None
+
+
+def _keyless_circuit_open(
+    provider: str,
+    client: httpx.Client | None,
+) -> bool:
+    if provider not in _KEYLESS_PROVIDERS:
+        return False
+    key = _keyless_circuit_key(provider, client)
+    now = time.monotonic()
+    with _KEYLESS_CIRCUIT_LOCK:
+        until = _KEYLESS_CIRCUIT_OPEN_UNTIL.get(key)
+        if until is None:
+            return False
+        if until <= now:
+            _KEYLESS_CIRCUIT_OPEN_UNTIL.pop(key, None)
+            return False
+        return True
+
+
+def _mark_keyless_circuit_open(
+    provider: str,
+    client: httpx.Client | None,
+) -> None:
+    if provider not in _KEYLESS_PROVIDERS:
+        return
+    key = _keyless_circuit_key(provider, client)
+    with _KEYLESS_CIRCUIT_LOCK:
+        _KEYLESS_CIRCUIT_OPEN_UNTIL[key] = (
+            time.monotonic() + _KEYLESS_CIRCUIT_COOLDOWN_SEC
+        )
+
+
+def _clear_keyless_circuit(
+    provider: str,
+    client: httpx.Client | None,
+) -> None:
+    if provider not in _KEYLESS_PROVIDERS:
+        return
+    key = _keyless_circuit_key(provider, client)
+    with _KEYLESS_CIRCUIT_LOCK:
+        _KEYLESS_CIRCUIT_OPEN_UNTIL.pop(key, None)
+
+
+def _clear_keyless_circuits() -> None:
+    """Reset keyless provider circuit breakers (tests/diagnostics)."""
+    with _KEYLESS_CIRCUIT_LOCK:
+        _KEYLESS_CIRCUIT_OPEN_UNTIL.clear()
 
 
 def _request_with_retry(
@@ -307,6 +386,7 @@ def _request_with_retry(
     headers: dict[str, str] | None = None,
     retry_delays: Sequence[float] | None = None,
     timeout: float | None = None,
+    fail_fast_429_timeout: bool = False,
 ) -> httpx.Response:
     delays = list(RETRY_DELAYS if retry_delays is None else retry_delays)
     while True:
@@ -314,15 +394,16 @@ def _request_with_retry(
             request_kwargs: dict[str, Any] = {
                 "params": params,
                 "headers": headers,
+                "timeout": _http_timeout(timeout),
             }
-            if timeout is not None:
-                request_kwargs["timeout"] = timeout
             response = client.get(url, **request_kwargs)
         except httpx.TimeoutException:
-            if not delays:
+            if fail_fast_429_timeout or not delays:
                 raise
             time.sleep(delays.pop(0))
             continue
+        if response.status_code == 429 and fail_fast_429_timeout:
+            return response
         if response.status_code in RETRY_STATUS_CODES and delays:
             time.sleep(delays.pop(0))
             continue
@@ -336,17 +417,29 @@ def _get_json(
     params: dict[str, Any] | None = None,
     headers: dict[str, str] | None = None,
     retry_delays: Sequence[float] | None = None,
+    keyless_provider: str = "",
 ) -> Any:
-    response = _request_with_retry(
-        client,
-        url,
-        params=params,
-        headers=headers,
-        retry_delays=retry_delays,
-    )
+    fail_fast = keyless_provider in _KEYLESS_PROVIDERS
+    try:
+        response = _request_with_retry(
+            client,
+            url,
+            params=params,
+            headers=headers,
+            retry_delays=retry_delays,
+            fail_fast_429_timeout=fail_fast,
+        )
+    except httpx.TimeoutException:
+        if fail_fast:
+            _mark_keyless_circuit_open(keyless_provider, client)
+        raise
+    if fail_fast and response.status_code == 429:
+        _mark_keyless_circuit_open(keyless_provider, client)
+        response.raise_for_status()
     response.raise_for_status()
+    if fail_fast:
+        _clear_keyless_circuit(keyless_provider, client)
     return response.json()
-
 
 def _clean_source_url(value: object) -> str:
     text = str(value or "").strip()
@@ -501,6 +594,7 @@ def _openverse_candidates(
         client,
         OPENVERSE_AUDIO_API,
         params={"q": query, "page_size": max(1, limit)},
+        keyless_provider="openverse",
     )
     candidates: list[AudioCandidate] = []
     for item in (payload.get("results") or [])[:limit]:
@@ -552,6 +646,7 @@ def _wikimedia_candidates(
             "iiprop": "url|size|mime|extmetadata",
             "iilimit": 1,
         },
+        keyless_provider="wikimedia",
     )
     pages = (payload.get("query") or {}).get("pages") or {}
     candidates: list[AudioCandidate] = []
@@ -630,6 +725,7 @@ def _archive_candidates(
             "page": "1",
             "output": "json",
         },
+        keyless_provider="archive",
     )
     docs = ((payload.get("response") or {}).get("docs") or [])[:limit]
     candidates: list[AudioCandidate] = []
@@ -640,6 +736,7 @@ def _archive_candidates(
         metadata_payload = _get_json(
             client,
             f"https://archive.org/metadata/{quote(identifier, safe='')}",
+            keyless_provider="archive",
         )
         metadata = metadata_payload.get("metadata") or {}
         files = metadata_payload.get("files") or []
@@ -1229,17 +1326,23 @@ def _download_prepared(
                     }
                 )
     raw_temp = pool_dir / (f".{stem}.tmp.{uuid4().hex}{_audio_suffix(candidate.download_url)}")
-    download_timeout = compute_task_timeout(
-        1,
-        base_sec=30.0,
-        per_unit_sec=30.0,
-        max_sec=120.0,
+    download_timeout = min(
+        HTTP_TIMEOUT_SEC,
+        compute_task_timeout(
+            1,
+            base_sec=30.0,
+            per_unit_sec=30.0,
+            max_sec=120.0,
+        ),
     )
     try:
         response = _request_with_retry(
             client,
             candidate.download_url,
             timeout=download_timeout,
+            fail_fast_429_timeout=(
+                candidate.provider in _KEYLESS_PROVIDERS
+            ),
         )
         response.raise_for_status()
         raw_temp.write_bytes(response.content)
@@ -2313,6 +2416,9 @@ def search_audio(
         for provider in order:
             if len(results) >= limit:
                 break
+            if _keyless_circuit_open(provider, client):
+                warnings.append(f"{provider}: circuit_open")
+                continue
             remaining = limit - len(results)
             try:
                 if provider == "local":
@@ -2447,6 +2553,17 @@ def search_audio(
                     ValueError,
                 ) as exc:
                     warnings.append(f"{provider}: {type(exc).__name__}: {exc}")
+                    if provider in _KEYLESS_PROVIDERS and (
+                        isinstance(exc, httpx.TimeoutException)
+                        or (
+                            isinstance(exc, httpx.HTTPStatusError)
+                            and exc.response is not None
+                            and exc.response.status_code == 429
+                        )
+                    ):
+                        _mark_keyless_circuit_open(provider, client)
+                    if _keyless_circuit_open(provider, client):
+                        break
                     continue
                 if (
                     kind == "sfx"

@@ -598,12 +598,18 @@ def _pexels_candidates(
     kind: Literal["video", "image"],
     orientation: Orientation,
     limit: int,
+    *,
+    page: int = 1,
 ) -> list[BrollCandidate]:
     key = os.environ.get("PEXELS_API_KEY", "")
     if not key:
         return []
     headers = {"Authorization": key}
-    params: dict[str, Any] = {"query": query, "per_page": max(1, limit)}
+    params: dict[str, Any] = {
+        "query": query,
+        "per_page": max(1, limit),
+        "page": max(1, int(page)),
+    }
     if orientation != "any":
         params["orientation"] = orientation
     if kind == "video":
@@ -736,6 +742,7 @@ def _pixabay_candidates(
     limit: int,
     *,
     allow_ai_generated: bool = False,
+    page: int = 1,
 ) -> list[BrollCandidate]:
     key = os.environ.get("PIXABAY_API_KEY", "")
     if not key:
@@ -749,6 +756,7 @@ def _pixabay_candidates(
                 "key": key,
                 "q": query,
                 "per_page": per_page,
+                "page": max(1, int(page)),
                 "safesearch": "true",
             },
         )
@@ -785,6 +793,7 @@ def _pixabay_candidates(
         "q": query,
         "image_type": "photo",
         "per_page": per_page,
+        "page": max(1, int(page)),
         "safesearch": "true",
     }
     if orientation == "landscape":
@@ -829,6 +838,8 @@ def _openverse_candidates(
     client: httpx.Client,
     query: str,
     limit: int,
+    *,
+    page: int = 1,
 ) -> list[BrollCandidate]:
     payload = _get_json(
         client,
@@ -837,6 +848,7 @@ def _openverse_candidates(
             "q": query,
             "license": ",".join(_OPENVERSE_LICENSES),
             "page_size": max(1, limit),
+            "page": max(1, int(page)),
         },
         retry_rate_limit=False,
     )
@@ -975,6 +987,8 @@ def _archive_video_candidates(
     client: httpx.Client,
     query: str,
     limit: int,
+    *,
+    page: int = 1,
 ) -> list[BrollCandidate]:
     payload = _get_json(
         client,
@@ -983,7 +997,7 @@ def _archive_video_candidates(
             "q": f"{query} AND mediatype:video",
             "fl[]": ["identifier", "title", "license", "duration"],
             "rows": max(1, limit),
-            "page": "1",
+            "page": str(max(1, int(page))),
             "output": "json",
         },
     )
@@ -1048,6 +1062,8 @@ def _nasa_video_candidates(
     client: httpx.Client,
     query: str,
     limit: int,
+    *,
+    page: int = 1,
 ) -> list[BrollCandidate]:
     payload = _get_json(
         client,
@@ -1056,6 +1072,7 @@ def _nasa_video_candidates(
             "q": query,
             "media_type": "video",
             "page_size": max(1, limit),
+            "page": max(1, int(page)),
         },
     )
     items = ((payload.get("collection") or {}).get("items") or [])[:limit]
@@ -1489,6 +1506,8 @@ def _unsplash_candidates(
     query: str,
     limit: int,
     orientation: Orientation = "any",
+    *,
+    page: int = 1,
 ) -> list[BrollCandidate]:
     key = os.environ.get("UNSPLASH_ACCESS_KEY", "")
     if not key:
@@ -1496,6 +1515,7 @@ def _unsplash_candidates(
     params: dict[str, Any] = {
         "query": query,
         "per_page": max(1, limit),
+        "page": max(1, int(page)),
     }
     if orientation in {"landscape", "portrait"}:
         params["orientation"] = orientation
@@ -1552,6 +1572,7 @@ def _coverr_candidates(
     limit: int,
     *,
     allow_ai_generated: bool = False,
+    page: int = 1,
 ) -> tuple[list[BrollCandidate], int]:
     key = os.environ.get("COVERR_API_KEY", "")
     if not key:
@@ -1559,7 +1580,11 @@ def _coverr_candidates(
     payload = _get_json(
         client,
         "https://coverr.co/api/videos",
-        params={"query": query, "page_size": max(1, limit)},
+        params={
+            "query": query,
+            "page_size": max(1, limit),
+            "page": max(1, int(page)),
+        },
         headers={"Authorization": f"Bearer {key}"},
     )
     if isinstance(payload, list):
@@ -1618,6 +1643,96 @@ def _coverr_candidates(
         if len(candidates) >= limit:
             break
     return candidates, filtered_ai
+
+
+def _fetch_provider_page(
+    client: httpx.Client,
+    provider: str,
+    query: str,
+    kind: Literal["video", "image"],
+    orientation: Orientation,
+    limit: int,
+    *,
+    page: int = 1,
+    allow_ai_generated: bool = False,
+    local_media_dir: Path | str | None = None,
+    warnings_out: list[str] | None = None,
+) -> tuple[list[BrollCandidate], int]:
+    if provider == "local":
+        return (
+            _local_candidates(
+                query,
+                kind,
+                orientation,
+                limit,
+                local_media_dir,
+                warnings_out=warnings_out,
+            ),
+            0,
+        )
+    if provider == "pexels":
+        return (
+            _pexels_candidates(
+                client,
+                query,
+                kind,
+                orientation,
+                limit,
+                page=page,
+            ),
+            0,
+        )
+    if provider == "pixabay":
+        return (
+            _pixabay_candidates(
+                client,
+                query,
+                kind,
+                orientation,
+                limit,
+                allow_ai_generated=allow_ai_generated,
+                page=page,
+            ),
+            0,
+        )
+    if provider == "openverse":
+        return (
+            _openverse_candidates(client, query, limit, page=page),
+            0,
+        )
+    if provider == "archive":
+        return (
+            _archive_video_candidates(client, query, limit, page=page),
+            0,
+        )
+    if provider == "unsplash":
+        return (
+            _unsplash_candidates(
+                client,
+                query,
+                limit,
+                orientation=orientation,
+                page=page,
+            ),
+            0,
+        )
+    if provider == "coverr":
+        return _coverr_candidates(
+            client,
+            query,
+            limit,
+            allow_ai_generated=allow_ai_generated,
+            page=page,
+        )
+    if provider == "nasa":
+        return (
+            _nasa_video_candidates(client, query, limit, page=page),
+            0,
+        )
+    return (
+        _wikimedia_candidates(client, query, kind, limit),
+        0,
+    )
 
 
 def _provider_order(
@@ -2814,76 +2929,47 @@ def search_broll(
                 effective_query if provider == "local" else provider_query
             )
             try:
-                if provider == "local":
-                    candidates = _local_candidates(
+                page_limit = (
+                    fetch_limit
+                    if provider == "local"
+                    else fetch_limit
+                )
+                candidates, filtered_ai = _fetch_provider_page(
+                    client,
+                    provider,
+                    query_for_provider,
+                    current_kind,
+                    orientation,
+                    page_limit,
+                    page=1,
+                    allow_ai_generated=allow_ai_generated,
+                    local_media_dir=local_media_dir,
+                    warnings_out=warnings,
+                )
+                if limit >= 8 and len(candidates) < min(fetch_limit, limit):
+                    second_page, filtered_ai_second = _fetch_provider_page(
+                        client,
+                        provider,
                         query_for_provider,
                         current_kind,
                         orientation,
-                        remaining,
-                        local_media_dir,
+                        page_limit,
+                        page=2,
+                        allow_ai_generated=allow_ai_generated,
+                        local_media_dir=local_media_dir,
                         warnings_out=warnings,
                     )
-                elif provider == "pexels":
-                    candidates = _pexels_candidates(
-                        client,
-                        query_for_provider,
-                        current_kind,
-                        orientation,
-                        fetch_limit,
+                    filtered_ai += filtered_ai_second
+                    seen_page_ids = {
+                        candidate.candidate_id for candidate in candidates
+                    }
+                    candidates.extend(
+                        candidate
+                        for candidate in second_page
+                        if candidate.candidate_id not in seen_page_ids
                     )
-                elif provider == "pixabay":
-                    candidates = _pixabay_candidates(
-                        client,
-                        query_for_provider,
-                        current_kind,
-                        orientation,
-                        fetch_limit,
-                        allow_ai_generated=allow_ai_generated,
-                    )
-                elif provider == "openverse":
-                    candidates = _openverse_candidates(
-                        client,
-                        query_for_provider,
-                        fetch_limit,
-                    )
-                elif provider == "archive":
-                    candidates = _archive_video_candidates(
-                        client,
-                        query_for_provider,
-                        fetch_limit,
-                    )
-                elif provider == "unsplash":
-                    candidates = _unsplash_candidates(
-                        client,
-                        query_for_provider,
-                        fetch_limit,
-                        orientation=orientation,
-                    )
-                elif provider == "coverr":
-                    (
-                        candidates,
-                        filtered_ai,
-                    ) = _coverr_candidates(
-                        client,
-                        query_for_provider,
-                        fetch_limit,
-                        allow_ai_generated=allow_ai_generated,
-                    )
-                    if filtered_ai:
-                        warnings.append("coverr_filtered_ai_videos")
-                elif provider == "nasa":
-                    candidates = _nasa_video_candidates(
-                        client,
-                        query_for_provider,
-                        fetch_limit,
-                    )
-                else:
-                    candidates = _wikimedia_candidates(
-                        client,
-                        query_for_provider,
-                        current_kind,
-                        fetch_limit,
-                    )
+                if filtered_ai:
+                    warnings.append("coverr_filtered_ai_videos")
             except (
                 httpx.HTTPError,
                 AttributeError,
@@ -3311,6 +3397,8 @@ def search_broll_batch(
     context_text: str = "",
     min_relevance_score: float = 0.18,
     exclude_candidate_ids: Sequence[str] | None = None,
+    media_kind: SearchKind | None = None,
+    min_pool: int = 0,
 ) -> tuple[list[dict[str, Any]], list[str]]:
     """Run N searches sharing one HTTP client and one catalog write.
 
@@ -3325,13 +3413,21 @@ def search_broll_batch(
 
     output = Path(output_dir)
     parsed: list[dict[str, Any]] = []
+    default_kind = media_kind or kind
     for entry in queries:
         if isinstance(entry, dict):
+            requested_limit = int(entry.get("limit") or limit)
+            if int(min_pool or 0) > requested_limit:
+                requested_limit = int(min_pool)
             parsed.append(
                 {
                     "query": str(entry.get("query") or ""),
-                    "kind": entry.get("kind") or kind,
-                    "limit": int(entry.get("limit") or limit),
+                    "kind": (
+                        entry.get("media_kind")
+                        or entry.get("kind")
+                        or default_kind
+                    ),
+                    "limit": requested_limit,
                     "orientation": entry.get("orientation") or orientation,
                     "context_text": str(entry.get("context_text") or context_text),
                 }
@@ -3340,8 +3436,8 @@ def search_broll_batch(
             parsed.append(
                 {
                     "query": str(entry),
-                    "kind": kind,
-                    "limit": limit,
+                    "kind": default_kind,
+                    "limit": max(limit, int(min_pool or 0)),
                     "orientation": orientation,
                     "context_text": context_text,
                 }
@@ -3438,6 +3534,47 @@ def search_broll_batch(
                 futures = {executor.submit(run_one, item): key for key, item in unique.items()}
                 for fut in as_completed(futures):
                     results_by_key[futures[fut]] = fut.result()
+        for key, item in unique.items():
+            requested_limit = int(item["limit"])
+            if requested_limit < 8:
+                continue
+            items, item_warnings = results_by_key[key]
+            if len(items) >= requested_limit:
+                continue
+            expanded_items = list(items)
+            expanded_warnings = list(item_warnings)
+            seen_ids = {candidate.candidate_id for candidate in expanded_items}
+            base_query = sanitize_search_query_en(
+                str(item["query"]),
+                fallback_index=len(expanded_items),
+            )
+            variants = [
+                f"{base_query} {suffix}".strip()
+                for suffix in (
+                    "closeup view",
+                    "aerial view",
+                    "closeup scene",
+                )
+            ]
+            for variant in variants:
+                if len(expanded_items) >= requested_limit:
+                    break
+                variant_items, variant_warnings = run_one(
+                    {
+                        **item,
+                        "query": variant,
+                        "limit": requested_limit - len(expanded_items),
+                    }
+                )
+                expanded_warnings.extend(variant_warnings)
+                for candidate in variant_items:
+                    if candidate.candidate_id in seen_ids:
+                        continue
+                    seen_ids.add(candidate.candidate_id)
+                    expanded_items.append(candidate)
+                    if len(expanded_items) >= requested_limit:
+                        break
+            results_by_key[key] = (expanded_items, expanded_warnings)
     all_candidates = [
         candidate for item in unique.values() for candidate in results_by_key[dedup_key(item)][0]
     ]

@@ -3399,3 +3399,144 @@ def test_pip_fades_and_crop_follow_scene_dominant_speaker_x(
         ]
         assert len(crop_filters) == 1
         assert int(crop_filters[0].get("av.x") or 0) == expected_x
+
+
+def test_apply_v1_camera_fx_rejects_windows_with_gap_below_2s() -> None:
+    from vf_core.envelope import _apply_v1_camera_fx
+    from vf_core.kdenlive import KdenliveClipItem, KdenliveTrackSpec
+
+    profile = _profile()
+    track = KdenliveTrackSpec(
+        name="V1",
+        kind="video",
+        clips=[
+            KdenliveClipItem(
+                asset_id="source",
+                timeline_in_frame=0,
+                source_in_frame=0,
+                duration_frames=120,
+            )
+        ],
+    )
+    keyframes = [
+        {
+            "frame_offset": 0,
+            "x": 0,
+            "y": 0,
+            "width": 1280,
+            "height": 720,
+            "opacity": 1.0,
+            "rotation": 0.0,
+        },
+        {
+            "frame_offset": 24,
+            "x": -40,
+            "y": 0,
+            "width": 1360,
+            "height": 720,
+            "opacity": 1.0,
+            "rotation": 0.0,
+        },
+    ]
+    result = _apply_v1_camera_fx(
+        track,
+        [
+            {
+                "start_sec": 0.0,
+                "end_sec": 1.0,
+                "effect": "zoom_in",
+                "keyframes": keyframes,
+            },
+            {
+                "start_sec": 1.0 + 1.0 / 30.0,
+                "end_sec": 2.0,
+                "effect": "pan_left",
+                "keyframes": keyframes,
+            },
+        ],
+        profile,
+    )
+    assert result.clips[0].transform_keyframes
+    assert all(
+        not clip.transform_keyframes
+        for clip in result.clips
+        if clip.timeline_in_frame >= 30
+    )
+    assert sum(clip.duration_frames for clip in result.clips) == 120
+
+
+def test_envelope_safe_area_guide_follows_profile_orientation(
+    tmp_path: Path,
+) -> None:
+    from vf_core.contracts import safe_area_for
+
+    profile = KdenliveProfile(
+        width=1080,
+        height=1920,
+        fps_num=30,
+        fps_den=1,
+    )
+    source = tmp_path / "portrait_source.mp4"
+    source.write_bytes(b"portrait source")
+    asset = KdenliveAsset(
+        asset_id="source",
+        path=str(source),
+        kind="video",
+        duration_frames=30,
+        width=1080,
+        height=1920,
+        fps_num=30,
+        fps_den=1,
+    )
+    clips = [
+        KdenliveClipItem(
+            asset_id="source",
+            timeline_in_frame=0,
+            source_in_frame=0,
+            duration_frames=30,
+        )
+    ]
+    timeline = BaseTimeline(
+        source_video=str(source),
+        edited_duration_sec=1.0,
+        profile=profile,
+        assets=[asset],
+        tracks=[
+            KdenliveTrackSpec(name="A1", kind="audio", clips=clips),
+            KdenliveTrackSpec(name="V1", kind="video", clips=clips),
+        ],
+    )
+    base_path = tmp_path / "portrait_base.json"
+    write_json_atomic(base_path, timeline)
+    job = JobState(
+        job_id="portrait-guide",
+        project_dir=str(tmp_path),
+        source_video=str(source),
+        base_timeline_path=str(base_path),
+        aspect_preset="landscape_16_9",
+        safe_area=safe_area_for("landscape_16_9"),
+        completed_stages=["cut"],
+    )
+    job_path = tmp_path / "portrait_job.json"
+    write_json_atomic(job_path, job)
+    output = tmp_path / "portrait_guide.kdenlive"
+    compile_envelope_kdenlive(job_path, output)
+    root = ET.parse(output).getroot()
+    guides_raw = ""
+    for prop in root.iter("property"):
+        if prop.get("name") == "kdenlive:sequenceproperties.guides":
+            guides_raw = prop.text or ""
+            break
+    assert guides_raw
+    guides = json.loads(guides_raw)
+    safe_comments = [
+        str(guide.get("comment") or "")
+        for guide in guides
+        if "safe_area" in str(guide.get("comment") or "")
+    ]
+    assert safe_comments
+    assert any(comment.startswith("safe_area portrait_9_16 ") for comment in safe_comments)
+    assert all(
+        "safe_area landscape_16_9" not in comment
+        for comment in safe_comments
+    )

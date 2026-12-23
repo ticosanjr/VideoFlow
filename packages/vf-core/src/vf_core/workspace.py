@@ -1120,6 +1120,72 @@ def _select_clean_chapter_sentence(
 
 
 
+def _fallback_chapter_title(
+    text: str,
+) -> str:
+    """Capitalized informative clause fallback when no clean title exists."""
+    normalized = " ".join(str(text or "").split()).strip()
+    normalized = re.sub(r"(?:\.{2,}|…)+", " ", normalized)
+    normalized = " ".join(normalized.split()).strip(_CHAPTER_TRAILING_PUNCTUATION)
+    if not normalized:
+        return ""
+    words = _chapter_words(normalized)
+    if len(words) < 3:
+        return ""
+    while len(words) >= 3 and _fold_chapter_token(words[0]) in _CHAPTER_BAD_START_WORDS:
+        normalized = re.sub(r"^\s*\S+\s*", "", normalized).lstrip(" ,;:-")
+        words = _chapter_words(normalized)
+        if len(words) < 3:
+            return ""
+    title = _chapter_title(
+        _capitalize_chapter_text(
+            normalized.rstrip(_CHAPTER_TRAILING_PUNCTUATION)
+        )
+    )
+    if not title or title.casefold() == "capítulo":
+        return ""
+    if len(_chapter_words(title)) < 3:
+        return ""
+    return title
+
+
+def _select_fallback_chapter_sentence(
+    sentences: Sequence[tuple[float, str]],
+    *,
+    target_start: float,
+    after_sec: float,
+    window_sec: float = 45.0,
+) -> tuple[float, str] | None:
+    """Pick the most informative spoken clause within the +/- window."""
+    candidates: list[tuple[bool, int, float, float, str]] = []
+    for start, text in sentences:
+        if start <= after_sec + 1e-6:
+            continue
+        distance = abs(start - target_start)
+        if distance > window_sec + 1e-9:
+            continue
+        title = _fallback_chapter_title(text)
+        if not title:
+            continue
+        words = _chapter_words(text)
+        if len(words) < 3:
+            continue
+        is_cta = _chapter_is_cta(text)
+        candidates.append(
+            (
+                not is_cta,
+                len(words),
+                -distance,
+                start,
+                title,
+            )
+        )
+    if not candidates:
+        return None
+    _non_cta, _word_count, _neg_distance, start, title = max(candidates)
+    return start, title
+
+
 def _chapter_stamp(seconds: float) -> str:
     total = max(0, int(seconds))
     return f"{total // 60:02d}:{total % 60:02d}"
@@ -1307,11 +1373,18 @@ def extract_chapters_from_job(
             after_sec=last_chapter_at,
             allow_lowercase=allow_lowercase,
         )
+        if selected is None:
+            selected = _select_fallback_chapter_sentence(
+                sentences,
+                target_start=start,
+                after_sec=last_chapter_at,
+                window_sec=45.0,
+            )
         if selected is not None:
             chosen_start, title = selected
         else:
             chosen_start = start
-            title = f"Parte {len(chapters)}"
+            title = f"Parte {len(chapters)} — Continuação"
         chapters.append((_chapter_stamp(chosen_start), title))
         last_chapter_at = chosen_start
     return chapters

@@ -1083,7 +1083,7 @@ def _full_vault_info() -> dict[str, Any]:
 
     def _image(index: int) -> dict[str, Any]:
         return {
-            "id": 23 + index,
+            "id": 123 + index,
             "title": f"Vault Showcase Photo {index + 1}",
             "tags": ["tema:tech", "tipo:image", "orient:landscape"],
             "required_tag": "tema:tech",
@@ -1134,8 +1134,8 @@ def _full_vault_info() -> dict[str, Any]:
         "catalog": catalog.model_dump(mode="json"),
         "video": _video(0),
         "image": _image(0),
-        "videos": [_video(0), _video(1), _video(2)],
-        "images": [_image(0), _image(1), _image(2)],
+        "videos": [_video(index) for index in range(18)],
+        "images": [_image(index) for index in range(18)],
         "sfx": sfx,
         "sfx_items": list(sfx.values()),
         "music": music_items[0],
@@ -4730,20 +4730,26 @@ def test_search_showcase_api_brolls_online_and_offline_fallback(
                 {
                     "query": "tecnologia edicao video",
                     "candidates": [
-                        {
-                            "candidate_id": "pexels-1",
-                            "provider": "pexels",
-                            "kind": "video",
-                            "query": "tecnologia edicao video",
-                            "title": "Tech",
-                        },
-                        {
-                            "candidate_id": "unsplash-1",
-                            "provider": "unsplash",
-                            "kind": "image",
-                            "query": "tecnologia edicao video",
-                            "title": "Photo",
-                        },
+                        *[
+                            {
+                                "candidate_id": f"pexels-{index}",
+                                "provider": "pexels",
+                                "kind": "video",
+                                "query": "tecnologia edicao video",
+                                "title": f"Tech {index}",
+                            }
+                            for index in range(1, 5)
+                        ],
+                        *[
+                            {
+                                "candidate_id": f"unsplash-{index}",
+                                "provider": "unsplash",
+                                "kind": "image",
+                                "query": "tecnologia edicao video",
+                                "title": f"Photo {index}",
+                            }
+                            for index in range(1, 5)
+                        ],
                     ],
                 }
             ],
@@ -4786,7 +4792,7 @@ def test_search_showcase_api_brolls_online_and_offline_fallback(
     assert "--allow-external-fallback" in args
     assert info["ok"] is True
     assert info["used"] is True
-    assert info["broll_sources_used"]["api"] == 2
+    assert info["broll_sources_used"]["api"] == 8
     assert {"pexels", "unsplash"} <= set(info["providers"])
     assert info["warnings"] == ["provider_timeout:coverr"]
     queries = json.loads(
@@ -5160,3 +5166,279 @@ def test_build_high_retention_180s_camera_gap_and_mograph_reading_time() -> None
         for warning in warnings
         if warning.startswith("motion_reading_time_extended:")
     ]
+
+
+def test_long_engine_output_guard_rejects_vertical_and_short() -> None:
+    showcase_runner._validate_long_engine_output(
+        engine="vf_cut",
+        width=1920,
+        height=1080,
+        edited_duration_sec=600.0,
+        source_duration_sec=600.0,
+    )
+    with pytest.raises(showcase_runner.ShowcaseError) as vertical:
+        showcase_runner._validate_long_engine_output(
+            engine="vf_cut",
+            width=1080,
+            height=1920,
+            edited_duration_sec=39.27,
+            source_duration_sec=600.0,
+        )
+    assert vertical.value.code == "long_output_orientation_invalid"
+    with pytest.raises(showcase_runner.ShowcaseError) as short:
+        showcase_runner._validate_long_engine_output(
+            engine="vf_cut",
+            width=1920,
+            height=1080,
+            edited_duration_sec=39.27,
+            source_duration_sec=600.0,
+        )
+    assert short.value.code == "long_output_duration_too_short"
+
+
+def test_pick_showcase_short_window_returns_disjoint_windows() -> None:
+    duration = 300.0
+    sentences = [
+        (
+            float(start),
+            min(duration, float(start) + 4.5),
+            f"Frase de teste {index}",
+        )
+        for index, start in enumerate(range(0, int(duration), 5))
+    ]
+    selected: list[tuple[float, float]] = []
+    for index in range(4):
+        window = showcase_runner._pick_showcase_short_window(
+            duration,
+            sentences,
+            index=index,
+            total=4,
+            exclude_windows=selected,
+        )
+        assert window is not None
+        for previous in selected:
+            overlap = max(
+                0.0,
+                min(window[1], previous[1])
+                - max(window[0], previous[0]),
+            )
+            assert overlap == pytest.approx(0.0)
+        assert window[1] > window[0]
+        selected.append(window)
+
+
+def test_camera_fx_catalog_slots_respect_max_fx_and_min_gap() -> None:
+    recipe = load_recipe_spec(ROOT / "recipes" / "teste_completo.md")
+    slots = showcase_runner._camera_fx_catalog_slots(
+        39.0,
+        recipe.allowed_camera_fx,
+    )
+    assert 1 <= len(slots) <= showcase_runner._max_camera_fx_windows(39.0)
+    assert showcase_runner._max_camera_fx_windows(39.0) == 5
+    windows = sorted(
+        (float(item["start_sec"]), float(item["end_sec"]))
+        for item in slots
+    )
+    for (_previous_start, previous_end), (next_start, _next_end) in zip(
+        windows,
+        windows[1:],
+        strict=False,
+    ):
+        assert next_start - previous_end >= 2.5 - 1e-6
+    for start, end in windows:
+        assert 0.0 < end - start <= 5.5 + 1e-6
+
+
+def test_showcase_long_plan_brolls_are_unique_balanced_and_early() -> None:
+    recipe = load_recipe_spec(ROOT / "recipes" / "teste_completo.md")
+    vault = _full_vault_catalog()
+    vault_info = _full_vault_info()
+    transcript = _high_retention_transcript(300.0)
+    plan = showcase_runner.build_high_retention_showcase_plan(
+        transcript,
+        None,
+        vault_info,
+        [],
+        duration=300.0,
+        recipe=recipe,
+        vault_enum=vault,
+        screenshot_path="/tmp/vf_site.png",
+    )
+    brolls = sorted(plan.brolls, key=lambda item: float(item.start_sec))
+    assert brolls
+    source_ids = [item.vault_asset_id for item in brolls]
+    assert None not in source_ids
+    assert len(set(source_ids)) == len(source_ids)
+    video_ids = {int(item["id"]) for item in vault_info["videos"]}
+    image_ids = {int(item["id"]) for item in vault_info["images"]}
+    video_count = sum(
+        1 for item in brolls if item.vault_asset_id in video_ids
+    )
+    image_count = sum(
+        1 for item in brolls if item.vault_asset_id in image_ids
+    )
+    assert video_count + image_count == len(brolls)
+    assert abs(video_count - image_count) <= 1
+    assert float(brolls[0].start_sec) <= 25.0
+    assert float(brolls[-1].start_sec) >= 0.8 * 300.0
+
+
+def test_showcase_api_broll_queries_use_limit8_and_balanced_kinds() -> None:
+    transcript = _high_retention_transcript(120.0)
+    queries = showcase_runner.build_api_broll_queries(
+        transcript,
+        max_queries=6,
+    )
+    assert len(queries) == 6
+    assert all(int(item["limit"]) == 8 for item in queries)
+    kinds = [str(item["kind"]) for item in queries]
+    assert kinds.count("video") == 3
+    assert kinds.count("image") == 3
+    assert all(
+        left != right for left, right in zip(kinds, kinds[1:], strict=False)
+    )
+    assert len({str(item["query"]) for item in queries}) == len(queries)
+
+
+def test_showcase_bottom_media_paths_dedupes_pool_for_shorts(
+    tmp_path: Path,
+) -> None:
+    clip_a = tmp_path / "clip_a.mp4"
+    clip_b = tmp_path / "clip_b.mp4"
+    photo_a = tmp_path / "photo_a.png"
+    photo_b = tmp_path / "photo_b.png"
+    fallback = tmp_path / "fallback.mp4"
+    for path in (clip_a, clip_b, photo_a, photo_b, fallback):
+        path.write_bytes(path.name.encode("utf-8"))
+    job_path = tmp_path / "cut_job_state.json"
+    job_path.write_text("{}", encoding="utf-8")
+    paths = showcase_runner._showcase_bottom_media_paths(
+        job_path,
+        {
+            "vault_clips": [str(clip_a), str(clip_a), str(clip_b)],
+            "broll_photos": [str(photo_a), str(photo_b), str(photo_a)],
+        },
+        fallback,
+    )
+    assert paths == [
+        str(clip_a.resolve()),
+        str(clip_b.resolve()),
+        str(photo_a.resolve()),
+        str(photo_b.resolve()),
+    ]
+    assert len(paths) == len(set(paths))
+
+
+def test_showcase_camera_fx_plan_has_zero_overlaps_for_40_180_600s() -> None:
+    from vf_core import EditPlan
+
+    recipe = load_recipe_spec(ROOT / "recipes" / "teste_completo.md")
+    vault = _full_vault_catalog()
+    vault_info = _full_vault_info()
+    for duration in (40.0, 180.0, 600.0):
+        plan = showcase_runner.build_high_retention_showcase_plan(
+            _high_retention_transcript(duration),
+            None,
+            vault_info,
+            [],
+            duration=duration,
+            recipe=recipe,
+            vault_enum=vault,
+            screenshot_path="/tmp/vf_site.png",
+        )
+        ensured = showcase_runner._ensure_full_showcase_plan(
+            plan,
+            duration=duration,
+            recipe=recipe,
+            vault_enum=vault,
+            vault_info=vault_info,
+        )
+        for candidate in (plan, ensured):
+            reparsed = EditPlan.model_validate(
+                candidate.model_dump(mode="json")
+            )
+            assert validate_edit_plan(
+                reparsed,
+                recipe,
+                vault,
+                duration,
+            ) == []
+            camera = sorted(
+                reparsed.camera_fx,
+                key=lambda item: float(item.start_sec),
+            )
+            assert camera
+            assert [
+                float(item.start_sec) for item in camera
+            ] == [
+                float(item.start_sec) for item in reparsed.camera_fx
+            ]
+            for previous, current in zip(
+                camera,
+                camera[1:],
+                strict=False,
+            ):
+                assert previous.end_sec + 2.5 <= current.start_sec
+            assert camera[-1].end_sec <= duration - 0.5
+            assert all(
+                item.kind in {"video", "image", "auto"}
+                for item in reparsed.brolls
+            )
+
+
+def test_camera_fx_catalog_slots_with_blocked_windows_never_overlap() -> None:
+    recipe = load_recipe_spec(ROOT / "recipes" / "teste_completo.md")
+    blocked = [
+        (55.0, 90.0),
+        (130.0, 160.0),
+        (200.0, 250.0),
+        (300.0, 360.0),
+        (420.0, 450.0),
+    ]
+    slots = showcase_runner._camera_fx_catalog_slots(
+        500.0,
+        recipe.allowed_camera_fx,
+        blocked_windows=blocked,
+    )
+    assert slots
+    assert [float(item["start_sec"]) for item in slots] == sorted(
+        float(item["start_sec"]) for item in slots
+    )
+    for previous, current in zip(slots, slots[1:], strict=False):
+        assert float(previous["end_sec"]) + 2.5 <= float(current["start_sec"])
+    for item in slots:
+        assert 0.0 <= float(item["start_sec"]) < float(item["end_sec"])
+        assert float(item["end_sec"]) <= 500.0 - 0.5
+
+
+def test_prepare_showcase_out_removes_orphan_manual_patches_and_kdenlive(
+    tmp_path: Path,
+) -> None:
+    showcase_out = tmp_path / "showcase_out"
+    kdenlive_dir = showcase_out / "kdenlive"
+    kdenlive_dir.mkdir(parents=True)
+    (kdenlive_dir / "old.kdenlive").write_text("<mlt/>", encoding="utf-8")
+    orphan = showcase_out / "manual_patch_test1.json"
+    orphan.write_text("{}", encoding="utf-8")
+    nested_orphan = (
+        showcase_out
+        / "shorts"
+        / "_projects"
+        / "short_01"
+        / "manual_patch_test2.json"
+    )
+    nested_orphan.parent.mkdir(parents=True)
+    nested_orphan.write_text("{}", encoding="utf-8")
+    sentinel = showcase_out / "keep_me.txt"
+    sentinel.write_text("preserve", encoding="utf-8")
+
+    showcase_runner._prepare_showcase_out(
+        showcase_out,
+        keep_out=True,
+        decup_cache_dir=None,
+    )
+
+    assert sentinel.read_text(encoding="utf-8") == "preserve"
+    assert not kdenlive_dir.exists()
+    assert not orphan.exists()
+    assert not nested_orphan.exists()

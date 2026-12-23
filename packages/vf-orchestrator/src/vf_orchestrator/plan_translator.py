@@ -201,12 +201,20 @@ def _candidate_id_for(vault_asset_id: int | None) -> str:
     return f"vault-{int(vault_asset_id)}"
 
 
+def _normalize_broll_kind(raw: str) -> str:
+    cleaned = str(raw or "").strip().lower()
+    if cleaned in {"video", "image"}:
+        return cleaned
+    return "auto"
+
+
 def _broll_item(intent: BrollIntent, index: int) -> dict[str, Any]:
     vault_id = int(intent.vault_asset_id) if intent.vault_asset_id is not None else None
     return {
         "slot_id": intent.slot_id,
         "asset_id": _slug_id(intent.slot_id, f"broll_{index:02d}"),
         "source": intent.source,
+        "kind": _normalize_broll_kind(intent.kind),
         "start_sec": float(intent.start_sec),
         "end_sec": float(intent.end_sec),
         "vault_asset_id": vault_id,

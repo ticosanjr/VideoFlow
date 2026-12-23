@@ -154,6 +154,47 @@ def _speech_intervals_from_envelope(
     return merged
 
 
+def _envelope_low_energy_runs(
+    envelope: AudioEnvelope,
+    *,
+    clip_start_sec: float,
+    clip_end_sec: float,
+    min_duration_sec: float = 0.28,
+) -> list[tuple[float, float]]:
+    """Return clip-relative low-energy runs (pauses/breaths) >= min duration."""
+    if not envelope.rms_db_10ms:
+        return []
+    hop_sec = max(1, int(envelope.hop_ms)) / 1000.0
+    threshold = float(envelope.noise_floor_db) + 6.0
+    raw_runs: list[tuple[float, float]] = []
+    run_start: float | None = None
+    run_end = 0.0
+    for index, db in enumerate(envelope.rms_db_10ms):
+        bin_start = index * hop_sec
+        bin_end = bin_start + hop_sec
+        if float(db) <= threshold:
+            if run_start is None:
+                run_start = bin_start
+            run_end = bin_end
+        elif run_start is not None:
+            raw_runs.append((run_start, run_end))
+            run_start = None
+    if run_start is not None:
+        raw_runs.append((run_start, run_end))
+    runs: list[tuple[float, float]] = []
+    for start, end in raw_runs:
+        clipped_start = max(clip_start_sec, start)
+        clipped_end = min(clip_end_sec, end)
+        if clipped_end - clipped_start >= min_duration_sec - 1e-9:
+            runs.append(
+                (
+                    clipped_start - clip_start_sec,
+                    clipped_end - clip_start_sec,
+                )
+            )
+    return runs
+
+
 def build_ducking_keyframes(
     clip_timeline_start_sec: float,
     clip_duration_sec: float,
@@ -282,6 +323,73 @@ def build_ducking_keyframes(
             add(rel, elevated)
             add(rel + 0.40, elevated)
             add(rel + 0.75, duck_gain_db)
+
+    if clip_duration_sec <= 60.0:
+        distinct_dbs = {round(float(db), 2) for _moment, db in points}
+        if len(distinct_dbs) <= 1:
+            elevated = min(float(base_gain_db), float(duck_gain_db) + 4.5)
+            breathing_windows: list[tuple[float, float]] = []
+            for (_prev_start, prev_end), (next_start, _next_end) in zip(
+                speech_blocks,
+                speech_blocks[1:],
+                strict=False,
+            ):
+                gap_start = max(0.0, float(prev_end))
+                gap_end = min(clip_duration_sec, float(next_start))
+                if gap_end - gap_start >= 0.28 - 1e-9:
+                    breathing_windows.append((gap_start, gap_end))
+            if audio_envelope is not None and audio_envelope.rms_db_10ms:
+                envelope_runs = _envelope_low_energy_runs(
+                    audio_envelope,
+                    clip_start_sec=clip_timeline_start_sec,
+                    clip_end_sec=clip_timeline_start_sec
+                    + clip_duration_sec,
+                )
+                envelope_runs = [
+                    (start, end)
+                    for start, end in envelope_runs
+                    if start > 0.05 + 1e-9
+                    and end < clip_duration_sec - 0.50 + 1e-9
+                ]
+                if ducking_mode != "tight_adaptive":
+                    envelope_runs = [
+                        (start, end)
+                        for start, end in envelope_runs
+                        if end - start < 0.45 - 1e-9
+                    ]
+                breathing_windows.extend(envelope_runs)
+            merged_breaths: list[tuple[float, float]] = []
+            for start, end in sorted(breathing_windows):
+                if merged_breaths and start <= merged_breaths[-1][1] + 1e-9:
+                    merged_breaths[-1] = (
+                        merged_breaths[-1][0],
+                        max(merged_breaths[-1][1], end),
+                    )
+                else:
+                    merged_breaths.append((start, end))
+            for start, end in merged_breaths:
+                length = end - start
+                if length < 0.28 - 1e-9:
+                    continue
+                ramp = min(0.18, max(0.05, length * 0.25))
+                plateau = max(0.0, length - 2.0 * ramp)
+                add(start, duck_gain_db)
+                add(start + ramp, elevated)
+                if plateau > 0.01:
+                    add(end - ramp, elevated)
+                add(end, duck_gain_db)
+            if speech_blocks:
+                first_start = float(speech_blocks[0][0])
+                last_end = float(speech_blocks[-1][1])
+                if first_start >= 0.25 - 1e-9:
+                    add(max(0.0, first_start - 0.60), base_gain_db)
+                    add(first_start, duck_gain_db)
+                if clip_duration_sec - last_end >= 0.25 - 1e-9:
+                    add(last_end, duck_gain_db)
+                    add(
+                        min(clip_duration_sec, last_end + 0.60),
+                        base_gain_db,
+                    )
 
     keyframes: list[dict[str, object]] = []
     for moment, db in sorted(points, key=lambda item: item[0]):

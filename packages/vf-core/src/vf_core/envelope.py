@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import math
+import os
+import re
 import warnings
+import xml.etree.ElementTree as ET
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Literal
+from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
@@ -1129,6 +1133,14 @@ def _strip_identity_transform_keyframes(
     return track.model_copy(update={"clips": clips}) if changed else track
 
 
+def _aspect_preset_for_profile(profile: KdenliveProfile) -> AspectPreset:
+    if int(profile.width) > int(profile.height):
+        return "landscape_16_9"
+    if int(profile.height) > int(profile.width):
+        return "portrait_9_16"
+    return "square_1_1"
+
+
 def _apply_v1_camera_fx(
     v1_track: KdenliveTrackSpec,
     fx_items: Sequence[Any],
@@ -1172,6 +1184,36 @@ def _apply_v1_camera_fx(
     if not accepted:
         return _strip_identity_transform_keyframes(v1_track, profile)
     accepted.sort(key=lambda item: item[0])
+    fps_value = profile.fps_num / max(1, profile.fps_den)
+    min_fx_gap_frames = max(1, int(round(2.0 * fps_value)))
+    legacy_pair_gap_frames = int(round(1.2 * fps_value))
+    filtered: list[tuple[int, int, list[dict[str, Any]], str]] = []
+    for fx_start, fx_end, keyframes, effect in accepted:
+        if not filtered:
+            filtered.append((fx_start, fx_end, keyframes, effect))
+            continue
+        previous_start, previous_end, _previous_keyframes, previous_effect = (
+            filtered[-1]
+        )
+        gap_frames = fx_start - previous_end
+        paired_drop = (
+            previous_effect == "drop_in"
+            and effect == "drop_out"
+            and fx_start == previous_end
+        )
+        legacy_zoom_pair = (
+            previous_effect == "zoom_in"
+            and effect == "zoom_out"
+            and gap_frames > legacy_pair_gap_frames
+        )
+        if (
+            gap_frames < min_fx_gap_frames
+            and not paired_drop
+            and not legacy_zoom_pair
+        ):
+            continue
+        filtered.append((fx_start, fx_end, keyframes, effect))
+    accepted = filtered
     accepted_windows: list[tuple[int, int, list[dict[str, Any]]]] = []
     for index, (fx_start, fx_end, keyframes, effect) in enumerate(accepted):
         effective_keyframes = keyframes
@@ -1189,7 +1231,6 @@ def _apply_v1_camera_fx(
             )
         accepted_windows.append((fx_start, fx_end, effective_keyframes))
 
-    fps_value = profile.fps_num / max(1, profile.fps_den)
     min_sliver_frames = max(12, int(round(0.20 * fps_value)))
     new_clips: list[KdenliveClipItem] = []
     ordered = sorted(v1_track.clips, key=lambda clip: clip.timeline_in_frame)
@@ -1684,6 +1725,50 @@ def _pip_fade_frames(
     return min(base, max(1, int(duration_frames) // 2))
 
 
+def _even_nearest(value: float) -> int:
+    return max(2, int(round(float(value) / 2.0)) * 2)
+
+
+def _even_floor(value: float) -> int:
+    return max(2, int(math.floor(float(value) / 2.0)) * 2)
+
+
+def _pip_crop_geometry(
+    src_w: int,
+    src_h: int,
+    profile: KdenliveProfile,
+) -> tuple[int, int]:
+    width = max(2, int(src_w))
+    height = max(2, int(src_h))
+    crop_w = min(width, _even_nearest(width * 0.54))
+    rect_aspect = float(profile.width) / max(1.0, float(profile.height))
+    if rect_aspect <= 0:
+        rect_aspect = float(width) / max(1.0, float(height))
+    crop_h = min(height, _even_floor(float(crop_w) / rect_aspect))
+    crop_w = max(2, min(width, crop_w - (crop_w % 2)))
+    crop_h = max(2, min(height, crop_h - (crop_h % 2)))
+    return crop_w, crop_h
+
+
+def _speaker_coordinate(
+    scene_map: Any,
+    attr: str,
+    fallback: float,
+) -> float:
+    if scene_map is None:
+        return fallback
+    raw = getattr(scene_map, attr, None)
+    if raw is None or isinstance(raw, bool):
+        return fallback
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return fallback
+    if not math.isfinite(value):
+        return fallback
+    return min(1.0, max(0.0, value))
+
+
 def _apply_pip_scene_crop(
     entry: AssetEntry,
     scene_map: Any,
@@ -1693,42 +1778,186 @@ def _apply_pip_scene_crop(
     raw_crop = meta.get("crop")
     if not isinstance(raw_crop, dict):
         return entry
-    try:
-        left = max(0, int(raw_crop.get("left", 0) or 0))
-        right = max(0, int(raw_crop.get("right", 0) or 0))
-        top = max(0, int(raw_crop.get("top", 0) or 0))
-        bottom = max(0, int(raw_crop.get("bottom", 0) or 0))
-    except (TypeError, ValueError):
-        return entry
     src_w = max(2, _meta_int(meta, "width", 0) or profile.width)
-    crop_w = max(2, src_w - left - right)
-    speaker_x: float | None = None
-    if scene_map is not None:
-        raw_speaker_x = getattr(scene_map, "dominant_speaker_x", None)
-        if raw_speaker_x is not None and not isinstance(
-            raw_speaker_x,
-            bool,
-        ):
-            try:
-                candidate = float(raw_speaker_x)
-            except (TypeError, ValueError):
-                candidate = math.nan
-            if math.isfinite(candidate):
-                speaker_x = candidate
-    if speaker_x is None:
-        av_x = int(round((src_w - crop_w) / 2.0))
-    else:
-        av_x = int(
-            round(speaker_x * float(src_w) - float(crop_w) / 2.0)
-        )
-        av_x = max(0, min(max(0, src_w - crop_w), av_x))
+    src_h = max(2, _meta_int(meta, "height", 0) or profile.height)
+    crop_w, crop_h = _pip_crop_geometry(src_w, src_h, profile)
+    speaker_x = _speaker_coordinate(
+        scene_map,
+        "dominant_speaker_x",
+        0.50,
+    )
+    speaker_y = _speaker_coordinate(
+        scene_map,
+        "dominant_speaker_y",
+        0.36,
+    )
+    av_x = int(
+        round(speaker_x * float(src_w) - float(crop_w) / 2.0)
+    )
+    av_x = max(0, min(max(0, src_w - crop_w), av_x))
+    av_y = int(
+        round(speaker_y * float(src_h) - float(crop_h) * 0.42)
+    )
+    av_y = max(0, min(max(0, src_h - crop_h), av_y))
     meta["crop"] = {
         "left": av_x,
         "right": max(0, src_w - crop_w - av_x),
-        "top": top,
-        "bottom": bottom,
+        "top": av_y,
+        "bottom": max(0, src_h - crop_h - av_y),
     }
     return entry.model_copy(update={"meta": meta})
+
+
+def _pip_border_accent(job: JobState) -> str:
+    try:
+        from .profiles import load_channel_profile
+        from .themes import load_brand_theme
+
+        channel = str(job.channel_profile or "default").strip() or "default"
+        try:
+            channel_profile = load_channel_profile(channel)
+        except ValueError:
+            channel_profile = load_channel_profile("default")
+        theme_name = (
+            str(getattr(channel_profile, "theme", "") or "default").strip()
+            or "default"
+        )
+        search_from: Path | None = None
+        project_dir = str(job.project_dir or "").strip()
+        if project_dir:
+            candidate = Path(project_dir).expanduser()
+            search_from = candidate if candidate.is_dir() else None
+        theme = load_brand_theme(theme_name, search_from=search_from)
+        accent = str(theme.accent_color or "").strip()
+        if re.fullmatch(r"#[0-9A-Fa-f]{6}", accent):
+            return accent
+    except Exception:  # noqa: BLE001 - theme is decorative fallback
+        pass
+    return "#38BDF8"
+
+
+def _filter_properties(element: ET.Element) -> dict[str, str]:
+    return {
+        str(prop.get("name") or ""): str(prop.text or "")
+        for prop in element.findall("property")
+    }
+
+
+def _apply_v4_pip_drawbox_filters(
+    output_path: Path,
+    *,
+    job: JobState,
+    profile: KdenliveProfile,
+) -> None:
+    output = Path(output_path)
+    if not output.is_file():
+        return
+    try:
+        root = ET.parse(output).getroot()
+    except (ET.ParseError, OSError):
+        return
+    pip_playlists: set[str] = set()
+    for tractor in root.findall("tractor"):
+        props = _filter_properties(tractor)
+        track_name = props.get("kdenlive:track_name", "")
+        if not (track_name.startswith("V4") and "PiP" in track_name):
+            continue
+        for track in tractor.findall("track"):
+            playlist_id = str(track.get("producer") or "")
+            if playlist_id:
+                pip_playlists.add(playlist_id)
+    if not pip_playlists:
+        return
+    max_filter_id = 0
+    for filter_element in root.iter("filter"):
+        match = re.fullmatch(
+            r"filter(\d+)",
+            str(filter_element.get("id") or ""),
+        )
+        if match is not None:
+            max_filter_id = max(max_filter_id, int(match.group(1)))
+    accent = _pip_border_accent(job)
+    default_crop_w = max(2, int(round(float(profile.width) * 0.54)))
+    changed = False
+    for playlist in root.findall("playlist"):
+        if str(playlist.get("id") or "") not in pip_playlists:
+            continue
+        for entry in playlist.findall("entry"):
+            filters = entry.findall("filter")
+            existing = {
+                _filter_properties(item).get("mlt_service", "")
+                for item in filters
+            }
+            if "avfilter.drawbox" in existing:
+                continue
+            crop_w = default_crop_w
+            insert_at: int | None = None
+            qtblend_index: int | None = None
+            for index, item in enumerate(filters):
+                props = _filter_properties(item)
+                service = props.get("mlt_service", "")
+                if service == "avfilter.crop":
+                    try:
+                        parsed = int(float(props.get("av.w") or 0))
+                    except (TypeError, ValueError):
+                        parsed = 0
+                    if parsed > 0:
+                        crop_w = parsed
+                    insert_at = index + 1
+                if service == "qtblend" and qtblend_index is None:
+                    qtblend_index = index
+            if insert_at is None:
+                insert_at = (
+                    qtblend_index
+                    if qtblend_index is not None
+                    else len(filters)
+                )
+            thickness = max(8, int(round(float(crop_w) * 0.012)))
+            max_filter_id += 1
+            drawbox = ET.Element("filter", id=f"filter{max_filter_id}")
+            for name, value in (
+                ("mlt_service", "avfilter.drawbox"),
+                ("kdenlive_id", "avfilter.drawbox"),
+                ("av.x", 0),
+                ("av.y", 0),
+                ("av.w", "iw"),
+                ("av.h", "ih"),
+                ("av.color", f"{accent}@0.95"),
+                ("av.t", thickness),
+                ("kdenlive:collapsed", 0),
+            ):
+                prop = ET.SubElement(drawbox, "property", name=name)
+                prop.text = str(value)
+            children = list(entry)
+            filter_positions = [
+                position
+                for position, child in enumerate(children)
+                if child.tag == "filter"
+            ]
+            if filter_positions:
+                if int(insert_at) >= len(filter_positions):
+                    position = filter_positions[-1] + 1
+                else:
+                    position = filter_positions[int(insert_at)]
+            else:
+                position = len(children)
+            entry.insert(position, drawbox)
+            changed = True
+    if not changed:
+        return
+    temporary = output.with_name(f".{output.name}.{uuid4().hex}.tmp")
+    try:
+        ET.ElementTree(root).write(
+            temporary,
+            encoding="utf-8",
+            xml_declaration=True,
+        )
+        from .kdenlive import validate_kdenlive_file
+
+        validate_kdenlive_file(temporary)
+        os.replace(temporary, output)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def _overlaps_interval(
@@ -2219,6 +2448,62 @@ def compile_envelope_kdenlive(
                 clear_group_key=not dialogue_wav_raw,
             )
 
+    image_asset_ids = {
+        asset.asset_id for asset in assets if asset.kind == "image"
+    }
+    if image_asset_ids:
+        image_max_frames: dict[str, int] = {}
+        for track in tracks:
+            for clip in track.clips:
+                if clip.asset_id not in image_asset_ids:
+                    continue
+                required = max(
+                    1,
+                    int(clip.source_in_frame) + int(clip.duration_frames),
+                )
+                image_max_frames[clip.asset_id] = max(
+                    image_max_frames.get(clip.asset_id, 0),
+                    required,
+                )
+        if image_max_frames:
+            assets = [
+                asset.model_copy(
+                    update={
+                        "duration_frames": max(
+                            300,
+                            image_max_frames.get(asset.asset_id, 0),
+                        )
+                    }
+                )
+                if asset.kind == "image"
+                and asset.asset_id in image_max_frames
+                else asset
+                for asset in assets
+            ]
+
+    normalized_tracks: list[KdenliveTrackSpec] = []
+    for track in tracks:
+        if track.kind == "video" and (
+            track.name == "V1" or track.name.startswith("V1 ")
+        ):
+            if job.hide_v1 or bool(getattr(track, "hide", False)):
+                track = track.model_copy(
+                    update={
+                        "clips": [
+                            clip.model_copy(
+                                update={"transform_keyframes": []}
+                            )
+                            for clip in track.clips
+                        ]
+                    }
+                )
+            else:
+                track = _strip_identity_transform_keyframes(
+                    track,
+                    base.profile,
+                )
+        normalized_tracks.append(track)
+    tracks = normalized_tracks
     audio_order = {"A1": 0, "A2": 1, "A3": 2}
 
     def _video_order(name: str) -> int:
@@ -2243,27 +2528,25 @@ def compile_envelope_kdenlive(
         for track in tracks
     ]
     guides = list(_envelope_guides(video_entries, camera_fx_items, base.profile))
-    try:
-        safe = (
-            job.safe_area
-            if job.safe_area is not None
-            else (
-                base.safe_area if base.safe_area is not None else safe_area_for(job.aspect_preset)
-            )
+    effective_aspect = _aspect_preset_for_profile(base.profile)
+    candidate_safe = job.safe_area or base.safe_area
+    safe = (
+        candidate_safe
+        if candidate_safe is not None
+        and candidate_safe.aspect == effective_aspect
+        else safe_area_for(effective_aspect)
+    )
+    guides.append(
+        KdenliveGuide(
+            pos=0,
+            comment=(
+                f"safe_area {safe.aspect} "
+                f"{safe.top_px}/{safe.bottom_px}/"
+                f"{safe.left_px}/{safe.right_px}"
+            ),
+            type=4,
         )
-        guides.append(
-            KdenliveGuide(
-                pos=0,
-                comment=(
-                    f"safe_area {safe.aspect} "
-                    f"{safe.top_px}/{safe.bottom_px}/"
-                    f"{safe.left_px}/{safe.right_px}"
-                ),
-                type=4,
-            )
-        )
-    except ValueError:
-        pass
+    )
     guides.extend(_chapter_guides(job_path, base.profile, guides))
     guides.sort(key=lambda guide: guide.pos)
     spec = KdenliveProjectSpec(
@@ -2274,8 +2557,14 @@ def compile_envelope_kdenlive(
         sequence_name=sequence_name,
         guides=guides,
     )
-    return compile_kdenlive_project(
+    compiled = compile_kdenlive_project(
         spec,
         Path(output_kdenlive_path),
         use_relative_inside_root=use_relative_inside_root,
     )
+    _apply_v4_pip_drawbox_filters(
+        compiled,
+        job=job,
+        profile=base.profile,
+    )
+    return compiled

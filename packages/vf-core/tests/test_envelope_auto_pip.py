@@ -464,3 +464,247 @@ def test_audio_only_pip_source_skips_pip_with_warning(tmp_path: Path) -> None:
     xml = output.read_text(encoding="utf-8")
     assert "narrator_pip" not in xml
     assert "avfilter.crop" not in xml
+
+
+def test_v4_pip_closer_crop_centered_drawbox_order_and_validation(
+    tmp_path: Path,
+) -> None:
+    import re
+
+    from vf_core.contracts import write_json_atomic
+    from vf_core.envelope import _synthesize_broll_pip_entries
+    from vf_core.scene_map import SceneMap
+
+    source = tmp_path / "source_1080.mp4"
+    source.write_bytes(b"source")
+    broll_path = tmp_path / "broll_1080.mp4"
+    broll_path.write_bytes(b"broll")
+    profile = KdenliveProfile(
+        width=1920,
+        height=1080,
+        fps_num=30,
+        fps_den=1,
+    )
+    asset = KdenliveAsset(
+        asset_id="source",
+        path=str(source),
+        kind="video",
+        duration_frames=120,
+        width=1920,
+        height=1080,
+        fps_num=30,
+        fps_den=1,
+    )
+    clips = [
+        KdenliveClipItem(
+            asset_id="source",
+            timeline_in_frame=0,
+            source_in_frame=0,
+            duration_frames=60,
+            av_group_key="cut-1",
+        ),
+        KdenliveClipItem(
+            asset_id="source",
+            timeline_in_frame=60,
+            source_in_frame=60,
+            duration_frames=60,
+            av_group_key="cut-2",
+        ),
+    ]
+    base = BaseTimeline(
+        source_video=str(source),
+        edited_duration_sec=4.0,
+        profile=profile,
+        assets=[asset],
+        tracks=[
+            KdenliveTrackSpec(name="A1", kind="audio", clips=clips),
+            KdenliveTrackSpec(name="V1", kind="video", clips=clips),
+        ],
+    )
+    base_path = tmp_path / "base_1080.json"
+    write_json_atomic(base_path, base)
+    broll = _broll_entry(broll_path, start_sec=1.0, end_sec=3.0)
+    manifest = StageManifest(
+        stage="broll",
+        base_video=str(source),
+        assets=[broll],
+        created_at_utc="2026-12-19T00:00:00Z",
+    )
+    manifest_path = tmp_path / "manifests" / "broll_1080.json"
+    write_json_atomic(manifest_path, manifest)
+    scene_map = SceneMap(
+        source_video=str(source),
+        segments=[],
+        dominant_speaker_x=0.68,
+        dominant_speaker_y=0.45,
+    )
+    scene_path = tmp_path / "scene_1080.json"
+    write_json_atomic(scene_path, scene_map)
+    job = JobState(
+        job_id="phase3-pip-job",
+        project_dir=str(tmp_path),
+        source_video=str(source),
+        base_video=str(source),
+        base_timeline_path=str(base_path),
+        scene_map_path=str(scene_path),
+        channel_profile="canal_principal",
+        completed_stages=["cut"],
+        manifests={"broll": str(manifest_path)},
+    )
+    job_path = tmp_path / "job_1080.json"
+    write_json_atomic(job_path, job)
+
+    entries = _synthesize_broll_pip_entries(
+        base,
+        job,
+        [("broll", broll)],
+    )
+    pips = [
+        entry
+        for _stage, entry in entries
+        if entry.meta.get("narrator_pip") is True
+    ]
+    assert len(pips) == 2
+    expected_x = max(
+        0,
+        min(
+            1920 - 1036,
+            int(round(0.68 * 1920 - 1036 / 2.0)),
+        ),
+    )
+    expected_y = max(
+        0,
+        min(
+            1080 - 582,
+            int(round(0.45 * 1080 - 582 * 0.42)),
+        ),
+    )
+    assert expected_y > 0
+    for pip in pips:
+        crop = dict(pip.meta["crop"])
+        crop_w = 1920 - int(crop["left"]) - int(crop["right"])
+        crop_h = 1080 - int(crop["top"]) - int(crop["bottom"])
+        assert (crop_w, crop_h) == (1036, 582)
+        assert int(crop["left"]) == expected_x
+        assert int(crop["top"]) == expected_y
+
+    output = tmp_path / "pip_1080.kdenlive"
+    compile_envelope_kdenlive(job_path, output)
+    report = validate_kdenlive_file(output)
+    assert report["ok"] is True
+    root = ET.parse(output).getroot()
+    playlist_ids: set[str] = set()
+    for tractor in root.findall("tractor"):
+        props = {
+            prop.get("name") or "": prop.text or ""
+            for prop in tractor.findall("property")
+        }
+        if props.get("kdenlive:track_name") != "V4 PiP":
+            continue
+        playlist_ids.update(
+            str(track.get("producer") or "")
+            for track in tractor.findall("track")
+            if track.get("producer")
+        )
+    assert playlist_ids
+    pip_entries = [
+        entry
+        for playlist in root.findall("playlist")
+        if str(playlist.get("id") or "") in playlist_ids
+        for entry in playlist.findall("entry")
+    ]
+    assert len(pip_entries) == 2
+    for entry in pip_entries:
+        filters = [
+            {
+                prop.get("name") or "": prop.text or ""
+                for prop in item.findall("property")
+            }
+            for item in entry.findall("filter")
+        ]
+        services = [
+            props.get("kdenlive_id") or props.get("mlt_service", "")
+            for props in filters
+        ]
+        assert "fade_from_black" in services or "fade_to_black" in services
+        fade_service = (
+            "fade_from_black"
+            if "fade_from_black" in services
+            else "fade_to_black"
+        )
+        assert services.index(fade_service) < services.index("avfilter.crop")
+        assert services.index("avfilter.crop") < services.index(
+            "avfilter.drawbox"
+        )
+        assert services.index("avfilter.drawbox") < services.index("qtblend")
+        crop_filter = next(
+            props for props in filters
+            if props.get("mlt_service") == "avfilter.crop"
+        )
+        assert int(crop_filter.get("av.w") or 0) <= 1080
+        assert int(crop_filter.get("av.w") or 0) == 1036
+        assert int(crop_filter.get("av.h") or 0) == 582
+        assert int(crop_filter.get("av.x") or 0) == expected_x
+        assert int(crop_filter.get("av.y") or 0) == expected_y
+        drawbox_filter = next(
+            props for props in filters
+            if props.get("mlt_service") == "avfilter.drawbox"
+        )
+        assert int(drawbox_filter.get("av.t") or 0) >= 8
+        color = str(drawbox_filter.get("av.color") or "")
+        assert re.fullmatch(r"#[0-9A-Fa-f]{6}@0\.95", color)
+        assert color == "#F59E0B@0.95"
+
+
+def test_v4_pip_crop_geometry_720p_clamps_and_legacy_scene_map() -> None:
+    from vf_core.envelope import _apply_pip_scene_crop
+    from vf_core.scene_map import SceneMap
+
+    profile = KdenliveProfile(
+        width=1280,
+        height=720,
+        fps_num=30,
+        fps_den=1,
+    )
+    entry = AssetEntry(
+        asset_id="narrator_pip",
+        stage="broll",
+        kind="video",
+        path="/tmp/presenter.mp4",
+        start_sec=0.0,
+        end_sec=1.0,
+        duration_sec=1.0,
+        z_hint=20,
+        approved=True,
+        meta={
+            "narrator_pip": True,
+            "pip": True,
+            "width": 1280,
+            "height": 720,
+            "crop": {"left": 0, "right": 0, "top": 0, "bottom": 0},
+        },
+    )
+    clamped = _apply_pip_scene_crop(
+        entry,
+        SceneMap(
+            source_video="/tmp/presenter.mp4",
+            segments=[],
+            dominant_speaker_x=0.95,
+            dominant_speaker_y=0.05,
+        ),
+        profile,
+    )
+    crop = dict(clamped.meta["crop"])
+    crop_w = 1280 - int(crop["left"]) - int(crop["right"])
+    crop_h = 720 - int(crop["top"]) - int(crop["bottom"])
+    assert (crop_w, crop_h) == (692, 388)
+    assert int(crop["left"]) == 1280 - 692
+    assert int(crop["top"]) == 0
+    legacy = _apply_pip_scene_crop(
+        entry,
+        SceneMap(source_video="/tmp/presenter.mp4", segments=[]),
+        profile,
+    )
+    legacy_crop = dict(legacy.meta["crop"])
+    assert int(legacy_crop["top"]) == int(round(0.36 * 720 - 388 * 0.42))
+    assert int(legacy_crop["left"]) == int(round(0.50 * 1280 - 692 / 2.0))

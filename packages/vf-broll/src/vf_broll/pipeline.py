@@ -2210,6 +2210,7 @@ def apply_broll_project(
     ingest_external_to_vault: bool = False,
     defer_compile: bool = False,
     shared_cache_dir: str | Path | None = None,
+    forbid_any_source_reuse: bool = False,
 ) -> BrollApplyResult:
     """Compile B-roll placements into a cumulative Kdenlive project."""
     _apply_started = time.perf_counter()
@@ -2361,6 +2362,7 @@ def apply_broll_project(
     review_items: list[ReviewItem] = []
     warnings: list[str] = [*_overlap_warnings, *_anchor_warnings]
     _seen_sources: dict[str, list[tuple[str, float, float]]] = {}
+    _forbidden_source_keys: set[str] = set()
     duplicate_sources: list[str] = []
     for _placement, _local in resolved:
         _keys: list[str] = []
@@ -2369,6 +2371,10 @@ def apply_broll_project(
         if _placement.source_url:
             _keys.append(f"url:{_placement.source_url}")
         _keys.append(f"path:{_local.resolve()}")
+        if forbid_any_source_reuse:
+            if any(key in _forbidden_source_keys for key in _keys):
+                raise ValueError("broll_duplicate_source_forbidden")
+            _forbidden_source_keys.update(_keys)
         _kind = str(_placement.kind or "").strip().casefold()
         _source_in, _source_dur = _placement_source_window(_placement)
         _duplicate_hit: str | None = None

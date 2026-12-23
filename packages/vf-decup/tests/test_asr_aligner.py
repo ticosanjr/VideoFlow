@@ -1542,3 +1542,90 @@ def test_single_char_and_numeric_adjacency_is_not_internal_stutter() -> None:
         assert all(
             "INTERNAL_STUTTER" not in clip.flags for clip in built.clips
         ), tokens
+
+def test_internal_stutter_cache_hygiene_for_clips_52_and_109() -> None:
+    clean_clips = [
+        {
+            "clip_id": 52,
+            "text": (
+                "Nos testes oficiais que saíram ontem, principalmente em "
+                "programação pesada, que é o DeepSWE."
+            ),
+            "flags": ["INTERNAL_STUTTER"],
+        },
+        {
+            "clip_id": 109,
+            "text": "E foi por isso que...",
+            "flags": ["INTERNAL_STUTTER"],
+        },
+        {
+            "clip_id": 110,
+            "text": "do do modelo",
+            "flags": ["INTERNAL_STUTTER"],
+        },
+    ]
+    assert not asr.internal_stutter_present(clean_clips[0]["text"])
+    assert not asr.internal_stutter_present(clean_clips[1]["text"])
+    assert asr.internal_stutter_present(clean_clips[2]["text"])
+    assert not asr.internal_stutter_present("a a modelo")
+    assert not asr.internal_stutter_present("1 1 modelo")
+    assert not asr.internal_stutter_present("muito muito modelo")
+    sanitized = asr.sanitize_internal_stutter_flags(
+        {"clips": clean_clips, "flag_hygiene_version": 1}
+    )
+    clips = sanitized["clips"]
+    assert "INTERNAL_STUTTER" not in clips[0]["flags"]
+    assert "INTERNAL_STUTTER" not in clips[1]["flags"]
+    assert "INTERNAL_STUTTER" in clips[2]["flags"]
+
+    cached_payload = {
+        "words": [
+            {
+                "text": "DeepSWE",
+                "start_sample": 0,
+                "end_sample": 4800,
+                "flags": ["INTERNAL_STUTTER"],
+            },
+            {
+                "text": "do",
+                "start_sample": 4800,
+                "end_sample": 7200,
+                "flags": ["INTERNAL_STUTTER"],
+            },
+            {
+                "text": "do",
+                "start_sample": 7200,
+                "end_sample": 9600,
+                "flags": ["INTERNAL_STUTTER"],
+            },
+        ],
+        "segments": [
+            {
+                "clip_id": 52,
+                "kind": "speech",
+                "text": clean_clips[0]["text"],
+                "flags": ["INTERNAL_STUTTER"],
+            },
+            {
+                "clip_id": 109,
+                "kind": "speech",
+                "text": clean_clips[1]["text"],
+                "flags": ["INTERNAL_STUTTER"],
+            },
+        ],
+        "vad_probs_10ms": [],
+        "duration_sec": 1.0,
+    }
+    restored = asr._restore_shared_decup_result(
+        cached_payload,
+        model_size="large-v3",
+        language="pt",
+        audio_duration_sec=1.0,
+    )
+    assert restored is not None
+    assert [word.text for word in restored.words] == ["DeepSWE", "do", "do"]
+    payload = asr._shared_decup_cache_payload(restored)
+    assert payload["flag_hygiene_version"] == (
+        asr.ASR_FLAG_HYGIENE_VERSION
+    )
+    assert payload["flag_hygiene_version"] >= 2

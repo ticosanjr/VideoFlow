@@ -1221,6 +1221,7 @@ def apply_audio_project(
     measured_lufs: float | None = None
     true_peak_dbtp: float | None = None
     use_normalized_wav = False
+    _dialogue_started = time.perf_counter()
     if dialogue_gain_db_override is not None:
         dialogue_gain_db = float(dialogue_gain_db_override)
         if dialogue_mode == "normalized_wav":
@@ -1306,6 +1307,7 @@ def apply_audio_project(
         if raw_peak is not None:
             true_peak_dbtp = float(raw_peak)
         dialogue_gain_db = 0.0
+    dialogue_sec = round(time.perf_counter() - _dialogue_started, 3)
 
     if use_normalized_wav:
         effective_lufs = measured_lufs
@@ -1365,6 +1367,7 @@ def apply_audio_project(
         )
         for _seg in _playlist_segments:
             playlist_spans.setdefault(_seg[0], []).append(_seg)
+    _music_started = time.perf_counter()
     music_uids = [
         _unique_id(placement.asset_id, used_ids)
         for placement, _local in resolved_music
@@ -1576,6 +1579,8 @@ def apply_audio_project(
             )
         )
 
+    music_sec = round(time.perf_counter() - _music_started, 3)
+    _sfx_started = time.perf_counter()
     sfx_uids = [_unique_id(placement.asset_id, used_ids) for placement, _local in resolved_sfx]
     sfx_prepare_keys: list[tuple[str, bool]] = []
     sfx_jobs: dict[tuple[str, bool], tuple[Path, Path, float]] = {}
@@ -2057,6 +2062,7 @@ def apply_audio_project(
             )
         )
 
+    sfx_sec = round(time.perf_counter() - _sfx_started, 3)
     kdenlive_path, stage_path = resolve_target_kdenlive_path(
         output,
         job,
@@ -2080,6 +2086,15 @@ def apply_audio_project(
             "target_lufs": dialogue_target_lufs,
             "dialogue_mode": dialogue_mode_used,
             "dialogue_wav_path": dialogue_wav_path_str,
+            "dialogue_sec": dialogue_sec,
+            "music_sec": music_sec,
+            "sfx_sec": sfx_sec,
+            "timings_sec": {
+                "dialogue_sec": dialogue_sec,
+                "music_sec": music_sec,
+                "sfx_sec": sfx_sec,
+                "total_sec": round(time.perf_counter() - _apply_started, 3),
+            },
             "asset_timings": {
                 asset.asset_id: asset.meta["timing"]
                 for asset in entries
@@ -2104,6 +2119,11 @@ def apply_audio_project(
                 "dialogue_gain_db_override": dialogue_gain_db_override,
                 "generate_review_html": generate_review_html,
                 "project_name": project_name,
+                "shared_cache_dir": (
+                    str(shared_cache_dir)
+                    if shared_cache_dir is not None
+                    else ""
+                ),
             },
         },
     )
@@ -2168,6 +2188,9 @@ def apply_audio_project(
             {
                 "music_count": len(parsed_music),
                 "sfx_count": placed_sfx_count,
+                "dialogue_sec": dialogue_sec,
+                "music_sec": music_sec,
+                "sfx_sec": sfx_sec,
             },
         )
     except Exception as exc:  # noqa: BLE001 - reported in warnings

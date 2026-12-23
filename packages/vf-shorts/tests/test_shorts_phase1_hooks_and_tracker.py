@@ -1768,3 +1768,50 @@ def test_scene_map_speaker_x_produces_scene_map_hint_mode(
     assert entry["mean_luma"] > 0.0
     assert entry["fallback_used"] is False
     assert entry["manual_hint"] == ""
+
+def test_face_tracker_png_fallback_without_cv2_uses_saliency(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    video = _make_testsrc(tmp_path / "png_fallback.mp4")
+    commands: list[list[str]] = []
+    original_run = face_tracker.run_ffmpeg_safe
+
+    def spy_run(argv, **kwargs):
+        commands.append([str(item) for item in argv])
+        return original_run(argv, **kwargs)
+
+    monkeypatch.setattr(face_tracker, "cv2", None)
+    monkeypatch.setattr(face_tracker, "run_ffmpeg_safe", spy_run)
+    points, method, tracking = track_speaker_from_segments_detailed(
+        video,
+        [
+            {
+                "source_start_sec": 0.0,
+                "source_end_sec": 3.0,
+                "edited_start_sec": 0.0,
+                "duration_sec": 3.0,
+            }
+        ],
+    )
+    assert commands
+    fallback_commands = [
+        command for command in commands if "-frames:v" in command
+    ]
+    assert fallback_commands
+    joined = " ".join(fallback_commands[0])
+    assert "rawvideo" not in joined
+    assert ".png" in joined
+    assert "scale=320:180" in joined
+    assert method != face_tracker.TRACKING_CENTERED
+    assert method in {
+        face_tracker.TRACKING_FACE,
+        face_tracker.TRACKING_MOTION,
+        face_tracker.TRACKING_SKIN,
+        face_tracker.TRACKING_SCENE_MAP_HINT,
+    }
+    entry = tracking[0]
+    assert entry["frames_decoded"] >= 1
+    assert entry["tracking_mode"] in {"face", "saliency", "scene_map_hint"}
+    assert entry["tracking_mode"] != "center"
+    assert points

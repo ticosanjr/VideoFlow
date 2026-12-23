@@ -30,6 +30,7 @@ from vf_captions.models import CaptionPlan, SmartCaptionMoment
 from vf_captions.pipeline import generate_captions_project
 from vf_captions.presets import (
     ASS_COLOR_PATTERN,
+    DEFAULT_STYLE_ROTATION,
     ELEGANT_PRESETS,
     PRESETS,
     apply_theme_to_preset,
@@ -243,7 +244,7 @@ def _style_line(ass_text: str, name: str) -> list[str]:
 
 
 def test_five_elegant_styles_adapt_to_orientation() -> None:
-    assert set(ELEGANT_PRESETS) == set(_STYLE_CONTRACT)
+    assert set(_STYLE_CONTRACT).issubset(ELEGANT_PRESETS)
     transcript = _transcript_from_texts(
         ["teste"],
         sentence_sec=1.0,
@@ -321,10 +322,10 @@ def test_legacy_presets_remain_available() -> None:
     for name in PRESETS:
         assert resolve_preset(name, 1920, 1080).name == name
     legacy = list_presets("all", include_legacy=True)
-    assert len(legacy) == 16
+    assert len(legacy) == 30
     assert {preset.name for preset in legacy} >= set(PRESETS)
-    assert len(list_presets("16:9")) == 5
-    assert len(list_presets("9:16")) == 5
+    assert len(list_presets("16:9")) == 12
+    assert len(list_presets("9:16")) == 12
     for preset in list_presets("16:9"):
         assert preset.orientation == "16:9"
     for preset in list_presets("9:16"):
@@ -1789,3 +1790,158 @@ def test_select_smart_moments_avoid_windows_keeps_coverage_band() -> None:
     )
     assert soft_only
     assert all(moment.start_sec >= 540.0 or moment.end_sec <= 0.0 for moment in soft_only)
+
+
+def test_all_twelve_elegant_styles_adapt_to_orientation_and_safe_area(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vf_core.contracts import safe_area_for
+
+    assert len(ELEGANT_PRESETS) == 12
+    assert set(DEFAULT_STYLE_ROTATION) == set(ELEGANT_PRESETS)
+    assert len(DEFAULT_STYLE_ROTATION) == 12
+    transcript = _transcript_from_texts(
+        ["teste"],
+        sentence_sec=1.0,
+        duration_sec=1.5,
+    )
+    for name in ELEGANT_PRESETS:
+        for orientation, width, height in (
+            ("16:9", 1920, 1080),
+            ("9:16", 1080, 1920),
+        ):
+            preset = resolve_preset(name, width, height)
+            safe = safe_area_for(
+                "portrait_9_16"
+                if orientation == "9:16"
+                else "landscape_16_9"
+            )
+            assert preset.name == name
+            assert preset.orientation == orientation
+            assert (preset.width, preset.height) == (width, height)
+            assert preset.margin_l >= safe.left_px
+            assert preset.margin_r >= safe.right_px
+            assert preset.margin_v >= safe.bottom_px
+            if preset.border_style == 3:
+                assert preset.active_scale_pct == 100
+                assert preset.max_lines == 1
+            if preset.border_style == 1:
+                assert preset.active_scale_pct <= 106
+                assert preset.outline <= 6.0
+            for color in (
+                preset.primary_ass_color,
+                preset.active_ass_color,
+                preset.outline_ass_color,
+                preset.back_ass_color,
+            ):
+                assert re.fullmatch(ASS_COLOR_PATTERN, color)
+            chunks = build_caption_chunks(
+                transcript,
+                preset=name,
+                width=width,
+                height=height,
+                tail_linger_sec=0.0,
+            )
+            ass_text = render_ass(chunks)
+            assert "[V4+ Styles]" in ass_text
+            fields = _style_line(ass_text, name)
+            assert int(fields[15]) == preset.border_style
+            assert int(fields[19]) >= safe.left_px
+            assert int(fields[20]) >= safe.right_px
+            assert int(fields[21]) >= safe.bottom_px
+    monkeypatch.setattr(presets, "_installed_font_keys", lambda: set())
+    for name in (
+        "minimal_clean",
+        "viral_box",
+        "studio_serif",
+        "bold_impact",
+        "podcast_warm",
+        "crimson_alert",
+        "mint_glass",
+    ):
+        preset = resolve_preset(name, 1920, 1080)
+        assert resolve_installed_font(preset) in (
+            preset.font_name,
+            *preset.font_fallbacks,
+        )
+    monkeypatch.setattr(
+        presets,
+        "_installed_font_keys",
+        lambda: {"dejavusans"},
+    )
+    assert (
+        resolve_installed_font(resolve_preset("studio_serif", 1920, 1080))
+        == "DejaVu Sans"
+    )
+    assert (
+        resolve_installed_font(resolve_preset("bold_impact", 1920, 1080))
+        == "DejaVu Sans"
+    )
+
+
+def test_style_rotation_uses_new_elegant_styles(tmp_path: Path) -> None:
+    transcript = _transcript_from_texts(_LONG_TEXTS)
+    moments = select_smart_caption_ranges(
+        transcript,
+        style_rotation=DEFAULT_STYLE_ROTATION,
+        max_moments=10,
+    )
+    body = [moment for moment in moments if not moment.is_hook]
+    assert body
+    assert all(moment.preset in DEFAULT_STYLE_ROTATION for moment in body)
+    assert len({moment.preset for moment in body}) >= 3
+
+    job_path = _pipeline_case(tmp_path, transcript, name="rotation-v12-job")
+    result = generate_captions_project(
+        output_dir=tmp_path / "rotation-v12-out",
+        job_state_path=job_path,
+        caption_mode="smart",
+        preset="editorial_gold",
+        smart_hook_preset="opus_punch",
+        smart_max_moments=10,
+        style_rotation=DEFAULT_STYLE_ROTATION,
+    )
+    body_presets = {
+        moment.preset
+        for moment in result.selected_moments
+        if not moment.is_hook
+    }
+    assert body_presets
+    assert body_presets.issubset(ELEGANT_PRESETS)
+    assert len(body_presets) >= 3
+    ass_text = Path(result.ass_path).read_text(encoding="utf-8")
+    assert any(
+        f"Style: {name}_media_bottom," in ass_text
+        for name in (
+            "minimal_clean",
+            "viral_box",
+            "studio_serif",
+            "bold_impact",
+            "podcast_warm",
+            "crimson_alert",
+            "mint_glass",
+        )
+    )
+    with pytest.raises(ValueError, match="unknown_caption_preset"):
+        select_smart_caption_ranges(
+            transcript,
+            style_rotation=["nao-existe"],
+        )
+
+
+def test_brand_theme_preserves_box_preset_rules() -> None:
+    for name in (
+        "viral_box",
+        "podcast_warm",
+        "mint_glass",
+    ):
+        preset = resolve_preset(name, 1080, 1920)
+        themed = apply_theme_to_preset(
+            preset,
+            load_brand_theme("bernardes_ai"),
+        )
+        assert themed.active_ass_color == "&H00EED322"
+        assert themed.font_fallbacks[0] == "Montserrat"
+        assert themed.border_style == 3
+        assert themed.active_scale_pct == 100
+        assert themed.max_lines == 1

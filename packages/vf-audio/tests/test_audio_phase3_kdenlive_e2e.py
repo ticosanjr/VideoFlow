@@ -2178,3 +2178,126 @@ def test_apply_music_tracks_seam_fades_and_short_sfx_gain_xml(
     assert xml_gains
     assert all(-21.0 - 1e-6 <= gain <= -14.0 + 1e-6 for gain in xml_gains)
     assert len({round(gain, 2) for gain in xml_gains}) >= 3
+
+def test_normalized_dialogue_long_uses_fast_single_pass_and_cache(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import time
+
+    from vf_audio import dialogue as dialogue_module
+
+    sample_rate = 48000
+    seconds = 122.0
+    frames = int(round(seconds * sample_rate))
+    t = np.arange(frames, dtype=np.float32) / sample_rate
+    signal = (
+        0.15 * np.sin(2.0 * np.pi * 220.0 * t)
+        + 0.08 * np.sin(2.0 * np.pi * 440.0 * t)
+    ).astype(np.float32)
+    signal *= (0.5 + 0.5 * np.sin(2.0 * np.pi * 0.05 * t)).astype(
+        np.float32
+    )
+    pcm = np.clip(np.rint(signal * 32767.0), -32768.0, 32767.0).astype(
+        "<i2"
+    )
+    stereo = np.stack([pcm, pcm], axis=1).reshape(-1)
+    source = tmp_path / "long_dialogue.wav"
+    with wave.open(str(source), "wb") as writer:
+        writer.setnchannels(2)
+        writer.setsampwidth(2)
+        writer.setframerate(sample_rate)
+        writer.writeframes(stereo.tobytes())
+    timeline = BaseTimeline(
+        source_video=str(source.resolve()),
+        edited_duration_sec=seconds,
+        profile=KdenliveProfile(
+            width=1280,
+            height=720,
+            fps_num=30,
+            fps_den=1,
+        ),
+        assets=[],
+        tracks=[
+            KdenliveTrackSpec(
+                name="A1",
+                kind="audio",
+                clips=[
+                    KdenliveClipItem(
+                        asset_id="source",
+                        timeline_in_frame=0,
+                        source_in_frame=0,
+                        duration_frames=int(round(seconds * 30.0)),
+                        av_group_key="cut-long",
+                    )
+                ],
+            )
+        ],
+    )
+
+    def _forbid_2pass(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("normalize_loudness_2pass must not run")
+
+    monkeypatch.setattr(
+        dialogue_module,
+        "normalize_loudness_2pass",
+        _forbid_2pass,
+    )
+    commands: list[str] = []
+    original_run = dialogue_module.run_ffmpeg_safe
+
+    def counting_run(command, **kwargs):
+        commands.append(" ".join(str(part) for part in command))
+        return original_run(command, **kwargs)
+
+    monkeypatch.setattr(dialogue_module, "run_ffmpeg_safe", counting_run)
+    shared_cache = tmp_path / "shared_audio_cache"
+    dest = tmp_path / "long_norm.wav"
+    started = time.perf_counter()
+    built = dialogue_module.build_normalized_dialogue_wav(
+        timeline,
+        dest,
+        target_lufs=-16.0,
+        true_peak_dbtp=-1.5,
+        voice_polish="clean",
+        shared_cache_dir=shared_cache,
+    )
+    elapsed = time.perf_counter() - started
+    assert elapsed < 15.0
+    assert dest.is_file()
+    with wave.open(str(dest), "rb") as reader:
+        assert reader.getnframes() == frames
+    assert any("alimiter=" in command for command in commands)
+    assert all("loudnorm" not in command for command in commands)
+    lufs, true_peak = measure_loudness(dest)
+    assert abs(lufs - (-16.0)) <= 1.0
+    assert true_peak <= -1.0
+    assert built["measured_lufs"] is not None
+    assert abs(float(built["measured_lufs"]) - (-16.0)) <= 1.0
+    assert built["true_peak_dbtp"] is not None
+    assert float(built["true_peak_dbtp"]) <= -1.0
+
+    def _forbid_ffmpeg(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("cache hit must not spawn ffmpeg")
+
+    monkeypatch.setattr(
+        dialogue_module,
+        "run_ffmpeg_safe",
+        _forbid_ffmpeg,
+    )
+    dest2 = tmp_path / "long_norm_cached.wav"
+    started_hit = time.perf_counter()
+    second = dialogue_module.build_normalized_dialogue_wav(
+        timeline,
+        dest2,
+        target_lufs=-16.0,
+        true_peak_dbtp=-1.5,
+        voice_polish="clean",
+        shared_cache_dir=shared_cache,
+    )
+    hit_elapsed = time.perf_counter() - started_hit
+    assert hit_elapsed < 0.5
+    assert dest2.is_file()
+    assert second["measured_lufs"] == built["measured_lufs"]
+    cached = list((shared_cache / "audio_cache").glob("dialogue_*.wav"))
+    assert len(cached) == 1

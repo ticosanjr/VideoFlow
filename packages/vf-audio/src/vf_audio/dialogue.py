@@ -38,6 +38,12 @@ _PCM48K_SAMPLE_RATE = 48000
 _PCM48K_CHANNELS = 2
 _PCM48K_BYTES_PER_FRAME = 4
 _STITCH_CHUNK_FRAMES = _PCM48K_SAMPLE_RATE * 5
+_FAST_DIALOGUE_THRESHOLD_SEC = 120.0
+_FAST_LUFS_NFFT = 16384
+_FAST_LUFS_OVERLAP = 1024
+_FAST_LUFS_BLOCK_SEC = 0.4
+_FAST_LUFS_STEP_SEC = 0.1
+_FAST_PROBE_CHUNK_SEC = 4.0
 
 
 def _audio_cache_root(
@@ -89,6 +95,367 @@ def _microfade_filter(duration_sec: float) -> str:
         f"afade=t=in:st=0:d={fade:.6f},"
         f"afade=t=out:st={max(0.0, duration - fade):.6f}:d={fade:.6f}"
     )
+
+
+def _read_wav_samples(path: Path) -> tuple[np.ndarray, int]:
+    """Read a PCM16/24/32 WAV into float32 channels ``(frames, channels)``."""
+    with wave.open(str(path), "rb") as reader:
+        channels = int(reader.getnchannels())
+        sample_width = int(reader.getsampwidth())
+        sample_rate = int(reader.getframerate())
+        raw = reader.readframes(reader.getnframes())
+    if channels <= 0 or sample_rate <= 0:
+        raise ValueError("invalid_dialogue_audio")
+    if sample_width == 2:
+        values = np.frombuffer(raw, dtype="<i2").astype(np.float32)
+        values /= 32768.0
+    elif sample_width == 3:
+        usable = len(raw) - (len(raw) % 3)
+        octets = (
+            np.frombuffer(raw[:usable], dtype=np.uint8)
+            .reshape(-1, 3)
+            .astype(np.int32)
+        )
+        values = (
+            octets[:, 0]
+            | (octets[:, 1] << 8)
+            | (octets[:, 2] << 16)
+        )
+        values = np.where(
+            values & 0x800000,
+            values - 0x1000000,
+            values,
+        ).astype(np.float32)
+        values /= 8388608.0
+    elif sample_width == 4:
+        values = np.frombuffer(raw, dtype="<i4").astype(np.float32)
+        values /= 2147483648.0
+    else:
+        raise ValueError("unsupported_dialogue_wav_width")
+    if values.size == 0:
+        return np.zeros((0, channels), dtype=np.float32), sample_rate
+    return values.reshape(-1, channels), sample_rate
+
+
+def _k_weighting_response(
+    nfft: int,
+    *,
+    sample_rate: int = _PCM48K_SAMPLE_RATE,
+) -> np.ndarray:
+    frequencies = np.fft.rfftfreq(nfft, d=1.0 / float(sample_rate))
+    z = np.exp(-2j * np.pi * frequencies / float(sample_rate))
+    shelf = (
+        (1.53512485958697 - 2.69169618940638 * z + 1.19839281085285 * z * z)
+        / (1.0 - 1.69065929318241 * z + 0.73248077421585 * z * z)
+    )
+    highpass = (
+        (1.0 - 2.0 * z + z * z)
+        / (1.0 - 1.99004745483398 * z + 0.99007225036621 * z * z)
+    )
+    return shelf * highpass
+
+
+def _k_weight_filter(
+    samples: np.ndarray,
+    *,
+    sample_rate: int = _PCM48K_SAMPLE_RATE,
+) -> np.ndarray:
+    frames = int(samples.shape[0])
+    if frames <= 0:
+        return samples.astype(np.float32, copy=True)
+    if sample_rate != _PCM48K_SAMPLE_RATE:
+        raise ValueError("unsupported_dialogue_sample_rate")
+    nfft = _FAST_LUFS_NFFT
+    overlap = _FAST_LUFS_OVERLAP
+    hop = nfft - overlap
+    response = _k_weighting_response(nfft, sample_rate=sample_rate)
+    filtered = np.empty(
+        (frames, samples.shape[1]),
+        dtype=np.float32,
+    )
+    zeros = np.zeros(overlap, dtype=np.float32)
+    tail = np.zeros(hop, dtype=np.float32)
+    for channel in range(samples.shape[1]):
+        source = samples[:, channel].astype(np.float32, copy=False)
+        padded = np.concatenate([zeros, source, tail])
+        position = 0
+        output_position = 0
+        while output_position < frames:
+            block = padded[position : position + nfft]
+            if block.size < nfft:
+                block = np.pad(block, (0, nfft - block.size))
+            transformed = np.fft.irfft(
+                np.fft.rfft(block) * response,
+                n=nfft,
+            )
+            valid = transformed[overlap : overlap + hop]
+            take = min(hop, frames - output_position)
+            filtered[output_position : output_position + take, channel] = (
+                valid[:take]
+            )
+            output_position += take
+            position += hop
+    return filtered
+
+
+def _integrated_loudness_samples(
+    samples: np.ndarray,
+    *,
+    sample_rate: int = _PCM48K_SAMPLE_RATE,
+) -> float:
+    filtered = _k_weight_filter(samples, sample_rate=sample_rate)
+    frames = int(filtered.shape[0])
+    if frames <= 0:
+        return -math.inf
+    block = max(1, int(round(_FAST_LUFS_BLOCK_SEC * sample_rate)))
+    step = max(1, int(round(_FAST_LUFS_STEP_SEC * sample_rate)))
+    squared = np.sum(
+        filtered.astype(np.float64) ** 2,
+        axis=1,
+    )
+    chunk_count = frames // step
+    if chunk_count <= 0 or frames < block:
+        mean_square = float(np.mean(squared)) if squared.size else 0.0
+    else:
+        chunk_energy = squared[: chunk_count * step].reshape(
+            chunk_count,
+            step,
+        ).sum(axis=1)
+        window_chunks = max(1, block // step)
+        if window_chunks > chunk_count:
+            mean_square = float(np.mean(squared))
+        else:
+            cumulative = np.concatenate(
+                [[0.0], np.cumsum(chunk_energy)]
+            )
+            block_energies = (
+                cumulative[window_chunks:]
+                - cumulative[:-window_chunks]
+            ) / float(block)
+            positive = block_energies[block_energies > 0.0]
+            if positive.size == 0:
+                return -math.inf
+            block_loudness = -0.691 + 10.0 * np.log10(positive)
+            absolute = block_loudness > -70.0
+            if not np.any(absolute):
+                return -math.inf
+            absolute_energy = positive[absolute]
+            absolute_loudness = block_loudness[absolute]
+            ungated = -0.691 + 10.0 * math.log10(
+                float(np.mean(absolute_energy))
+            )
+            relative = absolute_loudness > (ungated - 10.0)
+            gated_energy = (
+                absolute_energy[relative]
+                if np.any(relative)
+                else absolute_energy
+            )
+            mean_square = float(np.mean(gated_energy))
+    if mean_square <= 0.0:
+        return -math.inf
+    return -0.691 + 10.0 * math.log10(mean_square)
+
+
+def _loudness_and_peak_fast(path: Path) -> tuple[float, float]:
+    samples, sample_rate = _read_wav_samples(path)
+    loudness = _integrated_loudness_samples(
+        samples,
+        sample_rate=sample_rate,
+    )
+    peak = float(np.max(np.abs(samples))) if samples.size else 0.0
+    true_peak = 20.0 * math.log10(peak) if peak > 0.0 else -math.inf
+    return loudness, true_peak
+
+
+def _write_pcm16_wav(
+    path: Path,
+    samples: np.ndarray,
+    *,
+    sample_rate: int = _PCM48K_SAMPLE_RATE,
+) -> None:
+    channels = int(samples.shape[1]) if samples.ndim == 2 else 1
+    pcm = np.clip(
+        np.rint(samples.reshape(-1) * 32768.0),
+        -32768.0,
+        32767.0,
+    ).astype("<i2")
+    with wave.open(str(path), "wb") as writer:
+        writer.setnchannels(channels)
+        writer.setsampwidth(2)
+        writer.setframerate(sample_rate)
+        writer.writeframes(pcm.tobytes())
+
+
+def _polish_loudness_delta(
+    samples: np.ndarray,
+    *,
+    sample_rate: int,
+    polish_graph: str,
+    work_dir: Path,
+    ffmpeg: str,
+    timeout: float,
+) -> float:
+    if not polish_graph or samples.size == 0:
+        return 0.0
+    frames = int(samples.shape[0])
+    chunk_frames = min(
+        frames,
+        max(1, int(round(_FAST_PROBE_CHUNK_SEC * sample_rate))),
+    )
+    if frames <= chunk_frames * 3:
+        selected = samples
+    else:
+        starts = [
+            0,
+            max(0, (frames - chunk_frames) // 2),
+            max(0, frames - chunk_frames),
+        ]
+        selected = np.concatenate(
+            [samples[start : start + chunk_frames] for start in starts],
+            axis=0,
+        )
+    raw_probe = work_dir / "polish_probe_raw.wav"
+    polished_probe = work_dir / "polish_probe_out.wav"
+    _write_pcm16_wav(raw_probe, selected, sample_rate=sample_rate)
+    raw_loudness = _integrated_loudness_samples(
+        selected,
+        sample_rate=sample_rate,
+    )
+    if not math.isfinite(raw_loudness):
+        return 0.0
+    try:
+        run_ffmpeg_safe(
+            [
+                ffmpeg,
+                "-y",
+                "-i",
+                str(raw_probe),
+                "-af",
+                polish_graph,
+                "-c:a",
+                "pcm_s16le",
+                "-ar",
+                str(sample_rate),
+                str(polished_probe),
+            ],
+            timeout=max(1.0, min(30.0, float(timeout))),
+            stage="vf_audio_dialogue_polish_probe",
+        )
+        polished_samples, polished_rate = _read_wav_samples(polished_probe)
+    except (CoreMediaError, OSError, ValueError, wave.Error):
+        return 0.0
+    polished_loudness = _integrated_loudness_samples(
+        polished_samples,
+        sample_rate=polished_rate,
+    )
+    if not (math.isfinite(raw_loudness) and math.isfinite(polished_loudness)):
+        return 0.0
+    return polished_loudness - raw_loudness
+
+
+def _normalize_dialogue_fast(
+    stitched: Path,
+    temporary: Path,
+    *,
+    ffmpeg: str,
+    polish_graph: str,
+    target_lufs: float,
+    true_peak_dbtp: float,
+    work_dir: Path,
+    deadline: float,
+) -> tuple[float, float]:
+    """One-pass linear gain + limiter normalization for long dialogue."""
+    def _remaining() -> float:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.0:
+            raise TimeoutError("dialogue_normalize_timeout")
+        return remaining
+
+    samples, sample_rate = _read_wav_samples(stitched)
+    raw_loudness = _integrated_loudness_samples(
+        samples,
+        sample_rate=sample_rate,
+    )
+    if math.isfinite(raw_loudness):
+        delta = _polish_loudness_delta(
+            samples,
+            sample_rate=sample_rate,
+            polish_graph=polish_graph,
+            work_dir=work_dir,
+            ffmpeg=ffmpeg,
+            timeout=_remaining(),
+        )
+        estimated = raw_loudness + delta
+        gain_db = max(
+            -24.0,
+            min(24.0, float(target_lufs) - float(estimated)),
+        )
+    else:
+        gain_db = 0.0
+    limiter_db = min(float(true_peak_dbtp) - 0.5, -1.0)
+    filter_parts: list[str] = []
+    if polish_graph:
+        filter_parts.append(polish_graph)
+    filter_parts.extend(
+        [
+            f"volume={gain_db:.3f}dB",
+            (
+                f"alimiter=limit={limiter_db:.3f}dB:"
+                "level=false:latency=true"
+            ),
+            f"aresample={sample_rate}",
+        ]
+    )
+    run_ffmpeg_safe(
+        [
+            ffmpeg,
+            "-y",
+            "-i",
+            str(stitched),
+            "-af",
+            ",".join(filter_parts),
+            "-c:a",
+            "pcm_s16le",
+            "-ar",
+            str(sample_rate),
+            str(temporary),
+        ],
+        timeout=_remaining(),
+        stage="vf_audio_dialogue_fast_normalize",
+    )
+    measured, true_peak = _loudness_and_peak_fast(temporary)
+    if math.isfinite(measured):
+        correction = float(target_lufs) - measured
+        if abs(correction) > 0.35 and abs(correction) <= 6.0:
+            corrected = work_dir / f"corrected_{uuid4().hex}.wav"
+            try:
+                run_ffmpeg_safe(
+                    [
+                        ffmpeg,
+                        "-y",
+                        "-i",
+                        str(temporary),
+                        "-af",
+                        (
+                            f"volume={correction:.3f}dB,"
+                            f"alimiter=limit={limiter_db:.3f}dB:"
+                            "level=false:latency=true,"
+                            f"aresample={sample_rate}"
+                        ),
+                        "-c:a",
+                        "pcm_s16le",
+                        "-ar",
+                        str(sample_rate),
+                        str(corrected),
+                    ],
+                    timeout=_remaining(),
+                    stage="vf_audio_dialogue_fast_correction",
+                )
+                corrected.replace(temporary)
+                measured, true_peak = _loudness_and_peak_fast(temporary)
+            finally:
+                corrected.unlink(missing_ok=True)
+    return measured, true_peak
 
 
 def _skipped_result() -> dict[str, Any]:
@@ -654,8 +1021,17 @@ def build_normalized_dialogue_wav(
                     _measured = None
             if _measured is None:
                 try:
-                    _measured, _measured_tp = measure_loudness(dest)
-                except CoreMediaError:
+                    if expected_duration > _FAST_DIALOGUE_THRESHOLD_SEC:
+                        _measured, _measured_tp = _loudness_and_peak_fast(
+                            dest
+                        )
+                        if not math.isfinite(float(_measured)):
+                            _measured = None
+                        if not math.isfinite(float(_measured_tp)):
+                            _measured_tp = None
+                    else:
+                        _measured, _measured_tp = measure_loudness(dest)
+                except (CoreMediaError, OSError, ValueError, wave.Error):
                     _measured, _measured_tp = None, None
             _final_probe = probe_media(dest)
             return {
@@ -694,6 +1070,9 @@ def build_normalized_dialogue_wav(
         return remaining
 
     temporary = dest.with_name(f"{dest.stem}.tmp.{uuid4().hex}.wav")
+    _used_fast_path = False
+    _fast_measured_lufs: float | None = None
+    _fast_measured_tp: float | None = None
     try:
         ffmpeg = find_ffmpeg()
         with tempfile.TemporaryDirectory(prefix="vf_audio_dialogue_norm_") as raw_dir:
@@ -763,18 +1142,33 @@ def build_normalized_dialogue_wav(
                 if voice_polish not in polish_graphs:
                     raise ValueError("invalid_voice_polish")
                 polish_graph = polish_graphs[voice_polish]
-            # Fused polish+loudnorm via the shared core implementation:
-            # the polish graph runs inside both loudnorm passes as
-            # pre_filter (no intermediate polished.wav round-trip and
-            # no manual loudnorm stderr JSON parsing here).
-            normalize_loudness_2pass(
-                stitched,
-                temporary,
-                target_lufs=float(target_lufs),
-                true_peak_dbtp=float(true_peak_dbtp),
-                sample_rate=48000,
-                pre_filter=polish_graph,
-            )
+            if expected_duration > _FAST_DIALOGUE_THRESHOLD_SEC:
+                _fast_measured_lufs, _fast_measured_tp = (
+                    _normalize_dialogue_fast(
+                        stitched,
+                        temporary,
+                        ffmpeg=ffmpeg,
+                        polish_graph=polish_graph,
+                        target_lufs=float(target_lufs),
+                        true_peak_dbtp=float(true_peak_dbtp),
+                        work_dir=work_dir,
+                        deadline=deadline,
+                    )
+                )
+                _used_fast_path = True
+            else:
+                # Fused polish+loudnorm via the shared core implementation:
+                # the polish graph runs inside both loudnorm passes as
+                # pre_filter (no intermediate polished.wav round-trip and
+                # no manual loudnorm stderr JSON parsing here).
+                normalize_loudness_2pass(
+                    stitched,
+                    temporary,
+                    target_lufs=float(target_lufs),
+                    true_peak_dbtp=float(true_peak_dbtp),
+                    sample_rate=48000,
+                    pre_filter=polish_graph,
+                )
         probe = probe_media(temporary)
         if not probe.has_audio or probe.duration_sec <= 0:
             raise ValueError("invalid_dialogue_audio")
@@ -783,13 +1177,27 @@ def build_normalized_dialogue_wav(
         temporary.replace(dest)
         if _cache_path is not None:
             link_or_copy_file(dest, _cache_path)
-            _measured_final, _tp_final = measure_loudness(dest)
+            if _used_fast_path:
+                _measured_final = _fast_measured_lufs
+                _tp_final = _fast_measured_tp
+            else:
+                _measured_final, _tp_final = measure_loudness(dest)
             write_text_atomic(
                 _cache_path.with_suffix(".json"),
                 json.dumps(
                     {
-                        "measured_lufs": round(float(_measured_final), 2),
-                        "true_peak_dbtp": round(float(_tp_final), 2),
+                        "measured_lufs": (
+                            round(float(_measured_final), 2)
+                            if _measured_final is not None
+                            and math.isfinite(float(_measured_final))
+                            else None
+                        ),
+                        "true_peak_dbtp": (
+                            round(float(_tp_final), 2)
+                            if _tp_final is not None
+                            and math.isfinite(float(_tp_final))
+                            else None
+                        ),
                     },
                     ensure_ascii=False,
                     indent=2,
@@ -802,10 +1210,14 @@ def build_normalized_dialogue_wav(
     finally:
         temporary.unlink(missing_ok=True)
     final_probe = probe_media(dest)
-    try:
-        measured_lufs, measured_tp = measure_loudness(dest)
-    except CoreMediaError:
-        measured_lufs, measured_tp = None, None
+    if _used_fast_path:
+        measured_lufs = _fast_measured_lufs
+        measured_tp = _fast_measured_tp
+    else:
+        try:
+            measured_lufs, measured_tp = measure_loudness(dest)
+        except CoreMediaError:
+            measured_lufs, measured_tp = None, None
     return {
         "path": str(dest.resolve()),
         "duration_sec": final_probe.duration_sec,

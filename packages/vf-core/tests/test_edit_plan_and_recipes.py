@@ -808,3 +808,71 @@ def test_broll_vault_tags_allows_query_only_with_empty_vault_enum() -> None:
         validate_edit_plan(invented_tag, _recipe(), empty_enum, 60.0)
     )
     assert "tag_not_in_vault_enum" in invented_codes
+
+
+def test_broll_intent_kind_contract_is_strict_and_camera_fx_overlap_fails() -> None:
+    for kind in ("video", "image", "auto"):
+        intent = BrollIntent(
+            slot_id=f"b-{kind}",
+            start_sec=1.0,
+            end_sec=4.0,
+            source="vault_tags",
+            kind=kind,
+            query="tecnologia",
+            reason="tipo explícito",
+        )
+        assert intent.kind == kind
+
+    default_intent = BrollIntent(
+        slot_id="b-default",
+        start_sec=1.0,
+        end_sec=4.0,
+        source="vault_tags",
+        query="tecnologia",
+        reason="default",
+    )
+    assert default_intent.kind == "auto"
+
+    with pytest.raises(ValidationError):
+        BrollIntent(
+            slot_id="b-invalid",
+            start_sec=1.0,
+            end_sec=4.0,
+            source="vault_tags",
+            kind="invalid",  # type: ignore[arg-type]
+            query="tecnologia",
+        )
+    with pytest.raises(ValidationError):
+        BrollIntent(
+            slot_id="b-extra",
+            start_sec=1.0,
+            end_sec=4.0,
+            source="vault_tags",
+            kind="video",
+            query="tecnologia",
+            surprise=True,
+        )
+
+    overlap = _plan(
+        brolls=[],
+        mographs=[],
+        camera_fx=[
+            CameraFxIntent(
+                slot_id="fx1",
+                start_sec=0.0,
+                end_sec=3.0,
+                effect="zoom_in",
+                reason="a",
+            ),
+            CameraFxIntent(
+                slot_id="fx2",
+                start_sec=2.5,
+                end_sec=5.0,
+                effect="zoom_out",
+                reason="b",
+            ),
+        ],
+    )
+    assert "track_overlap_v1" in _codes(
+        validate_edit_plan(overlap, _recipe(), _vault_enum(), 60.0)
+    )

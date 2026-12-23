@@ -55,6 +55,75 @@ _PROMPT_PREFIXES = {
     "es": "Tema y términos de este video:",
 }
 _PROMPT_MAX_CHARS = 850
+ASR_FLAG_HYGIENE_VERSION = 2
+_INTERNAL_STUTTER_STOPLIST = frozenset(
+    {
+        "muito",
+        "bem",
+        "mais",
+        "ja",
+        "devagar",
+        "pouco",
+        "nao",
+        "sem",
+        "nem",
+        "nunca",
+    }
+)
+
+
+def _internal_stutter_token(token: str) -> str:
+    decomposed = unicodedata.normalize("NFKD", str(token or ""))
+    stripped = "".join(
+        character
+        for character in decomposed
+        if not unicodedata.combining(character)
+    )
+    return stripped.casefold()
+
+
+def _internal_stutter_tokens(text: str) -> list[str]:
+    tokens: list[str] = []
+    for raw in re.findall(r"[^\W_]+", str(text or ""), flags=re.UNICODE):
+        token = _internal_stutter_token(raw)
+        if len(token) >= 2 and token.isalpha():
+            tokens.append(token)
+    return tokens
+
+
+def internal_stutter_present(text: str) -> bool:
+    """True only for two adjacent identical alphabetic tokens (len >= 2)."""
+    tokens = _internal_stutter_tokens(text)
+    for left, right in zip(tokens, tokens[1:], strict=False):
+        if left != right or left in _INTERNAL_STUTTER_STOPLIST:
+            continue
+        return True
+    return False
+
+
+def sanitize_internal_stutter_flags(payload: Any) -> Any:
+    """Drop stale ``INTERNAL_STUTTER`` flags from cached clip/word payloads."""
+    if isinstance(payload, Mapping):
+        updated = {
+            key: sanitize_internal_stutter_flags(value)
+            for key, value in payload.items()
+        }
+        flags = updated.get("flags")
+        if isinstance(flags, list) and "INTERNAL_STUTTER" in flags:
+            text = str(
+                updated.get("text")
+                or updated.get("word")
+                or updated.get("snippet")
+                or ""
+            )
+            if not internal_stutter_present(text):
+                updated["flags"] = [
+                    flag for flag in flags if flag != "INTERNAL_STUTTER"
+                ]
+        return updated
+    if isinstance(payload, list):
+        return [sanitize_internal_stutter_flags(item) for item in payload]
+    return payload
 
 
 @dataclass(frozen=True)
@@ -1057,14 +1126,19 @@ def _shared_decup_segments(
                 int(group[-1].end_sample),
                 start_sample + 1,
             )
+            segment_text = " ".join(word.text for word in group)
             segments.append(
                 {
                     "clip_id": index,
                     "kind": "speech",
                     "start_sample": start_sample,
                     "end_sample": end_sample,
-                    "text": " ".join(word.text for word in group),
-                    "flags": [],
+                    "text": segment_text,
+                    "flags": (
+                        ["INTERNAL_STUTTER"]
+                        if internal_stutter_present(segment_text)
+                        else []
+                    ),
                     "peak_db": -20.0,
                     "retake_group": None,
                     "no_speech_prob": float(group[0].no_speech_prob),
@@ -1116,6 +1190,7 @@ def _shared_decup_cache_payload(
         "compute_type": result.compute_type,
         "chunk_count": int(result.chunk_count),
         "batch_count": int(result.chunk_count),
+        "flag_hygiene_version": ASR_FLAG_HYGIENE_VERSION,
         "vad_probs_10ms": [
             round(float(value), 6)
             for value in np.asarray(
@@ -1140,6 +1215,7 @@ def _restore_shared_decup_result(
     language: str = "pt",
     audio_duration_sec: float,
 ) -> AsrTranscriptionResult | None:
+    payload = sanitize_internal_stutter_flags(payload)
     raw_words = payload.get("words")
     if not isinstance(raw_words, list):
         return None

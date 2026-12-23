@@ -76,11 +76,32 @@ _HIGH_RETENTION_MOGRAPH_SEQUENCE: tuple[str, ...] = (
 )
 _HIGH_RETENTION_CAPTION_STYLES: tuple[str, ...] = (
     "editorial_gold",
+    "minimal_clean",
+    "viral_box",
+    "studio_serif",
+    "podcast_warm",
     "cyber_neon",
     "cinema_pill",
+    "bold_impact",
+    "crimson_alert",
+    "mint_glass",
     "mono_terminal",
     "opus_punch",
 )
+_SHOWCASE_SHORT_CAPTION_PRESETS: dict[str, str] = {
+    "short_derived_9x16": "viral_box",
+    "short_standalone_9x16": "bold_impact",
+    "short_01": "opus_punch",
+    "short_02": "podcast_warm",
+    "short_03": "crimson_alert",
+}
+
+
+def _showcase_short_caption_preset(short_name: str) -> str:
+    return _SHOWCASE_SHORT_CAPTION_PRESETS.get(
+        str(short_name or "").strip(),
+        "opus_punch",
+    )
 _HIGH_RETENTION_CAPTION_SIZES: tuple[str, ...] = (
     "grande",
     "media",
@@ -99,6 +120,10 @@ _HIGH_RETENTION_KEN_BURNS: tuple[str, ...] = (
     "static",
 )
 _MIN_CAMERA_FX_SPACING_SEC = 2.5
+
+
+def _max_camera_fx_windows(duration: float) -> int:
+    return max(1, int((float(duration) - 6.0) // 6.0))
 _MOGRAPH_READABLE_FLOORS: dict[str, float] = {
     "lower_third": 4.5,
     "kpi_counter": 4.5,
@@ -2085,6 +2110,56 @@ def _select_distinct_source_candidate(
     return candidate, index + 1, 5.0 * float(reuse_counts[key])
 
 
+def _evenly_spaced_items(
+    items: Sequence[Any],
+    count: int,
+) -> list[Any]:
+    ordered = list(items)
+    if count <= 0 or not ordered:
+        return []
+    if count >= len(ordered):
+        return ordered
+    if count == 1:
+        return [ordered[0]]
+    selected: list[int] = []
+    for index in range(count):
+        position = int(round(index * (len(ordered) - 1) / (count - 1)))
+        if position not in selected:
+            selected.append(position)
+    cursor = 0
+    while len(selected) < count and cursor < len(ordered):
+        if cursor not in selected:
+            selected.append(cursor)
+        cursor += 1
+    return [ordered[index] for index in sorted(selected[:count])]
+
+
+def _broll_pool_capacity(
+    videos: Sequence[Mapping[str, Any]],
+    images: Sequence[Mapping[str, Any]],
+    api_pool: Sequence[Mapping[str, Any]],
+) -> tuple[int, int]:
+    vault_video_keys = {
+        f"vault:{item.get('id')}" for item in videos if item.get("id")
+    }
+    vault_image_keys = {
+        f"vault:{item.get('id')}" for item in images if item.get("id")
+    }
+    api_video_keys: set[str] = set()
+    api_image_keys: set[str] = set()
+    for candidate in api_pool:
+        kind = _record_kind(candidate, "video")
+        key = _api_candidate_source_key(candidate)
+        if kind == "video":
+            api_video_keys.add(key)
+        elif kind == "image":
+            api_image_keys.add(key)
+    return (
+        len(vault_video_keys | api_video_keys),
+        len(vault_image_keys | api_image_keys),
+    )
+
+
 def _mograph_context_params(
     template: str,
     excerpt_text: str,
@@ -2691,14 +2766,23 @@ def build_api_broll_queries(
             fallback_index=len(queries),
         )
         key = query.casefold()
-        if not key or key in seen:
+        if not key:
             continue
+        if key in seen:
+            variant_index = len(queries) + 1
+            query = sanitize_search_query_en(
+                f"{query} scene {variant_index}",
+                fallback_index=variant_index,
+            )
+            key = query.casefold()
+            if key in seen:
+                continue
         seen.add(key)
         queries.append(
             {
                 "query": query,
                 "kind": "video" if len(queries) % 2 == 0 else "image",
-                "limit": 6,
+                "limit": 8,
                 "orientation": "landscape",
                 "context_text": text[:200],
             }
@@ -2713,7 +2797,7 @@ def build_api_broll_queries(
                     fallback_index=0,
                 ),
                 "kind": "video",
-                "limit": 6,
+                "limit": 8,
                 "orientation": "landscape",
                 "context_text": "",
             }
@@ -2762,7 +2846,10 @@ def search_showcase_api_brolls(
     eligible_windows = (
         _high_retention_windows(duration, []) if duration > 0 else []
     )
-    query_target = max(max_queries, 2 * len(eligible_windows))
+    query_target = max(
+        max_queries,
+        2 * len(eligible_windows) + 2,
+    )
     queries = build_api_broll_queries(
         transcript,
         max_queries=query_target,
@@ -2791,7 +2878,7 @@ def search_showcase_api_brolls(
         "--orientation",
         "landscape",
         "--limit",
-        "6",
+        "8",
         "--source-mode",
         "vault_first",
         "--allow-external-fallback",
@@ -3759,6 +3846,7 @@ def build_high_retention_showcase_plan(
                     "start_sec": round(slot_start, 3),
                     "end_sec": round(slot_end, 3),
                     "source": "vault_id",
+                    "kind": kind,
                     "vault_asset_id": int(record.get("id") or 0),
                     "required_tags": [tag] if tag else [],
                     "query": _sentence_excerpt(slot_start, slot_end),
@@ -3810,22 +3898,78 @@ def build_high_retention_showcase_plan(
             1,
             min(
                 len(allowed_effects),
-                max(1, int(round(len(allowed_effects) * resolved_duration / 90.0))),
+                _max_camera_fx_windows(resolved_duration),
+                max(
+                    1,
+                    int(
+                        round(
+                            len(allowed_effects)
+                            * resolved_duration
+                            / 90.0
+                        )
+                    ),
+                ),
             ),
         )
         camera_effects = (allowed_effects or list(_REQUIRED_CAMERA_FX))[
             :camera_count
         ]
-        per_camera = max(
-            0.12,
-            min(1.5, (resolved_duration - 0.2) / max(1, len(camera_effects))),
+        window_margin = 0.08
+        camera_end_limit = max(
+            window_margin + 0.05,
+            resolved_duration - 0.5,
         )
-        for index, effect in enumerate(camera_effects):
-            start = min(
-                resolved_duration - 0.1,
-                0.08 + index * per_camera,
+        if len(camera_effects) == 1:
+            per_camera = max(
+                0.12,
+                min(
+                    1.5,
+                    (resolved_duration - 0.2) / max(1, len(camera_effects)),
+                ),
             )
-            end = min(resolved_duration, start + max(0.1, per_camera - 0.04))
+            camera_windows = [
+                (
+                    window_margin,
+                    min(
+                        camera_end_limit,
+                        window_margin + max(0.1, per_camera - 0.04),
+                    ),
+                )
+            ]
+        else:
+            available = max(
+                0.0,
+                camera_end_limit - window_margin,
+            )
+            min_gap = _MIN_CAMERA_FX_SPACING_SEC
+            per_camera = min(
+                4.5,
+                max(
+                    0.5,
+                    (
+                        available
+                        - min_gap * (len(camera_effects) - 1)
+                    )
+                    / len(camera_effects),
+                ),
+            )
+            step = (
+                (available - per_camera) / (len(camera_effects) - 1)
+                if len(camera_effects) > 1
+                else 0.0
+            )
+            camera_windows = [
+                (
+                    window_margin + index * step,
+                    min(
+                        camera_end_limit,
+                        window_margin + index * step + per_camera,
+                    ),
+                )
+                for index in range(len(camera_effects))
+            ]
+        for index, effect in enumerate(camera_effects):
+            start, end = camera_windows[index]
             if end <= start:
                 continue
             camera_payload.append(
@@ -3843,7 +3987,28 @@ def build_high_retention_showcase_plan(
             resolved_duration,
             screen_windows,
         )
-        broll_count = max(0, 2 * len(eligible_windows))
+        video_capacity, image_capacity = _broll_pool_capacity(
+            videos,
+            images,
+            api_pool,
+        )
+        max_broll_pairs = max(0, min(video_capacity, image_capacity))
+        desired_broll_pairs = min(len(eligible_windows), max_broll_pairs)
+        selected_broll_windows = _evenly_spaced_items(
+            eligible_windows,
+            desired_broll_pairs,
+        )
+        if desired_broll_pairs < len(eligible_windows):
+            import warnings as _warnings
+
+            _warnings.warn(
+                "broll_pool_limited: "
+                f"pairs={desired_broll_pairs}<windows={len(eligible_windows)} "
+                f"videos={video_capacity} images={image_capacity}",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+        broll_count = max(0, 2 * desired_broll_pairs)
         camera_count = (
             len(allowed_effects)
             if resolved_duration >= 90.0
@@ -3854,6 +4019,10 @@ def build_high_retention_showcase_plan(
                     int(round(len(allowed_effects) * resolved_duration / 90.0)),
                 ),
             )
+        )
+        camera_count = min(
+            camera_count,
+            _max_camera_fx_windows(resolved_duration),
         )
         mograph_target = (
             max(8, int(math.ceil(resolved_duration / 45.0)))
@@ -3947,13 +4116,14 @@ def build_high_retention_showcase_plan(
                 ),
             )
 
-        for window_start, window_end in eligible_windows:
+        for window_start, window_end in selected_broll_windows:
             window_span = max(0.0, window_end - window_start)
             video_target = window_start + min(
                 0.25,
                 max(0.05, window_span * 0.02),
             )
             image_target = window_start + max(0.5, window_span * 0.56)
+            pair_choices: list[tuple[int, str]] = []
             for kind, target in (
                 ("video", video_target),
                 ("image", image_target),
@@ -3964,9 +4134,15 @@ def build_high_retention_showcase_plan(
                     target=target,
                 )
                 if chosen is None:
-                    continue
-                broll_slot_map[chosen] = kind
+                    break
+                pair_choices.append((chosen, kind))
                 remaining_indices.remove(chosen)
+            if len(pair_choices) == 2:
+                for chosen, kind in pair_choices:
+                    broll_slot_map[chosen] = kind
+            else:
+                for chosen, _kind in pair_choices:
+                    remaining_indices.append(chosen)
         while len(broll_slot_map) < broll_count and remaining_indices:
             free = [
                 index
@@ -4096,7 +4272,7 @@ def build_high_retention_showcase_plan(
                 )
         api_used_by_kind: dict[str, int] = {}
         used_source_keys: set[str] = set()
-        source_reuse_counts: dict[str, int] = {}
+        used_broll_queries: set[str] = set()
         broll_index = 0
         for slot_index in sorted(broll_slot_map):
             kind = broll_slot_map[slot_index]
@@ -4134,51 +4310,45 @@ def build_high_retention_showcase_plan(
             if end <= start:
                 continue
             records = videos if kind == "video" else images
-            if records:
-                unused_record = next(
+            kind_api_candidates = api_candidates_by_kind.get(kind, [])
+            api_candidate: dict[str, Any] | None = None
+            record: dict[str, Any] | None = None
+            source_in_sec = 0.0
+            unused_api = [
+                candidate
+                for candidate in kind_api_candidates
+                if _api_candidate_source_key(candidate) not in used_source_keys
+            ]
+            if unused_api:
+                cursor = api_used_by_kind.get(kind, 0)
+                api_candidate = unused_api[cursor % len(unused_api)]
+                api_used_by_kind[kind] = cursor + 1
+                used_source_keys.add(
+                    _api_candidate_source_key(api_candidate)
+                )
+            else:
+                record = next(
                     (
                         item
-                        for offset in range(len(records))
-                        for item in (
-                            records[(broll_index + offset) % len(records)],
-                        )
+                        for item in records
                         if f"vault:{item.get('id')}" not in used_source_keys
                     ),
                     None,
                 )
-                if unused_record is not None:
-                    record = unused_record
-                    used_source_keys.add(f"vault:{record.get('id')}")
-                else:
-                    record = records[broll_index % len(records)]
-                    key = f"vault:{record.get('id')}"
-                    source_reuse_counts[key] = (
-                        source_reuse_counts.get(key, 0) + 1
-                    )
-            else:
-                record = {
-                    "id": 13 if kind == "video" else 23,
-                    "tags": [],
-                }
-            kind_api_candidates = api_candidates_by_kind.get(kind, [])
-            api_candidate: dict[str, Any] | None = None
-            source_in_sec = 0.0
-            if kind_api_candidates:
-                api_candidate, next_cursor, source_in_sec = (
-                    _select_distinct_source_candidate(
-                        kind_api_candidates,
-                        cursor=api_used_by_kind.get(kind, 0),
-                        used_keys=used_source_keys,
-                        reuse_counts=source_reuse_counts,
-                    )
-                )
-                api_used_by_kind[kind] = next_cursor
+                if record is None:
+                    continue
+                used_source_keys.add(f"vault:{record.get('id')}")
             if api_candidate is not None:
                 query = str(
                     api_candidate.get("query")
                     or api_candidate.get("title")
                     or _sentence_excerpt(start, end)
-                )
+                ).strip()
+                if not query:
+                    query = _sentence_excerpt(start, end)
+                if query.casefold() in used_broll_queries:
+                    query = f"{query} scene {broll_index + 1}"
+                used_broll_queries.add(query.casefold())
                 provider = str(api_candidate.get("provider") or "api")
                 if source_in_sec > 0.0:
                     raw_duration = _as_float(
@@ -4204,6 +4374,7 @@ def build_high_retention_showcase_plan(
                     "start_sec": round(start, 3),
                     "end_sec": round(end, 3),
                     "source": "vault_tags",
+                    "kind": kind,
                     "vault_asset_id": None,
                     "required_tags": [],
                     "query": query,
@@ -4228,6 +4399,7 @@ def build_high_retention_showcase_plan(
                     "start_sec": round(start, 3),
                     "end_sec": round(end, 3),
                     "source": "vault_id",
+                    "kind": kind,
                     "vault_asset_id": int(record.get("id") or 0) or None,
                     "required_tags": [tag] if tag else [],
                     "query": _sentence_excerpt(start, end),
@@ -4308,7 +4480,7 @@ def build_high_retention_showcase_plan(
             )
             end = min(
                 end,
-                resolved_duration,
+                max(0.0, resolved_duration - 0.5),
                 start + 5.0 - 0.05,
             )
             if camera_index + 1 < len(camera_slots):
@@ -4472,6 +4644,10 @@ def build_high_retention_showcase_plan(
             )
             payload["required_tags"] = [tag] if tag else []
             music_payload.append(payload)
+    camera_payload = _guard_camera_fx_slots(
+        camera_payload,
+        resolved_duration,
+    )
     plan_payload = {
         "schema_version": 1,
         "recipe_slug": recipe_slug,
@@ -4514,6 +4690,79 @@ def build_high_retention_showcase_plan(
     return plan
 
 
+def _guard_camera_fx_slots(
+    slots: Sequence[Mapping[str, Any]],
+    duration: float,
+) -> list[dict[str, Any]]:
+    """Sort camera-fx windows and discard overlaps/out-of-bounds entries."""
+    total = float(duration)
+    if total <= 0.0:
+        return []
+    end_limit = total - 0.5 if total > 1.0 else total
+    bounded_long = total >= 20.0
+    gap = _MIN_CAMERA_FX_SPACING_SEC if bounded_long else 0.0
+    ordered = sorted(
+        (dict(item) for item in slots if isinstance(item, Mapping)),
+        key=lambda item: (
+            float(item.get("start_sec") or 0.0),
+            str(item.get("slot_id") or ""),
+        ),
+    )
+    kept: list[dict[str, Any]] = []
+    for item in ordered:
+        try:
+            start = round(float(item.get("start_sec") or 0.0), 3)
+            end = round(float(item.get("end_sec") or 0.0), 3)
+        except (TypeError, ValueError):
+            continue
+        if start < -1e-9 or end <= start or end > end_limit + 1e-9:
+            continue
+        if kept:
+            previous_end = float(kept[-1]["end_sec"])
+            if start < previous_end + gap - 1e-9:
+                continue
+        item["start_sec"] = start
+        item["end_sec"] = end
+        kept.append(item)
+    return kept
+
+
+def _validate_showcase_plan_or_raise(
+    plan: Any,
+    *,
+    recipe: Any,
+    vault_enum: Any,
+    duration: float,
+    stage: str = "plan",
+) -> Any:
+    """Validate the explicit EditPlan fail-closed before dispatching engines."""
+    from vf_core.edit_plan import validate_edit_plan
+
+    violations = validate_edit_plan(
+        plan,
+        recipe,
+        vault_enum,
+        float(duration),
+    )
+    if not violations:
+        return plan
+    detail = "; ".join(
+        f"{item.code}@{item.field_path}: {item.message}"
+        for item in violations[:8]
+    )
+    camera_related = any(
+        item.code.startswith("track_overlap_v1")
+        or item.field_path.startswith("camera_fx")
+        for item in violations
+    )
+    code = (
+        "showcase_camera_fx_plan_invalid"
+        if camera_related
+        else "high_retention_plan_invalid"
+    )
+    raise ShowcaseError(code, detail, stage=stage)
+
+
 def _camera_fx_catalog_slots(
     duration: float,
     allowed_effects: Sequence[str],
@@ -4525,95 +4774,178 @@ def _camera_fx_catalog_slots(
     effects = [effect for effect in _REQUIRED_CAMERA_FX if effect in allowed]
     if not effects:
         return []
-    duration = float(duration)
-    if duration <= 0.0:
+    total = float(duration)
+    if total <= 0.0:
         return []
-    cap = min(5.5, max(2.5, duration * 0.04))
-    margin = min(0.10, duration * 0.02)
-    usable = max(0.1, duration - 2.0 * margin)
-    gap = 0.05
-    free_intervals = (
-        _subtract_intervals(margin, duration - margin, blocked_windows)
+    bounded_long = total >= 20.0
+    if bounded_long:
+        effects = effects[: max(1, _max_camera_fx_windows(total))]
+    cap = min(5.5, max(2.5, total * 0.04))
+    margin = min(0.10, total * 0.02)
+    end_limit = total - 0.5 if total > 1.0 else total
+    if end_limit <= margin:
+        end_limit = total
+    base_gap = _MIN_CAMERA_FX_SPACING_SEC if bounded_long else 0.05
+    gap = base_gap + 0.001
+    intervals = (
+        _subtract_intervals(margin, end_limit, blocked_windows)
         if blocked_windows
-        else []
+        else [(margin, end_limit)]
     )
-    if free_intervals:
-        total_free = sum(end - start for start, end in free_intervals)
-        per = min(
+    intervals = [
+        (start, end)
+        for start, end in intervals
+        if end - start > 0.0
+    ]
+    if not intervals:
+        return []
+    min_slot = 0.05
+    total_free = sum(end - start for start, end in intervals)
+    count = len(effects)
+    while (
+        count > 0
+        and total_free + 1e-9
+        < count * min_slot + gap * (count - 1)
+    ):
+        count -= 1
+    if count <= 0:
+        return []
+    effects = effects[:count]
+
+    def _capacities(slot_duration: float) -> list[int]:
+        return [
+            max(
+                0,
+                int(
+                    (end - start + gap)
+                    / (slot_duration + gap)
+                    + 1e-9
+                ),
+            )
+            for start, end in intervals
+        ]
+
+    def _slot_duration(active_count: int) -> float:
+        return min(
             cap,
             max(
-                0.05,
-                (total_free - gap * (len(effects) - 1)) / len(effects),
+                min_slot,
+                (
+                    total_free
+                    - gap * (active_count - 1)
+                )
+                / active_count,
             ),
         )
-        slots: list[dict[str, Any]] = []
-        interval_index = 0
-        cursor = free_intervals[0][0]
-        for index, effect in enumerate(effects, start=1):
-            placed = False
-            while interval_index < len(free_intervals):
-                free_start, free_end = free_intervals[interval_index]
-                cursor = max(cursor, free_start)
-                if free_end - cursor >= per - 1e-9:
-                    start = round(cursor, 3)
-                    end = round(min(duration, cursor + per), 3)
-                    if end > start:
-                        slots.append(
-                            {
-                                "slot_id": f"fx_full_{index:02d}",
-                                "start_sec": start,
-                                "end_sec": end,
-                                "effect": effect,
-                                "intensity": 1.06,
-                                "reason": f"catalogo showcase {effect}",
-                            }
-                        )
-                        cursor = end + gap
-                        placed = True
-                    break
-                interval_index += 1
-                if interval_index < len(free_intervals):
-                    cursor = free_intervals[interval_index][0]
-            if not placed:
-                free_start, free_end = free_intervals[-1]
-                available = max(0.01, free_end - free_start)
-                duration_slot = min(max(0.05, available), per)
-                start = round(free_start, 3)
-                end = round(min(free_end, start + duration_slot), 3)
-                if end > start:
-                    slots.append(
-                        {
-                            "slot_id": f"fx_full_{index:02d}",
-                            "start_sec": start,
-                            "end_sec": end,
-                            "effect": effect,
-                            "intensity": 1.06,
-                            "reason": f"catalogo showcase {effect}",
-                        }
-                    )
-        return slots
-    per = min(cap, max(0.05, (usable - gap * (len(effects) - 1)) / len(effects)))
-    leftover = max(0.0, usable - (per * len(effects) + gap * (len(effects) - 1)))
-    step_gap = gap + leftover / max(1, len(effects) + 1)
-    cursor = margin + step_gap * 0.5
-    slots = []
-    for index, effect in enumerate(effects, start=1):
-        start = round(cursor, 3)
-        end = round(min(duration, cursor + per), 3)
-        if end <= start:
+
+    per = _slot_duration(len(effects))
+    capacities = _capacities(per)
+    for _attempt in range(4):
+        if sum(capacities) >= len(effects):
+            break
+        effects = effects[: max(0, sum(capacities))]
+        if not effects:
             return []
-        slots.append(
-            {
-                "slot_id": f"fx_full_{index:02d}",
-                "start_sec": start,
-                "end_sec": end,
-                "effect": effect,
-                "intensity": 1.06,
-                "reason": f"catalogo showcase {effect}",
-            }
+        per = _slot_duration(len(effects))
+        capacities = _capacities(per)
+    if sum(capacities) < len(effects):
+        effects = effects[: max(0, sum(capacities))]
+    if not effects:
+        return []
+    per = _slot_duration(len(effects))
+    target_count = len(effects)
+    lengths = [end - start for start, end in intervals]
+    allocations = [0] * len(intervals)
+    for index, length in enumerate(lengths):
+        quota = (
+            target_count * length / total_free
+            if total_free > 0.0
+            else 0.0
         )
-        cursor = end + step_gap
-    return slots
+        allocations[index] = min(
+            capacities[index],
+            int(quota + 1e-9),
+        )
+    remaining = target_count - sum(allocations)
+    while remaining > 0:
+        candidates = [
+            index
+            for index in range(len(intervals))
+            if allocations[index] < capacities[index]
+        ]
+        if not candidates:
+            break
+        chosen = max(
+            candidates,
+            key=lambda index: (
+                (
+                    target_count * lengths[index] / total_free
+                    if total_free > 0.0
+                    else 0.0
+                )
+                % 1,
+                lengths[index],
+                -index,
+            ),
+        )
+        allocations[chosen] += 1
+        remaining -= 1
+    slots: list[dict[str, Any]] = []
+    previous_end: float | None = None
+    for (start_i, end_i), length, allocated in zip(
+        intervals,
+        lengths,
+        allocations,
+        strict=False,
+    ):
+        if allocated <= 0 or len(slots) >= len(effects):
+            continue
+        used = allocated * per + (allocated - 1) * gap
+        slack = max(0.0, length - used)
+        extra = slack / (allocated + 1)
+        cursor = start_i + extra
+        if previous_end is not None:
+            cursor = max(cursor, previous_end + gap)
+        for _ in range(allocated):
+            if len(slots) >= len(effects):
+                break
+            if cursor + per > end_i + 1e-9:
+                available = end_i - cursor
+                if available < min_slot - 1e-9:
+                    break
+                slot_duration = min(per, available)
+            else:
+                slot_duration = per
+            start = round(cursor, 3)
+            end = round(cursor + slot_duration, 3)
+            if previous_end is not None and start < previous_end + gap - 1e-9:
+                start = round(previous_end + gap, 3)
+                end = round(start + slot_duration, 3)
+            if end > end_i + 1e-9:
+                end = round(end_i, 3)
+            if (
+                end <= start
+                or start < start_i - 1e-9
+                or (
+                    previous_end is not None
+                    and start < previous_end + base_gap - 1e-9
+                )
+            ):
+                break
+            effect = effects[len(slots)]
+            slots.append(
+                {
+                    "slot_id": f"fx_full_{len(slots) + 1:02d}",
+                    "start_sec": start,
+                    "end_sec": end,
+                    "effect": effect,
+                    "intensity": 1.06,
+                    "reason": f"catalogo showcase {effect}",
+                }
+            )
+            previous_end = end
+            cursor = end + gap + extra
+    return _guard_camera_fx_slots(slots, total)
 
 
 _ACT34_BROLL_SLOTS = frozenset(
@@ -4987,6 +5319,8 @@ def _ensure_full_showcase_plan(
     vault_info: Mapping[str, Any] | None = None,
 ) -> Any:
     """Validate/replace Camera FX slots so every required effect is present."""
+    from vf_core.edit_plan import CameraFxIntent, validate_edit_plan
+
     try:
         ensured = fixtures.ensure_full_showcase_plan(
             plan,
@@ -4994,12 +5328,21 @@ def _ensure_full_showcase_plan(
             recipe=recipe,
             vault_enum=vault_enum,
         )
-    except fixtures.FixtureError as exc:
-        if str(exc).startswith("showcase_camera_fx_plan_invalid"):
-            raise ShowcaseError("showcase_camera_fx_plan_invalid", str(exc)) from exc
-        raise ShowcaseError("showcase_camera_fx_plan_invalid", str(exc)) from exc
-    from vf_core.edit_plan import CameraFxIntent, validate_edit_plan
-
+    except fixtures.FixtureError:
+        ensured = plan
+    raw_existing = [
+        item.model_dump(mode="json") for item in ensured.camera_fx
+    ]
+    guarded_existing = _guard_camera_fx_slots(raw_existing, duration)
+    if guarded_existing != raw_existing:
+        ensured = ensured.model_copy(
+            update={
+                "camera_fx": [
+                    CameraFxIntent.model_validate(item)
+                    for item in guarded_existing
+                ]
+            }
+        )
     required_effects = [
         str(effect)
         for effect in (getattr(recipe, "allowed_camera_fx", ()) or ())
@@ -5019,6 +5362,7 @@ def _ensure_full_showcase_plan(
             required_effects,
             blocked_windows=blocked,
         )
+        slots = _guard_camera_fx_slots(slots, duration)
         candidate = ensured.model_copy(
             update={
                 "camera_fx": [
@@ -5042,12 +5386,19 @@ def _ensure_full_showcase_plan(
                 detail,
             )
         ensured = candidate
-    return _augment_plan_with_broll_sfx(
+    ensured = _augment_plan_with_broll_sfx(
         ensured,
         duration=duration,
         recipe=recipe,
         vault_enum=vault_enum,
         vault_info=vault_info,
+    )
+    return _validate_showcase_plan_or_raise(
+        ensured,
+        recipe=recipe,
+        vault_enum=vault_enum,
+        duration=duration,
+        stage="plan",
     )
 
 
@@ -5295,6 +5646,57 @@ def _ensure_engine_job_inputs(
         write_json_atomic(job_path, job.model_copy(update=updates))
 
 
+def _long_engine_dimensions(
+    job_path: Path,
+    job: Any,
+    transcript: Mapping[str, Any],
+) -> tuple[int, int]:
+    base_path = _job_state_asset_path(job_path, job, "base_timeline_path")
+    if base_path is not None and base_path.is_file():
+        payload = _read_json_object_safe(base_path)
+        profile = payload.get("profile")
+        if isinstance(profile, Mapping):
+            try:
+                width = int(profile.get("width") or 0)
+                height = int(profile.get("height") or 0)
+            except (TypeError, ValueError):
+                width = height = 0
+            if width > 0 and height > 0:
+                return width, height
+    try:
+        width = int(transcript.get("width") or 0)
+        height = int(transcript.get("height") or 0)
+    except (TypeError, ValueError):
+        width = height = 0
+    return width, height
+
+
+def _validate_long_engine_output(
+    *,
+    engine: str,
+    width: int,
+    height: int,
+    edited_duration_sec: float,
+    source_duration_sec: float,
+) -> None:
+    if width > 0 and height > 0 and width <= height:
+        raise ShowcaseError(
+            "long_output_orientation_invalid",
+            f"{engine}: saída longa {width}x{height} não é 16:9",
+            stage="decup",
+        )
+    minimum_duration = max(60.0, max(0.0, float(source_duration_sec)) * 0.25)
+    if float(edited_duration_sec) < minimum_duration - 1e-6:
+        raise ShowcaseError(
+            "long_output_duration_too_short",
+            (
+                f"{engine}: edited_duration_sec={float(edited_duration_sec):.3f}s "
+                f"< mínimo {minimum_duration:.3f}s"
+            ),
+            stage="decup",
+        )
+
+
 def _run_engine(
     *,
     workspace: Path,
@@ -5539,6 +5941,14 @@ def _run_engine(
             f"{duration}",
             stage="decup",
         )
+    width, height = _long_engine_dimensions(job_path, job, transcript)
+    _validate_long_engine_output(
+        engine=engine,
+        width=width,
+        height=height,
+        edited_duration_sec=duration,
+        source_duration_sec=_probe_duration(a_roll),
+    )
     scene_map = _ensure_showcase_scene_map(engine_out, job_path, job)
     plan_path: Path | None = None
     planner_mode = "llm_api" if llm_configured else "explicit_plan"
@@ -5553,9 +5963,12 @@ def _run_engine(
             offline=bool(offline),
             synthetic_only=bool(synthetic_only),
         )
+        raw_api_candidates = api_broll_info.get("api_candidates")
+        if not isinstance(raw_api_candidates, list):
+            raw_api_candidates = api_broll_info.get("candidates")
         api_candidates = (
-            api_broll_info.get("candidates")
-            if isinstance(api_broll_info.get("candidates"), list)
+            raw_api_candidates
+            if isinstance(raw_api_candidates, list)
             else []
         )
         plan = build_high_retention_showcase_plan(
@@ -5618,6 +6031,13 @@ def _run_engine(
                     stage="plan",
                 )
             plan = candidate
+        plan = _validate_showcase_plan_or_raise(
+            plan,
+            recipe=recipe,
+            vault_enum=vault_enum,
+            duration=duration,
+            stage="plan",
+        )
         plan_path = showcase_out / f"{engine}_edit_plan.json"
         _write_json_atomic(plan_path, plan.model_dump(mode="json"))
         _seed_caption_collision_plan(
@@ -6157,7 +6577,7 @@ def _discover_applied_broll_paths(job_path: Path) -> list[str]:
             if path.is_file() and str(path.resolve()) not in found:
                 found.append(str(path.resolve()))
     for asset in manifest.assets:
-        if not asset.approved or asset.kind != "video":
+        if not asset.approved or asset.kind not in {"video", "image"}:
             continue
         path = Path(str(asset.path)).expanduser()
         if not path.is_absolute():
@@ -6172,17 +6592,30 @@ def _showcase_bottom_media_paths(
     shorts_media: Mapping[str, Any],
     fallback: Path,
 ) -> list[str]:
-    discovered = _discover_applied_broll_paths(vf_cut_job_path)
-    raw_clips = shorts_media.get("vault_clips")
-    if isinstance(raw_clips, (list, tuple)):
-        for raw in raw_clips:
-            path = Path(str(raw)).expanduser()
-            if path.is_file():
-                resolved = str(path.resolve())
-                if resolved not in discovered:
-                    discovered.append(resolved)
+    discovered: list[str] = []
+    seen: set[str] = set()
+
+    def _append(raw: Path | str) -> None:
+        path = Path(str(raw)).expanduser()
+        if not path.is_file():
+            return
+        resolved = str(path.resolve())
+        if resolved in seen:
+            return
+        seen.add(resolved)
+        discovered.append(resolved)
+
+    for raw in _discover_applied_broll_paths(vf_cut_job_path):
+        _append(raw)
+    for key in ("vault_clips", "broll_photos", "vault_images"):
+        raw_clips = shorts_media.get(key)
+        if isinstance(raw_clips, (list, tuple)):
+            for raw in raw_clips:
+                _append(raw)
+        elif isinstance(raw_clips, (str, Path)) and str(raw_clips).strip():
+            _append(raw_clips)
     if not discovered and fallback.is_file():
-        discovered.append(str(fallback.resolve()))
+        _append(fallback)
     return discovered[:8]
 
 
@@ -6667,6 +7100,9 @@ def _short_camera_fx_items(
         return items
     if short_name != "short_01" or duration < 20.0:
         return items
+    target_count = min(4, _max_camera_fx_windows(duration))
+    if target_count <= 0:
+        return items
     allowed = [
         str(effect)
         for effect in (getattr(recipe, "allowed_camera_fx", ()) or ())
@@ -6691,14 +7127,22 @@ def _short_camera_fx_items(
                 break
     while len(preferred) < 4:
         preferred.append(preferred[len(preferred) % max(1, len(preferred))])
+    effects = preferred[:target_count]
     margin = min(0.5, max(0.05, float(duration) * 0.005))
     clip_duration = min(4.5, max(3.0, float(duration) * 0.09))
     available = max(0.0, float(duration) - 2.0 * margin)
-    if available < 4.0 * clip_duration:
-        clip_duration = max(3.0, available / 4.0)
-    gap = max(0.0, (available - 4.0 * clip_duration) / 3.0)
+    if available < target_count * clip_duration:
+        clip_duration = max(0.5, available / max(1, target_count))
+    if target_count > 1:
+        gap = max(
+            _MIN_CAMERA_FX_SPACING_SEC,
+            (available - target_count * clip_duration)
+            / (target_count - 1),
+        )
+    else:
+        gap = 0.0
     cursor = margin
-    for index, effect in enumerate(preferred[:4], start=1):
+    for index, effect in enumerate(effects, start=1):
         start = round(cursor, 3)
         end = round(min(float(duration) - 0.05, cursor + clip_duration), 3)
         if end - start >= 3.0 - 1e-6:
@@ -7070,6 +7514,8 @@ def _enrich_showcase_short(
         if recipe is None
         else str(getattr(recipe, "captions_mode", "smart")) != "off"
     )
+    short_caption_preset = _showcase_short_caption_preset(short_name)
+    info["caption_preset"] = short_caption_preset
     if captions_enabled:
         captions_args = [
             "generate",
@@ -7078,7 +7524,7 @@ def _enrich_showcase_short(
             "--job-state",
             str(job_state_path),
             "--preset",
-            "opus_punch",
+            short_caption_preset,
             "--mode",
             "full",
             "--align-words",
@@ -7493,9 +7939,18 @@ def _pick_showcase_short_window(
         ),
     )
 
+    def _overlap_seconds(
+        window: tuple[float, float],
+        excluded: tuple[float, float],
+    ) -> float:
+        return max(
+            0.0,
+            min(window[1], excluded[1]) - max(window[0], excluded[0]),
+        )
+
     def _separated(window: tuple[float, float]) -> bool:
         for excluded in exclude_windows:
-            if _short_pair_overlap_ratio(window, excluded) >= 0.20:
+            if _overlap_seconds(window, excluded) > 1e-9:
                 return False
             if (
                 window[1] <= excluded[0]
@@ -7514,12 +7969,12 @@ def _pick_showcase_short_window(
         candidate
         for candidate in candidates
         if all(
-            _short_pair_overlap_ratio(candidate, excluded) < 0.20
+            _overlap_seconds(candidate, excluded) <= 1e-9
             for excluded in exclude_windows
         )
     ]
     if not pool:
-        pool = list(candidates)
+        return None
 
     def _score(candidate: tuple[float, float]) -> tuple[float, float, float]:
         max_overlap = max(
@@ -7538,6 +7993,31 @@ def _pick_showcase_short_window(
 
     chosen = min(pool, key=_score)
     return round(chosen[0], 3), round(chosen[1], 3)
+
+
+def _ensure_isolated_short_output(
+    *,
+    showcase_out: Path,
+    output_root: Path,
+    short_name: str,
+    vf_cut_job_path: Path,
+) -> None:
+    resolved_output = Path(output_root).expanduser().resolve()
+    vf_cut_root = _engine_output_dir(showcase_out, "vf_cut").expanduser().resolve()
+    job_path = Path(vf_cut_job_path).expanduser().resolve()
+    if (
+        resolved_output == vf_cut_root
+        or vf_cut_root in resolved_output.parents
+        or resolved_output == job_path
+    ):
+        raise ShowcaseError(
+            "short_output_collides_with_long_engine",
+            (
+                f"Short {short_name} output_dir={resolved_output} "
+                f"colide com vf_cut/{vf_cut_root}"
+            ),
+            stage="shorts",
+        )
 
 
 def _create_shorts(
@@ -7627,6 +8107,12 @@ def _create_shorts(
                 f"{derived_window[1]:.3f}",
             ]
         )
+    _ensure_isolated_short_output(
+        showcase_out=showcase_out,
+        output_root=projects_dir,
+        short_name="short_derived_9x16",
+        vf_cut_job_path=vf_cut_job_path,
+    )
     derived = _invoke_worker_json(
         workspace,
         "vf-shorts",
@@ -7697,6 +8183,12 @@ def _create_shorts(
             "short_standalone_9x16",
             "--no-track-face",
         ]
+    )
+    _ensure_isolated_short_output(
+        showcase_out=showcase_out,
+        output_root=projects_dir,
+        short_name="short_standalone_9x16",
+        vf_cut_job_path=vf_cut_job_path,
     )
     standalone = _invoke_worker_json(
         workspace,
@@ -7779,7 +8271,7 @@ def _create_shorts(
         legacy_command = [
             "create",
             "--output-dir",
-            str(showcase_out),
+            str(projects_dir),
             "--job-state",
             str(vf_cut_job_path),
             "--source-mode",
@@ -7805,6 +8297,12 @@ def _create_shorts(
                     f"{legacy_window[1]:.3f}",
                 ]
             )
+        _ensure_isolated_short_output(
+            showcase_out=showcase_out,
+            output_root=projects_dir,
+            short_name=short_name,
+            vf_cut_job_path=vf_cut_job_path,
+        )
         legacy_payload = _invoke_worker_json(
             workspace,
             "vf-shorts",
@@ -7974,6 +8472,14 @@ def _prepare_showcase_out(
     ):
         return
 
+    def _clear_orphan_manual_patches() -> None:
+        for candidate in out.rglob("manual_patch_*.json"):
+            if not candidate.is_file():
+                continue
+            if candidate.name in preserved or _is_protected_ancestor(candidate):
+                continue
+            candidate.unlink(missing_ok=True)
+
     if not keep_out:
         for child in list(out.iterdir()):
             if child.name in preserved or _is_protected_ancestor(child):
@@ -7982,6 +8488,7 @@ def _prepare_showcase_out(
                 shutil.rmtree(child)
             else:
                 child.unlink(missing_ok=True)
+        _clear_orphan_manual_patches()
         return
 
     for name in _TRANSIENT_OUTPUT_DIRS:
@@ -7999,6 +8506,7 @@ def _prepare_showcase_out(
         if target.name in preserved or _is_protected_ancestor(target):
             continue
         target.unlink(missing_ok=True)
+    _clear_orphan_manual_patches()
 
 
 def _job_state_engine_hint(path: Path) -> str:
@@ -9400,7 +9908,7 @@ def _write_dashboard(
     )
     content = (
         "<!doctype html>\n<html lang=\"pt-BR\"><head><meta charset=\"utf-8\">"
-        "<title>VideoFlow 1.0.8 — Showcase Dual</title>"
+        "<title>VideoFlow 1.0.9 — Showcase Dual</title>"
         "<style>body{font-family:system-ui,sans-serif;margin:24px;"
         "background:#0f172a;color:#f8fafc;}a{color:#38bdf8;}"
         "ul{line-height:1.9;}.composite-banner{padding:12px 16px;"
@@ -9410,7 +9918,7 @@ def _write_dashboard(
         ".composite-banner.fail{background:#fee2e2;}pre{white-space:pre-wrap;}"
         "</style></head><body>"
         f"{banner}"
-        "<h1>VideoFlow 1.0.8 — Showcase Dual</h1>"
+        "<h1>VideoFlow 1.0.9 — Showcase Dual</h1>"
         f"<p>Status composto: <strong>{_escape(composite_label)}</strong>"
         f" · melt_executed: {_escape(report.get('melt_executed'))}"
         f" · missing_effects: {_escape(report.get('missing_effects'))}</p>"
