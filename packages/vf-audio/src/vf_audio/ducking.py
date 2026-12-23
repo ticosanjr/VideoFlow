@@ -195,6 +195,7 @@ def build_ducking_keyframes(
         relative,
         clip_duration_sec=clip_duration_sec,
     )
+    speech_blocks = list(intervals)
     # Unified anti-pumping (envelope and sentence paths alike):
     # pauses shorter than 0.90 s stay ducked, so the bed only
     # returns to base gain after a real >= 0.90 s pause (leaving a
@@ -242,6 +243,28 @@ def build_ducking_keyframes(
 
     if ducking_mode == "tight_adaptive":
         elevated = min(float(base_gain_db), float(duck_gain_db) + 4.5)
+        if clip_duration_sec <= 60.0:
+            for (_prev_start, prev_end), (next_start, _next_end) in zip(
+                speech_blocks,
+                speech_blocks[1:],
+                strict=False,
+            ):
+                gap = next_start - prev_end
+                if gap < 0.45 - 1e-9 or gap >= 0.90 - 1e-9:
+                    continue
+                margin = min(0.05, max(0.0, gap * 0.10))
+                window_start = prev_end + margin
+                window_end = next_start - margin
+                window = window_end - window_start
+                if window <= 0.08:
+                    continue
+                ramp = min(0.18, max(0.04, window * 0.25))
+                plateau = max(0.0, window - 2.0 * ramp)
+                add(window_start, duck_gain_db)
+                add(window_start + ramp, elevated)
+                if plateau > 0.01:
+                    add(window_start + ramp + plateau, elevated)
+                add(window_end, duck_gain_db)
         boundaries = [edge for iv_start, iv_end in intervals for edge in (iv_start, iv_end)]
         for breath in breath_points_sec:
             rel = float(breath) - clip_timeline_start_sec
@@ -388,14 +411,16 @@ def build_multi_track_music_segments(
             if segment_index < count - 1:
                 fade_out = min(loop_fade, segment_duration)
             if segment_index == 0:
-                fade_in = min(
-                    opening_fade if is_first_track else switch_fade,
-                    segment_duration,
+                fade_in = (
+                    opening_fade
+                    if is_first_track
+                    else min(switch_fade, segment_duration)
                 )
             if segment_index == count - 1:
-                fade_out = min(
-                    closing_fade if is_last_track else switch_fade,
-                    segment_duration,
+                fade_out = (
+                    closing_fade
+                    if is_last_track
+                    else min(switch_fade, segment_duration)
                 )
             segments.append(
                 (

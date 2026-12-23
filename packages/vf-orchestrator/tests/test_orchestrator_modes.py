@@ -195,12 +195,15 @@ class FakeWorkerRunner:
         music_asset: Path,
         sfx_asset: Path,
         fail_audio_once: bool = False,
+        verify_fail_attempts: int = 0,
     ) -> None:
         self.broll_asset = broll_asset
         self.music_asset = music_asset
         self.sfx_asset = sfx_asset
         self.fail_audio_once = fail_audio_once
         self.audio_failed_once = False
+        self.verify_fail_attempts = max(0, int(verify_fail_attempts))
+        self.decup_verify_failures = 0
         self.calls: list[list[str]] = []
         self.decup_requests: list[dict[str, Any]] = []
 
@@ -253,6 +256,74 @@ class FakeWorkerRunner:
         video = Path(request["video_path"])
         layout = ensure_project_layout(output_dir)
         stem = video.stem or "video"
+        work_dir = Path(request["work_dir"])
+        work_dir.mkdir(parents=True, exist_ok=True)
+        if self.decup_verify_failures < self.verify_fail_attempts:
+            self.decup_verify_failures += 1
+            plan_path = work_dir / "cut_plan.json"
+            blocking = [
+                "verify_not_passed",
+                "dead_silences=1",
+                "heard_repetitions=1",
+            ]
+            write_json_atomic(
+                plan_path,
+                {
+                    "verify_passed": False,
+                    "blocking_reasons": blocking,
+                    "verify_summary": {
+                        "dead_silences_count": 1,
+                        "dead_silences": [
+                            {
+                                "edit_sec": 0.2,
+                                "duration_sec": 0.5,
+                                "discard_range_suggestion": {
+                                    "start_sec": 0.1,
+                                    "end_sec": 0.6,
+                                    "reason": "dead_silence",
+                                },
+                            }
+                        ],
+                        "heard_repetitions_count": 1,
+                        "heard_repetitions": [
+                            {
+                                "kind": "consecutive_word",
+                                "clip_ids": [1],
+                                "words": "teste teste",
+                                "suggested_action": {
+                                    "drop_clip_ids": [1]
+                                },
+                                "discard_range_suggestion": {
+                                    "start_sec": 0.2,
+                                    "end_sec": 0.4,
+                                    "reason": "verify_heard_repetition",
+                                },
+                            }
+                        ],
+                    },
+                },
+            )
+            failed_result = DecupResult(
+                ok=True,
+                engine=str(request["engine"]),  # type: ignore[arg-type]
+                status="needs_review",
+                job_state_path="",
+                base_timeline_path="",
+                edited_transcript_path="",
+                aligned_words_path="",
+                audio_envelope_path="",
+                kdenlive_path="",
+                metrics={},
+                error_code="",
+                blocking_reasons=blocking,
+                plan_path=str(plan_path),
+                review_summary={
+                    "blocking_reasons": blocking,
+                    "dead_silences_count": 1,
+                    "heard_repetitions_count": 1,
+                },
+            )
+            return failed_result.model_dump(mode="json")
         try:
             base = base_timeline_from_video(video)
         except Exception as exc:  # noqa: BLE001 - worker failure simulation
@@ -294,6 +365,20 @@ class FakeWorkerRunner:
         write_json_atomic(job_path, job)
         kdenlive_path = canonical_final_kdenlive_path(output_dir, stem)
         compile_envelope_kdenlive(job_path, kdenlive_path)
+        if self.verify_fail_attempts:
+            write_json_atomic(
+                work_dir / "cut_plan.json",
+                {
+                    "verify_passed": True,
+                    "blocking_reasons": [],
+                    "verify_summary": {
+                        "dead_silences_count": 0,
+                        "dead_silences": [],
+                        "heard_repetitions_count": 0,
+                        "heard_repetitions": [],
+                    },
+                },
+            )
         words = sum(len(sentence.words) for sentence in transcript.sentences)
         metrics: dict[str, float | int] = {
             "edited_duration_sec": round(duration, 6),
@@ -1620,3 +1705,77 @@ def test_root_recipes_channels_and_themes_migrated() -> None:
         assert recipe.schema_version == 1
         assert recipe.video_kind
         assert "vf-motion" not in text
+
+
+def test_decup_verify_convergence_retries_safe_actions(
+    media_templates: dict[str, Path],
+    tmp_path: Path,
+) -> None:
+    media = _copy_media(media_templates, tmp_path)
+    fake = FakeWorkerRunner(
+        broll_asset=media["broll"],
+        music_asset=media["music"],
+        sfx_asset=media["sfx"],
+        verify_fail_attempts=1,
+    )
+    studio = StudioRunner(worker_runner=fake, timeout_sec=30.0)
+    out = tmp_path / "convergence_out"
+    report = studio.run(
+        StudioRunSpec(
+            mode="single",
+            inputs=[str(media["video"])],
+            output_dir=str(out),
+            channel_profile="default",
+            decup_engine="vf_cut",
+            decup_profile="balanced",
+            stages=["decup"],
+        )
+    )
+    assert report.ok is True, report.errors
+    assert report.stages_completed == ["decup"]
+    assert len(fake.decup_requests) == 2
+    assert fake.decup_requests[0]["auto_approve_clean"] is False
+    assert fake.decup_requests[1]["auto_approve_clean"] is True
+    assert report.artifacts["decup"]["convergence_attempts"] == 2
+    assert report.artifacts["decup"]["convergence_warnings"] == []
+
+
+def test_decup_verify_convergence_exhaustion_reports_warnings(
+    media_templates: dict[str, Path],
+    tmp_path: Path,
+) -> None:
+    media = _copy_media(media_templates, tmp_path)
+    fake = FakeWorkerRunner(
+        broll_asset=media["broll"],
+        music_asset=media["music"],
+        sfx_asset=media["sfx"],
+        verify_fail_attempts=5,
+    )
+    studio = StudioRunner(worker_runner=fake, timeout_sec=30.0)
+    out = tmp_path / "convergence_fail_out"
+    report = studio.run(
+        StudioRunSpec(
+            mode="single",
+            inputs=[str(media["video"])],
+            output_dir=str(out),
+            channel_profile="default",
+            decup_engine="vf_cut",
+            decup_profile="balanced",
+            stages=["decup"],
+        )
+    )
+    assert report.ok is False
+    assert len(fake.decup_requests) == 3
+    assert report.stages_failed == ["decup"]
+    assert report.errors[0]["code"] == "decup_needs_review"
+    warnings = report.artifacts.get("decup_convergence_warnings")
+    assert warnings
+    assert any("verify_not_converged" in item for item in warnings)
+    assert any(
+        "dead_silences=1" in item and "heard_repetitions=1" in item
+        for item in warnings
+    )
+    assert any(
+        item.startswith("decup_convergence_warning:")
+        for item in report.warnings
+    )

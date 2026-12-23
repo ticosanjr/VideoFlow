@@ -38,6 +38,18 @@ videoflow.bat resultados "<pasta>"
   `run_summary.validation_ok != validation.ok`, `review_patch_path`
   inexistente, `frames_decoded == 0`, drift entre `cut_plan.json` e
   `edited_transcript.json`, Golden alert, mojibake UTF-8 e gargalos > 30 s).
+- Checagens novas por MCP: `captions_sidecar_missing` e
+  `captions_empty_dialogues` (`vf-captions`), `planner_empty_edit_plan` e
+  `planner_fallback_used` como `info` (`vf-planner`), `vault_catalog_empty`
+  como `info` (`vf-vault`), `repetition_gate_failed` como bloqueante para
+  `cut_plan.json:repetition_gate_passed=False` e `progress_failed` para
+  `progress*.json` com `status` em `error`/`failed`; `progress*.json`
+  saudáveis/concluídos não entram em `artifacts_scanned`.
+- Exclusões e higiene: `_decup_cache/` e `_vf_cache/` nunca entram em
+  `artifacts_scanned`; o `clean_workspace.py` remove com segurança
+  `_decup_cache/` e `progress*.json` concluídos em áreas temporárias/showcase,
+  preservando `.kdenlive` finais, `.kdenlive.ass`, `Legado/`, `.git/`, `.env` e
+  mídia protegida.
 - As **melhorias priorizadas** em `P0`, `P1` e `P2`, com ação sugerida e
   evidência exata.
 - Caminho do `RESULTADOS_AUDITORIA.md` gerado.

@@ -1263,9 +1263,9 @@ def test_camera_fx_and_source_in_clamp_in_compiled_envelope(
                     "keyframes": [
                         {
                             "frame_offset": 0,
-                            "x": 0,
+                            "x": -40,
                             "y": 0,
-                            "width": 1280,
+                            "width": 1360,
                             "height": 720,
                         }
                     ],
@@ -3044,3 +3044,358 @@ def test_apply_v1_camera_fx_heals_flash_gap_and_audits_clean(
         profile,
     )
     assert not preserved[1].transform_keyframes
+
+
+def test_v1_camera_fx_drops_identity_qtblend_and_hide_v1_has_none(
+    tmp_path: Path,
+) -> None:
+    profile = _profile()
+
+    def _clip(start: int, duration: int) -> KdenliveClipItem:
+        return KdenliveClipItem(
+            asset_id="source",
+            timeline_in_frame=start,
+            source_in_frame=start,
+            duration_frames=duration,
+        )
+
+    identity_keyframes = [
+        {
+            "frame_offset": 0,
+            "x": 0,
+            "y": 0,
+            "width": profile.width,
+            "height": profile.height,
+            "opacity": 1.0,
+            "rotation": 0.0,
+        },
+        {
+            "frame_offset": 29,
+            "x": 0,
+            "y": 0,
+            "width": profile.width,
+            "height": profile.height,
+            "opacity": 1.0,
+            "rotation": 0.0,
+        },
+    ]
+    identity_only = _apply_v1_camera_fx(
+        KdenliveTrackSpec(
+            name="V1",
+            kind="video",
+            clips=[_clip(0, 30)],
+        ),
+        [
+            {
+                "start_sec": 0.0,
+                "end_sec": 1.0,
+                "effect": "zoom_in",
+                "keyframes": identity_keyframes,
+            }
+        ],
+        profile,
+    )
+    assert all(not clip.transform_keyframes for clip in identity_only.clips)
+
+    crossing = _apply_v1_camera_fx(
+        KdenliveTrackSpec(
+            name="V1",
+            kind="video",
+            clips=[_clip(0, 30), _clip(30, 30)],
+        ),
+        [
+            {
+                "start_sec": 0.0,
+                "end_sec": 2.0,
+                "effect": "snap_zoom_out",
+                "keyframes": [
+                    {
+                        "frame_offset": 0,
+                        "x": 0,
+                        "y": 0,
+                        "width": profile.width,
+                        "height": profile.height,
+                        "opacity": 1.0,
+                        "rotation": 0.0,
+                    },
+                    {
+                        "frame_offset": 10,
+                        "x": -90,
+                        "y": -50,
+                        "width": 1460,
+                        "height": 820,
+                        "opacity": 1.0,
+                        "rotation": 0.0,
+                    },
+                    {
+                        "frame_offset": 20,
+                        "x": 0,
+                        "y": 0,
+                        "width": profile.width,
+                        "height": profile.height,
+                        "opacity": 1.0,
+                        "rotation": 0.0,
+                    },
+                    {
+                        "frame_offset": 59,
+                        "x": 0,
+                        "y": 0,
+                        "width": profile.width,
+                        "height": profile.height,
+                        "opacity": 1.0,
+                        "rotation": 0.0,
+                    },
+                ],
+            }
+        ],
+        profile,
+    )
+    assert sum(clip.duration_frames for clip in crossing.clips) == 60
+    tail_clips = [
+        clip
+        for clip in crossing.clips
+        if clip.timeline_in_frame >= 30
+    ]
+    assert tail_clips
+    assert all(not clip.transform_keyframes for clip in tail_clips)
+
+    timeline, base_path = _base_timeline(tmp_path)
+    source = Path(timeline.source_video)
+    motion = _manifest(
+        stage="motion",
+        base_video=str(source),
+        assets=[],
+        meta={
+            "v1_camera_fx": [
+                {
+                    "start_sec": 0.0,
+                    "end_sec": 2.0,
+                    "effect": "snap_zoom_out",
+                    "keyframes": identity_keyframes,
+                }
+            ]
+        },
+    )
+    motion_path = _write_manifest(tmp_path, "identity_motion.json", motion)
+    job, job_path = _job_state(
+        tmp_path,
+        base_timeline_path=base_path,
+        source_video=source,
+        manifests={"motion": str(motion_path)},
+    )
+    visible = tmp_path / "identity_fx.kdenlive"
+    compile_envelope_kdenlive(job_path, visible)
+    visible_root = ET.parse(visible).getroot()
+    assert not [
+        props
+        for entry in visible_root.findall(".//playlist/entry")
+        for props in _filter_props(entry)
+        if props.get("mlt_service") == "qtblend"
+    ]
+
+    hidden_job = read_json_model(job_path, JobState).model_copy(
+        update={"hide_v1": True}
+    )
+    write_json_atomic(job_path, hidden_job)
+    hidden_motion = _manifest(
+        stage="motion",
+        base_video=str(source),
+        assets=[],
+        meta={
+            "v1_camera_fx": [
+                {
+                    "start_sec": 0.0,
+                    "end_sec": 2.0,
+                    "effect": "zoom_in",
+                    "keyframes": [
+                        {
+                            "frame_offset": 0,
+                            "x": -40,
+                            "y": 0,
+                            "width": 1360,
+                            "height": 720,
+                            "opacity": 1.0,
+                            "rotation": 0.0,
+                        }
+                    ],
+                }
+            ]
+        },
+    )
+    hidden_manifest = _write_manifest(
+        tmp_path,
+        "hidden_motion.json",
+        hidden_motion,
+    )
+    hidden_job = read_json_model(job_path, JobState).model_copy(
+        update={"manifests": {"motion": str(hidden_manifest)}}
+    )
+    write_json_atomic(job_path, hidden_job)
+    hidden = tmp_path / "hidden_fx.kdenlive"
+    compile_envelope_kdenlive(job_path, hidden)
+    hidden_root = ET.parse(hidden).getroot()
+    assert not [
+        props
+        for entry in hidden_root.findall(".//playlist/entry")
+        for props in _filter_props(entry)
+        if props.get("mlt_service") == "qtblend"
+    ]
+
+
+def test_pip_drops_residual_micro_segment_under_035s(
+    tmp_path: Path,
+) -> None:
+    from vf_core.envelope import _synthesize_broll_pip_entries
+
+    timeline, base_path = _base_timeline(tmp_path)
+    source = Path(timeline.source_video)
+    broll_path = tmp_path / "pip_broll.mp4"
+    broll_path.write_bytes(b"broll")
+    broll = AssetEntry(
+        asset_id="narrator_broll",
+        stage="broll",
+        kind="video",
+        path=str(broll_path),
+        start_sec=1.85,
+        end_sec=3.0,
+        duration_sec=1.15,
+        z_hint=10,
+        approved=True,
+        meta={"pip_narrator": True, "pip_corner": "top_right"},
+    )
+    job, _job_path = _job_state(
+        tmp_path,
+        base_timeline_path=base_path,
+        source_video=source,
+        manifests={},
+    )
+    entries = _synthesize_broll_pip_entries(
+        timeline,
+        job,
+        [("broll", broll)],
+    )
+    pips = [
+        entry
+        for _stage, entry in entries
+        if entry.meta.get("narrator_pip") is True
+    ]
+    assert len(pips) == 1
+    assert pips[0].start_sec == pytest.approx(2.0)
+    assert pips[0].end_sec == pytest.approx(3.0)
+    assert pips[0].duration_sec >= 0.35
+
+
+def test_pip_fades_and_crop_follow_scene_dominant_speaker_x(
+    tmp_path: Path,
+) -> None:
+    from vf_core.envelope import _synthesize_broll_pip_entries
+    from vf_core.scene_map import SceneMap
+
+    timeline, base_path = _base_timeline(tmp_path)
+    source = Path(timeline.source_video)
+    broll_path = tmp_path / "pip_fade_broll.mp4"
+    broll_path.write_bytes(b"broll")
+    broll = AssetEntry(
+        asset_id="narrator_fade_broll",
+        stage="broll",
+        kind="video",
+        path=str(broll_path),
+        start_sec=1.5,
+        end_sec=3.0,
+        duration_sec=1.5,
+        z_hint=10,
+        approved=True,
+        meta={"pip_narrator": True, "pip_corner": "top_right"},
+    )
+    manifest = _manifest(
+        stage="broll",
+        base_video=str(source),
+        assets=[broll],
+    )
+    manifest_path = _write_manifest(tmp_path, "pip_fade.json", manifest)
+    scene_map = SceneMap(
+        source_video=str(source),
+        segments=[],
+    ).model_copy(update={"dominant_speaker_x": 0.72})
+    scene_path = tmp_path / "pip_scene_map.json"
+    write_json_atomic(scene_path, scene_map)
+    job, job_path = _job_state(
+        tmp_path,
+        base_timeline_path=base_path,
+        source_video=source,
+        manifests={"broll": str(manifest_path)},
+    )
+    job = job.model_copy(
+        update={"scene_map_path": str(scene_path.resolve())}
+    )
+    write_json_atomic(job_path, job)
+
+    entries = _synthesize_broll_pip_entries(
+        timeline,
+        job,
+        [("broll", broll)],
+    )
+    pips = [
+        entry
+        for _stage, entry in entries
+        if entry.meta.get("narrator_pip") is True
+    ]
+    assert len(pips) == 2
+    first_meta = dict(pips[0].meta)
+    last_meta = dict(pips[1].meta)
+    assert int(first_meta.get("video_fade_in_frames") or 0) > 0
+    assert int(first_meta.get("video_fade_out_frames") or 0) == 0
+    assert int(last_meta.get("video_fade_in_frames") or 0) == 0
+    assert int(last_meta.get("video_fade_out_frames") or 0) > 0
+    crop = dict(first_meta["crop"])
+    src_w = int(first_meta.get("width") or timeline.profile.width)
+    crop_w = src_w - int(crop["left"]) - int(crop["right"])
+    expected_x = max(
+        0,
+        min(
+            src_w - crop_w,
+            int(round(0.72 * src_w - crop_w / 2.0)),
+        ),
+    )
+    assert int(crop["left"]) == expected_x
+    assert expected_x > (src_w - crop_w) // 2
+
+    output = tmp_path / "pip_fade.kdenlive"
+    compile_envelope_kdenlive(job_path, output)
+    assert validate_kdenlive_file(output)["ok"] is True
+    root = ET.parse(output).getroot()
+    pip_playlist_ids = [
+        str(playlist.get("id") or "")
+        for playlist in root.findall("playlist")
+        if str(playlist.get("id") or "") != "main_bin"
+        and _xml_property(
+            _tractor_for_playlist(root, str(playlist.get("id") or "")),
+            "kdenlive:track_name",
+        )
+        == "V4 PiP"
+    ]
+    assert pip_playlist_ids
+    pip_playlist = root.find(f"playlist[@id='{pip_playlist_ids[0]}']")
+    assert pip_playlist is not None
+    pip_entries = pip_playlist.findall("entry")
+    assert len(pip_entries) == 2
+    first_ids = {
+        props.get("kdenlive_id") or props.get("mlt_service")
+        for props in _filter_props(pip_entries[0])
+    }
+    last_ids = {
+        props.get("kdenlive_id") or props.get("mlt_service")
+        for props in _filter_props(pip_entries[1])
+    }
+    assert "fade_from_black" in first_ids
+    assert "fade_to_black" not in first_ids
+    assert "fade_to_black" in last_ids
+    assert "fade_from_black" not in last_ids
+    for entry in pip_entries:
+        crop_filters = [
+            props
+            for props in _filter_props(entry)
+            if props.get("mlt_service") == "avfilter.crop"
+        ]
+        assert len(crop_filters) == 1
+        assert int(crop_filters[0].get("av.x") or 0) == expected_x

@@ -4,7 +4,7 @@
     "maxFileSize": 1048576
   },
   "output": {
-    "filePath": "releases/repomix-videoflow-v1.0.7-src.md",
+    "filePath": "releases/repomix-videoflow-v1.0.8-src.md",
     "style": "markdown",
     "compress": true,
     "headerText": "# VideoFlow Studio — repomix src-only (código-fonte, docs e contratos; sem Legado/)",
@@ -50,6 +50,7 @@
       "**/.env",
       "**/_dados/**",
       "**/_vf_cache/**",
+      "**/_decup_cache/**",
       "**/prepared_broll/**",
       "**/_catalog_enum_cache.json",
       "**/*.mp4",

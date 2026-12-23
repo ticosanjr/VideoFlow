@@ -1337,3 +1337,249 @@ def test_three_shorts_with_exclude_windows_are_disjoint_on_180s(
                 other[1] - other[0],
             )
             assert overlap / shorter < 0.20, (window, other)
+
+
+def test_broll_with_face_pip_parallel_preserves_order_and_cleans_tmp(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+    import time
+
+    import vf_shorts.pipeline as pipeline_module
+
+    presenter = _make_video(
+        tmp_path / "parallel_presenter.mp4",
+        size="1280x720",
+        seconds=3.0,
+        color="blue",
+    )
+    broll = _make_video(
+        tmp_path / "parallel_broll.mp4",
+        size="1280x720",
+        seconds=3.0,
+        color="green",
+    )
+    transcript = _vertical_transcript(
+        presenter,
+        width=1280,
+        height=720,
+        duration=3.0,
+    )
+    clips = [
+        KdenliveClipItem(
+            asset_id="source",
+            timeline_in_frame=index * 30,
+            source_in_frame=index * 30,
+            duration_frames=30,
+            av_group_key=f"cut-{index + 1}",
+        )
+        for index in range(3)
+    ]
+    base = BaseTimeline(
+        source_video=str(presenter.resolve()),
+        edited_duration_sec=3.0,
+        profile=KdenliveProfile(
+            width=1280,
+            height=720,
+            fps_num=30,
+            fps_den=1,
+        ),
+        assets=[
+            KdenliveAsset(
+                asset_id="source",
+                path=str(presenter.resolve()),
+                kind="video",
+                duration_frames=90,
+                width=1280,
+                height=720,
+                fps_num=30,
+                fps_den=1,
+            )
+        ],
+        tracks=[
+            KdenliveTrackSpec(name="A1", kind="audio", clips=clips),
+            KdenliveTrackSpec(name="V1", kind="video", clips=clips),
+        ],
+    )
+    base_path = tmp_path / "parallel_base.json"
+    write_json_atomic(base_path, base)
+    job_path = tmp_path / "parallel_job.json"
+    write_json_atomic(
+        job_path,
+        JobState(
+            job_id="parallel_job",
+            project_dir=str(tmp_path.resolve()),
+            source_video=str(presenter.resolve()),
+            base_video=str(presenter.resolve()),
+            base_timeline_path=str(base_path.resolve()),
+            edited_transcript_path=str(transcript.resolve()),
+            completed_stages=["cut"],
+            layout_version=2,
+            aspect_preset="landscape_16_9",
+        ),
+    )
+    original_prepare = pipeline_module._prepare_screen_split_clip
+    lock = threading.Lock()
+    state = {"active": 0, "peak": 0}
+
+    def tracked_prepare(*args, **kwargs):
+        with lock:
+            state["active"] += 1
+            state["peak"] = max(state["peak"], state["active"])
+        try:
+            time.sleep(0.05)
+            return original_prepare(*args, **kwargs)
+        finally:
+            with lock:
+                state["active"] -= 1
+
+    monkeypatch.setattr(
+        pipeline_module,
+        "_prepare_screen_split_clip",
+        tracked_prepare,
+    )
+    monkeypatch.setattr(pipeline_module.os, "cpu_count", lambda: 4)
+    result = create_short_project(
+        output_dir=tmp_path / "parallel_pip_out",
+        start_sec=0.0,
+        end_sec=3.0,
+        job_state_path=job_path,
+        layout="broll_with_face_pip",
+        bottom_media_path=str(broll),
+        track_face=False,
+        short_name="short_pip_parallel",
+        source_mode="from_long_job",
+        pip_corner="top_right",
+    )
+    assert state["peak"] >= 2
+    assert result.pip_segments_count == 3
+    short_job = read_json_model(Path(result.job_state_path), JobState)
+    manifest = read_json_model(
+        Path(short_job.manifests["shorts"]),
+        StageManifest,
+    )
+    pip_assets = [
+        asset for asset in manifest.assets if "facepip" in asset.asset_id
+    ]
+    assert [asset.asset_id for asset in pip_assets] == [
+        "short_pip_parallel_facepip_1",
+        "short_pip_parallel_facepip_2",
+        "short_pip_parallel_facepip_3",
+    ]
+    assert all(Path(asset.path).is_file() for asset in pip_assets)
+    assert not list(Path(result.output_dir).rglob("*.tmp.*"))
+    report = validate_kdenlive_file(Path(result.kdenlive_path))
+    assert report["ok"] is True
+
+
+def test_bottom_media_loop_36_6s_never_emits_sub_second_clip(
+    tmp_path: Path,
+) -> None:
+    video = _make_video(
+        tmp_path / "base36.mp4",
+        size="640x360",
+        seconds=36.6,
+        audio=False,
+    )
+    transcript = _vertical_transcript(
+        video,
+        width=640,
+        height=360,
+        duration=36.6,
+    )
+    brolls = [
+        _make_video(
+            tmp_path / f"broll36_{index}.mp4",
+            size="640x360",
+            seconds=4.0,
+            color=color,
+            audio=False,
+        )
+        for index, color in enumerate(("green", "red", "yellow"))
+    ]
+    result = create_short_project(
+        output_dir=tmp_path / "out_36_6",
+        start_sec=0.0,
+        end_sec=36.6,
+        video_path=video,
+        transcript_path=transcript,
+        layout="split_screen",
+        bottom_media_paths=[str(path) for path in brolls],
+        track_face=False,
+        short_name="short_rotating36",
+    )
+    payload = json.loads(
+        Path(result.base_timeline_path).read_text(encoding="utf-8")
+    )
+    v2 = next(
+        track for track in payload["tracks"] if track["name"] == "V2"
+    )
+    clips = v2["clips"]
+    assert clips
+    min_frames = int(round(1.0 * 30))
+    cursor = 0
+    for clip in clips:
+        assert int(clip["duration_frames"]) >= min_frames
+        assert int(clip["timeline_in_frame"]) == cursor
+        cursor += int(clip["duration_frames"])
+    assert cursor == int(round(36.6 * 30))
+    report = validate_kdenlive_file(Path(result.kdenlive_path))
+    assert report["ok"] is True
+
+
+def test_broll_with_face_pip_places_facepip_in_upper_safe_area(
+    tmp_path: Path,
+) -> None:
+    presenter = _make_video(
+        tmp_path / "facepip_source.mp4",
+        size="1280x720",
+        seconds=3.0,
+        color="blue",
+        audio=False,
+    )
+    broll = _make_video(
+        tmp_path / "facepip_broll.mp4",
+        size="1280x720",
+        seconds=3.0,
+        color="green",
+        audio=False,
+    )
+    transcript = _vertical_transcript(
+        presenter,
+        width=1280,
+        height=720,
+        duration=3.0,
+    )
+    result = create_short_project(
+        output_dir=tmp_path / "out_facepip_safe",
+        start_sec=0.0,
+        end_sec=2.5,
+        video_path=presenter,
+        transcript_path=transcript,
+        layout="broll_with_face_pip",
+        bottom_media_path=str(broll),
+        track_face=False,
+        short_name="short_facepip_safe",
+    )
+    payload = json.loads(
+        Path(result.base_timeline_path).read_text(encoding="utf-8")
+    )
+    v4 = next(
+        track for track in payload["tracks"] if track["name"] == "V4"
+    )
+    assert v4["clips"]
+    safe = safe_area_for("portrait_9_16")
+    for clip in v4["clips"]:
+        rect = clip["transform_keyframes"][0]
+        assert int(rect["y"]) >= safe.top_px
+        assert int(rect["y"]) + int(rect["height"]) <= 960
+        assert int(rect["y"]) + int(rect["height"]) <= 900
+        assert int(rect["y"]) < 1440
+    first = v4["clips"][0]["transform_keyframes"][0]
+    assert (
+        int(first["x"]),
+        int(first["y"]),
+        int(first["width"]),
+        int(first["height"]),
+    ) == (596, 200, 324, 576)

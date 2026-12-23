@@ -430,13 +430,43 @@ def render_compact_script(
 
 _PUNCT_ONLY = {",", ".", ";", ":", "!", "?", "%"}
 _DECIMAL_JOIN = re.compile(r"^([.,])(\d.*)$")
+_LETTER_CHAR = r"[^\W\d_]"
+_LEADING_HYPHEN_RE = re.compile(rf"^-(?={_LETTER_CHAR})")
+_TRAILING_HYPHEN_RE = re.compile(rf"{_LETTER_CHAR}-$")
+_BROKEN_HYPHEN_TEXT_RE = re.compile(
+    rf"(?<={_LETTER_CHAR}) +-(?={_LETTER_CHAR})"
+)
+_BROKEN_HYPHEN_TEXT_REV_RE = re.compile(
+    rf"(?<={_LETTER_CHAR})- +(?={_LETTER_CHAR})"
+)
+
+
+def _is_broken_hyphen_pair(prev_word: str, word: str) -> bool:
+    if not prev_word or not word:
+        return False
+    if _LEADING_HYPHEN_RE.match(word):
+        return True
+    if _TRAILING_HYPHEN_RE.search(prev_word):
+        return bool(re.match(_LETTER_CHAR, word[0]))
+    return False
+
+
+def _merge_broken_hyphen(prev_word: str, word: str) -> str:
+    left = prev_word.rstrip("-")
+    right = word.lstrip("-")
+    return f"{left}-{right}"
+
+
+def _glue_broken_hyphens_text(text: str) -> str:
+    glued = _BROKEN_HYPHEN_TEXT_RE.sub("-", text)
+    return _BROKEN_HYPHEN_TEXT_REV_RE.sub("-", glued)
 
 
 def _clean_word_texts(
     words: list[EditedWord],
     replacements: dict[str, str],
 ) -> list[EditedWord]:
-    """Glue broken decimals/punctuation; timestamps preserved."""
+    """Glue broken decimals/punctuation/hyphens; timestamps preserved."""
     cleaned: list[EditedWord] = []
     for original in words:
         word = original.model_copy(deep=True)
@@ -450,6 +480,11 @@ def _clean_word_texts(
             continue
         if cleaned:
             prev = cleaned[-1]
+            if _is_broken_hyphen_pair(prev.word, word.word):
+                prev.word = _merge_broken_hyphen(prev.word, word.word)
+                prev.edited_end_sec = word.edited_end_sec
+                prev.source_end_sec = word.source_end_sec
+                continue
             decimal = _DECIMAL_JOIN.match(word.word)
             if decimal and prev.word and prev.word[-1].isdigit():
                 prev.word = prev.word + word.word
@@ -642,6 +677,7 @@ def sanitize_transcript_text(
         else:
             text = " ".join(str(sentence.text or "").split())
             text = re.sub(r" +([,.;:!?%])", r"\1", text)
+            text = _glue_broken_hyphens_text(text)
             text = _replace_folded_phrases(text, all_replacements)
             for canonical in canonical_terms:
                 folded_term = _match_tokens(" ".join(canonical))

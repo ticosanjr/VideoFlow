@@ -30,6 +30,7 @@ from pydantic import ValidationError
 from vf_core import __version__ as vf_core_version
 from vf_core import cli_bridge as _cli_bridge
 from vf_core.contracts import (
+    AspectPreset,
     DecupEngine,
     DecupProfile,
     EditedTranscript,
@@ -410,6 +411,118 @@ def _dedupe_strings(values: Any) -> list[str]:
     return output
 
 
+def _normalize_prefixed_warning(text: str) -> str:
+    cleaned = str(text or "").strip()
+    if not cleaned:
+        return ""
+    if cleaned.startswith("pipeline:"):
+        remainder = cleaned[len("pipeline:") :].strip()
+        if ":" in remainder:
+            cleaned = remainder
+    for _ in range(4):
+        head, separator, tail = cleaned.partition(":")
+        if not separator or not head or not tail:
+            break
+        duplicated_prefix = f"{head}_"
+        repeated_colon_prefix = f"{head}:"
+        if tail.startswith(duplicated_prefix):
+            cleaned = f"{head}:{tail[len(duplicated_prefix) :]}"
+            continue
+        if tail.startswith(repeated_colon_prefix):
+            cleaned = f"{head}:{tail[len(repeated_colon_prefix) :]}"
+            continue
+        break
+    return cleaned
+
+
+def _dedupe_prefixed_warnings(values: Any) -> list[str]:
+    """Normalize duplicated warning prefixes and dedupe in stable order."""
+    output: list[str] = []
+    seen: set[str] = set()
+    for value in values or []:
+        normalized = _normalize_prefixed_warning(str(value))
+        if normalized and normalized not in seen:
+            seen.add(normalized)
+            output.append(normalized)
+    return output
+
+
+def _normalize_validation_payload(
+    validation: Mapping[str, Any],
+) -> tuple[dict[str, Any], bool]:
+    payload = dict(validation)
+    raw_errors = payload.get("errors")
+    error_list = (
+        _dedupe_strings(raw_errors)
+        if isinstance(raw_errors, list)
+        else []
+    )
+    ok = payload.get("ok") is True
+    if ok and error_list:
+        ok = False
+    if not ok and not error_list:
+        error_list = _validation_failure_reasons(payload)
+    changed = (
+        payload.get("ok") is not ok
+        or payload.get("errors") != error_list
+    )
+    payload["ok"] = ok
+    payload["errors"] = error_list
+    return payload, changed
+
+
+def _validation_failure_reasons(validation: Mapping[str, Any]) -> list[str]:
+    reasons: list[str] = []
+    if validation.get("kdenlive_ok") is False:
+        reasons.append("kdenlive_validation_failed")
+    if validation.get("internal_added_ok") is False:
+        count = validation.get("internal_added_user_filters")
+        reasons.append(
+            "user_filters_with_internal_added_237: "
+            f"{count if isinstance(count, (int, float)) else 'unparseable'}"
+        )
+    if validation.get("files_ok") is False:
+        count = validation.get("missing_files_count", 0)
+        reasons.append(
+            f"missing_referenced_files: {int(count) if isinstance(count, (int, float)) else 0}"
+        )
+    if validation.get("mp4_ok") is False:
+        count = validation.get("unexpected_render_mp4s_count", 0)
+        reasons.append(
+            f"unexpected_mp4_files: {int(count) if isinstance(count, (int, float)) else 0}"
+        )
+    editorial = validation.get("editorial_checks")
+    if isinstance(editorial, Mapping):
+        if editorial.get("short_double_crop_detected"):
+            reasons.append("short_double_crop_detected")
+        if editorial.get("short_letterbox_crop_detected"):
+            reasons.append("short_letterbox_crop_detected")
+        dark_gaps = editorial.get("dark_channel_black_gaps")
+        coverage = editorial.get("dark_channel_coverage_pct")
+        if (
+            isinstance(dark_gaps, (int, float))
+            and dark_gaps > 0
+        ) or (
+            isinstance(coverage, (int, float))
+            and coverage < 99.0
+        ):
+            reasons.append("dark_channel_incomplete_coverage")
+    timeline_sync = validation.get("timeline_sync")
+    if isinstance(timeline_sync, Mapping):
+        raw = timeline_sync.get("sync_errors")
+        if isinstance(raw, list):
+            reasons.extend(str(item) for item in raw if str(item).strip())
+    subtitle_checks = validation.get("subtitle_checks")
+    if isinstance(subtitle_checks, Mapping):
+        raw = subtitle_checks.get("errors")
+        if isinstance(raw, list):
+            reasons.extend(str(item) for item in raw if str(item).strip())
+    if not reasons:
+        explicit = validation.get("error_code") or validation.get("message")
+        reasons.append(str(explicit).strip() if explicit else "final_validation_failed")
+    return _dedupe_strings(reasons)
+
+
 def _read_json_list(path: Path) -> list[Any] | None:
     if not path.is_file():
         return None
@@ -427,6 +540,93 @@ def _load_run_summary(path: Path) -> RunSummary | None:
         return read_json_model(path, RunSummary)
     except (OSError, ValueError, ValidationError):
         return None
+
+
+def _inspect_decup_plan_verify(
+    work_dir: Path,
+    plan_path_raw: object = "",
+) -> tuple[bool | None, dict[str, Any], list[str]]:
+    """Read verify verdict/reasons from the engine cut_plan.json."""
+    candidates: list[Path] = []
+    if isinstance(plan_path_raw, str) and plan_path_raw.strip():
+        candidate = Path(plan_path_raw).expanduser()
+        if not candidate.is_absolute():
+            candidate = work_dir / candidate
+        candidates.append(candidate)
+    candidates.append(Path(work_dir) / "cut_plan.json")
+    payload: dict[str, Any] = {}
+    for candidate in candidates:
+        if not candidate.is_file():
+            continue
+        try:
+            loaded = json.loads(
+                candidate.read_text(encoding="utf-8-sig")
+            )
+        except (OSError, ValueError):
+            continue
+        if isinstance(loaded, dict):
+            payload = loaded
+            break
+    if not payload:
+        return None, {}, []
+    raw_verify_passed = payload.get("verify_passed")
+    verify_passed = (
+        raw_verify_passed if isinstance(raw_verify_passed, bool) else None
+    )
+    raw_blocking = payload.get("blocking_reasons")
+    reasons = (
+        [str(item) for item in raw_blocking if str(item).strip()]
+        if isinstance(raw_blocking, list)
+        else []
+    )
+    summary = payload.get("verify_summary")
+    if isinstance(summary, Mapping):
+        dead_count = summary.get("dead_silences_count")
+        dead_list = summary.get("dead_silences")
+        if not isinstance(dead_count, (int, float)) or isinstance(
+            dead_count, bool
+        ):
+            dead_count = (
+                len(dead_list) if isinstance(dead_list, list) else 0
+            )
+        if int(dead_count or 0) > 0:
+            reasons.append(f"dead_silences={int(dead_count)}")
+        heard_list = summary.get("heard_repetitions")
+        pending = 0
+        if isinstance(heard_list, list):
+            pending = sum(
+                1
+                for item in heard_list
+                if not (
+                    isinstance(item, Mapping)
+                    and item.get("status") == "confirmed"
+                )
+            )
+        if pending > 0:
+            reasons.append(f"heard_repetitions={pending}")
+    if verify_passed is False and not reasons:
+        reasons.append("verify_passed_false")
+    deduped = list(dict.fromkeys(reasons))
+    return verify_passed, payload, deduped
+
+
+def _verify_failure_is_convergeable(
+    reasons: Sequence[str],
+    status: str,
+) -> bool:
+    if status == "needs_review" and not reasons:
+        return True
+    joined = " ".join(reasons).casefold()
+    if any(
+        token in joined
+        for token in (
+            "verify",
+            "dead_silence",
+            "heard_repetition",
+        )
+    ):
+        return True
+    return False
 
 
 def _report_error_fields(report: StudioRunReport) -> tuple[str, str]:
@@ -546,7 +746,9 @@ def _build_run_summary(
     total = float(report.elapsed_sec or 0.0)
     if total > 0.0 or "total" not in timing_payload:
         timing_payload["total"] = round(total, 3)
-    warning_list = _dedupe_strings(report.warnings if warnings is None else warnings)
+    warning_list = _dedupe_prefixed_warnings(
+        report.warnings if warnings is None else warnings
+    )
     if not report.ok:
         for error in report.errors:
             code = str(error.get("code") or error.get("error_code") or "").strip()
@@ -557,7 +759,7 @@ def _build_run_summary(
                 warning_list.append(
                     f"error_detail:{code}:{detail}" if code else f"error_detail:{detail}"
                 )
-        warning_list = _dedupe_strings(warning_list)
+        warning_list = _dedupe_prefixed_warnings(warning_list)
     return RunSummary(
         schema_version=1,
         ok=bool(report.ok),
@@ -629,7 +831,7 @@ def _aggregate_run_summaries(
         timings,
         validation_ok,
         _dedupe_strings(validation_errors),
-        _dedupe_strings(warnings),
+        _dedupe_prefixed_warnings(warnings),
     )
 
 
@@ -662,7 +864,9 @@ def refresh_run_summary(report: StudioRunReport) -> str:
             _aggregate_run_summaries(summaries)
         )
         timings["total"] = round(float(report.elapsed_sec), 3)
-        warnings = _dedupe_strings([*report.warnings, *item_warnings])
+        warnings = _dedupe_prefixed_warnings(
+            [*report.warnings, *item_warnings]
+        )
         existing = _load_run_summary(path)
         if existing is None:
             summary = _build_run_summary(
@@ -739,7 +943,7 @@ def refresh_run_summary(report: StudioRunReport) -> str:
                 ),
                 "validation_ok": val_ok,
                 "validation_errors": val_errors,
-                "warnings": _dedupe_strings(report.warnings),
+                "warnings": _dedupe_prefixed_warnings(report.warnings),
                 "artifacts": _report_artifacts(report),
                 "stages_reused": _dedupe_strings(report.stages_reused),
                 "stages_executed": _dedupe_strings(report.stages_executed),
@@ -1429,7 +1633,7 @@ class StudioRunner:
             "winner_suggested": report.winner,
             "word_diff": report.word_diff,
             "word_diff_total": report.word_diff_total,
-            "warnings": report.warnings,
+            "warnings": _dedupe_prefixed_warnings(report.warnings),
             "benchmark": report.model_dump(mode="json"),
             "generated_at_utc": _utc_now(),
         }
@@ -2474,6 +2678,7 @@ class StudioRunner:
             report.elapsed_sec = round(time.perf_counter() - started, 3)
             report.timings_sec["total"] = report.elapsed_sec
             report.artifacts["cache_stats"] = self._finish_cache_stats()
+            report.warnings = _dedupe_prefixed_warnings(report.warnings)
             if layout is not None:
                 try:
                     self._write_run_summary(
@@ -2499,6 +2704,97 @@ class StudioRunner:
     # ------------------------------------------------------------------
     # Stage: decup (+ cache + multi-source timeline)
     # ------------------------------------------------------------------
+    def _run_decup_protocol_convergence(
+        self,
+        *,
+        engine: DecupEngine,
+        video_path: Path,
+        work_dir: Path,
+        output_dir: Path,
+        decup_profile: DecupProfile,
+        aspect_preset: AspectPreset,
+        glossary: Sequence[str],
+        auto_approve_clean: bool,
+        request_name: str = "decup_request",
+    ) -> tuple[DecupResult, list[str], int]:
+        """Run protocol-run with up to 3 safe verify convergence passes."""
+        package, binary = _ENGINE_WORKER[engine]
+        request_path = work_dir / f"{request_name}_{engine}.json"
+        last_result: DecupResult | None = None
+        warnings: list[str] = []
+        attempts = 0
+        request_auto_approve = bool(auto_approve_clean)
+        for attempt in range(1, 4):
+            attempts = attempt
+            request = DecupRequest(
+                engine=engine,
+                video_path=str(video_path),
+                work_dir=str(work_dir),
+                output_dir=str(output_dir),
+                profile=decup_profile,
+                aspect_preset=aspect_preset,
+                glossary=list(glossary),
+                targets=["kdenlive"],
+                auto_approve_clean=request_auto_approve,
+                update_mode="merge",
+            )
+            write_json_atomic(request_path, request)
+            command = self._worker_command(
+                package,
+                binary,
+                "protocol-run",
+                "--request-json",
+                str(request_path),
+            )
+            payload = self._invoke(command)
+            result = self._decup_result_from_payload(payload, engine)
+            if result.engine != engine:
+                raise StageFailure(
+                    "decup",
+                    "decup_engine_mismatch",
+                    f"requested {engine}, worker returned {result.engine}",
+                )
+            last_result = result
+            if not result.ok or result.status == "failed":
+                return result, warnings, attempts
+            verify_passed, plan_payload, reasons = (
+                _inspect_decup_plan_verify(work_dir, result.plan_path)
+            )
+            if (
+                result.status == "completed"
+                and verify_passed is not False
+            ):
+                return result, warnings, attempts
+            if not reasons:
+                reasons = list(result.blocking_reasons or [])
+            if not _verify_failure_is_convergeable(
+                reasons,
+                str(result.status),
+            ):
+                break
+            if attempt >= 3:
+                detail = (
+                    ";".join(reasons)
+                    if reasons
+                    else "verify_passed_false"
+                )
+                warnings.append(
+                    f"verify_not_converged:{engine}:attempts=3:{detail}"
+                )
+                break
+            # Safe convergence is delegated to the engine planner with
+            # auto_approve_clean=True + merge, which filters suggestions
+            # against destructive_drop_warnings before re-verifying.
+            _ = plan_payload
+            request_auto_approve = True
+        if last_result is None:
+            raise StageFailure(
+                "decup",
+                "decup_failed",
+                f"decup engine {engine} produced no result",
+            )
+        return last_result, warnings, attempts
+
     def _run_decup_stage(
         self,
         *,
@@ -2574,36 +2870,27 @@ class StudioRunner:
         self._bump_cache_stat("decup", False)
         work_dir = layout.intermediarios_dir / "decup_work"
         work_dir.mkdir(parents=True, exist_ok=True)
-        request = DecupRequest(
-            engine=engine,
-            video_path=str(primary),
-            work_dir=str(work_dir),
-            output_dir=str(output_dir),
-            profile=decup_profile,
-            aspect_preset=spec.aspect_preset,
-            glossary=list(profile.default_glossary),
-            targets=["kdenlive"],
-            auto_approve_clean=bool(spec.auto_approve_clean),
-        )
-        request_path = layout.state_dir / f"decup_request_{engine}.json"
-        write_json_atomic(request_path, request)
-        package, binary = _ENGINE_WORKER[engine]
-        command = self._worker_command(
-            package,
-            binary,
-            "protocol-run",
-            "--request-json",
-            str(request_path),
-        )
         started = time.perf_counter()
-        payload = self._invoke(command)
+        result, convergence_warnings, convergence_attempts = (
+            self._run_decup_protocol_convergence(
+                engine=engine,
+                video_path=primary,
+                work_dir=work_dir,
+                output_dir=output_dir,
+                decup_profile=decup_profile,
+                aspect_preset=spec.aspect_preset,
+                glossary=profile.default_glossary,
+                auto_approve_clean=bool(spec.auto_approve_clean),
+            )
+        )
         wall_elapsed = time.perf_counter() - started
-        result = self._decup_result_from_payload(payload, engine)
-        if result.engine != engine:
-            raise StageFailure(
-                "decup",
-                "decup_engine_mismatch",
-                f"requested {engine}, worker returned {result.engine}",
+        if convergence_warnings:
+            report.warnings.extend(
+                f"decup_convergence_warning:{item}"
+                for item in convergence_warnings
+            )
+            report.artifacts["decup_convergence_warnings"] = list(
+                convergence_warnings
             )
         if not result.ok or result.status == "failed":
             code = result.error_code or "decup_failed"
@@ -2613,7 +2900,13 @@ class StudioRunner:
                 "decup",
                 "decup_needs_review",
                 "decupagem precisa de revisão antes de continuar",
-                details={"job_state_path": result.job_state_path},
+                details={
+                    "job_state_path": result.job_state_path,
+                    "blocking_reasons": list(result.blocking_reasons),
+                    "review_summary": dict(result.review_summary),
+                    "convergence_warnings": list(convergence_warnings),
+                    "convergence_attempts": convergence_attempts,
+                },
             )
         if not result.job_state_path:
             raise StageFailure(
@@ -2677,6 +2970,8 @@ class StudioRunner:
             "kdenlive_path": result.kdenlive_path,
             "metrics": dict(result.metrics),
             "wall_elapsed_sec": round(wall_elapsed, 3),
+            "convergence_attempts": convergence_attempts,
+            "convergence_warnings": list(convergence_warnings),
         }
         if spec.mode == "multi_source":
             report.artifacts["decup"]["multi_source"] = True
@@ -7178,6 +7473,24 @@ class StudioRunner:
             write_reports=True,
             strict_editorial=False,
         )
+        validation, validation_changed = _normalize_validation_payload(
+            validation
+        )
+        if validation_changed:
+            report_path_raw = str(validation.get("report_path") or "").strip()
+            report_path = (
+                Path(report_path_raw).expanduser()
+                if report_path_raw
+                else (
+                    output_dir
+                    / "_dados"
+                    / "relatorios"
+                    / "final_validation_report.json"
+                )
+            )
+            report_path.parent.mkdir(parents=True, exist_ok=True)
+            write_json_atomic(report_path, validation)
+            validation["report_path"] = str(report_path.resolve())
         report.validation = validation
         report.artifacts["final_validation_report"] = str(
             validation.get("report_path") or ""
@@ -7302,32 +7615,24 @@ class StudioRunner:
             return summary
         work_dir = layout_intermediarios / "decup_work"
         work_dir.mkdir(parents=True, exist_ok=True)
-        request = DecupRequest(
-            engine=engine,
-            video_path=str(video),
-            work_dir=str(work_dir),
-            output_dir=str(output_dir),
-            profile=decup_profile,
-            aspect_preset=aspect_preset,  # type: ignore[arg-type]
-            glossary=glossary,
-            targets=["kdenlive"],
-            auto_approve_clean=auto_approve_clean,
-        )
-        request_path = work_dir / f"compare_request_{engine}.json"
-        write_json_atomic(request_path, request)
-        package, binary = _ENGINE_WORKER[engine]
-        command = self._worker_command(
-            package,
-            binary,
-            "protocol-run",
-            "--request-json",
-            str(request_path),
-        )
         started = time.perf_counter()
+        convergence_warnings: list[str] = []
+        convergence_attempts = 0
         try:
-            payload = self._invoke(command)
+            result, convergence_warnings, convergence_attempts = (
+                self._run_decup_protocol_convergence(
+                    engine=engine,
+                    video_path=video,
+                    work_dir=work_dir,
+                    output_dir=output_dir,
+                    decup_profile=decup_profile,
+                    aspect_preset=aspect_preset,  # type: ignore[arg-type]
+                    glossary=glossary,
+                    auto_approve_clean=auto_approve_clean,
+                    request_name="compare_request",
+                )
+            )
             wall_elapsed = time.perf_counter() - started
-            result = self._decup_result_from_payload(payload, engine)
         except Exception as exc:  # noqa: BLE001 - compare reports per engine
             wall_elapsed = time.perf_counter() - started
             summary["error_code"] = (
@@ -7399,6 +7704,8 @@ class StudioRunner:
             3,
         )
         summary["kdenlive_valid"] = kdenlive_valid
+        summary["convergence_attempts"] = convergence_attempts
+        summary["convergence_warnings"] = list(convergence_warnings)
         if not result.ok:
             summary["message"] = result.error_code or "decup_failed"
         return summary
@@ -7616,6 +7923,16 @@ class StudioRunner:
             "kdenlive_path": payload.get("kdenlive_path", ""),
             "metrics": payload.get("metrics") if isinstance(payload.get("metrics"), dict) else {},
             "error_code": payload.get("error_code", ""),
+            "blocking_reasons": payload.get("blocking_reasons")
+            if isinstance(payload.get("blocking_reasons"), list)
+            else [],
+            "plan_path": str(payload.get("plan_path") or ""),
+            "verify_report_path": str(
+                payload.get("verify_report_path") or ""
+            ),
+            "review_summary": payload.get("review_summary")
+            if isinstance(payload.get("review_summary"), dict)
+            else {},
         }
         try:
             return DecupResult.model_validate(known)
@@ -8132,12 +8449,19 @@ class StudioRunner:
             isinstance(report.validation, Mapping)
             and "ok" in report.validation
         ):
-            return dict(report.validation)
+            normalized, _changed = _normalize_validation_payload(
+                report.validation
+            )
+            return normalized
         artifact = _load_final_validation_artifact(report)
         if artifact is not None:
-            return artifact
+            normalized, _changed = _normalize_validation_payload(artifact)
+            return normalized
         if isinstance(report.validation, Mapping) and report.validation:
-            return dict(report.validation)
+            normalized, _changed = _normalize_validation_payload(
+                report.validation
+            )
+            return normalized
         if "finalize" not in report.stages_completed:
             return None
         artifacts = (
@@ -8159,7 +8483,7 @@ class StudioRunner:
             else final_path.parent
         )
         try:
-            return validate_final_project(
+            validation = validate_final_project(
                 final_path,
                 job_path,
                 output_dir=out_dir,
@@ -8169,6 +8493,8 @@ class StudioRunner:
             )
         except Exception:  # noqa: BLE001 - summary keeps last valid payload
             return None
+        normalized, _changed = _normalize_validation_payload(validation)
+        return normalized
 
     def _write_run_summary(
         self,
@@ -8239,7 +8565,9 @@ class StudioRunner:
             validation_errors = []
             item_warnings = []
         timings["total"] = round(float(report.elapsed_sec), 3)
-        warnings = _dedupe_strings([*report.warnings, *item_warnings])
+        warnings = _dedupe_prefixed_warnings(
+            [*report.warnings, *item_warnings]
+        )
         summary = _build_run_summary(
             report,
             counts=counts,
@@ -8281,7 +8609,7 @@ class StudioRunner:
             "stages_failed": report.stages_failed,
             "edit_plan_hash": self._edit_plan_hash(layout),
             "errors": report.errors,
-            "warnings": report.warnings,
+            "warnings": _dedupe_prefixed_warnings(report.warnings),
             "updated_at_utc": _utc_now(),
         }
         write_json_atomic(layout.state_dir / "studio_state.json", payload)

@@ -52,6 +52,9 @@ CONTENT_PROTECTION_WINDOW_SEC = 45.0
 STRONG_RETAKE_SIMILARITY = 0.80
 STRONG_RETAKE_LENGTH_RATIO = 1.2
 STRONG_RETAKE_CONTENT_COVERAGE = 0.85
+OPENING_PROTECTION_WINDOW_SEC = 10.0
+OPENING_RETAKE_WINDOW_SEC = 30.0
+OPENING_MIN_CONTENT_WORDS = 2
 
 FILLER_TOKENS = frozenset(
     {"ne", "gente", "ta", "entao", "tipo", "sabe", "cara", "ok", "okay"}
@@ -62,6 +65,8 @@ STUTTER_STOPLIST = frozenset(
 CLICHE_TOKENS = frozenset(
     {"tchau", "obrigado", "obrigada", "teste", "gravando", "valendo", "aham", "cof"}
 )
+FILLER_HALLUCINATION_TOKENS = frozenset({"ahem", "aham", "uhm", "hmm"})
+_DECIMAL_PAIR_RE = re.compile(r"\d+\s*[.,]\s*\d+")
 STOPWORDS = frozenset(
     {
         "a",
@@ -298,12 +303,21 @@ def retake_content_preserved(
 def opening_retake_is_proven(
     opening_tokens: Sequence[str],
     later_tokens: Sequence[str],
+    *,
+    opening_start_sample: int | None = None,
+    later_start_sample: int | None = None,
 ) -> bool:
     """Return whether a later take strictly proves an opening retake."""
     left = [token for token in opening_tokens if token]
     right = [token for token in later_tokens if token]
     if not left or not right:
         return False
+    if later_start_sample is not None:
+        if opening_start_sample is not None and later_start_sample <= opening_start_sample:
+            return False
+        max_later = int(round(OPENING_RETAKE_WINDOW_SEC * SAMPLE_RATE))
+        if later_start_sample > max_later:
+            return False
     if len(right) + 1e-9 < STRONG_RETAKE_LENGTH_RATIO * len(left):
         return False
     if _content_coverage_ratio(left, right) + 1e-9 < STRONG_RETAKE_CONTENT_COVERAGE:
@@ -332,15 +346,37 @@ def _opening_block_word_indices(
     tokens: Sequence[str],
     clips: Sequence[AtomicClip],
 ) -> set[int]:
+    """Return word indices of the first real opening sentence (<= 10 s)."""
+    if not words:
+        return set()
+    window_samples = int(round(OPENING_PROTECTION_WINDOW_SEC * SAMPLE_RATE))
     start_index = 0
     content: set[str] = set()
     for index, word in enumerate(words):
+        if (
+            start_index == 0
+            and not content
+            and word.acoustic_start_sample > window_samples
+        ):
+            break
         token = tokens[index]
-        if token and token not in STOPWORDS and len(token) >= 2:
+        if (
+            token
+            and token not in STOPWORDS
+            and len(token) >= 2
+            and "HALLUCINATION" not in word.flags
+        ):
             content.add(token)
         if word.is_sentence_end:
-            if len(content) >= 3:
-                return set(range(start_index, index + 1))
+            group = range(start_index, index + 1)
+            if (
+                len(content) >= OPENING_MIN_CONTENT_WORDS
+                and any(
+                    words[item].acoustic_start_sample <= window_samples
+                    for item in group
+                )
+            ):
+                return set(group)
             start_index = index + 1
             content = set()
     for clip in sorted(
@@ -352,10 +388,63 @@ def _opening_block_word_indices(
             for index, word in enumerate(words)
             if word.clip_id == clip.clip_id
         ]
-        clip_tokens = [tokens[index] for index in indices if tokens[index]]
-        if len(_content_tokens(clip_tokens)) >= 3:
+        if not indices:
+            continue
+        first_start = min(words[index].acoustic_start_sample for index in indices)
+        if first_start > window_samples:
+            continue
+        clip_tokens = [
+            tokens[index]
+            for index in indices
+            if tokens[index] and "HALLUCINATION" not in words[index].flags
+        ]
+        if len(_content_tokens(clip_tokens)) >= OPENING_MIN_CONTENT_WORDS:
             return set(indices)
     return set()
+
+
+def _opening_retake_proven_after(
+    words: Sequence[WordNode],
+    clips: Sequence[AtomicClip],
+    opening_indices: set[int],
+) -> bool:
+    """True when a later take within 30 s strictly proves the opening retake."""
+    if not opening_indices:
+        return False
+    tokens = [_word_token(word) for word in words]
+    opening_tokens = [
+        tokens[index] for index in sorted(opening_indices) if tokens[index]
+    ]
+    if not opening_tokens:
+        return False
+    opening_clip_ids = {words[index].clip_id for index in opening_indices}
+    opening_start = min(
+        words[index].acoustic_start_sample for index in opening_indices
+    )
+    max_later = int(round(OPENING_RETAKE_WINDOW_SEC * SAMPLE_RATE))
+    for clip in sorted(
+        (item for item in clips if item.kind == "speech"),
+        key=lambda item: (item.start_sample, item.clip_id),
+    ):
+        if clip.clip_id in opening_clip_ids:
+            continue
+        if clip.start_sample <= opening_start or clip.start_sample > max_later:
+            continue
+        clip_tokens = _tokens(clip.text)
+        if not clip_tokens:
+            clip_tokens = [
+                tokens[index]
+                for index, word in enumerate(words)
+                if word.clip_id == clip.clip_id and tokens[index]
+            ]
+        if opening_retake_is_proven(
+            opening_tokens,
+            clip_tokens,
+            opening_start_sample=opening_start,
+            later_start_sample=clip.start_sample,
+        ):
+            return True
+    return False
 
 
 def _is_enumeration_pair(
@@ -548,6 +637,20 @@ def _mark_hallucinations(
         if CREDIT_RE.search(_fold_ascii(clip_text)):
             for index in word_indices:
                 _add_word_flag(words[index], "HALLUCINATION")
+        clip_tokens = [
+            token
+            for index in word_indices
+            for token in (_tokens(words[index].text) or [_word_token(words[index])])
+        ]
+        if (
+            len(clip_tokens) >= 2
+            and all(
+                token in FILLER_HALLUCINATION_TOKENS for token in clip_tokens
+            )
+        ):
+            for index in word_indices:
+                _add_word_flag(words[index], "HALLUCINATION")
+            continue
 
     hotword_tokens = {
         token for token in _tokens(hotwords or "") if token
@@ -622,13 +725,30 @@ def _mark_hallucinations(
                 _add_word_flag(word, "HALLUCINATION")
 
 
+
+def _is_split_decimal_pair(left: WordNode, right: WordNode) -> bool:
+    combined = f"{left.text.strip()} {right.text.strip()}"
+    return bool(_DECIMAL_PAIR_RE.search(combined))
+
+
 def _mark_stutters(words: list[WordNode]) -> None:
     for left, right in zip(words, words[1:], strict=False):
+        if (
+            "HALLUCINATION" in left.flags
+            or "HALLUCINATION" in right.flags
+        ):
+            continue
         left_token = _word_token(left)
         right_token = _word_token(right)
-        if not left_token or left_token != right_token:
+        if (
+            len(left_token) < 2
+            or not left_token.isalpha()
+            or left_token != right_token
+        ):
             continue
         if left_token in STUTTER_STOPLIST:
+            continue
+        if _is_split_decimal_pair(left, right):
             continue
         _add_word_flag(left, "INTERNAL_STUTTER")
         _add_word_flag(right, "INTERNAL_STUTTER")
@@ -653,6 +773,11 @@ def _mark_retakes(
         tokens[index] for index in sorted(opening_indices) if tokens[index]
     ]
     opening_clip_ids = {words[index].clip_id for index in opening_indices}
+    opening_start_sample = (
+        min(words[index].acoustic_start_sample for index in opening_indices)
+        if opening_indices
+        else None
+    )
 
     def _retake_guard_allows(
         left_indices: Sequence[int],
@@ -668,7 +793,7 @@ def _mark_retakes(
             if index < len(words)
         }
         if right_clip_ids and right_clip_ids <= opening_clip_ids:
-            return True
+            return False
         later_tokens = [
             tokens[index]
             for index in range(len(words))
@@ -680,7 +805,20 @@ def _mark_retakes(
                 for index in right_indices
                 if index < len(tokens) and tokens[index]
             ]
-        return opening_retake_is_proven(opening_tokens, later_tokens)
+        later_start_sample = min(
+            (
+                words[index].acoustic_start_sample
+                for index in right_indices
+                if index < len(words)
+            ),
+            default=None,
+        )
+        return opening_retake_is_proven(
+            opening_tokens,
+            later_tokens,
+            opening_start_sample=opening_start_sample,
+            later_start_sample=later_start_sample,
+        )
 
     def mark_retake(left_indices: Sequence[int], right_indices: Sequence[int]) -> None:
         nonlocal next_group
@@ -834,7 +972,12 @@ def _mark_retakes(
             continue
         if clip.clip_id in opening_clip_ids and opening_tokens:
             if not any(
-                opening_retake_is_proven(opening_tokens, _tokens(other.text))
+                opening_retake_is_proven(
+                    opening_tokens,
+                    _tokens(other.text),
+                    opening_start_sample=opening_start_sample,
+                    later_start_sample=other.start_sample,
+                )
                 for other in speech_clips[index + 1 :]
             ):
                 continue

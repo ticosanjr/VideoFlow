@@ -775,6 +775,13 @@ def test_run_showcase_report_contract_and_fail_closed(
     assert (target / "showcase_out" / "_dados" / "relatorios" / "dashboard.html").is_file()
     assert (target / "showcase_out" / "_dados" / "relatorios" / "YOUTUBE_UPLOAD.md").is_file()
     assert (target / "showcase_out" / "_dados" / "relatorios" / "CREDITS.md").is_file()
+    motion_output = Path(str(outputs.get("motion_apply_result") or ""))
+    assert (
+        target / "showcase_out" / "vf_cut" / "_dados" / "state"
+    ) in motion_output.parents
+    assert not (
+        target / "showcase_out" / "_dados" / "state" / "motion_apply_result.json"
+    ).exists()
     assert (
         target
         / "showcase_out"
@@ -1620,13 +1627,13 @@ def test_collect_nested_warnings_prefixes_dedupes_and_sorts() -> None:
     warnings = showcase_runner._collect_nested_warnings(payload)
     assert warnings == sorted(set(warnings))
     assert "top:warn" in warnings
-    assert "decup:decup_aligner_slow" in warnings
-    assert "broll:broll_image_upscaled: local.png" in warnings
+    assert "decup:aligner_slow" in warnings
+    assert "broll:image_upscaled: local.png" in warnings
     assert "broll:vault_record_use_failed: timeout" in warnings
     assert "audio:dialogue_lufs_target_not_reached" in warnings
     assert "validation:incomplete_attributions: x" in warnings
     assert "shorts:face_tracking_fallback_centered" in warnings
-    assert warnings.count("broll:broll_image_upscaled: local.png") == 1
+    assert warnings.count("broll:image_upscaled: local.png") == 1
 
 
 def test_run_showcase_reports_honest_gates_warnings_and_outputs(
@@ -1842,9 +1849,9 @@ def test_run_showcase_reports_honest_gates_warnings_and_outputs(
     )
     warnings = report["warnings"]
     assert warnings == sorted(set(warnings))
-    assert "broll:broll_image_upscaled: local.png" in warnings
+    assert "broll:image_upscaled: local.png" in warnings
     assert "broll:vault_record_use_failed: timeout" in warnings
-    assert "decup:decup_aligner_slow" in warnings
+    assert "decup:aligner_slow" in warnings
     outputs = report["outputs"]
     assert Path(outputs["kdenlive_dir"]).is_dir()
     assert isinstance(outputs["kdenlive_files"], dict)
@@ -3558,6 +3565,133 @@ def test_enrich_showcase_short_mograph_failure_is_structured_fail_closed(
     assert validation["fix_hint"] == "Corrija o manifesto de MoGraph"
 
 
+def test_enrich_showcase_short_state_files_avoid_short_short_prefix(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    job_path, project_dir, source = _minimal_short_project(tmp_path)
+    music = tmp_path / "music.wav"
+    music.write_bytes(b"music")
+    sfx = tmp_path / "sfx.wav"
+    sfx.write_bytes(b"sfx")
+
+    def fake_worker(
+        workspace: Path,
+        package: str,
+        binary: str,
+        args: Sequence[str],
+        *,
+        timeout: float = 0.0,
+    ) -> dict[str, Any]:
+        _ = workspace, package, timeout
+        command = [str(item) for item in args]
+        if binary == "vf-mograph" and command and command[0] == "render-template":
+            out = Path(command[command.index("--out") + 1])
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_bytes(b"webm")
+            return {
+                "ok": True,
+                "path": str(out),
+                "has_alpha": True,
+                "warnings": [],
+            }
+        if binary == "vf-mograph":
+            manifest = project_dir / "_dados" / "manifests" / "motion.json"
+            manifest.parent.mkdir(parents=True, exist_ok=True)
+            manifest.write_text("{}", encoding="utf-8")
+            return {
+                "ok": True,
+                "manifest_path": str(manifest.resolve()),
+                "warnings": [],
+            }
+        if binary == "vf-captions":
+            return {
+                "ok": True,
+                "ass_path": str(project_dir / "captions.ass"),
+                "manifest_path": str(project_dir / "captions.json"),
+                "warnings": [],
+            }
+        if binary == "vf-audio":
+            return {
+                "ok": True,
+                "manifest_path": str(project_dir / "audio.json"),
+                "warnings": [],
+            }
+        return {"ok": True, "warnings": []}
+
+    monkeypatch.setattr(showcase_runner, "_run_worker_json", fake_worker)
+    info, errors, _warnings = showcase_runner._enrich_showcase_short(
+        workspace=ROOT,
+        short_name="short_standalone_9x16",
+        job_state_path=job_path,
+        shorts_media={
+            "music_files": [str(music)],
+            "sfx_files": [str(sfx)],
+        },
+        recipe=None,
+        fallback_duration=3.0,
+        fallback_source_video=str(source),
+    )
+    assert info["mograph_manifest_path"]
+    assert errors == []
+    state_dir = project_dir / "_dados" / "state"
+    names = {path.name for path in state_dir.iterdir()}
+    assert "short_standalone_9x16_motion_items.json" in names
+    assert "short_standalone_9x16_music.json" in names
+    assert "short_standalone_9x16_sfx.json" in names
+    assert not any(name.startswith("short_short_") for name in names)
+    assert showcase_runner._short_state_slug("viral_01") == "short_viral_01"
+    assert showcase_runner._short_state_slug("short_01") == "short_01"
+
+
+def test_install_pre_revised_job_state_uses_engine_stem(
+    tmp_path: Path,
+) -> None:
+    from vf_core.contracts import MediaInputSpec
+    from vf_core.workspace import ensure_project_layout
+
+    source_video = tmp_path / "showcase_video_vf_cut.mp4"
+    source_video.write_bytes(b"video")
+    transcript_source, _envelope = _write_transcript_bundle(
+        tmp_path / "bundles",
+        origin="vf_cut",
+    )
+    source_job = _write_revised_job_state(
+        tmp_path / "pre_revised_source",
+        engine="vf_cut",
+        source_video=source_video,
+        transcript_source=transcript_source,
+    )
+    engine_out = tmp_path / "showcase_out" / "vf_cut"
+    layout = ensure_project_layout(engine_out)
+    legacy_base = layout.state_dir / "showcase_video_base_timeline.json"
+    legacy_job = layout.state_dir / "showcase_video_job_state.json"
+    legacy_base.write_text("{}", encoding="utf-8")
+    legacy_job.write_text("{}", encoding="utf-8")
+    installed = showcase_runner._install_pre_revised_job_state(
+        source_path=source_job,
+        engine_out=engine_out,
+        engine="vf_cut",
+        stem="showcase_video",
+        inputs=[
+            MediaInputSpec(
+                path=str(source_video),
+                role="a_roll",
+                label="a_roll",
+            )
+        ],
+    )
+    new_base = layout.state_dir / "showcase_video_vf_cut_base_timeline.json"
+    new_job = layout.state_dir / "showcase_video_vf_cut_job_state.json"
+    assert installed == new_job.resolve()
+    assert new_base.is_file()
+    assert new_job.is_file()
+    assert not legacy_base.exists()
+    assert not legacy_job.exists()
+    payload = json.loads(new_job.read_text(encoding="utf-8"))
+    assert payload["base_timeline_path"] == str(new_base.resolve())
+
+
 def test_run_showcase_single_source_not_applicable_and_short_gate_failure(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -4354,6 +4488,75 @@ def test_build_high_retention_showcase_plan_120s_contract(
     assert pacing["caption_collisions_avoided"] >= 1
     assert pacing["voice_polish"] == "broadcast"
     assert pacing["interval_sec"] == [4.0, 8.0]
+
+
+def test_build_high_retention_showcase_plan_300s_distribution_contract(
+    tmp_path: Path,
+) -> None:
+    recipe = load_recipe_spec(ROOT / "recipes" / "teste_completo.md")
+    vault = _full_vault_catalog()
+    vault_info = _full_vault_info()
+    transcript = _high_retention_transcript(300.0)
+    plan = showcase_runner.build_high_retention_showcase_plan(
+        transcript,
+        None,
+        vault_info,
+        [],
+        duration=300.0,
+        recipe=recipe,
+        vault_enum=vault,
+        screenshot_path="/tmp/vf_site.png",
+    )
+    assert validate_edit_plan(plan, recipe, vault, 300.0) == []
+    assert plan.mographs
+    quartiles = [0, 0, 0, 0]
+    for mograph in plan.mographs:
+        index = min(3, int((float(mograph.start_sec) / 300.0) * 4))
+        quartiles[index] += 1
+    assert all(count >= 1 for count in quartiles), quartiles
+    assert quartiles[-1] >= 1
+    assert quartiles[0] / len(plan.mographs) <= 0.35
+    assert plan.camera_fx
+    assert 8.0 <= min(float(item.start_sec) for item in plan.camera_fx) <= 25.0
+    assert all(
+        float(item.end_sec) - float(item.start_sec) <= 5.0 + 1e-6
+        for item in plan.camera_fx
+    )
+    brolls = sorted(plan.brolls, key=lambda item: float(item.start_sec))
+    assert brolls
+    assert all(
+        2.8 - 1e-6
+        <= float(item.end_sec) - float(item.start_sec)
+        <= 5.2 + 1e-6
+        for item in brolls
+    )
+    image_ids = [
+        item.vault_asset_id
+        for item in brolls
+        if "foto" in str(item.reason or "").casefold()
+    ]
+    assert all(
+        left != right
+        for left, right in zip(image_ids, image_ids[1:], strict=False)
+    )
+    broll_gaps = [
+        float(current.start_sec) - float(previous.end_sec)
+        for previous, current in zip(brolls, brolls[1:], strict=False)
+    ]
+    assert broll_gaps
+    assert max(broll_gaps) <= 35.0
+    sfx_events = sorted(plan.sfx, key=lambda item: float(item.at_sec))
+    assert len(sfx_events) >= 10
+    sfx_times = [float(item.at_sec) for item in sfx_events]
+    sfx_gaps = [
+        current - previous
+        for previous, current in zip(sfx_times, sfx_times[1:], strict=False)
+    ]
+    assert sfx_gaps
+    assert max(sfx_gaps) <= 35.0
+    assert 0.0 <= sfx_times[0] <= 35.0
+    assert 300.0 - sfx_times[-1] <= 35.0
+    assert len({tuple(item.required_tags) for item in sfx_events}) >= 2
 
 
 def test_build_high_retention_showcase_plan_180s_continuity_contract(

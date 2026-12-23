@@ -43,6 +43,7 @@ _SKIP_DIRS = frozenset(
         "releases",
         "Legado",
         "_vf_cache",
+        "_decup_cache",
     }
 )
 _MOJIBAKE_RE = re.compile(r"\ufffd|Ã£|Ã§|Ã³")
@@ -164,6 +165,83 @@ def _iter_artifact_files(target: Path) -> list[tuple[Path, str]]:
         if suffix in {".json", ".md", ".kdenlive"}:
             selected.append((path, relative.as_posix()))
     return selected
+
+
+def _is_progress_json_name(name: str) -> bool:
+    lowered = str(name or "").casefold()
+    return lowered.startswith("progress") and lowered.endswith(".json")
+
+
+def _progress_status(payload: Mapping[str, Any]) -> str:
+    return str(payload.get("status") or "").strip().casefold()
+
+
+def _is_failed_progress(payload: Mapping[str, Any]) -> bool:
+    return _progress_status(payload) in {"error", "failed"}
+
+
+def _is_completed_progress(payload: Mapping[str, Any]) -> bool:
+    if _progress_status(payload) in {"done", "ok", "completed"}:
+        return True
+    percent = _numeric(payload.get("percent"))
+    return percent is not None and percent >= 100.0
+
+
+def _dedupe_identical_artifacts(
+    artifact_files: Sequence[tuple[Path, str]],
+) -> list[tuple[Path, str]]:
+    """Drop byte-identical duplicate .kdenlive/final_validation_report files."""
+    representatives: dict[
+        tuple[str, str, str],
+        tuple[tuple[int, int, str], Path, str],
+    ] = {}
+    for path, relative in artifact_files:
+        suffix = path.suffix.lower()
+        is_kdenlive = (
+            suffix == ".kdenlive"
+            and not _is_intermediate_kdenlive_path(relative)
+        )
+        is_final_validation = path.name == "final_validation_report.json"
+        if not is_kdenlive and not is_final_validation:
+            continue
+        try:
+            digest = _sha256_file(path)
+        except OSError:
+            continue
+        kind = "kdenlive" if is_kdenlive else "final_validation"
+        short_slug = ""
+        if is_kdenlive and _kdenlive_looks_short(path):
+            short_slug = _short_identity_from_text(relative)
+        key = (kind, digest, short_slug)
+        parent_parts = {
+            part.casefold() for part in Path(relative).parts[:-1]
+        }
+        if is_kdenlive:
+            rank = (
+                0 if "kdenlive" in parent_parts else 1,
+                len(relative),
+                relative,
+            )
+        else:
+            rank = (0, len(relative), relative)
+        existing = representatives.get(key)
+        if existing is None or rank < existing[0]:
+            representatives[key] = (rank, path, relative)
+    chosen = {
+        (str(path), relative)
+        for _rank, path, relative in representatives.values()
+    }
+    output: list[tuple[Path, str]] = []
+    for path, relative in artifact_files:
+        suffix = path.suffix.lower()
+        tracked = (
+            suffix == ".kdenlive"
+            and not _is_intermediate_kdenlive_path(relative)
+        ) or path.name == "final_validation_report.json"
+        if tracked and (str(path), relative) not in chosen:
+            continue
+        output.append((path, relative))
+    return output
 
 
 def _read_json(path: Path) -> tuple[dict[str, Any] | list[Any] | None, str]:
@@ -401,6 +479,115 @@ def _scan_mojibake(
     _ = target
 
 
+def _short_identity_from_text(text: str) -> str:
+    folded = str(text or "").casefold()
+    for canonical, pattern in _SHORT_IDENTITY_PATTERNS:
+        if pattern.search(folded):
+            return canonical
+    return ""
+
+
+def _short_slug_from_key(key: str) -> str:
+    cleaned = str(key or "").strip().casefold()
+    aliases = {
+        "derived": "short_derived_9x16",
+        "short_derived": "short_derived_9x16",
+        "short_derived_9x16": "short_derived_9x16",
+        "standalone": "short_standalone_9x16",
+        "short_standalone": "short_standalone_9x16",
+        "short_standalone_9x16": "short_standalone_9x16",
+        "short_01": "short_01",
+        "short_1": "short_01",
+        "short_02": "short_02",
+        "short_2": "short_02",
+        "short_03": "short_03",
+        "short_3": "short_03",
+    }
+    if cleaned in aliases:
+        return aliases[cleaned]
+    return _short_identity_from_text(cleaned)
+
+
+def _short_slug_for_tracking(relative: str, path: str) -> str:
+    slug = _short_identity_from_text(relative)
+    if slug:
+        return slug
+    tokens = [
+        token
+        for token in re.split(r"[.\[\]]+", str(path or "").casefold())
+        if token
+    ]
+    for anchor in ("shorts_tracking_summary", "effects", "shorts", "jobs"):
+        for index, token in enumerate(tokens):
+            if token != anchor or index + 1 >= len(tokens):
+                continue
+            mapped = _short_slug_from_key(tokens[index + 1])
+            if mapped:
+                return mapped
+    for token in reversed(tokens):
+        mapped = _short_slug_from_key(token)
+        if mapped:
+            return mapped
+    return ""
+
+
+def _tracking_segment_index(obj: Mapping[str, Any], path: str) -> int | None:
+    raw = obj.get("segment_index")
+    numeric = _numeric(raw)
+    if numeric is not None and numeric >= 0 and numeric.is_integer():
+        return int(numeric)
+    matches = re.findall(r"\[(\d+)\]", path)
+    if matches:
+        return int(matches[-1])
+    return None
+
+
+def _format_segment_ranges(indices: Iterable[int]) -> str:
+    values = sorted({int(item) for item in indices})
+    if not values:
+        return ""
+    parts: list[str] = []
+    start = previous = values[0]
+    for value in values[1:]:
+        if value == previous + 1:
+            previous = value
+            continue
+        parts.append(str(start) if start == previous else f"{start}..{previous}")
+        start = previous = value
+    parts.append(str(start) if start == previous else f"{start}..{previous}")
+    return ",".join(parts)
+
+
+def _record_tracking_event(
+    collector: dict[tuple[str, str], dict[str, Any]],
+    *,
+    slug: str,
+    code: str,
+    relative: str,
+    field_path: str,
+    value: Any,
+    segment_index: int | None,
+) -> None:
+    key = (slug, code)
+    event = collector.setdefault(
+        key,
+        {
+            "slug": slug,
+            "code": code,
+            "occurrences": 0,
+            "segments": set(),
+            "refs_by_doc": {},
+        },
+    )
+    event["occurrences"] += 1
+    if segment_index is not None:
+        event["segments"].add(segment_index)
+    reference = f"{relative}:{field_path}={_fmt_value(value)}"
+    refs = event["refs_by_doc"].setdefault(relative, [])
+    if reference not in refs:
+        refs.append(reference)
+
+
 def _walk_tracking(
     builder: _AuditBuilder,
     obj: Any,
@@ -408,7 +595,10 @@ def _walk_tracking(
     relative: str,
     path: str,
     file_short_context: bool,
+    tracking_events: dict[tuple[str, str], dict[str, Any]] | None = None,
 ) -> None:
+    _ = builder
+    collector = tracking_events if tracking_events is not None else {}
     if isinstance(obj, dict):
         lower_path = path.lower()
         short_context = (
@@ -418,48 +608,31 @@ def _walk_tracking(
             or "segment_tracking" in lower_path
         )
         tracking_context = short_context or "tracking" in lower_path
+        slug = _short_slug_for_tracking(relative, path)
         if "frames_decoded" in obj and tracking_context:
             value = obj.get("frames_decoded")
             numeric = _numeric(value)
-            if numeric is not None and numeric == 0:
-                field_path = _join_path(path, "frames_decoded")
-                builder.add_inconsistency(
-                    category="shorts_frames_decoded_zero",
-                    detail=(
-                        f"frames_decoded=0 detectado em "
-                        f"{relative}:{field_path}"
-                    ),
-                    references=[f"{relative}:{field_path}={_fmt_value(value)}"],
-                )
-                builder.add_improvement(
-                    priority="P0",
-                    mcp="vf-shorts",
-                    recommendation=(
-                        "Corrigir o fallback de decodificação do face_tracker "
-                        "(OpenCV -> FFmpeg) para garantir frames_decoded > 0."
-                    ),
-                    evidence=f"{relative}:{field_path}=0",
+            if numeric is not None and numeric == 0 and slug:
+                _record_tracking_event(
+                    collector,
+                    slug=slug,
+                    code="shorts_frames_decoded_zero",
+                    relative=relative,
+                    field_path=_join_path(path, "frames_decoded"),
+                    value=value,
+                    segment_index=_tracking_segment_index(obj, path),
                 )
         if "tracking_mode" in obj and tracking_context:
             mode = str(obj.get("tracking_mode") or "").strip()
-            if mode == "center":
-                field_path = _join_path(path, "tracking_mode")
-                builder.add_inconsistency(
-                    category="shorts_tracking_mode_center",
-                    detail=(
-                        f"tracking_mode=center detectado em "
-                        f"{relative}:{field_path}"
-                    ),
-                    references=[f"{relative}:{field_path}=center"],
-                )
-                builder.add_improvement(
-                    priority="P0",
-                    mcp="vf-shorts",
-                    recommendation=(
-                        "Herdar SceneMap.dominant_speaker_x e priorizar "
-                        "saliency/scene_map_hint antes do fallback central."
-                    ),
-                    evidence=f"{relative}:{field_path}=center",
+            if mode == "center" and slug:
+                _record_tracking_event(
+                    collector,
+                    slug=slug,
+                    code="shorts_tracking_mode_center",
+                    relative=relative,
+                    field_path=_join_path(path, "tracking_mode"),
+                    value=mode,
+                    segment_index=_tracking_segment_index(obj, path),
                 )
         for key, value in obj.items():
             _walk_tracking(
@@ -468,6 +641,7 @@ def _walk_tracking(
                 relative=relative,
                 path=_join_path(path, str(key)),
                 file_short_context=file_short_context,
+                tracking_events=collector,
             )
     elif isinstance(obj, list):
         for index, item in enumerate(obj):
@@ -477,7 +651,93 @@ def _walk_tracking(
                 relative=relative,
                 path=f"{path}[{index}]",
                 file_short_context=file_short_context,
+                tracking_events=collector,
             )
+    if tracking_events is None and collector:
+        _emit_tracking_findings(builder, collector)
+
+
+def _emit_tracking_findings(
+    builder: _AuditBuilder,
+    tracking_events: Mapping[tuple[str, str], dict[str, Any]],
+) -> None:
+    for (slug, code), event in sorted(tracking_events.items()):
+        occurrences = int(event.get("occurrences") or 0)
+        segments = sorted(int(item) for item in event.get("segments", set()))
+        segments_text = _format_segment_ranges(segments)
+        if segments:
+            count = len(segments)
+            affected = (
+                f"{count} segmento(s) afetado(s) "
+                f"(segments=[{segments_text}])"
+            )
+        else:
+            count = occurrences
+            affected = f"{occurrences} ocorrência(s)"
+        refs_by_doc: dict[str, list[str]] = event.get("refs_by_doc", {})
+        primary_relative = ""
+        for relative in sorted(refs_by_doc):
+            lower_parts = [part.casefold() for part in Path(relative).parts]
+            if (
+                lower_parts
+                and lower_parts[-1] == "shorts.json"
+                and "manifests" in lower_parts
+                and _short_identity_from_text(relative) == slug
+            ):
+                primary_relative = relative
+                break
+        if not primary_relative:
+            if "showcase_report.json" in refs_by_doc:
+                primary_relative = "showcase_report.json"
+            elif refs_by_doc:
+                primary_relative = min(
+                    refs_by_doc,
+                    key=lambda item: (len(item), item),
+                )
+        ordered_docs = [
+            primary_relative,
+            *sorted(
+                relative
+                for relative in refs_by_doc
+                if relative != primary_relative
+            ),
+        ]
+        references: list[str] = []
+        for relative in ordered_docs:
+            refs = refs_by_doc.get(relative) or []
+            if refs and refs[0] not in references:
+                references.append(refs[0])
+        primary_reference = (
+            references[0]
+            if references
+            else f"{primary_relative or slug}:{code}"
+        )
+        if code == "shorts_frames_decoded_zero":
+            code_label = "frames_decoded=0"
+            recommendation = (
+                "Corrigir o fallback de decodificação do face_tracker "
+                "(OpenCV -> FFmpeg) para garantir frames_decoded > 0."
+            )
+        else:
+            code_label = "tracking_mode=center"
+            recommendation = (
+                "Herdar SceneMap.dominant_speaker_x e priorizar "
+                "saliency/scene_map_hint antes do fallback central."
+            )
+        builder.add_inconsistency(
+            category=code,
+            detail=(
+                f"{code_label} em {slug}: {affected}; "
+                f"referências={len(refs_by_doc)} documento(s)"
+            ),
+            references=references,
+        )
+        builder.add_improvement(
+            priority="P0",
+            mcp="vf-shorts",
+            recommendation=recommendation,
+            evidence=primary_reference,
+        )
 
 
 def _has_key_fragment(value: Any, fragment: str) -> bool:
@@ -1413,9 +1673,20 @@ def _check_final_validations(
         mcp = _infer_mcp(relative, default="vf-orchestrator")
         errors = payload.get("errors")
         if payload.get("ok") is False:
-            detail = "; ".join(str(item) for item in errors) if isinstance(errors, list) else (
-                "final_validation_report.ok=False"
+            detail = (
+                "; ".join(
+                    str(item).strip()
+                    for item in errors
+                    if str(item).strip()
+                )
+                if isinstance(errors, list)
+                else ""
             )
+            if not detail.strip():
+                detail = (
+                    "ok=False sem errors explícitos "
+                    "(ver warnings/editorial_checks)"
+                )
             builder.add_blocking(
                 mcp=mcp,
                 code="final_validation_failed",
@@ -1623,6 +1894,13 @@ def _check_decup_artifacts(
                 detail="cut_plan.verify_passed=False",
                 reference=f"{relative}:verify_passed=False",
             )
+        if payload.get("repetition_gate_passed") is False:
+            builder.add_blocking(
+                mcp=mcp,
+                code="repetition_gate_failed",
+                detail="cut_plan.repetition_gate_passed=False",
+                reference=f"{relative}:repetition_gate_passed=False",
+            )
         for key in (
             "review_flags",
             "destructive_drop_warnings",
@@ -1739,6 +2017,224 @@ def _check_motion_results(
                             f"{relative}:items_status[{index}].has_alpha=False"
                         ),
                     )
+
+
+def _caption_mode(payload: Mapping[str, Any]) -> str:
+    for key in ("caption_mode", "mode", "caption_mode_used"):
+        if key not in payload:
+            continue
+        value = str(payload.get(key) or "").strip()
+        if value:
+            return value
+    return ""
+
+
+def _caption_manifests_present(payload: Mapping[str, Any]) -> bool:
+    manifests = payload.get("manifests")
+    if not isinstance(manifests, Mapping):
+        return False
+    raw = manifests.get("captions")
+    if isinstance(raw, Mapping):
+        return bool(raw)
+    if isinstance(raw, (list, tuple)):
+        return bool(raw)
+    return bool(str(raw or "").strip())
+
+
+def _job_states_for_kdenlive(
+    kdenlive_path: Path,
+    target: Path,
+    job_states: Sequence[tuple[Path, str, Mapping[str, Any]]],
+) -> list[tuple[str, Mapping[str, Any]]]:
+    if not job_states:
+        return []
+    target_resolved = target.resolve()
+    current = kdenlive_path.parent
+    while True:
+        matched: list[tuple[str, Mapping[str, Any]]] = []
+        for job_path, relative, payload in job_states:
+            parent = job_path.parent
+            if parent == current:
+                matched.append((relative, payload))
+                continue
+            try:
+                rel_parts = [
+                    part.casefold()
+                    for part in parent.relative_to(current).parts
+                ]
+            except ValueError:
+                continue
+            if rel_parts and rel_parts[0] in {"_dados", "state"}:
+                matched.append((relative, payload))
+        if matched:
+            return matched
+        if current == target or current == target_resolved:
+            break
+        if current.parent == current:
+            break
+        current = current.parent
+    return []
+
+
+def _check_captions_artifacts(
+    builder: _AuditBuilder,
+    captions_plans: Sequence[tuple[str, Any]],
+    kdenlive_entries: Sequence[tuple[Path, str]],
+    job_states: Sequence[tuple[Path, str, Mapping[str, Any]]],
+    target: Path,
+) -> None:
+    for relative, payload in captions_plans:
+        if not isinstance(payload, Mapping):
+            continue
+        mode = _caption_mode(payload)
+        dialogue_count = _numeric(payload.get("dialogue_count"))
+        if dialogue_count is None and isinstance(payload.get("dialogues"), list):
+            dialogue_count = float(len(payload.get("dialogues") or []))
+        if (
+            dialogue_count is not None
+            and dialogue_count == 0.0
+            and mode.casefold() != "off"
+        ):
+            builder.add_warning(
+                mcp="vf-captions",
+                code="captions_empty_dialogues",
+                detail=(
+                    f"captions_plan sem diálogos (dialogue_count=0) com "
+                    f"caption_mode={mode or '<unset>'}"
+                ),
+                reference=f"{relative}:dialogue_count=0",
+            )
+    for path, relative in kdenlive_entries:
+        candidates = _job_states_for_kdenlive(path, target, job_states)
+        if not candidates:
+            continue
+        caption_job = next(
+            (
+                (job_relative, job_payload)
+                for job_relative, job_payload in candidates
+                if _caption_manifests_present(job_payload)
+            ),
+            None,
+        )
+        if caption_job is None:
+            continue
+        sidecar = Path(f"{path}.ass")
+        try:
+            has_sidecar = sidecar.is_file() and sidecar.stat().st_size > 0
+        except OSError:
+            has_sidecar = False
+        if has_sidecar:
+            continue
+        job_relative, _job_payload = caption_job
+        builder.add_warning(
+            mcp="vf-captions",
+            code="captions_sidecar_missing",
+            detail=(
+                f"Sidecar {sidecar.name} ausente ou vazio ao lado de "
+                f"{relative}, apesar de {job_relative}:manifests.captions"
+            ),
+            reference=(
+                f"{relative}:captions_sidecar_missing={sidecar.name}"
+            ),
+        )
+
+
+def _edit_plan_has_content(payload: Mapping[str, Any]) -> bool:
+    containers: list[Mapping[str, Any]] = [payload]
+    for key in ("plan", "result", "edit_plan"):
+        nested = payload.get(key)
+        if isinstance(nested, Mapping):
+            containers.append(nested)
+    for container in containers:
+        for key in ("segments", "blocks", "actions"):
+            value = container.get(key)
+            if isinstance(value, Mapping) and value:
+                return True
+            if isinstance(value, (list, tuple)) and len(value) > 0:
+                return True
+    return False
+
+
+def _check_planner_artifacts(
+    builder: _AuditBuilder,
+    edit_plans: Sequence[tuple[str, Any]],
+) -> None:
+    for relative, payload in edit_plans:
+        if not isinstance(payload, Mapping):
+            continue
+        if not _edit_plan_has_content(payload):
+            builder.add_warning(
+                mcp="vf-planner",
+                code="planner_empty_edit_plan",
+                detail=(
+                    "edit_plan sem segmentos/blocos nem ações "
+                    "(segments/blocks/actions vazios)"
+                ),
+                reference=f"{relative}:segments,blocks,actions=<empty>",
+            )
+        fallback_flag = payload.get("fallback_used") is True
+        source = str(payload.get("source") or "").strip()
+        source_seed = source.casefold() == "deterministic_seed"
+        if fallback_flag or source_seed:
+            reasons: list[str] = []
+            references: list[str] = []
+            if fallback_flag:
+                reasons.append("fallback_used=True")
+                references.append(f"{relative}:fallback_used=True")
+            if source_seed:
+                reasons.append(f"source={source}")
+                references.append(f"{relative}:source={source}")
+            builder.add_warning(
+                mcp="vf-planner",
+                code="planner_fallback_used",
+                detail=(
+                    "Planner recorreu ao fallback determinístico: "
+                    + ", ".join(reasons)
+                ),
+                reference=references[0],
+                severity="info",
+            )
+
+
+def _catalog_collection_empty(value: Any) -> bool:
+    if value is None:
+        return True
+    if isinstance(value, Mapping):
+        return all(_catalog_collection_empty(item) for item in value.values())
+    if isinstance(value, (list, tuple, set)):
+        return len(value) == 0
+    if isinstance(value, str):
+        return not value.strip()
+    return False
+
+
+def _check_vault_artifacts(
+    builder: _AuditBuilder,
+    vault_enums: Sequence[tuple[str, Any]],
+) -> None:
+    for relative, payload in vault_enums:
+        if not isinstance(payload, Mapping):
+            continue
+        tags = payload.get("tags_by_type")
+        audio = payload.get("audio_ids")
+        if not (
+            _catalog_collection_empty(tags)
+            and _catalog_collection_empty(audio)
+        ):
+            continue
+        builder.add_warning(
+            mcp="vf-vault",
+            code="vault_catalog_empty",
+            detail=(
+                "Catálogo Vault vazio (tags_by_type e audio_ids sem "
+                "entradas); o pipeline pode usar fallback externo."
+            ),
+            reference=(
+                f"{relative}:tags_by_type={_fmt_value(tags)};"
+                f"audio_ids={_fmt_value(audio)}"
+            ),
+            severity="info",
+        )
 
 
 def _check_manifests(
@@ -1862,7 +2358,9 @@ _XML_FINDING_CODES = frozenset(
         "track_name_mismatch",
         "long_visual_drought",
         "camera_fx_flash_gap",
+        "camera_fx_noop_filter",
         "duplicate_bin_file_hash",
+        "mograph_timeline_clustered",
         "short_duplicate_source_window",
         "split_screen_missing_crop",
         "truncated_chapter_guide",
@@ -2184,7 +2682,10 @@ def _xml_duration_seconds(model: Mapping[str, Any]) -> float:
     fps = float(model.get("fps") or 30.0)
     if isinstance(sequence, ET.Element):
         raw_max = _xml_prop_text(sequence, "kdenlive:maxduration")
-        numeric = _numeric(raw_max)
+        try:
+            numeric = float(raw_max)
+        except (TypeError, ValueError):
+            numeric = None
         if numeric is not None and numeric > 0:
             return numeric / fps
         duration_sec = _xml_time_seconds(
@@ -2265,6 +2766,90 @@ def _xml_visual_gaps(
     gap, start, end = max(gaps, key=lambda item: (item[0], -item[1]))
     return gap, start, end
 
+
+
+def _xml_qtblend_filter_is_identity(
+    filter_element: ET.Element,
+    *,
+    width: float,
+    height: float,
+) -> bool:
+    service = _xml_prop_text(filter_element, "mlt_service").casefold()
+    kdenlive_id = _xml_prop_text(filter_element, "kdenlive_id").casefold()
+    if service != "qtblend" and kdenlive_id != "qtblend":
+        return False
+    rect_text = _xml_prop_text(filter_element, "rect").strip()
+    if not rect_text:
+        return False
+    segments = [
+        segment.strip()
+        for segment in re.split(r"[;\n]+", rect_text)
+        if segment.strip()
+    ]
+    if not segments:
+        return False
+    for segment in segments:
+        payload = segment.split("=", 1)[1] if "=" in segment else segment
+        numbers = re.findall(r"-?\d+(?:\.\d+)?", payload)
+        if len(numbers) < 4:
+            return False
+        try:
+            x, y, rect_w, rect_h = (float(value) for value in numbers[:4])
+        except ValueError:
+            return False
+        if (
+            abs(x) > 1e-6
+            or abs(y) > 1e-6
+            or abs(rect_w - width) > 1e-6
+            or abs(rect_h - height) > 1e-6
+        ):
+            return False
+    rotation_text = _xml_prop_text(filter_element, "rotation").strip()
+    if rotation_text:
+        for segment in re.split(r"[;\n]+", rotation_text):
+            payload = (
+                segment.split("=", 1)[1] if "=" in segment else segment
+            )
+            numbers = re.findall(r"-?\d+(?:\.\d+)?", payload)
+            if not numbers:
+                continue
+            try:
+                rotation = float(numbers[0])
+            except ValueError:
+                return False
+            if abs(rotation) > 1e-6:
+                return False
+    return True
+
+
+def _xml_v1_identity_qtblend_filters(
+    v1: Mapping[str, Any],
+    playlists: Mapping[str, ET.Element],
+    *,
+    width: float,
+    height: float,
+) -> list[tuple[int, ET.Element, ET.Element]]:
+    tractor = v1.get("element")
+    if not isinstance(tractor, ET.Element):
+        return []
+    results: list[tuple[int, ET.Element, ET.Element]] = []
+    for track_element in tractor.findall("track"):
+        playlist = playlists.get(
+            str(track_element.get("producer") or "")
+        )
+        if playlist is None:
+            continue
+        for entry_index, entry in enumerate(playlist.findall("entry")):
+            for filter_element in entry.findall("filter"):
+                if _xml_qtblend_filter_is_identity(
+                    filter_element,
+                    width=width,
+                    height=height,
+                ):
+                    results.append(
+                        (entry_index, entry, filter_element)
+                    )
+    return results
 
 def _kdenlive_finding(
     *,
@@ -2401,11 +2986,24 @@ def _audit_kdenlive_document(
     main_bin = model.get("main_bin")
     producers = model.get("producers") or {}
     if isinstance(main_bin, ET.Element):
-        hash_groups: dict[str, list[tuple[str, str]]] = {}
+        hash_groups: dict[str, list[tuple[str, str, str]]] = {}
         for entry in main_bin.findall("entry"):
             producer_id = str(entry.get("producer") or "")
             producer_element = producers.get(producer_id)
-            if producer_element is None or producer_element.tag != "chain":
+            if producer_element is None or producer_element.tag not in {
+                "chain",
+                "producer",
+            }:
+                continue
+            if (
+                producer_id.casefold() == "black_track"
+                or _xml_prop_text(
+                    producer_element,
+                    "kdenlive:producer_type",
+                )
+                == "17"
+                or _xml_prop_text(producer_element, "mlt_service") == "color"
+            ):
                 continue
             file_hash = _xml_prop_text(
                 producer_element,
@@ -2415,7 +3013,7 @@ def _audit_kdenlive_document(
                 continue
             resource = _xml_prop_text(producer_element, "resource")
             hash_groups.setdefault(file_hash, []).append(
-                (producer_id, resource)
+                (producer_id, resource, producer_element.tag)
             )
         for file_hash, items in sorted(hash_groups.items()):
             distinct_ids = sorted({item[0] for item in items})
@@ -2424,25 +3022,51 @@ def _audit_kdenlive_document(
             resources = sorted(
                 {
                     Path(str(resource)).name or str(resource)
-                    for _pid, resource in items
+                    for _pid, resource, _tag in items
                     if str(resource).strip()
                 }
             )
             resources_text = ", ".join(resources) or "sem recurso"
             media_lower = " ".join(resources).casefold()
+            tags_by_id = {
+                producer_id: tag
+                for producer_id, _resource, tag in items
+            }
+            is_audio = any(
+                media_lower.endswith(ext)
+                for ext in (
+                    ".wav",
+                    ".mp3",
+                    ".ogg",
+                    ".flac",
+                    ".m4a",
+                    ".opus",
+                )
+            )
+            is_image = any(
+                media_lower.endswith(ext)
+                for ext in (
+                    ".png",
+                    ".jpg",
+                    ".jpeg",
+                    ".webp",
+                    ".bmp",
+                    ".gif",
+                )
+            ) or any(
+                tags_by_id.get(producer_id) == "producer"
+                and _xml_prop_text(
+                    producers.get(producer_id),
+                    "mlt_service",
+                )
+                == "qimage"
+                for producer_id in distinct_ids
+            )
             mcp = (
                 "vf-audio"
-                if any(
-                    media_lower.endswith(ext)
-                    for ext in (
-                        ".wav",
-                        ".mp3",
-                        ".ogg",
-                        ".flac",
-                        ".m4a",
-                        ".opus",
-                    )
-                )
+                if is_audio
+                else "vf-broll"
+                if is_image
                 else "vf-orchestrator"
             )
             findings.append(
@@ -2451,24 +3075,26 @@ def _audit_kdenlive_document(
                     mcp=mcp,
                     detail=(
                         f"{display_path}: main_bin contém {len(distinct_ids)} "
-                        f"<chain> com o mesmo file_hash={file_hash} "
-                        f"(chains: {', '.join(distinct_ids)}; "
+                        f"itens (<chain>/<producer>) com o mesmo "
+                        f"file_hash={file_hash} "
+                        f"(itens: {', '.join(distinct_ids)}; "
                         f"recursos: {resources_text})"
                     ),
                     references=[
                         (
                             f"{display_path}:main_bin:file_hash={file_hash}:"
-                            f"chains={','.join(distinct_ids)}"
+                            f"items={','.join(distinct_ids)}"
                         ),
                         *[
-                            f"{display_path}:chain={producer_id}"
+                            f"{display_path}:{tags_by_id.get(producer_id, 'chain')}="
+                            f"{producer_id}"
                             for producer_id in distinct_ids
                         ],
                     ],
                     recommendation=(
                         "Reutilizar um único arquivo preparado no Project "
-                        "Bin por origem (deduplicar AssetEntry/chain) em "
-                        "vez de criar cópias com o mesmo hash."
+                        "Bin por origem (deduplicar AssetEntry/chain/qimage) "
+                        "em vez de criar cópias com o mesmo hash."
                     ),
                     tractor="main_bin",
                 )
@@ -2611,6 +3237,114 @@ def _audit_kdenlive_document(
                         "1920x1080) na V1 superior com qtblend 0 0 1080 960."
                     ),
                     tractor=v1_id,
+                )
+            )
+
+
+    profile_width = float(model.get("width") or 0)
+    profile_height = float(model.get("height") or 0)
+    duration = _xml_duration_seconds(model)
+    if v1 is not None:
+        v1_id = str(v1.get("id") or "")
+        v1_name = str(v1.get("name") or "")
+        playlists = model.get("playlists") or {}
+        if isinstance(playlists, Mapping):
+            identity_filters = _xml_v1_identity_qtblend_filters(
+                v1,
+                playlists,
+                width=profile_width,
+                height=profile_height,
+            )
+            for entry_index, entry, filter_element in identity_filters:
+                filter_id = str(filter_element.get("id") or "qtblend")
+                producer_id = str(entry.get("producer") or "")
+                rect_text = _xml_prop_text(filter_element, "rect")
+                findings.append(
+                    _kdenlive_finding(
+                        code="camera_fx_noop_filter",
+                        mcp="vf-mograph",
+                        detail=(
+                            f"{display_path}: filtro qtblend identidade "
+                            f"(no-op, 0 0 {int(profile_width)} "
+                            f"{int(profile_height)}, rotation=0) em V1 "
+                            f"({v1_id} '{v1_name}', entry {entry_index}, "
+                            f"producer {producer_id}, filter {filter_id})"
+                        ),
+                        references=[
+                            (
+                                f"{display_path}:tractor={v1_id}:"
+                                f"entry={producer_id}:filter={filter_id}:"
+                                f"rect={rect_text}"
+                            ),
+                        ],
+                        recommendation=(
+                            "Remover filtros qtblend cujos keyframes sejam "
+                            "todos identidade e corrigir as curvas de "
+                            "camera_fx para não deixar rampa morta."
+                        ),
+                        priority="P1",
+                        tractor=v1_id,
+                    )
+                )
+    if duration >= 180.0:
+        for track in tracks:
+            if track.get("kind") != "video":
+                continue
+            track_name = str(track.get("name") or "")
+            folded_name = track_name.casefold()
+            if not (
+                re.match(r"^v3(?:b)?(?:\b|\s|$)", folded_name)
+                or "motion" in folded_name
+                or "mograph" in folded_name
+            ):
+                continue
+            entries = list(track.get("entries") or [])
+            if len(entries) < 4:
+                continue
+            before_count = sum(
+                1
+                for entry in entries
+                if float(entry.get("timeline_start") or 0.0)
+                < duration * 0.30 - 1e-9
+            )
+            last_count = sum(
+                1
+                for entry in entries
+                if float(entry.get("timeline_start") or 0.0)
+                >= duration * 0.60 - 1e-9
+            )
+            clustered = (
+                before_count >= 0.75 * len(entries) - 1e-9
+                or last_count == 0
+            )
+            if not clustered:
+                continue
+            track_id = str(track.get("id") or "")
+            findings.append(
+                _kdenlive_finding(
+                    code="mograph_timeline_clustered",
+                    mcp="vf-mograph",
+                    detail=(
+                        f"{display_path}: {len(entries)} MoGraphs em "
+                        f"{track_id} '{track_name}' concentrados no início "
+                        f"({before_count} antes de 30% e {last_count} nos "
+                        f"últimos 40% de {duration:.1f}s)"
+                    ),
+                    references=[
+                        (
+                            f"{display_path}:tractor={track_id}:"
+                            f"track_name={track_name}:"
+                            f"mographs={len(entries)}:"
+                            f"before_30pct={before_count}:"
+                            f"last_40pct={last_count}"
+                        ),
+                    ],
+                    recommendation=(
+                        "Distribuir os MoGraphs uniformemente em buckets ao "
+                        "longo de 100% da timeline, cobrindo os 4 quartis."
+                    ),
+                    priority="P1",
+                    tractor=track_id,
                 )
             )
 
@@ -3166,7 +3900,15 @@ def audit_results(
         }
     builder = _AuditBuilder(resolved_target)
     json_docs: list[tuple[str, Any]] = []
-    artifact_files = _iter_artifact_files(resolved_target)
+    ignored_progress = False
+    raw_artifact_files = _iter_artifact_files(resolved_target)
+    artifact_files = _dedupe_identical_artifacts(raw_artifact_files)
+    all_kdenlive_entries = [
+        (path, relative)
+        for path, relative in raw_artifact_files
+        if path.suffix.lower() == ".kdenlive"
+        and not _is_intermediate_kdenlive_path(relative)
+    ]
     kdenlive_entries = [
         (path, relative)
         for path, relative in artifact_files
@@ -3176,6 +3918,41 @@ def audit_results(
     for path, relative in artifact_files:
         suffix = path.suffix.lower()
         if suffix == ".kdenlive" and _is_intermediate_kdenlive_path(relative):
+            continue
+        if suffix == ".json" and _is_progress_json_name(path.name):
+            payload, error = _read_json(path)
+            if payload is None:
+                builder.artifacts_scanned.append(relative)
+                builder.add_blocking(
+                    mcp=_infer_mcp(relative),
+                    code="corrupt_json_artifact",
+                    detail=f"JSON inválido/corrompido em {relative}: {error}",
+                    reference=f"{relative}:json",
+                )
+                continue
+            if not isinstance(payload, Mapping):
+                ignored_progress = True
+                continue
+            if not _is_failed_progress(payload):
+                ignored_progress = True
+                continue
+            builder.artifacts_scanned.append(relative)
+            json_docs.append((relative, payload))
+            _scan_mojibake(builder, resolved_target, path, relative)
+            status = _progress_status(payload)
+            builder.add_warning(
+                mcp=_infer_mcp(relative),
+                code="progress_failed",
+                detail=(
+                    f"Progresso com status={status} em {relative}"
+                    + (
+                        f" (percent={_fmt_value(payload.get('percent'))})"
+                        if payload.get("percent") is not None
+                        else ""
+                    )
+                ),
+                reference=f"{relative}:status={status}",
+            )
             continue
         builder.artifacts_scanned.append(relative)
         if suffix == ".json":
@@ -3205,7 +3982,7 @@ def audit_results(
         )
         _apply_kdenlive_findings(builder, xml_findings)
 
-    if not builder.artifacts_scanned:
+    if not builder.artifacts_scanned and not ignored_progress:
         builder.add_warning(
             mcp="vf-orchestrator",
             code="no_studio_artifacts_found",
@@ -3258,6 +4035,26 @@ def audit_results(
         for item in json_docs
         if "manifests" in Path(item[0]).parts
     ]
+    captions_plans = [
+        item
+        for item in json_docs
+        if Path(item[0]).name == "captions_plan.json"
+    ]
+    edit_plans = [
+        item for item in json_docs if Path(item[0]).name == "edit_plan.json"
+    ]
+    vault_enums = [
+        item for item in json_docs if Path(item[0]).name == "vault_enum.json"
+    ]
+    job_states = [
+        (resolved_target / relative, relative, payload)
+        for relative, payload in json_docs
+        if isinstance(payload, Mapping)
+        and (
+            Path(relative).name == "job_state.json"
+            or Path(relative).name.endswith("_job_state.json")
+        )
+    ]
 
     _check_validation_consistency(
         builder,
@@ -3266,6 +4063,7 @@ def audit_results(
         showcase_reports,
     )
     _check_review_patch_paths(builder, resolved_target, json_docs)
+    tracking_events: dict[tuple[str, str], dict[str, Any]] = {}
     for relative, payload in json_docs:
         _walk_tracking(
             builder,
@@ -3274,7 +4072,9 @@ def audit_results(
             path="",
             file_short_context="short" in relative.lower()
             or "shorts" in relative.lower(),
+            tracking_events=tracking_events,
         )
+    _emit_tracking_findings(builder, tracking_events)
     _check_duration_drift(
         builder,
         resolved_target,
@@ -3288,6 +4088,15 @@ def audit_results(
     _check_decup_artifacts(builder, verify_reports, cut_plans)
     _check_motion_results(builder, motion_results)
     _check_manifests(builder, manifests)
+    _check_captions_artifacts(
+        builder,
+        captions_plans,
+        all_kdenlive_entries,
+        job_states,
+        resolved_target,
+    )
+    _check_planner_artifacts(builder, edit_plans)
+    _check_vault_artifacts(builder, vault_enums)
     _check_decup_comparisons(builder, decup_comparisons)
     _check_timings(builder, run_metrics, showcase_reports, run_summaries)
 

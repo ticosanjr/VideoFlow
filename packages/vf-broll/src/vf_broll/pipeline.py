@@ -192,7 +192,11 @@ def _sha256_file(path: Path) -> str:
 _PREPARED_BROLL_CACHE_LOCK = threading.Lock()
 
 
-def _prepared_broll_cache_dir() -> Path:
+def _prepared_broll_cache_dir(
+    shared_cache_dir: str | Path | None = None,
+) -> Path:
+    if shared_cache_dir is not None and str(shared_cache_dir).strip():
+        return Path(shared_cache_dir).expanduser() / "prepared_broll"
     env_cache = os.environ.get("VF_STUDIO_CACHE_DIR", "").strip()
     if env_cache:
         return Path(env_cache).expanduser() / "prepared_broll"
@@ -208,6 +212,7 @@ def _prepared_broll_cache_path(
     suffix: str,
     source_in_sec: float = 0.0,
     duration_sec: float = 0.0,
+    shared_cache_dir: str | Path | None = None,
 ) -> Path | None:
     if is_shared_cache_disabled():
         return None
@@ -215,7 +220,7 @@ def _prepared_broll_cache_path(
     if not content_hash:
         return None
     try:
-        cache_dir = _prepared_broll_cache_dir()
+        cache_dir = _prepared_broll_cache_dir(shared_cache_dir)
     except OSError:
         return None
     params = {
@@ -569,6 +574,8 @@ def _prepare_cover_image(
     source: Path,
     dest: Path,
     profile: KdenliveProfile,
+    *,
+    shared_cache_dir: str | Path | None = None,
 ) -> Path:
     cache_path = _prepared_broll_cache_path(
         source,
@@ -576,6 +583,7 @@ def _prepare_cover_image(
         profile=profile,
         fit_mode="cover",
         suffix=".png",
+        shared_cache_dir=shared_cache_dir,
     )
     if _restore_prepared_broll_cache(cache_path, dest):
         return dest.resolve()
@@ -643,6 +651,8 @@ def _prepare_blur_bg_image(
     source: Path,
     dest: Path,
     profile: KdenliveProfile,
+    *,
+    shared_cache_dir: str | Path | None = None,
 ) -> Path:
     cache_path = _prepared_broll_cache_path(
         source,
@@ -650,6 +660,7 @@ def _prepare_blur_bg_image(
         profile=profile,
         fit_mode="blur_bg",
         suffix=".png",
+        shared_cache_dir=shared_cache_dir,
     )
     if _restore_prepared_broll_cache(cache_path, dest):
         return dest.resolve()
@@ -680,6 +691,8 @@ def _prepare_contain_rgba(
     source: Path,
     dest: Path,
     profile: KdenliveProfile,
+    *,
+    shared_cache_dir: str | Path | None = None,
 ) -> Path:
     cache_path = _prepared_broll_cache_path(
         source,
@@ -687,6 +700,7 @@ def _prepare_contain_rgba(
         profile=profile,
         fit_mode="custom_bg",
         suffix=".png",
+        shared_cache_dir=shared_cache_dir,
     )
     if _restore_prepared_broll_cache(cache_path, dest):
         return dest.resolve()
@@ -718,6 +732,7 @@ def _prepare_video_clip(
     duration_sec: float,
     probe: Any,
     profile: KdenliveProfile,
+    shared_cache_dir: str | Path | None = None,
 ) -> Path:
     """Cut one placement window, normalized to the exact canvas frame.
 
@@ -734,6 +749,7 @@ def _prepare_video_clip(
         suffix=".mkv",
         source_in_sec=source_in_sec,
         duration_sec=duration_sec,
+        shared_cache_dir=shared_cache_dir,
     )
     if _restore_prepared_broll_cache(cache_path, dest):
         return dest.resolve()
@@ -794,6 +810,7 @@ def _prepare_blur_bg_video(
     duration_sec: float,
     profile: KdenliveProfile,
     probe: Any,
+    shared_cache_dir: str | Path | None = None,
 ) -> Path:
     cache_path = _prepared_broll_cache_path(
         source,
@@ -803,6 +820,7 @@ def _prepare_blur_bg_video(
         suffix=".mkv",
         source_in_sec=source_in_sec,
         duration_sec=duration_sec,
+        shared_cache_dir=shared_cache_dir,
     )
     if _restore_prepared_broll_cache(cache_path, dest):
         return dest.resolve()
@@ -864,6 +882,7 @@ def _prepare_custom_fg_video(
     duration_sec: float,
     profile: KdenliveProfile,
     probe: Any,
+    shared_cache_dir: str | Path | None = None,
 ) -> Path:
     cache_path = _prepared_broll_cache_path(
         source,
@@ -873,6 +892,7 @@ def _prepare_custom_fg_video(
         suffix=".webm",
         source_in_sec=source_in_sec,
         duration_sec=duration_sec,
+        shared_cache_dir=shared_cache_dir,
     )
     if _restore_prepared_broll_cache(cache_path, dest):
         return dest.resolve()
@@ -1034,6 +1054,7 @@ def _asset_from_placement(
     prepared_registry: dict[PreparedAssetKey, Path] | None = None,
     prepared_pending: dict[PreparedAssetKey, threading.Event] | None = None,
     prepared_lock: threading.Lock | None = None,
+    shared_cache_dir: str | Path | None = None,
 ) -> tuple[AssetEntry, AssetEntry | None]:
     duration_frames = max(
         1,
@@ -1123,6 +1144,7 @@ def _asset_from_placement(
                     local,
                     prepared_dir / f"{asset_id}.png",
                     profile,
+                    shared_cache_dir=shared_cache_dir,
                 ),
             )
         elif fit_mode == "custom_bg":
@@ -1143,6 +1165,7 @@ def _asset_from_placement(
                     background_path,
                     prepared_dir / f"{asset_id}_bg.png",
                     profile,
+                    shared_cache_dir=shared_cache_dir,
                 ),
             )
             bg_entry = _background_asset_entry(
@@ -1167,6 +1190,7 @@ def _asset_from_placement(
                     local,
                     prepared_dir / f"{asset_id}.png",
                     profile,
+                    shared_cache_dir=shared_cache_dir,
                 ),
             )
         else:
@@ -1185,6 +1209,7 @@ def _asset_from_placement(
                     local,
                     prepared_dir / f"{asset_id}.png",
                     profile,
+                    shared_cache_dir=shared_cache_dir,
                 ),
             )
         width, height = _image_size(prepared)
@@ -1239,6 +1264,7 @@ def _asset_from_placement(
                     background_path,
                     prepared_dir / f"{asset_id}_bg.png",
                     profile,
+                    shared_cache_dir=shared_cache_dir,
                 ),
             )
             bg_entry = _background_asset_entry(
@@ -1267,6 +1293,7 @@ def _asset_from_placement(
                     duration_sec=clip_seconds,
                     profile=profile,
                     probe=probe,
+                    shared_cache_dir=shared_cache_dir,
                 ),
             )
         elif fit_mode == "blur_bg":
@@ -1288,6 +1315,7 @@ def _asset_from_placement(
                     duration_sec=clip_seconds,
                     profile=profile,
                     probe=probe,
+                    shared_cache_dir=shared_cache_dir,
                 ),
             )
         else:
@@ -1309,6 +1337,7 @@ def _asset_from_placement(
                     duration_sec=clip_seconds,
                     probe=probe,
                     profile=profile,
+                    shared_cache_dir=shared_cache_dir,
                 ),
             )
         prepared_probe = _probe_cached(prepared, probe_cache, probe_lock)
@@ -1407,6 +1436,7 @@ def _prepare_single_placement(
     prepared_registry: dict[PreparedAssetKey, Path] | None = None,
     prepared_pending: dict[PreparedAssetKey, threading.Event] | None = None,
     prepared_lock: threading.Lock | None = None,
+    shared_cache_dir: str | Path | None = None,
 ) -> tuple[AssetEntry, AssetEntry | None, str | None]:
     """Prepare one placement in isolation (safe for worker threads).
 
@@ -1455,6 +1485,7 @@ def _prepare_single_placement(
         prepared_registry=prepared_registry,
         prepared_pending=prepared_pending,
         prepared_lock=prepared_lock,
+        shared_cache_dir=shared_cache_dir,
     )
     progress.update(
         index + 1,
@@ -2128,6 +2159,34 @@ def _close_full_cover_gaps(
     return closed
 
 
+def _placement_source_window(
+    placement: BrollPlacement,
+) -> tuple[float, float]:
+    source_in = max(0.0, float(placement.source_in_sec or 0.0))
+    duration = max(0.0, float(placement.end_sec) - float(placement.start_sec))
+    if duration <= 0.0:
+        duration = max(0.0, float(getattr(placement, "duration_sec", 0.0) or 0.0))
+    return source_in, duration
+
+
+def _duplicate_windows_conflict(
+    kind_a: str,
+    in_a: float,
+    dur_a: float,
+    kind_b: str,
+    in_b: float,
+    dur_b: float,
+) -> bool:
+    if kind_a != "video" or kind_b != "video":
+        return True
+    overlap = (
+        in_a < in_b + dur_b - 1e-9
+        and in_b < in_a + dur_a - 1e-9
+    )
+    near = abs(in_a - in_b) < max(3.0, min(dur_a, dur_b))
+    return overlap or near
+
+
 def apply_broll_project(
     *,
     output_dir: Path,
@@ -2150,6 +2209,7 @@ def apply_broll_project(
     record_vault_use: bool = True,
     ingest_external_to_vault: bool = False,
     defer_compile: bool = False,
+    shared_cache_dir: str | Path | None = None,
 ) -> BrollApplyResult:
     """Compile B-roll placements into a cumulative Kdenlive project."""
     _apply_started = time.perf_counter()
@@ -2300,7 +2360,7 @@ def apply_broll_project(
     assets: list[AssetEntry] = []
     review_items: list[ReviewItem] = []
     warnings: list[str] = [*_overlap_warnings, *_anchor_warnings]
-    _seen_sources: set[str] = set()
+    _seen_sources: dict[str, list[tuple[str, float, float]]] = {}
     duplicate_sources: list[str] = []
     for _placement, _local in resolved:
         _keys: list[str] = []
@@ -2309,11 +2369,27 @@ def apply_broll_project(
         if _placement.source_url:
             _keys.append(f"url:{_placement.source_url}")
         _keys.append(f"path:{_local.resolve()}")
-        _duplicate_hit = next(
-            (_key for _key in _keys if _key in _seen_sources),
-            None,
-        )
-        _seen_sources.update(_keys)
+        _kind = str(_placement.kind or "").strip().casefold()
+        _source_in, _source_dur = _placement_source_window(_placement)
+        _duplicate_hit: str | None = None
+        for _key in _keys:
+            if any(
+                _duplicate_windows_conflict(
+                    _kind,
+                    _source_in,
+                    _source_dur,
+                    seen_kind,
+                    seen_in,
+                    seen_dur,
+                )
+                for seen_kind, seen_in, seen_dur in _seen_sources.get(_key, [])
+            ):
+                _duplicate_hit = _key
+                break
+        for _key in _keys:
+            _seen_sources.setdefault(_key, []).append(
+                (_kind, _source_in, _source_dur)
+            )
         if _duplicate_hit is None:
             continue
         if _duplicate_hit.startswith("candidate:"):
@@ -2368,6 +2444,7 @@ def apply_broll_project(
             prepared_registry=prepared_registry,
             prepared_pending=prepared_pending,
             prepared_lock=prepared_lock,
+            shared_cache_dir=shared_cache_dir,
         )
 
     if len(tasks) <= 1:
@@ -2375,7 +2452,13 @@ def apply_broll_project(
             prepared[task_index] = _run_one(task_index, placement, local, asset_id)
     else:
         errors: dict[int, BaseException] = {}
-        with ThreadPoolExecutor(max_workers=min(3, len(tasks))) as executor:
+        with ThreadPoolExecutor(
+            max_workers=min(
+                4,
+                os.cpu_count() or 2,
+                len(tasks),
+            )
+        ) as executor:
             futures = {
                 executor.submit(
                     _run_one,

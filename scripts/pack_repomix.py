@@ -49,6 +49,7 @@ _PACKAGE_IGNORE_PATTERNS: tuple[str, ...] = (
     "**/.env",
     "**/_dados/**",
     "**/_vf_cache/**",
+    "**/_decup_cache/**",
     "**/prepared_broll/**",
     "**/_catalog_enum_cache.json",
     "**/*.mp4",

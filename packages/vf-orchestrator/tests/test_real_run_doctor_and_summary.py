@@ -1762,3 +1762,84 @@ def test_run_summary_validation_parity_with_final_report(
     assert failed_summary.validation_errors == [
         "forced_final_validation_error"
     ]
+
+
+def test_dedupe_prefixed_warnings_collapses_duplicate_prefixes() -> None:
+    warnings = studio_runner._dedupe_prefixed_warnings(
+        [
+            "broll:broll_low_relevance_filtered",
+            "pipeline:openverse:429",
+            "openverse:429",
+            "shorts:face_not_detected_center_fallback",
+            "broll:broll_low_relevance_filtered",
+            "broll:broll:broll_image_upscaled: local.png",
+        ]
+    )
+
+    assert warnings == [
+        "broll:low_relevance_filtered",
+        "openverse:429",
+        "shorts:face_not_detected_center_fallback",
+        "broll:image_upscaled: local.png",
+    ]
+
+
+def test_final_validation_report_never_writes_ok_false_with_empty_errors(
+    real_media: dict[str, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    media = _copy_media(real_media, tmp_path / "media")
+    monkeypatch.setattr(
+        studio_runner,
+        "generate_qa_contact_sheet",
+        lambda *args, **kwargs: {
+            "ok": False,
+            "error_code": "melt_not_found",
+        },
+    )
+    real_validate = studio_runner.validate_final_project
+
+    def empty_errors_validate(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        result = dict(real_validate(*args, **kwargs))
+        result["ok"] = False
+        result["errors"] = []
+        if kwargs.get("write_reports"):
+            report_path = str(result.get("report_path") or "")
+            if report_path:
+                write_json_atomic(Path(report_path), result)
+        return result
+
+    monkeypatch.setattr(
+        studio_runner,
+        "validate_final_project",
+        empty_errors_validate,
+    )
+    studio, _fake = _make_summary_runner(media)
+    out = tmp_path / "final_validation_honest_errors_out"
+    report = studio.run(
+        StudioRunSpec(
+            mode="single",
+            inputs=[str(media["video"])],
+            output_dir=str(out),
+            channel_profile="default",
+            recipe_slug="youtube",
+            decup_engine="vf_cut",
+            decup_profile="balanced",
+            aspect_preset="landscape_16_9",
+            stages=["decup", "broll", "mograph", "audio", "captions", "finalize"],
+        )
+    )
+    assert report.ok is False
+    failed_report_path = (
+        out / "_dados" / "relatorios" / "final_validation_report.json"
+    )
+    failed_report = json.loads(
+        failed_report_path.read_text(encoding="utf-8")
+    )
+    assert failed_report["ok"] is False
+    assert failed_report["errors"]
+    assert len(failed_report["errors"]) >= 1
+    failed_summary = read_json_model(out / "run_summary.json", RunSummary)
+    assert failed_summary.validation_ok is False
+    assert failed_summary.validation_errors == failed_report["errors"]

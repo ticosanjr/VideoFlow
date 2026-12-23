@@ -702,9 +702,44 @@ def _is_enumeration_pair(
     )
 
 
+def _is_rhetorical_or_parallel_tokens(
+    segments: Sequence[Sequence[str]],
+) -> bool:
+    if len([segment for segment in segments if segment]) < 2:
+        return False
+    from . import planner_gates
+
+    return planner_gates._is_rhetorical_or_parallel_sequence(segments)
+
+
+def _is_rhetorical_or_parallel_pair(
+    left_tokens: Sequence[str],
+    right_tokens: Sequence[str],
+) -> bool:
+    from . import planner_gates
+
+    return bool(
+        planner_gates._is_rhetorical_parallelism(left_tokens, right_tokens)
+        or planner_gates._is_fluent_emphatic_repetition(
+            left_tokens,
+            right_tokens,
+        )
+    )
+
+
 def _detect_internal_restart(text: str) -> bool:
     """Return True when a repeated phrase restarts after a pause marker."""
     tokens = _normalize_tokens(text)
+    parts = [
+        part
+        for part in _RESTART_BOUNDARY_RE.split(text)
+        if _normalize_tokens(part)
+    ]
+    segment_tokens = [
+        _normalize_tokens(part) for part in parts
+    ]
+    if _is_rhetorical_or_parallel_tokens(segment_tokens):
+        return False
     span = _find_unpunctuated_repeat_span(tokens)
     if span is not None:
         span_len = span[1] - span[0]
@@ -715,17 +750,14 @@ def _detect_internal_restart(text: str) -> bool:
         ) or _is_enumeration_pair(repeated, following)
         if not is_enumeration:
             return True
-    parts = [
-        part
-        for part in _RESTART_BOUNDARY_RE.split(text)
-        if _normalize_tokens(part)
-    ]
     for left, right in zip(parts, parts[1:], strict=False):
         left_tokens = _normalize_tokens(left)
         right_tokens = _normalize_tokens(right)
         if len(left_tokens) < 2 or len(right_tokens) < 2:
             continue
         if _is_enumeration_pair(left_tokens, right_tokens):
+            continue
+        if _is_rhetorical_or_parallel_pair(left_tokens, right_tokens):
             continue
         if _find_restart_match(left_tokens, right_tokens) is not None:
             return True
@@ -858,6 +890,22 @@ class ClipTranscriptionResult:
     cuda_fallback_reason: str | None = None
     batch_count: int = 0
     editorial_counts: dict[str, int] = field(default_factory=dict)
+
+
+_STUTTER_DECIMAL_RE = re.compile(r"\b(\d+)\s*[.,]\s*(\d+)\b")
+_STUTTER_TOKEN_RE = re.compile(r"\d+\.\d+|[^\W_]+", re.UNICODE)
+
+
+def _stutter_tokens(text: str) -> list[str]:
+    """Tokenize text collapsing broken decimals (``1 .1`` -> ``1.1``)."""
+    normalized = _STUTTER_DECIMAL_RE.sub(
+        lambda match: f"{match.group(1)}.{match.group(2)}",
+        text,
+    )
+    return [
+        match.group().casefold()
+        for match in _STUTTER_TOKEN_RE.finditer(normalized)
+    ]
 
 
 def _clip_tokens(text: str) -> list[str]:
@@ -1220,6 +1268,23 @@ def _mark_clip_flags(
             _punct_only = bool(text) and all(
                 not character.isalnum() for character in text
             )
+            content_word_count = sum(
+                1
+                for token in tokens
+                if len(token) >= 2 and token not in _STOPWORDS
+            )
+            protected_speech = bool(
+                clip.vad_speech_prob >= 0.70
+                and content_word_count >= 2
+            )
+            heuristic_hallucination = (
+                not protected_speech
+                and (
+                    short_isolated
+                    or whisper_isolated
+                    or hotwords_echo
+                )
+            )
             if not tokens:
                 flags = [flag for flag in flags if flag != "HALLUCINATION"]
                 if _punct_only and (
@@ -1243,9 +1308,7 @@ def _mark_clip_flags(
                     flags.append("EMPTY_ASR_CHECK")
             elif (
                 impossible_rate
-                or hotwords_echo
-                or short_isolated
-                or whisper_isolated
+                or heuristic_hallucination
                 or low_confidence_isolated
                 or (
                     credit
@@ -1264,13 +1327,14 @@ def _mark_clip_flags(
             if tokens and all(token in _FILLER_TOKENS for token in tokens):
                 if "FILLER" not in flags:
                     flags.append("FILLER")
+            stutter_tokens = _stutter_tokens(text)
             repeated = any(
                 left == right
                 and left not in PROTECTED_MEANING_WORDS
                 and left not in _EMPHATIC_ECHO_STOPLIST
                 for left, right in zip(
-                    _clip_tokens(text),
-                    _clip_tokens(text)[1:],
+                    stutter_tokens,
+                    stutter_tokens[1:],
                     strict=False,
                 )
             )

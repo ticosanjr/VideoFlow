@@ -674,16 +674,19 @@ def test_camera_fx_keyframes_shapes() -> None:
 
     zoom_in = widths("zoom_in")
     assert zoom_in[0] == width
-    assert zoom_in[-1] == int(round(width * 1.14))
+    assert max(zoom_in) == int(round(width * 1.14))
+    assert zoom_in[-1] == width
     zoom_out = widths("zoom_out")
-    assert zoom_out[0] == int(round(width * 1.14))
+    assert zoom_out[0] == width
+    assert max(zoom_out) == int(round(width * 1.14))
     assert zoom_out[-1] == width
     punch_in = widths("punch_in")
     assert punch_in[0] == width
     assert max(punch_in) == int(round(width * 1.14))
     assert punch_in[-1] == width
     punch_out = widths("punch_out")
-    assert punch_out[0] == int(round(width * 1.14))
+    assert punch_out[0] == width
+    assert max(punch_out) == int(round(width * 1.14))
     assert punch_out[-1] == width
     drift = build_camera_fx_keyframes(
         "drift_pan",
@@ -691,19 +694,78 @@ def test_camera_fx_keyframes_shapes() -> None:
         width=width,
         height=height,
     )
-    assert {int(item["width"]) for item in drift} == {
-        int(round(width * 1.06))
-    }
-    assert int(drift[0]["x"]) > int(drift[-1]["x"])
+    assert int(drift[0]["width"]) == width
+    assert int(drift[-1]["width"]) == width
+    assert (int(drift[0]["x"]), int(drift[0]["y"])) == (0, 0)
+    assert (int(drift[-1]["x"]), int(drift[-1]["y"])) == (0, 0)
+    assert max(int(item["width"]) for item in drift) == int(
+        round(width * 1.06)
+    )
     for item in drift:
-        assert int(item["x"]) <= 0
-        assert int(item["x"]) + int(item["width"]) >= width
+        if int(item["width"]) > width:
+            assert int(item["x"]) <= 0
+            assert int(item["x"]) + int(item["width"]) >= width
     all_kfs = build_camera_fx_keyframes(
         "zoom_in", duration_frames=frames, width=width, height=height
     )
     offsets = [int(item["frame_offset"]) for item in all_kfs]
     assert offsets == sorted(set(offsets))
     assert offsets[-1] <= frames - 1
+
+
+def test_camera_fx_standalone_curves_are_edge_safe_and_capped() -> None:
+    width, height, fps = 1280, 720, 30
+    effects = (
+        "zoom_in",
+        "zoom_out",
+        "pan_left",
+        "pan_right",
+        "drift_pan",
+        "micro_drift",
+        "drop_in",
+        "drop_out",
+        "jump_punch_in",
+        "punch_in",
+        "punch_out",
+        "snap_zoom_in",
+        "snap_zoom_out",
+        "slow_zoom_in_drop_out",
+        "drop_in_slow_zoom_out",
+    )
+    for effect in effects:
+        keyframes = build_camera_fx_keyframes(
+            effect,  # type: ignore[arg-type]
+            duration_frames=90,
+            width=width,
+            height=height,
+            fps=fps,
+        )
+        assert keyframes, effect
+        for edge in (keyframes[0], keyframes[-1]):
+            assert int(edge["x"]) == 0, (effect, edge)
+            assert int(edge["y"]) == 0, (effect, edge)
+            assert int(edge["width"]) == width, (effect, edge)
+            assert int(edge["height"]) == height, (effect, edge)
+            assert abs(float(edge["rotation"])) <= 1e-6, (effect, edge)
+        intermediate_identity = [
+            keyframe
+            for keyframe in keyframes
+            if 0 < int(keyframe["frame_offset"]) < 89
+            and int(keyframe["x"]) == 0
+            and int(keyframe["y"]) == 0
+            and int(keyframe["width"]) == width
+            and int(keyframe["height"]) == height
+            and abs(float(keyframe["rotation"])) <= 1e-6
+        ]
+        assert intermediate_identity == [], effect
+        capped = build_camera_fx_keyframes(
+            effect,  # type: ignore[arg-type]
+            duration_frames=600,
+            width=width,
+            height=height,
+            fps=fps,
+        )
+        assert int(capped[-1]["frame_offset"]) <= 150 - 1, effect
 
 
 def _fx_sentence(
@@ -1275,10 +1337,11 @@ def test_new_camera_fx_effects_keyframes() -> None:
         height=720,
         fps=30,
     )
-    assert len(jump) == 2
-    assert all(
-        int(item["width"]) == int(round(1280 * 1.15)) for item in jump
+    assert int(jump[0]["width"]) == 1280
+    assert max(int(item["width"]) for item in jump) == int(
+        round(1280 * 1.15)
     )
+    assert int(jump[-1]["width"]) == 1280
 
     snap_in = build_camera_fx_keyframes(
         "snap_zoom_in",
@@ -1289,6 +1352,8 @@ def test_new_camera_fx_effects_keyframes() -> None:
     )
     assert int(snap_in[1]["frame_offset"]) == 6
     assert int(snap_in[1]["width"]) == int(round(1280 * 1.14))
+    assert int(snap_in[0]["width"]) == 1280
+    assert int(snap_in[-1]["width"]) == 1280
 
     snap_out = build_camera_fx_keyframes(
         "snap_zoom_out",
@@ -1297,7 +1362,10 @@ def test_new_camera_fx_effects_keyframes() -> None:
         height=720,
         fps=30,
     )
-    assert int(snap_out[0]["width"]) == int(round(1280 * 1.18))
+    assert int(snap_out[0]["width"]) == 1280
+    assert max(int(item["width"]) for item in snap_out) == int(
+        round(1280 * 1.18)
+    )
     assert int(snap_out[-1]["width"]) == 1280
 
     micro = build_camera_fx_keyframes(
@@ -1314,8 +1382,10 @@ def test_new_camera_fx_effects_keyframes() -> None:
     assert any(
         abs(float(item["rotation"])) > 0.05 for item in micro
     )
-    assert all(
-        int(item["width"]) == int(round(1280 * 1.04)) for item in micro
+    assert int(micro[0]["width"]) == 1280
+    assert int(micro[-1]["width"]) == 1280
+    assert max(int(item["width"]) for item in micro) == int(
+        round(1280 * 1.04)
     )
 
 
@@ -1796,20 +1866,21 @@ def test_camera_fx_hard_cut_curves() -> None:
 
     drop_in = scales("drop_in")
     assert drop_in[0] == (0, 1.0)
-    assert drop_in[1] == (1, 1.14)
-    assert drop_in[-1] == (89, 1.14)
+    assert drop_in[-1] == (89, 1.0)
+    assert max(scale for _offset, scale in drop_in) == 1.14
+    assert drop_in[1][0] > 1
     drop_out = scales("drop_out")
-    assert drop_out[0] == (0, 1.14)
-    assert drop_out[-2] == (88, 1.14)
+    assert drop_out[0] == (0, 1.0)
     assert drop_out[-1] == (89, 1.0)
+    assert max(scale for _offset, scale in drop_out) == 1.14
     combo_in = scales("drop_in_slow_zoom_out")
     assert combo_in[0] == (0, 1.0)
-    assert combo_in[1] == (1, 1.14)
     assert combo_in[-1] == (89, 1.0)
+    assert max(scale for _offset, scale in combo_in) == 1.14
     combo_out = scales("slow_zoom_in_drop_out")
     assert combo_out[0] == (0, 1.0)
-    assert combo_out[-2] == (88, 1.14)
     assert combo_out[-1] == (89, 1.0)
+    assert max(scale for _offset, scale in combo_out) == 1.14
     tiny = scales("drop_out", frames=2)
     offsets = [offset for offset, _s in tiny]
     assert offsets == sorted(set(offsets))

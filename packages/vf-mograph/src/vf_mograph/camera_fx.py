@@ -16,6 +16,7 @@ PUNCH_IN_INTENSITY = 1.14
 ZOOM_IN_END_SCALE = 1.12
 DRIFT_PAN_SCALE = 1.06
 MIN_CAMERA_FX_GAP_SEC = 2.5
+_MAX_CAMERA_FX_WINDOW_SEC = 5.0
 
 _PIVOT_PHRASES = (
     "mas na verdade",
@@ -76,6 +77,198 @@ def _dedupe_sorted(keyframes: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return [by_offset[offset] for offset in sorted(by_offset)]
 
 
+def _max_camera_fx_frames(fps: int) -> int:
+    return max(1, int(round(_MAX_CAMERA_FX_WINDOW_SEC * max(1, int(fps)))))
+
+
+def _ramp_frames(duration: int, fps: int, *, max_sec: float = 0.30) -> int:
+    last = duration - 1
+    if last <= 0:
+        return 0
+    raw = int(
+        round(
+            min(
+                max(0.0, float(max_sec)) * max(1, int(fps)),
+                max(0.0, float(duration)) * 0.25,
+            )
+        )
+    )
+    return max(1, min(raw, max(1, last - 1)))
+
+
+def _identity_keyframe(
+    offset: int,
+    *,
+    width: int,
+    height: int,
+) -> dict[str, Any]:
+    return _rect_keyframe(
+        offset,
+        width=width,
+        height=height,
+        scale=1.0,
+    )
+
+
+def _pulse_keyframes(
+    peak_scale: float,
+    *,
+    duration: int,
+    width: int,
+    height: int,
+    fps: int,
+    max_ramp_sec: float = 0.30,
+) -> list[dict[str, Any]]:
+    last = duration - 1
+    if last <= 0:
+        return [_identity_keyframe(0, width=width, height=height)]
+    if duration == 2:
+        return [
+            _identity_keyframe(0, width=width, height=height),
+            _identity_keyframe(last, width=width, height=height),
+        ]
+    ramp = _ramp_frames(duration, fps, max_sec=max_ramp_sec)
+    peak = max(1.0, float(peak_scale))
+    points = [
+        _identity_keyframe(0, width=width, height=height),
+        _rect_keyframe(
+            ramp,
+            width=width,
+            height=height,
+            scale=peak,
+        ),
+    ]
+    hold_end = last - ramp
+    if hold_end > ramp:
+        points.append(
+            _rect_keyframe(
+                hold_end,
+                width=width,
+                height=height,
+                scale=peak,
+            )
+        )
+    points.append(_identity_keyframe(last, width=width, height=height))
+    return _dedupe_sorted(points)
+
+
+def _edge_envelope(
+    offset: int,
+    *,
+    last: int,
+    ramp: int,
+) -> float:
+    if offset <= 0 or offset >= last:
+        return 0.0
+    if ramp <= 0:
+        return 1.0
+    if offset < ramp:
+        return max(0.0, min(1.0, float(offset) / float(ramp)))
+    if offset > last - ramp:
+        return max(
+            0.0,
+            min(1.0, float(last - offset) / float(ramp)),
+        )
+    return 1.0
+
+
+def _pan_keyframes(
+    effect: CameraFxKind,
+    *,
+    duration: int,
+    width: int,
+    height: int,
+    fps: int,
+) -> list[dict[str, Any]]:
+    last = duration - 1
+    if last <= 0:
+        return [_identity_keyframe(0, width=width, height=height)]
+    if duration == 2:
+        return [
+            _identity_keyframe(0, width=width, height=height),
+            _identity_keyframe(last, width=width, height=height),
+        ]
+    ramp = _ramp_frames(duration, fps, max_sec=0.30)
+    offsets = {0, ramp, last - ramp, last}
+    if last - ramp > ramp:
+        offsets.add((ramp + (last - ramp)) // 2)
+    rect_w = max(2, int(round(width * DRIFT_PAN_SCALE)))
+    slack = max(0, rect_w - width)
+    points: list[dict[str, Any]] = []
+    for offset in sorted(offsets):
+        if offset <= 0 or offset >= last:
+            points.append(
+                _identity_keyframe(offset, width=width, height=height)
+            )
+            continue
+        envelope = _edge_envelope(offset, last=last, ramp=ramp)
+        frac = float(offset) / float(last) if last > 0 else 1.0
+        if effect == "pan_left":
+            shift = -slack / 2.0 + slack * frac
+        elif effect == "pan_right":
+            shift = slack / 2.0 - slack * frac
+        else:
+            shift = -slack * frac + slack / 2.0
+        points.append(
+            _rect_keyframe(
+                offset,
+                width=width,
+                height=height,
+                scale=1.0 + (DRIFT_PAN_SCALE - 1.0) * envelope,
+                x_shift=shift * envelope,
+            )
+        )
+    return _dedupe_sorted(points)
+
+
+def _micro_drift_keyframes(
+    *,
+    duration: int,
+    width: int,
+    height: int,
+    fps: int,
+) -> list[dict[str, Any]]:
+    last = duration - 1
+    if last <= 0:
+        return [_identity_keyframe(0, width=width, height=height)]
+    if duration == 2:
+        return [
+            _identity_keyframe(0, width=width, height=height),
+            _identity_keyframe(last, width=width, height=height),
+        ]
+    ramp = _ramp_frames(duration, fps, max_sec=0.30)
+    offsets = {0, ramp, last - ramp, last}
+    interior_span = last - 2 * ramp
+    if interior_span >= 3:
+        for step in range(1, 4):
+            offsets.add(ramp + int(round(interior_span * step / 4)))
+    points: list[dict[str, Any]] = []
+    for offset in sorted(offsets):
+        if offset <= 0 or offset >= last:
+            points.append(
+                _identity_keyframe(offset, width=width, height=height)
+            )
+            continue
+        envelope = _edge_envelope(offset, last=last, ramp=ramp)
+        frac = float(offset) / float(last) if last > 0 else 1.0
+        points.append(
+            _rect_keyframe(
+                offset,
+                width=width,
+                height=height,
+                scale=1.0 + 0.04 * envelope,
+                x_shift=12.0 * math.sin(2 * math.pi * frac) * envelope,
+                y_shift=8.0 * math.sin(4 * math.pi * frac) * envelope,
+                rotation=(
+                    0.3
+                    * math.sin(2 * math.pi * frac + math.pi / 2.0)
+                    * envelope
+                ),
+            )
+        )
+    return _dedupe_sorted(points)
+
+
 def build_camera_fx_keyframes(
     effect: CameraFxKind,
     *,
@@ -85,254 +278,101 @@ def build_camera_fx_keyframes(
     intensity: float = PUNCH_IN_INTENSITY,
     fps: int = 30,
 ) -> list[dict[str, Any]]:
-    """Build scale keyframes (offsets relative to the fx window start)."""
-    duration = max(1, int(duration_frames))
-    last = duration - 1
+    """Build scale keyframes (offsets relative to the fx window start).
 
-    def sample(scale_at: Any, count: int = 9) -> list[dict[str, Any]]:
-        points: list[dict[str, Any]] = []
-        steps = max(2, min(count, duration))
-        for step in range(steps):
-            offset = (
-                last
-                if step == steps - 1
-                else int(round(step * last / (steps - 1)))
-            )
-            frac = offset / last if last > 0 else 1.0
-            points.append(
-                _rect_keyframe(
-                    offset,
-                    width=width,
-                    height=height,
-                    scale=float(scale_at(frac)),
-                )
-            )
-        return _dedupe_sorted(points)
-
-    if effect == "zoom_in":
-        return sample(lambda frac: 1.0 + (intensity - 1.0) * frac)
-    if effect == "zoom_out":
-        return sample(lambda frac: intensity - (intensity - 1.0) * frac)
-    if effect == "drop_in":
-        return _dedupe_sorted(
-            [
-                _rect_keyframe(0, width=width, height=height, scale=1.0),
-                _rect_keyframe(
-                    min(1, last), width=width, height=height, scale=intensity
-                ),
-                _rect_keyframe(last, width=width, height=height, scale=intensity),
-            ]
+    Standalone effects always leave and return to the identity frame
+    (``0 0 W H``, rotation 0) with smooth ramps so adjacent clips never
+    jump-cut. Windows are capped at ``5.0 s``.
+    """
+    fps_value = max(1, int(fps))
+    duration = max(
+        1,
+        min(int(duration_frames), _max_camera_fx_frames(fps_value)),
+    )
+    peak = max(1.0, float(intensity))
+    if effect in {"zoom_in", "zoom_out"}:
+        return _pulse_keyframes(
+            peak,
+            duration=duration,
+            width=width,
+            height=height,
+            fps=fps_value,
         )
-    if effect == "drop_out":
-        return _dedupe_sorted(
-            [
-                _rect_keyframe(0, width=width, height=height, scale=intensity),
-                _rect_keyframe(
-                    max(0, last - 1),
-                    width=width,
-                    height=height,
-                    scale=intensity,
-                ),
-                _rect_keyframe(last, width=width, height=height, scale=1.0),
-            ]
+    if effect in {"drop_in", "drop_out"}:
+        return _pulse_keyframes(
+            peak,
+            duration=duration,
+            width=width,
+            height=height,
+            fps=fps_value,
         )
-    if effect == "drop_in_slow_zoom_out":
-        if last <= 1:
-            return _dedupe_sorted(
-                [
-                    _rect_keyframe(
-                        0, width=width, height=height, scale=1.0
-                    ),
-                    _rect_keyframe(
-                        last, width=width, height=height, scale=intensity
-                    ),
-                ]
-            )
-        points = [
-            _rect_keyframe(0, width=width, height=height, scale=1.0),
-            _rect_keyframe(1, width=width, height=height, scale=intensity),
-        ]
-        steps = max(2, min(9, last))
-        for step in range(steps):
-            offset = 1 + int(round(step * (last - 1) / (steps - 1))) if steps > 1 else last
-            frac = (offset - 1) / max(1, last - 1)
-            points.append(
-                _rect_keyframe(
-                    offset,
-                    width=width,
-                    height=height,
-                    scale=intensity - (intensity - 1.0) * frac,
-                )
-            )
-        return _dedupe_sorted(points)
-    if effect == "slow_zoom_in_drop_out":
-        if last <= 1:
-            return _dedupe_sorted(
-                [
-                    _rect_keyframe(
-                        0, width=width, height=height, scale=1.0
-                    ),
-                    _rect_keyframe(
-                        last, width=width, height=height, scale=intensity
-                    ),
-                ]
-            )
-        points = []
-        steps = max(2, min(9, last))
-        for step in range(steps):
-            offset = int(round(step * (last - 1) / (steps - 1))) if steps > 1 else last - 1
-            frac = offset / max(1, last - 1)
-            points.append(
-                _rect_keyframe(
-                    offset,
-                    width=width,
-                    height=height,
-                    scale=1.0 + (intensity - 1.0) * frac,
-                )
-            )
-        points.append(
-            _rect_keyframe(last, width=width, height=height, scale=1.0)
+    if effect in {"drop_in_slow_zoom_out", "slow_zoom_in_drop_out"}:
+        return _pulse_keyframes(
+            peak,
+            duration=duration,
+            width=width,
+            height=height,
+            fps=fps_value,
         )
-        return _dedupe_sorted(points)
     if effect == "punch_in":
-        ramp = max(1, min(duration // 3, int(round(duration * 0.12)) or 1))
-        return _dedupe_sorted(
-            [
-                _rect_keyframe(0, width=width, height=height, scale=1.0),
-                _rect_keyframe(
-                    min(ramp, last), width=width, height=height, scale=intensity
-                ),
-                _rect_keyframe(
-                    max(0, last - ramp),
-                    width=width,
-                    height=height,
-                    scale=intensity,
-                ),
-                _rect_keyframe(last, width=width, height=height, scale=1.0),
-            ]
+        return _pulse_keyframes(
+            peak,
+            duration=duration,
+            width=width,
+            height=height,
+            fps=fps_value,
         )
     if effect == "punch_out":
-        ramp = max(1, min(duration // 3, int(round(duration * 0.12)) or 1))
-        return _dedupe_sorted(
-            [
-                _rect_keyframe(0, width=width, height=height, scale=intensity),
-                _rect_keyframe(
-                    min(ramp, last), width=width, height=height, scale=1.0
-                ),
-                _rect_keyframe(last, width=width, height=height, scale=1.0),
-            ]
+        return _pulse_keyframes(
+            peak,
+            duration=duration,
+            width=width,
+            height=height,
+            fps=fps_value,
         )
-    if effect in ("drift_pan", "pan_left", "pan_right"):
-        rect_w = max(2, int(round(width * DRIFT_PAN_SCALE)))
-        slack = max(0, rect_w - width)
-        points = []
-        steps = max(2, min(9, duration))
-        for step in range(steps):
-            offset = (
-                last
-                if step == steps - 1
-                else int(round(step * last / (steps - 1)))
-            )
-            frac = offset / last if last > 0 else 1.0
-            if effect == "pan_left":
-                shift = -slack / 2.0 + slack * frac
-            elif effect == "pan_right":
-                shift = slack / 2.0 - slack * frac
-            else:
-                shift = -slack * frac + slack / 2.0
-            points.append(
-                _rect_keyframe(
-                    offset,
-                    width=width,
-                    height=height,
-                    scale=DRIFT_PAN_SCALE,
-                    x_shift=shift,
-                )
-            )
-        return _dedupe_sorted(points)
-    if effect == "jump_punch_in":
-        return _dedupe_sorted(
-            [
-                _rect_keyframe(
-                    0, width=width, height=height, scale=1.15
-                ),
-                _rect_keyframe(
-                    last, width=width, height=height, scale=1.15
-                ),
-            ]
-        )
-    if effect == "snap_zoom_in":
-        ramp = max(
-            1,
-            min(
-                duration // 3,
-                int(round(0.20 * max(1, int(fps)))),
-            ),
-        )
-        return _dedupe_sorted(
-            [
-                _rect_keyframe(0, width=width, height=height, scale=1.0),
-                _rect_keyframe(
-                    min(ramp, last),
-                    width=width,
-                    height=height,
-                    scale=1.14,
-                ),
-                _rect_keyframe(
-                    max(0, last - ramp),
-                    width=width,
-                    height=height,
-                    scale=1.14,
-                ),
-                _rect_keyframe(last, width=width, height=height, scale=1.0),
-            ]
-        )
-    if effect == "snap_zoom_out":
-        ramp = max(
-            1,
-            min(
-                duration // 3,
-                int(round(0.25 * max(1, int(fps)))),
-            ),
-        )
-        return _dedupe_sorted(
-            [
-                _rect_keyframe(
-                    0, width=width, height=height, scale=1.18
-                ),
-                _rect_keyframe(
-                    min(ramp, last),
-                    width=width,
-                    height=height,
-                    scale=1.0,
-                ),
-                _rect_keyframe(last, width=width, height=height, scale=1.0),
-            ]
+    if effect in {"drift_pan", "pan_left", "pan_right"}:
+        return _pan_keyframes(
+            effect,
+            duration=duration,
+            width=width,
+            height=height,
+            fps=fps_value,
         )
     if effect == "micro_drift":
-        steps = max(2, min(7, duration))
-        points = []
-        for step in range(steps):
-            offset = (
-                last
-                if step == steps - 1
-                else int(round(step * last / (steps - 1)))
-            )
-            frac = offset / last if last > 0 else 1.0
-            points.append(
-                _rect_keyframe(
-                    offset,
-                    width=width,
-                    height=height,
-                    scale=1.04,
-                    x_shift=12.0 * math.sin(2 * math.pi * frac),
-                    y_shift=8.0 * math.sin(4 * math.pi * frac),
-                    rotation=0.3 * math.sin(2 * math.pi * frac + math.pi / 2),
-                )
-            )
-        return _dedupe_sorted(points)
+        return _micro_drift_keyframes(
+            duration=duration,
+            width=width,
+            height=height,
+            fps=fps_value,
+        )
+    if effect == "jump_punch_in":
+        return _pulse_keyframes(
+            1.15,
+            duration=duration,
+            width=width,
+            height=height,
+            fps=fps_value,
+            max_ramp_sec=0.25,
+        )
+    if effect == "snap_zoom_in":
+        return _pulse_keyframes(
+            1.14,
+            duration=duration,
+            width=width,
+            height=height,
+            fps=fps_value,
+            max_ramp_sec=0.20,
+        )
+    if effect == "snap_zoom_out":
+        return _pulse_keyframes(
+            1.18,
+            duration=duration,
+            width=width,
+            height=height,
+            fps=fps_value,
+            max_ramp_sec=0.25,
+        )
     raise ValueError("unknown_camera_fx_effect")
-
 
 _fold = fold_text
 
@@ -535,10 +575,17 @@ def suggest_camera_fx(
     ) -> None:
         if not spoken_text.strip():
             return
+        start_value = float(start)
+        end_value = min(
+            float(end),
+            start_value + _MAX_CAMERA_FX_WINDOW_SEC,
+        )
+        if end_value <= start_value:
+            return
         candidates.append(
             (
-                float(start),
-                float(end),
+                start_value,
+                end_value,
                 effect,
                 reason,
                 score,
@@ -663,7 +710,15 @@ def suggest_camera_fx(
             blocked_windows=blocked_windows,
             duration_sec=duration,
         )
-    return selected
+    capped: list[CameraFxSuggestion] = []
+    for item in selected:
+        start = float(item.start_sec)
+        end = min(float(item.end_sec), start + _MAX_CAMERA_FX_WINDOW_SEC)
+        if end < float(item.end_sec):
+            capped.append(item.model_copy(update={"end_sec": round(end, 6)}))
+        else:
+            capped.append(item)
+    return capped
 
 
 def _sentence_covering(

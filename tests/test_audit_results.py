@@ -852,3 +852,540 @@ def test_audit_kdenlive_facepip_is_pip_not_broll(tmp_path: Path) -> None:
     assert "tractor_motion" in mismatches[0]["references"][0]
     assert "PiP em vez de Motion" in mismatches[0]["detail"]
     assert "tractor_pip" not in mismatches[0]["detail"]
+
+
+def test_audit_results_excludes_internal_cache_directories(
+    tmp_path: Path,
+) -> None:
+    target = tmp_path / "cache_out"
+    _write_json(target / "_decup_cache" / "slot" / "cut_plan.json", {"verify_passed": False})
+    _write_json(target / "_vf_cache" / "state" / "run_summary.json", {"ok": False})
+    _write_json(target / "run_summary.json", {"ok": True})
+    payload = audit_tool.audit_results(target, write_markdown=False)
+    scanned = payload["artifacts_scanned"]
+    assert "run_summary.json" in scanned
+    assert not any("_decup_cache" in item for item in scanned)
+    assert not any("_vf_cache" in item for item in scanned)
+    assert not any(
+        item.get("code") == "verify_passed_false"
+        for item in payload["blocking_errors"]
+    )
+
+
+def test_audit_results_dedupes_identical_kdenlive_and_final_reports_once(
+    tmp_path: Path,
+) -> None:
+    target = tmp_path / "dedupe_out"
+    canonical = _write_bad_long_kdenlive(
+        target / "kdenlive" / "long_final.kdenlive"
+    )
+    duplicate = target / "subpasta" / "long_final_copy.kdenlive"
+    duplicate.parent.mkdir(parents=True, exist_ok=True)
+    duplicate.write_bytes(canonical.read_bytes())
+    _write_json(
+        target / "final_validation_report.json",
+        {"ok": False, "errors": ["boom"], "warnings": []},
+    )
+    _write_json(
+        target / "copia" / "final_validation_report.json",
+        {"ok": False, "errors": ["boom"], "warnings": []},
+    )
+    first = audit_tool.audit_results(target, write_markdown=False)
+    assert "kdenlive/long_final.kdenlive" in first["artifacts_scanned"]
+    assert "subpasta/long_final_copy.kdenlive" not in first["artifacts_scanned"]
+    assert "final_validation_report.json" in first["artifacts_scanned"]
+    assert "copia/final_validation_report.json" not in first["artifacts_scanned"]
+    track_warnings = [
+        item
+        for item in first["problems_and_warnings"]
+        if item.get("code") == "track_name_mismatch"
+    ]
+    assert track_warnings
+    assert all(
+        "kdenlive/long_final.kdenlive" in item["detail"]
+        for item in track_warnings
+    )
+    assert "long_final_copy.kdenlive" not in json.dumps(
+        first,
+        ensure_ascii=False,
+    )
+    final_blocking = [
+        item
+        for item in first["blocking_errors"]
+        if item.get("code") == "final_validation_failed"
+    ]
+    assert len(final_blocking) == 1
+    assert final_blocking[0]["reference"] == "final_validation_report.json:ok=False"
+
+    _write_json(
+        target / "outra_copia" / "final_validation_report.json",
+        {"ok": False, "errors": ["outro_erro"], "warnings": []},
+    )
+    distinct = audit_tool.audit_results(target, write_markdown=False)
+    final_blocking = [
+        item
+        for item in distinct["blocking_errors"]
+        if item.get("code") == "final_validation_failed"
+    ]
+    assert len(final_blocking) == 2
+    assert any("outro_erro" in item["detail"] for item in final_blocking)
+
+
+def test_audit_results_aggregates_tracking_findings_per_short(
+    tmp_path: Path,
+) -> None:
+    target = tmp_path / "shorts_tracking_out"
+    segments = [
+        {
+            "segment_index": index,
+            "frames_decoded": 0,
+            "mean_luma": 0.0,
+            "tracking_mode": "center",
+        }
+        for index in range(7)
+    ]
+    manifest_path = (
+        target
+        / "shorts"
+        / "_projects"
+        / "short_derived_9x16"
+        / "_dados"
+        / "manifests"
+        / "shorts.json"
+    )
+    _write_json(
+        manifest_path,
+        {
+            "stage": "shorts",
+            "meta": {
+                "tracking_mode": "center",
+                "segment_tracking": segments,
+            },
+        },
+    )
+    _write_json(
+        target / "shorts" / "shorts_meta.json",
+        {
+            "effects": {
+                "derived": {
+                    "tracking_mode": "center",
+                    "segment_tracking": segments,
+                }
+            },
+            "warnings": [],
+            "errors": [],
+        },
+    )
+    _write_json(
+        target / "showcase_report.json",
+        {
+            "ok": True,
+            "pipeline_ok": True,
+            "all_gates_passed": True,
+            "shorts_tracking_summary": {
+                "derived": {
+                    "tracking_mode": "center",
+                    "segment_tracking": segments,
+                }
+            },
+            "warnings": [],
+            "errors": [],
+        },
+    )
+    payload = audit_tool.audit_results(target, write_markdown=False)
+    frames = [
+        item
+        for item in payload["inconsistencies_and_frictions"]
+        if item.get("category") == "shorts_frames_decoded_zero"
+    ]
+    assert len(frames) == 1
+    detail = frames[0]["detail"]
+    assert "frames_decoded=0" in detail
+    assert "short_derived_9x16" in detail
+    assert "7 segmento(s)" in detail
+    assert "segments=[0..6]" in detail
+    references = frames[0]["references"]
+    assert references
+    assert (
+        "shorts/_projects/short_derived_9x16/_dados/manifests/shorts.json"
+        in references[0]
+    )
+    mode_items = [
+        item
+        for item in payload["inconsistencies_and_frictions"]
+        if item.get("category") == "shorts_tracking_mode_center"
+    ]
+    assert len(mode_items) == 1
+    assert "tracking_mode=center" in mode_items[0]["detail"]
+
+
+def test_audit_results_final_validation_ok_false_empty_errors_has_detail(
+    tmp_path: Path,
+) -> None:
+    target = tmp_path / "validation_empty_errors"
+    _write_json(
+        target / "final_validation_report.json",
+        {"ok": False, "errors": [], "warnings": []},
+    )
+    payload = audit_tool.audit_results(target, write_markdown=False)
+    blocking = [
+        item
+        for item in payload["blocking_errors"]
+        if item.get("code") == "final_validation_failed"
+    ]
+    assert len(blocking) == 1
+    assert blocking[0]["detail"] == (
+        "ok=False sem errors explícitos (ver warnings/editorial_checks)"
+    )
+    assert all(str(item.get("detail") or "").strip() for item in payload["blocking_errors"])
+
+
+def test_audit_results_covers_captions_planner_vault_and_progress(
+    tmp_path: Path,
+) -> None:
+    target = tmp_path / "phase4_out"
+    _write_json(
+        target / "captions" / "captions_plan.json",
+        {"caption_mode": "smart", "dialogue_count": 0},
+    )
+    _write_json(
+        target / "captions_off" / "captions_plan.json",
+        {"caption_mode": "off", "dialogue_count": 0},
+    )
+    project = target / "vf_cut"
+    kdenlive = project / "final.kdenlive"
+    kdenlive.parent.mkdir(parents=True, exist_ok=True)
+    kdenlive.write_text("<mlt/>\n", encoding="utf-8")
+    _write_json(
+        project / "_dados" / "state" / "job_state.json",
+        {"manifests": {"captions": "captions_manifest.json"}},
+    )
+    ok_project = target / "ok_project"
+    ok_kdenlive = ok_project / "ok.kdenlive"
+    ok_kdenlive.parent.mkdir(parents=True, exist_ok=True)
+    ok_kdenlive.write_text("<mlt/>\n", encoding="utf-8")
+    (ok_project / "ok.kdenlive.ass").write_text(
+        "[Events]\nDialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,ok\n",
+        encoding="utf-8",
+    )
+    _write_json(
+        ok_project / "job_state.json",
+        {"manifests": {"captions": "captions_manifest.json"}},
+    )
+    empty_project = target / "no_captions_project"
+    empty_kdenlive = empty_project / "clean.kdenlive"
+    empty_kdenlive.parent.mkdir(parents=True, exist_ok=True)
+    empty_kdenlive.write_text("<mlt/>\n", encoding="utf-8")
+    _write_json(empty_project / "job_state.json", {"manifests": {}})
+
+    _write_json(
+        target / "planner" / "edit_plan.json",
+        {"segments": [], "blocks": [], "actions": []},
+    )
+    _write_json(
+        target / "planner_fallback" / "edit_plan.json",
+        {
+            "segments": [{"id": 1}],
+            "fallback_used": True,
+            "source": "deterministic_seed",
+        },
+    )
+    _write_json(
+        target / "planner_seed" / "edit_plan.json",
+        {"segments": [{"id": 1}], "source": "deterministic_seed"},
+    )
+    _write_json(
+        target / "vault" / "vault_enum.json",
+        {
+            "tags_by_type": {"video": [], "image": []},
+            "audio_ids": {"sfx": [], "music": []},
+        },
+    )
+    _write_json(
+        target / "vault_full" / "vault_enum.json",
+        {
+            "tags_by_type": {"video": ["tema:tech"]},
+            "audio_ids": {"sfx": ["1:Pop"]},
+        },
+    )
+    _write_json(
+        target / "state" / "progress_render.json",
+        {"status": "running", "percent": 100},
+    )
+    _write_json(
+        target / "state" / "progress_done.json",
+        {"status": "done", "percent": 50},
+    )
+    _write_json(
+        target / "state" / "progress_error.json",
+        {"status": "error", "percent": 40},
+    )
+    _write_json(
+        target / "state" / "progress_failed.json",
+        {"status": "failed", "percent": 10},
+    )
+    corrupt_progress = target / "state" / "progress_corrupt.json"
+    corrupt_progress.write_text("{broken", encoding="utf-8")
+
+    payload = audit_tool.audit_results(target, write_markdown=False)
+    warnings = payload["problems_and_warnings"]
+    blocking = payload["blocking_errors"]
+
+    def _by_code(code: str) -> list[dict[str, object]]:
+        return [item for item in warnings if item.get("code") == code]
+
+    captions_empty = _by_code("captions_empty_dialogues")
+    assert len(captions_empty) == 1
+    assert captions_empty[0]["mcp"] == "vf-captions"
+    assert "captions/captions_plan.json" in str(
+        captions_empty[0]["reference"]
+    )
+    assert "captions_off" not in json.dumps(
+        captions_empty,
+        ensure_ascii=False,
+    )
+    sidecar = _by_code("captions_sidecar_missing")
+    assert len(sidecar) == 1
+    assert sidecar[0]["mcp"] == "vf-captions"
+    assert "vf_cut/final.kdenlive" in str(sidecar[0]["reference"])
+    assert "final.kdenlive.ass" in str(sidecar[0]["reference"])
+    assert "ok_project" not in json.dumps(sidecar, ensure_ascii=False)
+    assert "no_captions_project" not in json.dumps(sidecar, ensure_ascii=False)
+
+    empty_plan = _by_code("planner_empty_edit_plan")
+    assert len(empty_plan) == 1
+    assert empty_plan[0]["mcp"] == "vf-planner"
+    assert "planner/edit_plan.json" in str(empty_plan[0]["reference"])
+    fallback = _by_code("planner_fallback_used")
+    assert len(fallback) == 2
+    assert all(item["severity"] == "info" for item in fallback)
+    assert all(item["mcp"] == "vf-planner" for item in fallback)
+    assert "deterministic_seed" in json.dumps(fallback, ensure_ascii=False)
+
+    vault_empty = _by_code("vault_catalog_empty")
+    assert len(vault_empty) == 1
+    assert vault_empty[0]["severity"] == "info"
+    assert vault_empty[0]["mcp"] == "vf-vault"
+    assert "vault/vault_enum.json" in str(vault_empty[0]["reference"])
+    assert "fallback externo" in str(vault_empty[0]["detail"])
+    assert "vault_full" not in json.dumps(vault_empty, ensure_ascii=False)
+
+    scanned = payload["artifacts_scanned"]
+    assert "state/progress_render.json" not in scanned
+    assert "state/progress_done.json" not in scanned
+    assert "state/progress_error.json" in scanned
+    assert "state/progress_failed.json" in scanned
+    assert "state/progress_corrupt.json" in scanned
+    failed_progress = _by_code("progress_failed")
+    assert len(failed_progress) == 2
+    assert {str(item["reference"]) for item in failed_progress} == {
+        "state/progress_error.json:status=error",
+        "state/progress_failed.json:status=failed",
+    }
+    corrupt = [
+        item
+        for item in blocking
+        if item.get("code") == "corrupt_json_artifact"
+        and "progress_corrupt.json" in str(item.get("reference"))
+    ]
+    assert len(corrupt) == 1
+
+
+def test_audit_results_flags_repetition_gate_false_in_cut_plan(
+    tmp_path: Path,
+) -> None:
+    target = tmp_path / "repetition_gate_out"
+    cut_plan = _write_json(
+        target / "vf_cut" / "_dados" / "intermediarios" / "decup_work" / "cut_plan.json",
+        {
+            "edited_duration_sec": 10.0,
+            "repetition_gate_passed": False,
+            "verify_passed": True,
+        },
+    )
+    payload = audit_tool.audit_results(target, write_markdown=False)
+    blocking = [
+        item
+        for item in payload["blocking_errors"]
+        if item.get("code") == "repetition_gate_failed"
+    ]
+    assert len(blocking) == 1
+    assert "repetition_gate_passed=False" in blocking[0]["reference"]
+    assert "cut_plan.json" in blocking[0]["reference"]
+
+    _write_json(
+        cut_plan,
+        {
+            "edited_duration_sec": 10.0,
+            "verify_passed": True,
+        },
+    )
+    legacy = audit_tool.audit_results(target, write_markdown=False)
+    assert not any(
+        item.get("code") == "repetition_gate_failed"
+        for item in legacy["blocking_errors"]
+    )
+
+
+def test_audit_kdenlive_xml_detects_qimage_cluster_and_camera_noop(
+    tmp_path: Path,
+) -> None:
+    from vf_core.results_audit import audit_kdenlive_xml
+
+    qimage_path = tmp_path / "qimage_duplicate.kdenlive"
+    qimage_path.write_text(
+        """<mlt LC_NUMERIC="en_US.UTF-8">
+  <profile frame_rate_num="30" frame_rate_den="1" width="1920" height="1080"/>
+  <producer id="qimage_a" mlt_service="qimage">
+    <property name="resource">/tmp/photo_a.png</property>
+    <property name="kdenlive:file_hash">qimage-hash-same</property>
+  </producer>
+  <producer id="qimage_b" mlt_service="qimage">
+    <property name="resource">/tmp/photo_b.png</property>
+    <property name="kdenlive:file_hash">qimage-hash-same</property>
+  </producer>
+  <playlist id="main_bin">
+    <entry producer="qimage_a" in="00:00:00.000" out="00:00:01.000"/>
+    <entry producer="qimage_b" in="00:00:00.000" out="00:00:01.000"/>
+  </playlist>
+  <playlist id="pl_empty"/>
+  <tractor id="sequence_main">
+    <property name="kdenlive:producer_type">17</property>
+    <property name="kdenlive:maxduration">90</property>
+    <track producer="pl_empty"/>
+  </tractor>
+</mlt>
+""",
+        encoding="utf-8",
+    )
+    qimage_findings = audit_kdenlive_xml(qimage_path)
+    qimage_duplicates = [
+        item
+        for item in qimage_findings
+        if item["code"] == "duplicate_bin_file_hash"
+    ]
+    assert len(qimage_duplicates) == 1
+    assert qimage_duplicates[0]["mcp"] == "vf-broll"
+    qimage_serialized = json.dumps(qimage_findings, ensure_ascii=False)
+    assert "qimage_a" in qimage_serialized
+    assert "qimage_b" in qimage_serialized
+    assert "qimage-hash-same" in qimage_serialized
+    assert "producer=" in qimage_serialized
+
+    cluster_path = tmp_path / "mograph_cluster.kdenlive"
+    entries_xml = "\n".join(
+        '<entry producer="chain_motion" in="00:00:00.000" out="00:00:04.000"/>'
+        for _ in range(4)
+    )
+    cluster_path.write_text(
+        f"""<mlt LC_NUMERIC="en_US.UTF-8">
+  <profile frame_rate_num="30" frame_rate_den="1" width="1920" height="1080"/>
+  <chain id="chain_motion">
+    <property name="resource">/tmp/motion.webm</property>
+    <property name="kdenlive:file_hash">motion-hash</property>
+  </chain>
+  <playlist id="main_bin">
+    <entry producer="chain_motion" in="00:00:00.000" out="00:00:02.000"/>
+  </playlist>
+  <playlist id="pl_motion">
+    {entries_xml}
+  </playlist>
+  <tractor id="tractor_motion">
+    <property name="kdenlive:track_name">V3 Motion</property>
+    <track producer="pl_motion"/>
+  </tractor>
+  <tractor id="sequence_main">
+    <property name="kdenlive:producer_type">17</property>
+    <property name="kdenlive:maxduration">9000</property>
+    <track producer="tractor_motion"/>
+  </tractor>
+</mlt>
+""",
+        encoding="utf-8",
+    )
+    cluster_findings = audit_kdenlive_xml(cluster_path)
+    clustered = [
+        item
+        for item in cluster_findings
+        if item["code"] == "mograph_timeline_clustered"
+    ]
+    assert len(clustered) == 1
+    assert clustered[0]["mcp"] == "vf-mograph"
+    assert "V3 Motion" in clustered[0]["detail"]
+    assert "before_30pct=4" in clustered[0]["reference"]
+    assert "last_40pct=0" in clustered[0]["reference"]
+
+    short_cluster_path = tmp_path / "mograph_short.kdenlive"
+    short_cluster_path.write_text(
+        cluster_path.read_text(encoding="utf-8").replace(
+            '<property name="kdenlive:maxduration">9000</property>',
+            '<property name="kdenlive:maxduration">1350</property>',
+        ),
+        encoding="utf-8",
+    )
+    assert "mograph_timeline_clustered" not in {
+        item["code"] for item in audit_kdenlive_xml(short_cluster_path)
+    }
+
+    def _v1_xml(rect_value: str) -> str:
+        return f"""<mlt LC_NUMERIC="en_US.UTF-8">
+  <profile frame_rate_num="30" frame_rate_den="1" width="1920" height="1080"/>
+  <chain id="chain_v1">
+    <property name="resource">/tmp/source.mp4</property>
+    <property name="kdenlive:file_hash">source-hash</property>
+  </chain>
+  <playlist id="main_bin">
+    <entry producer="chain_v1" in="00:00:00.000" out="00:00:02.000"/>
+  </playlist>
+  <playlist id="pl_v1">
+    <entry producer="chain_v1" in="00:00:00.000" out="00:00:02.000">
+      <filter id="filter104">
+        <property name="mlt_service">qtblend</property>
+        <property name="kdenlive_id">qtblend</property>
+        <property name="rect">{rect_value}</property>
+        <property name="rotation">00:00:00.000=0;00:00:01.000=0</property>
+      </filter>
+    </entry>
+  </playlist>
+  <tractor id="tractor_v1">
+    <property name="kdenlive:track_name">V1 Principal</property>
+    <track producer="pl_v1"/>
+  </tractor>
+  <tractor id="sequence_main">
+    <property name="kdenlive:producer_type">17</property>
+    <property name="kdenlive:maxduration">90</property>
+    <track producer="tractor_v1"/>
+  </tractor>
+</mlt>
+"""
+
+    noop_path = tmp_path / "camera_fx_noop.kdenlive"
+    noop_path.write_text(
+        _v1_xml(
+            "00:00:00.000=0 0 1920 1080 1.000000;"
+            "00:00:01.000=0 0 1920 1080 1.000000"
+        ),
+        encoding="utf-8",
+    )
+    noop_findings = audit_kdenlive_xml(noop_path)
+    noop = [
+        item
+        for item in noop_findings
+        if item["code"] == "camera_fx_noop_filter"
+    ]
+    assert len(noop) == 1
+    assert noop[0]["mcp"] == "vf-mograph"
+    assert "filter104" in noop[0]["reference"]
+    assert "qtblend" in noop[0]["detail"]
+
+    non_identity_path = tmp_path / "camera_fx_non_identity.kdenlive"
+    non_identity_path.write_text(
+        _v1_xml(
+            "00:00:00.000=-1166 0 3413 1920 1.000000;"
+            "00:00:01.000=-1166 0 3413 1920 1.000000"
+        ),
+        encoding="utf-8",
+    )
+    assert "camera_fx_noop_filter" not in {
+        item["code"] for item in audit_kdenlive_xml(non_identity_path)
+    }

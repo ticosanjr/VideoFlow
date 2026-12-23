@@ -2443,3 +2443,150 @@ def test_dashboard_and_youtube_upload_in_dados_relatorios(
     assert legacy_upload == legacy / "YOUTUBE_UPLOAD.md"
     legacy_dashboard = build_project_dashboard_html(legacy)
     assert legacy_dashboard == legacy / "dashboard.html"
+
+
+def test_extract_chapters_rejects_lowercase_fragments_and_ctas_and_applies_corrections(
+    tmp_path: Path,
+) -> None:
+    from vf_core.workspace import extract_chapters_from_job
+
+    transcript_path = tmp_path / "edited_transcript.json"
+    transcript_path.write_text(
+        json.dumps(
+            {
+                "edited_duration_sec": 500.0,
+                "sentences": [
+                    {
+                        "edited_start_sec": 0.0,
+                        "text": "Abertura oficial do vídeo completo",
+                    },
+                    {
+                        "edited_start_sec": 80.0,
+                        "text": "ser membro do canal agora mesmo",
+                    },
+                    {
+                        "edited_start_sec": 90.0,
+                        "text": "Aqui Maiar explica a configuração completa",
+                    },
+                    {
+                        "edited_start_sec": 170.0,
+                        "text": "em português claro sobre o processo",
+                    },
+                    {
+                        "edited_start_sec": 175.0,
+                        "text": "um produto feito para durar muito",
+                    },
+                    {
+                        "edited_start_sec": 180.0,
+                        "text": "Comenta aqui embaixo qual foi o resultado",
+                    },
+                    {
+                        "edited_start_sec": 190.0,
+                        "text": "Configuração final aprovada sem erros",
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    job_path = tmp_path / "job_state.json"
+    job_path.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "job_id": "chapter-hygiene-v1010",
+                "project_dir": str(tmp_path),
+                "source_video": str(tmp_path / "source.mp4"),
+                "edited_transcript_path": str(transcript_path),
+                "text_corrections": {"Maiar": "uma IA"},
+                "glossary": ["VideoFlow Studio"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    chapters = extract_chapters_from_job(job_path)
+    titles = [title for _stamp, title in chapters]
+    joined = " | ".join(titles)
+    assert "membro do canal" not in joined
+    assert "em português claro" not in joined
+    assert "um produto feito" not in joined
+    assert "Comenta aqui" not in joined
+    assert any("Aqui uma IA explica a configuração completa" in title for title in titles)
+    assert any(
+        "Configuração final aprovada sem erros" in title for title in titles
+    )
+    for title in titles[1:]:
+        assert title[:1].isupper()
+
+
+def test_envelope_safe_area_guide_uses_type_4(tmp_path: Path) -> None:
+    import xml.etree.ElementTree as ET
+
+    from vf_core.contracts import JobState, write_json_atomic
+    from vf_core.envelope import BaseTimeline, compile_envelope_kdenlive
+    from vf_core.kdenlive import (
+        KdenliveAsset,
+        KdenliveClipItem,
+        KdenliveProfile,
+        KdenliveTrackSpec,
+    )
+
+    source = tmp_path / "source.mp4"
+    source.write_bytes(b"safe-area-source")
+    profile = KdenliveProfile(width=1080, height=1920, fps_num=30, fps_den=1)
+    asset = KdenliveAsset(
+        asset_id="source",
+        path=str(source),
+        kind="video",
+        duration_frames=30,
+        width=1080,
+        height=1920,
+        fps_num=30,
+        fps_den=1,
+    )
+    clips = [
+        KdenliveClipItem(
+            asset_id="source",
+            timeline_in_frame=0,
+            source_in_frame=0,
+            duration_frames=30,
+        )
+    ]
+    timeline = BaseTimeline(
+        source_video=str(source),
+        edited_duration_sec=1.0,
+        profile=profile,
+        assets=[asset],
+        tracks=[
+            KdenliveTrackSpec(name="A1", kind="audio", clips=clips),
+            KdenliveTrackSpec(name="V1", kind="video", clips=clips),
+        ],
+    )
+    base_path = tmp_path / "base_timeline.json"
+    write_json_atomic(base_path, timeline)
+    job = JobState(
+        job_id="safe-area-guide",
+        project_dir=str(tmp_path),
+        source_video=str(source),
+        base_timeline_path=str(base_path),
+        aspect_preset="portrait_9_16",
+        completed_stages=["cut"],
+    )
+    job_path = tmp_path / "job_state.json"
+    write_json_atomic(job_path, job)
+    output = tmp_path / "safe_area.kdenlive"
+    compile_envelope_kdenlive(job_path, output)
+    root = ET.parse(output).getroot()
+    guides_raw = ""
+    for prop in root.iter("property"):
+        if prop.get("name") == "kdenlive:sequenceproperties.guides":
+            guides_raw = prop.text or ""
+            break
+    assert guides_raw
+    guides = json.loads(guides_raw)
+    safe_guides = [
+        guide for guide in guides if "safe_area" in str(guide.get("comment") or "")
+    ]
+    assert safe_guides
+    assert all(int(guide.get("type", -1)) == 4 for guide in safe_guides)
+    assert all(int(guide.get("type", -1)) != 0 for guide in safe_guides)

@@ -168,6 +168,7 @@ class DecupEngineMetrics(BaseModel):
     words_kept: int = 0
     words_lost_count: int = 0
     words_lost_samples: list[str] = Field(default_factory=list)
+    lost_word_samples: list[str] = Field(default_factory=list)
     lost_words: int = 0
     word_recall_pct: float = 100.0
     retakes_remaining_count: int = 0
@@ -880,6 +881,7 @@ def _build_metrics(
         words_kept=max(0, final_words_kept),
         words_lost_count=words_lost,
         words_lost_samples=lost_samples[:20],
+        lost_word_samples=lost_samples[:15],
         lost_words=words_lost,
         word_recall_pct=recall,
         retakes_remaining_count=retakes,

@@ -445,3 +445,64 @@ def test_excise_covered_retake_does_not_warn() -> None:
         and "Excise removeu" in warning.note
         for warning in warnings
     )
+
+
+def test_broken_decimal_versions_do_not_trigger_internal_stutter() -> None:
+    for text in ("DeepSWE 1 .1", "terminal bench 4 .1"):
+        clip = _clip(0, 0.0, 2.0, text)
+
+        asr._mark_clip_flags([clip])
+
+        assert "INTERNAL_STUTTER" not in clip.flags, text
+
+
+def test_real_word_stutter_still_triggers_internal_stutter() -> None:
+    clip = _clip(0, 0.0, 2.0, "a gente falou do do modelo")
+
+    asr._mark_clip_flags([clip])
+
+    assert "INTERNAL_STUTTER" in clip.flags
+
+
+def test_review_flag_notes_do_not_mention_legacy_recut() -> None:
+    media = models.MediaInfo(
+        path="/tmp/source.mp4",
+        duration_sec=8.0,
+        width=640,
+        height=360,
+        fps_num=30,
+        fps_den=1,
+        sample_rate=48000,
+        channels=2,
+        total_frames=240,
+        has_audio=True,
+    )
+    clips = [
+        _clip(
+            0,
+            1.0,
+            2.0,
+            "a gente falou do do modelo",
+            words=_words("a gente falou do do modelo", 1.0),
+        ),
+        _clip(
+            1,
+            4.0,
+            6.0,
+            "Quando der... Quando der problema",
+            words=_words("Quando der Quando der problema", 4.0),
+        ),
+    ]
+    clips[0].flags = ["INTERNAL_STUTTER"]  # type: ignore[assignment]
+    clips[1].flags = ["INTERNAL_RESTART"]  # type: ignore[assignment]
+
+    plan = planner.build_plan(
+        media=media,
+        clips=clips,
+        rms_db_10ms=np.full(800, -60.0, dtype=np.float64),
+    )
+
+    notes = [flag.note for flag in plan.review_flags]
+    assert any(flag.kind == "internal_stutter" for flag in plan.review_flags)
+    assert any(flag.kind == "internal_restart" for flag in plan.review_flags)
+    assert all("Recut" not in note for note in notes)

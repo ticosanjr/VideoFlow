@@ -1009,3 +1009,71 @@ def test_review_html_in_dados_revisao_relative_uris(
     assert "../assets/broll/clip.mp4" in text
     assert clip.resolve().as_uri() not in text
     assert (output.parent / "../assets/broll/clip.mp4").resolve() == clip.resolve()
+
+
+def test_sanitize_transcript_text_glues_broken_hyphens(tmp_path: Path) -> None:
+    from vf_core.transcript import sanitize_transcript_text
+
+    words = [
+        _word_at("bate", 0.0, 0.3),
+        _word_at("-papo", 0.3, 0.8),
+        _word_at("IA", 0.8, 1.0),
+        _word_at("-", 1.0, 1.1),
+        _word_at("modelo", 1.1, 1.4),
+        _word_at("pré-", 1.4, 1.6),
+        _word_at("pago", 1.6, 2.0),
+    ]
+    words_sentence = EditedSentence(
+        id=0,
+        edited_start_sec=0.0,
+        edited_end_sec=2.0,
+        source_start_sec=10.0,
+        source_end_sec=12.0,
+        text="bate -papo IA - modelo pré- pago",
+        words=words,
+    )
+    text_only = EditedSentence(
+        id=1,
+        edited_start_sec=2.0,
+        edited_end_sec=4.0,
+        source_start_sec=12.0,
+        source_end_sec=14.0,
+        text="bate -papo e IA - modelo e pré- pago",
+        words=[],
+    )
+    original = EditedTranscript(
+        source_video=str(tmp_path / "source.mp4"),
+        fps_num=30,
+        fps_den=1,
+        width=320,
+        height=180,
+        edited_duration_sec=4.0,
+        sentences=[words_sentence, text_only],
+    )
+    cleaned = sanitize_transcript_text(original)
+    first = cleaned.sentences[0]
+    assert [word.word for word in first.words] == [
+        "bate-papo",
+        "IA",
+        "-",
+        "modelo",
+        "pré-pago",
+    ]
+    assert first.text == "bate-papo IA - modelo pré-pago"
+    merged = first.words[0]
+    assert merged.edited_start_sec == 0.0
+    assert merged.edited_end_sec == 0.8
+    assert merged.source_start_sec == 10.0
+    assert merged.source_end_sec == 10.8
+    spans = [
+        (word.edited_start_sec, word.edited_end_sec)
+        for word in first.words
+    ]
+    assert all(
+        left[1] <= right[0] + 1e-6
+        for left, right in zip(spans, spans[1:], strict=False)
+    )
+    assert (
+        cleaned.sentences[1].text
+        == "bate-papo e IA - modelo e pré-pago"
+    )

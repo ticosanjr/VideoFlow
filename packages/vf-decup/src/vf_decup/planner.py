@@ -24,9 +24,10 @@ from .graph import (
     CONTENT_PROTECTION_WINDOW_SEC,
     STOPWORDS,
     STUTTER_STOPLIST,
-    _content_tokens,
     _is_enumeration_pair,
     _numbers_match,
+    _opening_block_word_indices,
+    _opening_retake_proven_after,
     _ordinals_match,
     _tokens,
     _word_token,
@@ -135,6 +136,15 @@ REVIEW_FLAG_BY_CLIP_FLAG = {
 
 class PlannerError(RuntimeError):
     """Raised when a plan cannot be built from the work directory."""
+
+
+def probe_gap_visual_activity(
+    video_path: str,
+    start_sec: float,
+    end_sec: float,
+) -> tuple[float | None, str]:
+    """Classify a removed gap as static_pause or active_visual_broll."""
+    return probe_gap_visual_motion(video_path, start_sec, end_sec)
 
 
 def resolve_plan_status(
@@ -682,17 +692,21 @@ def _active_high_confidence_word_intersects(
     words: Sequence[WordNode],
     start_sample: int,
     end_sample: int,
+    *,
+    protected_word_ids: set[int] | None = None,
 ) -> bool:
+    protected = protected_word_ids or set()
     for word in words:
         if word.dropped:
             continue
-        if (
-            word.asr_prob is not None
-            and word.asr_prob < WORD_HIGH_CONFIDENCE_MIN
-        ):
-            continue
-        if word.align_score < WORD_HIGH_CONFIDENCE_ALIGN_MIN:
-            continue
+        if word.word_id not in protected:
+            if (
+                word.asr_prob is not None
+                and word.asr_prob < WORD_HIGH_CONFIDENCE_MIN
+            ):
+                continue
+            if word.align_score < WORD_HIGH_CONFIDENCE_ALIGN_MIN:
+                continue
         if (
             word.acoustic_end_sample > start_sample
             and word.acoustic_start_sample < end_sample
@@ -731,6 +745,7 @@ def _safe_dead_silence_ranges(
     noise_floor_db: float,
     media_samples: int,
     already_applied: Sequence[DiscardRange] = (),
+    protected_word_ids: set[int] | None = None,
 ) -> list[tuple[int, int]]:
     """Return fail-closed source ranges safe for automatic dead-silence trim."""
     margin = _ms_to_samples(DEAD_SILENCE_EDGE_MARGIN_MS)
@@ -757,6 +772,7 @@ def _safe_dead_silence_ranges(
             active_words,
             check_start,
             check_end,
+            protected_word_ids=protected_word_ids,
         ):
             continue
         if not _rms_range_is_silent(
@@ -865,6 +881,7 @@ def _auto_consecutive_word_ranges(
     active_words: Sequence[WordNode],
     media_samples: int,
     already_applied: Sequence[DiscardRange] = (),
+    protected_word_ids: set[int] | None = None,
 ) -> list[tuple[int, int, str]]:
     """Return safe source ranges for adjacent consecutive-word repeats."""
     applied_samples = [
@@ -917,6 +934,8 @@ def _auto_consecutive_word_ranges(
         if len(overlapping) != 1:
             continue
         candidate = overlapping[0]
+        if candidate.word_id in (protected_word_ids or set()):
+            continue
         if _word_token(candidate) != repeated:
             continue
         has_later_pair = any(
@@ -1120,6 +1139,20 @@ def _validate_and_apply_trims(
     return validated
 
 
+def _opening_protected_word_ids(
+    graph: WordGraph,
+    word_nodes: Sequence[WordNode],
+) -> set[int]:
+    """Word ids of the opening sentence protected from automatic drops."""
+    tokens = [_word_token(word) for word in word_nodes]
+    indices = _opening_block_word_indices(word_nodes, tokens, graph.clips)
+    if not indices:
+        return set()
+    if _opening_retake_proven_after(word_nodes, graph.clips, indices):
+        return set()
+    return {word_nodes[index].word_id for index in indices}
+
+
 def _auto_drop_retakes(
     word_nodes: list[WordNode],
     clips: Sequence[AtomicClip],
@@ -1140,15 +1173,27 @@ def _auto_drop_retakes(
             if word.clip_id == clip.clip_id
             for token in _word_text_tokens(word)
         ]
+    word_tokens = [_word_token(word) for word in word_nodes]
+    opening_indices = _opening_block_word_indices(
+        word_nodes,
+        word_tokens,
+        clips,
+    )
     opening_clip_id: int | None = None
     opening_tokens: list[str] = []
-    if aggressiveness == "balanced":
-        for clip in speech_clips:
-            clip_tokens = tokens_by_clip.get(clip.clip_id, [])
-            if len(_content_tokens(clip_tokens)) >= 3:
-                opening_clip_id = clip.clip_id
-                opening_tokens = clip_tokens
-                break
+    opening_start_sample: int | None = None
+    if opening_indices:
+        first_index = min(opening_indices)
+        opening_clip_id = word_nodes[first_index].clip_id
+        opening_tokens = [
+            word_tokens[index]
+            for index in sorted(opening_indices)
+            if word_tokens[index]
+        ]
+        opening_start_sample = min(
+            word_nodes[index].acoustic_start_sample
+            for index in opening_indices
+        )
     protected = set(protected_clip_ids or ())
     groups: dict[int, list[AtomicClip]] = {}
     for clip in speech_clips:
@@ -1176,8 +1221,13 @@ def _auto_drop_retakes(
                 opening_clip_id is not None
                 and clip.clip_id == opening_clip_id
             )
-            if aggressiveness == "balanced" and is_opening_clip:
-                if not opening_retake_is_proven(opening_tokens, last_tokens):
+            if is_opening_clip:
+                if not opening_retake_is_proven(
+                    opening_tokens,
+                    last_tokens,
+                    opening_start_sample=opening_start_sample,
+                    later_start_sample=last_clip.start_sample,
+                ):
                     continue
             clip_word_ids = [
                 word.word_id for word in word_nodes if word.clip_id == clip.clip_id
@@ -2539,18 +2589,21 @@ def _removed_segments_and_gaps(
         kind = "unchecked"
         if inspect_long_gaps and not dry_run:
             try:
-                score, kind = probe_gap_visual_motion(
+                score, kind = probe_gap_visual_activity(
                     media.path,
                     gap_start / SAMPLE_RATE,
                     gap_end / SAMPLE_RATE,
                 )
-            except (OSError, ValueError):
+            except Exception:  # noqa: BLE001 - probe is best-effort
                 score, kind = None, "unchecked"
+        duration_sec = (gap_end - gap_start) / SAMPLE_RATE
+        if kind == "static_pause" and duration_sec > 2.0:
+            continue
         long_gaps.append(
             LongSilentGap(
                 source_start_sec=gap_start / SAMPLE_RATE,
                 source_end_sec=gap_end / SAMPLE_RATE,
-                duration_sec=(gap_end - gap_start) / SAMPLE_RATE,
+                duration_sec=duration_sec,
                 edit_sec=edit_sec,
                 reason="silence",
                 visual_motion_score=score,
@@ -3198,6 +3251,12 @@ def _build_once(
     for word in word_nodes:
         word.dropped = False
         word.drop_reason = None
+    opening_protected_word_ids = _opening_protected_word_ids(graph, word_nodes)
+    opening_protected_clip_ids = {
+        word.clip_id
+        for word in word_nodes
+        if word.word_id in opening_protected_word_ids
+    }
     media_samples = graph.duration_samples or media.duration_samples
     dead_tail_word_ids = {
         word.word_id
@@ -3277,6 +3336,11 @@ def _build_once(
                 continue
             if word.clip_id in protected_hallucination_clips:
                 continue
+            if (
+                word.word_id in opening_protected_word_ids
+                or word.clip_id in opening_protected_clip_ids
+            ):
+                continue
             clip = clip_by_id.get(word.clip_id)
             clip_flagged = clip is not None and "HALLUCINATION" in clip.flags
             if "HALLUCINATION" not in word.flags and not clip_flagged:
@@ -3301,7 +3365,9 @@ def _build_once(
             graph.clips,
             state.keep_clip_ids,
             aggressiveness=aggressiveness,
-            protected_clip_ids=protected_hallucination_clips,
+            protected_clip_ids=(
+                protected_hallucination_clips | opening_protected_clip_ids
+            ),
         )
 
     validated_trims = _validate_and_apply_trims(
@@ -3312,8 +3378,14 @@ def _build_once(
 
     for discard_range in (*state.discard_ranges, *state.dead_silence_ranges):
         range_start, range_end = discard_range.to_samples(SAMPLE_RATE)
+        automatic_range = discard_range.reason in {
+            "dead_silence",
+            "consecutive_word",
+        }
         for word in word_nodes:
             if word.dropped:
+                continue
+            if automatic_range and word.word_id in opening_protected_word_ids:
                 continue
             if (
                 word.acoustic_start_sample < range_end
@@ -3329,7 +3401,11 @@ def _build_once(
                 unit.drop_reason = "range"
 
     for word in word_nodes:
-        if word.word_id in state.extra_dropped_word_ids and not word.dropped:
+        if (
+            word.word_id in state.extra_dropped_word_ids
+            and word.word_id not in opening_protected_word_ids
+            and not word.dropped
+        ):
             word.dropped = True
             word.drop_reason = "auto_action"
 
@@ -3571,6 +3647,10 @@ def _apply_auto_actions(
         auto_applied_actions=applied_actions,
         glossary_tokens=glossary_tokens,
     )
+    opening_protected_word_ids = _opening_protected_word_ids(
+        graph,
+        graph.words,
+    )
     for pass_index in range(1, 4):
         if not plan.residual_repetitions:
             break
@@ -3589,6 +3669,8 @@ def _apply_auto_actions(
                 if isinstance(word_id, int)
             ]
             for word_id in word_ids:
+                if word_id in opening_protected_word_ids:
+                    continue
                 if word_id in state.extra_dropped_word_ids:
                     continue
                 state.extra_dropped_word_ids.add(word_id)
@@ -3672,6 +3754,45 @@ def _apply_auto_actions(
         )
     plan = plan.model_copy(update={"auto_applied_actions": applied_actions})
     return plan, updated_graph
+
+
+def _probe_unchecked_long_silent_gaps(plan: CutPlan) -> CutPlan:
+    """Probe pending long gaps and drop static_pause gaps > 2 s."""
+    if not plan.long_silent_gaps:
+        return plan
+    gaps: list[LongSilentGap] = []
+    changed = False
+    for gap in plan.long_silent_gaps:
+        score = gap.visual_motion_score
+        kind = gap.visual_kind
+        if kind == "unchecked":
+            try:
+                score, kind = probe_gap_visual_activity(
+                    plan.source_path,
+                    float(gap.source_start_sec),
+                    float(gap.source_end_sec),
+                )
+            except Exception:  # noqa: BLE001 - missing source keeps unchecked
+                score, kind = gap.visual_motion_score, "unchecked"
+            changed = True
+        if kind == "static_pause" and float(gap.duration_sec) > 2.0:
+            changed = True
+            continue
+        if score != gap.visual_motion_score or kind != gap.visual_kind:
+            changed = True
+            gaps.append(
+                gap.model_copy(
+                    update={
+                        "visual_motion_score": score,
+                        "visual_kind": kind,
+                    }
+                )
+            )
+        else:
+            gaps.append(gap)
+    if not changed:
+        return plan
+    return plan.model_copy(update={"long_silent_gaps": gaps})
 
 
 def _plan_verify_passed(plan: CutPlan) -> bool:
@@ -3900,6 +4021,10 @@ def build_cut_plan(
                         *state.dead_silence_ranges,
                         *state.discard_ranges,
                     ],
+                    protected_word_ids=_opening_protected_word_ids(
+                        graph,
+                        current_graph.words,
+                    ),
                 )
                 if not safe_dead and not safe_consecutive:
                     break
@@ -4008,6 +4133,10 @@ def build_cut_plan(
                         *state.dead_silence_ranges,
                         *state.discard_ranges,
                     ],
+                    protected_word_ids=_opening_protected_word_ids(
+                        graph,
+                        candidate_graph.words,
+                    ),
                 )
                 if (
                     not candidate_summary.dead_silences
@@ -4063,6 +4192,8 @@ def build_cut_plan(
         plan = plan.model_copy(
             update={"revision_origin": state.revision_origin}
         )
+    if not dry_run:
+        plan = _probe_unchecked_long_silent_gaps(plan)
     plan = _plan_with_gate_fields(plan)
     CutPlan.model_validate(plan.model_dump())
     if not dry_run:

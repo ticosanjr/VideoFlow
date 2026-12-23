@@ -7,6 +7,7 @@ import statistics
 import tempfile
 import time
 from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -18,6 +19,7 @@ except ImportError:  # pragma: no cover - optional OpenCV runtime
 import numpy as np
 from vf_core.ffmpeg import (
     CoreMediaError,
+    MediaProbe,
     find_ffmpeg,
     probe_media,
     run_ffmpeg_safe,
@@ -460,13 +462,14 @@ def _extract_frames_fallback(
     source_end_sec: float,
     sample_fps: float,
     expected_frames: int,
+    probe: MediaProbe | None = None,
 ) -> list[tuple[int, Any]]:
     """Extract up to 6 small frames as rawvideo rgb24 in one FFmpeg spawn."""
     frames: list[tuple[int, Any]] = []
     if sample_fps <= 0:
         return frames
     try:
-        probed = probe_media(source)
+        probed = probe if probe is not None else probe_media(source)
         source_width = int(probed.width or 0)
         source_height = int(probed.height or 0)
         media_duration = max(0.0, float(probed.duration_sec or 0.0))
@@ -573,13 +576,15 @@ def _capture_fps(
     capture: Any,
     source: Path,
     sample_fps: float,
+    *,
+    probe: MediaProbe | None = None,
 ) -> float:
     raw_fps = float(capture.get(cv2.CAP_PROP_FPS) or 0.0)
     if not np.isfinite(raw_fps) or raw_fps <= 0.0 or raw_fps > 240.0:
         try:
-            probe = probe_media(source)
-            if probe.fps_num > 0 and probe.fps_den > 0:
-                raw_fps = float(probe.fps_num) / float(probe.fps_den)
+            probed = probe if probe is not None else probe_media(source)
+            if probed.fps_num > 0 and probed.fps_den > 0:
+                raw_fps = float(probed.fps_num) / float(probed.fps_den)
         except CoreMediaError:
             pass
     if not np.isfinite(raw_fps) or raw_fps <= 0.0:
@@ -595,6 +600,7 @@ def _read_frames_cv2_attempt(
     seek_mode: str,
     *,
     deadline: float | None,
+    probe: MediaProbe | None = None,
 ) -> list[tuple[int, Any]]:
     frames: list[tuple[int, Any]] = []
     if cv2 is None:
@@ -604,7 +610,7 @@ def _read_frames_cv2_attempt(
         capture = cv2.VideoCapture(str(source))
         if capture is None or not capture.isOpened():
             return frames
-        fps = _capture_fps(capture, source, sample_fps)
+        fps = _capture_fps(capture, source, sample_fps, probe=probe)
         start_frame = max(0, int(round(float(source_start_sec) * fps)))
         if seek_mode == "frames":
             capture.set(cv2.CAP_PROP_POS_FRAMES, float(start_frame))
@@ -662,6 +668,7 @@ def _read_frames_cv2(
     sample_fps: float,
     *,
     deadline: float | None = None,
+    probe: MediaProbe | None = None,
 ) -> list[tuple[int, Any]]:
     """Sample frames in RAM via ``cv2.VideoCapture`` with dual seek.
 
@@ -684,6 +691,7 @@ def _read_frames_cv2(
             expected,
             seek_mode,
             deadline=deadline,
+            probe=probe,
         )
         if frames:
             return frames
@@ -835,6 +843,7 @@ def _track_points_in_range(
     progress_dir: Path | None,
     scene_map_speaker_x: float | None = None,
     profile_speaker_x: float | None = None,
+    probe: MediaProbe | None = None,
 ) -> tuple[list[FaceTrackPoint], dict[str, int], dict[str, Any]]:
     points: list[FaceTrackPoint] = []
     counts = {
@@ -904,6 +913,7 @@ def _track_points_in_range(
             source_end_sec,
             sample_fps,
             deadline=deadline,
+            probe=probe,
         )
         if not frames:
             stats["fallback_used"] = True
@@ -914,6 +924,7 @@ def _track_points_in_range(
                 source_end_sec=source_end_sec,
                 sample_fps=sample_fps,
                 expected_frames=expected_frames,
+                probe=probe,
             )
         previous_gray: Any = None
         luma_total = 0.0
@@ -1122,6 +1133,7 @@ def _detect_points_in_range(
     source_end_sec: float,
     sample_fps: float,
     edited_start_sec: float,
+    probe: MediaProbe | None = None,
 ) -> list[FaceTrackPoint]:
     points, _counts, _stats = _track_points_in_range(
         source,
@@ -1133,6 +1145,7 @@ def _detect_points_in_range(
         edited_start_sec=edited_start_sec,
         timeout_sec=None,
         progress_dir=None,
+        probe=probe,
     )
     return points
 
@@ -1147,6 +1160,7 @@ def track_speaker(
     scene_map_speaker_x: float | None = None,
     timeout_sec: float | None = None,
     progress_dir: Path | None = None,
+    probe: MediaProbe | None = None,
 ) -> tuple[list[FaceTrackPoint], str]:
     """Track the speaker over ``[start, end)``; return points + method."""
     hint = _validate_hint(speaker_x_hint)
@@ -1194,6 +1208,7 @@ def track_speaker(
         progress_dir=progress_dir,
         scene_map_speaker_x=scene_hint,
         profile_speaker_x=hint,
+        probe=probe,
     )
     return points, _method_from_counts(counts)
 
@@ -1206,6 +1221,7 @@ def track_speaker_centers(
     sample_fps: float = 2.0,
     speaker_x_hint: float | None = None,
     scene_map_speaker_x: float | None = None,
+    probe: MediaProbe | None = None,
 ) -> list[FaceTrackPoint]:
     """Detect the largest speaker anchor per sampled frame (2 fps)."""
     points, _method = track_speaker(
@@ -1215,6 +1231,7 @@ def track_speaker_centers(
         sample_fps=sample_fps,
         speaker_x_hint=speaker_x_hint,
         scene_map_speaker_x=scene_map_speaker_x,
+        probe=probe,
     )
     return points
 
@@ -1249,6 +1266,7 @@ def track_speaker_from_segments_detailed(
     scene_map_speaker_x: float | None = None,
     timeout_sec: float | None = None,
     progress_dir: Path | None = None,
+    probe: MediaProbe | None = None,
 ) -> tuple[list[FaceTrackPoint], str, list[dict[str, Any]]]:
     """Per-segment tracking with a ``segment_tracking`` breakdown.
 
@@ -1294,6 +1312,12 @@ def track_speaker_from_segments_detailed(
             _fallback_segment_tracking(segments, reason="detectors_unavailable"),
         )
     detectors, ffmpeg = loaded
+    resolved_probe = probe
+    if resolved_probe is None:
+        try:
+            resolved_probe = probe_media(source)
+        except (CoreMediaError, OSError, ValueError):
+            resolved_probe = None
     points: list[FaceTrackPoint] = []
     total_counts = {
         TRACKING_FACE: 0,
@@ -1306,6 +1330,7 @@ def track_speaker_from_segments_detailed(
     }
     segment_tracking = []
     edited_cursor = 0.0
+    tasks: list[tuple[int, float, float, float, float]] = []
     for seg_index, (
         seg_start,
         seg_end,
@@ -1313,6 +1338,22 @@ def track_speaker_from_segments_detailed(
         seg_duration,
     ) in enumerate(segments):
         edited_start = edited_cursor if seg_edited is None else seg_edited
+        tasks.append(
+            (seg_index, seg_start, seg_end, edited_start, seg_duration)
+        )
+        edited_cursor = edited_start + seg_duration
+
+    def _track_segment(
+        task: tuple[int, float, float, float, float],
+    ) -> tuple[
+        int,
+        float,
+        float,
+        list[FaceTrackPoint],
+        dict[str, int],
+        dict[str, Any],
+    ]:
+        seg_index, seg_start, seg_end, edited_start, seg_duration = task
         seg_points, seg_counts, seg_stats = _track_points_in_range(
             source,
             detectors,
@@ -1325,7 +1366,39 @@ def track_speaker_from_segments_detailed(
             progress_dir=progress_dir,
             scene_map_speaker_x=scene_hint,
             profile_speaker_x=hint,
+            probe=resolved_probe,
         )
+        return (
+            seg_index,
+            edited_start,
+            seg_duration,
+            seg_points,
+            seg_counts,
+            seg_stats,
+        )
+
+    if len(tasks) <= 1:
+        segment_results = [_track_segment(task) for task in tasks]
+    else:
+        workers = min(
+            4,
+            os.cpu_count() or 2,
+            len(tasks),
+        )
+        with ThreadPoolExecutor(max_workers=workers) as executor:
+            futures = [
+                executor.submit(_track_segment, task) for task in tasks
+            ]
+            segment_results = [future.result() for future in futures]
+    segment_results.sort(key=lambda item: item[0])
+    for (
+        seg_index,
+        edited_start,
+        seg_duration,
+        seg_points,
+        seg_counts,
+        seg_stats,
+    ) in segment_results:
         points.extend(seg_points)
         for key in total_counts:
             total_counts[key] += seg_counts.get(key, 0)
@@ -1364,7 +1437,6 @@ def track_speaker_from_segments_detailed(
                 "points": len(seg_points),
             }
         )
-        edited_cursor = edited_start + seg_duration
     # Fallback segments inherit the Short-wide robust face median
     # instead of jumping to the 0.5 center.
     face_points = [point for point in points if point.detected and point.bw > 0]
@@ -1398,6 +1470,7 @@ def track_speaker_from_segments(
     scene_map_speaker_x: float | None = None,
     timeout_sec: float | None = None,
     progress_dir: Path | None = None,
+    probe: MediaProbe | None = None,
 ) -> tuple[list[FaceTrackPoint], str]:
     """Track speakers over real source segments, in edited (Short) time.
 
@@ -1416,6 +1489,7 @@ def track_speaker_from_segments(
         scene_map_speaker_x=scene_map_speaker_x,
         timeout_sec=timeout_sec,
         progress_dir=progress_dir,
+        probe=probe,
     )
     return points, method
 
@@ -1427,6 +1501,7 @@ def track_speaker_centers_from_segments(
     sample_fps: float = 2.0,
     speaker_x_hint: float | None = None,
     scene_map_speaker_x: float | None = None,
+    probe: MediaProbe | None = None,
 ) -> list[FaceTrackPoint]:
     """Track faces over real source segments, in edited (Short) time."""
     points, _method = track_speaker_from_segments(
@@ -1435,6 +1510,7 @@ def track_speaker_centers_from_segments(
         sample_fps=sample_fps,
         speaker_x_hint=speaker_x_hint,
         scene_map_speaker_x=scene_map_speaker_x,
+        probe=probe,
     )
     return points
 

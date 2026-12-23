@@ -10,6 +10,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections import OrderedDict
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -533,7 +534,7 @@ def probe_webm_has_alpha(path: str | Path) -> bool:
 
 
 _PROBE_CACHE_LIMIT = 512
-_PROBE_CACHE: dict[tuple[str, int, int], MediaProbe] = {}
+_PROBE_CACHE: OrderedDict[tuple[str, int, int], MediaProbe] = OrderedDict()
 _PROBE_CACHE_LOCK = threading.Lock()
 
 
@@ -555,8 +556,8 @@ def _probe_cache_key(
         return None
     return (
         os.path.normcase(str(source)),
-        int(stat.st_mtime_ns),
         int(stat.st_size),
+        int(stat.st_mtime_ns),
     )
 
 
@@ -566,6 +567,8 @@ def probe_media(path: str | Path) -> MediaProbe:
     if cache_key is not None:
         with _PROBE_CACHE_LOCK:
             cached = _PROBE_CACHE.get(cache_key)
+            if cached is not None:
+                _PROBE_CACHE.move_to_end(cache_key)
         if cached is not None:
             return cached.model_copy(deep=True)
     if not source.is_file():
@@ -740,9 +743,9 @@ def probe_media(path: str | Path) -> MediaProbe:
     if cache_key is not None:
         with _PROBE_CACHE_LOCK:
             _PROBE_CACHE[cache_key] = probe.model_copy(deep=True)
-            if len(_PROBE_CACHE) > _PROBE_CACHE_LIMIT:
-                oldest = next(iter(_PROBE_CACHE))
-                _PROBE_CACHE.pop(oldest, None)
+            _PROBE_CACHE.move_to_end(cache_key)
+            while len(_PROBE_CACHE) > _PROBE_CACHE_LIMIT:
+                _PROBE_CACHE.popitem(last=False)
     return probe
 
 

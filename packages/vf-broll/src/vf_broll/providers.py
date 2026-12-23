@@ -2784,16 +2784,20 @@ def search_broll(
                     _persist_catalog(output, restored[:limit], excluded_queries)
                 return restored[:limit], warnings
 
+    fallback_signals = {"duplicate_skip": False}
+
     def collect(
         effective_query: str,
         current_kind: Literal["video", "image"],
         client: httpx.Client,
+        *,
+        provider_query_override: str | None = None,
     ) -> None:
         order = _provider_order(current_kind, providers, query=effective_query)
         fallback_index = sum(
             ord(character) for character in effective_query.casefold()
         ) % 5
-        provider_query = sanitize_search_query_en(
+        provider_query = provider_query_override or sanitize_search_query_en(
             effective_query,
             fallback_index=fallback_index,
         )
@@ -2988,6 +2992,7 @@ def search_broll(
                 if len(results) >= limit:
                     break
                 if candidate.candidate_id in excluded_ids:
+                    fallback_signals["duplicate_skip"] = True
                     excluded_queries.setdefault(candidate.candidate_id, []).append(effective_query)
                     if candidate.candidate_id not in _warned_excluded:
                         _warned_excluded.add(candidate.candidate_id)
@@ -3009,6 +3014,7 @@ def search_broll(
                     f"{candidate.candidate_id}|{candidate.download_url or candidate.local_path}"
                 )
                 if not _claim_used(_used_ids, _used_lock, _claim_key):
+                    fallback_signals["duplicate_skip"] = True
                     excluded_queries.setdefault(candidate.candidate_id, []).append(effective_query)
                     if candidate.candidate_id not in _warned_excluded:
                         _warned_excluded.add(candidate.candidate_id)
@@ -3060,6 +3066,91 @@ def search_broll(
 
     from contextlib import nullcontext
 
+    def append_local_pool_fallback(
+        client: httpx.Client,
+    ) -> None:
+        if not local_media_dir or len(results) >= limit:
+            return
+        existing_ids = {item.candidate_id for item in results}
+        for current_kind in kinds:
+            if len(results) >= limit:
+                break
+            try:
+                local_candidates = _local_candidates(
+                    query,
+                    current_kind,
+                    orientation,
+                    limit - len(results),
+                    local_media_dir,
+                    warnings_out=warnings,
+                )
+            except (CoreMediaError, OSError, ValueError):
+                local_candidates = []
+            for candidate in local_candidates:
+                if len(results) >= limit:
+                    break
+                if (
+                    candidate.candidate_id in existing_ids
+                    or candidate.candidate_id in excluded_ids
+                ):
+                    continue
+                claim_key = (
+                    f"{candidate.candidate_id}|"
+                    f"{candidate.download_url or candidate.local_path}"
+                )
+                if not _claim_used(_used_ids, _used_lock, claim_key):
+                    continue
+                try:
+                    validated = _validated_candidate(
+                        candidate,
+                        output / "broll_pool",
+                        client,
+                        min_long_side=min_long_side,
+                        orientation=orientation,
+                        downloads_dir=_shared_downloads_dir(
+                            output,
+                            shared_cache_dir,
+                        ),
+                    )
+                except (httpx.HTTPError, OSError, ValueError):
+                    continue
+                results.append(validated)
+                existing_ids.add(validated.candidate_id)
+                _mark_used(
+                    _used_ids,
+                    _used_lock,
+                    f"{validated.candidate_id}|"
+                    f"{validated.download_url or validated.local_path}",
+                )
+
+    def collect_generic_fallbacks(client: httpx.Client) -> None:
+        if results:
+            return
+        base_index = sum(
+            ord(character) for character in query.casefold()
+        ) % 5
+        attempted = {query.casefold()}
+        for offset in range(2):
+            if results:
+                break
+            fallback_query = sanitize_search_query_en(
+                "",
+                fallback_index=(base_index + offset) % 5,
+            )
+            fallback_key = fallback_query.casefold()
+            if not fallback_query or fallback_key in attempted:
+                continue
+            attempted.add(fallback_key)
+            for current_kind in kinds:
+                if results:
+                    break
+                collect(
+                    fallback_query,
+                    current_kind,
+                    client,
+                    provider_query_override=fallback_query,
+                )
+
     client_ctx = nullcontext(client) if client is not None else _build_client(transport)
     with client_ctx as client:
         for current_kind in kinds:
@@ -3075,6 +3166,10 @@ def search_broll(
                 collect(tokens[0], "video", client)
                 for index in range(before, len(results)):
                     results[index] = results[index].model_copy(update={"query": query})
+        if not results and not fallback_signals["duplicate_skip"]:
+            collect_generic_fallbacks(client)
+        if not results and not fallback_signals["duplicate_skip"]:
+            append_local_pool_fallback(client)
     if cache is not None and results:
         cache.set(
             cache_namespace,

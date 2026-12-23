@@ -233,3 +233,106 @@ def test_clean_workspace_function_defaults_to_dry_run(tmp_path: Path) -> None:
         fixture["workspace"] / "data" / "tmp" / "safe.tmp",
         fixture["workspace"],
     )
+
+
+def test_clean_workspace_removes_decup_cache_and_completed_progress(
+    tmp_path: Path,
+) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    showcase = workspace / "TesteRapido" / "showcase_out"
+    cache_root = showcase / "_decup_cache"
+    cache_dir = cache_root / "slot"
+    _write_file(cache_dir / "cache.bin", 1024 * 1024)
+    other_cache_root = workspace / "other_job" / "_decup_cache"
+    other_cache = other_cache_root / "slot"
+    _write_file(other_cache / "cache.bin", 512 * 1024)
+    final_kdenlive = showcase / "vf_cut" / "final.kdenlive"
+    final_kdenlive.parent.mkdir(parents=True, exist_ok=True)
+    final_kdenlive.write_text("<mlt/>\n", encoding="utf-8")
+    final_ass = final_kdenlive.with_name(f"{final_kdenlive.name}.ass")
+    final_ass.write_text("[Events]\n", encoding="utf-8")
+    state_dir = showcase / "vf_cut" / "_dados" / "state"
+    progress_done = _write_file(
+        state_dir / "progress_render.json",
+        64,
+    )
+    progress_done.write_text(
+        json.dumps({"status": "running", "percent": 100}),
+        encoding="utf-8",
+    )
+    progress_error = _write_file(
+        state_dir / "progress_error.json",
+        64,
+    )
+    progress_error.write_text(
+        json.dumps({"status": "error", "percent": 25}),
+        encoding="utf-8",
+    )
+    progress_running = _write_file(
+        state_dir / "progress_running.json",
+        64,
+    )
+    progress_running.write_text(
+        json.dumps({"status": "running", "percent": 25}),
+        encoding="utf-8",
+    )
+    extra_file = _write_file(showcase / "extra.bin", 128 * 1024)
+    legado_cache = workspace / "Legado" / "_decup_cache" / "keep.bin"
+    _write_file(legado_cache, 1024)
+    legado_progress = workspace / "Legado" / "progress_done.json"
+    _write_file(legado_progress, 64)
+    legado_progress.write_text(
+        json.dumps({"status": "done", "percent": 100}),
+        encoding="utf-8",
+    )
+    git_cache = workspace / ".git" / "_decup_cache" / "keep.bin"
+    _write_file(git_cache, 1024)
+
+    dry = clean.clean_workspace(workspace=workspace, pool_root=tmp_path / "pool")
+    assert dry["dry_run"] is True
+    assert cache_dir.is_dir()
+    assert other_cache.is_dir()
+    assert str(cache_root) in dry["areas"]["decup_cache"]["eligible"]
+    assert str(other_cache_root) in dry["areas"]["decup_cache"]["eligible"]
+    assert str(progress_done) in dry["areas"]["progress_json"]["eligible"]
+    assert str(progress_error) not in dry["areas"]["progress_json"]["eligible"]
+    assert final_kdenlive.is_file()
+    assert final_ass.is_file()
+    assert legado_cache.is_file()
+    assert legado_progress.is_file()
+    assert git_cache.is_file()
+
+    applied = clean.clean_workspace(
+        workspace=workspace,
+        pool_root=tmp_path / "pool",
+        apply=True,
+    )
+    assert not cache_dir.exists()
+    assert not other_cache.exists()
+    assert not progress_done.exists()
+    assert progress_error.is_file()
+    assert progress_running.is_file()
+    assert final_kdenlive.is_file()
+    assert final_ass.is_file()
+    assert extra_file.is_file()
+    assert legado_cache.is_file()
+    assert legado_progress.is_file()
+    assert git_cache.is_file()
+    assert applied["areas"]["decup_cache"]["removed_count"] >= 2
+    assert applied["areas"]["decup_cache"]["freed_bytes"] > 0
+    assert applied["areas"]["progress_json"]["removed_count"] == 1
+    assert applied["areas"]["progress_json"]["freed_bytes"] > 0
+
+    included = clean.clean_workspace(
+        workspace=workspace,
+        pool_root=tmp_path / "pool",
+        apply=True,
+        include_showcase=True,
+    )
+    assert included["areas"]["showcase_out"]["eligible"] is True
+    assert not extra_file.exists()
+    assert final_kdenlive.is_file()
+    assert final_ass.is_file()
+    assert legado_cache.is_file()
+    assert legado_progress.is_file()

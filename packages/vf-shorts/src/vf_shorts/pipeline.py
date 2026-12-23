@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import statistics
 import time
 from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from math import ceil, gcd
 from pathlib import Path
@@ -35,6 +37,7 @@ from vf_core.envelope import (
 )
 from vf_core.ffmpeg import (
     CoreMediaError,
+    atomic_replace_with_lock_fallback,
     find_ffmpeg,
     probe_media,
     run_ffmpeg_safe,
@@ -49,6 +52,7 @@ from vf_core.kdenlive import (
 )
 from vf_core.mcp_common import resolve_job_profile
 from vf_core.melt import MeltRenderResult, render_kdenlive_mp4
+from vf_core.nvenc import nvenc_args, probe_nvenc
 from vf_core.qa_sheet import generate_qa_contact_sheet
 from vf_core.scene_map import SceneMap, load_scene_map
 from vf_core.transcript import resolve_transcript
@@ -154,6 +158,10 @@ def _track_segments_cached(
             cached_method,
             [dict(entry) for entry in cached_tracking],
         )
+    try:
+        source_probe = probe_media(video_path)
+    except (CoreMediaError, OSError, ValueError):
+        source_probe = None
     points, method, segment_tracking = (
         track_speaker_from_segments_detailed(
             video_path,
@@ -161,6 +169,7 @@ def _track_segments_cached(
             speaker_x_hint=speaker_x_hint,
             scene_map_speaker_x=scene_map_speaker_x,
             progress_dir=progress_dir,
+            probe=source_probe,
         )
     )
     if key is not None:
@@ -825,6 +834,25 @@ def _compute_screen_only_crop(
     return crop_w, crop_h, crop_x, crop_y
 
 
+def _preview_video_encoder_args() -> list[str]:
+    try:
+        nvenc_probe = probe_nvenc()
+    except Exception:  # noqa: BLE001 - fallback to CPU encoder
+        nvenc_probe = None
+    if nvenc_probe is not None and nvenc_probe.available:
+        return nvenc_args(nvenc_probe, quality="preview")
+    return [
+        "-c:v",
+        "libx264",
+        "-preset",
+        "veryfast",
+        "-crf",
+        "20",
+        "-pix_fmt",
+        "yuv420p",
+    ]
+
+
 def _prepare_screen_split_clip(
     source_video: Path,
     dest_mkv: Path,
@@ -858,30 +886,27 @@ def _prepare_screen_split_clip(
         "-an",
         "-t",
         f"{prepare_sec:.6f}",
-        "-c:v",
-        "libx264",
-        "-preset",
-        "ultrafast",
-        "-crf",
-        "18",
-        "-pix_fmt",
-        "yuv420p",
+        *_preview_video_encoder_args(),
         "-metadata:s:v:0",
         "rotate=0",
         str(temporary),
     ]
+    final_path = dest_mkv
     try:
         run_ffmpeg_safe(
             args,
             timeout=360.0,
             stage="short_screen_split_clip",
         )
-        temporary.replace(dest_mkv)
+        final_path, _warning = atomic_replace_with_lock_fallback(
+            temporary,
+            dest_mkv,
+        )
     except CoreMediaError as exc:
         raise ValueError("invalid_screen_split_clip") from exc
     finally:
         temporary.unlink(missing_ok=True)
-    return dest_mkv.resolve()
+    return final_path.resolve()
 
 
 def _even_ceil(value: float) -> int:
@@ -1706,6 +1731,131 @@ def _write_shorts_upload_md(
     return target
 
 
+def _normalize_bottom_clip_durations(
+    clips: list[KdenliveClipItem],
+    assets: list[Any],
+    *,
+    short_frames: int,
+    min_frames: int,
+) -> list[KdenliveClipItem]:
+    """Eliminate sub-second bottom clips by absorbing/redistributing tails."""
+    if not clips:
+        return []
+    capacity = {
+        str(asset.asset_id): int(getattr(asset, "duration_frames", 0) or 0)
+        for asset in assets
+    }
+    result = [clip.model_copy() for clip in clips]
+    changed = True
+    guard = 0
+    max_guard = max(4, len(result) * 4)
+    while changed and guard < max_guard:
+        changed = False
+        guard += 1
+        for index, clip in enumerate(result):
+            if clip.duration_frames >= min_frames:
+                continue
+            if len(result) == 1:
+                continue
+            if index > 0:
+                previous = result[index - 1]
+                total = previous.duration_frames + clip.duration_frames
+                if capacity.get(previous.asset_id, 0) >= total:
+                    result[index - 1] = previous.model_copy(
+                        update={"duration_frames": total}
+                    )
+                    del result[index]
+                    changed = True
+                    break
+                if (
+                    total >= 2 * min_frames
+                    and capacity.get(previous.asset_id, 0) >= total - min_frames
+                    and capacity.get(clip.asset_id, 0) >= min_frames
+                ):
+                    previous_duration = total - min_frames
+                    result[index - 1] = previous.model_copy(
+                        update={"duration_frames": previous_duration}
+                    )
+                    result[index] = clip.model_copy(
+                        update={
+                            "timeline_in_frame": (
+                                previous.timeline_in_frame + previous_duration
+                            ),
+                            "duration_frames": min_frames,
+                        }
+                    )
+                    changed = True
+                    break
+            if index + 1 < len(result):
+                following = result[index + 1]
+                total = clip.duration_frames + following.duration_frames
+                if capacity.get(following.asset_id, 0) >= total:
+                    result[index + 1] = following.model_copy(
+                        update={
+                            "timeline_in_frame": clip.timeline_in_frame,
+                            "duration_frames": total,
+                        }
+                    )
+                    del result[index]
+                    changed = True
+                    break
+                if (
+                    total >= 2 * min_frames
+                    and capacity.get(clip.asset_id, 0) >= min_frames
+                    and capacity.get(following.asset_id, 0) >= total - min_frames
+                ):
+                    following_duration = total - min_frames
+                    result[index] = clip.model_copy(
+                        update={"duration_frames": min_frames}
+                    )
+                    result[index + 1] = following.model_copy(
+                        update={
+                            "timeline_in_frame": (
+                                clip.timeline_in_frame + min_frames
+                            ),
+                            "duration_frames": following_duration,
+                        }
+                    )
+                    changed = True
+                    break
+            if index > 0:
+                previous = result[index - 1]
+                total = previous.duration_frames + clip.duration_frames
+                result[index - 1] = previous.model_copy(
+                    update={"duration_frames": total}
+                )
+                del result[index]
+                changed = True
+                break
+            if index + 1 < len(result):
+                following = result[index + 1]
+                total = clip.duration_frames + following.duration_frames
+                result[index + 1] = following.model_copy(
+                    update={
+                        "timeline_in_frame": clip.timeline_in_frame,
+                        "duration_frames": total,
+                    }
+                )
+                del result[index]
+                changed = True
+                break
+    cursor = 0
+    normalized: list[KdenliveClipItem] = []
+    for clip in result:
+        normalized.append(
+            clip.model_copy(update={"timeline_in_frame": cursor})
+        )
+        cursor += clip.duration_frames
+    if normalized and cursor != int(short_frames):
+        last = normalized[-1]
+        delta = int(short_frames) - cursor
+        if last.duration_frames + delta > 0:
+            normalized[-1] = last.model_copy(
+                update={"duration_frames": last.duration_frames + delta}
+            )
+    return normalized
+
+
 def _rotating_bottom_clips(
     paths: list[Path],
     *,
@@ -1747,6 +1897,7 @@ def _rotating_bottom_clips(
     cursor = 0
     next_index = 0
     max_occurrences = 3
+    min_clip_frames = max(1, int(round(1.0 * fps)))
 
     def _append_clip(entry: dict[str, Any], take: int) -> None:
         clips.append(
@@ -1798,7 +1949,8 @@ def _rotating_bottom_clips(
                 bottom_h=int(bottom_h),
                 fit_mode=fit_mode,
                 short_frames=short_frames,
-                duration_sec=remaining / max(1e-6, fps),
+                duration_sec=max(remaining, min_clip_frames)
+                / max(1e-6, fps),
                 warnings_out=warnings_out,
                 max_loops=3,
             )
@@ -1841,6 +1993,12 @@ def _rotating_bottom_clips(
     final_assets = [
         item["asset"] for item in prepared.values()
     ] + extension_assets
+    clips = _normalize_bottom_clip_durations(
+        clips,
+        final_assets,
+        short_frames=int(short_frames),
+        min_frames=min_clip_frames,
+    )
     unused_paths = [path for path in paths if path not in prepared]
     return final_assets, clips, unused_paths
 
@@ -2792,17 +2950,10 @@ def create_short_project(
             2,
             int(round(pip_w * int(target_height) / max(1, int(target_width)))),
         )
-        if pip_corner == "top_left":
-            pip_x, pip_y = safe_pip.left_px, safe_pip.top_px
-        elif pip_corner == "top_right":
-            pip_x = int(target_width) - safe_pip.right_px - pip_w
-            pip_y = safe_pip.top_px
-        elif pip_corner == "bottom_left":
-            pip_x = safe_pip.left_px
-            pip_y = int(target_height) - safe_pip.bottom_px - pip_h
-        else:
-            pip_x = int(target_width) - safe_pip.right_px - pip_w
-            pip_y = int(target_height) - safe_pip.bottom_px - pip_h
+        # broll_with_face_pip keeps the facecam in the upper-right safe
+        # area (y=200..776 on 1080x1920), fully above lower_third captions.
+        pip_x = int(target_width) - safe_pip.right_px - pip_w
+        pip_y = safe_pip.top_px + 20
         pip_rect = _static_rect(
             max(0, min(int(target_width) - pip_w, pip_x)),
             max(0, min(int(target_height) - pip_h, pip_y)),
@@ -2814,12 +2965,28 @@ def create_short_project(
         pip_assets: list[KdenliveAsset] = []
         pip_clips: list[KdenliveClipItem] = []
         source_clips = list(source_video_track.clips) if source_video_track is not None else []
-        for pip_index, source_clip in enumerate(source_clips, start=1):
+        try:
+            facepip_source_probe = probe_media(source_video)
+        except (CoreMediaError, OSError, ValueError):
+            facepip_source_probe = None
+        source_is_decodable_video = bool(
+            facepip_source_probe is not None
+            and facepip_source_probe.has_video
+            and float(facepip_source_probe.duration_sec) > 0.0
+        )
+
+        def _prepare_facepip_task(
+            item: tuple[int, KdenliveClipItem],
+        ) -> dict[str, Any]:
+            pip_index, source_clip = item
             if points and tracking_mode != TRACKING_MODE_CENTER:
                 _seg_cx, _seg_cy, _seg_bw, _seg_bh = _segment_face_box(
                     points,
                     clip_start=source_clip.timeline_in_frame / _fps_pip,
-                    clip_end=(source_clip.timeline_in_frame + source_clip.duration_frames)
+                    clip_end=(
+                        source_clip.timeline_in_frame
+                        + source_clip.duration_frames
+                    )
                     / _fps_pip,
                 )
             else:
@@ -2855,7 +3022,49 @@ def create_short_project(
                     fps=_fps_pip,
                 )
                 pip_probe = probe_media(prepared_pip)
+                return {
+                    "index": pip_index,
+                    "source_clip": source_clip,
+                    "asset_id": asset_id,
+                    "ok": True,
+                    "prepared_pip": prepared_pip,
+                    "probe": pip_probe,
+                    "crop": pip_crop,
+                }
             except (CoreMediaError, ValueError):
+                if source_is_decodable_video:
+                    raise
+                return {
+                    "index": pip_index,
+                    "source_clip": source_clip,
+                    "asset_id": asset_id,
+                    "ok": False,
+                    "crop": pip_crop,
+                }
+
+        pip_tasks = list(enumerate(source_clips, start=1))
+        if len(pip_tasks) <= 1:
+            pip_results = [
+                _prepare_facepip_task(item) for item in pip_tasks
+            ]
+        else:
+            workers = min(
+                4,
+                os.cpu_count() or 2,
+                len(pip_tasks),
+            )
+            with ThreadPoolExecutor(max_workers=workers) as executor:
+                futures = [
+                    executor.submit(_prepare_facepip_task, item)
+                    for item in pip_tasks
+                ]
+                pip_results = [future.result() for future in futures]
+        pip_results.sort(key=lambda item: int(item["index"]))
+        for result in pip_results:
+            source_clip = result["source_clip"]
+            asset_id = str(result["asset_id"])
+            pip_crop = result["crop"]
+            if not result["ok"]:
                 # Dummy/fixture sources without decodable video still
                 # produce a valid project: reference the base asset with
                 # an explicit crop + qtblend PiP rect.
@@ -2881,11 +3090,15 @@ def create_short_project(
                         av_group_key=f"{clean_name_early}_facepip",
                         crop=fallback_crop,
                         transform_keyframes=[
-                            KdenliveTransformKeyframe.model_validate(dict(pip_rect))
+                            KdenliveTransformKeyframe.model_validate(
+                                dict(pip_rect)
+                            )
                         ],
                     )
                 )
                 continue
+            prepared_pip = result["prepared_pip"]
+            pip_probe = result["probe"]
             pip_frames = int(
                 pip_probe.total_frames
                 or max(
@@ -2901,8 +3114,12 @@ def create_short_project(
                     duration_frames=max(1, pip_frames),
                     width=pip_w,
                     height=pip_h,
-                    fps_num=int(pip_probe.fps_num or sliced_base.profile.fps_num),
-                    fps_den=int(pip_probe.fps_den or sliced_base.profile.fps_den),
+                    fps_num=int(
+                        pip_probe.fps_num or sliced_base.profile.fps_num
+                    ),
+                    fps_den=int(
+                        pip_probe.fps_den or sliced_base.profile.fps_den
+                    ),
                     sample_rate=48000,
                     channels=0,
                     video_index=max(0, int(pip_probe.video_stream_index)),
@@ -2933,7 +3150,9 @@ def create_short_project(
                     duration_frames=source_clip.duration_frames,
                     av_group_key=f"{clean_name_early}_facepip",
                     crop=None,
-                    transform_keyframes=[KdenliveTransformKeyframe.model_validate(dict(pip_rect))],
+                    transform_keyframes=[
+                        KdenliveTransformKeyframe.model_validate(dict(pip_rect))
+                    ],
                 )
             )
         pip_segments_count = len(pip_clips)

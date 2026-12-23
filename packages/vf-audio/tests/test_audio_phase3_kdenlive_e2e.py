@@ -1893,3 +1893,288 @@ def test_apply_audio_reuses_dialogue_cache_across_output_dirs(
     )
     assert Path(third.dialogue_wav_path).is_file()
     assert third.measured_lufs == first.measured_lufs
+
+
+def test_apply_audio_parallel_music_and_sfx_deterministic(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+    import time
+
+    import vf_audio.pipeline as audio_pipeline
+
+    video = _make_video(tmp_path / "parallel_audio_base.mp4", speech=True)
+    job_path, _ass = _job(tmp_path, video, with_layers=False)
+    music_a = _make_tone_wav(tmp_path / "bed_a.wav", seconds=2.0, freq=220)
+    music_b = _make_tone_wav(tmp_path / "bed_b.wav", seconds=2.0, freq=330)
+    sfx_a = _make_tone_wav(tmp_path / "sfx_a.wav", seconds=1.0, freq=880)
+    sfx_b = _make_tone_wav(tmp_path / "sfx_b.wav", seconds=1.0, freq=1100)
+    original_prepare = audio_pipeline.prepare_audio_wav
+    lock = threading.Lock()
+    state = {"active": 0, "peak": 0}
+
+    def tracked_prepare(*args, **kwargs):
+        with lock:
+            state["active"] += 1
+            state["peak"] = max(state["peak"], state["active"])
+        try:
+            time.sleep(0.05)
+            return original_prepare(*args, **kwargs)
+        finally:
+            with lock:
+                state["active"] -= 1
+
+    monkeypatch.setattr(audio_pipeline, "prepare_audio_wav", tracked_prepare)
+
+    def run_audio(name: str):
+        output = tmp_path / name
+        result = apply_audio_project(
+            output_dir=output,
+            job_state_path=job_path,
+            music=[
+                {
+                    "asset_id": "bed_a",
+                    "local_path": str(music_a),
+                    "start_sec": 0.0,
+                    "end_sec": 2.0,
+                    "loop": True,
+                    "fade_in_sec": 0.1,
+                    "fade_out_sec": 0.1,
+                },
+                {
+                    "asset_id": "bed_b",
+                    "local_path": str(music_b),
+                    "start_sec": 3.0,
+                    "end_sec": 5.5,
+                    "loop": True,
+                    "fade_in_sec": 0.1,
+                    "fade_out_sec": 0.1,
+                },
+            ],
+            sfx=[
+                {
+                    "asset_id": "sfx_a",
+                    "local_path": str(sfx_a),
+                    "at_sec": 0.5,
+                },
+                {
+                    "asset_id": "sfx_b",
+                    "local_path": str(sfx_b),
+                    "at_sec": 2.4,
+                },
+            ],
+            normalize_dialogue=False,
+            generate_review_html=False,
+        )
+        manifest = read_json_model(Path(result.manifest_path), StageManifest)
+        ids = [
+            asset.asset_id
+            for asset in manifest.assets
+            if asset.kind in {"music", "sfx"}
+        ]
+        import re as _re
+
+        normalized_xml = _re.sub(
+            r"\{[0-9a-fA-F-]{36}\}",
+            "{UUID}",
+            _re.sub(
+                r'(<property name="[^"]*(?:uuid|file_hash)[^"]*">)[^<]*(</property>)',
+                r"\1HASH_OR_UUID\2",
+                Path(result.kdenlive_path)
+                .read_text(encoding="utf-8")
+                .replace(str(output), "<OUT>"),
+            ),
+        )
+        return result, ids, normalized_xml
+
+    first_result, first_ids, first_xml = run_audio("audio_parallel_out_1")
+    second_result, second_ids, second_xml = run_audio("audio_parallel_out_2")
+
+    assert state["peak"] >= 2
+    assert first_result.kdenlive_path
+    assert second_result.kdenlive_path
+    assert validate_kdenlive_file(Path(first_result.kdenlive_path))["ok"] is True
+    assert first_ids == second_ids
+    assert len([item for item in first_ids if item.startswith("bed_")]) >= 2
+    assert len([item for item in first_ids if item.startswith("sfx_")]) >= 2
+    assert first_xml == second_xml
+
+
+def _level_span_seconds(level: str) -> float:
+    stamps: list[float] = []
+    for part in str(level or "").split(";"):
+        if "=" not in part:
+            continue
+        stamp = part.split("=", 1)[0].strip()
+        fields = stamp.split(":")
+        if len(fields) != 3:
+            continue
+        try:
+            stamps.append(
+                int(fields[0]) * 3600.0
+                + int(fields[1]) * 60.0
+                + float(fields[2])
+            )
+        except ValueError:
+            continue
+    if len(stamps) < 2:
+        return 0.0
+    return max(stamps) - min(stamps)
+
+
+def test_apply_music_tracks_seam_fades_and_short_sfx_gain_xml(
+    tmp_path: Path,
+) -> None:
+    video = _make_video(tmp_path / "base.mp4", speech=True)
+    tone_a = _make_tone_wav(tmp_path / "bed_a.wav", seconds=8.0, freq=220)
+    tone_b = _make_tone_wav(tmp_path / "bed_b.wav", seconds=8.0, freq=330)
+    job_path, _ass = _job(tmp_path, video, with_layers=False)
+    result = apply_audio_project(
+        output_dir=tmp_path / "music seam out",
+        job_state_path=job_path,
+        music_tracks=[
+            {
+                "asset_id": "music_01",
+                "local_path": str(tone_a),
+                "start_sec": 0.0,
+                "end_sec": 3.0,
+                "loop": True,
+                "base_gain_db": -18.0,
+                "duck_gain_db": -28.0,
+                "fade_in_sec": 1.0,
+                "fade_out_sec": 1.5,
+            },
+            {
+                "asset_id": "music_02",
+                "local_path": str(tone_b),
+                "start_sec": 3.0,
+                "end_sec": 6.0,
+                "loop": True,
+                "base_gain_db": -18.0,
+                "duck_gain_db": -28.0,
+                "fade_in_sec": 1.0,
+                "fade_out_sec": 1.5,
+            },
+        ],
+        normalize_dialogue=False,
+        generate_review_html=False,
+    )
+    manifest = read_json_model(Path(result.manifest_path), StageManifest)
+    music_assets = [asset for asset in manifest.assets if asset.kind == "music"]
+    track0 = sorted(
+        (
+            asset
+            for asset in music_assets
+            if asset.asset_id.startswith("music_01")
+        ),
+        key=lambda asset: float(asset.start_sec),
+    )
+    track1 = sorted(
+        (
+            asset
+            for asset in music_assets
+            if asset.asset_id.startswith("music_02")
+        ),
+        key=lambda asset: float(asset.start_sec),
+    )
+    assert track0 and track1
+    assert int(track0[0].meta["fade_in_frames"]) / FPS == pytest.approx(
+        1.0,
+        abs=0.04,
+    )
+    assert int(track1[-1].meta["fade_out_frames"]) / FPS == pytest.approx(
+        1.5,
+        abs=0.04,
+    )
+    assert int(track0[-1].meta["fade_out_frames"]) / FPS <= 0.35 + 1e-6
+    assert int(track1[0].meta["fade_in_frames"]) / FPS <= 0.35 + 1e-6
+    root = ET.parse(result.kdenlive_path).getroot()
+    wav_chains = {
+        str(element.get("id") or "")
+        for element in root
+        if element.tag in {"chain", "producer"}
+        and _xml_property(element, "resource").endswith(".wav")
+    }
+    fade_in_spans: list[float] = []
+    fade_out_spans: list[float] = []
+    for playlist in root.findall("playlist"):
+        if playlist.get("id") == "main_bin":
+            continue
+        for entry in playlist.findall("entry"):
+            if str(entry.get("producer") or "") not in wav_chains:
+                continue
+            for filter_element in entry.findall("filter"):
+                if _xml_property(filter_element, "mlt_service") != "volume":
+                    continue
+                filter_id = _xml_property(filter_element, "kdenlive_id")
+                span = _level_span_seconds(
+                    _xml_property(filter_element, "level")
+                )
+                if filter_id == "fadein":
+                    fade_in_spans.append(span)
+                elif filter_id == "fadeout":
+                    fade_out_spans.append(span)
+    assert fade_in_spans
+    assert fade_out_spans
+    assert any(span <= 0.35 + 1e-6 for span in fade_in_spans)
+    assert any(span <= 0.35 + 1e-6 for span in fade_out_spans)
+    assert max(fade_in_spans) >= 0.90
+    assert max(fade_out_spans) >= 1.35
+
+    short_job = read_json_model(job_path, JobState).model_copy(
+        update={"aspect_preset": "portrait_9_16"}
+    )
+    short_job_path = job_path.with_name("short_audio_job_state.json")
+    write_json_atomic(short_job_path, short_job)
+    sfx_items = [
+        {
+            "asset_id": f"short_{category}",
+            "local_path": str(tone_a),
+            "at_sec": 0.2 + index * 1.8,
+            "max_duration_sec": 0.4,
+            "category": category,
+            "gain_db": -18.0,
+            "title": category,
+            "align_peak": False,
+        }
+        for index, category in enumerate(("whoosh", "click", "pop", "hit"))
+    ]
+    short_result = apply_audio_project(
+        output_dir=tmp_path / "short sfx gain out",
+        job_state_path=short_job_path,
+        sfx=sfx_items,
+        normalize_dialogue=False,
+        generate_review_html=False,
+    )
+    short_manifest = read_json_model(
+        Path(short_result.manifest_path),
+        StageManifest,
+    )
+    sfx_assets = [
+        asset for asset in short_manifest.assets if asset.kind == "sfx"
+    ]
+    assert len(sfx_assets) == 4
+    gains = [float(asset.meta["gain_db"]) for asset in sfx_assets]
+    assert all(-21.0 - 1e-6 <= gain <= -14.0 + 1e-6 for gain in gains)
+    assert len({round(gain, 2) for gain in gains}) >= 3
+    assert max(gains) - min(gains) >= 1.0
+    short_root = ET.parse(short_result.kdenlive_path).getroot()
+    xml_gains: list[float] = []
+    for playlist in short_root.findall("playlist"):
+        if playlist.get("id") == "main_bin":
+            continue
+        for entry in playlist.findall("entry"):
+            for filter_element in entry.findall("filter"):
+                if _xml_property(filter_element, "kdenlive_id") != "volume":
+                    continue
+                level = _xml_property(filter_element, "level").strip()
+                if not level or "=" in level:
+                    continue
+                try:
+                    xml_gains.append(float(level))
+                except ValueError:
+                    continue
+    assert xml_gains
+    assert all(-21.0 - 1e-6 <= gain <= -14.0 + 1e-6 for gain in xml_gains)
+    assert len({round(gain, 2) for gain in xml_gains}) >= 3

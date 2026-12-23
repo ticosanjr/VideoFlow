@@ -22,7 +22,22 @@ _MB = 1024 * 1024
 _DEFAULT_MAX_AGE_DAYS = 30.0
 _DEFAULT_MAX_GB = 10.0
 _PROTECTED_DATA_DIRS = frozenset({"media", "sfx", "music", "images"})
-_PROTECTED_TOP_DIRS = frozenset({"legado", "packages"})
+_PROTECTED_TOP_DIRS = frozenset({"legado", "packages", ".git"})
+_SCAN_PRUNED_DIR_NAMES = frozenset(
+    {
+        ".git",
+        ".venv",
+        "__pycache__",
+        ".pytest_cache",
+        ".ruff_cache",
+        ".mypy_cache",
+        "legado",
+        "packages",
+        "releases",
+        "_vf_cache",
+        "node_modules",
+    }
+)
 
 
 def workspace_root() -> Path:
@@ -99,6 +114,8 @@ def is_protected_path(path: Path, workspace: Path) -> bool:
         parts = [part.casefold() for part in relative.parts]
         if parts[0] in _PROTECTED_TOP_DIRS:
             return True
+        if ".git" in parts:
+            return True
         if parts[0] == "data":
             if len(parts) >= 2 and parts[1] in _PROTECTED_DATA_DIRS:
                 return True
@@ -125,6 +142,129 @@ def _tree_contains_protected(root: Path, workspace: Path) -> bool:
         if entry.is_symlink() or is_protected_path(entry, workspace):
             return True
     return False
+
+
+def _path_within(path: Path, root: Path) -> bool:
+    try:
+        path.resolve(strict=False).relative_to(root.resolve(strict=False))
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def _contains_final_kdenlive(root: Path) -> bool:
+    if not root.is_dir() or root.is_symlink():
+        return False
+    try:
+        entries = list(root.rglob("*"))
+    except OSError:
+        return False
+    for entry in entries:
+        if entry.is_symlink():
+            continue
+        if entry.name.casefold().endswith(".kdenlive"):
+            return True
+    return False
+
+
+def _is_completed_progress_file(path: Path) -> bool:
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, UnicodeError, json.JSONDecodeError, ValueError):
+        return False
+    if not isinstance(payload, dict):
+        return False
+    status = str(payload.get("status") or "").strip().casefold()
+    if status in {"done", "ok", "completed"}:
+        return True
+    percent = payload.get("percent")
+    if isinstance(percent, bool) or not isinstance(percent, (int, float)):
+        return False
+    return float(percent) >= 100.0
+
+
+def _collect_decup_and_progress_targets(
+    base: Path,
+) -> tuple[list[Path], list[Path]]:
+    decup_targets: list[Path] = []
+    progress_targets: list[Path] = []
+    for dirpath, dirnames, filenames in os.walk(base, followlinks=False):
+        current = Path(dirpath)
+        if current != base and (
+            current.is_symlink() or is_protected_path(current, base)
+        ):
+            dirnames[:] = []
+            continue
+        kept_dirs: list[str] = []
+        for name in sorted(dirnames):
+            child = current / name
+            folded = name.casefold()
+            if child.is_symlink() or is_protected_path(child, base):
+                continue
+            if folded in _SCAN_PRUNED_DIR_NAMES:
+                continue
+            if folded == "_decup_cache":
+                if (
+                    not _tree_contains_protected(child, base)
+                    and not _contains_final_kdenlive(child)
+                ):
+                    decup_targets.append(child)
+                continue
+            kept_dirs.append(name)
+        dirnames[:] = kept_dirs
+        for name in sorted(filenames):
+            folded = name.casefold()
+            if not (folded.startswith("progress") and folded.endswith(".json")):
+                continue
+            path = current / name
+            if path.is_symlink() or is_protected_path(path, base):
+                continue
+            if _is_completed_progress_file(path):
+                progress_targets.append(path)
+    return decup_targets, progress_targets
+
+
+def _collect_showcase_removable_targets(
+    showcase: Path,
+    workspace: Path,
+) -> list[Path]:
+    targets: list[Path] = []
+    if not showcase.is_dir() or showcase.is_symlink():
+        return targets
+    for dirpath, _dirnames, filenames in os.walk(
+        showcase,
+        followlinks=False,
+    ):
+        parent = Path(dirpath)
+        for name in sorted(filenames):
+            path = parent / name
+            if path.is_symlink() or is_protected_path(path, workspace):
+                continue
+            lowered = name.casefold()
+            if lowered.endswith(".kdenlive") or lowered.endswith(
+                ".kdenlive.ass"
+            ):
+                continue
+            targets.append(path)
+    return targets
+
+
+def _prune_empty_dirs(root: Path) -> None:
+    if not root.is_dir() or root.is_symlink():
+        return
+    for dirpath, _dirnames, _filenames in os.walk(
+        root,
+        topdown=False,
+        followlinks=False,
+    ):
+        current = Path(dirpath)
+        if current.is_symlink():
+            continue
+        try:
+            if not any(current.iterdir()):
+                current.rmdir()
+        except OSError:
+            continue
 
 
 def _collect_data_tmp_targets(
@@ -187,11 +327,45 @@ def clean_workspace(
     data_tmp = base / "data" / "tmp"
     showcase = base / "TesteRapido" / "showcase_out"
 
+    showcase_eligible = bool(
+        include_showcase
+        and showcase.exists()
+        and not showcase.is_symlink()
+        and not _tree_contains_protected(showcase, base)
+    )
+    showcase_targets = (
+        _collect_showcase_removable_targets(showcase, base)
+        if showcase_eligible
+        else []
+    )
+    decup_targets, progress_targets = _collect_decup_and_progress_targets(base)
+    if showcase_eligible:
+        decup_targets = [
+            path
+            for path in decup_targets
+            if not _path_within(path, showcase)
+        ]
+        progress_targets = [
+            path
+            for path in progress_targets
+            if not _path_within(path, showcase)
+        ]
+
+    def _file_size(path: Path) -> int:
+        try:
+            return int(path.stat().st_size)
+        except OSError:
+            return 0
+
     usage_bytes = {
         "vf_cache": _dir_size_bytes(vf_cache),
         "media_pool": _dir_size_bytes(pool),
         "data_tmp": _dir_size_bytes(data_tmp),
         "showcase_out": _dir_size_bytes(showcase),
+        "decup_cache": sum(
+            _dir_size_bytes(path) for path in decup_targets
+        ),
+        "progress_json": sum(_file_size(path) for path in progress_targets),
     }
 
     prune_dry_run = not bool(apply)
@@ -213,12 +387,19 @@ def clean_workspace(
         base,
         max_age_days=float(max_age_days),
     )
+    if decup_targets:
+        tmp_targets = [
+            path
+            for path in tmp_targets
+            if not any(_path_within(path, root) for root in decup_targets)
+        ]
+    tmp_targets_set = set(tmp_targets)
+    progress_targets = [
+        path for path in progress_targets if path not in tmp_targets_set
+    ]
     tmp_planned_bytes = 0
     for path in tmp_targets:
-        try:
-            tmp_planned_bytes += int(path.stat().st_size)
-        except OSError:
-            continue
+        tmp_planned_bytes += _file_size(path)
     tmp_removed_count = 0
     tmp_freed_bytes = 0
     if apply:
@@ -233,37 +414,81 @@ def clean_workspace(
             tmp_removed_count += 1
             tmp_freed_bytes += size
 
-    showcase_eligible = bool(
-        include_showcase
-        and showcase.exists()
-        and not showcase.is_symlink()
-        and not _tree_contains_protected(showcase, base)
+    decup_planned_files = sum(
+        _count_files(path) for path in decup_targets
     )
-    showcase_planned_bytes = usage_bytes["showcase_out"] if showcase_eligible else 0
-    showcase_planned_files = (
-        _count_files(showcase) if showcase_eligible else 0
+    decup_planned_bytes = sum(
+        _dir_size_bytes(path) for path in decup_targets
     )
+    decup_removed_count = 0
+    decup_freed_bytes = 0
+    if apply:
+        for directory in decup_targets:
+            if is_protected_path(directory, base):
+                continue
+            if _contains_final_kdenlive(directory):
+                continue
+            size = _dir_size_bytes(directory)
+            files = _count_files(directory)
+            try:
+                shutil.rmtree(directory)
+            except OSError:
+                continue
+            decup_removed_count += files or 1
+            decup_freed_bytes += size
+
+    progress_planned_bytes = sum(
+        _file_size(path) for path in progress_targets
+    )
+    progress_removed_count = 0
+    progress_freed_bytes = 0
+    if apply:
+        for path in progress_targets:
+            if is_protected_path(path, base):
+                continue
+            try:
+                size = int(path.stat().st_size)
+                path.unlink()
+            except OSError:
+                continue
+            progress_removed_count += 1
+            progress_freed_bytes += size
+
+    showcase_planned_bytes = sum(
+        _file_size(path) for path in showcase_targets
+    )
+    showcase_planned_files = len(showcase_targets)
     showcase_removed_count = 0
     showcase_freed_bytes = 0
     if apply and showcase_eligible:
-        try:
-            shutil.rmtree(showcase)
-        except OSError:
-            pass
-        else:
-            showcase_removed_count = showcase_planned_files or 1
-            showcase_freed_bytes = showcase_planned_bytes
+        for path in showcase_targets:
+            if is_protected_path(path, base):
+                continue
+            try:
+                size = int(path.stat().st_size)
+                path.unlink()
+            except OSError:
+                continue
+            showcase_removed_count += 1
+            showcase_freed_bytes += size
+        _prune_empty_dirs(showcase)
+        if not showcase.exists() and showcase_removed_count == 0:
+            showcase_removed_count = 1
 
     planned_free_bytes = (
         int(vf_result.get("freed_bytes") or 0)
         + int(pool_result.get("freed_bytes") or 0)
         + tmp_planned_bytes
+        + decup_planned_bytes
+        + progress_planned_bytes
         + showcase_planned_bytes
     )
     planned_count = (
         len(vf_result.get("removed") or [])
         + len(pool_result.get("removed") or [])
         + len(tmp_targets)
+        + decup_planned_files
+        + len(progress_targets)
         + showcase_planned_files
     )
     if apply:
@@ -271,12 +496,16 @@ def clean_workspace(
             int(vf_result.get("freed_bytes") or 0)
             + int(pool_result.get("freed_bytes") or 0)
             + tmp_freed_bytes
+            + decup_freed_bytes
+            + progress_freed_bytes
             + showcase_freed_bytes
         )
         removed_count = (
             len(vf_result.get("removed") or [])
             + len(pool_result.get("removed") or [])
             + tmp_removed_count
+            + decup_removed_count
+            + progress_removed_count
             + showcase_removed_count
         )
     else:
@@ -306,6 +535,18 @@ def clean_workspace(
                 "would_free_bytes": int(tmp_planned_bytes),
                 "removed_count": int(tmp_removed_count),
                 "freed_bytes": int(tmp_freed_bytes),
+            },
+            "decup_cache": {
+                "eligible": [str(path) for path in decup_targets],
+                "would_free_bytes": int(decup_planned_bytes),
+                "removed_count": int(decup_removed_count),
+                "freed_bytes": int(decup_freed_bytes),
+            },
+            "progress_json": {
+                "eligible": [str(path) for path in progress_targets],
+                "would_free_bytes": int(progress_planned_bytes),
+                "removed_count": int(progress_removed_count),
+                "freed_bytes": int(progress_freed_bytes),
             },
             "showcase_out": {
                 "eligible": bool(showcase_eligible),

@@ -66,6 +66,121 @@ def _accent_token(text: str) -> str:
     return tokens[0] if tokens else ""
 
 
+def _decimal_fragment_indices(
+    heard: Sequence[Mapping[str, object]],
+) -> set[int]:
+    """Indices belonging to split numeric fragments like ``1 .1``."""
+    raw = [str(item.get("word", "")).strip() for item in heard]
+    marked: set[int] = set()
+    for index in range(len(raw) - 1):
+        left = raw[index]
+        right = raw[index + 1]
+        left_num_with_sep = bool(re.fullmatch(r"\d+[.,]", left))
+        right_num_with_sep = bool(re.fullmatch(r"[.,]\d+", right))
+        left_plain = bool(re.fullmatch(r"\d+", left))
+        right_plain = bool(re.fullmatch(r"\d+", right))
+        if (left_plain and right_num_with_sep) or (
+            left_num_with_sep and right_plain
+        ):
+            marked.add(index)
+            marked.add(index + 1)
+    return marked
+
+
+def _is_short_connective_repeat(token: str) -> bool:
+    return bool(token) and token in asr._STOPWORDS
+
+
+def _discard_range_seconds(raw: object) -> tuple[float, float] | None:
+    if hasattr(raw, "to_samples"):
+        try:
+            start, end = raw.to_samples(SAMPLE_RATE)  # type: ignore[attr-defined]
+            if end > start >= 0:
+                return start / SAMPLE_RATE, end / SAMPLE_RATE
+        except (TypeError, ValueError):
+            pass
+    if isinstance(raw, Mapping):
+        raw_start = raw.get("start_sec")
+        raw_end = raw.get("end_sec")
+        if (
+            isinstance(raw_start, (int, float))
+            and not isinstance(raw_start, bool)
+            and isinstance(raw_end, (int, float))
+            and not isinstance(raw_end, bool)
+            and float(raw_end) > float(raw_start) >= 0.0
+        ):
+            return float(raw_start), float(raw_end)
+        raw_start_sample = raw.get("start_sample")
+        raw_end_sample = raw.get("end_sample")
+        if (
+            isinstance(raw_start_sample, int)
+            and not isinstance(raw_start_sample, bool)
+            and isinstance(raw_end_sample, int)
+            and not isinstance(raw_end_sample, bool)
+            and raw_end_sample > raw_start_sample >= 0
+        ):
+            return (
+                raw_start_sample / SAMPLE_RATE,
+                raw_end_sample / SAMPLE_RATE,
+            )
+        return None
+    if isinstance(raw, (list, tuple)) and len(raw) == 2:
+        start_raw, end_raw = raw
+        if (
+            isinstance(start_raw, (int, float))
+            and not isinstance(start_raw, bool)
+            and isinstance(end_raw, (int, float))
+            and not isinstance(end_raw, bool)
+            and float(end_raw) > float(start_raw) >= 0.0
+        ):
+            return float(start_raw), float(end_raw)
+    return None
+
+
+def _repetition_source_range_seconds(
+    item: Mapping[str, object],
+) -> tuple[float, float] | None:
+    suggestion = _discard_range_seconds(
+        item.get("discard_range_suggestion")
+    )
+    if suggestion is not None:
+        return suggestion
+    raw_start = item.get("source_start_sec")
+    raw_end = item.get("source_end_sec")
+    if (
+        isinstance(raw_start, (int, float))
+        and not isinstance(raw_start, bool)
+        and isinstance(raw_end, (int, float))
+        and not isinstance(raw_end, bool)
+        and float(raw_end) > float(raw_start) >= 0.0
+    ):
+        return float(raw_start), float(raw_end)
+    return None
+
+
+def _filter_covered_repetitions(
+    repetitions: list[dict[str, object]],
+    ranges: Sequence[object],
+) -> list[dict[str, object]]:
+    range_seconds = [
+        parsed
+        for raw in ranges
+        if (parsed := _discard_range_seconds(raw)) is not None
+    ]
+    if not range_seconds:
+        return repetitions
+    filtered: list[dict[str, object]] = []
+    for item in repetitions:
+        source_range = _repetition_source_range_seconds(item)
+        if source_range is not None and any(
+            start < source_range[1] and end > source_range[0]
+            for start, end in range_seconds
+        ):
+            continue
+        filtered.append(item)
+    return filtered
+
+
 def _rms_db_10ms(audio: np.ndarray) -> np.ndarray:
     frame = 160
     if audio.size < frame:
@@ -301,16 +416,31 @@ def _dead_silences(
         if duration < DEAD_SILENCE_MIN_SEC:
             continue
         edit_sec = start * 0.01
-        dead.append(
-            {
-                "edit_sec": round(edit_sec, 3),
-                "duration_sec": round(duration, 3),
-                "nearby_clip_ids": _clip_ids_at(
-                    mapping,
-                    edit_sec + duration / 2.0,
-                ),
+        item: dict[str, object] = {
+            "edit_sec": round(edit_sec, 3),
+            "duration_sec": round(duration, 3),
+            "nearby_clip_ids": _clip_ids_at(
+                mapping,
+                edit_sec + duration / 2.0,
+            ),
+        }
+        start_located = _edit_sec_to_source(mapping, edit_sec)
+        end_located = _edit_sec_to_source(mapping, edit_sec + duration)
+        if (
+            start_located is not None
+            and end_located is not None
+            and end_located[0] > start_located[0]
+        ):
+            source_start = round(start_located[0], 3)
+            source_end = round(end_located[0], 3)
+            item["source_start_sec"] = source_start
+            item["source_end_sec"] = source_end
+            item["discard_range_suggestion"] = {
+                "start_sec": source_start,
+                "end_sec": source_end,
+                "reason": "dead_silence",
             }
-        )
+        dead.append(item)
     return dead
 
 
@@ -1230,6 +1360,8 @@ def _heard_repetitions(
     *,
     audio_16k: np.ndarray | None = None,
     noise_floor_db: float | None = None,
+    discard_ranges: Sequence[object] = (),
+    applied_discard_ranges: Sequence[object] = (),
 ) -> list[dict[str, object]]:
     repetitions: list[dict[str, object]] = []
     clips_by_id = {clip.clip_id: clip for clip in clips}
@@ -1265,15 +1397,19 @@ def _heard_repetitions(
         _accent_token(str(item.get("word", "")))
         for item in heard
     ]
+    decimal_fragments = _decimal_fragment_indices(heard)
     for index in range(1, len(heard)):
         token = tokens[index]
         if _is_isolated_terminal_echo(heard, tokens, index):
+            continue
+        if index in decimal_fragments or (index - 1) in decimal_fragments:
             continue
         if (
             token
             and token == tokens[index - 1]
             and token != "que"
             and token not in asr._EMPHATIC_ECHO_STOPLIST
+            and not _is_short_connective_repeat(token)
         ):
             if token.isdigit():
                 raw_prev = str(heard[index - 1].get("word", ""))
@@ -1368,12 +1504,22 @@ def _heard_repetitions(
     for left_index, (gram, edit_sec, phrase, index) in enumerate(
         content_positions
     ):
+        if any(
+            pos in decimal_fragments
+            for pos in range(index, index + len(gram))
+        ):
+            continue
         if _is_rhetorical_contrast(tokens, index, len(gram)):
             continue
         for right_gram, right_sec, _, right_index in content_positions[
             left_index + 1 :
         ]:
             if right_gram != gram or abs(right_sec - edit_sec) > 12.0:
+                continue
+            if any(
+                pos in decimal_fragments
+                for pos in range(right_index, right_index + len(gram))
+            ):
                 continue
             if _is_rhetorical_contrast(
                 tokens,
@@ -1516,6 +1662,15 @@ def _heard_repetitions(
                 item["autocorrection"] = True
             repetitions.append(_finalize_verify_repetition(item))
             break
+    all_applied_ranges: list[object] = [
+        *discard_ranges,
+        *applied_discard_ranges,
+    ]
+    if all_applied_ranges:
+        repetitions = _filter_covered_repetitions(
+            repetitions,
+            all_applied_ranges,
+        )
     return repetitions
 
 
@@ -2145,12 +2300,16 @@ def run_read_only_verify(
         force_verify=force_verify,
         stats_out=incremental_stats,
     )
+    applied_ranges: list[object] = list(
+        plan.applied_discard_ranges or ()
+    )
     repetitions = _heard_repetitions(
         heard,
         mapping,
         kept_clips,
         audio_16k=audio,
         noise_floor_db=source_noise_floor_db,
+        applied_discard_ranges=applied_ranges,
     )
     existing_pairs: set[tuple[int, ...]] = set()
     for item in repetitions:
@@ -2180,6 +2339,10 @@ def run_read_only_verify(
         model_size=model_size,
         asr_backend=asr_backend,
         model_factory=model_factory,
+    )
+    repetitions = _filter_covered_repetitions(
+        repetitions,
+        applied_ranges,
     )
     confirmed_ids = set(plan.confirm_verify_clip_ids)
     for item in repetitions:

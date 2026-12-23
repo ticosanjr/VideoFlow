@@ -18,6 +18,7 @@ from . import aligner
 from .acoustic import (
     clamp_stretched_word_bounds,
     compute_hf_rms_db_10ms,
+    estimate_noise_floor_db,
 )
 from .media import load_wav_16k_float32
 from .models import (
@@ -63,6 +64,17 @@ _STUB_MAX_DURATION_SEC = 0.65
 _SUSPENDED_STUB_TOKENS = frozenset(
     {"e", "ou", "mas", "que", "de", "do", "da", "o", "a", "um", "uma"}
 )
+CUT_DEAD_SILENCE_MAX_SEC = 0.58
+CUT_DEAD_SILENCE_MARGIN_DB = 4.5
+CUT_DEAD_SILENCE_EDGE_MARGIN_MS = 40
+CUT_DEAD_SILENCE_FADE_MS = 15
+_RMS_BIN_SAMPLES = SAMPLE_RATE // 100
+_LEGACY_REVIEW_NOTE_REPLACEMENTS = {
+    "não cortar automaticamente; revisar no Recut": (
+        "não cortar automaticamente; revisar no plano"
+    ),
+    "recomeço interno; revisar no Recut": "recomeço interno; revisar no plano",
+}
 
 
 @dataclass
@@ -1388,6 +1400,36 @@ def _verify_discard_range(
                 end_sec=float(raw_end),
                 reason="verify_heard_repetition",
             )
+    for start_key, end_key in (
+        ("source_start_sample", "source_end_sample"),
+        ("source_start_sec", "source_end_sec"),
+    ):
+        raw_start = item.get(start_key)
+        raw_end = item.get(end_key)
+        if (
+            isinstance(raw_start, (int, float))
+            and not isinstance(raw_start, bool)
+            and isinstance(raw_end, (int, float))
+            and not isinstance(raw_end, bool)
+            and float(raw_end) > float(raw_start) >= 0.0
+        ):
+            if start_key.endswith("_sample"):
+                return DiscardRange(
+                    start_sample=int(raw_start),
+                    end_sample=int(raw_end),
+                    reason=str(
+                        item.get("reason")
+                        or ("dead_silence" if "edit_sec" in item else "verify_heard_repetition")
+                    ),
+                )
+            return DiscardRange(
+                start_sec=float(raw_start),
+                end_sec=float(raw_end),
+                reason=str(
+                    item.get("reason")
+                    or ("dead_silence" if "edit_sec" in item else "verify_heard_repetition")
+                ),
+            )
     return None
 
 
@@ -1518,6 +1560,12 @@ def _verify_suggestions(
                     suggested_action=action,
                 )
             )
+            continue
+        discard_range = _verify_discard_range(item)
+        if discard_range is not None:
+            ranges.append(discard_range)
+    for item in summary.dead_silences:
+        if not isinstance(item, Mapping):
             continue
         discard_range = _verify_discard_range(item)
         if discard_range is not None:
@@ -1890,6 +1938,322 @@ def _verify_plan_cached(
     return build
 
 
+def _cut_segment_frame_for_sample(
+    segment: CutSegment,
+    sample: int,
+) -> int:
+    audio_span = (
+        segment.audio_source_out_sample - segment.audio_source_in_sample
+    )
+    frame_span = segment.source_out_frame - segment.source_in_frame
+    if audio_span <= 0 or frame_span <= 0:
+        return segment.source_in_frame
+    offset = int(
+        round(
+            (int(sample) - segment.audio_source_in_sample)
+            * frame_span
+            / audio_span
+        )
+    )
+    return max(
+        segment.source_in_frame,
+        min(segment.source_out_frame, segment.source_in_frame + offset),
+    )
+
+
+def _cut_internal_silent_runs(
+    segment: CutSegment,
+    silent_mask: np.ndarray,
+    *,
+    max_silence_samples: int,
+) -> list[tuple[int, int]]:
+    start = int(segment.audio_source_in_sample)
+    end = int(segment.audio_source_out_sample)
+    if end <= start or silent_mask.size == 0:
+        return []
+    start_bin = max(0, start // _RMS_BIN_SAMPLES)
+    end_bin = min(
+        int(silent_mask.size),
+        max(
+            start_bin + 1,
+            (end + _RMS_BIN_SAMPLES - 1) // _RMS_BIN_SAMPLES,
+        ),
+    )
+    if start_bin >= end_bin:
+        return []
+    runs: list[tuple[int, int]] = []
+    run_start: int | None = None
+    for bin_index in range(start_bin, end_bin):
+        if bool(silent_mask[bin_index]):
+            if run_start is None:
+                run_start = bin_index
+            continue
+        if run_start is not None:
+            runs.append((run_start, bin_index))
+            run_start = None
+    if run_start is not None:
+        runs.append((run_start, end_bin))
+    edge_margin = int(
+        round(CUT_DEAD_SILENCE_EDGE_MARGIN_MS * SAMPLE_RATE / 1000.0)
+    )
+    first_word = int(segment.first_word_start_sample)
+    last_word = int(segment.last_word_end_sample)
+    internal: list[tuple[int, int]] = []
+    for first_bin, last_bin in runs:
+        run_start = max(start, first_bin * _RMS_BIN_SAMPLES)
+        run_end = min(end, last_bin * _RMS_BIN_SAMPLES)
+        if run_end - run_start <= max_silence_samples:
+            continue
+        if run_start - start < edge_margin or end - run_end < edge_margin:
+            continue
+        if last_word > first_word:
+            if (
+                run_start <= first_word + edge_margin
+                or run_end >= last_word - edge_margin
+            ):
+                continue
+        internal.append((run_start, run_end))
+    return internal
+
+
+def _normalize_cut_segments(
+    segments: Sequence[CutSegment],
+    *,
+    fps_num: int,
+    fps_den: int,
+) -> list[CutSegment]:
+    normalized: list[CutSegment] = []
+    cursor_frame = 0
+    for segment in segments:
+        duration_frames = max(
+            1, segment.source_out_frame - segment.source_in_frame
+        )
+        timeline_in = cursor_frame
+        timeline_out = timeline_in + duration_frames
+        cursor_frame = timeline_out
+        audio_source_in = frame_to_sample(
+            segment.source_in_frame, fps_num, fps_den
+        )
+        audio_source_out = frame_to_sample(
+            segment.source_out_frame, fps_num, fps_den
+        )
+        if audio_source_out <= audio_source_in:
+            audio_source_out = audio_source_in + 1
+        audio_timeline_in = frame_to_sample(
+            timeline_in, fps_num, fps_den
+        )
+        audio_timeline_out = frame_to_sample(
+            timeline_out, fps_num, fps_den
+        )
+        if audio_timeline_out <= audio_timeline_in:
+            audio_timeline_out = audio_timeline_in + 1
+        duration_audio = audio_source_out - audio_source_in
+        first_word = max(
+            audio_source_in,
+            min(segment.first_word_start_sample, audio_source_out),
+        )
+        last_word = max(
+            first_word,
+            min(segment.last_word_end_sample, audio_source_out),
+        )
+        fade_in = min(
+            segment.fade_in_samples, max(0, duration_audio - 1)
+        )
+        fade_out = min(
+            segment.fade_out_samples, max(0, duration_audio - 1 - fade_in)
+        )
+        normalized.append(
+            segment.model_copy(
+                update={
+                    "source_in_frame": segment.source_in_frame,
+                    "source_out_frame": segment.source_out_frame,
+                    "timeline_in_frame": timeline_in,
+                    "timeline_out_frame": timeline_out,
+                    "audio_source_in_sample": audio_source_in,
+                    "audio_source_out_sample": audio_source_out,
+                    "audio_timeline_in_sample": audio_timeline_in,
+                    "audio_timeline_out_sample": audio_timeline_out,
+                    "fade_in_samples": fade_in,
+                    "fade_out_samples": fade_out,
+                    "first_word_start_sample": max(0, first_word),
+                    "last_word_end_sample": max(first_word, last_word),
+                }
+            )
+        )
+    return normalized
+
+
+def _split_internal_dead_silences_cut(
+    segments: Sequence[CutSegment],
+    rms_db_10ms: np.ndarray,
+    max_silence_sec: float = CUT_DEAD_SILENCE_MAX_SEC,
+    *,
+    media: MediaInfo | None = None,
+) -> list[CutSegment]:
+    """Split kept vf-cut segments around long internal dead silence."""
+    if not segments:
+        return []
+    if media is not None:
+        fps_num = int(media.fps_num)
+        fps_den = int(media.fps_den)
+    else:
+        fps_num, fps_den = 30, 1
+        for candidate in ((30, 1), (60, 1), (24, 1), (25, 1), (50, 1)):
+            if all(
+                segment.audio_source_in_sample
+                == frame_to_sample(segment.source_in_frame, *candidate)
+                and segment.audio_source_out_sample
+                == frame_to_sample(segment.source_out_frame, *candidate)
+                for segment in segments
+            ):
+                fps_num, fps_den = candidate
+                break
+    values = np.asarray(rms_db_10ms, dtype=np.float64).ravel()
+    if values.size == 0:
+        return list(segments)
+    noise_floor_db = estimate_noise_floor_db(values)
+    threshold = float(noise_floor_db) + CUT_DEAD_SILENCE_MARGIN_DB
+    silent_mask = np.isfinite(values) & (values <= threshold)
+    if not bool(np.any(silent_mask)):
+        return list(segments)
+    max_silence_samples = int(
+        round(max(0.0, float(max_silence_sec)) * SAMPLE_RATE)
+    )
+    edge_margin = int(
+        round(CUT_DEAD_SILENCE_EDGE_MARGIN_MS * SAMPLE_RATE / 1000.0)
+    )
+    fade_samples = int(
+        round(CUT_DEAD_SILENCE_FADE_MS * SAMPLE_RATE / 1000.0)
+    )
+    ordered = sorted(
+        segments,
+        key=lambda item: (item.timeline_in_frame, item.source_in_frame),
+    )
+    pieces: list[CutSegment] = []
+    changed = False
+    for segment in ordered:
+        hard_like = (
+            segment.audio_source_in_sample
+            == frame_to_sample(segment.source_in_frame, fps_num, fps_den)
+            and segment.audio_source_out_sample
+            == frame_to_sample(segment.source_out_frame, fps_num, fps_den)
+        )
+        if media is not None and not hard_like:
+            # Keep J/L-offset joins untouched to preserve exact lip-sync.
+            pieces.append(segment)
+            continue
+        runs = _cut_internal_silent_runs(
+            segment,
+            silent_mask,
+            max_silence_samples=max_silence_samples,
+        )
+        if not runs:
+            pieces.append(segment)
+            continue
+        ranges: list[tuple[int, int, int, int]] = [
+            (
+                segment.audio_source_in_sample,
+                segment.audio_source_out_sample,
+                segment.first_word_start_sample,
+                segment.last_word_end_sample,
+            )
+        ]
+        for run_start, run_end in runs:
+            cut_start = min(run_end, run_start + edge_margin)
+            cut_end = max(cut_start + 1, run_end - edge_margin)
+            updated: list[tuple[int, int, int, int]] = []
+            for start, end, first_word, last_word in ranges:
+                if cut_start <= start or cut_end >= end:
+                    updated.append((start, end, first_word, last_word))
+                    continue
+                left_last = max(first_word, min(last_word, cut_start))
+                right_first = max(first_word, min(last_word, cut_end))
+                if cut_start - start > 0:
+                    updated.append((start, cut_start, first_word, left_last))
+                if end - cut_end > 0:
+                    updated.append((cut_end, end, right_first, last_word))
+            ranges = updated
+        if len(ranges) <= 1:
+            pieces.append(segment)
+            continue
+        changed = True
+        for index, (start, end, first_word, last_word) in enumerate(ranges):
+            source_in = (
+                segment.source_in_frame
+                if index == 0
+                else _cut_segment_frame_for_sample(segment, start)
+            )
+            source_out = (
+                segment.source_out_frame
+                if index == len(ranges) - 1
+                else _cut_segment_frame_for_sample(segment, end)
+            )
+            source_in = max(
+                segment.source_in_frame,
+                min(source_in, segment.source_out_frame - 1),
+            )
+            source_out = min(
+                segment.source_out_frame,
+                max(source_out, source_in + 1),
+            )
+            if index != 0 and source_in <= pieces[-1].source_out_frame:
+                source_in = min(
+                    segment.source_out_frame - 1,
+                    pieces[-1].source_out_frame + 1,
+                )
+            if source_out <= source_in:
+                continue
+            audio_in = frame_to_sample(source_in, fps_num, fps_den)
+            audio_out = frame_to_sample(source_out, fps_num, fps_den)
+            duration_audio = max(1, audio_out - audio_in)
+            fade_in = (
+                segment.fade_in_samples
+                if index == 0
+                else min(
+                    max(segment.fade_in_samples, fade_samples),
+                    max(0, duration_audio - 1),
+                )
+            )
+            fade_out = (
+                segment.fade_out_samples
+                if index == len(ranges) - 1
+                else min(
+                    max(segment.fade_out_samples, fade_samples),
+                    max(0, duration_audio - 1 - fade_in),
+                )
+            )
+            pieces.append(
+                segment.model_copy(
+                    update={
+                        "source_in_frame": source_in,
+                        "source_out_frame": source_out,
+                        "timeline_in_frame": 0,
+                        "timeline_out_frame": max(1, source_out - source_in),
+                        "audio_source_in_sample": audio_in,
+                        "audio_source_out_sample": audio_out,
+                        "audio_timeline_in_sample": 0,
+                        "audio_timeline_out_sample": duration_audio,
+                        "fade_in_samples": max(0, fade_in),
+                        "fade_out_samples": max(0, fade_out),
+                        "first_word_start_sample": max(0, first_word),
+                        "last_word_end_sample": max(first_word, last_word),
+                        "applied_join_in": (
+                            segment.applied_join_in
+                            if index == 0
+                            else "hard"
+                        ),
+                    }
+                )
+            )
+    if not changed:
+        return list(ordered)
+    return _normalize_cut_segments(
+        pieces,
+        fps_num=fps_num,
+        fps_den=fps_den,
+    )
+
+
 def _build_clip_plan(
     *,
     media: MediaInfo,
@@ -2160,6 +2524,19 @@ def _build_clip_plan(
                 applied_join_in=draft.applied_join_in,
             )
         )
+    if rms_db_10ms is not None and np.asarray(rms_db_10ms).size:
+        split_segments = _split_internal_dead_silences_cut(
+            segments,
+            rms_db_10ms,
+            media=media,
+        )
+        if len(split_segments) != len(segments):
+            segments = split_segments
+            total_timeline_samples = frame_to_sample(
+                segments[-1].timeline_out_frame,
+                media.fps_num,
+                media.fps_den,
+            )
 
     hard_cuts = [
         _HardCut(clip.start_sample, clip.end_sample, "discard")
@@ -2185,7 +2562,12 @@ def _build_clip_plan(
             clip.clip_id: clip for clip in clips
         },
     )
-    review_flags = _clip_review_flags(working_clips, kept_ids)
+    review_flags = [
+        flag.model_copy(
+            update={"note": _LEGACY_REVIEW_NOTE_REPLACEMENTS.get(flag.note, flag.note)}
+        )
+        for flag in _clip_review_flags(working_clips, kept_ids)
+    ]
     review_flags.extend(warnings)
     destructive_drop_warnings = _destructive_drop_warnings(
         working_clips,

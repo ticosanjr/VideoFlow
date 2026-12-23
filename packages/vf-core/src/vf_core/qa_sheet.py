@@ -749,7 +749,7 @@ def generate_qa_contact_sheet(
                 cancel_event=cancel_event,
             )
             if max_workers is None:
-                workers = max(1, min(3, len(labelled)))
+                workers = max(1, min(4, max(1, len(labelled))))
             else:
                 workers = max(1, min(int(max_workers), len(labelled)))
             results: dict[int, tuple[int, Path, str, str, Any]] = {}
@@ -1286,11 +1286,45 @@ def extract_thumbnail_candidates(
     with tempfile.TemporaryDirectory(prefix="vf_core_thumbs_") as raw:
         raw_dir = Path(raw)
         opencv_frames = _grab_frames_via_opencv(source, stamps, raw_dir)
+        pending_indices = [
+            index
+            for index in range(len(stamps))
+            if opencv_frames is None or index not in opencv_frames
+        ]
+        extraction_results: dict[int, bool] = {
+            index: False for index in pending_indices
+        }
+        if len(pending_indices) <= 1:
+            for index in pending_indices:
+                extraction_results[index] = _grab_frame_png(
+                    source,
+                    stamps[index],
+                    raw_dir / f"cand{index:03d}.png",
+                )
+        elif pending_indices:
+            with ThreadPoolExecutor(
+                max_workers=min(4, max(1, len(pending_indices)))
+            ) as executor:
+                futures = {
+                    executor.submit(
+                        _grab_frame_png,
+                        source,
+                        stamps[index],
+                        raw_dir / f"cand{index:03d}.png",
+                    ): index
+                    for index in pending_indices
+                }
+                for future in as_completed(futures):
+                    index = futures[future]
+                    try:
+                        extraction_results[index] = bool(future.result())
+                    except Exception:  # noqa: BLE001 - best-effort extraction
+                        extraction_results[index] = False
         for index, at in enumerate(stamps):
             probe_png = raw_dir / f"cand{index:03d}.png"
             if opencv_frames is not None and index in opencv_frames:
                 probe_png = opencv_frames[index]
-            elif not _grab_frame_png(source, at, probe_png):
+            elif not extraction_results.get(index, False):
                 continue
             try:
                 with Image.open(probe_png) as image:

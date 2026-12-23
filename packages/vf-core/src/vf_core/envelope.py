@@ -1087,6 +1087,48 @@ def _heal_camera_fx_flash_gaps(
     return result
 
 
+def _is_identity_transform_keyframe(
+    keyframe: KdenliveTransformKeyframe,
+    profile: KdenliveProfile,
+) -> bool:
+    return (
+        int(keyframe.x) == 0
+        and int(keyframe.y) == 0
+        and int(keyframe.width) == int(profile.width)
+        and int(keyframe.height) == int(profile.height)
+        and abs(float(keyframe.rotation)) <= 1e-6
+        and abs(float(keyframe.opacity) - 1.0) <= 1e-6
+    )
+
+
+def _is_identity_transform_sequence(
+    keyframes: Sequence[KdenliveTransformKeyframe],
+    profile: KdenliveProfile,
+) -> bool:
+    return bool(keyframes) and all(
+        _is_identity_transform_keyframe(keyframe, profile)
+        for keyframe in keyframes
+    )
+
+
+def _strip_identity_transform_keyframes(
+    track: KdenliveTrackSpec,
+    profile: KdenliveProfile,
+) -> KdenliveTrackSpec:
+    changed = False
+    clips: list[KdenliveClipItem] = []
+    for clip in track.clips:
+        if _is_identity_transform_sequence(
+            clip.transform_keyframes,
+            profile,
+        ):
+            clips.append(clip.model_copy(update={"transform_keyframes": []}))
+            changed = True
+        else:
+            clips.append(clip)
+    return track.model_copy(update={"clips": clips}) if changed else track
+
+
 def _apply_v1_camera_fx(
     v1_track: KdenliveTrackSpec,
     fx_items: Sequence[Any],
@@ -1128,7 +1170,7 @@ def _apply_v1_camera_fx(
         effect = str(raw.get("effect") or "").strip().casefold()
         accepted.append((fx_start, fx_end, keyframes, effect))
     if not accepted:
-        return v1_track
+        return _strip_identity_transform_keyframes(v1_track, profile)
     accepted.sort(key=lambda item: item[0])
     accepted_windows: list[tuple[int, int, list[dict[str, Any]]]] = []
     for index, (fx_start, fx_end, keyframes, effect) in enumerate(accepted):
@@ -1214,14 +1256,30 @@ def _apply_v1_camera_fx(
                     and fx_keyframes[0].width == profile.width
                     and fx_keyframes[0].height == profile.height
                 )
-                if fx_keyframes and not leading_identity_sliver:
+                if (
+                    fx_keyframes
+                    and not leading_identity_sliver
+                    and not _is_identity_transform_sequence(
+                        fx_keyframes,
+                        profile,
+                    )
+                ):
                     update["transform_keyframes"] = fx_keyframes
                     fx_applied = True
             if not fx_applied and clip.transform_keyframes:
-                update["transform_keyframes"] = _remap_original_keyframes(clip, seg_start, seg_end)
+                remapped = _remap_original_keyframes(
+                    clip,
+                    seg_start,
+                    seg_end,
+                )
+                if not _is_identity_transform_sequence(remapped, profile):
+                    update["transform_keyframes"] = remapped
             new_clips.append(clip.model_copy(update=update))
     healed = _heal_camera_fx_flash_gaps(new_clips, profile)
-    return v1_track.model_copy(update={"clips": healed})
+    return _strip_identity_transform_keyframes(
+        v1_track.model_copy(update={"clips": healed}),
+        profile,
+    )
 
 
 def _video_z_band(z_hint: int) -> str:
@@ -1592,6 +1650,87 @@ def _is_pip_v3_entry(entry: AssetEntry) -> bool:
     return _is_semantic_pip_entry(entry)
 
 
+_MIN_PIP_CLIP_SEC = 0.35
+_PIP_FADE_SEC = 0.183
+
+
+def _scene_map_for_pip(job: JobState) -> Any:
+    from .scene_map import SceneMap, load_scene_map
+
+    try:
+        scene_map = load_scene_map(job)
+    except (OSError, ValueError, ValidationError):
+        scene_map = None
+    if scene_map is not None:
+        return scene_map
+    raw_project = str(job.project_dir or "").strip()
+    if not raw_project:
+        return None
+    candidate = Path(raw_project).expanduser() / "scene_map.json"
+    if not candidate.is_file():
+        return None
+    try:
+        return read_json_model(candidate, SceneMap)
+    except (OSError, ValueError, ValidationError):
+        return None
+
+
+def _pip_fade_frames(
+    profile: KdenliveProfile,
+    duration_frames: int,
+) -> int:
+    fps = profile.fps_num / max(1, profile.fps_den)
+    base = max(1, int(round(_PIP_FADE_SEC * fps)))
+    return min(base, max(1, int(duration_frames) // 2))
+
+
+def _apply_pip_scene_crop(
+    entry: AssetEntry,
+    scene_map: Any,
+    profile: KdenliveProfile,
+) -> AssetEntry:
+    meta = dict(entry.meta or {})
+    raw_crop = meta.get("crop")
+    if not isinstance(raw_crop, dict):
+        return entry
+    try:
+        left = max(0, int(raw_crop.get("left", 0) or 0))
+        right = max(0, int(raw_crop.get("right", 0) or 0))
+        top = max(0, int(raw_crop.get("top", 0) or 0))
+        bottom = max(0, int(raw_crop.get("bottom", 0) or 0))
+    except (TypeError, ValueError):
+        return entry
+    src_w = max(2, _meta_int(meta, "width", 0) or profile.width)
+    crop_w = max(2, src_w - left - right)
+    speaker_x: float | None = None
+    if scene_map is not None:
+        raw_speaker_x = getattr(scene_map, "dominant_speaker_x", None)
+        if raw_speaker_x is not None and not isinstance(
+            raw_speaker_x,
+            bool,
+        ):
+            try:
+                candidate = float(raw_speaker_x)
+            except (TypeError, ValueError):
+                candidate = math.nan
+            if math.isfinite(candidate):
+                speaker_x = candidate
+    if speaker_x is None:
+        av_x = int(round((src_w - crop_w) / 2.0))
+    else:
+        av_x = int(
+            round(speaker_x * float(src_w) - float(crop_w) / 2.0)
+        )
+        av_x = max(0, min(max(0, src_w - crop_w), av_x))
+    meta["crop"] = {
+        "left": av_x,
+        "right": max(0, src_w - crop_w - av_x),
+        "top": top,
+        "bottom": bottom,
+    }
+    return entry.model_copy(update={"meta": meta})
+
+
 def _overlaps_interval(
     start_sec: float,
     end_sec: float,
@@ -1633,6 +1772,7 @@ def _synthesize_broll_pip_entries(
 
     profile = base.profile
     base_source = Path(base.source_video).expanduser()
+    scene_map = _scene_map_for_pip(job)
     for stage, entry in list(video_entries):
         if stage != "broll" or not entry.approved:
             continue
@@ -1682,17 +1822,30 @@ def _synthesize_broll_pip_entries(
             entry_start,
             entry_end,
         )
-        corner = str(meta.get("pip_corner") or "bottom_right")
-        face_box = meta.get("pip_face_box")
+        valid_segments: list[tuple[float, float, int, int]] = []
         for segment in segments:
             seg_start = float(segment["edited_start_sec"])
             seg_end = float(segment["edited_end_sec"])
             if seg_end <= seg_start:
                 continue
+            if seg_end - seg_start < _MIN_PIP_CLIP_SEC - 1e-9:
+                continue
             source_in_frame = int(segment["source_in_frame"])
             duration_frames = int(segment["duration_frames"])
             if duration_frames <= 0:
                 continue
+            valid_segments.append(
+                (seg_start, seg_end, source_in_frame, duration_frames)
+            )
+        corner = str(meta.get("pip_corner") or "bottom_right")
+        face_box = meta.get("pip_face_box")
+        window_pips: list[AssetEntry] = []
+        for (
+            seg_start,
+            seg_end,
+            source_in_frame,
+            duration_frames,
+        ) in valid_segments:
             try:
                 pip_entry = build_narrator_pip_entry(
                     source_path=source_video,
@@ -1711,11 +1864,34 @@ def _synthesize_broll_pip_entries(
                 source_in_frame + duration_frames
             )
             pip_meta["allow_broll_overlap"] = True
-            pip_entry = pip_entry.model_copy(
-                update={"z_hint": 20, "meta": pip_meta}
+            window_pips.append(
+                pip_entry.model_copy(
+                    update={"z_hint": 20, "meta": pip_meta}
+                )
+            )
+        for index, pip_entry in enumerate(window_pips):
+            pip_meta = dict(pip_entry.meta or {})
+            duration_frames = _entry_frames(pip_entry, profile)[1]
+            if index == 0:
+                pip_meta["video_fade_in_frames"] = _pip_fade_frames(
+                    profile,
+                    duration_frames,
+                )
+            if index == len(window_pips) - 1:
+                pip_meta["video_fade_out_frames"] = _pip_fade_frames(
+                    profile,
+                    duration_frames,
+                )
+            pip_entry = pip_entry.model_copy(update={"meta": pip_meta})
+            pip_entry = _apply_pip_scene_crop(
+                pip_entry,
+                scene_map,
+                profile,
             )
             entries.append((stage, pip_entry))
-            existing_v3.append((seg_start, seg_end))
+            existing_v3.append(
+                (float(pip_entry.start_sec), float(pip_entry.end_sec))
+            )
     return entries
 
 
@@ -1955,6 +2131,31 @@ def compile_envelope_kdenlive(
     video_entries = _close_hide_v1_gaps(video_entries, hide_v1=job.hide_v1, profile=base.profile)
     video_entries = _strip_glued_v2_fades(video_entries, hide_v1=job.hide_v1)
     video_entries = _synthesize_broll_pip_entries(base, job, video_entries)
+    video_entries = [
+        (stage_name, entry_value)
+        for stage_name, entry_value in video_entries
+        if not (
+            _is_semantic_pip_entry(entry_value)
+            and (
+                float(entry_value.end_sec) - float(entry_value.start_sec)
+                < _MIN_PIP_CLIP_SEC - 1e-9
+            )
+        )
+    ]
+    scene_map_for_pip = _scene_map_for_pip(job)
+    video_entries = [
+        (
+            stage_name,
+            _apply_pip_scene_crop(
+                entry_value,
+                scene_map_for_pip,
+                base.profile,
+            )
+            if _is_semantic_pip_entry(entry_value)
+            else entry_value,
+        )
+        for stage_name, entry_value in video_entries
+    ]
     # Canonical video bands: V1=base/A-roll, V2=B-roll/screen,
     # V3=PiP/Subject, V4=MoGraph, V5=Captions (subtitle sidecar).
     # Legacy manifests preserve the historical z-band order so old
@@ -1990,7 +2191,7 @@ def compile_envelope_kdenlive(
         tracks.extend(band_tracks)
     assets.extend(assets_out)
 
-    if camera_fx_items:
+    if camera_fx_items and not job.hide_v1:
         v2_windows = [
             (float(entry.start_sec), float(entry.end_sec))
             for _stage_name, entry in video_entries
@@ -1998,7 +2199,7 @@ def compile_envelope_kdenlive(
         ]
         if v2_windows:
             camera_fx_items = _subtract_v2_windows(camera_fx_items, v2_windows, base.profile)
-    if camera_fx_items:
+    if camera_fx_items and not job.hide_v1:
         v1_index = next(
             (
                 index
@@ -2058,7 +2259,7 @@ def compile_envelope_kdenlive(
                     f"{safe.top_px}/{safe.bottom_px}/"
                     f"{safe.left_px}/{safe.right_px}"
                 ),
-                type=0,
+                type=4,
             )
         )
     except ValueError:

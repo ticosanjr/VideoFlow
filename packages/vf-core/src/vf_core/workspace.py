@@ -1008,11 +1008,58 @@ def _chapter_title(text: str) -> str:
     return cut.rstrip(_CHAPTER_TRAILING_PUNCTUATION) or "Capítulo"
 
 
-def _is_clean_chapter_candidate(text: str) -> bool:
+_CHAPTER_CTA_PHRASES = (
+    "se inscreve",
+    "se inscreva",
+    "inscreve no canal",
+    "inscreva no canal",
+    "membro do canal",
+    "comenta aqui",
+    "deixa o like",
+    "deixa seu like",
+    "curte o video",
+    "ativa o sininho",
+)
+
+
+def _chapter_is_cta(text: str) -> bool:
+    folded_tokens = [
+        _fold_chapter_token(token) for token in _chapter_words(text)
+    ]
+    folded = " ".join(token for token in folded_tokens if token)
+    return any(phrase in folded for phrase in _CHAPTER_CTA_PHRASES)
+
+
+def _chapter_starts_lowercase(text: str) -> bool:
+    for character in str(text or ""):
+        if character.isalpha():
+            return character.islower()
+    return False
+
+
+def _capitalize_chapter_text(text: str) -> str:
+    normalized = " ".join(str(text or "").split()).strip()
+    for index, character in enumerate(normalized):
+        if character.isalpha():
+            if character.islower():
+                return normalized[:index] + character.upper() + normalized[index + 1 :]
+            return normalized
+    return normalized
+
+
+def _is_clean_chapter_candidate(
+    text: str,
+    *,
+    allow_lowercase: bool = False,
+) -> bool:
     normalized = " ".join(str(text or "").split()).strip()
     if not normalized:
         return False
     if re.search(r"(?:\.{2,}|…)\s*$", normalized):
+        return False
+    if _chapter_is_cta(normalized):
+        return False
+    if not allow_lowercase and _chapter_starts_lowercase(normalized):
         return False
     words = _chapter_words(normalized)
     if len(words) < 4:
@@ -1021,14 +1068,23 @@ def _is_clean_chapter_candidate(text: str) -> bool:
     return first not in _CHAPTER_BAD_START_WORDS
 
 
-def _clean_chapter_title(text: str) -> str:
-    if not _is_clean_chapter_candidate(text):
+def _clean_chapter_title(
+    text: str,
+    *,
+    allow_lowercase: bool = False,
+) -> str:
+    if not _is_clean_chapter_candidate(
+        text,
+        allow_lowercase=allow_lowercase,
+    ):
         return ""
     title = _chapter_title(text)
     if not title or title.casefold() == "capítulo":
         return ""
-    title = title.rstrip(_CHAPTER_TRAILING_PUNCTUATION)
-    if len(_chapter_words(title)) < 3:
+    title = _capitalize_chapter_text(
+        title.rstrip(_CHAPTER_TRAILING_PUNCTUATION)
+    )
+    if len(_chapter_words(title)) < 4:
         return ""
     return title
 
@@ -1039,6 +1095,7 @@ def _select_clean_chapter_sentence(
     target_start: float,
     after_sec: float,
     window_sec: float = 25.0,
+    allow_lowercase: bool = False,
 ) -> tuple[float, str] | None:
     best: tuple[float, float, str] | None = None
     for start, text in sentences:
@@ -1047,7 +1104,10 @@ def _select_clean_chapter_sentence(
         distance = abs(start - target_start)
         if distance > window_sec + 1e-9:
             continue
-        title = _clean_chapter_title(text)
+        title = _clean_chapter_title(
+            text,
+            allow_lowercase=allow_lowercase,
+        )
         if not title:
             continue
         candidate = (distance, start, title)
@@ -1056,6 +1116,8 @@ def _select_clean_chapter_sentence(
     if best is None:
         return None
     return best[1], best[2]
+
+
 
 
 def _chapter_stamp(seconds: float) -> str:
@@ -1096,17 +1158,51 @@ def _edited_transcript_duration(transcript: dict[str, Any]) -> float:
         return 0.0
 
 
-def extract_chapters_from_job(
+def _job_chapter_options(
     job_state_path: Path | None,
-) -> list[tuple[str, str]]:
-    """Return ``(MM:SS, title)`` chapters spaced from the edited transcript."""
-    transcript = _load_edited_transcript(job_state_path)
-    duration = _edited_transcript_duration(transcript)
+) -> tuple[list[str], dict[str, str]]:
+    if job_state_path is None:
+        return [], {}
+    try:
+        payload = json.loads(
+            Path(job_state_path).read_text(encoding="utf-8-sig")
+        )
+    except (OSError, ValueError):
+        return [], {}
+    if not isinstance(payload, dict):
+        return [], {}
+    raw_glossary = payload.get("glossary")
+    glossary = [
+        str(item).strip()
+        for item in (raw_glossary if isinstance(raw_glossary, list) else [])
+        if str(item).strip()
+    ]
+    raw_corrections = payload.get("text_corrections")
+    corrections = {
+        str(key): str(value)
+        for key, value in (
+            raw_corrections.items()
+            if isinstance(raw_corrections, dict)
+            else ()
+        )
+        if str(key).strip() and str(value).strip()
+    }
+    return glossary, corrections
+
+
+def _sanitized_chapter_sentences(
+    job_state_path: Path | None,
+    transcript: dict[str, Any],
+    duration: float,
+) -> list[tuple[float, str]]:
     raw_sentences = transcript.get("sentences")
     if not (isinstance(raw_sentences, list) and duration > 0):
-        return [("00:00", "Início")]
-    sentences: list[tuple[float, str]] = []
-    for sentence in raw_sentences:
+        return []
+    from .contracts import EditedSentence, EditedTranscript
+    from .transcript import sanitize_transcript_text
+
+    parsed: list[tuple[float, str, EditedSentence]] = []
+    for index, sentence in enumerate(raw_sentences):
         if not isinstance(sentence, dict):
             continue
         try:
@@ -1116,8 +1212,89 @@ def extract_chapters_from_job(
         text = str(sentence.get("text") or "").strip()
         if not text:
             continue
-        sentences.append((start, text))
-    sentences.sort(key=lambda item: item[0])
+        parsed.append(
+            (
+                start,
+                text,
+                EditedSentence(
+                    id=index,
+                    edited_start_sec=start,
+                    edited_end_sec=start,
+                    source_start_sec=start,
+                    source_end_sec=start,
+                    text=text,
+                ),
+            )
+        )
+    if not parsed:
+        return []
+    parsed.sort(key=lambda item: item[0])
+    glossary, corrections = _job_chapter_options(job_state_path)
+    source_video = str(transcript.get("source_video") or "source.mp4")
+    try:
+        fps_num = max(1, int(transcript.get("fps_num") or 30))
+    except (TypeError, ValueError):
+        fps_num = 30
+    try:
+        fps_den = max(1, int(transcript.get("fps_den") or 1))
+    except (TypeError, ValueError):
+        fps_den = 1
+    try:
+        width = max(1, int(transcript.get("width") or 1920))
+    except (TypeError, ValueError):
+        width = 1920
+    try:
+        height = max(1, int(transcript.get("height") or 1080))
+    except (TypeError, ValueError):
+        height = 1080
+    model = EditedTranscript(
+        source_video=source_video or "source.mp4",
+        fps_num=fps_num,
+        fps_den=fps_den,
+        width=width,
+        height=height,
+        edited_duration_sec=duration,
+        sentences=[sentence for _start, _original, sentence in parsed],
+    )
+    sanitized = sanitize_transcript_text(
+        model,
+        glossary=glossary,
+        replacements=corrections,
+    )
+    result: list[tuple[float, str]] = []
+    for (_start, original_text, _sentence), cleaned_sentence in zip(
+        parsed,
+        sanitized.sentences,
+        strict=False,
+    ):
+        cleaned_text = str(cleaned_sentence.text or "").strip()
+        if not cleaned_text:
+            continue
+        if (
+            not _chapter_starts_lowercase(original_text)
+            and _chapter_starts_lowercase(cleaned_text)
+        ):
+            cleaned_text = _capitalize_chapter_text(cleaned_text)
+        result.append((float(cleaned_sentence.edited_start_sec), cleaned_text))
+    return result
+
+
+def extract_chapters_from_job(
+    job_state_path: Path | None,
+) -> list[tuple[str, str]]:
+    """Return ``(MM:SS, title)`` chapters spaced from the edited transcript."""
+    transcript = _load_edited_transcript(job_state_path)
+    duration = _edited_transcript_duration(transcript)
+    sentences = _sanitized_chapter_sentences(
+        job_state_path,
+        transcript,
+        duration,
+    )
+    if not sentences:
+        return [("00:00", "Início")]
+    allow_lowercase = not any(
+        not _chapter_starts_lowercase(text) for _start, text in sentences
+    )
     chapters: list[tuple[str, str]] = [("00:00", "Início")]
     last_chapter_at = 0.0
     spacing = max(60.0, duration / 8.0)
@@ -1128,6 +1305,7 @@ def extract_chapters_from_job(
             sentences,
             target_start=start,
             after_sec=last_chapter_at,
+            allow_lowercase=allow_lowercase,
         )
         if selected is not None:
             chosen_start, title = selected

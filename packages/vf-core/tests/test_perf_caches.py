@@ -5,10 +5,13 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import time
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 import numpy as np
 import pytest
+from PIL import Image
 
 import vf_core.ffmpeg as ffmpeg_module
 from vf_core.ffmpeg import (
@@ -392,3 +395,60 @@ def test_compute_video_fingerprint_ignores_sidecar_when_cache_disabled(
         b"disabled-cache-payload"
     ).hexdigest()
     assert not (cache_dir / "_fingerprints.json").exists()
+
+
+def test_qa_sheet_parallel_extraction_is_deterministic_and_ordered(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vf_core import qa_sheet as qa_module
+
+    project = tmp_path / "parallel_sheet.kdenlive"
+    project.write_text("<mlt/>", encoding="utf-8")
+
+    def fake_timing(_project: Path):
+        root = ET.Element("mlt")
+        profile = ET.SubElement(root, "profile")
+        profile.set("width", "1920")
+        profile.set("height", "1080")
+        profile.set("frame_rate_num", "30")
+        profile.set("frame_rate_den", "1")
+        return root, 30, 1, 60
+
+    monkeypatch.setattr(qa_module, "find_melt", lambda: Path("/fake/melt"))
+    monkeypatch.setattr(
+        qa_module,
+        "_parse_project_timing",
+        fake_timing,
+    )
+
+    def fake_extract(_melt, _project, frame, dest_png, **_kwargs):
+        time.sleep(0.03 if frame % 2 else 0.01)
+        Image.new(
+            "RGB",
+            (64, 36),
+            (frame * 4 % 255, 80, 160),
+        ).save(dest_png)
+        return True
+
+    monkeypatch.setattr(qa_module, "_extract_frame_png", fake_extract)
+    first = qa_module.generate_qa_contact_sheet(
+        project,
+        tmp_path / "sheet_out_1",
+        timestamps_sec=[0.2, 0.8, 1.4, 1.9],
+        timeout_sec=0.0,
+    )
+    second = qa_module.generate_qa_contact_sheet(
+        project,
+        tmp_path / "sheet_out_2",
+        timestamps_sec=[0.2, 0.8, 1.4, 1.9],
+        timeout_sec=0.0,
+    )
+    assert first["ok"] is True, first
+    assert second["ok"] is True, second
+    assert first["frames"] == [6, 24, 42, 57]
+    assert first["labels"] == [f"frame {frame}" for frame in first["frames"]]
+    assert first["max_workers"] == 4
+    assert Path(first["qa_sheet_path"]).read_bytes() == Path(
+        second["qa_sheet_path"]
+    ).read_bytes()

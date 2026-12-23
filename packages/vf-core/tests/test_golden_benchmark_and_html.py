@@ -181,6 +181,7 @@ def test_evaluate_word_loss_recall_retakes_and_golden_bounds() -> None:
     )
     assert metrics.words_lost_count == 1
     assert metrics.words_lost_samples == ["final"]
+    assert metrics.lost_word_samples == ["final"]
     assert metrics.word_recall_pct == 75.0
     assert metrics.retakes_remaining_count == 1
     assert metrics.word_recall_pct == 75.0
@@ -1075,3 +1076,40 @@ def test_golden_residual_silence_790_auto_baseline_gate_850_has_no_contradiction
     assert "recipe_strict_silence_ms" in html_text
     assert "850" in html_text
     assert "residual_silences_above_gate" in html_text
+
+
+def test_golden_lost_word_samples_caps_at_15_and_empty_when_clean() -> None:
+    expected = [f"palavra{index}" for index in range(20)]
+    clean_transcript = _transcript(expected, edited_duration=12.0)
+    clean_golden = GoldenReferenceSpec(
+        video_name="video.mp4",
+        expected_words=expected,
+        max_words_lost_aggressive=20,
+    )
+    clean_metrics = evaluate_decup_against_golden(
+        transcript=clean_transcript,
+        golden=clean_golden,
+        envelope=_envelope([-20.0] * 50),
+        profile="aggressive",
+        engine="vf_cut",
+        source_duration_sec=12.0,
+        kdenlive_valid=True,
+        kdenlive_path="/tmp/out/video_vf_cut_final.kdenlive",
+    )
+    assert clean_metrics.lost_word_samples == []
+    assert clean_metrics.words_lost_samples == []
+
+    lost_transcript = _transcript(["palavra0"], edited_duration=12.0)
+    lost_metrics = evaluate_decup_against_golden(
+        transcript=lost_transcript,
+        golden=clean_golden,
+        envelope=_envelope([-20.0] * 50),
+        profile="aggressive",
+        engine="vf_cut",
+        source_duration_sec=12.0,
+        kdenlive_valid=True,
+        kdenlive_path="/tmp/out/video_vf_cut_final.kdenlive",
+    )
+    assert lost_metrics.lost_word_samples == expected[1:16]
+    assert len(lost_metrics.lost_word_samples) == 15
+    assert lost_metrics.words_lost_samples == expected[1:]

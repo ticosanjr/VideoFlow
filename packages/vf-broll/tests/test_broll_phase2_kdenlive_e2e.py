@@ -6,6 +6,7 @@ import xml.etree.ElementTree as ET
 from datetime import UTC, datetime
 from pathlib import Path
 
+import httpx
 import numpy as np
 import pytest
 from PIL import Image, ImageDraw
@@ -2946,6 +2947,107 @@ def test_apply_duplicate_source_warning_and_reject(
         )
 
 
+def test_apply_duplicate_source_detection_respects_video_windows_and_images(
+    tmp_path: Path,
+) -> None:
+    base = _make_video(tmp_path / "window_base.mp4", seconds=8.0, color="blue")
+    job_path = _anchor_job(tmp_path, base)
+    clip = _make_video(
+        tmp_path / "window_clip.mp4",
+        seconds=10.0,
+        color="green",
+    )
+
+    def _video_placements(source_in_a: float, source_in_b: float) -> list[BrollPlacement]:
+        return [
+            BrollPlacement(
+                asset_id="window_a",
+                local_path=str(clip),
+                kind="video",
+                start_sec=0.5,
+                end_sec=3.5,
+                source_in_sec=source_in_a,
+                motion="static",
+                fit_mode="cover",
+            ),
+            BrollPlacement(
+                asset_id="window_b",
+                local_path=str(clip),
+                kind="video",
+                start_sec=4.0,
+                end_sec=7.0,
+                source_in_sec=source_in_b,
+                motion="static",
+                fit_mode="cover",
+            ),
+        ]
+
+    disjoint = apply_broll_project(
+        output_dir=tmp_path / "window_disjoint_out",
+        job_state_path=job_path,
+        placements=_video_placements(0.0, 5.0),
+        reject_duplicates=True,
+    )
+    assert disjoint.duplicate_sources == []
+    assert not any(
+        warning.startswith("broll_duplicate_source_detected:")
+        for warning in disjoint.warnings
+    )
+
+    overlap = apply_broll_project(
+        output_dir=tmp_path / "window_overlap_out",
+        job_state_path=job_path,
+        placements=_video_placements(0.0, 1.0),
+    )
+    assert any(
+        warning.startswith("broll_duplicate_source_detected:")
+        for warning in overlap.warnings
+    )
+    assert overlap.duplicate_sources
+    with pytest.raises(ValueError, match="broll_duplicate_source_detected"):
+        apply_broll_project(
+            output_dir=tmp_path / "window_overlap_reject",
+            job_state_path=job_path,
+            placements=_video_placements(0.0, 1.0),
+            reject_duplicates=True,
+        )
+
+    image = _make_small_png(tmp_path / "window_image.png", (200, 20, 20))
+    image_placements = [
+        BrollPlacement(
+            asset_id="window_image_a",
+            local_path=str(image),
+            kind="image",
+            start_sec=0.5,
+            end_sec=1.5,
+        ),
+        BrollPlacement(
+            asset_id="window_image_b",
+            local_path=str(image),
+            kind="image",
+            start_sec=2.0,
+            end_sec=3.0,
+        ),
+    ]
+    image_result = apply_broll_project(
+        output_dir=tmp_path / "window_image_out",
+        job_state_path=job_path,
+        placements=image_placements,
+    )
+    assert image_result.duplicate_sources
+    assert any(
+        warning.startswith("broll_duplicate_source_detected:")
+        for warning in image_result.warnings
+    )
+    with pytest.raises(ValueError, match="broll_duplicate_source_detected"):
+        apply_broll_project(
+            output_dir=tmp_path / "window_image_reject",
+            job_state_path=job_path,
+            placements=image_placements,
+            reject_duplicates=True,
+        )
+
+
 def test_apply_repositions_placement_out_of_screen_recording(
     tmp_path: Path,
 ) -> None:
@@ -3163,3 +3265,264 @@ def test_apply_broll_deduplicates_identical_prepared_video(
     )
     distinct_assets = list(distinct_out.rglob("distinct_*.mkv"))
     assert len(distinct_assets) == 2
+
+
+class _EmptyVaultRunner:
+    def __call__(self, command: list[str], **kwargs: object) -> dict[str, object]:
+        _ = kwargs
+        if "query-json" in command:
+            return {
+                "ok": True,
+                "media_type": "image",
+                "count": 0,
+                "results": [],
+                "items": [],
+            }
+        if "catalog-enum" in command:
+            return {
+                "ok": True,
+                "schema_version": 1,
+                "tags_by_type": {
+                    "video": [],
+                    "image": [],
+                    "sfx": [],
+                    "music": [],
+                },
+                "labels": [],
+                "audio_ids": {"sfx": [], "music": []},
+                "updated_at_utc": "2026-01-01T00:00:00+00:00",
+            }
+        return {"ok": True, "recorded": [], "missing": []}
+
+
+def test_search_broll_fallback_query_fills_slot_without_gap_unfilled(
+    tmp_path: Path,
+) -> None:
+    from vf_broll.providers import search_broll
+
+    image_path = _make_small_png(tmp_path / "fallback.png", (10, 120, 220))
+    with Image.open(image_path) as image:
+        image = image.resize((1280, 720))
+        buffer = tmp_path / "fallback_download.png"
+        image.save(buffer, format="PNG")
+    image_bytes = buffer.read_bytes()
+    seen_queries: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "api.openverse.org" in url:
+            query_text = str(request.url.params.get("q") or "")
+            seen_queries.append(query_text)
+            if len(seen_queries) == 1:
+                return httpx.Response(200, json={"results": []})
+            return httpx.Response(
+                200,
+                json={
+                    "results": [
+                        {
+                            "id": "ov-fallback",
+                            "title": query_text,
+                            "duration": 0,
+                            "license": "cc0",
+                            "url": "https://cdn.test/fallback.png",
+                            "foreign_landing_url": "https://ov.test/fallback",
+                            "width": 1280,
+                            "height": 720,
+                        }
+                    ]
+                },
+            )
+        if url.startswith("https://cdn.test/"):
+            return httpx.Response(200, content=image_bytes)
+        return httpx.Response(404)
+
+    candidates, warnings = search_broll(
+        "xilofone quantico exclusivo",
+        tmp_path / "out_query_fallback",
+        kind="image",
+        orientation="landscape",
+        limit=1,
+        providers=["openverse"],
+        transport=httpx.MockTransport(handler),
+        source_mode="vault_first",
+        allow_external_fallback=True,
+        vault_runner=_EmptyVaultRunner(),
+        use_cache=False,
+    )
+    assert candidates
+    assert candidates[0].provider == "openverse"
+    assert len(seen_queries) >= 2
+    assert seen_queries[0] != seen_queries[-1]
+    assert "gap_unfilled" not in warnings
+
+
+def test_search_broll_local_pool_fallback_fills_slot_after_rate_limit(
+    tmp_path: Path,
+) -> None:
+    from vf_broll.providers import search_broll
+
+    pool = tmp_path / "local_pool"
+    pool.mkdir()
+    _make_small_png(pool / "local_fallback.png", (30, 150, 90))
+    with Image.open(pool / "local_fallback.png") as image:
+        image = image.resize((1920, 1080))
+        image.save(pool / "local_fallback.png", format="PNG")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "api.openverse.org" in str(request.url):
+            return httpx.Response(429, json={"error": "rate limited"})
+        return httpx.Response(404)
+
+    candidates, warnings = search_broll(
+        "empty wallet coins wooden table",
+        tmp_path / "out_local_fallback",
+        kind="image",
+        orientation="landscape",
+        limit=1,
+        providers=["openverse"],
+        local_media_dir=pool,
+        transport=httpx.MockTransport(handler),
+        source_mode="vault_first",
+        allow_external_fallback=True,
+        vault_runner=_EmptyVaultRunner(),
+        use_cache=False,
+    )
+    assert candidates
+    assert candidates[0].provider == "local"
+    assert "gap_unfilled" not in warnings
+
+
+def test_apply_broll_shared_cache_dir_reused_between_projects(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vf_broll import pipeline as broll_pipeline
+
+    shared_cache = tmp_path / "explicit_shared_cache"
+    monkeypatch.delenv("VF_STUDIO_CACHE_DIR", raising=False)
+    monkeypatch.delenv("VF_STUDIO_DISABLE_SHARED_CACHE", raising=False)
+    base = _make_video(tmp_path / "shared_base.mp4", seconds=6.0, color="blue")
+    clip = _make_video(tmp_path / "shared_clip.mp4", seconds=2.0, color="red")
+    job_path = _job_fixture(tmp_path, base, duration_sec=6.0)
+    placements = [
+        BrollPlacement(
+            asset_id="shared_clip",
+            local_path=str(clip),
+            kind="video",
+            start_sec=0.5,
+            end_sec=2.0,
+            motion="static",
+            fit_mode="cover",
+        )
+    ]
+    prepare_calls: list[str] = []
+    original_run = broll_pipeline.run_ffmpeg_safe
+
+    def counting_run(argv, **kwargs):
+        stage = str(kwargs.get("stage") or "")
+        if stage == "broll_prepare_video_clip":
+            prepare_calls.append(stage)
+        return original_run(argv, **kwargs)
+
+    monkeypatch.setattr(broll_pipeline, "run_ffmpeg_safe", counting_run)
+    first = apply_broll_project(
+        output_dir=tmp_path / "shared_project_1",
+        job_state_path=job_path,
+        placements=placements,
+        shared_cache_dir=shared_cache,
+    )
+    second = apply_broll_project(
+        output_dir=tmp_path / "shared_project_2",
+        job_state_path=job_path,
+        placements=placements,
+        shared_cache_dir=shared_cache,
+    )
+    assert first.kdenlive_path and second.kdenlive_path
+    assert prepare_calls == ["broll_prepare_video_clip"]
+    cached = list((shared_cache / "prepared_broll").glob("*.mkv"))
+    assert len(cached) == 1
+    first_manifest = read_json_model(Path(first.manifest_path), StageManifest)
+    second_manifest = read_json_model(Path(second.manifest_path), StageManifest)
+    first_video = next(
+        asset for asset in first_manifest.assets if asset.kind == "video"
+    )
+    second_video = next(
+        asset for asset in second_manifest.assets if asset.kind == "video"
+    )
+    assert Path(first_video.path).is_file()
+    assert Path(second_video.path).is_file()
+    assert Path(first_video.path).stat().st_ino == Path(
+        second_video.path
+    ).stat().st_ino
+
+
+def test_apply_deduplicates_prepared_images_and_qimage_producer(
+    tmp_path: Path,
+) -> None:
+    video = _make_video(
+        tmp_path / "image_dedup_base.mp4",
+        seconds=6.5,
+        color="blue",
+    )
+    image = _make_small_png(tmp_path / "same_photo.png", (40, 160, 90))
+    job_path = _job_fixture(tmp_path, video, duration_sec=6.0)
+    output = tmp_path / "image_dedup_out"
+    result = apply_broll_project(
+        output_dir=output,
+        job_state_path=job_path,
+        placements=[
+            BrollPlacement(
+                asset_id="same_image_a",
+                local_path=str(image),
+                kind="image",
+                start_sec=0.5,
+                end_sec=1.5,
+                motion="static",
+                fit_mode="cover",
+            ),
+            BrollPlacement(
+                asset_id="same_image_b",
+                local_path=str(image),
+                kind="image",
+                start_sec=2.0,
+                end_sec=3.0,
+                motion="static",
+                fit_mode="cover",
+            ),
+        ],
+        allow_duplicates=True,
+    )
+    manifest = read_json_model(Path(result.manifest_path), StageManifest)
+    image_assets = [asset for asset in manifest.assets if asset.kind == "image"]
+    assert len(image_assets) == 2
+    assert image_assets[0].path == image_assets[1].path
+    prepared_pngs = list((output / "_dados" / "assets" / "broll").glob("*.png"))
+    if not prepared_pngs:
+        prepared_pngs = list((output / "assets" / "broll").glob("*.png"))
+    assert len(prepared_pngs) == 1
+    root = ET.parse(result.kdenlive_path).getroot()
+    qimage_producers = {
+        str(element.get("id") or ""): element
+        for element in root
+        if element.tag == "producer"
+        and any(
+            prop.get("name") == "mlt_service" and prop.text == "qimage"
+            for prop in element.findall("property")
+        )
+    }
+    main_bin = root.find("playlist[@id='main_bin']")
+    assert main_bin is not None
+    main_bin_qimages = [
+        qimage_producers[str(entry.get("producer") or "")]
+        for entry in main_bin.findall("entry")
+        if str(entry.get("producer") or "") in qimage_producers
+    ]
+    assert len(main_bin_qimages) == 1
+    hashes = {
+        prop.text or ""
+        for element in main_bin_qimages
+        for prop in element.findall("property")
+        if prop.get("name") in {"kdenlive:file_hash", "file_hash"}
+        and str(prop.text or "").strip()
+    }
+    assert len(hashes) <= 1

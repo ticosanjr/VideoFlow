@@ -1465,3 +1465,73 @@ def test_build_normalized_dialogue_wav_short_clip_microfade_clamp(
     command_text = " ".join(captured[-1])
     assert "afade=t=in:st=0:d=0.003750" in command_text
     assert "afade=t=out:st=0.011250:d=0.003750" in command_text
+
+
+def test_multi_track_seam_fades_and_short_pause_breath() -> None:
+    segments = build_multi_track_music_segments(
+        [60.0, 60.0],
+        0.0,
+        120.0,
+        loop_fade_sec=0.05,
+        crossfade_sec=0.35,
+        fade_in_sec=1.0,
+        fade_out_sec=1.5,
+    )
+    track0 = sorted(
+        (item for item in segments if item[0] == 0),
+        key=lambda item: item[1],
+    )
+    track1 = sorted(
+        (item for item in segments if item[0] == 1),
+        key=lambda item: item[1],
+    )
+    assert track0 and track1
+    assert track0[0][3] == pytest.approx(1.0)
+    assert track1[-1][4] == pytest.approx(1.5)
+    assert track0[-1][4] <= 0.35 + 1e-9
+    assert track1[0][3] <= 0.35 + 1e-9
+    assert track0[-1][4] + track1[0][3] <= 0.70 + 1e-9
+
+    clamped = build_multi_track_music_segments(
+        [30.0, 60.0],
+        0.0,
+        60.5,
+        loop_fade_sec=0.05,
+        crossfade_sec=0.35,
+        fade_in_sec=1.0,
+        fade_out_sec=1.5,
+    )
+    clamped_track0 = [item for item in clamped if item[0] == 0]
+    clamped_track1 = [item for item in clamped if item[0] == 1]
+    assert clamped_track0[-1][2] - clamped_track0[-1][1] == pytest.approx(0.25)
+    assert clamped_track0[-1][4] <= 0.25 + 1e-9
+    assert clamped_track1[0][3] <= 0.35 + 1e-9
+
+    short_pause = build_ducking_keyframes(
+        0.0,
+        30.0,
+        [(0.0, 10.0), (10.6, 30.0)],
+        fps_num=30,
+        fps_den=1,
+        base_gain_db=-18.0,
+        duck_gain_db=-28.0,
+        ducking_mode="tight_adaptive",
+    )
+    dbs = [float(item["db"]) for item in short_pause]  # type: ignore[arg-type]
+    assert len(short_pause) > 2
+    assert -28.0 in dbs
+    assert max(dbs) == pytest.approx(-23.5)
+    assert len(set(dbs)) >= 2
+
+    continuous = build_ducking_keyframes(
+        0.0,
+        8.0,
+        [(0.0, 8.0)],
+        fps_num=30,
+        fps_den=1,
+        base_gain_db=-18.0,
+        duck_gain_db=-28.0,
+        ducking_mode="tight_adaptive",
+    )
+    continuous_dbs = {float(item["db"]) for item in continuous}  # type: ignore[arg-type]
+    assert continuous_dbs == {-28.0}

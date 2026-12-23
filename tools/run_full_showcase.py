@@ -2385,14 +2385,22 @@ def _high_retention_event_duration(
 ) -> float:
     if kind == "broll":
         low, high = recipe.broll_duration_sec
-        desired = min(float(high), max(float(low), 2.8 + (index % 4) * 0.12))
-        minimum = float(low)
+        low_value = max(0.0, float(low))
+        high_value = max(low_value, float(high))
+        floor = min(high_value, max(low_value, 2.8))
+        ceiling = min(high_value, 5.2)
+        if ceiling < floor:
+            ceiling = floor
+        pattern = (2.85, 3.65, 4.45, 5.10, 3.15, 3.95, 4.75, 3.35)
+        preferred = pattern[index % len(pattern)]
+        desired = min(ceiling, max(floor, preferred))
+        minimum = floor
     elif kind == "mograph":
         low, high = recipe.mograph_duration_sec
         desired = min(float(high), max(float(low), 3.2 + (index % 3) * 0.1))
         minimum = float(low)
     else:
-        desired = min(5.5, max(2.8, 3.0 + (index % 4) * 0.15))
+        desired = min(5.0, max(2.8, 3.0 + (index % 4) * 0.15))
         minimum = 2.5
     available = (
         (next_start - start - 0.12)
@@ -2400,7 +2408,6 @@ def _high_retention_event_duration(
         else (duration - start - 0.08)
     )
     return round(max(minimum, min(desired, max(minimum, available))), 3)
-
 
 def _high_retention_broll_windows(
     *,
@@ -2478,7 +2485,10 @@ def _high_retention_mograph_window(
     )
     minimum = _mograph_min_reading_sec(template, params)
     maximum = float(recipe.mograph_duration_sec[1])
-    target = min(maximum, max(planned, minimum))
+    minimum_target = (
+        minimum + 0.05 if minimum + 0.05 <= maximum else minimum
+    )
+    target = min(maximum, max(planned, minimum_target))
     end = min(duration, start + target)
     if end <= start:
         return None
@@ -2496,15 +2506,19 @@ def _select_high_retention_mograph_slots(
     sentence_excerpt: Callable[[float, float], str],
     screenshot_path: str,
 ) -> list[int]:
-    selected: list[int] = []
-    previous_end = -1.0e9
-    for slot_index in candidates:
-        if len(selected) >= len(templates):
-            break
+    if not candidates or not templates or duration <= 0:
+        return []
+    ordered = sorted(candidates, key=lambda idx: float(starts[idx]))
+    target_count = min(len(templates), len(ordered))
+    chosen: list[tuple[int, float, float]] = []
+    used: set[int] = set()
+
+    def _planned_for(
+        slot_index: int,
+        template: str,
+        index: int,
+    ) -> tuple[float, float] | None:
         start = float(starts[slot_index])
-        if start < previous_end + 0.15 - 1e-9:
-            continue
-        template = templates[len(selected) % len(templates)]
         next_start = (
             float(starts[slot_index + 1])
             if slot_index + 1 < len(starts)
@@ -2516,22 +2530,64 @@ def _select_high_retention_mograph_slots(
             next_start=next_start,
             duration=duration,
             recipe=recipe,
-            index=len(selected),
+            index=index,
             sentence_excerpt=sentence_excerpt,
             screenshot_path=screenshot_path,
         )
         if planned is None:
-            continue
-        end = planned[0]
+            return None
+        end = float(planned[0])
         if any(
             start < broll_end - 1e-9 and end > broll_start + 1e-9
             for broll_start, broll_end in broll_windows
         ):
-            continue
-        selected.append(slot_index)
-        previous_end = end
-    return selected
+            return None
+        return start, end
 
+    for bucket in range(target_count):
+        target = ((bucket + 0.5) / max(1, target_count)) * float(duration)
+        template = templates[bucket % len(templates)]
+        best: tuple[int, float, float] | None = None
+        best_score: tuple[float, float] | None = None
+        for slot_index in ordered:
+            if slot_index in used:
+                continue
+            window = _planned_for(slot_index, template, bucket)
+            if window is None:
+                continue
+            start, end = window
+            if any(
+                start < other_end - 1e-9 and end > other_start + 1e-9
+                for _other_idx, other_start, other_end in chosen
+            ):
+                continue
+            score = (abs(start - target), start)
+            if best_score is None or score < best_score:
+                best_score = score
+                best = (slot_index, start, end)
+        if best is not None:
+            used.add(best[0])
+            chosen.append(best)
+    if len(chosen) < target_count:
+        for slot_index in ordered:
+            if len(chosen) >= target_count:
+                break
+            if slot_index in used:
+                continue
+            template = templates[len(chosen) % len(templates)]
+            window = _planned_for(slot_index, template, len(chosen))
+            if window is None:
+                continue
+            start, end = window
+            if any(
+                start < other_end - 1e-9 and end > other_start + 1e-9
+                for _other_idx, other_start, other_end in chosen
+            ):
+                continue
+            used.add(slot_index)
+            chosen.append((slot_index, start, end))
+    chosen.sort(key=lambda item: item[1])
+    return [slot_index for slot_index, _start, _end in chosen]
 
 def _high_retention_windows(
     duration: float,
@@ -3314,6 +3370,206 @@ def _engine_broll_sources_used(
     return counts
 
 
+
+_SFX_CATEGORY_TAGS: dict[str, tuple[str, ...]] = {
+    "whoosh": ("sfx:whoosh", "sfx:swoosh"),
+    "swoosh": ("sfx:whoosh", "sfx:swoosh"),
+    "click": ("sfx:click",),
+    "pop": ("sfx:pop",),
+    "hit": ("sfx:impact", "sfx:hit"),
+}
+
+
+def _record_matches_sfx_category(record: Mapping[str, Any], category: str) -> bool:
+    desired = set(_SFX_CATEGORY_TAGS.get(category, ()))
+    if not desired:
+        return False
+    tags = {
+        str(tag).casefold()
+        for tag in (record.get("tags") or [])
+        if str(tag).strip()
+    }
+    required = str(record.get("required_tag") or "").strip().casefold()
+    if required:
+        tags.add(required)
+    return bool(tags & desired)
+
+
+def _sfx_category_variants(event: Mapping[str, Any], index: int) -> tuple[str, ...]:
+    if str(event.get("kind") or "") == "broll":
+        return ("whoosh", "swoosh")
+    template = str(event.get("template") or "").casefold()
+    if "kpi" in template or "callout" in template:
+        return ("hit",)
+    return ("click", "pop") if index % 2 == 0 else ("pop", "click")
+
+
+def _sfx_record_category(record: Mapping[str, Any]) -> str:
+    for category in ("whoosh", "click", "pop", "hit"):
+        if _record_matches_sfx_category(record, category):
+            return category
+    return ""
+
+
+def _select_sfx_record(
+    records: Sequence[Mapping[str, Any]],
+    categories: Sequence[str],
+    *,
+    recent_ids: Sequence[int],
+    index: int,
+) -> tuple[Mapping[str, Any], str]:
+    blocked = set(int(value) for value in recent_ids)
+    fallback: tuple[Mapping[str, Any], str] | None = None
+    for category in categories:
+        matches = [
+            record
+            for record in records
+            if _record_matches_sfx_category(record, category)
+        ]
+        if not matches:
+            continue
+        available = [
+            record
+            for record in matches
+            if int(record.get("id") or 0) not in blocked
+        ]
+        if available:
+            chosen = available[index % len(available)]
+            return chosen, _sfx_record_category(chosen) or category
+        if fallback is None:
+            fallback = (
+                matches[index % len(matches)],
+                _sfx_record_category(matches[index % len(matches)])
+                or category,
+            )
+    available_all = [
+        record
+        for record in records
+        if int(record.get("id") or 0) not in blocked
+    ]
+    if available_all:
+        chosen = available_all[index % len(available_all)]
+        return chosen, _sfx_record_category(chosen)
+    if fallback is not None:
+        return fallback
+    pool = list(records)
+    chosen = pool[index % len(pool)]
+    return chosen, _sfx_record_category(chosen)
+
+def _select_sfx_event_candidates(
+    candidates: Sequence[Mapping[str, Any]],
+    *,
+    target_count: int,
+    duration: float,
+    min_gap_sec: float,
+) -> list[dict[str, Any]]:
+    ordered: list[dict[str, Any]] = []
+    for raw in sorted(
+        (dict(item) for item in candidates),
+        key=lambda item: (
+            float(item.get("at_sec") or 0.0),
+            str(item.get("slot_id") or ""),
+        ),
+    ):
+        moment = float(raw.get("at_sec") or 0.0)
+        if ordered and abs(
+            moment - float(ordered[-1].get("at_sec") or 0.0)
+        ) < max(0.5, min_gap_sec) - 1e-9:
+            continue
+        ordered.append(raw)
+    if not ordered or target_count <= 0:
+        return []
+    if len(ordered) <= target_count:
+        chosen = list(ordered)
+    else:
+        picked: list[dict[str, Any]] = []
+        used: set[int] = set()
+        for bucket in range(target_count):
+            center = (
+                (bucket + 0.5) / max(1, target_count)
+            ) * max(0.001, float(duration))
+            best_idx: int | None = None
+            best_score: float | None = None
+            for index, item in enumerate(ordered):
+                if index in used:
+                    continue
+                score = abs(float(item.get("at_sec") or 0.0) - center)
+                if best_score is None or score < best_score:
+                    best_score = score
+                    best_idx = index
+            if best_idx is not None:
+                used.add(best_idx)
+                picked.append(ordered[best_idx])
+        picked.sort(
+            key=lambda item: (
+                float(item.get("at_sec") or 0.0),
+                str(item.get("slot_id") or ""),
+            )
+        )
+        chosen = picked
+    selected: list[dict[str, Any]] = []
+    for item in chosen:
+        moment = float(item.get("at_sec") or 0.0)
+        if selected and (
+            moment - float(selected[-1].get("at_sec") or 0.0)
+            < min_gap_sec - 1e-9
+        ):
+            continue
+        selected.append(item)
+    chosen = selected
+    max_gap = 35.0
+    for _ in range(len(ordered) + 1):
+        points = (
+            [0.0]
+            + [float(item.get("at_sec") or 0.0) for item in chosen]
+            + [max(float(duration), 0.0)]
+        )
+        gap_index = 0
+        gap_value = 0.0
+        for index in range(len(points) - 1):
+            value = points[index + 1] - points[index]
+            if value > gap_value:
+                gap_value = value
+                gap_index = index
+        if gap_value <= max_gap + 1e-9:
+            break
+        low = points[gap_index]
+        high = points[gap_index + 1]
+        chosen_ids = {str(item.get("slot_id") or "") for item in chosen}
+        midpoint = (low + high) / 2.0
+        options = [
+            item
+            for item in ordered
+            if str(item.get("slot_id") or "") not in chosen_ids
+            and low < float(item.get("at_sec") or 0.0) < high
+            and all(
+                abs(
+                    float(item.get("at_sec") or 0.0)
+                    - float(other.get("at_sec") or 0.0)
+                )
+                >= min_gap_sec - 1e-9
+                for other in chosen
+            )
+        ]
+        if not options:
+            break
+        chosen.append(
+            min(
+                options,
+                key=lambda item: (
+                    abs(float(item.get("at_sec") or 0.0) - midpoint),
+                    str(item.get("slot_id") or ""),
+                ),
+            )
+        )
+        chosen.sort(
+            key=lambda item: (
+                float(item.get("at_sec") or 0.0),
+                str(item.get("slot_id") or ""),
+            )
+        )
+    return chosen
+
 def build_high_retention_showcase_plan(
     transcript: Any,
     scene_map: Any = None,
@@ -3645,52 +3901,72 @@ def build_high_retention_showcase_plan(
         slot_count = len(starts)
         broll_slot_map: dict[int, str] = {}
         remaining_indices = list(range(slot_count))
-        broll_lookahead = 3.5
-        for window_start, window_end in eligible_windows:
-            candidates = [
-                index
-                for index in remaining_indices
-                if window_start - 0.01 <= starts[index] < window_end - 0.01
-                and not _overlaps_windows(
-                    starts[index],
-                    starts[index] + broll_lookahead,
-                    screen_windows,
-                )
-            ]
-            if len(candidates) < 2:
-                candidates = [
+        broll_lookahead = 5.5
+
+        def _pick_broll_slot(
+            *,
+            window_start: float,
+            window_end: float,
+            target: float,
+        ) -> int | None:
+            def _free(candidates: Sequence[int]) -> list[int]:
+                return [
                     index
-                    for index in remaining_indices
-                    if window_start - 1.0 <= starts[index] < window_end
-                    and not _overlaps_windows(
-                        starts[index],
-                        starts[index] + broll_lookahead,
-                        screen_windows,
-                    )
-                ]
-            if len(candidates) < 2:
-                candidates = [
-                    index
-                    for index in remaining_indices
+                    for index in candidates
                     if not _overlaps_windows(
                         starts[index],
                         starts[index] + broll_lookahead,
                         screen_windows,
                     )
                 ]
-            for kind in ("video", "image"):
-                if not candidates:
-                    break
-                chosen = min(
-                    candidates,
-                    key=lambda idx: (
-                        abs(starts[idx] - (window_start + 0.2)),
-                        idx,
-                    ),
+
+            pool = _free(
+                [
+                    index
+                    for index in remaining_indices
+                    if window_start - 0.01 <= starts[index] < window_end - 0.01
+                ]
+            )
+            if not pool:
+                pool = _free(
+                    [
+                        index
+                        for index in remaining_indices
+                        if window_start - 1.0 <= starts[index] < window_end
+                    ]
                 )
+            if not pool:
+                pool = _free(remaining_indices)
+            if not pool:
+                return None
+            return min(
+                pool,
+                key=lambda idx: (
+                    abs(starts[idx] - target),
+                    idx,
+                ),
+            )
+
+        for window_start, window_end in eligible_windows:
+            window_span = max(0.0, window_end - window_start)
+            video_target = window_start + min(
+                0.25,
+                max(0.05, window_span * 0.02),
+            )
+            image_target = window_start + max(0.5, window_span * 0.56)
+            for kind, target in (
+                ("video", video_target),
+                ("image", image_target),
+            ):
+                chosen = _pick_broll_slot(
+                    window_start=window_start,
+                    window_end=window_end,
+                    target=target,
+                )
+                if chosen is None:
+                    continue
                 broll_slot_map[chosen] = kind
                 remaining_indices.remove(chosen)
-                candidates.remove(chosen)
         while len(broll_slot_map) < broll_count and remaining_indices:
             free = [
                 index
@@ -3731,7 +4007,26 @@ def build_high_retention_showcase_plan(
             screenshot_path=screenshot_path,
         )
         if len(mograph_slots) < mograph_min:
-            mograph_slots = remaining_sorted[:mograph_min]
+            missing = mograph_min - len(mograph_slots)
+            used_mograph = set(mograph_slots)
+            for missing_index in range(missing):
+                target = (
+                    (missing_index + 0.5) / max(1, missing)
+                ) * resolved_duration
+                available = [
+                    idx
+                    for idx in remaining_sorted
+                    if idx not in used_mograph
+                ]
+                if not available:
+                    break
+                chosen = min(
+                    available,
+                    key=lambda idx: (abs(starts[idx] - target), starts[idx]),
+                )
+                mograph_slots.append(chosen)
+                used_mograph.add(chosen)
+            mograph_slots.sort(key=lambda idx: starts[idx])
         mograph_set = set(mograph_slots)
         if overlap_mograph:
             camera_slots = list(remaining_sorted)
@@ -3749,6 +4044,49 @@ def build_high_retention_showcase_plan(
                     if len(camera_slots) >= camera_count:
                         break
                 camera_slots.sort(key=lambda idx: starts[idx])
+            camera_slots = sorted(camera_slots, key=lambda idx: starts[idx])
+        if not overlap_mograph and camera_slots:
+            swapped = False
+            early_camera = [
+                idx
+                for idx in camera_slots
+                if float(starts[idx]) < 8.0 - 1e-9
+            ]
+            for early in sorted(early_camera, key=lambda idx: starts[idx]):
+                if early not in camera_slots:
+                    continue
+                swap_candidates = sorted(
+                    mograph_slots,
+                    key=lambda idx: (
+                        0
+                        if 8.0 - 1e-9 <= float(starts[idx]) <= 18.0 + 1e-9
+                        else 1,
+                        abs(float(starts[idx]) - 12.0),
+                        float(starts[idx]),
+                    ),
+                )
+                if not swap_candidates:
+                    camera_slots.remove(early)
+                    swapped = True
+                    continue
+                swap_slot = swap_candidates[0]
+                mograph_slots = [
+                    early if idx == swap_slot else idx
+                    for idx in mograph_slots
+                ]
+                camera_slots.remove(early)
+                camera_slots.append(swap_slot)
+                swapped = True
+            if swapped:
+                camera_slots = sorted(
+                    set(camera_slots),
+                    key=lambda idx: starts[idx],
+                )
+                mograph_slots = sorted(
+                    set(mograph_slots),
+                    key=lambda idx: starts[idx],
+                )
+                mograph_set = set(mograph_slots)
         api_candidates_by_kind: dict[str, list[dict[str, Any]]] = {}
         for candidate in api_pool:
             candidate_kind = str(candidate.get("kind") or "").casefold()
@@ -3968,8 +4306,11 @@ def build_high_retention_showcase_plan(
                 recipe=recipe,
                 index=camera_index,
             )
-            if end > resolved_duration:
-                end = resolved_duration
+            end = min(
+                end,
+                resolved_duration,
+                start + 5.0 - 0.05,
+            )
             if camera_index + 1 < len(camera_slots):
                 next_camera_start = float(starts[camera_slots[camera_index + 1]])
                 max_end = (
@@ -3993,53 +4334,78 @@ def build_high_retention_showcase_plan(
     sfx_payload: list[dict[str, Any]] = []
     music_payload: list[dict[str, Any]] = []
     if getattr(recipe, "sfx_enabled", False):
-        gap = max(0.0, _as_float(getattr(recipe, "sfx_min_gap_sec", 3.0), 3.0))
-        target_events: list[dict[str, Any]] = []
+        gap = max(
+            0.0,
+            _as_float(getattr(recipe, "sfx_min_gap_sec", 3.0), 3.0),
+        )
         if resolved_duration >= 60.0:
             target_sfx_count = min(
                 24,
                 max(10, int(math.ceil(resolved_duration / 12.0))),
             )
-            candidates_events = [
-                (str(item["slot_id"]), float(item["start_sec"]), "MoGraph")
-                for item in mographs_payload
-            ]
-            candidates_events.extend(
-                (str(item["slot_id"]), float(item["start_sec"]), "B-roll")
+            candidate_events: list[dict[str, Any]] = [
+                {
+                    "slot_id": str(item["slot_id"]),
+                    "at_sec": round(float(item["start_sec"]) + 0.05, 3),
+                    "kind": "broll",
+                    "template": "",
+                }
                 for item in brolls_payload
+            ]
+            candidate_events.extend(
+                {
+                    "slot_id": str(item["slot_id"]),
+                    "at_sec": round(float(item["start_sec"]) + 0.05, 3),
+                    "kind": "mograph",
+                    "template": str(item.get("template") or ""),
+                }
+                for item in mographs_payload
             )
-            if len(candidates_events) < target_sfx_count:
-                candidates_events.extend(
-                    (
-                        str(item["slot_id"]),
-                        float(item["start_sec"]),
-                        "CameraFX",
+            selected_events = _select_sfx_event_candidates(
+                candidate_events,
+                target_count=target_sfx_count,
+                duration=resolved_duration,
+                min_gap_sec=gap,
+            )
+            recent_sfx_ids: list[int] = []
+            if selected_events and sfx_records:
+                for index, event in enumerate(selected_events):
+                    categories = _sfx_category_variants(event, index)
+                    record, category = _select_sfx_record(
+                        sfx_records,
+                        categories,
+                        recent_ids=recent_sfx_ids,
+                        index=index,
                     )
-                    for item in camera_payload
-                )
-            candidates_events.sort(key=lambda item: (item[1], item[0]))
-            if (
-                len(candidates_events) > target_sfx_count
-                and target_sfx_count > 1
-            ):
-                last_index = len(candidates_events) - 1
-                chosen_events = [
-                    candidates_events[
-                        min(
-                            last_index,
-                            int(
-                                round(
-                                    index
-                                    * last_index
-                                    / (target_sfx_count - 1)
-                                )
+                    recent_sfx_ids.append(int(record.get("id") or 0))
+                    if len(recent_sfx_ids) > 3:
+                        recent_sfx_ids = recent_sfx_ids[-3:]
+                    tag = _pick_allowed_tag(
+                        record,
+                        vault_enum,
+                        ("sfx",),
+                        _SFX_CATEGORY_TAGS.get(category, ("sfx:whoosh",))[0],
+                    )
+                    event_slot = str(event["slot_id"])
+                    label = (
+                        "B-roll"
+                        if event["kind"] == "broll"
+                        else "MoGraph"
+                    )
+                    sfx_payload.append(
+                        {
+                            "slot_id": f"sfx_{index + 1:02d}",
+                            "at_sec": float(event["at_sec"]),
+                            "vault_asset_id": int(record.get("id") or 0),
+                            "required_tags": [tag] if tag else [],
+                            "linked_slot_id": event_slot,
+                            "gain_db": -16.0,
+                            "reason": (
+                                f"Alta retenção SFX {category or 'generic'} "
+                                f"entrada {label} {event_slot}"
                             ),
-                        )
-                    ]
-                    for index in range(target_sfx_count)
-                ]
-            else:
-                chosen_events = candidates_events[:target_sfx_count]
+                        }
+                    )
         else:
             max_events = max(1, int(resolved_duration // max(0.5, gap)))
             candidates_events = [
@@ -4057,36 +4423,36 @@ def build_high_retention_showcase_plan(
                 // min(len(candidates_events), 8),
             )
             chosen_events = candidates_events[::step][: min(8, max_events)]
-        for slot_id, at_sec, label in chosen_events:
-            target_events.append(
-                {
-                    "slot_id": f"sfx_{slot_id}",
-                    "at_sec": round(at_sec + 0.05, 3),
-                    "linked_slot_id": slot_id,
-                    "reason": f"Alta retenção SFX entrada {label} {slot_id}",
-                    "gain_db": -16.0,
-                }
-            )
-        if target_events and sfx_records:
-            raw_sfx = fixtures._sfx_slots_with_gap(
-                events=target_events,
-                sfx_records=sfx_records,
-                vault_enum=vault_enum,
-                recipe=recipe,
-                duration=resolved_duration,
-            )
-            for item in raw_sfx:
-                payload = dict(item)
-                record_index = len(sfx_payload) % len(sfx_records)
-                record = sfx_records[record_index]
-                tag = _pick_allowed_tag(
-                    record,
-                    vault_enum,
-                    ("sfx",),
-                    "sfx:whoosh",
+            target_events: list[dict[str, Any]] = []
+            for slot_id, at_sec, label in chosen_events:
+                target_events.append(
+                    {
+                        "slot_id": f"sfx_{slot_id}",
+                        "at_sec": round(at_sec + 0.05, 3),
+                        "linked_slot_id": slot_id,
+                        "reason": f"Alta retenção SFX entrada {label} {slot_id}",
+                        "gain_db": -16.0,
+                    }
                 )
-                payload["required_tags"] = [tag] if tag else []
-                sfx_payload.append(payload)
+            if target_events and sfx_records:
+                raw_sfx = fixtures._sfx_slots_with_gap(
+                    events=target_events,
+                    sfx_records=sfx_records,
+                    vault_enum=vault_enum,
+                    recipe=recipe,
+                    duration=resolved_duration,
+                )
+                for index, item in enumerate(raw_sfx):
+                    payload = dict(item)
+                    record = sfx_records[index % len(sfx_records)]
+                    tag = _pick_allowed_tag(
+                        record,
+                        vault_enum,
+                        ("sfx",),
+                        "sfx:whoosh",
+                    )
+                    payload["required_tags"] = [tag] if tag else []
+                    sfx_payload.append(payload)
     if getattr(recipe, "music_enabled", False) and music_records:
         raw_music = fixtures._music_slots(
             music_records=music_records,
@@ -4823,7 +5189,8 @@ def _install_pre_revised_job_state(
                 ),
             }
         )
-    timeline_path = layout.state_dir / f"{stem}_base_timeline.json"
+    engine_stem = f"{stem}_{engine}"
+    timeline_path = layout.state_dir / f"{engine_stem}_base_timeline.json"
     write_json_atomic(timeline_path, timeline)
     completed = ["cut", "decup"]
     optional_updates: dict[str, Any] = {}
@@ -4856,8 +5223,15 @@ def _install_pre_revised_job_state(
             **optional_updates,
         }
     )
-    canonical = layout.state_dir / f"{stem}_job_state.json"
+    canonical = layout.state_dir / f"{engine_stem}_job_state.json"
     write_json_atomic(canonical, updated)
+    for legacy_name in (
+        f"{stem}_base_timeline.json",
+        f"{stem}_job_state.json",
+    ):
+        legacy_path = layout.state_dir / legacy_name
+        if legacy_path != timeline_path and legacy_path != canonical:
+            legacy_path.unlink(missing_ok=True)
     (layout.state_dir / "studio_state.json").unlink(missing_ok=True)
     return canonical.resolve()
 
@@ -5086,6 +5460,76 @@ def _run_engine(
     job_path = Path(decup_report.job_state_path)
     _ensure_engine_job_inputs(job_path, inputs)
     job = read_json_model(job_path, JobState)
+    _plan_candidate = _plan_path_for_job_state(job_path)
+    _plan_verify = (
+        _read_json_object_safe(_plan_candidate)
+        if _plan_candidate is not None
+        else {}
+    )
+    _raw_verify = _plan_verify.get("verify_passed")
+    _verify_ok = _raw_verify is True
+    if _raw_verify is False:
+        _work_dir = (
+            _plan_candidate.parent
+            if _plan_candidate is not None
+            else decup_work_dir
+        )
+        try:
+            converged_result, convergence_warnings, convergence_attempts = (
+                studio._run_decup_protocol_convergence(
+                    engine=engine,  # type: ignore[arg-type]
+                    video_path=engine_input,
+                    work_dir=_work_dir,
+                    output_dir=engine_out,
+                    decup_profile="balanced",
+                    aspect_preset="landscape_16_9",
+                    glossary=[],
+                    auto_approve_clean=True,
+                    request_name="showcase_converge",
+                )
+            )
+        except Exception as exc:  # noqa: BLE001 - fail closed on convergence
+            raise ShowcaseError(
+                "verify_not_converged",
+                f"{type(exc).__name__}: {exc}",
+                stage="decup",
+            ) from exc
+        if (
+            not converged_result.ok
+            or converged_result.status != "completed"
+        ):
+            detail = "; ".join(
+                convergence_warnings
+                or converged_result.blocking_reasons
+                or ["verify_passed_false"]
+            )
+            raise ShowcaseError(
+                "verify_not_converged",
+                detail,
+                stage="decup",
+                details={
+                    "convergence_warnings": list(convergence_warnings),
+                    "attempts": convergence_attempts,
+                },
+            )
+        decup_report = decup_report.model_copy(
+            update={
+                "artifacts": {
+                    **dict(decup_report.artifacts or {}),
+                    "decup_convergence_warnings": list(
+                        convergence_warnings
+                    ),
+                    "decup_convergence_attempts": convergence_attempts,
+                }
+            }
+        )
+        if converged_result.job_state_path:
+            job_path = Path(converged_result.job_state_path)
+            _ensure_engine_job_inputs(job_path, inputs)
+            job = read_json_model(job_path, JobState)
+        _verify_ok = True
+    elif _raw_verify is None:
+        _verify_ok = True
     transcript_path = Path(job.edited_transcript_path)
     transcript = _read_json(transcript_path)
     duration = float(transcript.get("edited_duration_sec") or 0.0)
@@ -5274,6 +5718,14 @@ def _run_engine(
         ),
         "kdenlive_valid": True,
         "verify_passed": bool(real_verify_passed),
+        "verify_converged": bool(_verify_ok if _raw_verify is not False else real_verify_passed),
+        "decup_convergence_warnings": list(
+            (decup_report.artifacts or {}).get(
+                "decup_convergence_warnings", []
+            )
+        )
+        if isinstance(decup_report.artifacts, Mapping)
+        else [],
         "cut_plan_path": str(real_plan_path or ""),
         "metrics": {
             "edited_duration_sec": round(duration, 6),
@@ -5590,6 +6042,10 @@ def _build_comparison(
     report = report.model_copy(
         update={"execution_notes": execution_notes}
     )
+    verify_converged = all(
+        (engines.get(name) or {}).get("verify_passed") is not False
+        for name in ("vf_cut", "vf_decup")
+    )
     html_path = render_decup_comparison_html(
         report,
         showcase_out / "decup_comparison.html",
@@ -5599,7 +6055,9 @@ def _build_comparison(
     payload: dict[str, Any] = {
         "schema_version": 1,
         "ok": bool(
-            report.pipeline_ok and report.all_gates_passed
+            report.pipeline_ok
+            and report.all_gates_passed
+            and verify_converged
         ),
         "pipeline_ok": bool(report.pipeline_ok),
         "all_gates_passed": bool(report.all_gates_passed),
@@ -5656,6 +6114,7 @@ def _build_comparison(
             )
             for engine_name in ("vf_cut", "vf_decup")
         },
+        "verify_converged": bool(verify_converged),
         "word_diff": report.word_diff,
         "word_diff_total": report.word_diff_total,
         "warnings": report.warnings,
@@ -5810,12 +6269,278 @@ def _short_state_duration_seconds(
 
 
 
+_SHORT_CTA_PHRASES = (
+    "se inscreve",
+    "se inscreva",
+    "membro do canal",
+    "comenta aqui",
+    "deixa o like",
+    "deixa seu like",
+    "assista ao video completo",
+)
+_SHORT_NUMBER_RE = re.compile(
+    r"(?<![A-Za-zÀ-ÿ])(\d+(?:[.,]\d+)?)(?:\s*(%|x|k|mil|m))?(?![A-Za-zÀ-ÿ])",
+    re.IGNORECASE,
+)
+
+
+def _short_fold(text: str) -> str:
+    normalized = unicodedata.normalize("NFKD", str(text or "").casefold())
+    return "".join(
+        character
+        for character in normalized
+        if not unicodedata.combining(character)
+    )
+
+
+def _short_badge(short_name: str) -> str:
+    mapping = {
+        "short_derived_9x16": "Derivado",
+        "short_standalone_9x16": "Standalone",
+        "short_01": "Short 01",
+        "short_02": "Short 02",
+        "short_03": "Short 03",
+    }
+    if short_name in mapping:
+        return mapping[short_name]
+    cleaned = str(short_name or "short").replace("_", " ").strip()
+    return cleaned.title()[:24] or "Short"
+
+
+def _short_slug_label(short_name: str) -> str:
+    mapping = {
+        "short_derived_9x16": "Derivado do longo",
+        "short_standalone_9x16": "Vertical independente",
+        "short_01": "Destaque 01",
+        "short_02": "Destaque 02",
+        "short_03": "Destaque 03",
+    }
+    if short_name in mapping:
+        return mapping[short_name]
+    cleaned = str(short_name or "short").replace("_", " ").strip()
+    return cleaned.title() or "Short"
+
+
+def _short_phrase(
+    text: str,
+    *,
+    max_chars: int = 48,
+    fallback: str = "",
+) -> str:
+    normalized = " ".join(str(text or "").split()).strip(
+        " .,;:!?-–—"
+    )
+    if not normalized:
+        return fallback
+    if len(normalized) > max_chars:
+        cut = normalized[:max_chars]
+        boundary = cut.rfind(" ")
+        if boundary > max_chars // 3:
+            cut = cut[:boundary]
+        normalized = cut.rstrip(" .,;:!?-–—")
+    for index, character in enumerate(normalized):
+        if character.isalpha():
+            if character.islower():
+                normalized = (
+                    normalized[:index]
+                    + character.upper()
+                    + normalized[index + 1 :]
+                )
+            break
+    return normalized or fallback
+
+
+def _short_has_cta(text: str) -> bool:
+    folded = _short_fold(text)
+    return any(phrase in folded for phrase in _SHORT_CTA_PHRASES)
+
+
+def _load_short_transcript_sentences(
+    job_state_path: Path,
+    job_payload: Mapping[str, Any],
+    project_dir: Path,
+    short_name: str,
+) -> list[str]:
+    candidates: list[Path] = []
+    raw = str(job_payload.get("edited_transcript_path") or "").strip()
+    if raw:
+        raw_path = Path(raw).expanduser()
+        if raw_path.is_absolute():
+            candidates.append(raw_path)
+        else:
+            candidates.extend(
+                [
+                    job_state_path.parent / raw_path,
+                    project_dir / raw_path,
+                    project_dir / "_dados" / "state" / raw_path,
+                ]
+            )
+    slug = _short_state_slug(short_name)
+    candidates.extend(
+        [
+            project_dir / "_dados" / "state" / f"{slug}_edited_transcript.json",
+            job_state_path.parent / f"{slug}_edited_transcript.json",
+            project_dir / "edited_transcript.json",
+        ]
+    )
+    payload: Mapping[str, Any] = {}
+    for candidate in candidates:
+        if not candidate.is_file():
+            continue
+        loaded = _read_json_object_safe(candidate)
+        if loaded:
+            payload = loaded
+            break
+    raw_sentences = payload.get("sentences")
+    if not isinstance(raw_sentences, list):
+        return []
+    ordered: list[tuple[float, int, str]] = []
+    for index, item in enumerate(raw_sentences):
+        if not isinstance(item, Mapping):
+            continue
+        text = str(item.get("text") or "").strip()
+        if not text:
+            words = item.get("words")
+            if isinstance(words, list):
+                text = " ".join(
+                    str(word.get("word") or word.get("text") or "").strip()
+                    for word in words
+                    if isinstance(word, Mapping)
+                ).strip()
+        if not text:
+            continue
+        raw_start = item.get(
+            "edited_start_sec",
+            item.get("start_sec", item.get("start", 0.0)),
+        )
+        try:
+            start = float(raw_start)
+        except (TypeError, ValueError):
+            start = 0.0
+        ordered.append((start, index, text))
+    ordered.sort(key=lambda entry: (entry[0], entry[1]))
+    return [text for _start, _index, text in ordered]
+
+
+def _short_mograph_content(
+    *,
+    short_name: str,
+    sentences: Sequence[str],
+) -> dict[str, Any]:
+    digest = hashlib.sha256(short_name.encode("utf-8")).digest()
+    label = _short_slug_label(short_name)
+    badge = _short_badge(short_name)
+    clean_sentences = [
+        " ".join(str(sentence).split()).strip()
+        for sentence in sentences
+        if str(sentence or "").strip()
+        and not _short_has_cta(str(sentence))
+    ]
+    clean_sentences = [sentence for sentence in clean_sentences if sentence]
+    title_fallback = f"{label} em foco"
+    title = _short_phrase(
+        clean_sentences[0] if clean_sentences else "",
+        max_chars=44,
+        fallback=title_fallback,
+    )
+    callout_source = ""
+    for sentence in reversed(clean_sentences[1:]):
+        if sentence != title:
+            callout_source = sentence
+            break
+    if not callout_source and clean_sentences:
+        callout_source = clean_sentences[0]
+    callout_fallback = f"Veja {label} agora"
+    callout_text = _short_phrase(
+        callout_source,
+        max_chars=56,
+        fallback=callout_fallback,
+    )
+    if callout_text.casefold() == title.casefold():
+        callout_text = callout_fallback
+    metric_label = ""
+    metric_value: int | float = 0
+    metric_suffix = ""
+    for sentence in clean_sentences:
+        match = _SHORT_NUMBER_RE.search(sentence)
+        if match is None:
+            continue
+        raw_number = match.group(1).replace(",", ".")
+        try:
+            number = float(raw_number)
+        except ValueError:
+            continue
+        if not math.isfinite(number):
+            continue
+        suffix = (match.group(2) or "").strip()
+        if suffix.casefold() in {"k", "mil"}:
+            number *= 1000.0
+        elif suffix.casefold() == "m":
+            number *= 1_000_000.0
+        if suffix == "%":
+            metric_suffix = "%"
+        elif suffix.casefold() in {"x"}:
+            metric_suffix = "x"
+        metric_value = int(number) if float(number).is_integer() else round(number, 2)
+        metric_label = _short_phrase(
+            sentence,
+            max_chars=44,
+            fallback=label,
+        )
+        break
+    if not metric_label:
+        candidates = [
+            sentence
+            for sentence in clean_sentences
+            if sentence.casefold() != title.casefold()
+        ] or clean_sentences
+        impactful = (
+            max(
+                candidates,
+                key=lambda item: (
+                    item.count("!"),
+                    item.count("?"),
+                    len(item.split()),
+                    len(item),
+                ),
+            )
+            if candidates
+            else ""
+        )
+        metric_label = _short_phrase(
+            impactful,
+            max_chars=44,
+            fallback=f"Impacto {label}",
+        )
+        metric_value = 10 + int.from_bytes(digest[:2], "big") % 90
+        metric_suffix = "%"
+    return {
+        "title": title,
+        "callout": callout_text,
+        "metric_label": metric_label,
+        "metric_value": metric_value,
+        "metric_suffix": metric_suffix,
+        "badge": badge,
+    }
+
+
 def _showcase_short_mograph_specs(
     *,
     short_name: str,
     duration: float,
     profile: Any,
+    sentences: Sequence[str] = (),
 ) -> list[dict[str, Any]]:
+    content = _short_mograph_content(
+        short_name=short_name,
+        sentences=sentences,
+    )
+    title = str(content["title"])
+    callout_text = str(content["callout"])
+    metric_label = str(content["metric_label"])
+    metric_value = content["metric_value"]
+    metric_suffix = str(content["metric_suffix"])
+    badge = str(content["badge"])
     start_sec = min(0.15, max(0.0, duration * 0.1))
     end_sec = min(
         max(start_sec + 0.2, duration - 0.05),
@@ -5830,19 +6555,19 @@ def _showcase_short_mograph_specs(
             "template": "lower_third",
             "asset_id": f"{short_name}_lower_third",
             "render_params": {
-                "name": "VideoFlow Studio",
+                "name": title,
                 "role": profile.name,
-                "title": "VideoFlow Studio",
+                "title": title,
                 "subtitle": profile.name,
-                "kicker": "Short",
+                "kicker": badge,
                 "position": "bottom_left",
             },
             "params": {
-                "name": "VideoFlow Studio",
+                "name": title,
                 "role": profile.name,
-                "title": "VideoFlow Studio",
+                "title": title,
                 "subtitle": profile.name,
-                "kicker": "Short",
+                "kicker": badge,
                 "position": "bottom_left",
             },
             "start_sec": start_sec,
@@ -5868,16 +6593,16 @@ def _showcase_short_mograph_specs(
             "template": "kpi_counter",
             "asset_id": f"{short_name}_stat_card",
             "render_params": {
-                "label": "VideoFlow Studio",
-                "value": 100,
-                "suffix": "%",
-                "subtitle": "Short",
+                "label": metric_label,
+                "value": metric_value,
+                "suffix": metric_suffix,
+                "subtitle": title,
                 "alpha": True,
             },
             "params": {
-                "value_to": 100,
-                "label": "VideoFlow Studio",
-                "suffix": "%",
+                "value_to": metric_value,
+                "label": metric_label,
+                "suffix": metric_suffix,
                 "accent_color": "#FFD60A",
             },
             "start_sec": round(middle_start, 3),
@@ -5898,13 +6623,13 @@ def _showcase_short_mograph_specs(
             "template": "callout_box",
             "asset_id": f"{short_name}_callout_box",
             "render_params": {
-                "text": "Assista ao video completo",
-                "badge": "Short",
+                "text": callout_text,
+                "badge": badge,
                 "position": "bottom_center",
             },
             "params": {
-                "text": "Assista ao video completo",
-                "badge": "Short",
+                "text": callout_text,
+                "badge": badge,
                 "position": "bottom_center",
             },
             "start_sec": round(close_start, 3),
@@ -5913,6 +6638,93 @@ def _showcase_short_mograph_specs(
         }
     )
     return specs
+
+
+def _short_camera_fx_items(
+    *,
+    short_name: str,
+    duration: float,
+    recipe: Any = None,
+) -> list[dict[str, Any]]:
+    items: list[dict[str, Any]] = []
+    if short_name == "short_standalone_9x16":
+        fx_end = round(min(float(duration), 3.0), 3)
+        if fx_end > 0.05:
+            items.append(
+                {
+                    "asset_id": f"{short_name}_camera_fx_zoom_in",
+                    "kind": "camera_fx",
+                    "effect": "zoom_in",
+                    "start_sec": 0.0,
+                    "end_sec": fx_end,
+                    "approved": True,
+                    "aspect_preset": "portrait_9_16",
+                    "provider": "vf-mograph",
+                    "creator": "vf-mograph",
+                    "license": "generated",
+                }
+            )
+        return items
+    if short_name != "short_01" or duration < 20.0:
+        return items
+    allowed = [
+        str(effect)
+        for effect in (getattr(recipe, "allowed_camera_fx", ()) or ())
+        if str(effect).strip()
+    ]
+    preferred = [
+        effect
+        for effect in ("zoom_in", "zoom_out", "pan_left", "pan_right")
+        if not allowed or effect in allowed
+    ]
+    if len(preferred) < 4:
+        pool = allowed or [
+            "zoom_in",
+            "zoom_out",
+            "pan_left",
+            "pan_right",
+        ]
+        for effect in pool:
+            if effect not in preferred:
+                preferred.append(effect)
+            if len(preferred) >= 4:
+                break
+    while len(preferred) < 4:
+        preferred.append(preferred[len(preferred) % max(1, len(preferred))])
+    margin = min(0.5, max(0.05, float(duration) * 0.005))
+    clip_duration = min(4.5, max(3.0, float(duration) * 0.09))
+    available = max(0.0, float(duration) - 2.0 * margin)
+    if available < 4.0 * clip_duration:
+        clip_duration = max(3.0, available / 4.0)
+    gap = max(0.0, (available - 4.0 * clip_duration) / 3.0)
+    cursor = margin
+    for index, effect in enumerate(preferred[:4], start=1):
+        start = round(cursor, 3)
+        end = round(min(float(duration) - 0.05, cursor + clip_duration), 3)
+        if end - start >= 3.0 - 1e-6:
+            items.append(
+                {
+                    "asset_id": (
+                        f"{short_name}_camera_fx_{index}_{effect}"
+                    ),
+                    "kind": "camera_fx",
+                    "effect": effect,
+                    "start_sec": start,
+                    "end_sec": end,
+                    "approved": True,
+                    "aspect_preset": "portrait_9_16",
+                    "provider": "vf-mograph",
+                    "creator": "vf-mograph",
+                    "license": "generated",
+                }
+            )
+        cursor = end + gap
+    return items
+
+
+def _short_state_slug(short_name: str) -> str:
+    slug = str(short_name or "").strip() or "short"
+    return slug if slug.startswith("short_") else f"short_{slug}"
 
 
 def _enrich_showcase_short(
@@ -6026,12 +6838,20 @@ def _enrich_showcase_short(
         True if recipe is None else bool(getattr(recipe, "mograph_enabled", True))
     )
     info["mograph_required"] = bool(mograph_enabled)
+    short_state_slug = _short_state_slug(short_name)
     mograph_asset_id = f"{short_name}_lower_third"
     if mograph_enabled:
+        short_transcript_sentences = _load_short_transcript_sentences(
+            job_state_path,
+            job_payload,
+            project_dir,
+            short_name,
+        )
         mograph_specs = _showcase_short_mograph_specs(
             short_name=short_name,
             duration=duration,
             profile=profile,
+            sentences=short_transcript_sentences,
         )
         rendered_mographs: list[dict[str, Any]] = []
         mograph_failed = False
@@ -6165,73 +6985,17 @@ def _enrich_showcase_short(
         if not mograph_failed and rendered_mographs:
             items_path = (
                 layout.state_dir
-                / f"short_{short_name}_motion_items.json"
+                / f"{short_state_slug}_motion_items.json"
             )
             items_path.parent.mkdir(parents=True, exist_ok=True)
             motion_items = list(rendered_mographs)
-            if short_name == "short_standalone_9x16":
-                fx_end = round(
-                    min(float(duration), 3.0), 3
+            motion_items.extend(
+                _short_camera_fx_items(
+                    short_name=short_name,
+                    duration=duration,
+                    recipe=recipe,
                 )
-                if fx_end > 0.05:
-                    motion_items.append(
-                        {
-                            "asset_id": (
-                                f"{short_name}_camera_fx_zoom_in"
-                            ),
-                            "kind": "camera_fx",
-                            "effect": "zoom_in",
-                            "start_sec": 0.0,
-                            "end_sec": fx_end,
-                            "approved": True,
-                            "aspect_preset": "portrait_9_16",
-                            "provider": "vf-mograph",
-                            "creator": "vf-mograph",
-                            "license": "generated",
-                        }
-                    )
-            elif short_name == "short_01" and duration >= 20.0:
-                first_end = round(
-                    min(float(duration), max(1.5, duration * 0.22)), 3
-                )
-                second_start = round(
-                    min(
-                        max(first_end + 0.4, duration * 0.55),
-                        max(0.0, duration - 1.2),
-                    ),
-                    3,
-                )
-                second_end = round(
-                    min(
-                        float(duration) - 0.05,
-                        second_start + max(1.2, duration * 0.12),
-                    ),
-                    3,
-                )
-                for fx_index, (effect, fx_start, fx_end) in enumerate(
-                    (
-                        ("zoom_in", 0.0, first_end),
-                        ("zoom_out", second_start, second_end),
-                    ),
-                    start=1,
-                ):
-                    if fx_end > fx_start + 0.05:
-                        motion_items.append(
-                            {
-                                "asset_id": (
-                                    f"{short_name}_camera_fx_{fx_index}_{effect}"
-                                ),
-                                "kind": "camera_fx",
-                                "effect": effect,
-                                "start_sec": fx_start,
-                                "end_sec": fx_end,
-                                "approved": True,
-                                "aspect_preset": "portrait_9_16",
-                                "provider": "vf-mograph",
-                                "creator": "vf-mograph",
-                                "license": "generated",
-                            }
-                        )
+            )
             _write_json_atomic(items_path, motion_items)
             apply_args = [
                 "apply-stage",
@@ -6397,12 +7161,8 @@ def _enrich_showcase_short(
                 "start_sec": 0.0,
                 "end_sec": round(max(0.2, duration), 3),
                 "loop": False,
-                "base_gain_db": float(
-                    getattr(recipe, "music_base_gain_db", -18.0)
-                ),
-                "duck_gain_db": float(
-                    getattr(recipe, "music_duck_gain_db", -28.0)
-                ),
+                "base_gain_db": -18.0,
+                "duck_gain_db": -28.0,
                 "fade_in_sec": 1.0,
                 "fade_out_sec": 1.5,
                 "approved": True,
@@ -6472,15 +7232,16 @@ def _enrich_showcase_short(
                 3,
             )
             stem = sfx_path.stem.casefold()
-            category = (
-                "pop"
-                if "pop" in stem
-                else "click"
-                if "click" in stem
-                else "hit"
-                if "hit" in stem or "impact" in stem
-                else "whoosh"
-            )
+            if "pop" in stem:
+                category = "pop"
+            elif "click" in stem:
+                category = "click"
+            elif "hit" in stem or "impact" in stem:
+                category = "hit"
+            elif "whoosh" in stem or "swoosh" in stem:
+                category = "whoosh"
+            else:
+                category = ("whoosh", "click", "pop", "hit")[index % 4]
             uses_mograph_event = bool(index == 0 and mograph_enabled)
             placement: dict[str, Any] = {
                 "asset_id": f"{short_name}_sfx_{index + 1:02d}",
@@ -6504,13 +7265,13 @@ def _enrich_showcase_short(
     music_json_path: Path | None = None
     if music_placements:
         music_json_path = (
-            layout.state_dir / f"short_{short_name}_music.json"
+            layout.state_dir / f"{short_state_slug}_music.json"
         )
         music_json_path.parent.mkdir(parents=True, exist_ok=True)
         _write_json_atomic(music_json_path, music_placements)
     sfx_json_path: Path | None = None
     if sfx_placements:
-        sfx_json_path = layout.state_dir / f"short_{short_name}_sfx.json"
+        sfx_json_path = layout.state_dir / f"{short_state_slug}_sfx.json"
         sfx_json_path.parent.mkdir(parents=True, exist_ok=True)
         _write_json_atomic(sfx_json_path, sfx_placements)
     audio_args = [
@@ -6527,7 +7288,7 @@ def _enrich_showcase_short(
         "--voice-polish",
         profile.voice_polish,
         "--ducking-mode",
-        profile.ducking_mode,
+        "tight_adaptive",
         "--review",
     ]
     if source_video:
@@ -8225,6 +8986,18 @@ def _warning_stage_from_text(text: str) -> str:
     return "pipeline"
 
 
+def _normalize_showcase_warning(text: str) -> str:
+    from vf_orchestrator.runner import _normalize_prefixed_warning
+
+    return _normalize_prefixed_warning(str(text or ""))
+
+
+def _dedupe_showcase_warnings(values: Sequence[Any]) -> list[str]:
+    from vf_orchestrator.runner import _dedupe_prefixed_warnings
+
+    return _dedupe_prefixed_warnings(values)
+
+
 def _prefix_warning(text: str, stage_hint: str = "") -> str:
     cleaned = str(text or "").strip()
     if not cleaned:
@@ -8262,9 +9035,12 @@ def _collect_nested_warnings(report: Mapping[str, Any]) -> list[str]:
                         text = item.strip()
                         if not text:
                             continue
-                        collected.append(
+                        prefixed = (
                             text if is_root else _prefix_warning(text, stage_hint)
                         )
+                        normalized = _normalize_showcase_warning(prefixed)
+                        if normalized:
+                            collected.append(normalized)
                     continue
                 if isinstance(value, (Mapping, list, tuple)):
                     _walk(value, (*path, key))
@@ -8274,7 +9050,7 @@ def _collect_nested_warnings(report: Mapping[str, Any]) -> list[str]:
                     _walk(item, path)
 
     _walk(report, ())
-    return sorted(dict.fromkeys(collected))
+    return sorted(dict.fromkeys(_dedupe_showcase_warnings(collected)))
 
 
 def _validate_published_project(
@@ -8624,7 +9400,7 @@ def _write_dashboard(
     )
     content = (
         "<!doctype html>\n<html lang=\"pt-BR\"><head><meta charset=\"utf-8\">"
-        "<title>VideoFlow 1.0.7 — Showcase Dual</title>"
+        "<title>VideoFlow 1.0.8 — Showcase Dual</title>"
         "<style>body{font-family:system-ui,sans-serif;margin:24px;"
         "background:#0f172a;color:#f8fafc;}a{color:#38bdf8;}"
         "ul{line-height:1.9;}.composite-banner{padding:12px 16px;"
@@ -8634,7 +9410,7 @@ def _write_dashboard(
         ".composite-banner.fail{background:#fee2e2;}pre{white-space:pre-wrap;}"
         "</style></head><body>"
         f"{banner}"
-        "<h1>VideoFlow 1.0.7 — Showcase Dual</h1>"
+        "<h1>VideoFlow 1.0.8 — Showcase Dual</h1>"
         f"<p>Status composto: <strong>{_escape(composite_label)}</strong>"
         f" · melt_executed: {_escape(report.get('melt_executed'))}"
         f" · missing_effects: {_escape(report.get('missing_effects'))}</p>"
@@ -8806,9 +9582,7 @@ def _copy_review_and_motion_artifacts(
         if candidate.is_dir():
             engine_out = candidate
     reviews_dir = showcase_out / "_dados" / "revisao"
-    state_dir = showcase_out / "_dados" / "state"
     reviews_dir.mkdir(parents=True, exist_ok=True)
-    state_dir.mkdir(parents=True, exist_ok=True)
     paths: dict[str, str] = {}
     for review_name, label in (
         ("review_broll.html", "Revisão de B-roll"),
@@ -8841,19 +9615,24 @@ def _copy_review_and_motion_artifacts(
             if warning not in warnings_out:
                 warnings_out.append(warning)
         paths[review_name] = str(target.resolve())
+    if engine_out is None:
+        engine_out = _engine_output_dir(showcase_out, engine_name)
     motion_source: Path | None = None
-    if engine_out is not None:
-        for candidate in (
-            engine_out / "_dados" / "state" / "motion_apply_result.json",
-            engine_out / "motion_apply_result.json",
-        ):
-            if candidate.is_file():
-                motion_source = candidate
-                break
-    motion_target = state_dir / "motion_apply_result.json"
-    if motion_source is not None:
+    for candidate in (
+        engine_out / "_dados" / "state" / "motion_apply_result.json",
+        engine_out / "motion_apply_result.json",
+    ):
+        if candidate.is_file():
+            motion_source = candidate
+            break
+    motion_target = engine_out / "_dados" / "state" / "motion_apply_result.json"
+    motion_target.parent.mkdir(parents=True, exist_ok=True)
+    if (
+        motion_source is not None
+        and motion_source.resolve() != motion_target.resolve()
+    ):
         shutil.copyfile(motion_source, motion_target)
-    else:
+    elif motion_source is None:
         _write_json_atomic(
             motion_target,
             {
@@ -8867,6 +9646,9 @@ def _copy_review_and_motion_artifacts(
         warning = "motion_apply_result_missing"
         if warning not in warnings_out:
             warnings_out.append(warning)
+    (showcase_out / "_dados" / "state" / "motion_apply_result.json").unlink(
+        missing_ok=True
+    )
     paths["motion_apply_result.json"] = str(motion_target.resolve())
     return paths
 
@@ -9077,8 +9859,8 @@ def _write_youtube_upload_md(
     if generated_path is not None:
         text = generated_path.read_text(encoding="utf-8", errors="replace")
         _write_text_atomic(legacy_target, text)
-        _write_text_atomic(root_target, text)
-        return legacy_target, root_target
+        root_target.unlink(missing_ok=True)
+        return legacy_target, legacy_target
     credits_path = reports_dir / "CREDITS.md"
     credits_text = (
         credits_path.read_text(encoding="utf-8", errors="replace").strip()
@@ -9104,8 +9886,8 @@ def _write_youtube_upload_md(
     ]
     content = "\n".join(lines)
     _write_text_atomic(legacy_target, content)
-    _write_text_atomic(root_target, content)
-    return legacy_target, root_target
+    root_target.unlink(missing_ok=True)
+    return legacy_target, legacy_target
 
 
 def _write_legacy_deliverables(
@@ -9138,10 +9920,8 @@ def _write_legacy_deliverables(
         reports_dir / "CREDITS.md",
         attributions,
     )
-    credits_root = _write_credits_markdown(
-        showcase_out / "CREDITS.md",
-        attributions,
-    )
+    (showcase_out / "CREDITS.md").unlink(missing_ok=True)
+    credits_root = credits_legacy
     primary_engine = next(
         (
             engine
@@ -9248,6 +10028,8 @@ def _write_final_validation_report(
     composite_status: str,
     golden_failure_reasons: Mapping[str, Any] | None = None,
     retention_pacing: Mapping[str, Any] | None = None,
+    verify_passed: Mapping[str, Any] | None = None,
+    golden_passed: Mapping[str, Any] | None = None,
 ) -> tuple[Path, Path, dict[str, Any]]:
     reports_dir = showcase_out / "_dados" / "relatorios"
     reports_dir.mkdir(parents=True, exist_ok=True)
@@ -9305,6 +10087,80 @@ def _write_final_validation_report(
         )
     )
     ok = bool(pipeline_ok and all_gates_passed)
+    validation_errors = [
+        str(item).strip()
+        for item in errors
+        if str(item).strip()
+    ]
+    if ok and validation_errors:
+        ok = False
+    if not ok:
+        for engine_name in ("vf_cut", "vf_decup"):
+            if (
+                isinstance(verify_passed, Mapping)
+                and verify_passed.get(engine_name) is False
+            ):
+                reason = f"verify_passed_false:{engine_name}"
+                if reason not in validation_errors:
+                    validation_errors.append(reason)
+        if not all_gates_passed and isinstance(
+            golden_failure_reasons, Mapping
+        ):
+            golden_map = (
+                golden_passed
+                if isinstance(golden_passed, Mapping)
+                else {}
+            )
+            for engine_name, raw_reason in golden_failure_reasons.items():
+                if golden_map.get(engine_name) is True:
+                    continue
+                if golden_map.get(engine_name) is None and not raw_reason:
+                    continue
+                reasons = (
+                    [str(item) for item in raw_reason]
+                    if isinstance(raw_reason, (list, tuple))
+                    else [str(raw_reason)]
+                )
+                reasons = [item for item in reasons if item.strip()]
+                if not reasons:
+                    reasons = ["golden_failed"]
+                for reason in reasons:
+                    item = f"golden_passed_false:{engine_name}:{reason}"
+                    if item not in validation_errors:
+                        validation_errors.append(item)
+        if not validation_errors:
+            for engine_name, validation in (
+                published_validation.items()
+                if isinstance(published_validation, Mapping)
+                else ()
+            ):
+                if (
+                    isinstance(validation, Mapping)
+                    and validation.get("ok") is False
+                ):
+                    reason = f"long_validation_failed:{engine_name}"
+                    if reason not in validation_errors:
+                        validation_errors.append(reason)
+            for key, validation in (
+                shorts_validation.items()
+                if isinstance(shorts_validation, Mapping)
+                else ()
+            ):
+                if (
+                    isinstance(validation, Mapping)
+                    and validation.get("ok") is False
+                ):
+                    reason = f"shorts_validation_failed:{key}"
+                    if reason not in validation_errors:
+                        validation_errors.append(reason)
+        if not validation_errors:
+            for effect in missing_effects:
+                text_effect = str(effect).strip()
+                if text_effect and f"missing_effect:{text_effect}" not in validation_errors:
+                    validation_errors.append(f"missing_effect:{text_effect}")
+        if not validation_errors:
+            validation_errors.append("final_validation_failed")
+    validation_errors = list(dict.fromkeys(validation_errors))
     payload: dict[str, Any] = {
         "schema_version": 1,
         "ok": ok,
@@ -9359,8 +10215,10 @@ def _write_final_validation_report(
                 else ()
             )
         },
-        "errors": list(errors),
-        "warnings": sorted(dict.fromkeys(str(item) for item in warnings)),
+        "errors": validation_errors,
+        "warnings": sorted(
+            dict.fromkeys(_dedupe_showcase_warnings(warnings))
+        ),
         "missing_effects": list(missing_effects),
         "credits_path": str(Path(credits_path).resolve()) if credits_path else "",
     }
@@ -9368,8 +10226,8 @@ def _write_final_validation_report(
     root_target = showcase_out / "final_validation_report.json"
     payload["report_path"] = str(legacy_target.resolve())
     _write_json_atomic(legacy_target, payload)
-    _write_json_atomic(root_target, payload)
-    return legacy_target, root_target, payload
+    root_target.unlink(missing_ok=True)
+    return legacy_target, legacy_target, payload
 
 
 def _generate_synthetic_only_video(
@@ -10424,6 +11282,15 @@ def run_showcase(
             for _published_name, key in _LEGACY_PUBLISHED_KENLIVE_NAMES
             if key in shorts_state and bool(shorts_state.get(key))
         ]
+        for engine_name in ("vf_cut", "vf_decup"):
+            engine_summary = engines.get(engine_name)
+            if (
+                isinstance(engine_summary, Mapping)
+                and engine_summary.get("verify_passed") is False
+            ):
+                reason = f"verify_passed_false:{engine_name}"
+                if reason not in errors:
+                    errors.append(reason)
         pipeline_ok = bool(
             not missing_effects
             and not errors
@@ -10479,11 +11346,13 @@ def run_showcase(
         }
         final_warnings = sorted(
             dict.fromkeys(
-                [
-                    *warnings,
-                    *legacy_warnings,
-                    *_collect_nested_warnings(nested_warning_sources),
-                ]
+                _dedupe_showcase_warnings(
+                    [
+                        *warnings,
+                        *legacy_warnings,
+                        *_collect_nested_warnings(nested_warning_sources),
+                    ]
+                )
             )
         )
         final_warnings = [
@@ -10507,6 +11376,13 @@ def run_showcase(
                 composite_status=composite_status,
                 golden_failure_reasons=golden_failure_reasons,
                 retention_pacing=retention_pacing,
+                verify_passed={
+                    engine_name: (
+                        (engines.get(engine_name) or {}).get("verify_passed")
+                    )
+                    for engine_name in ("vf_cut", "vf_decup")
+                },
+                golden_passed=golden_passed,
             )
         )
         legacy_paths["final_validation_report"] = str(
@@ -10573,6 +11449,16 @@ def run_showcase(
             "offline": bool(offline),
             "stage_aborted": "",
             "decup_origin": dict(decup_origin),
+            "decup_convergence_warnings": [
+                str(item)
+                for engine_name in ("vf_cut", "vf_decup")
+                for item in (
+                    (engines.get(engine_name) or {}).get(
+                        "decup_convergence_warnings", []
+                    )
+                    or []
+                )
+            ],
             "manual_decisions": manual_decisions,
             "stages_summary": stages_summary,
             "stages_skipped": stages_skipped,

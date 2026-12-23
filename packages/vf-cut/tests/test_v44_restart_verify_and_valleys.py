@@ -367,3 +367,108 @@ def test_internal_restart_chain_tail_uses_single_trim_end() -> None:
     assert "excise_ranges" not in action
     assert action["trim_end_before_word_index"] == 5
     assert action["expected_end_before_word"] == "repeticao"
+
+
+def test_verify_ignores_broken_decimals_and_short_connectives() -> None:
+    seen = _heard("terminal bench 4 .1")
+    seen2 = _heard("versão 2 .2 e 4 .1 funcionando")
+    connective = _heard("a gente falou de de novo")
+
+    assert not any(
+        item.get("kind") == "consecutive_word"
+        for item in verify._heard_repetitions(seen, _mapping(), [])
+    )
+    assert not any(
+        item.get("kind") == "consecutive_word"
+        for item in verify._heard_repetitions(seen2, _mapping(), [])
+    )
+    assert not any(
+        item.get("kind") == "consecutive_word"
+        for item in verify._heard_repetitions(connective, _mapping(), [])
+    )
+
+
+def test_verify_ignores_repetition_already_covered_by_discard_range() -> None:
+    text = (
+        "cuidando para que ninguém precisasse "
+        "cuidando para ninguém usar"
+    )
+    clip = _clip(81, text)
+
+    repetitions = verify._heard_repetitions(
+        _heard(text),
+        _mapping(),
+        [clip],
+        discard_ranges=[
+            {"start_sec": 100.0, "end_sec": 101.0, "reason": "range"}
+        ],
+    )
+
+    assert not any(
+        item.get("kind") == "fuzzy_restart" for item in repetitions
+    )
+    assert all(
+        item.get("suggested_action") or item.get("discard_range_suggestion")
+        for item in repetitions
+    )
+
+
+def test_split_internal_dead_silences_cut_removes_long_silence() -> None:
+    from vf_cut import planner_build
+
+    media = models.MediaInfo(
+        path="source.mp4",
+        duration_sec=4.0,
+        width=640,
+        height=360,
+        fps_num=30,
+        fps_den=1,
+        sample_rate=models.SAMPLE_RATE,
+        channels=2,
+        total_frames=120,
+        has_audio=True,
+    )
+    segment = models.CutSegment(
+        clip_id="clip-000",
+        source_in_frame=0,
+        source_out_frame=60,
+        timeline_in_frame=0,
+        timeline_out_frame=60,
+        audio_source_in_sample=0,
+        audio_source_out_sample=models.seconds_to_samples(2.0),
+        audio_timeline_in_sample=0,
+        audio_timeline_out_sample=models.seconds_to_samples(2.0),
+        fade_in_samples=0,
+        fade_out_samples=0,
+        first_word_start_sample=models.seconds_to_samples(0.1),
+        last_word_end_sample=models.seconds_to_samples(1.9),
+        applied_join_in="hard",
+    )
+    rms = np.full(400, -20.0, dtype=np.float64)
+    rms[85:170] = -60.0
+
+    split = planner_build._split_internal_dead_silences_cut(
+        [segment],
+        rms,
+        media=media,
+    )
+
+    assert len(split) == 2
+    assert split[0].timeline_out_frame == split[1].timeline_in_frame
+    assert split[0].fade_out_samples > 0
+    assert split[1].fade_in_samples > 0
+    kept_seconds = sum(
+        (item.audio_source_out_sample - item.audio_source_in_sample)
+        / models.SAMPLE_RATE
+        for item in split
+    )
+    assert kept_seconds <= 2.0 - 0.5
+
+    breath = np.full(400, -20.0, dtype=np.float64)
+    breath[100:135] = -60.0
+    kept = planner_build._split_internal_dead_silences_cut(
+        [segment],
+        breath,
+        media=media,
+    )
+    assert len(kept) == 1

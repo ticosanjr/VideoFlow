@@ -2230,3 +2230,58 @@ def test_cli_plan_forwards_align_scope_crossfade_and_fallback_reasons(
         item == "residual_repetitions=1" for item in reasons
     )
     assert any(item == "dead_silences=2" for item in reasons)
+
+
+def test_build_cut_plan_classifies_long_silent_gaps_and_drops_static_pause(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    active_dir = tmp_path / "active"
+    media, _graph, work = _verify_planner_work(active_dir)
+    calls: list[tuple[str, float, float]] = []
+
+    def active_probe(
+        video_path: str,
+        start_sec: float,
+        end_sec: float,
+    ) -> tuple[float | None, str]:
+        calls.append((video_path, start_sec, end_sec))
+        return 4.2, "active_visual_broll"
+
+    monkeypatch.setattr(planner, "probe_gap_visual_activity", active_probe)
+    active_plan = planner.build_cut_plan(
+        work,
+        verify_audio=False,
+        inspect_long_gaps=True,
+        auto_apply_safe_actions=False,
+        auto_drop_hallucinations=False,
+    )
+    assert active_plan.long_silent_gaps
+    assert calls
+    assert all(
+        gap.visual_kind != "unchecked"
+        for gap in active_plan.long_silent_gaps
+    )
+    assert all(
+        gap.visual_kind == "active_visual_broll"
+        for gap in active_plan.long_silent_gaps
+    )
+
+    static_dir = tmp_path / "static"
+    media_static, _graph_static, work_static = _verify_planner_work(
+        static_dir
+    )
+    monkeypatch.setattr(
+        planner,
+        "probe_gap_visual_activity",
+        lambda *_args, **_kwargs: (0.0, "static_pause"),
+    )
+    static_plan = planner.build_cut_plan(
+        work_static,
+        verify_audio=False,
+        inspect_long_gaps=True,
+        auto_apply_safe_actions=False,
+        auto_drop_hallucinations=False,
+    )
+    assert static_plan.long_silent_gaps == []
+    assert media.path != media_static.path

@@ -23,6 +23,7 @@ from vf_core.contracts import (
     AspectPreset,
     AssetEntry,
     AssetTimingMeta,
+    AudioEnvelope,
     EditedTranscript,
     JobState,
     ReviewItem,
@@ -64,7 +65,6 @@ from .ducking import (
     build_ducking_keyframes,
     build_looped_music_segments,
     build_multi_track_music_segments,
-    build_playlist_music_segments,
     build_speech_intervals,
 )
 from .models import (
@@ -121,22 +121,176 @@ def _prepare_job_copy(job_path: Path, output_dir: Path) -> Path:
     return resolve_or_copy_job_state(job_path, output_dir)
 
 
-def _load_transcript(
+def _job_json_search_dirs(
     job: JobState,
     job_path: Path,
-    transcript_path: Path | None,
-) -> EditedTranscript:
-    raw = str(transcript_path) if transcript_path is not None else job.edited_transcript_path
-    if not raw:
-        raise FileNotFoundError("transcript_not_found")
-    path = _resolve_path(job_path.parent, raw)
-    if not path.is_file():
-        raise FileNotFoundError("transcript_not_found")
+    *,
+    original_job_dir: Path | None = None,
+    output: Path | None = None,
+) -> list[Path]:
+    dirs: list[Path] = []
+
+    def add(path: Path | None) -> None:
+        if path is None:
+            return
+        candidate = Path(path).expanduser()
+        try:
+            resolved = candidate.resolve()
+        except OSError:
+            resolved = candidate
+        if resolved.is_dir() and resolved not in dirs:
+            dirs.append(resolved)
+
+    state_parent = job_path.parent
+    add(state_parent)
+    add(state_parent.parent)
+    if state_parent.name == "state" and state_parent.parent.name == "_dados":
+        project = state_parent.parent.parent
+        add(project)
+        add(project / "_dados")
+        add(project / "_dados" / "state")
+    raw_project = str(getattr(job, "project_dir", "") or "").strip()
+    if raw_project:
+        project = Path(raw_project).expanduser()
+        add(project)
+        add(project / "_dados")
+        add(project / "_dados" / "state")
+    if output is not None:
+        add(Path(output))
+        add(Path(output) / "_dados")
+        add(Path(output) / "_dados" / "state")
+    if original_job_dir is not None:
+        add(original_job_dir)
+        add(original_job_dir / "_dados")
+        add(original_job_dir / "_dados" / "state")
+        add(original_job_dir.parent)
+    return dirs
+
+
+def _candidate_from_raw(
+    raw: str | Path,
+    *,
+    bases: Sequence[Path],
+) -> list[Path]:
+    candidate = Path(raw).expanduser()
+    if candidate.is_absolute():
+        return [candidate]
+    seen: set[Path] = set()
+    result: list[Path] = []
+    for base in [*bases, Path.cwd()]:
+        resolved = base / candidate
+        if resolved not in seen:
+            seen.add(resolved)
+            result.append(resolved)
+    return result
+
+
+def _read_transcript_candidate(path: Path) -> EditedTranscript:
     try:
         return read_json_model(path, EditedTranscript)
     except (ValidationError, ValueError) as exc:
         raise ValueError("invalid_transcript_schema") from exc
 
+
+def _load_transcript(
+    job: JobState,
+    job_path: Path,
+    transcript_path: Path | None,
+    *,
+    original_job_dir: Path | None = None,
+    output: Path | None = None,
+) -> EditedTranscript:
+    search_dirs = _job_json_search_dirs(
+        job,
+        job_path,
+        original_job_dir=original_job_dir,
+        output=output,
+    )
+    bases = [job_path.parent, *search_dirs]
+    candidates: list[Path] = []
+    seen: set[Path] = set()
+
+    def add_candidate(candidate: Path) -> None:
+        if candidate not in seen:
+            seen.add(candidate)
+            candidates.append(candidate)
+
+    if transcript_path is not None:
+        for candidate in _candidate_from_raw(transcript_path, bases=bases):
+            add_candidate(candidate)
+    if str(job.edited_transcript_path or "").strip():
+        for candidate in _candidate_from_raw(
+            job.edited_transcript_path,
+            bases=bases,
+        ):
+            add_candidate(candidate)
+    for directory in search_dirs:
+        add_candidate(directory / "edited_transcript.json")
+    for candidate in candidates:
+        if candidate.is_file():
+            return _read_transcript_candidate(candidate)
+    for directory in search_dirs:
+        for candidate in sorted(directory.glob("*edited_transcript.json")):
+            if candidate.is_file():
+                return _read_transcript_candidate(candidate)
+    raise FileNotFoundError("transcript_not_found")
+
+
+def _load_audio_envelope_with_fallback(
+    job: JobState,
+    job_path: Path,
+    *,
+    original_job_dir: Path | None = None,
+    output: Path | None = None,
+) -> AudioEnvelope | None:
+    try:
+        envelope = load_audio_envelope(job)
+    except (OSError, ValueError, ValidationError):
+        envelope = None
+    if envelope is not None:
+        return envelope
+    search_dirs = _job_json_search_dirs(
+        job,
+        job_path,
+        original_job_dir=original_job_dir,
+        output=output,
+    )
+    bases = [job_path.parent, *search_dirs]
+    candidates: list[Path] = []
+    seen: set[Path] = set()
+
+    def add_candidate(candidate: Path) -> None:
+        if candidate not in seen:
+            seen.add(candidate)
+            candidates.append(candidate)
+
+    raw_field = str(getattr(job, "audio_envelope_path", "") or "").strip()
+    if raw_field:
+        for candidate in _candidate_from_raw(raw_field, bases=bases):
+            add_candidate(candidate)
+    for directory in search_dirs:
+        add_candidate(directory / "edited_audio_envelope.json")
+        add_candidate(directory / "audio_envelope.json")
+    for candidate in candidates:
+        if not candidate.is_file():
+            continue
+        try:
+            return read_json_model(candidate, AudioEnvelope)
+        except (OSError, ValueError, ValidationError):
+            continue
+    for directory in search_dirs:
+        for pattern in (
+            "*edited_audio_envelope.json",
+            "*audio_envelope.json",
+        ):
+            for candidate in sorted(directory.glob(pattern)):
+                if not candidate.is_file():
+                    continue
+                try:
+                    return read_json_model(candidate, AudioEnvelope)
+                except (OSError, ValueError, ValidationError):
+                    continue
+    return None
 
 def _load_base_timeline(job: JobState, job_path: Path) -> BaseTimeline:
     if job.base_timeline_path:
@@ -192,6 +346,8 @@ def _prepare_music_file(
     local: Path,
     dest: Path,
     target_lufs: float,
+    *,
+    shared_cache_dir: str | Path | None = None,
 ) -> tuple[Path, Any]:
     # The bed is normalized to the dialogue target; placement gains
     # live exclusively in the volume keyframes (absolute dB), so the
@@ -201,9 +357,14 @@ def _prepare_music_file(
             local,
             dest,
             target_lufs=float(target_lufs),
+            shared_cache_dir=shared_cache_dir,
         )
     except ValueError:
-        return prepare_audio_wav(local, dest)
+        return prepare_audio_wav(
+            local,
+            dest,
+            shared_cache_dir=shared_cache_dir,
+        )
 
 
 def _tile_short_music_wav(
@@ -470,6 +631,35 @@ def _derive_music_asset_id(
     return placement.model_copy(update={"asset_id": derived})
 
 
+def _music_spans_contiguous(
+    resolved_music: Sequence[tuple[MusicPlacement, Path]],
+    edited_duration: float,
+) -> bool:
+    if len(resolved_music) < 2 or edited_duration <= 0.0:
+        return False
+    spans: list[tuple[float, float]] = []
+    for placement, _local in resolved_music:
+        start = float(placement.start_sec)
+        end = (
+            float(placement.end_sec)
+            if float(placement.end_sec) != 0.0
+            else float(edited_duration)
+        )
+        end = min(end, float(edited_duration))
+        if end <= start:
+            return False
+        spans.append((start, end))
+    spans.sort()
+    if spans[0][0] > 0.05:
+        return False
+    if spans[-1][1] < float(edited_duration) - 0.15:
+        return False
+    for previous, current in zip(spans, spans[1:], strict=False):
+        if current[0] > previous[1] + 0.15:
+            return False
+    return True
+
+
 def _aspect_preset_for_profile(profile: KdenliveProfile) -> AspectPreset:
     if profile.height > profile.width:
         return "portrait_9_16"
@@ -483,6 +673,21 @@ def _deterministic_gain_jitter_db(asset_key: str, occurrence: int) -> float:
     digest = hashlib.sha256(material).digest()
     unit = int.from_bytes(digest[:8], "big") / float((1 << 64) - 1)
     return round(-1.5 + unit * 3.0, 4)
+
+
+_SHORT_SFX_CATEGORY_GAIN_DB: dict[str, float] = {
+    "whoosh": -18.0,
+    "riser": -18.0,
+    "hit": -14.0,
+    "click": -20.0,
+    "pop": -18.0,
+    "typewriter": -20.0,
+    "shutter": -18.0,
+    "sub_drop": -16.0,
+    "ding": -18.0,
+    "glitch": -18.0,
+    "ambience": -24.0,
+}
 
 
 def _vault_asset_id_for(placement: Any) -> int:
@@ -962,6 +1167,8 @@ def apply_audio_project(
             job,
             job_path,
             Path(transcript_path) if transcript_path else None,
+            original_job_dir=original_job_dir,
+            output=output,
         )
     else:
         video = Path(str(video_path)).expanduser().resolve()
@@ -976,7 +1183,12 @@ def apply_audio_project(
     if ducking_mode is None:
         ducking_mode = channel_profile.ducking_mode
     _voice_only_profile = not channel_profile.music_enabled and not channel_profile.sfx_enabled
-    audio_envelope = load_audio_envelope(job)
+    audio_envelope = _load_audio_envelope_with_fallback(
+        job,
+        job_path,
+        original_job_dir=original_job_dir,
+        output=output,
+    )
     catalog_bases = [output, job_path.parent]
     if original_job_dir is not None:
         catalog_bases.append(original_job_dir)
@@ -1122,16 +1334,15 @@ def apply_audio_project(
     review_items: list[ReviewItem] = []
     used_ids: set[str] = set()
 
-    auto_multi_track = bool(
-        music_tracks is not None
-        and len(resolved_music) >= 2
-        and all(
-            float(pl.start_sec) == 0.0 and float(pl.end_sec) == 0.0
-            for pl, _loc in resolved_music
+    playlist_spans: dict[int, list[tuple[int, float, float, float, float]]] = {}
+    _multi_track_playlist = bool(
+        len(resolved_music) >= 2
+        and (
+            music_tracks is not None
+            or _music_spans_contiguous(resolved_music, edited_duration)
         )
     )
-    playlist_spans: dict[int, list[tuple[int, float, float, float, float]]] = {}
-    if music_tracks is not None and len(resolved_music) >= 2:
+    if _multi_track_playlist:
         _durations = [
             float(probe_media(local).duration_sec) for _placement, local in resolved_music
         ]
@@ -1141,37 +1352,43 @@ def apply_audio_project(
             for pl, _loc in resolved_music
         )
         _total_end = min(_total_end, edited_duration)
-        if auto_multi_track:
-            _playlist_segments = build_multi_track_music_segments(
-                _durations,
-                _total_start,
-                _total_end,
-                loop_fade_sec=0.05,
-                crossfade_sec=0.35,
-                fps_num=profile.fps_num,
-                fps_den=profile.fps_den,
-            )
-        else:
-            _playlist_segments = build_playlist_music_segments(
-                _durations,
-                _total_start,
-                _total_end,
-                crossfade_sec=float(crossfade_sec),
-                fps_num=profile.fps_num,
-                fps_den=profile.fps_den,
-            )
+        _playlist_segments = build_multi_track_music_segments(
+            _durations,
+            _total_start,
+            _total_end,
+            loop_fade_sec=0.05,
+            crossfade_sec=0.35,
+            fade_in_sec=float(resolved_music[0][0].fade_in_sec),
+            fade_out_sec=float(resolved_music[-1][0].fade_out_sec),
+            fps_num=profile.fps_num,
+            fps_den=profile.fps_den,
+        )
         for _seg in _playlist_segments:
             playlist_spans.setdefault(_seg[0], []).append(_seg)
+    music_uids = [
+        _unique_id(placement.asset_id, used_ids)
+        for placement, _local in resolved_music
+    ]
+    music_cancel = threading.Event()
 
-    for music_index, (placement, local) in enumerate(resolved_music):
-        uid = _unique_id(placement.asset_id, used_ids)
+    def _prepare_music_job(
+        item: tuple[int, MusicPlacement, Path, str],
+    ) -> tuple[int, Path, Any]:
+        if music_cancel.is_set():
+            raise RuntimeError("music_prepare_cancelled")
+        music_index, placement, local, uid = item
         prepared, probe = _prepare_music_file(
             local,
             assets_dir / f"{uid}.wav",
             dialogue_target_lufs,
+            shared_cache_dir=shared_cache_dir,
         )
         start_sec = float(placement.start_sec)
-        end_sec = float(placement.end_sec) if placement.end_sec != 0.0 else edited_duration
+        end_sec = (
+            float(placement.end_sec)
+            if placement.end_sec != 0.0
+            else edited_duration
+        )
         end_sec = min(end_sec, edited_duration)
         music_path = prepared
         music_probe = probe
@@ -1198,6 +1415,55 @@ def apply_audio_project(
                     "duration_sec": tiled_duration_sec,
                 }
             )
+        return music_index, music_path, music_probe
+
+    music_jobs = [
+        (music_index, placement, local, music_uids[music_index])
+        for music_index, (placement, local) in enumerate(resolved_music)
+    ]
+    music_prepared: dict[int, tuple[Path, Any]] = {}
+    if len(music_jobs) <= 1:
+        for item in music_jobs:
+            music_index, music_path, music_probe = _prepare_music_job(item)
+            music_prepared[music_index] = (music_path, music_probe)
+    elif music_jobs:
+        music_errors: dict[int, BaseException] = {}
+        with ThreadPoolExecutor(
+            max_workers=min(4, os.cpu_count() or 2, len(music_jobs))
+        ) as executor:
+            futures = {
+                executor.submit(_prepare_music_job, item): item[0]
+                for item in music_jobs
+            }
+            for future in as_completed(futures):
+                music_index = futures[future]
+                if future.cancelled():
+                    continue
+                try:
+                    _idx, music_path, music_probe = future.result()
+                    music_prepared[_idx] = (music_path, music_probe)
+                except RuntimeError as exc:
+                    if str(exc) == "music_prepare_cancelled":
+                        continue
+                    music_errors[music_index] = exc
+                    music_cancel.set()
+                    for pending in futures:
+                        pending.cancel()
+                except BaseException as exc:  # noqa: BLE001
+                    music_errors[music_index] = exc
+                    music_cancel.set()
+                    for pending in futures:
+                        pending.cancel()
+        if music_errors:
+            first_index = min(music_errors)
+            raise music_errors[first_index]
+
+    for music_index, (placement, _local) in enumerate(resolved_music):
+        uid = music_uids[music_index]
+        music_path, music_probe = music_prepared[music_index]
+        start_sec = float(placement.start_sec)
+        end_sec = float(placement.end_sec) if placement.end_sec != 0.0 else edited_duration
+        end_sec = min(end_sec, edited_duration)
         _in_playlist = music_index in playlist_spans
         if _in_playlist:
             raw_segments = playlist_spans[music_index]
@@ -1212,18 +1478,20 @@ def apply_audio_project(
                 fps_num=profile.fps_num,
                 fps_den=profile.fps_den,
             )
-        _playlist_first_track = _in_playlist and music_index == min(playlist_spans)
-        _playlist_last_track = _in_playlist and music_index == max(playlist_spans)
         for index, segment in enumerate(segments):
             seg_start, seg_end, seg_fade_in, seg_fade_out = segment
-            is_first = index == 0 and (
-                not _in_playlist or _playlist_first_track
-            )
-            is_last = index == len(segments) - 1 and (
-                not _in_playlist or _playlist_last_track
-            )
-            fade_in_sec = placement.fade_in_sec if is_first else seg_fade_in
-            fade_out_sec = placement.fade_out_sec if is_last else seg_fade_out
+            if _in_playlist:
+                fade_in_sec = seg_fade_in
+                fade_out_sec = seg_fade_out
+            else:
+                fade_in_sec = (
+                    placement.fade_in_sec if index == 0 else seg_fade_in
+                )
+                fade_out_sec = (
+                    placement.fade_out_sec
+                    if index == len(segments) - 1
+                    else seg_fade_out
+                )
             effective_base_gain = max(
                 -48.0,
                 min(
@@ -1338,10 +1606,12 @@ def apply_audio_project(
             src_path,
             dest_path,
             kind="sfx",
+            shared_cache_dir=shared_cache_dir,
         )
         cached_envelope = read_prepared_audio_envelope(
             src_path,
             kind="sfx",
+            shared_cache_dir=shared_cache_dir,
         )
         if cached_envelope is not None:
             leading_silence, peak_offset = cached_envelope
@@ -1418,7 +1688,9 @@ def apply_audio_project(
             sfx_prepared[item[0]] = _prepare_sfx_job(item)
     else:
         sfx_errors: dict[tuple[str, bool], BaseException] = {}
-        with ThreadPoolExecutor(max_workers=3) as executor:
+        with ThreadPoolExecutor(
+            max_workers=min(4, os.cpu_count() or 2, len(sfx_jobs))
+        ) as executor:
             futures = {
                 executor.submit(_prepare_sfx_job, item): item[0] for item in sfx_jobs.items()
             }
@@ -1532,7 +1804,32 @@ def apply_audio_project(
         occurrence = sfx_occurrence_by_key.get(odd_key, 0)
         sfx_occurrence_by_key[odd_key] = occurrence + 1
         explicit_gain = "gain_db" in getattr(placement, "model_fields_set", set())
-        if vault_asset_id > 0 or not explicit_gain:
+        if _is_short_output:
+            category = _infer_sfx_category(
+                placement_category=placement.category,
+                display_text=" ".join(
+                    [
+                        str(placement.title or ""),
+                        str(placement.reason or ""),
+                        Path(str(placement.local_path or _local)).stem,
+                    ]
+                ),
+            )
+            category_gain = _SHORT_SFX_CATEGORY_GAIN_DB.get(category)
+            if category_gain is not None:
+                effective_gain = category_gain
+            jitter = float(placement.gain_jitter_db)
+            if abs(jitter) < 1e-9:
+                jitter = _deterministic_gain_jitter_db(
+                    f"short:{category}:{odd_key}",
+                    occurrence,
+                )
+            jitter = max(-1.5, min(1.5, jitter))
+            effective_gain = max(
+                -21.0,
+                min(-14.0, effective_gain + jitter),
+            )
+        elif vault_asset_id > 0 or not explicit_gain:
             jitter = float(placement.gain_jitter_db)
             if abs(jitter) < 1e-9:
                 jitter = _deterministic_gain_jitter_db(

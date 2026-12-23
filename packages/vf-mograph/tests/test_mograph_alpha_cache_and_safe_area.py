@@ -465,8 +465,15 @@ def test_camera_fx_cli_and_pan_effects_without_browser(
         width=640,
         height=360,
     )
-    assert int(left[0]["x"]) < int(left[-1]["x"])
-    assert int(right[0]["x"]) > int(right[-1]["x"])
+    for keyframes in (left, right):
+        for edge in (keyframes[0], keyframes[-1]):
+            assert int(edge["x"]) == 0
+            assert int(edge["y"]) == 0
+            assert int(edge["width"]) == 640
+            assert int(edge["height"]) == 360
+            assert float(edge["rotation"]) == 0.0
+    assert int(left[1]["x"]) < int(left[-2]["x"])
+    assert int(right[1]["x"]) > int(right[-2]["x"])
 
     def forbidden(*_args: object, **_kwargs: object) -> object:
         raise AssertionError("browser must not be instantiated")

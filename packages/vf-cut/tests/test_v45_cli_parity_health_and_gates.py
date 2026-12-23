@@ -3153,3 +3153,44 @@ def test_cut_export_fails_closed_on_stale_transcript_drift(
     )
     assert payload["ok"] is False
     assert payload["error_code"] == "transcript_duration_drift"
+
+
+def test_rhetorical_parallel_enumeration_is_not_internal_restart() -> None:
+    text = (
+        "Todos os modelos, todos os big techs, "
+        "todos os grandes laboratórios"
+    )
+    assert asr._detect_internal_restart(text) is False
+    assert asr._detect_internal_restart("cada modelo, cada empresa, cada time") is False
+    assert (
+        asr._detect_internal_restart(
+            "Todos os modelos, todos os modelos falharam"
+        )
+        is True
+    )
+    assert (
+        asr._detect_internal_restart(
+            "você não vai... você não vai conseguir abrir"
+        )
+        is True
+    )
+
+
+def test_high_vad_content_clip_is_protected_from_acoustic_hallucination() -> None:
+    protected = models.AtomicClip(
+        clip_id=1,
+        start_sample=0,
+        end_sample=models.seconds_to_samples(0.5),
+        text="modelos grandes",
+        vad_speech_prob=0.92,
+    )
+    isolated_low_vad = models.AtomicClip(
+        clip_id=2,
+        start_sample=models.seconds_to_samples(5.0),
+        end_sample=models.seconds_to_samples(5.5),
+        text="modelos grandes",
+        vad_speech_prob=0.20,
+    )
+    asr._mark_clip_flags([protected, isolated_low_vad])
+    assert "HALLUCINATION" not in protected.flags
+    assert "HALLUCINATION" in isolated_low_vad.flags

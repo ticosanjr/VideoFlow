@@ -1441,3 +1441,104 @@ def test_is_cuda_oom_is_strict() -> None:
     assert not aligner._is_cuda_oom("No CUDA GPUs are available")
     assert not aligner._is_cuda_oom("generic runtime error")
     assert not aligner._is_cuda_oom(None)
+
+
+def _graph_node(index: int, text: str, start: int) -> models.WordNode:
+    return models.WordNode(
+        word_id=index,
+        clip_id=0,
+        index_in_clip=index,
+        text=text,
+        norm_text="".join(ch for ch in text.lower() if ch.isalnum()),
+        phonetic_start_sample=start,
+        phonetic_end_sample=start + 4000,
+        acoustic_start_sample=start,
+        acoustic_end_sample=start + 4000,
+        align_score=1.0,
+        align_source="mms",
+        flags=[],
+    )
+
+
+def _graph_tokens(tokens: list[str]) -> models.WordGraph:
+    from vf_decup import graph as graph_module
+
+    nodes = [
+        _graph_node(index, token, index * 4000)
+        for index, token in enumerate(tokens)
+    ]
+    rms = np.full(500, -20.0, dtype=np.float64)
+    hf = np.full(500, -80.0, dtype=np.float64)
+    return graph_module.build_word_graph(
+        nodes,
+        [],
+        rms,
+        hf,
+        media_samples=48000 * 2,
+    )
+
+
+def test_broken_decimals_do_not_trigger_internal_stutter() -> None:
+    for tokens in (
+        ["DeepSWE", "1", ".1"],
+        ["terminal", "bench", "4", ".1"],
+    ):
+        built = _graph_tokens(tokens)
+        assert all(
+            "INTERNAL_STUTTER" not in word.flags for word in built.words
+        ), tokens
+        assert all(
+            "INTERNAL_STUTTER" not in clip.flags for clip in built.clips
+        ), tokens
+
+
+def test_real_word_stutter_still_triggers_internal_stutter_decup() -> None:
+    built = _graph_tokens(["a", "gente", "falou", "do", "do", "modelo"])
+    assert "INTERNAL_STUTTER" in built.words[3].flags
+    assert "INTERNAL_STUTTER" in built.words[4].flags
+    assert "INTERNAL_STUTTER" in built.clips[0].flags
+
+
+def test_repeated_ahem_marks_hallucination_not_stutter_in_decup() -> None:
+    built = _graph_tokens(["Ahem", "ahem", "ahem"])
+    assert "HALLUCINATION" in built.clips[0].flags
+    assert all("HALLUCINATION" in word.flags for word in built.words)
+    assert all(
+        "INTERNAL_STUTTER" not in word.flags for word in built.words
+    )
+    assert "INTERNAL_STUTTER" not in built.clips[0].flags
+
+
+def test_ahem_with_real_content_is_not_hallucination_in_decup() -> None:
+    built = _graph_tokens(["Ahem,", "vamos", "começar", "a", "aula", "de", "hoje"])
+    assert all("HALLUCINATION" not in word.flags for word in built.words)
+    assert all("HALLUCINATION" not in clip.flags for clip in built.clips)
+
+
+def test_clean_sentences_never_get_internal_stutter_flag() -> None:
+    sentences = [
+        (
+            "Nos testes oficiais que saíram ontem, principalmente em "
+            "programação pesada, que é o DeepSWE."
+        ),
+        "E foi por isso que...",
+    ]
+    for sentence in sentences:
+        built = _graph_tokens(sentence.split())
+        assert all(
+            "INTERNAL_STUTTER" not in word.flags for word in built.words
+        ), sentence
+        assert all(
+            "INTERNAL_STUTTER" not in clip.flags for clip in built.clips
+        ), sentence
+
+
+def test_single_char_and_numeric_adjacency_is_not_internal_stutter() -> None:
+    for tokens in (
+        ["a", "a", "modelo"],
+        ["1", "1", "modelo"],
+    ):
+        built = _graph_tokens(tokens)
+        assert all(
+            "INTERNAL_STUTTER" not in clip.flags for clip in built.clips
+        ), tokens

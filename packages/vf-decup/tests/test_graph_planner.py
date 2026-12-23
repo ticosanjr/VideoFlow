@@ -1877,3 +1877,131 @@ def test_balanced_retake_drop_preserves_unique_content_words() -> None:
     )
     assert dropped == 0
     assert all(not word.dropped for word in word_nodes)
+
+
+def test_balanced_opening_sentence_never_truncated_to_tail(
+    tmp_path: Path,
+) -> None:
+    media = _media(tmp_path, total_frames=900)
+    rms = np.full(900, -20.0, dtype=np.float64)
+    hf = np.full(900, -80.0, dtype=np.float64)
+    nodes: list[models.WordNode] = []
+
+    def add_sentence(
+        tokens: list[str],
+        start_sample: int,
+        end_sample: int,
+    ) -> None:
+        span = max(1, (end_sample - start_sample) // max(1, len(tokens)))
+        for index, token in enumerate(tokens):
+            word_start = start_sample + index * span
+            word_end = (
+                end_sample
+                if index == len(tokens) - 1
+                else word_start + span
+            )
+            nodes.append(
+                _node(len(nodes), token, word_start, word_end)
+            )
+
+    opening_text = ["olá", "pessoal", "isso", "é", "para", "você."]
+    add_sentence(
+        opening_text,
+        int(round(1.8 * models.SAMPLE_RATE)),
+        int(round(4.9 * models.SAMPLE_RATE)),
+    )
+    add_sentence(
+        ["Tudo", "certo", "agora."],
+        int(round(4.9 * models.SAMPLE_RATE)),
+        int(round(5.6 * models.SAMPLE_RATE)),
+    )
+    add_sentence(
+        list(opening_text),
+        int(round(8.0 * models.SAMPLE_RATE)),
+        int(round(11.1 * models.SAMPLE_RATE)),
+    )
+    built = graph_module.build_word_graph(
+        nodes,
+        [],
+        rms,
+        hf,
+        media_samples=media.duration_samples,
+    )
+    work = _write_graph_work(tmp_path, media, built, rms_value=-20.0)
+    plan = planner.build_cut_plan(
+        work,
+        aggressiveness="balanced",
+        auto_drop_retakes=True,
+        inspect_long_gaps=False,
+    )
+    assert plan.segments
+    first = plan.segments[0]
+    assert first.audio_source_in_sample <= int(round(1.8 * models.SAMPLE_RATE))
+    assert first.timeline_in_frame == 0
+    assert first.source_in_frame <= int(round(1.8 * 30))
+    edited = EditedTranscript.model_validate_json(
+        (work / "edited_transcript.json").read_text(encoding="utf-8")
+    )
+    kept = [
+        word.word
+        for sentence in edited.sentences
+        for word in sentence.words
+    ]
+    assert "pessoal" in kept
+    assert "você." in kept
+    assert plan.dropped_clip_ids == [] or 0 not in plan.dropped_clip_ids
+
+
+def test_balanced_opening_with_proven_retake_still_drops_opening(
+    tmp_path: Path,
+) -> None:
+    media = _media(tmp_path, total_frames=900)
+    rms = np.full(900, -20.0, dtype=np.float64)
+    hf = np.full(900, -80.0, dtype=np.float64)
+    nodes: list[models.WordNode] = []
+    opening = ["olá", "pessoal", "isso", "é", "para", "você."]
+    later = ["olá", "pessoal", "isso", "é", "para", "você", "hoje", "mesmo."]
+
+    def add_sentence(
+        tokens: list[str],
+        start_sample: int,
+        end_sample: int,
+    ) -> None:
+        span = max(1, (end_sample - start_sample) // max(1, len(tokens)))
+        for index, token in enumerate(tokens):
+            word_start = start_sample + index * span
+            word_end = (
+                end_sample
+                if index == len(tokens) - 1
+                else word_start + span
+            )
+            nodes.append(
+                _node(len(nodes), token, word_start, word_end)
+            )
+
+    add_sentence(
+        opening,
+        int(round(1.8 * models.SAMPLE_RATE)),
+        int(round(4.9 * models.SAMPLE_RATE)),
+    )
+    add_sentence(
+        later,
+        int(round(8.0 * models.SAMPLE_RATE)),
+        int(round(12.0 * models.SAMPLE_RATE)),
+    )
+    built = graph_module.build_word_graph(
+        nodes,
+        [],
+        rms,
+        hf,
+        media_samples=media.duration_samples,
+    )
+    work = _write_graph_work(tmp_path, media, built, rms_value=-20.0)
+    plan = planner.build_cut_plan(
+        work,
+        aggressiveness="balanced",
+        auto_drop_retakes=True,
+        inspect_long_gaps=False,
+    )
+    assert plan.stats.auto_dropped_retakes == 1
+    assert set(plan.dropped_word_ids) == set(range(len(opening)))
