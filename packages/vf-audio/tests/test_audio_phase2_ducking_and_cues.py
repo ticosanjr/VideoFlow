@@ -1869,3 +1869,81 @@ def test_suggest_audio_cues_gap_gt28_uses_camera_fx_events() -> None:
         following - previous <= 32.0 + 1e-6
         for previous, following in zip(starts, starts[1:], strict=False)
     )
+
+
+
+def test_stitch_clips_wav_overlap_uses_exact_sample_trim(tmp_path: Path) -> None:
+    import wave
+
+    from vf_audio import dialogue as dialogue_module
+
+    source = tmp_path / "source_48k.wav"
+    sample_rate = 48000
+    source_frames = sample_rate * 2
+    frames = np.arange(source_frames, dtype=np.int64)
+    left = (frames % 30000).astype("<i2")
+    right = ((frames * 3) % 30000).astype("<i2")
+    stereo = np.column_stack([left, right]).astype("<i2").reshape(-1)
+    with wave.open(str(source), "wb") as writer:
+        writer.setnchannels(2)
+        writer.setsampwidth(2)
+        writer.setframerate(sample_rate)
+        writer.writeframes(stereo.tobytes())
+    clips = [
+        KdenliveClipItem(
+            asset_id="source",
+            timeline_in_frame=0,
+            source_in_frame=0,
+            duration_frames=15,
+        ),
+        KdenliveClipItem(
+            asset_id="source",
+            timeline_in_frame=14,
+            source_in_frame=30,
+            duration_frames=15,
+        ),
+    ]
+    dest = tmp_path / "stitched.wav"
+    expected_samples = dialogue_module._stitch_clips_wav(
+        source,
+        clips,
+        dest,
+        fps_num=30,
+        fps_den=1,
+    )
+    assert expected_samples == 29 * 1600
+    with wave.open(str(dest), "rb") as reader:
+        data = np.frombuffer(
+            reader.readframes(reader.getnframes()),
+            dtype="<i2",
+        ).reshape(-1, 2)
+    check_position = 15 * 1600 + 500
+    expected_source_frame = 30 * 1600 + 1600 + 500
+    assert int(data[check_position, 0]) == expected_source_frame % 30000
+    assert int(data[check_position, 1]) == (expected_source_frame * 3) % 30000
+
+
+def test_build_normalized_dialogue_wav_calls_measure_loudness_once(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vf_audio import dialogue as dialogue_module
+
+    monkeypatch.setenv("VF_STUDIO_VIDEO_CACHE_DIR", str(tmp_path / "cache"))
+    monkeypatch.delenv("VF_STUDIO_DISABLE_SHARED_CACHE", raising=False)
+    video = _make_video(tmp_path / "measure_once.mp4", seconds=2.0, volume_db=-7)
+    base = base_timeline_from_video(video)
+    dest = tmp_path / "measure_once.wav"
+    calls = {"measure": 0}
+    original_measure = dialogue_module.measure_loudness
+
+    def counting_measure(path: Path) -> tuple[float, float]:
+        calls["measure"] += 1
+        return original_measure(path)
+
+    monkeypatch.setattr(dialogue_module, "measure_loudness", counting_measure)
+    built = build_normalized_dialogue_wav(base, dest, voice_polish="off")
+
+    assert dest.is_file()
+    assert calls["measure"] == 1
+    assert built["measured_lufs"] is not None

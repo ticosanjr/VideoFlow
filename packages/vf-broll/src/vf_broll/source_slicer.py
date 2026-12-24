@@ -80,24 +80,30 @@ def _partition_windows(
         return []
     if duration <= max_sec + 1e-9:
         return [(0.0, round(duration, 6))]
+    if duration + 1e-9 < min_sec:
+        return [(0.0, round(duration, 6))]
     count = max(1, int(math.ceil(duration / max_sec - 1e-9)))
-    if count <= max_clips:
-        size = duration / count
-        windows: list[tuple[float, float]] = []
+    if duration / count < min_sec:
+        count = max(1, int(duration // min_sec))
+    sample_count = min(count, max_clips)
+    size = min(float(max_sec), duration / count)
+    windows: list[tuple[float, float]] = []
+    if sample_count == count and abs(size * count - duration) <= 1e-6:
         for index in range(count):
             start = round(index * size, 6)
-            end = round(duration if index == count - 1 else (index + 1) * size, 6)
+            end = round(
+                duration if index == count - 1 else (index + 1) * size,
+                6,
+            )
             if end > start:
                 windows.append((start, end))
         return windows
-    # Large sources: sample max_clips disjoint windows spread over the file.
-    span = max(0.0, duration - max_sec)
-    step = span / max(1, max_clips - 1)
-    windows = []
-    for index in range(max_clips):
+    span = max(0.0, duration - size)
+    step = span / max(1, sample_count - 1) if sample_count > 1 else 0.0
+    for index in range(sample_count):
         start = round(index * step, 6)
-        end = round(min(duration, start + max_sec), 6)
-        if end > start:
+        end = round(min(duration, start + size), 6)
+        if end - start >= min_sec - 1e-6 and end > start:
             windows.append((start, end))
     return windows
 
@@ -153,7 +159,11 @@ def _extract_center_grays(
                     at_sec = max(0.0, float(timestamps[index]))
                     capture.set(cv2.CAP_PROP_POS_MSEC, at_sec * 1000.0)
                     ok, frame = capture.read()
-                    if not ok or frame is None:
+                    if (
+                        not ok
+                        or frame is None
+                        or getattr(frame, "size", 0) == 0
+                    ):
                         continue
                     if getattr(frame, "ndim", 2) >= 3:
                         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
@@ -226,7 +236,8 @@ def _frame_is_usable(
 
 
 def _gray_signature(gray: np.ndarray) -> np.ndarray:
-    image = Image.fromarray(gray.astype(np.uint8), mode="L")
+    clipped = np.clip(gray, 0.0, 255.0).astype(np.uint8)
+    image = Image.fromarray(clipped, mode="L")
     reduced = image.resize(
         (_DUPLICATE_SIGNATURE_SIZE, _DUPLICATE_SIGNATURE_SIZE),
         Image.Resampling.BILINEAR,

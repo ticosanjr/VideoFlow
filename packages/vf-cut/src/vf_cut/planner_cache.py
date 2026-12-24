@@ -33,6 +33,18 @@ _CUT_WORK_CACHE_FILES = (
 
 
 def _atomic_copy_file(source: Path, destination: Path) -> None:
+    try:
+        if destination.is_file():
+            source_stat = source.stat()
+            destination_stat = destination.stat()
+            if (
+                source_stat.st_size == destination_stat.st_size
+                and source_stat.st_mtime_ns
+                == destination_stat.st_mtime_ns
+            ):
+                return
+    except OSError:
+        pass
     destination.parent.mkdir(parents=True, exist_ok=True)
     temporary = destination.with_name(
         f".{destination.name}.{uuid4().hex}.tmp"

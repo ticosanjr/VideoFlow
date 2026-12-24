@@ -173,7 +173,7 @@ def test_mcp_tools_registered_and_generate(
     assert isinstance(health["aligner"]["ok"], bool)
     assert health["vf_core_version"]
     assert health["preset_fonts_status"]
-    assert len(presets["presets"]) == 12
+    assert len(presets["presets"]) == 18
     assert all(preset["orientation"] == "9:16" for preset in presets["presets"])
     assert generated["ok"] is True
     assert generated["preset_used"] == "yt_clean_media_bottom"

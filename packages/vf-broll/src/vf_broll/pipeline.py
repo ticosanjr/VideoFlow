@@ -41,6 +41,7 @@ from vf_core.envelope import (
     compile_envelope_kdenlive,
     upsert_stage_manifest,
 )
+from vf_core.face_framing import detect_face_anchor
 from vf_core.ffmpeg import (
     CoreMediaError,
     find_ffmpeg,
@@ -756,26 +757,6 @@ def _normalize_image_placement_motion(
     )  # type: ignore[arg-type]
 
 
-def _image_keyframe(
-    frame_offset: int,
-    x: int,
-    y: int,
-    width: int,
-    height: int,
-    *,
-    opacity: float = 1.0,
-) -> dict[str, Any]:
-    return {
-        "frame_offset": int(frame_offset),
-        "x": int(x),
-        "y": int(y),
-        "width": int(width),
-        "height": int(height),
-        "opacity": float(opacity),
-        "rotation": 0.0,
-    }
-
-
 def _build_image_motion_keyframes(
     motion: str,
     *,
@@ -786,68 +767,7 @@ def _build_image_motion_keyframes(
     fps: int,
 ) -> list[dict[str, Any]]:
     effective_motion = "zoom_in" if motion == "static" else motion
-    if effective_motion not in {"slide_in_right", "slide_in_bottom"}:
-        base = build_ken_burns_keyframes(
-            effective_motion,  # type: ignore[arg-type]
-            canvas_width=canvas_width,
-            canvas_height=canvas_height,
-            duration_frames=duration_frames,
-            zoom_factor=zoom_factor,
-            fps=fps,
-        )
-        if len(base) >= 2:
-            end_offset = max(1, int(duration_frames) - 1)
-            safe_fps = max(1, int(fps))
-            frame_enter = min(
-                max(1, int(round(0.30 * safe_fps))),
-                end_offset,
-            )
-            after_enter = [
-                item
-                for item in base
-                if int(item.get("frame_offset") or 0) >= frame_enter
-            ]
-            distinct_after = {
-                (
-                    int(item.get("x") or 0),
-                    int(item.get("y") or 0),
-                    int(item.get("width") or 0),
-                    int(item.get("height") or 0),
-                    round(float(item.get("opacity", 1.0)), 6),
-                )
-                for item in after_enter
-            }
-            if frame_enter < end_offset and len(distinct_after) < 2:
-                start = base[0]
-                end = base[-1]
-                progress = frame_enter / float(end_offset)
-                mid = _image_keyframe(
-                    frame_enter,
-                    int(round(int(start["x"]) + (int(end["x"]) - int(start["x"])) * progress)),
-                    int(round(int(start["y"]) + (int(end["y"]) - int(start["y"])) * progress)),
-                    int(
-                        round(
-                            int(start["width"])
-                            + (int(end["width"]) - int(start["width"])) * progress
-                        )
-                    ),
-                    int(
-                        round(
-                            int(start["height"])
-                            + (int(end["height"]) - int(start["height"])) * progress
-                        )
-                    ),
-                    opacity=float(start.get("opacity", 1.0))
-                    + (float(end.get("opacity", 1.0)) - float(start.get("opacity", 1.0)))
-                    * progress,
-                )
-                base = sorted(
-                    [item for item in base if int(item.get("frame_offset") or 0) != frame_enter]
-                    + [mid],
-                    key=lambda item: int(item.get("frame_offset") or 0),
-                )
-        return base
-    base = build_ken_burns_keyframes(
+    return build_ken_burns_keyframes(
         effective_motion,  # type: ignore[arg-type]
         canvas_width=canvas_width,
         canvas_height=canvas_height,
@@ -855,57 +775,6 @@ def _build_image_motion_keyframes(
         zoom_factor=zoom_factor,
         fps=fps,
     )
-    safe_fps = max(1, int(fps))
-    end_offset = max(1, int(duration_frames) - 1)
-    frame_enter = min(
-        max(1, int(round(0.30 * safe_fps))),
-        end_offset,
-    )
-    if frame_enter >= end_offset:
-        return base
-    drift_scale = max(1.04, min(1.18, float(zoom_factor)))
-    drift_w = int(round(canvas_width * drift_scale))
-    drift_h = int(round(canvas_height * drift_scale))
-    drift_dx = max(0, drift_w - canvas_width)
-    drift_dy = max(0, drift_h - canvas_height)
-    end_x = -(drift_dx // 2)
-    end_y = -(drift_dy // 2)
-    mid_offset = frame_enter + max(1, (end_offset - frame_enter) // 2)
-    mid_w = int(round((canvas_width + drift_w) / 2.0))
-    mid_h = int(round((canvas_height + drift_h) / 2.0))
-    mid_x = int(round(end_x / 2.0))
-    mid_y = int(round(end_y / 2.0))
-    frames: list[dict[str, Any]] = [
-        base[0],
-        _image_keyframe(
-            frame_enter,
-            0,
-            0,
-            canvas_width,
-            canvas_height,
-            opacity=1.0,
-        ),
-    ]
-    if mid_offset < end_offset:
-        frames.append(
-            _image_keyframe(
-                mid_offset,
-                mid_x,
-                mid_y,
-                mid_w,
-                mid_h,
-            )
-        )
-    frames.append(
-        _image_keyframe(
-            end_offset,
-            end_x,
-            end_y,
-            drift_w,
-            drift_h,
-        )
-    )
-    return frames
 
 
 def _prepare_cover_image(
@@ -927,8 +796,8 @@ def _prepare_cover_image(
         return dest.resolve()
     dest.parent.mkdir(parents=True, exist_ok=True)
     target_size = (
-        _even_dimension(profile.width * 1.20),
-        _even_dimension(profile.height * 1.20),
+        int(profile.width),
+        int(profile.height),
     )
     temporary = dest.with_name(f"{dest.stem}.tmp.{uuid4().hex}.png")
     try:
@@ -962,8 +831,8 @@ def _prepared_image_dimensions(
     profile: KdenliveProfile,
 ) -> tuple[int, int]:
     return (
-        _even_dimension(profile.width * 1.20),
-        _even_dimension(profile.height * 1.20),
+        int(profile.width),
+        int(profile.height),
     )
 
 
@@ -1039,10 +908,7 @@ def _prepare_blur_bg_image(
     )
     if _restore_prepared_broll_cache(cache_path, dest):
         return dest.resolve()
-    target_size = (
-        _even_dimension(profile.width * 1.20),
-        _even_dimension(profile.height * 1.20),
-    )
+    target_size = _prepared_image_dimensions(profile)
     with Image.open(source) as image:
         rgb = ImageOps.exif_transpose(image).convert("RGB")
         background = ImageOps.fit(rgb, target_size, method=Image.LANCZOS)
@@ -1082,10 +948,7 @@ def _prepare_contain_rgba(
     )
     if _restore_prepared_broll_cache(cache_path, dest):
         return dest.resolve()
-    target_size = (
-        _even_dimension(profile.width * 1.20),
-        _even_dimension(profile.height * 1.20),
-    )
+    target_size = _prepared_image_dimensions(profile)
     with Image.open(source) as image:
         rgba = ImageOps.exif_transpose(image).convert("RGBA")
         foreground = ImageOps.contain(rgba, target_size, method=Image.LANCZOS)
@@ -1141,7 +1004,7 @@ def _prepare_video_clip(
     fps_value = max(1, int(round(profile.fps_num / max(1, profile.fps_den))))
     graph = (
         f"scale={width}:{height}:force_original_aspect_ratio=increase,"
-        f"crop={width}:{height},fps={fps_value},format=yuv420p"
+        f"crop={width}:{height},setsar=1,fps={fps_value},format=yuv420p"
     )
     available_sec = float(probe.duration_sec) - float(source_in_sec)
     prepare_sec = float(duration_sec) + 0.12
@@ -1205,10 +1068,11 @@ def _prepare_blur_bg_video(
     graph = (
         "[0:v]split=2[a][b];"
         f"[a]scale={width}:{height}:force_original_aspect_ratio=increase,"
-        f"crop={width}:{height},gblur=sigma=20,"
+        f"crop={width}:{height},setsar=1,gblur=sigma=20,"
         "eq=brightness=-0.3[bg];"
-        f"[b]scale={width}:{height}:force_original_aspect_ratio=decrease[fg];"
-        "[bg][fg]overlay=(W-w)/2:(H-h)/2,format=yuv420p[v]"
+        f"[b]scale={width}:{height}:force_original_aspect_ratio=decrease,"
+        "setsar=1[fg];"
+        "[bg][fg]overlay=(W-w)/2:(H-h)/2,setsar=1,format=yuv420p[v]"
     )
     args: list[str] = [find_ffmpeg(), "-y"]
     if float(probe.duration_sec) < source_in_sec + duration_sec:
@@ -1273,8 +1137,8 @@ def _prepare_custom_fg_video(
     graph = (
         "[0:v]format=yuva420p,geq=r='0':g='0':b='0':a='0'[bg];"
         f"[1:v]scale={width}:{height}:force_original_aspect_ratio=decrease,"
-        "format=yuva420p,setpts=PTS-STARTPTS[fg];"
-        "[bg][fg]overlay=(W-w)/2:(H-h)/2,format=yuva420p[v]"
+        "setsar=1,format=yuva420p,setpts=PTS-STARTPTS[fg];"
+        "[bg][fg]overlay=(W-w)/2:(H-h)/2,setsar=1,format=yuva420p[v]"
     )
     args: list[str] = [
         find_ffmpeg(),
@@ -2651,6 +2515,43 @@ def _duplicate_windows_conflict(
     return overlap or near
 
 
+def _resolve_pip_face_box(
+    placement: BrollPlacement,
+    cache: dict[str, list[float]] | None = None,
+) -> BrollPlacement:
+    """Detect a stabilized narrator face box for PiP placements."""
+    if not placement.pip_narrator or placement.pip_face_box is not None:
+        return placement
+    raw_source = str(placement.pip_source_path or "").strip()
+    if not raw_source:
+        return placement
+    source = Path(raw_source).expanduser()
+    if source.suffix.lower() not in {
+        ".mp4",
+        ".mkv",
+        ".mov",
+        ".webm",
+        ".avi",
+        ".m4v",
+    } or not source.is_file():
+        return placement
+    cache_key = str(source.resolve())
+    cached = cache.get(cache_key) if cache is not None else None
+    if cached is not None:
+        face_box = list(cached)
+    else:
+        anchor = detect_face_anchor(source)
+        face_box = [
+            anchor.cx_norm,
+            anchor.cy_norm,
+            anchor.box_w_norm,
+            anchor.box_h_norm,
+        ]
+        if cache is not None:
+            cache[cache_key] = list(face_box)
+    return placement.model_copy(update={"pip_face_box": face_box})
+
+
 def apply_broll_project(
     *,
     output_dir: Path,
@@ -2666,6 +2567,7 @@ def apply_broll_project(
     allow_duplicates: bool = False,
     avoid_screen_recording: bool = True,
     full_cover: bool = False,
+    pip_mode: Literal["auto", "none", "always"] = "auto",
     allow_ai_generated: bool = False,
     reject_duplicates: bool = False,
     vault_data_dir: str | Path | None = None,
@@ -2681,6 +2583,9 @@ def apply_broll_project(
     configure_clean_cli()
     if job_state_path is None and video_path is None:
         raise ValueError("missing_broll_input")
+    normalized_pip_mode = str(pip_mode or "auto").strip().lower().replace("-", "_")
+    if normalized_pip_mode not in {"auto", "none", "always"}:
+        raise ValueError("invalid_pip_mode")
     parsed: list[BrollPlacement] = []
     for item in placements:
         if isinstance(item, BrollPlacement):
@@ -2700,6 +2605,32 @@ def apply_broll_project(
         parsed.append(placement)
     if not parsed:
         raise ValueError("empty_broll_placements")
+    if normalized_pip_mode == "none":
+        parsed = [
+            placement.model_copy(
+                update={
+                    "pip_narrator": False,
+                    "pip_source_path": "",
+                    "pip_face_box": None,
+                }
+            )
+            for placement in parsed
+        ]
+    elif normalized_pip_mode == "always":
+        pip_always: list[BrollPlacement] = []
+        for index, placement in enumerate(parsed):
+            corner = str(placement.pip_corner or "")
+            if corner not in {"top_right", "top_left"}:
+                corner = "top_right" if index % 2 == 0 else "top_left"
+            pip_always.append(
+                placement.model_copy(
+                    update={
+                        "pip_narrator": True,
+                        "pip_corner": corner,  # type: ignore[arg-type]
+                    }
+                )
+            )
+        parsed = pip_always
     output = Path(output_dir)
     for placement in parsed:
         if not placement.local_path:
@@ -2730,7 +2661,10 @@ def apply_broll_project(
     if transcript is not None:
         parsed = _resolve_anchor_phrases(parsed, transcript)
     is_full_cover = bool(
-        full_cover or job.hide_v1 or channel_profile.broll_coverage_mode == "full_cover"
+        full_cover
+        or normalized_pip_mode == "always"
+        or job.hide_v1
+        or channel_profile.broll_coverage_mode == "full_cover"
     )
     if overrides_path is not None:
         parsed = _apply_review_overrides(parsed, Path(overrides_path))
@@ -2764,6 +2698,7 @@ def apply_broll_project(
         _overlap_warnings.extend(_screen_warnings)
     if any(placement.pip_narrator for placement in parsed):
         resolved_pip: list[BrollPlacement] = []
+        pip_face_box_cache: dict[str, list[float]] = {}
         for placement in parsed:
             raw_corner = str(placement.pip_corner or "").strip().lower()
             if placement.pip_narrator and raw_corner in {"", "auto"}:
@@ -2776,6 +2711,10 @@ def apply_broll_project(
                 placement = placement.model_copy(
                     update={"pip_corner": corner}
                 )
+            placement = _resolve_pip_face_box(
+                placement,
+                pip_face_box_cache,
+            )
             resolved_pip.append(placement)
         parsed = resolved_pip
     catalog = _load_broll_catalogs(output, job_path)
@@ -3140,6 +3079,8 @@ def apply_broll_project(
             "asset_timings": asset_timings,
             "timings": asset_timings,
             "pip_assets": pip_assets,
+            "pip_mode": normalized_pip_mode,
+            "full_cover": is_full_cover,
             "repositioned_slots": repositioned_slots,
         },
     )

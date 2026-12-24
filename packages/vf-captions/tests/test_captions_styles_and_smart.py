@@ -243,6 +243,146 @@ def _style_line(ass_text: str, name: str) -> list[str]:
     return line.split(",")
 
 
+def _wcag_contrast_from_ass(ass_color_a: str, ass_color_b: str) -> float:
+    """Compute WCAG 2.1 contrast from two ASS ``&HAABBGGRR`` colors."""
+    def _rgb(raw: str) -> tuple[int, int, int]:
+        value = raw.strip().upper().removeprefix("&H")
+        if len(value) != 8:
+            raise ValueError("invalid_ass_color")
+        blue = int(value[2:4], 16)
+        green = int(value[4:6], 16)
+        red = int(value[6:8], 16)
+        return red, green, blue
+
+    def _luminance(rgb: tuple[int, int, int]) -> float:
+        def _channel(component: int) -> float:
+            normalized = component / 255.0
+            if normalized <= 0.03928:
+                return normalized / 12.92
+            return ((normalized + 0.055) / 1.055) ** 2.4
+
+        red, green, blue = rgb
+        return (
+            0.2126 * _channel(red)
+            + 0.7152 * _channel(green)
+            + 0.0722 * _channel(blue)
+        )
+
+    lum_a = _luminance(_rgb(ass_color_a))
+    lum_b = _luminance(_rgb(ass_color_b))
+    lighter = max(lum_a, lum_b)
+    darker = min(lum_a, lum_b)
+    return (lighter + 0.05) / (darker + 0.05)
+
+
+_NEW_MODERN_PALETTES: dict[str, dict[str, str]] = {
+    "obsidian_amber": {
+        "primary": "&H00FCFAF8",
+        "active": "&H0024BFFB",
+        "outline": "&H00190F0B",
+        "back": "&H2E190F0B",
+    },
+    "royal_electric": {
+        "primary": "&H00FFFFFF",
+        "active": "&H00F8BD38",
+        "outline": "&H002A170F",
+        "back": "&H262A170F",
+    },
+    "emerald_dark": {
+        "primary": "&H00FBFAF9",
+        "active": "&H0099D334",
+        "outline": "&H00162E05",
+        "back": "&H2610140A",
+    },
+    "sunset_coral": {
+        "primary": "&H00EBFBFF",
+        "active": "&H00658AFF",
+        "outline": "&H001E1218",
+        "back": "&H291E1218",
+    },
+    "ivory_editorial": {
+        "primary": "&H00271811",
+        "active": "&H00AF401E",
+        "outline": "&H00F2F7FA",
+        "back": "&H19F2F7FA",
+    },
+    "lavender_night": {
+        "primary": "&H00FCFAF8",
+        "active": "&H00FDB5C4",
+        "outline": "&H001C1113",
+        "back": "&H241C1113",
+    },
+}
+
+
+def test_new_modern_palettes_wcag_aaa_and_valid_ass(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for name, palette in _NEW_MODERN_PALETTES.items():
+        assert name in ELEGANT_PRESETS
+        for width, height in ((1920, 1080), (1080, 1920)):
+            preset = resolve_preset(name, width, height)
+            assert preset.name == name
+            assert preset.primary_ass_color == palette["primary"]
+            assert preset.active_ass_color == palette["active"]
+            assert preset.outline_ass_color == palette["outline"]
+            assert preset.back_ass_color == palette["back"]
+            assert preset.border_style == 3
+            if name == "ivory_editorial":
+                assert preset.border_style == 3
+            contrast_primary = _wcag_contrast_from_ass(
+                preset.primary_ass_color,
+                preset.back_ass_color,
+            )
+            contrast_primary_outline = _wcag_contrast_from_ass(
+                preset.primary_ass_color,
+                preset.outline_ass_color,
+            )
+            contrast_active = _wcag_contrast_from_ass(
+                preset.active_ass_color,
+                preset.back_ass_color,
+            )
+            contrast_active_outline = _wcag_contrast_from_ass(
+                preset.active_ass_color,
+                preset.outline_ass_color,
+            )
+            assert contrast_primary >= 7.0
+            assert contrast_primary_outline >= 7.0
+            assert contrast_active >= 7.0
+            assert contrast_active_outline >= 7.0
+            assert 0.0 <= _wcag_contrast_from_ass("&H00000000", "&H00FFFFFF") <= 21.0
+            assert _wcag_contrast_from_ass("&H00000000", "&H00FFFFFF") == pytest.approx(21.0)
+            transcript = _transcript_from_texts(
+                ["teste de contraste"],
+                sentence_sec=1.0,
+                duration_sec=1.5,
+                width=width,
+                height=height,
+            )
+            chunks = build_caption_chunks(
+                transcript,
+                preset=name,
+                width=width,
+                height=height,
+                tail_linger_sec=0.0,
+            )
+            ass_text = render_ass(chunks)
+            assert "[V4+ Styles]" in ass_text
+            assert f"Style: {name}," in ass_text
+        # Resolution/unknown preset hints remain backward compatible.
+    assert len(list_presets("16:9")) == 18
+    assert len(list_presets("9:16")) == 18
+    with pytest.raises(ValueError, match="unknown_caption_preset"):
+        resolve_preset("nao_existe", 1920, 1080)
+    monkeypatch.setattr(presets, "_installed_font_keys", lambda: set())
+    for name in _NEW_MODERN_PALETTES:
+        preset = resolve_preset(name, 1920, 1080)
+        assert resolve_installed_font(preset) in (
+            preset.font_name,
+            *preset.font_fallbacks,
+        )
+
+
 def test_five_elegant_styles_adapt_to_orientation() -> None:
     assert set(_STYLE_CONTRACT).issubset(ELEGANT_PRESETS)
     transcript = _transcript_from_texts(
@@ -322,10 +462,10 @@ def test_legacy_presets_remain_available() -> None:
     for name in PRESETS:
         assert resolve_preset(name, 1920, 1080).name == name
     legacy = list_presets("all", include_legacy=True)
-    assert len(legacy) == 30
+    assert len(legacy) == 42
     assert {preset.name for preset in legacy} >= set(PRESETS)
-    assert len(list_presets("16:9")) == 12
-    assert len(list_presets("9:16")) == 12
+    assert len(list_presets("16:9")) == 18
+    assert len(list_presets("9:16")) == 18
     for preset in list_presets("16:9"):
         assert preset.orientation == "16:9"
     for preset in list_presets("9:16"):
@@ -1797,9 +1937,9 @@ def test_all_twelve_elegant_styles_adapt_to_orientation_and_safe_area(
 ) -> None:
     from vf_core.contracts import safe_area_for
 
-    assert len(ELEGANT_PRESETS) == 12
+    assert len(ELEGANT_PRESETS) == 18
     assert set(DEFAULT_STYLE_ROTATION) == set(ELEGANT_PRESETS)
-    assert len(DEFAULT_STYLE_ROTATION) == 12
+    assert len(DEFAULT_STYLE_ROTATION) == 18
     transcript = _transcript_from_texts(
         ["teste"],
         sentence_sec=1.0,
@@ -2001,3 +2141,23 @@ def test_brand_theme_preserves_box_preset_rules() -> None:
         assert themed.border_style == 3
         assert themed.active_scale_pct == 100
         assert themed.max_lines == 1
+
+
+
+def test_pipeline_smart_channel_profile_applies_profile_preset_to_body(
+    tmp_path: Path,
+) -> None:
+    transcript = _transcript_from_texts(_LONG_TEXTS)
+    job_path = _pipeline_case(tmp_path, transcript, name="smart-profile")
+    result = generate_captions_project(
+        output_dir=tmp_path / "smart-profile-out",
+        job_state_path=job_path,
+        caption_mode="smart",
+        channel_profile="paula_full",
+        preset="auto",
+        smart_max_moments=10,
+    )
+    body = [moment for moment in result.selected_moments if not moment.is_hook]
+    assert body
+    assert all(moment.preset == "opus_punch" for moment in body)
+    assert "opus_punch" in result.preset_used

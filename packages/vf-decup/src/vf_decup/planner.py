@@ -11,6 +11,7 @@ from typing import Any
 
 import numpy as np
 from vf_core.video_cache import compute_video_fingerprint
+from vf_core.workspace import write_text_atomic
 
 from . import reports, verify
 from .acoustic import (
@@ -21,6 +22,8 @@ from .acoustic import (
     trim_dead_tail_bounds,
 )
 from .graph import (
+    _RHETORICAL_INTENSIFIERS,
+    _VOCAL_NOISE_TOKENS,
     BALANCED_RETAKE_WINDOW_SEC,
     CONTENT_PROTECTION_WINDOW_SEC,
     STOPWORDS,
@@ -85,6 +88,9 @@ COALESCE_BRIDGE_SEC_BY_PROFILE = {
 WORD_HIGH_CONFIDENCE_MIN = 0.5
 WORD_HIGH_CONFIDENCE_ALIGN_MIN = 0.15
 CONSECUTIVE_HESITATION_SEC = 0.15
+AUTO_APPLY_MAX_PASSES = 4
+GAP_VISUAL_CACHE_VERSION = "1.0"
+GAP_VISUAL_CACHE_NAME = "gap_visual_cache.json"
 AUTO_CONSECUTIVE_SHORT_WORDS = frozenset(
     {
         "o",
@@ -148,6 +154,88 @@ def probe_gap_visual_activity(
 ) -> tuple[float | None, str]:
     """Classify a removed gap as static_pause or active_visual_broll."""
     return probe_gap_visual_motion(video_path, start_sec, end_sec)
+
+
+def _gap_visual_key(start_sec: float, end_sec: float) -> str:
+    return f"{float(start_sec):.3f}_{float(end_sec):.3f}"
+
+
+def _gap_visual_source_metadata(source: Path) -> tuple[int, int]:
+    try:
+        stat = source.stat()
+    except OSError:
+        return 0, 0
+    return int(stat.st_size), int(stat.st_mtime_ns)
+
+
+def _load_gap_visual_cache(
+    work: Path,
+    source: Path,
+) -> dict[str, tuple[float | None, str]]:
+    path = Path(work) / GAP_VISUAL_CACHE_NAME
+    if not path.is_file():
+        return {}
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError, json.JSONDecodeError):
+        return {}
+    if not isinstance(payload, dict):
+        return {}
+    source_size, source_mtime_ns = _gap_visual_source_metadata(source)
+    if (
+        payload.get("version") != GAP_VISUAL_CACHE_VERSION
+        or payload.get("source_size") != source_size
+        or payload.get("source_mtime_ns") != source_mtime_ns
+    ):
+        return {}
+    raw_gaps = payload.get("gaps")
+    if not isinstance(raw_gaps, dict):
+        return {}
+    cache: dict[str, tuple[float | None, str]] = {}
+    allowed_kinds = {"static_pause", "active_visual_broll", "unchecked"}
+    for key, raw in raw_gaps.items():
+        if not isinstance(key, str) or not isinstance(raw, (list, tuple)):
+            continue
+        if len(raw) != 2:
+            continue
+        score, kind = raw
+        if score is not None and (
+            not isinstance(score, (int, float)) or isinstance(score, bool)
+        ):
+            continue
+        if kind not in allowed_kinds:
+            continue
+        cache[key] = (
+            None if score is None else float(score),
+            str(kind),
+        )
+    return cache
+
+
+def _save_gap_visual_cache(
+    work: Path,
+    source: Path,
+    cache: Mapping[str, tuple[float | None, str]],
+) -> None:
+    if not cache:
+        return
+    source_size, source_mtime_ns = _gap_visual_source_metadata(source)
+    payload = {
+        "version": GAP_VISUAL_CACHE_VERSION,
+        "source_size": source_size,
+        "source_mtime_ns": source_mtime_ns,
+        "gaps": {
+            key: [score, kind]
+            for key, (score, kind) in sorted(cache.items())
+        },
+    }
+    try:
+        write_text_atomic(
+            Path(work) / GAP_VISUAL_CACHE_NAME,
+            json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+        )
+    except OSError:
+        return
 
 
 def resolve_plan_status(
@@ -811,7 +899,15 @@ def _auto_safe_dead_silence_ranges(
         for discard_range in already_applied
     ]
     words = sorted(
-        (word for word in active_words if not word.dropped),
+        (
+            word
+            for word in clamp_stretched_word_bounds(
+                [word.model_copy(deep=True) for word in active_words if not word.dropped],
+                rms,
+                media_samples=media_samples,
+            )
+            if not word.dropped
+        ),
         key=lambda item: (item.acoustic_start_sample, item.acoustic_end_sample),
     )
     safe: list[tuple[int, int]] = []
@@ -987,9 +1083,15 @@ def _apply_dead_silence_fades(
             )
             limit = max(0, duration - 1 - segment.fade_in_samples)
             fade_out = min(max(segment.fade_out_samples, minimum_fade), limit)
-            if fade_out != segment.fade_out_samples:
+            if (
+                fade_out != segment.fade_out_samples
+                or not segment.force_fade_out
+            ):
                 segments[index] = segment.model_copy(
-                    update={"fade_out_samples": fade_out}
+                    update={
+                        "fade_out_samples": fade_out,
+                        "force_fade_out": True,
+                    }
                 )
         after = [
             (index, segment)
@@ -1007,9 +1109,15 @@ def _apply_dead_silence_fades(
             )
             limit = max(0, duration - 1 - segment.fade_out_samples)
             fade_in = min(max(segment.fade_in_samples, minimum_fade), limit)
-            if fade_in != segment.fade_in_samples:
+            if (
+                fade_in != segment.fade_in_samples
+                or not segment.force_fade_in
+            ):
                 segments[index] = segment.model_copy(
-                    update={"fade_in_samples": fade_in}
+                    update={
+                        "fade_in_samples": fade_in,
+                        "force_fade_in": True,
+                    }
                 )
 
 
@@ -1185,6 +1293,8 @@ def _auto_drop_retakes(
     opening_clip_id: int | None = None
     opening_tokens: list[str] = []
     opening_start_sample: int | None = None
+    opening_text = ""
+    opening_aborted = False
     if opening_indices:
         first_index = min(opening_indices)
         opening_clip_id = word_nodes[first_index].clip_id
@@ -1196,6 +1306,19 @@ def _auto_drop_retakes(
         opening_start_sample = min(
             word_nodes[index].acoustic_start_sample
             for index in opening_indices
+        )
+        opening_text = " ".join(
+            word_nodes[index].text
+            for index in sorted(opening_indices)
+            if word_nodes[index].text
+        )
+        opening_aborted = any(
+            clip.clip_id == opening_clip_id
+            and (
+                "ABORTED" in clip.flags
+                or clip.text.strip().endswith(("...", "…"))
+            )
+            for clip in speech_clips
         )
     protected = set(protected_clip_ids or ())
     groups: dict[int, list[AtomicClip]] = {}
@@ -1230,6 +1353,8 @@ def _auto_drop_retakes(
                     last_tokens,
                     opening_start_sample=opening_start_sample,
                     later_start_sample=last_clip.start_sample,
+                    opening_text=opening_text,
+                    opening_aborted=opening_aborted,
                 ):
                     continue
             clip_word_ids = [
@@ -2708,6 +2833,7 @@ def _removed_segments_and_gaps(
     media_samples: int,
     inspect_long_gaps: bool,
     dry_run: bool,
+    probe_gap: Callable[[str, float, float], tuple[float | None, str]] | None = None,
 ) -> tuple[list[RemovedSegment], list[LongSilentGap]]:
     covered = sorted(
         (
@@ -2787,8 +2913,9 @@ def _removed_segments_and_gaps(
         score: float | None = None
         kind = "unchecked"
         if inspect_long_gaps and not dry_run:
+            prober = probe_gap or probe_gap_visual_activity
             try:
-                score, kind = probe_gap_visual_activity(
+                score, kind = prober(
                     media.path,
                     gap_start / SAMPLE_RATE,
                     gap_end / SAMPLE_RATE,
@@ -2818,6 +2945,15 @@ def _snippet(words: Sequence[WordNode]) -> str:
 
 def _word_ref(word: WordNode) -> dict[str, int]:
     return {"word_id": word.word_id, "clip_id": word.clip_id}
+
+
+def _span_has_single_clip(words: Sequence[WordNode]) -> bool:
+    if len(words) <= 1:
+        return True
+    clip_ids = [word.clip_id for word in words]
+    if len(set(clip_ids)) == len(clip_ids):
+        return True
+    return len(set(clip_ids)) == 1
 
 
 def _detect_residual_repetitions(
@@ -2858,9 +2994,18 @@ def _detect_residual_repetitions(
                 continue
             if left_tokens != right_tokens:
                 continue
+            span_words = kept_words[
+                position : position + 2 * ngram_size
+            ]
+            if not _span_has_single_clip(span_words):
+                continue
             if _is_enumeration_pair(left_tokens, right_tokens):
                 continue
-            if not any(token not in STOPWORDS for token in left_tokens):
+            if not any(
+                token not in STOPWORDS
+                and token not in _RHETORICAL_INTENSIFIERS
+                for token in left_tokens
+            ):
                 continue
             right_words = kept_words[
                 position + ngram_size : position + 2 * ngram_size
@@ -2902,6 +3047,13 @@ def _detect_residual_repetitions(
             right_compare = tokens[right_start : right_start + prefix_len]
             if _is_enumeration_pair(left_compare, right_compare):
                 continue
+            if not any(
+                token
+                and token not in STOPWORDS
+                and token not in _RHETORICAL_INTENSIFIERS
+                for token in left_compare
+            ):
+                continue
             if not _numbers_match(left_compare, right_compare):
                 continue
             if not _ordinals_match(left_compare, right_compare):
@@ -2910,6 +3062,8 @@ def _detect_residual_repetitions(
                 continue
             left_words = kept_words[left_start : left_start + prefix_len]
             right_words = kept_words[right_start : right_start + prefix_len]
+            if not _span_has_single_clip([*left_words, *right_words]):
+                continue
             residuals.append(
                 ResidualRepetition(
                     kind="internal_restart",
@@ -3069,8 +3223,6 @@ def _balanced_protected_hallucination_clip_ids(
         adjacent_tokens: list[str] = []
         for neighbour in speech_clips:
             if neighbour.clip_id == clip.clip_id:
-                continue
-            if "HALLUCINATION" in neighbour.flags:
                 continue
             neighbour_start, neighbour_end = clip_spans[neighbour.clip_id]
             if (
@@ -3392,6 +3544,18 @@ def _word_belongs_to_proven_take(
         ).ratio()
         if ratio >= 0.72:
             return True
+        own_content = {
+            token
+            for token in own_tokens
+            if token not in STOPWORDS and len(token) >= 2
+        }
+        other_content = {
+            token
+            for token in other_tokens
+            if token not in STOPWORDS and len(token) >= 2
+        }
+        if own_content and own_content <= other_content:
+            return True
     return False
 
 
@@ -3406,6 +3570,8 @@ def _word_protected_from_auto_drop(
 ) -> bool:
     token = _word_token(word)
     if not token:
+        return False
+    if token in _VOCAL_NOISE_TOKENS:
         return False
     if token not in glossary_tokens and len(token) < 3:
         return False
@@ -3491,6 +3657,7 @@ def _build_once(
     dry_run: bool,
     auto_applied_actions: Sequence[dict[str, object]],
     glossary_tokens: set[str] | None = None,
+    probe_gap: Callable[[str, float, float], tuple[float | None, str]] | None = None,
 ) -> tuple[CutPlan, WordGraph]:
     word_nodes = [word.model_copy(deep=True) for word in graph.words]
     for word in word_nodes:
@@ -3740,6 +3907,7 @@ def _build_once(
         media_samples=media_samples,
         inspect_long_gaps=inspect_long_gaps,
         dry_run=dry_run,
+        probe_gap=probe_gap,
     )
 
     drop_clip_ids: set[int] = set()
@@ -3858,6 +4026,190 @@ def _build_once(
     return plan, updated_graph
 
 
+def _destructive_warning_signature(
+    plan: CutPlan,
+) -> set[tuple[int, str, str]]:
+    return {
+        (
+            int(warning.clip_id),
+            str(warning.text),
+            str(warning.note),
+        )
+        for warning in plan.destructive_drop_warnings
+    }
+
+
+def _auto_action_word_ids(
+    residual: ResidualRepetition,
+    word_nodes: Sequence[WordNode],
+) -> list[int]:
+    action = residual.suggested_action or {}
+    if action.get("safe") is False:
+        return []
+    candidate_ids: list[int] = []
+    for key in ("word_ids", "drop_word_ids"):
+        raw = action.get(key)
+        if isinstance(raw, (list, tuple)):
+            for item in raw:
+                if isinstance(item, int) and not isinstance(item, bool):
+                    candidate_ids.append(item)
+    if not candidate_ids:
+        clip_ids: set[int] = set()
+        for key in ("drop_clip_ids", "clip_ids"):
+            raw = action.get(key)
+            if isinstance(raw, (list, tuple)):
+                clip_ids.update(
+                    item
+                    for item in raw
+                    if isinstance(item, int) and not isinstance(item, bool)
+                )
+        raw_clip = action.get("clip_id")
+        if isinstance(raw_clip, int) and not isinstance(raw_clip, bool):
+            if action.get("action") in {
+                "drop_clip",
+                "drop_clip_ids",
+            } or residual.kind in {"aborted_clip", "containment_retake"}:
+                clip_ids.add(raw_clip)
+        if clip_ids:
+            candidate_ids.extend(
+                word.word_id
+                for word in word_nodes
+                if word.clip_id in clip_ids
+            )
+    if not candidate_ids:
+        for raw_ref in residual.word_refs:
+            if not isinstance(raw_ref, Mapping):
+                continue
+            word_id = raw_ref.get("word_id")
+            if isinstance(word_id, int) and not isinstance(word_id, bool):
+                candidate_ids.append(word_id)
+    return list(dict.fromkeys(candidate_ids))
+
+
+def _auto_action_ranges(
+    residual: ResidualRepetition,
+    media_samples: int,
+) -> list[tuple[int, int, str]]:
+    action = residual.suggested_action or {}
+    if action.get("safe") is False:
+        return []
+    action_name = str(action.get("action") or "")
+    if action_name not in {
+        "discard_range",
+        "discard_ranges",
+        "trim_dead_silence",
+        "trim_dead_silence_range",
+    } and not any(
+        key in action
+        for key in (
+            "source_start_sample",
+            "source_end_sample",
+            "start_sample",
+            "end_sample",
+            "start_sec",
+            "end_sec",
+            "discard_ranges",
+        )
+    ):
+        return []
+    raw_items: list[object]
+    if isinstance(action.get("discard_ranges"), (list, tuple)):
+        raw_items = list(action["discard_ranges"])  # type: ignore[arg-type]
+    else:
+        raw_items = [action]
+    reason_default = str(action.get("reason") or residual.kind)
+    ranges: list[tuple[int, int, str]] = []
+    for raw in raw_items:
+        if not isinstance(raw, Mapping):
+            continue
+        start: int | None = None
+        end: int | None = None
+        raw_start = raw.get("source_start_sample", raw.get("start_sample"))
+        raw_end = raw.get("source_end_sample", raw.get("end_sample"))
+        if (
+            isinstance(raw_start, int)
+            and not isinstance(raw_start, bool)
+            and isinstance(raw_end, int)
+            and not isinstance(raw_end, bool)
+            and raw_end > raw_start >= 0
+        ):
+            start, end = raw_start, raw_end
+        else:
+            start_sec = raw.get("source_start_sec", raw.get("start_sec"))
+            end_sec = raw.get("source_end_sec", raw.get("end_sec"))
+            if (
+                isinstance(start_sec, (int, float))
+                and not isinstance(start_sec, bool)
+                and isinstance(end_sec, (int, float))
+                and not isinstance(end_sec, bool)
+                and float(end_sec) > float(start_sec) >= 0.0
+            ):
+                start = int(round(float(start_sec) * SAMPLE_RATE))
+                end = int(round(float(end_sec) * SAMPLE_RATE))
+        if start is None or end is None:
+            continue
+        start = max(0, min(start, media_samples))
+        end = max(0, min(end, media_samples))
+        if end <= start:
+            continue
+        reason = str(raw.get("reason") or reason_default)
+        ranges.append((start, end, reason))
+    return ranges
+
+
+def _auto_dropped_words_safe(
+    candidate_word_ids: Sequence[int],
+    current_words: Sequence[WordNode],
+    *,
+    glossary_tokens: set[str],
+    media_samples: int,
+) -> bool:
+    candidate_ids = set(candidate_word_ids)
+    candidate_words = [
+        word for word in current_words if word.word_id in candidate_ids
+    ]
+    if not candidate_words:
+        return True
+    candidate_tokens = [
+        token
+        for word in candidate_words
+        for token in _word_text_tokens(word)
+        if token
+    ]
+    unique_tokens = {
+        token
+        for token in candidate_tokens
+        if len(token) >= 2
+        and token not in HOTWORD_ECHO_STOPWORDS
+        and token not in _RHETORICAL_INTENSIFIERS
+        and token not in _VOCAL_NOISE_TOKENS
+    }
+    glossary_in_candidate = {
+        token for token in candidate_tokens if token in glossary_tokens
+    }
+    sensitive = unique_tokens | glossary_in_candidate
+    if not sensitive:
+        return True
+    start_sample = min(word.acoustic_start_sample for word in candidate_words)
+    end_sample = max(word.acoustic_end_sample for word in candidate_words)
+    window_samples = int(
+        round(CONTENT_PROTECTION_WINDOW_SEC * SAMPLE_RATE)
+    )
+    kept_tokens = {
+        token
+        for word in current_words
+        if not word.dropped
+        and word.word_id not in candidate_ids
+        and word.acoustic_end_sample >= start_sample - window_samples
+        and word.acoustic_start_sample <= end_sample + window_samples
+        for token in _word_text_tokens(word)
+    }
+    missing = sensitive - kept_tokens
+    if any(token in glossary_tokens for token in missing):
+        return False
+    return len(missing) < 3
+
+
 def _apply_auto_actions(
     *,
     media: MediaInfo,
@@ -3874,8 +4226,11 @@ def _apply_auto_actions(
     inspect_long_gaps: bool,
     dry_run: bool,
     glossary_tokens: set[str] | None = None,
+    probe_gap: Callable[[str, float, float], tuple[float | None, str]] | None = None,
 ) -> tuple[CutPlan, WordGraph]:
     applied_actions: list[dict[str, object]] = []
+    media_samples = graph.duration_samples or media.duration_samples
+    effective_glossary = set(glossary_tokens or set())
     plan, updated_graph = _build_once(
         media=media,
         graph=graph,
@@ -3892,76 +4247,139 @@ def _apply_auto_actions(
         dry_run=dry_run,
         auto_applied_actions=applied_actions,
         glossary_tokens=glossary_tokens,
+        probe_gap=probe_gap,
     )
     opening_protected_word_ids = _opening_protected_word_ids(
         graph,
         graph.words,
     )
-    for pass_index in range(1, 4):
+    for pass_index in range(1, AUTO_APPLY_MAX_PASSES + 1):
         if not plan.residual_repetitions:
             break
-        before_warning_ids = {
-            warning.clip_id for warning in plan.destructive_drop_warnings
-        }
-        previous_extra = set(state.extra_dropped_word_ids)
-        pass_actions: list[dict[str, object]] = []
-        for residual in plan.residual_repetitions:
+        pass_progress = False
+        residuals_snapshot = list(plan.residual_repetitions)
+        for residual in residuals_snapshot:
             action = residual.suggested_action or {}
-            if action.get("action") != "drop_words":
+            if action.get("safe") is False:
                 continue
             word_ids = [
-                int(word_id)
-                for word_id in action.get("word_ids", [])
-                if isinstance(word_id, int)
+                word_id
+                for word_id in _auto_action_word_ids(
+                    residual, updated_graph.words
+                )
+                if word_id not in opening_protected_word_ids
+                and word_id not in state.extra_dropped_word_ids
+                and any(
+                    word.word_id == word_id and not word.dropped
+                    for word in updated_graph.words
+                )
             ]
+            word_ids = list(dict.fromkeys(word_ids))
+            ranges = _auto_action_ranges(residual, media_samples)
+            if not word_ids and not ranges:
+                continue
+            if word_ids and not _auto_dropped_words_safe(
+                word_ids,
+                updated_graph.words,
+                glossary_tokens=effective_glossary,
+                media_samples=media_samples,
+            ):
+                continue
+            previous_extra = set(state.extra_dropped_word_ids)
+            previous_dead = list(state.dead_silence_ranges)
+            previous_discard = list(state.discard_ranges)
+            actions_start = len(applied_actions)
+            before_warnings = _destructive_warning_signature(plan)
             for word_id in word_ids:
-                if word_id in opening_protected_word_ids:
-                    continue
-                if word_id in state.extra_dropped_word_ids:
-                    continue
                 state.extra_dropped_word_ids.add(word_id)
-                entry = {
-                    "pass": pass_index,
-                    "word_id": word_id,
-                    "reason": str(action.get("reason", residual.kind)),
-                    "kind": residual.kind,
-                }
-                pass_actions.append(entry)
-                applied_actions.append(entry)
-        if not pass_actions:
-            state.extra_dropped_word_ids = previous_extra
+                applied_actions.append(
+                    {
+                        "pass": pass_index,
+                        "word_id": word_id,
+                        "reason": str(
+                            action.get("reason", residual.kind)
+                        ),
+                        "kind": residual.kind,
+                    }
+                )
+            for start_sample, end_sample, reason in ranges:
+                discard_range = DiscardRange(
+                    start_sample=start_sample,
+                    end_sample=end_sample,
+                    reason=reason,
+                )
+                if reason == "dead_silence":
+                    state.dead_silence_ranges.append(discard_range)
+                    applied_actions.append(
+                        {
+                            "pass": pass_index,
+                            "action": "trim_dead_silence",
+                            "reason": reason,
+                            "kind": residual.kind,
+                            "source_start_sample": start_sample,
+                            "source_end_sample": end_sample,
+                            "source_start_sec": round(
+                                start_sample / SAMPLE_RATE, 6
+                            ),
+                            "source_end_sec": round(
+                                end_sample / SAMPLE_RATE, 6
+                            ),
+                        }
+                    )
+                else:
+                    state.discard_ranges.append(discard_range)
+                    applied_actions.append(
+                        {
+                            "pass": pass_index,
+                            "action": "discard_range",
+                            "reason": reason,
+                            "kind": residual.kind,
+                            "source_start_sample": start_sample,
+                            "source_end_sample": end_sample,
+                            "source_start_sec": round(
+                                start_sample / SAMPLE_RATE, 6
+                            ),
+                            "source_end_sec": round(
+                                end_sample / SAMPLE_RATE, 6
+                            ),
+                        }
+                    )
+            try:
+                next_plan, next_graph = _build_once(
+                    media=media,
+                    graph=graph,
+                    rms=rms,
+                    aggressiveness=aggressiveness,
+                    spacing=spacing,
+                    cut_mode=cut_mode,
+                    cut_offset_ms=cut_offset_ms,
+                    handle_check=handle_check,
+                    auto_drop_hallucinations=auto_drop_hallucinations,
+                    auto_drop_retakes=auto_drop_retakes,
+                    state=state,
+                    inspect_long_gaps=inspect_long_gaps,
+                    dry_run=dry_run,
+                    auto_applied_actions=applied_actions,
+                    glossary_tokens=glossary_tokens,
+                    probe_gap=probe_gap,
+                )
+            except PlannerError:
+                state.extra_dropped_word_ids = previous_extra
+                state.dead_silence_ranges = previous_dead
+                state.discard_ranges = previous_discard
+                del applied_actions[actions_start:]
+                continue
+            after_warnings = _destructive_warning_signature(next_plan)
+            if after_warnings - before_warnings:
+                state.extra_dropped_word_ids = previous_extra
+                state.dead_silence_ranges = previous_dead
+                state.discard_ranges = previous_discard
+                del applied_actions[actions_start:]
+                continue
+            plan, updated_graph = next_plan, next_graph
+            pass_progress = True
+        if not pass_progress:
             break
-        try:
-            next_plan, next_graph = _build_once(
-                media=media,
-                graph=graph,
-                rms=rms,
-                aggressiveness=aggressiveness,
-                spacing=spacing,
-                cut_mode=cut_mode,
-                cut_offset_ms=cut_offset_ms,
-                handle_check=handle_check,
-                auto_drop_hallucinations=auto_drop_hallucinations,
-                auto_drop_retakes=auto_drop_retakes,
-                state=state,
-                inspect_long_gaps=inspect_long_gaps,
-                dry_run=dry_run,
-                auto_applied_actions=applied_actions,
-                glossary_tokens=glossary_tokens,
-            )
-        except PlannerError:
-            state.extra_dropped_word_ids = previous_extra
-            applied_actions = applied_actions[: len(applied_actions) - len(pass_actions)]
-            break
-        after_warning_ids = {
-            warning.clip_id for warning in next_plan.destructive_drop_warnings
-        }
-        if after_warning_ids - before_warning_ids:
-            state.extra_dropped_word_ids = previous_extra
-            applied_actions = applied_actions[: len(applied_actions) - len(pass_actions)]
-            break
-        plan, updated_graph = next_plan, next_graph
-    media_samples = graph.duration_samples or media.duration_samples
     clamped_word_ids = sorted(
         original.word_id
         for original, current in zip(
@@ -4002,13 +4420,18 @@ def _apply_auto_actions(
     return plan, updated_graph
 
 
-def _probe_unchecked_long_silent_gaps(plan: CutPlan) -> CutPlan:
+def _probe_unchecked_long_silent_gaps(
+    plan: CutPlan,
+    *,
+    probe_gap: Callable[[str, float, float], tuple[float | None, str]] | None = None,
+) -> CutPlan:
     """Probe pending long gaps and drop static_pause gaps > 2 s."""
     if not plan.long_silent_gaps:
         return plan
     source = Path(plan.source_path).expanduser()
     if not source.is_file():
         return plan
+    prober = probe_gap or probe_gap_visual_activity
     gaps: list[LongSilentGap] = []
     changed = False
     for gap in plan.long_silent_gaps:
@@ -4016,7 +4439,7 @@ def _probe_unchecked_long_silent_gaps(plan: CutPlan) -> CutPlan:
         kind = gap.visual_kind
         if kind == "unchecked":
             try:
-                score, kind = probe_gap_visual_activity(
+                score, kind = prober(
                     plan.source_path,
                     float(gap.source_start_sec),
                     float(gap.source_end_sec),
@@ -4150,6 +4573,7 @@ def build_cut_plan(
     auto_apply_safe_actions: bool = False,
     force_verify: bool = False,
     full_verify: bool = False,
+    keep_model_loaded: bool = False,
     align_scope: str = "all_kept",
     review_patch_path: str = "",
     revision_origin: str = "",
@@ -4159,6 +4583,34 @@ def build_cut_plan(
         raise PlannerError(f"unknown align_scope: {align_scope!r}")
     work = Path(work_dir)
     media, graph, rms, _hf_rms = _load_work(work)
+    source_path = Path(media.path).expanduser()
+    gap_visual_cache = (
+        {}
+        if dry_run
+        else _load_gap_visual_cache(work, source_path)
+    )
+    gap_visual_cache_dirty = False
+
+    def _probe_gap_cached(
+        video_path: str,
+        start_sec: float,
+        end_sec: float,
+    ) -> tuple[float | None, str]:
+        nonlocal gap_visual_cache_dirty
+        key = _gap_visual_key(start_sec, end_sec)
+        cached = gap_visual_cache.get(key)
+        if cached is not None:
+            return cached
+        score, kind = probe_gap_visual_activity(
+            video_path,
+            start_sec,
+            end_sec,
+        )
+        resolved_kind = str(kind or "unchecked")
+        gap_visual_cache[key] = (score, resolved_kind)
+        gap_visual_cache_dirty = True
+        return gap_visual_cache[key]
+
     work_glossary_tokens = _load_work_glossary_tokens(work)
     spacing = resolve_spacing(
         aggressiveness,  # type: ignore[arg-type]
@@ -4216,6 +4668,7 @@ def build_cut_plan(
             inspect_long_gaps=inspect_long_gaps,
             dry_run=dry_run,
             glossary_tokens=work_glossary_tokens,
+            probe_gap=_probe_gap_cached,
         )
     else:
         plan, updated_graph = _build_once(
@@ -4234,6 +4687,7 @@ def build_cut_plan(
             dry_run=dry_run,
             auto_applied_actions=[],
             glossary_tokens=work_glossary_tokens,
+            probe_gap=_probe_gap_cached,
         )
     if verify_audio and not dry_run:
         wav_path = work / "analysis_16k.wav"
@@ -4241,6 +4695,10 @@ def build_cut_plan(
             raise PlannerError("analysis_16k.wav required for verify_audio=True")
         audio_16k = load_wav_16k_float32(wav_path)
         language, model_size, hotwords = _verify_settings(work)
+        effective_keep_model_loaded = bool(
+            keep_model_loaded
+            or getattr(verify, "_MODEL_KEEP_LOADED", False)
+        )
         media_samples = graph.duration_samples or media.duration_samples
         noise_floor_db = (
             graph.noise_floor_db
@@ -4349,6 +4807,7 @@ def build_cut_plan(
                         dry_run=dry_run,
                         auto_applied_actions=next_actions,
                         glossary_tokens=work_glossary_tokens,
+                        probe_gap=_probe_gap_cached,
                     )
                 except PlannerError:
                     state.dead_silence_ranges = previous_dead
@@ -4364,6 +4823,7 @@ def build_cut_plan(
                     hotwords=hotwords,
                     force_verify=True,
                     full_verify=full_verify,
+                    keep_model_loaded=effective_keep_model_loaded,
                     model_factory=verify_model_factory,
                 )
                 current_plan = candidate_plan.model_copy(
@@ -4410,6 +4870,7 @@ def build_cut_plan(
             hotwords=hotwords,
             force_verify=force_verify,
             full_verify=full_verify,
+            keep_model_loaded=effective_keep_model_loaded,
             model_factory=verify_model_factory,
         )
         plan = plan.model_copy(
@@ -4442,7 +4903,12 @@ def build_cut_plan(
             update={"revision_origin": state.revision_origin}
         )
     if not dry_run:
-        plan = _probe_unchecked_long_silent_gaps(plan)
+        plan = _probe_unchecked_long_silent_gaps(
+            plan,
+            probe_gap=_probe_gap_cached,
+        )
+        if gap_visual_cache_dirty:
+            _save_gap_visual_cache(work, source_path, gap_visual_cache)
     plan = _plan_with_gate_fields(plan)
     CutPlan.model_validate(plan.model_dump())
     if not dry_run:

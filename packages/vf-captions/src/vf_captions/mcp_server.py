@@ -39,7 +39,11 @@ mcp = FastMCP("vf-captions", version=__version__)
 _FIX_HINTS = {
     "missing_caption_input": ("Informe job_state_path (modo 2b) ou video_path (mp4 avulso)."),
     "unknown_caption_preset": (
-        "Use auto, yt_clean, yt_bold_karaoke, yt_minimal_box, "
+        "Use auto, editorial_gold, opus_punch, cyber_neon, cinema_pill, "
+        "mono_terminal, minimal_clean, viral_box, studio_serif, bold_impact, "
+        "podcast_warm, crimson_alert, mint_glass, obsidian_amber, "
+        "royal_electric, emerald_dark, sunset_coral, ivory_editorial, "
+        "lavender_night, yt_clean, yt_bold_karaoke, yt_minimal_box, "
         "short_opus_yellow, short_opus_green ou short_clean_white."
     ),
     "overlapping_caption_ranges": ("Envie ranges sem sobreposição, ordenados por start_sec."),
@@ -107,7 +111,12 @@ def _suggest_transcript(
             raise FileNotFoundError("transcript_not_found")
         path = Path(raw).expanduser()
         if not path.is_absolute():
-            path = job_path.parent / path
+            candidate = job_path.parent / path
+            if not candidate.is_file() and str(job.project_dir).strip():
+                fallback = Path(job.project_dir).expanduser() / path
+                if fallback.is_file():
+                    candidate = fallback
+            path = candidate
         return _read_transcript(path)
     video = Path(video_path).expanduser().resolve()
     if transcript_path:
@@ -136,7 +145,7 @@ def captions_presets_impl(
     orientation: Literal["all", "16:9", "9:16"] = "all",
     include_legacy: bool = False,
 ) -> dict[str, Any]:
-    """List the five elegant caption presets by orientation."""
+    """List the elegant caption presets by orientation."""
     presets = list_presets(
         orientation,
         include_legacy=include_legacy,
@@ -154,7 +163,7 @@ def captions_presets(
     orientation: Literal["all", "16:9", "9:16"] = "all",
     include_legacy: bool = False,
 ) -> dict[str, Any]:
-    """List the five elegant caption presets by orientation."""
+    """List the elegant caption presets by orientation."""
     return captions_presets_impl(orientation, include_legacy)
 
 

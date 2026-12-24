@@ -12,7 +12,7 @@ from PIL import Image
 from pydantic import ValidationError
 from vf_core.contracts import EditedTranscript, EditedWord
 from vf_core.ffmpeg import find_ffmpeg, run_ffmpeg_safe
-from vf_core.kdenlive import KdenliveTransformKeyframe
+from vf_core.kdenlive import KdenliveProfile, KdenliveTransformKeyframe
 
 import vf_broll
 from vf_broll.models import BrollCandidate, BrollPlacement, BrollSlotSuggestion
@@ -4047,3 +4047,291 @@ def test_openverse_429_opens_breaker_on_first_hit(
         all_warnings.extend(warnings)
     assert calls["openverse"] == 1
     assert "openverse_rate_limited_circuit_open" in all_warnings
+
+
+
+def test_ken_burns_single_frame_never_exceeds_duration() -> None:
+    motions = (
+        "zoom_in",
+        "zoom_out",
+        "pan_left",
+        "pan_right",
+        "tilt_up",
+        "tilt_down",
+        "diagonal_kb",
+        "slide_in_right",
+        "slide_in_bottom",
+        "static",
+    )
+    for motion in motions:
+        keyframes = build_ken_burns_keyframes(
+            motion,  # type: ignore[arg-type]
+            canvas_width=1920,
+            canvas_height=1080,
+            duration_frames=1,
+            zoom_factor=1.06,
+        )
+        assert keyframes == [
+            {
+                "frame_offset": 0,
+                "x": 0,
+                "y": 0,
+                "width": 1920,
+                "height": 1080,
+                "opacity": 1.0,
+                "rotation": 0.0,
+            }
+        ]
+
+
+def test_suggest_broll_slots_respects_pre_roll_sec() -> None:
+    from vf_core.contracts import EditedSentence as _Sentence
+
+    from vf_broll.slot_selector import suggest_broll_slots
+
+    words = [
+        _word_at("hoje", 0.0, 0.5),
+        _word_at("cidade", 4.0, 4.6),
+        _word_at("final", 4.6, 5.0),
+    ]
+    sentence = _Sentence(
+        id=0,
+        edited_start_sec=0.0,
+        edited_end_sec=5.0,
+        source_start_sec=0.0,
+        source_end_sec=5.0,
+        text="hoje cidade final",
+        words=words,
+    )
+    transcript = EditedTranscript(
+        source_video="/tmp/source.mp4",
+        width=1920,
+        height=1080,
+        fps_num=30,
+        fps_den=1,
+        edited_duration_sec=20.0,
+        sentences=[sentence],
+    )
+    legacy = suggest_broll_slots(
+        transcript,
+        pair_video_and_image=False,
+        skip_initial_sec=0.0,
+        min_gap_sec=0.0,
+        variable_pacing=False,
+        slot_duration_sec=4.0,
+        pre_roll_sec=0.8,
+    )
+    assert legacy
+    slot = legacy[0]
+    assert slot.anchor_word == "cidade"
+    assert slot.anchor_word_sec == pytest.approx(4.0)
+    assert slot.start_sec == pytest.approx(3.2)
+    assert slot.anchor_lead_sec == pytest.approx(0.8)
+
+    paired = suggest_broll_slots(
+        transcript,
+        pair_video_and_image=True,
+        skip_initial_sec=0.0,
+        min_gap_sec=0.0,
+        variable_pacing=False,
+        slot_duration_sec=4.0,
+        pre_roll_sec=0.8,
+    )
+    city_slots = [item for item in paired if item.anchor_word == "cidade"]
+    assert city_slots
+    assert any(
+        item.start_sec == pytest.approx(3.2)
+        and item.anchor_lead_sec == pytest.approx(0.8)
+        for item in city_slots
+    )
+
+
+def test_slide_in_bottom_drifts_with_ken_burns_after_entry() -> None:
+    keyframes = build_ken_burns_keyframes(
+        "slide_in_bottom",
+        canvas_width=1920,
+        canvas_height=1080,
+        duration_frames=90,
+        zoom_factor=1.06,
+        fps=30,
+    )
+    assert keyframes[0]["opacity"] == 0.0
+    assert keyframes[1]["frame_offset"] == 9
+    assert keyframes[1]["opacity"] == 1.0
+    post_entry = [
+        item for item in keyframes if int(item["frame_offset"]) >= 9
+    ]
+    assert len(post_entry) >= 2
+    assert len(
+        {
+            (
+                int(item["x"]),
+                int(item["y"]),
+                int(item["width"]),
+                int(item["height"]),
+            )
+            for item in post_entry
+        }
+    ) >= 2
+    last = keyframes[-1]
+    assert int(last["width"]) > 1920
+    assert int(last["height"]) > 1080
+    assert int(last["x"]) <= 0 and int(last["y"]) <= 0
+    assert int(last["x"]) + int(last["width"]) >= 1920
+    assert int(last["y"]) + int(last["height"]) >= 1080
+
+
+def test_short_slide_in_bottom_clamps_transition_without_losing_motion() -> None:
+    keyframes = build_ken_burns_keyframes(
+        "slide_in_bottom",
+        canvas_width=1080,
+        canvas_height=1920,
+        duration_frames=10,
+        zoom_factor=1.06,
+        fps=30,
+    )
+    offsets = [int(item["frame_offset"]) for item in keyframes]
+    assert offsets == sorted(set(offsets))
+    assert offsets[0] == 0
+    assert offsets[-1] == 9
+    assert keyframes[1]["frame_offset"] < 9
+    assert len(keyframes) >= 3
+    assert keyframes[1]["opacity"] == 1.0
+    assert keyframes[-1]["width"] > 1080
+
+
+def test_build_slot_ken_burns_keyframes_never_invades_top_panel() -> None:
+    from vf_broll.motion import build_slot_ken_burns_keyframes
+
+    for motion in (
+        "zoom_in",
+        "zoom_out",
+        "pan_left",
+        "pan_right",
+        "diagonal_kb",
+    ):
+        keyframes = build_slot_ken_burns_keyframes(
+            motion,
+            slot_x=0,
+            slot_y=960,
+            slot_w=1080,
+            slot_h=960,
+            duration_frames=60,
+            fps=30,
+        )
+        assert len(keyframes) >= 2
+        assert keyframes[0]["frame_offset"] == 0
+        assert keyframes[-1]["frame_offset"] == 59
+        rects = {
+            (
+                int(item["x"]),
+                int(item["y"]),
+                int(item["width"]),
+                int(item["height"]),
+            )
+            for item in keyframes
+        }
+        assert len(rects) >= 2
+        for item in keyframes:
+            x = int(item["x"])
+            y = int(item["y"])
+            w = int(item["width"])
+            h = int(item["height"])
+            assert y >= 960
+            assert x <= 0
+            assert x + w >= 1080
+            assert y + h >= 1920
+
+
+def test_prepare_cover_image_exact_16x9_canvas_from_square_source(
+    tmp_path: Path,
+) -> None:
+    import numpy as np
+
+    from vf_broll.pipeline import _prepare_cover_image
+
+    source = tmp_path / "square.png"
+    rng = np.random.default_rng(7)
+    array = rng.integers(30, 230, size=(600, 600, 3), dtype=np.uint8)
+    Image.fromarray(array, mode="RGB").save(source, format="PNG")
+    dest = tmp_path / "out.png"
+    _prepare_cover_image(
+        source,
+        dest,
+        KdenliveProfile(width=1920, height=1080, fps_num=30, fps_den=1),
+    )
+    with Image.open(dest) as prepared:
+        assert prepared.size == (1920, 1080)
+        rgb = prepared.convert("RGB")
+        for xy in ((2, 2), (1917, 2), (2, 1077), (1917, 1077)):
+            pixel = rgb.getpixel(xy)
+            assert max(pixel) > 30
+            assert pixel != (0, 0, 0)
+
+
+def test_prepare_video_clip_cover_crops_portrait_and_16x9_slots(
+    tmp_path: Path,
+) -> None:
+    from vf_core.ffmpeg import probe_media
+
+    from vf_broll.pipeline import _prepare_video_clip
+
+    ffmpeg = find_ffmpeg()
+
+    def make_clip(path: Path, width: int, height: int, color: str) -> Path:
+        run_ffmpeg_safe(
+            [
+                ffmpeg,
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                f"color=c={color}:s={width}x{height}:d=1.2:r=30",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                str(path),
+            ],
+            timeout=120.0,
+            stage="broll_cover_test_clip",
+        )
+        return path
+
+    portrait = make_clip(tmp_path / "portrait.mp4", 1080, 1920, "red")
+    landscape_out = tmp_path / "portrait_to_16x9.mkv"
+    _prepare_video_clip(
+        portrait,
+        landscape_out,
+        source_in_sec=0.0,
+        duration_sec=0.8,
+        probe=probe_media(portrait),
+        profile=KdenliveProfile(
+            width=1920,
+            height=1080,
+            fps_num=30,
+            fps_den=1,
+        ),
+    )
+    out_probe = probe_media(landscape_out)
+    assert (out_probe.width, out_probe.height) == (1920, 1080)
+
+    landscape = make_clip(tmp_path / "landscape.mp4", 1280, 720, "green")
+    split_out = tmp_path / "landscape_to_split.mkv"
+    _prepare_video_clip(
+        landscape,
+        split_out,
+        source_in_sec=0.0,
+        duration_sec=0.8,
+        probe=probe_media(landscape),
+        profile=KdenliveProfile(
+            width=1080,
+            height=960,
+            fps_num=30,
+            fps_den=1,
+        ),
+    )
+    split_probe = probe_media(split_out)
+    assert (split_probe.width, split_probe.height) == (1080, 960)

@@ -1,4 +1,4 @@
-# VideoFlow 1.0.10
+# VideoFlow 1.0.11
 
 Monorepo modular para edição editorial automatizada com Kdenlive-first
 (`2b`, sem MP4 intermediário por padrão): decupagem por dois motores
@@ -11,7 +11,7 @@ retenção (4–8 s, sem buracos > 12 s), auditoria XML de `.kdenlive` no
 
 ### Correções críticas e novidades desta versão
 
-- **Auditoria v1.0.10 (Fases 1–5):** convergência sem perda de palavras no
+- **Auditoria v1.0.11 (Fases 1–5):** convergência sem perda de palavras no
   Golden (`lost_words`/anti-drop `>= 0,85` de cobertura em `±45 s`, retakes
   `balanced` com `>= 0,85`/`>= 0,90x` em `±35 s`), trim de silêncios
   concatenados de fronteira `<= 520 ms` (respiro mínimo `60 ms`),
@@ -52,12 +52,15 @@ retenção (4–8 s, sem buracos > 12 s), auditoria XML de `.kdenlive` no
   retry de seek preciso) e envelope `edited_audio_envelope.json` também no
   `standalone`; `split_screen`/`screen_speaker_split` usam crop fechado
   `944x840` (1080p) ou `632x562` (720p) + divisor `drawbox` de `4 px`.
-- **12 estilos elegantes de legendas:** `ELEGANT_PRESETS` agora tem
+- **18 estilos elegantes de legendas:** `ELEGANT_PRESETS` tem
   `editorial_gold`, `opus_punch`, `cyber_neon`, `cinema_pill`,
   `mono_terminal`, `minimal_clean`, `viral_box`, `studio_serif`,
-  `bold_impact`, `podcast_warm`, `crimson_alert` e `mint_glass`, com
-  `DEFAULT_STYLE_ROTATION` nos vídeos longos e presets distintos por Short
-  (`viral_box`, `bold_impact`, `opus_punch`, `podcast_warm`, `crimson_alert`).
+  `bold_impact`, `podcast_warm`, `crimson_alert`, `mint_glass` e os seis
+  presets WCAG AAA (`>= 7.0:1`) `obsidian_amber`, `royal_electric`,
+  `emerald_dark`, `sunset_coral`, `ivory_editorial` e `lavender_night`,
+  com `DEFAULT_STYLE_ROTATION` nos vídeos longos e presets variados por
+  Short (`emerald_dark`, `sunset_coral`, `ivory_editorial`,
+  `lavender_night`, `obsidian_amber`).
 - **Contrato do plano e showcase:** `EditPlan.brolls[*].kind` aceita
   `video`/`image`/`auto` e é propagado por `plan_translator.to_broll_payload`;
   o gerador de `camera_fx` do showcase ordena e valida janelas com espaçamento
@@ -272,7 +275,7 @@ retenção (4–8 s, sem buracos > 12 s), auditoria XML de `.kdenlive` no
 
 ## Instalação rápida (Windows)
 
-1. Extraia o ZIP de release (`releases/videoflow-studio-v1.0.10-windows.zip`).
+1. Extraia o ZIP de release (`releases/videoflow-studio-v1.0.11-windows.zip`).
 2. Execute `instalar_videoflow.bat` (duplo clique) na raiz extraída. O instalador otimizado:
    - faz pré-check fail-fast de `uv`, `ffmpeg` e `ffprobe`;
    - importa chaves legadas de `Legado/VF_Studio/.env` e `Legado/BRolling/.env` para `~/.vf-studio/.env` sem sobrescrever chaves existentes (`configure_apis.py --import-legacy-auto`);
@@ -361,15 +364,19 @@ O showcase grava `TesteRapido/showcase_out/vf_cut/<stem>_vf_cut_final.kdenlive`,
 `showcase_edit_plan_seed.json`, `golden_reference.json`, `dashboard.html`
 (topo e `_dados/relatorios/dashboard.html`), `YOUTUBE_UPLOAD.md`, `CREDITS.md`,
 `final_validation_report.json`, `thumbnails_sheet.png` e os Shorts atuais e
-legados. Os 7 projetos finais ficam publicados diretamente em
+legados. Os 9 projetos finais ficam publicados diretamente em
 `<showcase_out>/kdenlive/` com nomes autoexplicativos e sidecars `.ass`:
 `01_longo_vf_cut_completo_16x9.kdenlive`,
 `02_longo_vf_decup_completo_16x9.kdenlive`,
 `03_short_derivado_longo_9x16.kdenlive`,
 `04_short_standalone_9x16.kdenlive`,
 `05_short_01_full_face_9x16.kdenlive`,
-`06_short_02_split_screen_9x16.kdenlive` e
-`07_short_03_screen_speaker_split_9x16.kdenlive` (mais os `.kdenlive.ass`). O
+`06_short_02_split_screen_9x16.kdenlive`,
+`07_short_03_screen_speaker_split_9x16.kdenlive`,
+`08_longo_dark_100_broll_16x9.kdenlive` (100% B-roll, V1 oculto,
+`obsidian_amber`) e
+`09_longo_narrator_overlay_broll_16x9.kdenlive` (100% B-roll + narrador
+sempre em V4 PiP, `royal_electric`) (mais os `.kdenlive.ass`). O
 Short derivado e o `short_02` recebem múltiplos `bottom_media_paths` dos
 B-rolls 1080p do showcase; as fixtures sintéticas
 (`tools/generate_showcase_fixtures.py`) geram 6 B-rolls de vídeo distintos
@@ -556,7 +563,7 @@ packages/        # 11 pacotes isolados (workspace uv)
   vf-orchestrator/ # vf-studio / vf-studio-mcp (estágios, lote, multi-source, compare-decup)
 tools/           # setup, chaves de API, assets e showcase
 scripts/         # free_port, pack_repomix, build_release
-recipes/         # 15 receitas de edição em Markdown
+recipes/         # 17 receitas de edição em Markdown
 channels/        # 8 perfis de canal (ChannelProfile) + default embutido
 themes/          # 2 temas de marca (BrandTheme) + default embutido
 docs/            # documentação técnica detalhada
@@ -1089,8 +1096,9 @@ dashboard.
   showcase, a coleta unificada dos 2 motores em `NEEDS_REVIEW`, o alinhamento
   do limiar de silêncio `vf-decup` <-> Golden e o status tripartido `ok` /
   `ok_with_advisories` / `needs_review`.
-- As 15 receitas ficam em `recipes/` (por exemplo `recipes/teste_completo.md`,
-  `recipes/youtube.md`, `recipes/shorts.md`, `recipes/testar_vf_decup.md`). No
+- As 17 receitas ficam em `recipes/` (por exemplo `recipes/teste_completo.md`,
+  `recipes/youtube.md`, `recipes/shorts.md`, `recipes/long_dark_full_broll.md`,
+  `recipes/long_broll_narrator_overlay.md`, `recipes/testar_vf_decup.md`). No
   OpenCode, use os comandos `/teste-completo` ou `/testar-vf-decup` ou peça o
   fluxo desejado.
 - O padrão é Kdenlive-first: nada de `.mp4` automático. Renderização via
@@ -1143,17 +1151,17 @@ releases existentes nunca são reutilizados; cada release sobe a versão. Em
 falha de validação, `git`, `repomix` ou `gh`, o comando retorna exit code `1`
 fail-closed.
 
-Os arquivos gerados usam a versão de `pyproject.toml` (`1.0.10`):
+Os arquivos gerados usam a versão de `pyproject.toml` (`1.0.11`):
 
-- `releases/repomix-videoflow-v1.0.10.md` (consolidado);
-- `releases/repomix-videoflow-v1.0.10-src.md` (src/docs/contratos);
-- `releases/repomix-videoflow-v1.0.10-src-core-decup.md` (inclui `vf-planner`);
-- `releases/repomix-videoflow-v1.0.10-src-media-vault.md`;
-- `releases/repomix-videoflow-v1.0.10-pkg-<subprojeto>.md` (um para cada
+- `releases/repomix-videoflow-v1.0.11.md` (consolidado);
+- `releases/repomix-videoflow-v1.0.11-src.md` (src/docs/contratos);
+- `releases/repomix-videoflow-v1.0.11-src-core-decup.md` (inclui `vf-planner`);
+- `releases/repomix-videoflow-v1.0.11-src-media-vault.md`;
+- `releases/repomix-videoflow-v1.0.11-pkg-<subprojeto>.md` (um para cada
   subprojeto em `packages/*/pyproject.toml`: `vf-core`, `vf-cut`, `vf-decup`,
   `vf-vault`, `vf-planner`, `vf-mograph`, `vf-broll`, `vf-audio`,
   `vf-captions`, `vf-shorts`, `vf-orchestrator`);
-- `releases/videoflow-studio-v1.0.10-windows.zip`;
+- `releases/videoflow-studio-v1.0.11-windows.zip`;
 - `releases/SHA256SUMS.txt`.
 
 `Legado/`, `.venv/`, `.git/`, caches, `.env` real, `TesteRapido/`, artefatos de

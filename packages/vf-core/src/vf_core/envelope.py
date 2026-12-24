@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import os
 import re
+import statistics
 import warnings
 import xml.etree.ElementTree as ET
 from collections.abc import Sequence
@@ -24,6 +25,13 @@ from .contracts import (
     read_json_model,
     safe_area_for,
     write_json_atomic,
+)
+from .face_framing import (
+    FaceAnchor,
+    compute_cover_crop_box,
+    face_anchor_from_box,
+    is_plausible_face_anchor,
+    stabilize_face_anchors,
 )
 from .ffmpeg import CoreMediaError, probe_media
 from .kdenlive import (
@@ -895,30 +903,44 @@ def _compose_fx_keyframe(
     """Compose a camera-fx rect over a clip's base cover transform.
 
     ``scale = fx.width / W`` expands the base rect around the
-    canvas center, then the fx translation is added -- a 1.14x
-    zoom over a 3413x1920 cover stays 3891x2189 centered on the
-    presenter instead of collapsing to canvas size.
+    centralized face anchor (canvas center x, 0.40 eye-line y),
+    then the fx translation is added -- a 1.14x zoom over a
+    3413x1920 cover stays centered on the presenter instead of
+    collapsing to canvas size or pushing the face off-center.
+    Full-canvas base transforms are clamped so every composed
+    keyframe still covers the canvas (zero black bars).
     """
     base_x, base_y, base_w, base_h = base_rect
     canvas_w = float(profile.width)
     canvas_h = float(profile.height)
+    pivot_x = canvas_w / 2.0
+    pivot_y = canvas_h * 0.40
     scale = float(fx_keyframe.width) / canvas_w
     new_w = max(1, int(round(base_w * scale)))
     new_h = max(1, int(round(base_h * scale)))
     new_x = int(
         round(
-            canvas_w / 2.0
-            + (base_x - canvas_w / 2.0) * scale
+            pivot_x
+            + (base_x - pivot_x) * scale
             + (float(fx_keyframe.x) - (canvas_w - float(fx_keyframe.width)) / 2.0)
         )
     )
     new_y = int(
         round(
-            canvas_h / 2.0
-            + (base_y - canvas_h / 2.0) * scale
+            pivot_y
+            + (base_y - pivot_y) * scale
             + (float(fx_keyframe.y) - (canvas_h - float(fx_keyframe.height)) / 2.0)
         )
     )
+    base_covers_canvas = (
+        base_x <= 0.0
+        and base_y <= 0.0
+        and base_x + base_w >= canvas_w
+        and base_y + base_h >= canvas_h
+    )
+    if base_covers_canvas:
+        new_x = max(int(canvas_w) - new_w, min(0, new_x))
+        new_y = max(int(canvas_h) - new_h, min(0, new_y))
     return fx_keyframe.model_copy(update={"x": new_x, "y": new_y, "width": new_w, "height": new_h})
 
 
@@ -1211,6 +1233,40 @@ def _adjust_v1_camera_fx_windows(
     return clipped
 
 
+def _fx_pose_matches(
+    left: KdenliveTransformKeyframe,
+    right: KdenliveTransformKeyframe,
+) -> bool:
+    return (
+        int(left.x) == int(right.x)
+        and int(left.y) == int(right.y)
+        and int(left.width) == int(right.width)
+        and int(left.height) == int(right.height)
+        and abs(float(left.opacity) - float(right.opacity)) <= 1e-6
+        and abs(float(left.rotation) - float(right.rotation)) <= 1e-6
+    )
+
+
+def _neutral_fx_keyframe(
+    offset: int,
+    base_keyframes: Sequence[KdenliveTransformKeyframe],
+    profile: KdenliveProfile,
+) -> KdenliveTransformKeyframe:
+    if base_keyframes:
+        sample = _sample_keyframe_sequence(base_keyframes, int(offset))
+        if sample is not None:
+            return sample.model_copy(update={"frame_offset": int(offset)})
+    return KdenliveTransformKeyframe(
+        frame_offset=int(offset),
+        x=0,
+        y=0,
+        width=int(profile.width),
+        height=int(profile.height),
+        opacity=1.0,
+        rotation=0.0,
+    )
+
+
 def _apply_v1_camera_fx(
     v1_track: KdenliveTrackSpec,
     fx_items: Sequence[Any],
@@ -1311,6 +1367,10 @@ def _apply_v1_camera_fx(
         int(math.ceil(_V1_MIN_FX_CLIP_SEC * fps_value - 1e-9)),
     )
     new_clips: list[KdenliveClipItem] = []
+    applied_window_segments: dict[
+        int,
+        list[tuple[int, KdenliveTransformKeyframe]],
+    ] = {}
     ordered = sorted(v1_track.clips, key=lambda clip: clip.timeline_in_frame)
     for clip in ordered:
         clip_start = clip.timeline_in_frame
@@ -1318,8 +1378,8 @@ def _apply_v1_camera_fx(
         if clip.duration_frames < min_sliver_frames:
             new_clips.append(clip)
             continue
-        clip_windows: list[tuple[int, int, int, list[dict[str, Any]]]] = []
-        for fx_start, fx_end, kfs in accepted_windows:
+        clip_windows: list[tuple[int, int, int, int, list[dict[str, Any]]]] = []
+        for window_index, (fx_start, fx_end, kfs) in enumerate(accepted_windows):
             if fx_end <= clip_start or fx_start >= clip_end:
                 continue
             adj_start = fx_start
@@ -1334,9 +1394,11 @@ def _apply_v1_camera_fx(
                 adj_end = clip_end
             if adj_end <= adj_start:
                 continue
-            clip_windows.append((adj_start, adj_end, fx_start, kfs))
+            clip_windows.append(
+                (adj_start, adj_end, fx_start, window_index, kfs)
+            )
         boundaries = {clip_start, clip_end}
-        for adj_start, adj_end, _orig, _kfs in clip_windows:
+        for adj_start, adj_end, _orig, _window_index, _kfs in clip_windows:
             for boundary in (adj_start, adj_end):
                 if clip_start < boundary < clip_end:
                     boundaries.add(boundary)
@@ -1355,7 +1417,11 @@ def _apply_v1_camera_fx(
             if seg_end <= seg_start:
                 continue
             fx = next(
-                (item for item in clip_windows if item[0] <= seg_start and seg_end <= item[1]),
+                (
+                    item
+                    for item in clip_windows
+                    if item[0] <= seg_start and seg_end <= item[1]
+                ),
                 None,
             )
             update: dict[str, Any] = {
@@ -1366,22 +1432,31 @@ def _apply_v1_camera_fx(
             if clear_group_key:
                 update["av_group_key"] = ""
             fx_applied = False
-            if fx is not None and fx[3]:
-                fx_keyframes = _fx_segment_keyframes(fx[2], fx[3], seg_start, seg_end)
-                if fx_keyframes and clip.transform_keyframes:
-                    base_keyframes = _remap_original_keyframes(clip, seg_start, seg_end)
-                    if base_keyframes:
-                        fx_keyframes = [
-                            _compose_fx_keyframe(
-                                fx_keyframe,
-                                _base_rect_at(
-                                    base_keyframes,
-                                    fx_keyframe.frame_offset,
-                                ),
-                                profile,
-                            )
-                            for fx_keyframe in fx_keyframes
-                        ]
+            neutral_keyframe: KdenliveTransformKeyframe | None = None
+            if fx is not None and fx[4]:
+                fx_keyframes = _fx_segment_keyframes(
+                    fx[2],
+                    fx[4],
+                    seg_start,
+                    seg_end,
+                )
+                base_keyframes = (
+                    _remap_original_keyframes(clip, seg_start, seg_end)
+                    if clip.transform_keyframes
+                    else []
+                )
+                if fx_keyframes and base_keyframes:
+                    fx_keyframes = [
+                        _compose_fx_keyframe(
+                            fx_keyframe,
+                            _base_rect_at(
+                                base_keyframes,
+                                fx_keyframe.frame_offset,
+                            ),
+                            profile,
+                        )
+                        for fx_keyframe in fx_keyframes
+                    ]
                 leading_identity_sliver = bool(
                     fx_keyframes
                     and seg_start == fx[2]
@@ -1402,6 +1477,11 @@ def _apply_v1_camera_fx(
                 ):
                     update["transform_keyframes"] = fx_keyframes
                     fx_applied = True
+                    neutral_keyframe = _neutral_fx_keyframe(
+                        (seg_end - seg_start) - 1,
+                        base_keyframes,
+                        profile,
+                    )
             if not fx_applied and clip.transform_keyframes:
                 remapped = _remap_original_keyframes(
                     clip,
@@ -1410,7 +1490,58 @@ def _apply_v1_camera_fx(
                 )
                 if not _is_identity_transform_sequence(remapped, profile):
                     update["transform_keyframes"] = remapped
+            new_index = len(new_clips)
             new_clips.append(clip.model_copy(update=update))
+            if (
+                fx_applied
+                and neutral_keyframe is not None
+                and fx is not None
+            ):
+                applied_window_segments.setdefault(
+                    fx[3],
+                    [],
+                ).append((new_index, neutral_keyframe))
+    for window_index, window_segments in sorted(
+        applied_window_segments.items()
+    ):
+        if not window_segments:
+            continue
+        last_clip_index, neutral_keyframe = window_segments[-1]
+        if not 0 <= last_clip_index < len(new_clips):
+            continue
+        last_clip = new_clips[last_clip_index]
+        keyframes = list(last_clip.transform_keyframes)
+        if not keyframes:
+            continue
+        last_keyframe = keyframes[-1]
+        if _fx_pose_matches(last_keyframe, neutral_keyframe):
+            continue
+        next_segments = applied_window_segments.get(window_index + 1)
+        if next_segments:
+            next_clip_index, _next_neutral = next_segments[0]
+            if 0 <= next_clip_index < len(new_clips):
+                next_clip = new_clips[next_clip_index]
+                next_keyframes = list(next_clip.transform_keyframes)
+                current_end = (
+                    last_clip.timeline_in_frame
+                    + last_clip.duration_frames
+                )
+                if (
+                    next_clip.timeline_in_frame == current_end
+                    and next_keyframes
+                    and _fx_pose_matches(
+                        last_keyframe,
+                        next_keyframes[0],
+                    )
+                ):
+                    continue
+        last_offset = int(last_keyframe.frame_offset)
+        keyframes[-1] = neutral_keyframe.model_copy(
+            update={"frame_offset": last_offset}
+        )
+        new_clips[last_clip_index] = last_clip.model_copy(
+            update={"transform_keyframes": keyframes}
+        )
     healed = _heal_camera_fx_flash_gaps(new_clips, profile)
     return _strip_identity_transform_keyframes(
         v1_track.model_copy(update={"clips": healed}),
@@ -1786,6 +1917,73 @@ def _is_pip_v3_entry(entry: AssetEntry) -> bool:
     return _is_semantic_pip_entry(entry)
 
 
+def _filter_short_pip_edges(
+    video_entries: Sequence[tuple[str, AssetEntry]],
+    profile: KdenliveProfile,
+    *,
+    timeline_duration_sec: float = 0.0,
+) -> list[tuple[str, AssetEntry]]:
+    """Drop only sub-threshold PiP edges/gaps, keeping internal micro clips.
+
+    Internal V1 sub-segments inside an active PiP window are required to
+    avoid ``<blank>`` holes in the V4 PiP track. A contiguous PiP group
+    spanning the whole timeline (``pip_mode="always"``) is never trimmed
+    at the outer edges either, because doing so would create an uncovered
+    frame at the start/end of the sequence.
+    """
+    entries = list(video_entries)
+    fps = profile.fps_num / max(1, profile.fps_den)
+    contiguous_tolerance = max(0.02, 1.5 / max(1.0, fps))
+    pip_items = sorted(
+        (
+            (index, entry)
+            for index, (_stage, entry) in enumerate(entries)
+            if _is_semantic_pip_entry(entry)
+        ),
+        key=lambda item: (float(item[1].start_sec), item[0]),
+    )
+    drop_indices: set[int] = set()
+    groups: list[list[tuple[int, AssetEntry]]] = []
+    for item in pip_items:
+        if (
+            groups
+            and float(item[1].start_sec)
+            <= float(groups[-1][-1][1].end_sec) + contiguous_tolerance
+        ):
+            groups[-1].append(item)
+        else:
+            groups.append([item])
+    for group in groups:
+        def _short(entry: AssetEntry) -> bool:
+            return (
+                float(entry.end_sec) - float(entry.start_sec)
+                < _MIN_PIP_CLIP_SEC - 1e-9
+            )
+
+        if (
+            float(timeline_duration_sec) > 0.0
+            and float(group[0][1].start_sec) <= contiguous_tolerance
+            and float(group[-1][1].end_sec)
+            >= float(timeline_duration_sec) - contiguous_tolerance
+        ):
+            continue
+        start = 0
+        end = len(group)
+        if len(group) == 1:
+            if _short(group[0][1]):
+                drop_indices.add(group[0][0])
+            continue
+        while start < end - 1 and _short(group[start][1]):
+            drop_indices.add(group[start][0])
+            start += 1
+        while end - 1 > start and _short(group[end - 1][1]):
+            drop_indices.add(group[end - 1][0])
+            end -= 1
+    return [
+        item for index, item in enumerate(entries) if index not in drop_indices
+    ]
+
+
 _MIN_PIP_CLIP_SEC = 0.35
 _PIP_FADE_SEC = 0.183
 
@@ -1824,25 +2022,21 @@ def _even_nearest(value: float) -> int:
     return max(2, int(round(float(value) / 2.0)) * 2)
 
 
-def _even_floor(value: float) -> int:
-    return max(2, int(math.floor(float(value) / 2.0)) * 2)
-
-
-def _pip_crop_geometry(
+def _pip_crop_zoom(
     src_w: int,
     src_h: int,
     profile: KdenliveProfile,
-) -> tuple[int, int]:
+) -> float:
     width = max(2, int(src_w))
     height = max(2, int(src_h))
-    crop_w = min(width, _even_nearest(width * 0.54))
-    rect_aspect = float(profile.width) / max(1.0, float(profile.height))
-    if rect_aspect <= 0:
-        rect_aspect = float(width) / max(1.0, float(height))
-    crop_h = min(height, _even_floor(float(crop_w) / rect_aspect))
-    crop_w = max(2, min(width, crop_w - (crop_w % 2)))
-    crop_h = max(2, min(height, crop_h - (crop_h % 2)))
-    return crop_w, crop_h
+    target_aspect = float(profile.width) / max(1.0, float(profile.height))
+    if target_aspect <= 0.0:
+        target_aspect = float(width) / max(1.0, float(height))
+    base_cover_w = min(float(width), float(height) * target_aspect)
+    desired_w = float(min(width, _even_nearest(width * 0.54)))
+    if base_cover_w <= 0.0 or desired_w <= 0.0:
+        return 1.0
+    return max(1.0, base_cover_w / min(desired_w, base_cover_w))
 
 
 def _speaker_coordinate(
@@ -1864,6 +2058,108 @@ def _speaker_coordinate(
     return min(1.0, max(0.0, value))
 
 
+def _scene_map_prior_anchor(scene_map: Any) -> FaceAnchor:
+    speaker_x = _speaker_coordinate(
+        scene_map,
+        "dominant_speaker_x",
+        0.50,
+    )
+    speaker_y = _speaker_coordinate(
+        scene_map,
+        "dominant_speaker_y",
+        0.36,
+    )
+    return FaceAnchor(
+        cx_norm=speaker_x,
+        cy_norm=speaker_y,
+        box_w_norm=0.22,
+        box_h_norm=0.30,
+        confidence=0.7,
+        sample_count=1,
+        used_fallback=False,
+    )
+
+
+def _entry_face_anchor(entry: AssetEntry) -> FaceAnchor | None:
+    meta = entry.meta if isinstance(entry.meta, dict) else {}
+    raw = meta.get("face_box")
+    if (
+        isinstance(raw, Sequence)
+        and not isinstance(raw, (str, bytes))
+        and len(raw) == 4
+    ):
+        try:
+            cx, cy, bw, bh = (float(value) for value in raw)
+        except (TypeError, ValueError):
+            return None
+        anchor = face_anchor_from_box(cx, cy, bw, bh)
+        return anchor if is_plausible_face_anchor(anchor) else None
+    return None
+
+
+def _pip_anchor_for_entry(entry: AssetEntry, scene_map: Any) -> FaceAnchor:
+    prior = _scene_map_prior_anchor(scene_map)
+    samples: list[FaceAnchor] = []
+    segments = getattr(scene_map, "segments", None)
+    if isinstance(segments, Sequence) and not isinstance(segments, (str, bytes)):
+        entry_start = float(entry.start_sec)
+        entry_end = float(entry.end_sec)
+        for segment in segments:
+            if not bool(getattr(segment, "has_face", False)):
+                continue
+            seg_start = float(getattr(segment, "start_sec", 0.0))
+            seg_end = float(getattr(segment, "end_sec", 0.0))
+            if entry_end > entry_start:
+                overlap = max(
+                    0.0,
+                    min(entry_end, seg_end) - max(entry_start, seg_start),
+                )
+            elif seg_start <= entry_start < seg_end:
+                overlap = max(0.0, seg_end - seg_start)
+            else:
+                overlap = 0.0
+            if overlap <= 0.0:
+                continue
+            cx = float(getattr(segment, "cx", 0.5))
+            cy = float(getattr(segment, "cy", 0.5))
+            bw = float(getattr(segment, "bw", 0.0) or 0.0)
+            bh = float(getattr(segment, "bh", 0.0) or 0.0)
+            sample = face_anchor_from_box(
+                cx,
+                cy,
+                bw if bw > 0.0 else 0.22,
+                bh if bh > 0.0 else 0.30,
+                confidence=min(
+                    1.0,
+                    max(0.5, overlap / max(1e-6, seg_end - seg_start)),
+                ),
+                sample_count=1,
+            )
+            if is_plausible_face_anchor(sample):
+                samples.append(sample)
+    if samples:
+        stable = stabilize_face_anchors(samples, prior)
+        if stable:
+            combined = FaceAnchor(
+                cx_norm=statistics.median(item.cx_norm for item in stable),
+                cy_norm=statistics.median(item.cy_norm for item in stable),
+                box_w_norm=statistics.median(item.box_w_norm for item in stable),
+                box_h_norm=statistics.median(item.box_h_norm for item in stable),
+                confidence=statistics.median(item.confidence for item in stable),
+                sample_count=sum(max(1, item.sample_count) for item in stable),
+                used_fallback=False,
+            )
+            if is_plausible_face_anchor(combined):
+                return combined
+    has_dominant = scene_map is not None and (
+        getattr(scene_map, "dominant_speaker_x", None) is not None
+        or getattr(scene_map, "dominant_speaker_y", None) is not None
+    )
+    if has_dominant:
+        return prior
+    return _entry_face_anchor(entry) or prior
+
+
 def _apply_pip_scene_crop(
     entry: AssetEntry,
     scene_map: Any,
@@ -1875,30 +2171,22 @@ def _apply_pip_scene_crop(
         return entry
     src_w = max(2, _meta_int(meta, "width", 0) or profile.width)
     src_h = max(2, _meta_int(meta, "height", 0) or profile.height)
-    crop_w, crop_h = _pip_crop_geometry(src_w, src_h, profile)
-    speaker_x = _speaker_coordinate(
-        scene_map,
-        "dominant_speaker_x",
-        0.50,
+    anchor = _pip_anchor_for_entry(entry, scene_map)
+    zoom = _pip_crop_zoom(src_w, src_h, profile)
+    av_x, av_y, crop_w, crop_h = compute_cover_crop_box(
+        int(src_w),
+        int(src_h),
+        int(profile.width),
+        int(profile.height),
+        anchor,
+        target_eye_y_ratio=0.42,
+        zoom=zoom,
     )
-    speaker_y = _speaker_coordinate(
-        scene_map,
-        "dominant_speaker_y",
-        0.36,
-    )
-    av_x = int(
-        round(speaker_x * float(src_w) - float(crop_w) / 2.0)
-    )
-    av_x = max(0, min(max(0, src_w - crop_w), av_x))
-    av_y = int(
-        round(speaker_y * float(src_h) - float(crop_h) * 0.42)
-    )
-    av_y = max(0, min(max(0, src_h - crop_h), av_y))
     meta["crop"] = {
-        "left": av_x,
-        "right": max(0, src_w - crop_w - av_x),
-        "top": av_y,
-        "bottom": max(0, src_h - crop_h - av_y),
+        "left": int(av_x),
+        "right": max(0, int(src_w) - int(crop_w) - int(av_x)),
+        "top": int(av_y),
+        "bottom": max(0, int(src_h) - int(crop_h) - int(av_y)),
     }
     return entry.model_copy(update={"meta": meta})
 
@@ -2267,6 +2555,27 @@ def _synthesize_broll_pip_entries(
     profile = base.profile
     base_source = Path(base.source_video).expanduser()
     scene_map = _scene_map_for_pip(job)
+    pip_requested_windows = sorted(
+        (float(entry.start_sec), float(entry.end_sec))
+        for stage_name, entry in video_entries
+        if stage_name == "broll"
+        and entry.approved
+        and (entry.meta or {}).get("pip_narrator") is True
+    )
+    chain_tolerance = 0.05
+    full_pip_chain = bool(pip_requested_windows) and (
+        pip_requested_windows[0][0] <= chain_tolerance
+        and pip_requested_windows[-1][1]
+        >= float(base.edited_duration_sec or 0.0) - chain_tolerance
+        and all(
+            next_start <= prev_end + chain_tolerance
+            for (_prev_start, prev_end), (next_start, _next_end) in zip(
+                pip_requested_windows,
+                pip_requested_windows[1:],
+                strict=False,
+            )
+        )
+    )
     for stage, entry in list(video_entries):
         if stage != "broll" or not entry.approved:
             continue
@@ -2316,21 +2625,61 @@ def _synthesize_broll_pip_entries(
             entry_start,
             entry_end,
         )
-        valid_segments: list[tuple[float, float, int, int]] = []
+        raw_segments: list[tuple[float, float, int, int]] = []
         for segment in segments:
             seg_start = float(segment["edited_start_sec"])
             seg_end = float(segment["edited_end_sec"])
             if seg_end <= seg_start:
                 continue
-            if seg_end - seg_start < _MIN_PIP_CLIP_SEC - 1e-9:
-                continue
             source_in_frame = int(segment["source_in_frame"])
             duration_frames = int(segment["duration_frames"])
             if duration_frames <= 0:
                 continue
-            valid_segments.append(
+            raw_segments.append(
                 (seg_start, seg_end, source_in_frame, duration_frames)
             )
+        window_start = float(entry.start_sec)
+        window_end = float(entry.end_sec)
+        adjacent_prev = any(
+            abs(prev_end - window_start) <= chain_tolerance
+            and prev_start < window_start - 1e-9
+            for prev_start, prev_end in pip_requested_windows
+        )
+        adjacent_next = any(
+            abs(next_start - window_end) <= chain_tolerance
+            and next_start > window_start + 1e-9
+            for next_start, _next_end in pip_requested_windows
+        )
+        valid_segments: list[tuple[float, float, int, int]] = []
+        for segment_index, segment_item in enumerate(raw_segments):
+            seg_start, seg_end, _source_in_frame, _duration_frames = segment_item
+            if (
+                full_pip_chain
+                or seg_end - seg_start >= _MIN_PIP_CLIP_SEC - 1e-9
+            ):
+                valid_segments.append(segment_item)
+                continue
+            is_edge = (
+                len(raw_segments) == 1
+                or segment_index == 0
+                or segment_index == len(raw_segments) - 1
+            )
+            if not is_edge:
+                valid_segments.append(segment_item)
+                continue
+            if segment_index == 0 and (adjacent_prev or window_start <= chain_tolerance):
+                valid_segments.append(segment_item)
+                continue
+            if (
+                segment_index == len(raw_segments) - 1
+                and (
+                    adjacent_next
+                    or window_end
+                    >= float(base.edited_duration_sec or 0.0) - chain_tolerance
+                )
+            ):
+                valid_segments.append(segment_item)
+                continue
         corner = str(meta.get("pip_corner") or "bottom_right")
         face_box = meta.get("pip_face_box")
         window_pips: list[AssetEntry] = []
@@ -2459,7 +2808,7 @@ def compile_envelope_kdenlive(
     ]
     if job.hide_v1:
         tracks = [
-            track.model_copy(update={"clips": []})
+            track.model_copy(update={"clips": [], "hide": True})
             if track.name == "V1" and track.kind == "video"
             else track
             for track in tracks
@@ -2640,17 +2989,11 @@ def compile_envelope_kdenlive(
     video_entries = _close_hide_v1_gaps(video_entries, hide_v1=job.hide_v1, profile=base.profile)
     video_entries = _strip_glued_v2_fades(video_entries, hide_v1=job.hide_v1)
     video_entries = _synthesize_broll_pip_entries(base, job, video_entries)
-    video_entries = [
-        (stage_name, entry_value)
-        for stage_name, entry_value in video_entries
-        if not (
-            _is_semantic_pip_entry(entry_value)
-            and (
-                float(entry_value.end_sec) - float(entry_value.start_sec)
-                < _MIN_PIP_CLIP_SEC - 1e-9
-            )
-        )
-    ]
+    video_entries = _filter_short_pip_edges(
+        video_entries,
+        base.profile,
+        timeline_duration_sec=float(base.edited_duration_sec or 0.0),
+    )
     scene_map_for_pip = _scene_map_for_pip(job)
     video_entries = [
         (
@@ -2760,6 +3103,34 @@ def compile_envelope_kdenlive(
                 else asset
                 for asset in assets
             ]
+
+    required_audio_video_frames: dict[str, int] = {}
+    for track in tracks:
+        for clip in track.clips:
+            required = max(
+                1,
+                int(clip.source_in_frame) + int(clip.duration_frames),
+            )
+            required_audio_video_frames[clip.asset_id] = max(
+                required_audio_video_frames.get(clip.asset_id, 0),
+                required,
+            )
+    if required_audio_video_frames:
+        assets = [
+            asset.model_copy(
+                update={
+                    "duration_frames": max(
+                        int(asset.duration_frames),
+                        required_audio_video_frames[asset.asset_id],
+                    )
+                }
+            )
+            if asset.kind in {"video", "audio"}
+            and asset.duration_frames
+            < required_audio_video_frames.get(asset.asset_id, 0)
+            else asset
+            for asset in assets
+        ]
 
     normalized_tracks: list[KdenliveTrackSpec] = []
     for track in tracks:

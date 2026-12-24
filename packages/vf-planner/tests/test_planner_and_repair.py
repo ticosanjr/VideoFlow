@@ -880,3 +880,175 @@ def test_validate_plan_payload_rejects_invented_id_on_empty_vault() -> None:
     assert result["ok"] is False
     codes = {item["code"] for item in result["violations"]}
     assert "asset_not_in_vault_enum" in codes
+
+
+
+def test_llm_client_retries_transport_timeout_and_reuses_client(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vf_planner import llm_client as llm_module
+
+    calls = {"requests": 0, "clients": 0}
+    real_client_cls = httpx.Client
+
+    class _CountingClient(real_client_cls):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            calls["clients"] += 1
+            super().__init__(*args, **kwargs)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls["requests"] += 1
+        if calls["requests"] == 1:
+            raise httpx.ReadTimeout("transient", request=request)
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {"message": {"content": '{"ok": true}'}},
+                ]
+            },
+        )
+
+    monkeypatch.setattr(llm_module.httpx, "Client", _CountingClient)
+    client = LlmClient(
+        base_url="http://local.test/v1",
+        model="test-model",
+        api_key="secret-key",
+        transport=httpx.MockTransport(handler),
+        retry_delay_sec=0.0,
+    )
+    content = client.complete([{"role": "user", "content": "oi"}])
+
+    assert content == '{"ok": true}'
+    assert calls["requests"] == 2
+    assert calls["clients"] == 1
+
+
+def test_redact_secrets_masks_query_api_key() -> None:
+    from vf_planner.llm_client import _redact_secrets
+
+    text = "GET https://api.example.test/v1?api_key=super-secret&mode=fast"
+    redacted = _redact_secrets(text)
+
+    assert "super-secret" not in redacted
+    assert "api_key=[REDACTED]" in redacted
+    assert "mode=fast" in redacted
+
+
+def test_strict_plan_accepts_brief_candidate_asset_id() -> None:
+    from vf_planner.planner import _strict_plan_violations
+
+    brief = build_planner_brief(
+        _transcript(),
+        _recipe(),
+        job_state=_job_state(),
+        worker_runner=_FakeVaultRunner(),
+    )
+    candidate_ids = {
+        int(candidate.asset_id)
+        for window in brief.windows
+        for candidate in window.candidates
+    }
+    assert 1001 in candidate_ids
+
+    payload = _valid_plan_payload()
+    payload["brolls"][0]["vault_asset_id"] = 1001  # type: ignore[index]
+    accepted = _strict_plan_violations(
+        EditPlan.model_validate(payload),
+        _catalog(),
+        _recipe(),
+        60.0,
+        brief_candidate_ids=candidate_ids,
+    )
+    assert accepted == []
+
+    payload["brolls"][0]["vault_asset_id"] = 999  # type: ignore[index]
+    rejected = _strict_plan_violations(
+        EditPlan.model_validate(payload),
+        _catalog(),
+        _recipe(),
+        60.0,
+        brief_candidate_ids=candidate_ids,
+    )
+    assert any(
+        violation.code == "asset_not_in_vault_enum"
+        and violation.field_path == "brolls[0].vault_asset_id"
+        for violation in rejected
+    )
+
+
+def test_merge_window_plans_clears_orphan_linked_slot_id() -> None:
+    from vf_planner.planner import _merge_window_plans
+
+    def _plan(
+        broll_slot_id: str,
+        broll_start: float,
+        sfx_at: float,
+        linked_slot_id: str,
+    ) -> EditPlan:
+        payload = _valid_plan_payload()
+        payload["brolls"] = [
+            {
+                "slot_id": broll_slot_id,
+                "start_sec": broll_start,
+                "end_sec": broll_start + 5.0,
+                "source": "vault_tags",
+                "required_tags": ["tema:tech"],
+                "query": "tecnologia",
+                "motion": "zoom_in",
+                "reason": "overlap",
+            }
+        ]
+        payload["mographs"] = []
+        payload["camera_fx"] = []
+        payload["sfx"] = [
+            {
+                "slot_id": f"sfx-{broll_slot_id}",
+                "at_sec": sfx_at,
+                "vault_asset_id": 1,
+                "required_tags": ["sfx:whoosh"],
+                "linked_slot_id": linked_slot_id,
+                "reason": "linked",
+            }
+        ]
+        payload["music"] = []
+        return EditPlan.model_validate(payload)
+
+    merged = _merge_window_plans(
+        [
+            _plan("b1", 2.0, 3.0, "b1"),
+            _plan("b2", 3.0, 40.0, "b2"),
+        ],
+        duration=60.0,
+        recipe=_recipe(),
+        vault=_catalog(),
+    )
+
+    assert len(merged.brolls) == 1
+    kept_sfx = next(item for item in merged.sfx if item.at_sec < 10.0)
+    orphan_sfx = next(item for item in merged.sfx if item.at_sec > 30.0)
+    assert kept_sfx.linked_slot_id == merged.brolls[0].slot_id
+    assert orphan_sfx.linked_slot_id == ""
+
+
+def test_generate_edit_plan_without_output_paths_never_writes_cwd_debug(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(
+        "vf_planner.llm_client.load_workspace_env",
+        lambda: [],
+    )
+
+    with pytest.raises(PlannerError) as exc_info:
+        generate_edit_plan(
+            _transcript(),
+            _recipe(),
+            vault_enum=_catalog(),
+            llm_callable=lambda _messages: "not json",
+            max_retries=0,
+        )
+
+    assert exc_info.value.code == "invalid_llm_json"
+    assert not (tmp_path / "edit_plan_failed_debug.json").exists()

@@ -1077,3 +1077,177 @@ def test_sanitize_transcript_text_glues_broken_hyphens(tmp_path: Path) -> None:
         cleaned.sentences[1].text
         == "bate-papo e IA - modelo e pré-pago"
     )
+
+
+
+def test_review_html_motion_presets_custom_and_atomic_write(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import vf_core.review as review_module
+
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "clip.mp4").write_bytes(b"video")
+    calls: list[Path] = []
+    original_write = review_module.write_text_atomic
+
+    def _recording_write(path: Path, content: str, **kwargs: object) -> Path:
+        calls.append(Path(path))
+        return original_write(path, content, **kwargs)
+
+    monkeypatch.setattr(review_module, "write_text_atomic", _recording_write)
+    output = build_review_html(
+        project,
+        [
+            ReviewItem(
+                asset_id="clip_tilt",
+                kind="video",
+                local_path="clip.mp4",
+                start_sec=0.0,
+                end_sec=1.0,
+                motion="tilt_up",
+            ),
+            ReviewItem(
+                asset_id="clip_custom",
+                kind="video",
+                local_path="clip.mp4",
+                start_sec=1.0,
+                end_sec=2.0,
+                motion="custom_orbit",
+            ),
+        ],
+    )
+    assert calls == [project / "review.html"]
+    text = output.read_text(encoding="utf-8")
+    for preset in (
+        "zoom_in",
+        "zoom_out",
+        "pan_left",
+        "pan_right",
+        "tilt_up",
+        "tilt_down",
+        "diagonal_kb",
+        "slide_in_right",
+        "slide_in_bottom",
+        "static",
+    ):
+        assert f'<option value="{preset}"' in text
+    assert '<option value="tilt_up" selected>tilt_up</option>' in text
+    assert '<option value="custom_orbit" selected>custom_orbit</option>' in text
+
+    video = tmp_path / "video.mp4"
+    video.write_bytes(b"video")
+    transcript_path = tmp_path / "transcript.json"
+    write_json_atomic(transcript_path, _transcript(video, text="ola"))
+    transcript_output = tmp_path / "checks" / "transcript.html"
+    build_transcript_check_html(video, transcript_path, transcript_output)
+    assert calls[-1] == transcript_output
+
+
+def test_locate_phrase_exact_and_fuzzy_short_circuit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from difflib import SequenceMatcher
+
+    from vf_core.transcript import locate_phrase
+
+    transcript = _bus_transcript(tmp_path / "source.mp4")
+    exact = locate_phrase(transcript, "transforma")
+    assert len(exact) == 1
+    assert exact[0].score == 1.0
+
+    events: list[str] = []
+    original_real_quick = SequenceMatcher.real_quick_ratio
+    original_quick = SequenceMatcher.quick_ratio
+    original_ratio = SequenceMatcher.ratio
+
+    def _real_quick(self: SequenceMatcher) -> float:
+        events.append("real_quick")
+        return original_real_quick(self)
+
+    def _quick(self: SequenceMatcher) -> float:
+        events.append("quick")
+        return original_quick(self)
+
+    def _ratio(self: SequenceMatcher) -> float:
+        events.append("ratio")
+        return original_ratio(self)
+
+    monkeypatch.setattr(SequenceMatcher, "real_quick_ratio", _real_quick)
+    monkeypatch.setattr(SequenceMatcher, "quick_ratio", _quick)
+    monkeypatch.setattr(SequenceMatcher, "ratio", _ratio)
+
+    fuzzy = locate_phrase(transcript, "inteligencia artifical")
+    assert fuzzy
+    assert all(0.72 <= match.score < 1.0 for match in fuzzy)
+    assert events
+    assert events[0] == "real_quick"
+    if "ratio" in events:
+        assert events.index("quick") < events.index("ratio")
+
+
+
+def test_cli_scene_map_rebuilds_corrupt_cache(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import vf_core.cli as cli_module
+    import vf_core.envelope as envelope_module
+    from vf_core.contracts import JobState
+    from vf_core.scene_map import SceneMap
+
+    video = tmp_path / "source.mp4"
+    video.write_bytes(b"video")
+    job_path = tmp_path / "job_state.json"
+    job = JobState(
+        job_id="scene-cache-job",
+        project_dir=str(tmp_path),
+        source_video=str(video),
+    )
+    write_json_atomic(job_path, job)
+    cache_root = tmp_path / "cache"
+    cache_map = cache_root / "base_export" / "scene_map.json"
+    cache_map.parent.mkdir(parents=True)
+    cache_map.write_text("{broken", encoding="utf-8")
+
+    monkeypatch.setattr(
+        envelope_module,
+        "_load_base_timeline",
+        lambda _job, _job_path: SimpleNamespace(source_video=str(video)),
+    )
+    monkeypatch.setattr(
+        cli_module,
+        "resolve_video_cache_dir",
+        lambda _video: cache_root,
+    )
+    monkeypatch.setattr(
+        cli_module,
+        "save_scene_map_to_cache",
+        lambda _video, _output: None,
+    )
+    built: list[Path] = []
+
+    def _fake_build(_base: object, output: Path) -> SceneMap:
+        built.append(output)
+        scene_map = SceneMap(source_video=str(video))
+        write_json_atomic(output, scene_map)
+        return scene_map
+
+    monkeypatch.setattr(cli_module, "build_scene_map", _fake_build)
+    result = cli_module._scene_map(
+        SimpleNamespace(
+            job_state=str(job_path),
+            output=str(cache_map),
+            force=False,
+        )
+    )
+    payload = json.loads(capsys.readouterr().out)
+
+    assert result == 0
+    assert payload["ok"] is True
+    assert payload["reused_from_cache"] is False
+    assert built == [cache_map.resolve()]
+    assert payload["scene_map_path"] == str(cache_map.resolve())

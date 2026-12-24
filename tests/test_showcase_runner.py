@@ -1270,6 +1270,280 @@ def test_long_showcase_plan_distributes_six_acts_with_real_camera_fx() -> None:
     )
 
 
+def test_phase5_full_cover_plans_for_dark_and_narrator_overlay() -> None:
+    vault = _vault_catalog()
+    vault_info = _vault_info()
+    for recipe_name, pip_mode, caption_preset in (
+        ("long_dark_full_broll", "none", "obsidian_amber"),
+        ("long_broll_narrator_overlay", "always", "royal_electric"),
+    ):
+        recipe = load_recipe_spec(ROOT / "recipes" / f"{recipe_name}.md")
+        assert recipe.pip_mode == pip_mode
+        assert recipe.caption_preset == caption_preset
+        for duration in (6.0, 120.0, 600.0):
+            plan = showcase_fixtures.build_showcase_edit_plan(
+                edited_duration_sec=duration,
+                recipe=recipe,
+                vault_enum=vault,
+                vault_info=vault_info,
+                recipe_slug=recipe.slug,
+                screenshot_path="/tmp/vf_site.png",
+            )
+            assert validate_edit_plan(plan, recipe, vault, duration) == []
+            assert plan.brolls
+            assert plan.brolls[0].start_sec == 0.0
+            assert plan.brolls[-1].end_sec == pytest.approx(duration, abs=1e-6)
+            for left, right in zip(
+                plan.brolls,
+                plan.brolls[1:],
+                strict=False,
+            ):
+                assert right.start_sec == pytest.approx(left.end_sec, abs=1e-6)
+                assert right.vault_asset_id != left.vault_asset_id
+            for item in plan.brolls:
+                slot_duration = item.end_sec - item.start_sec
+                assert slot_duration >= recipe.broll_duration_sec[0] - 1e-6
+                assert slot_duration <= recipe.broll_duration_sec[1] + 1e-6
+                assert item.motion in showcase_fixtures._FULL_COVER_KEN_BURNS
+                if duration >= 120.0:
+                    assert 3.5 - 1e-6 <= slot_duration <= 5.5 + 1e-6
+                if pip_mode == "none":
+                    assert item.pip_narrator is False
+                else:
+                    assert item.pip_narrator is True
+                    assert item.pip_corner in {"top_right", "top_left"}
+            if pip_mode == "always" and duration >= 120.0:
+                assert {item.pip_corner for item in plan.brolls} >= {
+                    "top_right",
+                    "top_left",
+                }
+            assert plan.mographs
+            assert plan.sfx
+            assert plan.music
+            assert plan.camera_fx == []
+            assert plan.captions.style_rotation == []
+            assert plan.captions.safe_area_enforced is True
+
+
+def _build_phase5_style_project(
+    tmp_path: Path,
+    *,
+    overlay: bool,
+) -> Path:
+    from vf_core.contracts import JobState
+    from vf_core.envelope import _apply_v4_pip_drawbox_filters
+    from vf_core.kdenlive import (
+        KdenliveAsset,
+        KdenliveClipItem,
+        KdenliveCropSpec,
+        KdenliveProfile,
+        KdenliveProjectSpec,
+        KdenliveTrackSpec,
+        KdenliveTransformKeyframe,
+        compile_kdenlive_project,
+    )
+
+    source = tmp_path / "source.mp4"
+    source.write_bytes(b"x")
+    broll_video = tmp_path / "broll.mp4"
+    broll_video.write_bytes(b"x")
+    broll_image = tmp_path / "broll.png"
+    broll_image.write_bytes(b"x")
+    audio = tmp_path / "audio.wav"
+    audio.write_bytes(b"x")
+    profile = KdenliveProfile(width=1920, height=1080, fps_num=30, fps_den=1)
+
+    def _clip(
+        asset_id: str,
+        *,
+        start: int = 0,
+        duration: int = 180,
+        source_in: int = 0,
+        transform: list[KdenliveTransformKeyframe] | None = None,
+        crop: KdenliveCropSpec | None = None,
+    ) -> KdenliveClipItem:
+        return KdenliveClipItem(
+            asset_id=asset_id,
+            timeline_in_frame=start,
+            source_in_frame=source_in,
+            duration_frames=duration,
+            av_group_key=f"{asset_id}-{start}",
+            transform_keyframes=list(transform or []),
+            crop=crop,
+        )
+
+    kb = [
+        KdenliveTransformKeyframe(
+            frame_offset=0, x=0, y=0, width=1920, height=1080
+        ),
+        KdenliveTransformKeyframe(
+            frame_offset=89, x=-58, y=-32, width=2035, height=1145
+        ),
+    ]
+    pip_rect = [
+        KdenliveTransformKeyframe(
+            frame_offset=0, x=1248, y=54, width=576, height=324
+        )
+    ]
+    pip_crop = KdenliveCropSpec(left=269, right=269, top=151, bottom=151)
+    tracks = [
+        KdenliveTrackSpec(name="A1 Voz", kind="audio", clips=[_clip("audio")]),
+        KdenliveTrackSpec(
+            name="A2 SFX",
+            kind="audio",
+            clips=[_clip("audio", duration=60)],
+        ),
+        KdenliveTrackSpec(name="A3 Música", kind="audio", clips=[_clip("audio")]),
+        KdenliveTrackSpec(
+            name="V1 Principal",
+            kind="video",
+            clips=[],
+            hide=not overlay,
+        ),
+        KdenliveTrackSpec(
+            name="V2 B-Roll",
+            kind="video",
+            clips=[
+                _clip("broll_video", duration=90, transform=kb),
+                _clip("broll_image", start=90, duration=90, transform=kb),
+            ],
+        ),
+        KdenliveTrackSpec(
+            name="V3 Motion",
+            kind="video",
+            clips=[_clip("broll_video", start=30, duration=60, transform=kb)],
+        ),
+    ]
+    if overlay:
+        tracks.append(
+            KdenliveTrackSpec(
+                name="V4 PiP",
+                kind="video",
+                clips=[
+                    _clip(
+                        "source",
+                        duration=90,
+                        transform=pip_rect,
+                        crop=pip_crop,
+                    ),
+                    _clip(
+                        "source",
+                        start=90,
+                        duration=90,
+                        source_in=90,
+                        transform=pip_rect,
+                        crop=pip_crop,
+                    ),
+                ],
+            )
+        )
+    spec = KdenliveProjectSpec(
+        profile=profile,
+        assets=[
+            KdenliveAsset(
+                asset_id="source",
+                path=str(source),
+                kind="video",
+                duration_frames=180,
+                width=1920,
+                height=1080,
+                fps_num=30,
+                fps_den=1,
+            ),
+            KdenliveAsset(
+                asset_id="audio",
+                path=str(audio),
+                kind="audio",
+                duration_frames=180,
+                sample_rate=48000,
+                channels=2,
+                audio_index=0,
+            ),
+            KdenliveAsset(
+                asset_id="broll_video",
+                path=str(broll_video),
+                kind="video",
+                duration_frames=90,
+                width=1920,
+                height=1080,
+                fps_num=30,
+                fps_den=1,
+            ),
+            KdenliveAsset(
+                asset_id="broll_image",
+                path=str(broll_image),
+                kind="image",
+                duration_frames=90,
+                width=1920,
+                height=1080,
+            ),
+        ],
+        tracks=tracks,
+    )
+    output = tmp_path / ("overlay.kdenlive" if overlay else "dark.kdenlive")
+    compile_kdenlive_project(spec, output)
+    _apply_v4_pip_drawbox_filters(
+        output,
+        job=JobState(
+            job_id="style",
+            project_dir=str(tmp_path),
+            source_video=str(source),
+        ),
+        profile=profile,
+    )
+    return output
+
+
+def test_phase5_style_long_projects_xml_contract(tmp_path: Path) -> None:
+    dark = showcase_runner._audit_style_long_project(
+        _build_phase5_style_project(tmp_path, overlay=False),
+        key="long_dark_full_broll",
+        pip_mode="none",
+    )
+    assert dark["ok"] is True, dark["issues"]
+    assert dark["metrics"]["v1_hidden"] is True
+    assert dark["metrics"]["v1_entry_count"] == 0
+    assert dark["metrics"]["v2_coverage_pct"] >= 99.0
+    assert dark["metrics"]["v2_internal_blanks"] == []
+    assert dark["metrics"]["ken_burns_entries"] == dark["metrics"]["v2_entry_count"]
+    assert dark["metrics"]["v4_present"] is False
+    assert dark["metrics"]["black_bar_issues"] == []
+
+    overlay_dir = tmp_path / "overlay"
+    overlay_dir.mkdir()
+    overlay = showcase_runner._audit_style_long_project(
+        _build_phase5_style_project(overlay_dir, overlay=True),
+        key="long_broll_narrator_overlay",
+        pip_mode="always",
+    )
+    assert overlay["ok"] is True, overlay["issues"]
+    assert overlay["metrics"]["v2_coverage_pct"] >= 99.0
+    assert overlay["metrics"]["v2_internal_blanks"] == []
+    assert overlay["metrics"]["v4_coverage_pct"] >= 99.0
+    assert overlay["metrics"]["v4_internal_blanks"] == []
+    assert overlay["metrics"]["v4_crop_entries"] == 2
+    assert overlay["metrics"]["v4_drawbox_entries"] == 2
+    assert overlay["metrics"]["v4_top_corner_entries"] == 2
+    assert overlay["metrics"]["black_bar_issues"] == []
+
+
+def test_phase5_showcase_shorts_use_new_phase4_caption_presets() -> None:
+    presets = showcase_runner._SHOWCASE_SHORT_CAPTION_PRESETS
+    assert {
+        "emerald_dark",
+        "sunset_coral",
+        "ivory_editorial",
+        "lavender_night",
+    } <= set(presets.values())
+    assert set(presets) == {
+        "short_derived_9x16",
+        "short_standalone_9x16",
+        "short_01",
+        "short_02",
+        "short_03",
+    }
+
+
 def test_camera_fx_catalog_slots_are_bounded_for_long_video() -> None:
     recipe = load_recipe_spec(ROOT / "recipes" / "teste_completo.md")
     slots = showcase_runner._camera_fx_catalog_slots(
@@ -1567,10 +1841,14 @@ def test_keep_out_cache_and_central_kdenlive_plus_missing_job_state(
     )
     assert sentinel.read_text(encoding="utf-8") == "preserve"
     assert cache_sentinel.read_text(encoding="utf-8") == "cache"
-    assert len(captured) == 2
+    assert len(captured) == 4
     assert all(item["auto_approve_clean"] is True for item in captured)
     assert captured[0]["pre_revised_job_state"] == job_state.resolve()
     assert captured[1]["pre_revised_job_state"] == job_state.resolve()
+    assert [item["engine"] for item in captured[2:]] == [
+        "long_dark_full_broll",
+        "long_broll_narrator_overlay",
+    ]
     kdenlive_dir = report["outputs"]["kdenlive_dir"]
     assert Path(kdenlive_dir).is_dir()
     expected_names = (
@@ -1581,12 +1859,14 @@ def test_keep_out_cache_and_central_kdenlive_plus_missing_job_state(
         "05_short_01_full_face_9x16",
         "06_short_02_split_screen_9x16",
         "07_short_03_screen_speaker_split_9x16",
+        "08_longo_dark_100_broll_16x9",
+        "09_longo_narrator_overlay_broll_16x9",
     )
     for name in expected_names:
         kdenlive = Path(kdenlive_dir) / f"{name}.kdenlive"
         assert kdenlive.is_file()
         assert kdenlive.with_name(f"{kdenlive.name}.ass").is_file()
-    assert len(report["outputs"]["kdenlive_files"]) == 7
+    assert len(report["outputs"]["kdenlive_files"]) == 9
     # Missing pre-revised job state is fail-closed before any fixture worker.
     def fail_if_called(*_args: Any, **_kwargs: Any) -> Any:
         raise AssertionError("fixtures must not run for missing job state")
@@ -1849,7 +2129,7 @@ def test_run_showcase_reports_honest_gates_warnings_and_outputs(
     assert report["shorts_validation"]["standalone"]["ok"] is True
     assert report["long_validation"]["vf_cut"]["ok"] is True
     assert report["long_validation"]["vf_decup"]["ok"] is True
-    assert len(validation_calls) == 4
+    assert len(validation_calls) == 6
     kdenlive_dir = (target / "showcase_out" / "kdenlive").resolve()
     assert all(
         str(Path(call[2]).resolve()) == str(kdenlive_dir)
@@ -1867,7 +2147,7 @@ def test_run_showcase_reports_honest_gates_warnings_and_outputs(
     outputs = report["outputs"]
     assert Path(outputs["kdenlive_dir"]).is_dir()
     assert isinstance(outputs["kdenlive_files"], dict)
-    assert len(outputs["kdenlive_files"]) == 4
+    assert len(outputs["kdenlive_files"]) == 6
     assert all(Path(item).is_file() for item in outputs["kdenlive_files"].values())
     for key in ("golden_reference", "edit_plan_seed", "benchmark_html"):
         assert Path(outputs[key]).is_file(), key
@@ -2995,9 +3275,13 @@ def test_run_showcase_auto_resumes_revised_job_states_without_flags(
         "vf_cut": "pre_revised",
         "vf_decup": "pre_revised",
     }
-    assert len(captured_engines) == 2
+    assert len(captured_engines) == 4
     assert captured_engines[0]["pre_revised_job_state"] == cut_job.resolve()
     assert captured_engines[1]["pre_revised_job_state"] == decup_job.resolve()
+    assert [item["engine"] for item in captured_engines[2:]] == [
+        "long_dark_full_broll",
+        "long_broll_narrator_overlay",
+    ]
     assert cut_job.is_file()
     assert report["manual_decisions"]["vf_cut"]["origin"] == "pre_revised"
     assert report["manual_decisions"]["vf_cut"]["dropped_clips_count"] == 2

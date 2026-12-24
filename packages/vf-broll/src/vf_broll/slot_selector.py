@@ -414,6 +414,8 @@ def _covered_text(
 ) -> str:
     words: list[str] = []
     for sentence in transcript.sentences:
+        if sentence.edited_end_sec <= start or sentence.edited_start_sec >= end:
+            continue
         for word in sentence.words:
             if word.edited_start_sec < end and word.edited_end_sec > start:
                 words.append(word.word)
@@ -438,6 +440,11 @@ def _anchor_fields(
     # valid token of the covered text itself (never a word from
     # outside [start, end]).
     for sentence_item in transcript.sentences:
+        if (
+            sentence_item.edited_end_sec <= start
+            or sentence_item.edited_start_sec >= end
+        ):
+            continue
         for word in sentence_item.words:
             if not (word.edited_start_sec < end and word.edited_end_sec > start):
                 continue
@@ -724,7 +731,7 @@ _SCENE_RULES: tuple[tuple[tuple[str, ...], str], ...] = (
     (("amazon",), "online shopping delivery boxes"),
     (("meta",), "social media smartphone"),
     (
-        ("codigo", "code", "terminal", "progamacao", "programming", "python", "script", "console"),
+        ("codigo", "code", "terminal", "programacao", "programming", "python", "script", "console"),
         "programmer coding dark monitor",
     ),
     (
@@ -1270,7 +1277,7 @@ def _best_slot_in_half(
         )
         start = max(
             lower_bound,
-            round(anchor_sec_value - DEFAULT_ANCHOR_LEAD_SEC, 3),
+            round(anchor_sec_value - pre_roll_sec, 3),
         )
     else:
         start = _clamp_start(
@@ -1364,7 +1371,7 @@ def _anchor_slot(
         )
         start = max(
             lower_bound,
-            round(anchor_sec_value - DEFAULT_ANCHOR_LEAD_SEC, 3),
+            round(anchor_sec_value - pre_roll_sec, 3),
         )
     else:
         start = _clamp_start(
@@ -1506,22 +1513,11 @@ def _paired_slots(
     avoid_screen_recording: bool = True,
     warnings_out: list[str] | None = None,
 ) -> list[BrollSlotSuggestion]:
-    if duration >= density_sec:
-        full_windows = int(math.floor(duration / density_sec))
-        tail_sec = duration - full_windows * density_sec
-        window_count = max(
-            1,
-            full_windows + (1 if tail_sec >= 20.0 else 0),
-        )
-    else:
-        window_count = 1
     paired: list[BrollSlotSuggestion] = []
     screen_windows = _screen_windows(scene_map) if avoid_screen_recording else []
-    for window in range(window_count):
-        window_start = window * density_sec
-        window_end = min((window + 1) * density_sec, duration)
-        if window_end <= window_start:
-            continue
+    for window, (window_start, window_end) in enumerate(
+        _window_bounds(duration, density_sec)
+    ):
         midpoint = (window_start + window_end) / 2.0
         halves: list[tuple[BrollKind, float, float, KenBurnsMotion]] = [
             (
@@ -1718,7 +1714,7 @@ def _legacy_slots(
             )
             start = max(
                 lower_bound,
-                round(anchor_sec_value - DEFAULT_ANCHOR_LEAD_SEC, 3),
+                round(anchor_sec_value - pre_roll_sec, 3),
             )
         else:
             start = min(max(lower_bound, sentence_floor), duration)
@@ -2415,12 +2411,18 @@ def suggest_broll_slots(
         raise ValueError("invalid_min_gap")
     if density_sec <= 0:
         raise ValueError("invalid_density")
-    pre_roll_sec = max(0.0, min(0.35, float(pre_roll_sec)))
+    pre_roll_sec = max(0.0, min(MAX_ANCHOR_LEAD_SEC, float(pre_roll_sec)))
     if min_slot_duration_sec < 0 or max_slot_duration_sec < min_slot_duration_sec:
         raise ValueError("invalid_slot_duration_bounds")
     duration = float(transcript.edited_duration_sec)
     if duration <= 0:
         return []
+    normalized_coverage = (
+        str(coverage_mode or "sparse").strip().lower().replace("-", "_")
+    )
+    if normalized_coverage in {"full", "full_coverage", "fullcover"}:
+        normalized_coverage = "full_cover"
+    coverage_mode = normalized_coverage
     if coverage_mode == "off":
         return []
     if coverage_mode == "full_cover":

@@ -303,8 +303,6 @@ def _load_transcript_source(
     if isinstance(raw, dict) and ("job_id" in raw or "edited_transcript_path" in raw):
         job = JobState.model_validate(raw)
         return _load_transcript_source(job, which=which)
-    if which == "source":
-        return EditedTranscript.model_validate(raw)
     return EditedTranscript.model_validate(raw)
 
 
@@ -373,9 +371,14 @@ def locate_phrase(
         if window == query_tokens:
             scored.append((start_pos, _build(start_pos, 1.0)))
             continue
-        ratio = SequenceMatcher(None, joined_query, " ".join(window)).ratio()
-        if ratio >= min_score:
-            scored.append((start_pos, _build(start_pos, ratio)))
+        matcher = SequenceMatcher(None, joined_query, " ".join(window))
+        if (
+            matcher.real_quick_ratio() >= min_score
+            and matcher.quick_ratio() >= min_score
+        ):
+            ratio = matcher.ratio()
+            if ratio >= min_score:
+                scored.append((start_pos, _build(start_pos, ratio)))
     # Greedy non-overlap selection: best scores claim their token
     # spans first so fuzzy neighbours of an exact hit do not echo.
     scored.sort(key=lambda item: (-item[1].score, item[0]))

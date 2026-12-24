@@ -12,11 +12,12 @@ Confirme: pasta (`job_state.json`) ou vídeo avulso; modo (`full`, `first_30s`,
 ## Fluxo obrigatório
 
 1. `captions_health`: confira FFmpeg/ffprobe, `melt_ok`, fontes e ASR.
-2. `captions_presets`: 12 estilos elegantes (`editorial_gold`, `opus_punch`,
+2. `captions_presets`: 18 estilos elegantes (`editorial_gold`, `opus_punch`,
    `cyber_neon`, `cinema_pill`, `mono_terminal`, `minimal_clean`, `viral_box`,
-   `studio_serif`, `bold_impact`, `podcast_warm`, `crimson_alert`, `mint_glass`;
-   rotação em `DEFAULT_STYLE_ROTATION`). `auto` = `editorial_gold` 16:9 e
-   `opus_punch` 9:16; legados `yt_*`/`short_*` via `include_legacy=True`.
+   `studio_serif`, `bold_impact`, `podcast_warm`, `crimson_alert`, `mint_glass`,
+   `obsidian_amber`, `royal_electric`, `emerald_dark`, `sunset_coral`,
+   `ivory_editorial`, `lavender_night`; rotação em `DEFAULT_STYLE_ROTATION`).
+   `auto` = `editorial_gold` 16:9 e `opus_punch` 9:16; legados `yt_*`/`short_*` via `include_legacy=True`.
 3. `captions_suggest_smart` (somente leitura): peça momentos-chave antes de
    gerar; retorna `moments`, `suggested_ranges`, `hook_count` e cobertura.
 4. `captions_generate`:
@@ -24,7 +25,7 @@ Confirme: pasta (`job_state.json`) ou vídeo avulso; modo (`full`, `first_30s`,
    - `caption_mode="full"|"first_30s"|"smart"|"ranges"` (vazio infere);
    - `smart_*` ajusta gancho/corpo (`smart_max_moments=0` auto-escala);
      `ranges` seletivos com `range_presets` por trecho;
-   - `style_rotation` alterna os 12 estilos no corpo (gancho preserva o
+   - `style_rotation` alterna os 18 estilos no corpo (gancho preserva o
      preset; `DEFAULT_STYLE_ROTATION` cobre todos); pop/quique via preset;
    - `theme`/`theme_path` (BrandTheme) recolorem a palavra ativa e
      priorizam a fonte do tema; `channel_profile` (`bernardes_ai`/

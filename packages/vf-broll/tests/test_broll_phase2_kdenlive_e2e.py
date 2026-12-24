@@ -654,8 +654,8 @@ def test_broll_cumulative_kdenlive_and_melt(
     assert image_asset.approved is True
     assert len(image_asset.meta["transform_keyframes"]) >= 2
     assert (image_asset.meta["width"], image_asset.meta["height"]) == (
-        1536,
-        864,
+        1280,
+        720,
     )
     assert video_asset.kind == "video"
     assert video_asset.meta["source_in_frame"] == 0
@@ -883,10 +883,10 @@ def test_cover_image_full_frame_melt(tmp_path: Path) -> None:
     prepared = Path(manifest.assets[0].path)
     assert prepared.is_file()
     with Image.open(prepared) as prepared_image:
-        assert prepared_image.size == (1536, 864)
+        assert prepared_image.size == (1280, 720)
         assert prepared_image.mode == "RGB"
-    assert manifest.assets[0].meta["width"] == 1536
-    assert manifest.assets[0].meta["height"] == 864
+    assert manifest.assets[0].meta["width"] == 1280
+    assert manifest.assets[0].meta["height"] == 720
 
     root = ET.parse(result.kdenlive_path).getroot()
     for entry in root.findall(".//playlist/entry"):

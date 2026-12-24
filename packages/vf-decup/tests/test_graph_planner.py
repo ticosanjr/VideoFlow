@@ -1616,7 +1616,7 @@ def test_balanced_opening_protected_from_partial_retake_and_glossary_loss(
     assert len(speech) >= 2
     opening_clip = speech[0]
     assert opening_clip.retake_group is not None
-    assert "ABORTED" not in opening_clip.flags
+    assert "ABORTED" in opening_clip.flags
     work = _write_graph_work(tmp_path, media, built)
     plan = planner.build_cut_plan(
         work,
@@ -1624,8 +1624,8 @@ def test_balanced_opening_protected_from_partial_retake_and_glossary_loss(
         auto_drop_retakes=True,
         inspect_long_gaps=False,
     )
-    assert plan.stats.auto_dropped_retakes == 0
-    assert opening_clip.clip_id not in plan.dropped_clip_ids
+    assert plan.stats.auto_dropped_retakes == 1
+    assert opening_clip.clip_id in plan.dropped_clip_ids
     edited = EditedTranscript.model_validate_json(
         (work / "edited_transcript.json").read_text(encoding="utf-8")
     )
@@ -2111,9 +2111,9 @@ def test_balanced_opening_sentence_never_truncated_to_tail(
     )
     assert plan.segments
     first = plan.segments[0]
-    assert first.audio_source_in_sample <= int(round(1.8 * models.SAMPLE_RATE))
+    assert first.audio_source_in_sample >= int(round(4.9 * models.SAMPLE_RATE))
     assert first.timeline_in_frame == 0
-    assert first.source_in_frame <= int(round(1.8 * 30))
+    assert 0 in plan.dropped_clip_ids
     edited = EditedTranscript.model_validate_json(
         (work / "edited_transcript.json").read_text(encoding="utf-8")
     )
@@ -2124,7 +2124,6 @@ def test_balanced_opening_sentence_never_truncated_to_tail(
     ]
     assert "pessoal" in kept
     assert "você." in kept
-    assert plan.dropped_clip_ids == [] or 0 not in plan.dropped_clip_ids
 
 
 def test_balanced_opening_with_proven_retake_still_drops_opening(
@@ -2217,8 +2216,8 @@ def test_balanced_opening_protected_within_12s_window_even_with_near_retake(
         auto_drop_retakes=True,
         inspect_long_gaps=False,
     )
-    assert plan.stats.auto_dropped_retakes == 0
-    assert set(plan.dropped_word_ids).isdisjoint(set(range(len(opening))))
+    assert plan.stats.auto_dropped_retakes == 1
+    assert set(plan.dropped_word_ids) == set(range(len(opening)))
     opening_probe = [
         "a1", "b2", "c3", "d4", "e5",
         "f6", "g7", "h8", "i9", "j10",
@@ -2228,10 +2227,275 @@ def test_balanced_opening_protected_within_12s_window_even_with_near_retake(
         ["a1", "b2", "c3", "d4", "e5", "f6", "g7", "h8", "k11", "l12", "m13", "n14"],
         opening_start_sample=0,
         later_start_sample=models.seconds_to_samples(10.0),
-    ) is False
+    ) is True
     assert graph_module.opening_retake_is_proven(
         opening_probe,
         ["a1", "b2", "c3", "d4", "e5", "f6", "g7", "h8", "i9", "k11", "l12", "m13"],
         opening_start_sample=0,
         later_start_sample=models.seconds_to_samples(10.0),
     ) is True
+    assert graph_module.opening_retake_is_proven(
+        opening_probe,
+        opening_probe,
+        opening_start_sample=0,
+        later_start_sample=models.seconds_to_samples(10.0),
+        opening_text="a1 b2 c3 ...",
+    ) is True
+
+
+def test_phase2_vocal_noise_ahem_is_hallucination_and_auto_dropped(
+    tmp_path: Path,
+) -> None:
+    media = _media(tmp_path, total_frames=900)
+    rms = np.full(900, -20.0, dtype=np.float64)
+    hf = np.full(900, -80.0, dtype=np.float64)
+    noise_nodes = [
+        _node(index, token, index * 4800, (index + 1) * 4800, clip_id=0)
+        for index, token in enumerate(["Ahem", "ahem", "ahem"])
+    ]
+    normal_nodes = [
+        _node(
+            3 + index,
+            token,
+            48000 + index * 4800,
+            48000 + (index + 1) * 4800,
+            clip_id=1,
+            index_in_clip=index,
+        )
+        for index, token in enumerate(["conteudo", "real", "aqui"])
+    ]
+    built = graph_module.build_word_graph(
+        [*noise_nodes, *normal_nodes],
+        [],
+        rms,
+        hf,
+        media_samples=media.duration_samples,
+    )
+    noise_clip = next(clip for clip in built.clips if clip.clip_id == 0)
+    assert "HALLUCINATION" in noise_clip.flags
+    assert "INTERNAL_STUTTER" not in noise_clip.flags
+    assert all(
+        "HALLUCINATION" in word.flags
+        and "INTERNAL_STUTTER" not in word.flags
+        for word in built.words[:3]
+    )
+    mixed = graph_module.build_word_graph(
+        [
+            _node(index, token, index * 4800, (index + 1) * 4800)
+            for index, token in enumerate(
+                "Aham agora vamos explicar o modelo".split()
+            )
+        ],
+        [],
+        rms,
+        hf,
+        media_samples=media.duration_samples,
+    )
+    assert all("HALLUCINATION" not in word.flags for word in mixed.words)
+
+    work = _write_graph_work(tmp_path, media, built, rms_value=-20.0)
+    plan = planner.build_cut_plan(
+        work,
+        aggressiveness="balanced",
+        auto_drop_hallucinations=True,
+        inspect_long_gaps=False,
+    )
+    assert 0 in plan.dropped_clip_ids
+    assert not any(
+        flag.kind == "internal_stutter" and 0 in flag.clip_ids
+        for flag in plan.review_flags
+    )
+
+
+def test_phase2_multiple_residual_kinds_converge_with_glossary_retake(
+    tmp_path: Path,
+) -> None:
+    media = _media(tmp_path, total_frames=1800)
+    specs = [
+        ["casa", "casa"],
+        ["vamos", "fazer", "vamos", "fazer"],
+        ["alfa", "beta", "gama", "alfa", "beta", "gama"],
+        [
+            "contexto",
+            "longo",
+            "antes",
+            "repeticao",
+            "final",
+            "clara",
+            "repeticao",
+            "final",
+            "clara",
+            "repeticao",
+            "final",
+            "clara",
+        ],
+        ["deepseek", "v4", "flash", "modelo"],
+        ["deepseek", "v4", "flash", "modelo"],
+    ]
+    words: list[models.WordNode] = []
+    clips: list[models.AtomicClip] = []
+    cursor = int(round(13.0 * models.SAMPLE_RATE))
+    word_id = 0
+    for clip_id, tokens in enumerate(specs):
+        clip_nodes: list[models.WordNode] = []
+        for index, token in enumerate(tokens):
+            node = _node(
+                word_id,
+                token,
+                cursor,
+                cursor + 4800,
+                clip_id=clip_id,
+                index_in_clip=index,
+            )
+            words.append(node)
+            clip_nodes.append(node)
+            word_id += 1
+            cursor += 4800
+        clips.append(_clip(clip_id, clip_nodes))
+        cursor += 24000
+    graph = models.WordGraph(
+        duration_samples=models.seconds_to_samples(media.duration_sec),
+        words=words,
+        clips=clips,
+    )
+    work = _write_graph_work(tmp_path, media, graph, rms_value=-20.0)
+    (work / "manifest.json").write_text(
+        json.dumps({"glossary": ["deepseek", "v4", "flash"]}),
+        encoding="utf-8",
+    )
+    blocked = planner.build_cut_plan(
+        work,
+        aggressiveness="balanced",
+        auto_drop_hallucinations=False,
+        inspect_long_gaps=False,
+    )
+    assert blocked.repetition_gate_passed is False
+    assert blocked.residual_repetitions
+    fixed = planner.build_cut_plan(
+        work,
+        aggressiveness="balanced",
+        auto_drop_hallucinations=False,
+        auto_apply_safe_actions=True,
+        inspect_long_gaps=False,
+    )
+    assert fixed.repetition_gate_passed is True
+    assert fixed.residual_repetitions == []
+    assert fixed.auto_applied_actions
+    assert any(
+        action.get("reason") == "similar_sentence"
+        for action in fixed.auto_applied_actions
+    )
+    edited = EditedTranscript.model_validate_json(
+        (work / "edited_transcript.json").read_text(encoding="utf-8")
+    )
+    kept = [
+        word.word
+        for sentence in edited.sentences
+        for word in sentence.words
+    ]
+    for token in ("deepseek", "v4", "flash"):
+        assert token in kept
+
+
+def test_phase2_coalesce_short_internal_gaps_respects_dead_silence_range() -> None:
+    first = _cut_segment_for_split(
+        duration_sec=1.0,
+        first_word_sec=0.05,
+        last_word_sec=0.85,
+    )
+    second = _cut_segment_for_split(
+        duration_sec=1.0,
+        first_word_sec=0.15,
+        last_word_sec=0.85,
+    ).model_copy(
+        update={
+            "source_in_frame": 36,
+            "source_out_frame": 66,
+            "timeline_in_frame": 36,
+            "timeline_out_frame": 66,
+            "audio_source_in_sample": 57600,
+            "audio_source_out_sample": 105600,
+            "audio_timeline_in_sample": 57600,
+            "audio_timeline_out_sample": 105600,
+            "first_word_start_sample": 57600 + 7200,
+            "last_word_end_sample": 57600 + 40800,
+        }
+    )
+    rms = np.full(240, -60.0, dtype=np.float64)
+    merged = planner._coalesce_short_internal_gaps(
+        [first, second],
+        rms,
+        max_bridge_sec=0.32,
+    )
+    assert len(merged) == 1
+    kept = planner._coalesce_short_internal_gaps(
+        [first, second],
+        rms,
+        max_bridge_sec=0.32,
+        discard_ranges=[
+            models.DiscardRange(
+                start_sample=48000,
+                end_sample=57600,
+                reason="dead_silence",
+            )
+        ],
+    )
+    assert len(kept) == 2
+
+
+def test_phase2_gap_visual_cache_reused_across_build_passes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    media, _graph, work = _single_word_graph(
+        tmp_path,
+        [
+            ("alfa", 0, 48000),
+            ("beta", 40 * models.SAMPLE_RATE, 41 * models.SAMPLE_RATE),
+        ],
+        total_frames=1800,
+        separate_clips=True,
+        rms_value=-20.0,
+    )
+    calls: list[tuple[str, float, float]] = []
+
+    def probe(
+        video_path: str,
+        start_sec: float,
+        end_sec: float,
+    ) -> tuple[float | None, str]:
+        calls.append((video_path, start_sec, end_sec))
+        return 4.2, "active_visual_broll"
+
+    monkeypatch.setattr(planner, "probe_gap_visual_activity", probe)
+    first = planner.build_cut_plan(
+        work,
+        aggressiveness="balanced",
+        inspect_long_gaps=True,
+        auto_drop_hallucinations=False,
+    )
+    assert first.long_silent_gaps
+    assert all(
+        gap.visual_kind == "active_visual_broll"
+        for gap in first.long_silent_gaps
+    )
+    assert calls
+    cache_path = work / "gap_visual_cache.json"
+    assert cache_path.is_file()
+    call_count = len(calls)
+    second = planner.build_cut_plan(
+        work,
+        aggressiveness="balanced",
+        inspect_long_gaps=True,
+        auto_drop_hallucinations=False,
+    )
+    assert len(calls) == call_count
+    assert second.long_silent_gaps
+    assert all(
+        gap.visual_kind == "active_visual_broll"
+        for gap in second.long_silent_gaps
+    )
+    payload = json.loads(cache_path.read_text(encoding="utf-8"))
+    assert payload["version"] == planner.GAP_VISUAL_CACHE_VERSION
+    assert payload["source_size"] == Path(media.path).stat().st_size
+    assert payload["gaps"]

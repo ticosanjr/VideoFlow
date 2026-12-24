@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import wave
 from pathlib import Path
@@ -124,16 +125,25 @@ def normalize_loudness_2pass(
     cleaned: list[Path] = [temporary]
     try:
         ffmpeg = find_ffmpeg()
-        graph = (
-            f"{_pre_filter_prefix(pre_filter)}"
-            f"loudnorm=I={target_lufs}:TP={true_peak_dbtp}:LRA=9:"
-            f"measured_I={first['input_i']}:"
-            f"measured_TP={first['input_tp']}:"
-            f"measured_LRA={first['input_lra']}:"
-            f"measured_thresh={first['input_thresh']}:"
-            f"offset={first['target_offset']}:linear=true,"
-            f"aresample={sample_rate}"
-        )
+        measurement_values: list[float] = []
+        for key in required:
+            try:
+                measurement_values.append(float(first[key]))
+            except (TypeError, ValueError):
+                measurement_values.append(float("nan"))
+        if all(math.isfinite(value) for value in measurement_values):
+            graph = (
+                f"{_pre_filter_prefix(pre_filter)}"
+                f"loudnorm=I={target_lufs}:TP={true_peak_dbtp}:LRA=9:"
+                f"measured_I={first['input_i']}:"
+                f"measured_TP={first['input_tp']}:"
+                f"measured_LRA={first['input_lra']}:"
+                f"measured_thresh={first['input_thresh']}:"
+                f"offset={first['target_offset']}:linear=true,"
+                f"aresample={sample_rate}"
+            )
+        else:
+            graph = f"{_pre_filter_prefix(pre_filter)}aresample={sample_rate}"
         run_ffmpeg_safe(
             [
                 ffmpeg,
@@ -151,33 +161,46 @@ def normalize_loudness_2pass(
             timeout=180.0,
             stage="loudness_pass1",
         )
-        measured, _ = measure_loudness(temporary)
+        measured, measured_tp = measure_loudness(temporary)
         applied_gain = 0.0
-        correction = target_lufs - measured
-        if abs(correction) > 0.6:
-            corrected = output.with_name(f".{output.stem}.{uuid4().hex}.corrected{output.suffix}")
-            cleaned.append(corrected)
-            run_ffmpeg_safe(
-                [
-                    ffmpeg,
-                    "-y",
-                    "-i",
-                    str(temporary),
-                    "-af",
-                    f"volume={correction:.3f}dB,aresample={sample_rate}",
-                    "-c:a",
-                    "pcm_s24le",
-                    "-ar",
-                    str(sample_rate),
-                    str(corrected),
-                ],
-                timeout=180.0,
-                stage="loudness_correction",
-            )
-            temporary.unlink(missing_ok=True)
-            temporary = corrected
-            applied_gain = correction
-            measured, _ = measure_loudness(temporary)
+        if math.isfinite(measured):
+            correction = target_lufs - measured
+            if abs(correction) > 0.6:
+                corrected = output.with_name(
+                    f".{output.stem}.{uuid4().hex}.corrected{output.suffix}"
+                )
+                cleaned.append(corrected)
+                correction_filter = f"volume={correction:.3f}dB"
+                if (
+                    correction > 0
+                    and math.isfinite(measured_tp)
+                    and measured_tp + correction > true_peak_dbtp
+                ):
+                    correction_filter += (
+                        f",alimiter=limit={true_peak_dbtp:.3f}dB:level=false"
+                    )
+                correction_filter += f",aresample={sample_rate}"
+                run_ffmpeg_safe(
+                    [
+                        ffmpeg,
+                        "-y",
+                        "-i",
+                        str(temporary),
+                        "-af",
+                        correction_filter,
+                        "-c:a",
+                        "pcm_s24le",
+                        "-ar",
+                        str(sample_rate),
+                        str(corrected),
+                    ],
+                    timeout=180.0,
+                    stage="loudness_correction",
+                )
+                temporary.unlink(missing_ok=True)
+                temporary = corrected
+                applied_gain = correction
+                measured, _ = measure_loudness(temporary)
         os.replace(temporary, output)
         return {
             "input_lufs": float(first["input_i"]),
@@ -196,11 +219,10 @@ def read_wav_mono_float32(
         channels = handle.getnchannels()
         sample_width = handle.getsampwidth()
         frame_rate = handle.getframerate()
-        raw = handle.readframes(handle.getnframes())
-    if handle.getnframes() == 0:
-        return np.empty(0, dtype=np.float32), frame_rate
-    if channels <= 0:
-        return np.empty(0, dtype=np.float32), frame_rate
+        nframes = handle.getnframes()
+        if nframes == 0 or channels <= 0:
+            return np.empty(0, dtype=np.float32), frame_rate
+        raw = handle.readframes(nframes)
     if sample_width == 2:
         values = np.frombuffer(raw, dtype="<i2").astype(np.float32)
         values /= 32768.0

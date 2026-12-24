@@ -89,12 +89,28 @@ _HIGH_RETENTION_CAPTION_STYLES: tuple[str, ...] = (
     "opus_punch",
 )
 _SHOWCASE_SHORT_CAPTION_PRESETS: dict[str, str] = {
-    "short_derived_9x16": "viral_box",
-    "short_standalone_9x16": "bold_impact",
-    "short_01": "opus_punch",
-    "short_02": "podcast_warm",
-    "short_03": "crimson_alert",
+    "short_derived_9x16": "emerald_dark",
+    "short_standalone_9x16": "sunset_coral",
+    "short_01": "ivory_editorial",
+    "short_02": "lavender_night",
+    "short_03": "obsidian_amber",
 }
+_STYLE_LONG_PROJECTS: tuple[dict[str, str], ...] = (
+    {
+        "key": "long_dark_full_broll",
+        "published_name": "08_longo_dark_100_broll_16x9",
+        "recipe_slug": "long_dark_full_broll",
+        "caption_preset": "obsidian_amber",
+        "pip_mode": "none",
+    },
+    {
+        "key": "long_broll_narrator_overlay",
+        "published_name": "09_longo_narrator_overlay_broll_16x9",
+        "recipe_slug": "long_broll_narrator_overlay",
+        "caption_preset": "royal_electric",
+        "pip_mode": "always",
+    },
+)
 
 
 def _showcase_short_caption_preset(short_name: str) -> str:
@@ -5776,10 +5792,42 @@ def _run_engine(
     review_patch: Path | None = None,
     offline: bool = False,
     synthetic_only: bool = False,
+    style_entry: Mapping[str, str] | None = None,
+    vf_cut_job_path: Path | None = None,
 ) -> dict[str, Any]:
     _ = decup_cache_dir
     from vf_core.contracts import JobState, read_json_model
     from vf_core.validator import validate_final_project
+
+    if style_entry is not None:
+        if vf_cut_job_path is None:
+            raise ShowcaseError(
+                "style_source_missing",
+                "vf_cut_job_path é obrigatório para projetos de estilo",
+                stage=str(style_entry.get("key") or "style"),
+            )
+        style_result = _run_style_long_project(
+            workspace=workspace,
+            showcase_out=showcase_out,
+            spec_entry=style_entry,
+            vf_cut_job_path=vf_cut_job_path,
+            a_roll=a_roll,
+            b_roll_source=b_roll_source,
+            stem=stem,
+            vault_data_dir=vault_data_dir,
+            vault_info=vault_info,
+            vault_enum=vault_enum,
+            screenshot_path=screenshot_path,
+            no_broll_source=no_broll_source,
+            broll_shared_cache_dir=broll_shared_cache_dir,
+            offline=offline,
+            synthetic_only=synthetic_only,
+        )
+        return {
+            **style_result,
+            "engine": str(style_entry.get("key") or ""),
+            "status": "completed",
+        }
 
     fixture_root = showcase_out.parent
     engine_out = _engine_output_dir(showcase_out, engine)
@@ -8108,6 +8156,673 @@ def _ensure_isolated_short_output(
         )
 
 
+def _mlt_timecode_to_frames(
+    value: str,
+    fps_num: int,
+    fps_den: int,
+) -> int:
+    match = re.fullmatch(
+        r"(\d+):(\d+):(\d+)(?:\.(\d+))?",
+        str(value or "").strip(),
+    )
+    if match is None:
+        return 0
+    hours, minutes, seconds = (int(match.group(index)) for index in (1, 2, 3))
+    fraction = match.group(4) or "0"
+    total_seconds = (
+        hours * 3600
+        + minutes * 60
+        + seconds
+        + int(fraction) / (10 ** len(fraction))
+    )
+    return int(round(total_seconds * fps_num / max(1, fps_den)))
+
+
+def _xml_property_text(element: ET.Element, name: str) -> str:
+    prop = element.find(f"property[@name='{name}']")
+    return str(prop.text or "") if prop is not None else ""
+
+
+def _xml_filter_props(filter_element: ET.Element) -> dict[str, str]:
+    return {
+        str(prop.get("name") or ""): str(prop.text or "")
+        for prop in filter_element.findall("property")
+    }
+
+
+def _xml_entry_services(entry: ET.Element) -> dict[str, dict[str, str]]:
+    services: dict[str, dict[str, str]] = {}
+    for item in entry.findall("filter"):
+        props = _xml_filter_props(item)
+        key = str(
+            props.get("kdenlive_id") or props.get("mlt_service") or ""
+        ).strip()
+        if key:
+            services[key] = props
+    return services
+
+
+def _xml_playlist_stats(
+    playlist: ET.Element,
+    *,
+    fps_num: int,
+    fps_den: int,
+) -> dict[str, Any]:
+    covered_frames = 0
+    blanks_between_entries: list[int] = []
+    all_blanks: list[int] = []
+    entries: list[ET.Element] = []
+    pending_blank_frames = 0
+    seen_entry = False
+    for child in list(playlist):
+        if child.tag == "blank":
+            frames = _mlt_timecode_to_frames(
+                str(child.get("length") or ""),
+                fps_num,
+                fps_den,
+            )
+            if frames <= 0:
+                continue
+            all_blanks.append(frames)
+            pending_blank_frames += frames
+            continue
+        if child.tag != "entry":
+            continue
+        if seen_entry and pending_blank_frames > 0:
+            blanks_between_entries.append(pending_blank_frames)
+        pending_blank_frames = 0
+        seen_entry = True
+        in_frame = _mlt_timecode_to_frames(
+            str(child.get("in") or ""),
+            fps_num,
+            fps_den,
+        )
+        out_frame = _mlt_timecode_to_frames(
+            str(child.get("out") or ""),
+            fps_num,
+            fps_den,
+        )
+        covered_frames += max(0, out_frame - in_frame + 1)
+        entries.append(child)
+    return {
+        "entries": entries,
+        "entry_count": len(entries),
+        "covered_frames": covered_frames,
+        "internal_blanks": blanks_between_entries,
+        "all_blanks": all_blanks,
+    }
+
+
+def _style_face_box_from_job(job_state_path: Path | None) -> list[float] | None:
+    if job_state_path is None or not job_state_path.is_file():
+        return None
+    try:
+        job = json.loads(job_state_path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError, json.JSONDecodeError):
+        return None
+    if not isinstance(job, dict):
+        return None
+    raw_manifest = str((job.get("manifests") or {}).get("broll") or "").strip()
+    if not raw_manifest:
+        return None
+    manifest_path = Path(raw_manifest).expanduser()
+    if not manifest_path.is_absolute():
+        manifest_path = job_state_path.parent / manifest_path
+    if not manifest_path.is_file():
+        return None
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError, json.JSONDecodeError):
+        return None
+    for asset in manifest.get("assets") or []:
+        if not isinstance(asset, dict):
+            continue
+        meta = asset.get("meta") if isinstance(asset.get("meta"), dict) else {}
+        raw_box = meta.get("pip_face_box") or meta.get("face_box")
+        if (
+            isinstance(raw_box, list)
+            and len(raw_box) == 4
+        ):
+            try:
+                return [float(value) for value in raw_box]
+            except (TypeError, ValueError):
+                continue
+    return None
+
+
+def _audit_style_long_project(
+    kdenlive_path: Path | str,
+    *,
+    key: str,
+    caption_preset: str = "",
+    pip_mode: str = "",
+    job_state_path: Path | None = None,
+) -> dict[str, Any]:
+    """Deterministic contract audit for 08/09 style long projects."""
+    from vf_core.kdenlive import validate_kdenlive_file
+
+    path = Path(str(kdenlive_path or "")).expanduser()
+    issues: list[str] = []
+    if not path.is_file():
+        return {
+            "ok": False,
+            "issues": ["kdenlive_missing"],
+            "metrics": {},
+        }
+    try:
+        root = ET.parse(path).getroot()
+    except (ET.ParseError, OSError) as exc:
+        return {
+            "ok": False,
+            "issues": [f"invalid_xml:{type(exc).__name__}"],
+            "metrics": {},
+        }
+    profile_el = root.find("profile")
+    try:
+        fps_num = int(profile_el.get("frame_rate_num") or 30) if profile_el is not None else 30
+        fps_den = int(profile_el.get("frame_rate_den") or 1) if profile_el is not None else 1
+        canvas_w = int(profile_el.get("width") or 1920) if profile_el is not None else 1920
+        canvas_h = int(profile_el.get("height") or 1080) if profile_el is not None else 1080
+    except ValueError:
+        fps_num, fps_den, canvas_w, canvas_h = 30, 1, 1920, 1080
+    try:
+        kdenlive_report = validate_kdenlive_file(path)
+    except (ValueError, OSError, ET.ParseError) as exc:
+        kdenlive_report = {"ok": False, "errors": [str(exc)]}
+        issues.append(f"validate_kdenlive_file_failed:{exc}")
+    total_frames = int(kdenlive_report.get("total_frames") or 0)
+    from vf_core.kdenlive import validate_no_black_bars_and_motion
+
+    bars_issues = validate_no_black_bars_and_motion(root)
+    issues.extend(bars_issues)
+
+    playlists = {
+        str(playlist.get("id") or ""): playlist
+        for playlist in root.findall("playlist")
+    }
+    tracks: dict[str, dict[str, ET.Element]] = {}
+    for tractor in root.findall("tractor"):
+        if _xml_property_text(tractor, "kdenlive:projectTractor") == "1":
+            continue
+        name = _xml_property_text(tractor, "kdenlive:track_name").strip()
+        if not name:
+            continue
+        track_el = tractor.find("track")
+        if track_el is None:
+            continue
+        playlist = playlists.get(str(track_el.get("producer") or ""))
+        if playlist is not None:
+            tracks[name] = {"tractor": tractor, "playlist": playlist}
+
+    def _track(name: str) -> dict[str, Any] | None:
+        bucket = tracks.get(name)
+        if bucket is None:
+            return None
+        stats = _xml_playlist_stats(
+            bucket["playlist"],
+            fps_num=fps_num,
+            fps_den=fps_den,
+        )
+        stats["tractor"] = bucket["tractor"]
+        stats["hide"] = _xml_property_text(bucket["tractor"], "kdenlive:hide") == "1"
+        return stats
+
+    def _pct(stats: dict[str, Any] | None) -> float:
+        if stats is None or total_frames <= 0:
+            return 0.0
+        return max(0.0, min(100.0, stats["covered_frames"] / total_frames * 100.0))
+
+    v1 = _track("V1 Principal")
+    v2 = _track("V2 B-Roll")
+    v3 = _track("V3 Motion")
+    v4 = _track("V4 PiP")
+    a1 = _track("A1 Voz")
+    a2 = _track("A2 SFX")
+    a3 = _track("A3 Música")
+    metrics: dict[str, Any] = {
+        "total_frames": total_frames,
+        "v1_present": v1 is not None,
+        "v1_hidden": bool(v1 and v1.get("hide")),
+        "v1_entry_count": int(v1["entry_count"]) if v1 else 0,
+        "v2_entry_count": int(v2["entry_count"]) if v2 else 0,
+        "v2_coverage_pct": round(_pct(v2), 3),
+        "v2_internal_blanks": list(v2["internal_blanks"]) if v2 else [],
+        "v4_present": v4 is not None,
+        "v4_entry_count": int(v4["entry_count"]) if v4 else 0,
+        "v4_coverage_pct": round(_pct(v4), 3),
+        "v4_internal_blanks": list(v4["internal_blanks"]) if v4 else [],
+        "v3_entry_count": int(v3["entry_count"]) if v3 else 0,
+        "a1_entry_count": int(a1["entry_count"]) if a1 else 0,
+        "a2_entry_count": int(a2["entry_count"]) if a2 else 0,
+        "a3_entry_count": int(a3["entry_count"]) if a3 else 0,
+        "black_bar_issues": list(bars_issues),
+        "captions_preset_ok": False,
+        "ken_burns_entries": 0,
+        "v4_crop_entries": 0,
+        "v4_drawbox_entries": 0,
+        "v4_top_corner_entries": 0,
+        "v4_face_centered": False,
+    }
+    if kdenlive_report.get("ok") is not True:
+        issues.append("kdenlive_report_not_ok")
+    if v2 is None:
+        issues.append("v2_broll_missing")
+    else:
+        if _pct(v2) < 99.0:
+            issues.append(f"v2_coverage_below_99:{_pct(v2):.2f}")
+        if v2["internal_blanks"]:
+            issues.append("v2_internal_blank")
+        ken_burns = 0
+        for entry in v2["entries"]:
+            services = _xml_entry_services(entry)
+            qtblend = services.get("qtblend")
+            if qtblend and str(qtblend.get("rect") or "").strip():
+                ken_burns += 1
+        metrics["ken_burns_entries"] = ken_burns
+        if ken_burns != v2["entry_count"] or ken_burns == 0:
+            issues.append(
+                f"v2_ken_burns_incomplete:{ken_burns}/{v2['entry_count']}"
+            )
+    if v3 is None or int(v3["entry_count"]) == 0:
+        issues.append("v3_motion_missing")
+    for label, stats in (
+        ("a1", a1),
+        ("a2", a2),
+        ("a3", a3),
+    ):
+        if stats is None or int(stats["entry_count"]) == 0:
+            issues.append(f"{label}_missing")
+
+    is_dark = pip_mode == "none"
+    is_overlay = pip_mode == "always"
+    if is_dark:
+        if v1 is None or not bool(v1.get("hide")) or int(v1["entry_count"]) != 0:
+            issues.append("v1_not_hidden")
+        if v4 is not None and int(v4["entry_count"]) > 0:
+            issues.append("v4_pip_present_in_dark_style")
+    if is_overlay:
+        if v4 is None:
+            issues.append("v4_pip_missing")
+        else:
+            if _pct(v4) < 99.0:
+                issues.append(f"v4_coverage_below_99:{_pct(v4):.2f}")
+            if v4["internal_blanks"]:
+                issues.append("v4_internal_blank")
+            face_box = _style_face_box_from_job(job_state_path)
+            crop_ok = 0
+            drawbox_ok = 0
+            top_corner_ok = 0
+            centered_ok = False
+            for entry in v4["entries"]:
+                services = _xml_entry_services(entry)
+                crop = services.get("avfilter.crop")
+                drawbox = services.get("avfilter.drawbox")
+                if crop:
+                    crop_ok += 1
+                    try:
+                        crop_x = float(crop.get("av.x") or 0.0)
+                        crop_w = float(crop.get("av.w") or 0.0)
+                        if (
+                            face_box is not None
+                            and crop_w > 0
+                        ):
+                            center_x = (crop_x + crop_w / 2.0) / float(canvas_w)
+                            if abs(center_x - face_box[0]) <= 0.18:
+                                centered_ok = True
+                    except (TypeError, ValueError):
+                        pass
+                if drawbox and str(drawbox.get("av.color") or "").strip():
+                    try:
+                        if float(drawbox.get("av.t") or 0) > 0:
+                            drawbox_ok += 1
+                    except (TypeError, ValueError):
+                        pass
+                qtblend = services.get("qtblend")
+                if qtblend:
+                    rect_text = str(qtblend.get("rect") or "")
+                    for sample in rect_text.split(";"):
+                        if "=" not in sample:
+                            continue
+                        tokens = sample.split("=", 1)[1].split()
+                        if len(tokens) < 5:
+                            continue
+                        try:
+                            x, y, w, _h = (float(value) for value in tokens[:4])
+                        except ValueError:
+                            continue
+                        if (
+                            y <= float(canvas_h) * 0.30
+                            and (
+                                x <= float(canvas_w) * 0.35
+                                or x + w >= float(canvas_w) * 0.65
+                            )
+                        ):
+                            top_corner_ok += 1
+                        break
+            metrics["v4_crop_entries"] = crop_ok
+            metrics["v4_drawbox_entries"] = drawbox_ok
+            metrics["v4_top_corner_entries"] = top_corner_ok
+            metrics["v4_face_centered"] = centered_ok
+            if crop_ok != int(v4["entry_count"]) or crop_ok == 0:
+                issues.append("v4_crop_missing")
+            if drawbox_ok != int(v4["entry_count"]) or drawbox_ok == 0:
+                issues.append("v4_drawbox_missing")
+            if top_corner_ok != int(v4["entry_count"]) or top_corner_ok == 0:
+                issues.append("v4_not_in_top_safe_corner")
+            if face_box is not None and not centered_ok:
+                issues.append("v4_face_not_centered")
+
+    if caption_preset:
+        sidecar = path.with_name(f"{path.name}.ass")
+        preset_ok = False
+        if sidecar.is_file():
+            try:
+                ass_text = sidecar.read_text(encoding="utf-8-sig", errors="replace")
+                preset_ok = re.search(
+                    rf"(?m)^Style:\s*{re.escape(caption_preset)}(?:,|_)",
+                    ass_text,
+                ) is not None
+            except OSError:
+                preset_ok = False
+        metrics["captions_preset_ok"] = preset_ok
+        if not preset_ok:
+            issues.append(f"captions_preset_mismatch:{caption_preset}")
+    return {
+        "ok": not issues,
+        "issues": issues,
+        "metrics": metrics,
+    }
+
+
+def _run_style_long_project(
+    *,
+    workspace: Path,
+    showcase_out: Path,
+    spec_entry: Mapping[str, str],
+    vf_cut_job_path: Path,
+    a_roll: Path,
+    b_roll_source: Path,
+    stem: str,
+    vault_data_dir: Path,
+    vault_info: dict[str, Any],
+    vault_enum: Any,
+    screenshot_path: str,
+    no_broll_source: bool = False,
+    broll_shared_cache_dir: Path | str | None = None,
+    offline: bool = False,
+    synthetic_only: bool = False,
+) -> dict[str, Any]:
+    from vf_orchestrator import runner as runner_module
+    from vf_orchestrator.models import StudioRunSpec
+
+    from vf_core.contracts import JobState, read_json_model, write_json_atomic
+    from vf_core.recipe_spec import load_recipe_spec
+    from vf_core.validator import validate_final_project
+
+    key = str(spec_entry["key"])
+    published_name = str(spec_entry["published_name"])
+    recipe_slug = str(spec_entry["recipe_slug"])
+    recipe_path = workspace / "recipes" / f"{recipe_slug}.md"
+    recipe = load_recipe_spec(recipe_path)
+    out_dir = showcase_out / key
+    if out_dir.exists():
+        shutil.rmtree(out_dir, ignore_errors=True)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    inputs = _engine_inputs(
+        showcase_out.parent,
+        engine="vf_cut",
+        a_roll=a_roll,
+        b_roll_source=b_roll_source,
+        stem=stem,
+        include_b_roll_source=not no_broll_source,
+    )
+    job_path = _install_pre_revised_job_state(
+        source_path=vf_cut_job_path,
+        engine_out=out_dir,
+        engine="vf_cut",
+        stem=stem,
+        inputs=inputs,
+    )
+    job = read_json_model(job_path, JobState)
+    desired_hide = bool(recipe.hide_v1)
+    if bool(job.hide_v1) != desired_hide:
+        job = job.model_copy(update={"hide_v1": desired_hide})
+        write_json_atomic(job_path, job)
+    _ensure_showcase_scene_map(out_dir, job_path, job)
+    transcript_path = Path(str(job.edited_transcript_path or "")).expanduser()
+    transcript = _read_json(transcript_path)
+    duration = float(transcript.get("edited_duration_sec") or 0.0)
+    if duration <= 0.0:
+        raise ShowcaseError(
+            "invalid_edited_duration",
+            f"{duration}",
+            stage=key,
+        )
+    plan = fixtures.build_showcase_edit_plan(
+        edited_duration_sec=duration,
+        recipe=recipe,
+        vault_enum=vault_enum,
+        vault_info=vault_info,
+        recipe_slug=recipe.slug,
+        screenshot_path=screenshot_path,
+    )
+    plan = _validate_showcase_plan_or_raise(
+        plan,
+        recipe=recipe,
+        vault_enum=vault_enum,
+        duration=duration,
+        stage=key,
+    )
+    plan_path = showcase_out / f"{key}_edit_plan.json"
+    _write_json_atomic(plan_path, plan.model_dump(mode="json"))
+    studio = runner_module.StudioRunner(
+        workspace_root=workspace,
+        timeout_sec=600.0,
+    )
+    _default_worker = getattr(
+        runner_module,
+        "_default_worker_runner",
+        None,
+    )
+    _original_bridge = getattr(
+        runner_module,
+        "_ORIGINAL_RUN_WORKER_JSON",
+        None,
+    )
+    if (
+        _default_worker is not None
+        and getattr(studio, "worker_runner", None) is _default_worker
+        and getattr(runner_module, "run_worker_json", None) is _original_bridge
+    ):
+        studio.worker_runner = _structured_worker_runner
+    run_spec = StudioRunSpec(
+        mode="single" if no_broll_source else "multi_source",
+        inputs=inputs,
+        output_dir=str(out_dir),
+        channel_profile="bernardes_ai",
+        recipe_slug=str(recipe_path),
+        decup_engine="vf_cut",
+        decup_profile="balanced",
+        aspect_preset="landscape_16_9",
+        vault_data_dir=str(vault_data_dir),
+        use_cache=True,
+        allow_external_fallback=not (bool(offline) or bool(synthetic_only)),
+        stages=["plan", "broll", "mograph", "audio", "captions", "finalize"],
+        planner_mode="explicit_plan",
+        edit_plan_path=str(plan_path),
+        reuse_plan=False,
+        broll_allow_source_reuse=True,
+    )
+    report = studio.run(run_spec)
+    if not report.ok:
+        errors = list(report.errors)
+        first = errors[0] if errors else {}
+        raise ShowcaseError(
+            str(first.get("code") or "style_project_failed"),
+            str(first.get("message") or f"{key} pipeline failed"),
+            stage=str(first.get("stage") or key),
+            fix_hint=str(first.get("fix_hint") or ""),
+        )
+    job_path = Path(report.job_state_path or job_path)
+    job = read_json_model(job_path, JobState)
+    final_path = (
+        Path(report.final_kdenlive_path)
+        if report.final_kdenlive_path
+        else out_dir / f"{stem}_{key}_final.kdenlive"
+    )
+    validation = validate_final_project(
+        final_path,
+        job_path,
+        output_dir=out_dir,
+        require_zero_mp4=True,
+        write_reports=False,
+        strict_editorial=False,
+    )
+    if validation.get("ok") is not True:
+        raise ShowcaseError(
+            "final_validation_failed",
+            "; ".join(str(item) for item in validation.get("errors") or []),
+            stage=key,
+        )
+    audit = _audit_style_long_project(
+        final_path,
+        key=key,
+        caption_preset=str(getattr(recipe, "caption_preset", "") or ""),
+        pip_mode=str(getattr(recipe, "pip_mode", "auto") or "auto"),
+        job_state_path=job_path,
+    )
+    if audit.get("ok") is not True:
+        raise ShowcaseError(
+            "style_long_contract_failed",
+            "; ".join(str(item) for item in audit.get("issues") or []),
+            stage=key,
+        )
+    return {
+        "ok": True,
+        "key": key,
+        "published_name": published_name,
+        "recipe_slug": recipe_slug,
+        "caption_preset": str(getattr(recipe, "caption_preset", "") or ""),
+        "pip_mode": str(getattr(recipe, "pip_mode", "auto") or "auto"),
+        "hide_v1": bool(recipe.hide_v1),
+        "output_dir": str(out_dir.resolve()),
+        "job_state_path": str(job_path.resolve()),
+        "kdenlive_path": str(final_path.resolve()),
+        "plan_path": str(plan_path.resolve()),
+        "edited_duration_sec": round(duration, 6),
+        "validation": validation,
+        "contract_audit": audit,
+        "warnings": list(report.warnings),
+        "pipeline_report": report.model_dump(mode="json"),
+    }
+
+
+def _create_style_long_projects(
+    *,
+    workspace: Path,
+    showcase_out: Path,
+    engines: Mapping[str, Mapping[str, Any]],
+    a_roll: Path,
+    b_roll_source: Path,
+    stem: str,
+    vault_data_dir: Path,
+    vault_info: dict[str, Any],
+    vault_enum: Any,
+    screenshot_path: str,
+    no_broll_source: bool = False,
+    broll_shared_cache_dir: Path | str | None = None,
+    offline: bool = False,
+    synthetic_only: bool = False,
+    auto_approve_clean: bool = False,
+) -> tuple[dict[str, dict[str, Any]], list[str], list[dict[str, Any]]]:
+    vf_cut = engines.get("vf_cut") or {}
+    raw_job = str(vf_cut.get("job_state_path") or "").strip()
+    if vf_cut.get("ok") is not True or not raw_job:
+        return {}, [], []
+    source_job = Path(raw_job).expanduser()
+    if not source_job.is_file():
+        return {}, [], []
+    projects: dict[str, dict[str, Any]] = {}
+    errors: list[str] = []
+    details: list[dict[str, Any]] = []
+    from vf_core.recipe_spec import load_recipe_spec
+
+    for entry in _STYLE_LONG_PROJECTS:
+        key = str(entry["key"])
+        recipe_slug = str(entry["recipe_slug"])
+        try:
+            recipe_path = workspace / "recipes" / f"{recipe_slug}.md"
+            summary = _run_engine(
+                workspace=workspace,
+                showcase_out=showcase_out,
+                engine=key,
+                a_roll=a_roll,
+                b_roll_source=b_roll_source,
+                stem=stem,
+                vault_data_dir=vault_data_dir,
+                vault_info=vault_info,
+                recipe_path=recipe_path,
+                recipe=load_recipe_spec(recipe_path),
+                vault_enum=vault_enum,
+                llm_configured=False,
+                screenshot_path=screenshot_path,
+                auto_approve_clean=bool(auto_approve_clean),
+                broll_shared_cache_dir=broll_shared_cache_dir,
+                no_broll_source=bool(no_broll_source),
+                offline=bool(offline),
+                synthetic_only=bool(synthetic_only),
+                style_entry=entry,
+                vf_cut_job_path=source_job,
+            )
+            if summary.get("ok") is not True:
+                raise ShowcaseError(
+                    str(summary.get("error_code") or "style_project_failed"),
+                    str(summary.get("message") or f"{key} pipeline failed"),
+                    stage=str(summary.get("stage") or key),
+                )
+            kdenlive_raw = str(summary.get("kdenlive_path") or "").strip()
+            if not kdenlive_raw or not Path(kdenlive_raw).is_file():
+                raise ShowcaseError(
+                    "style_kdenlive_missing",
+                    kdenlive_raw or key,
+                    stage=key,
+                )
+            projects[key] = {
+                **summary,
+                "ok": True,
+                "key": key,
+                "published_name": str(entry["published_name"]),
+                "recipe_slug": recipe_slug,
+                "caption_preset": str(
+                    summary.get("caption_preset")
+                    or entry.get("caption_preset")
+                    or ""
+                ),
+                "pip_mode": str(
+                    summary.get("pip_mode") or entry.get("pip_mode") or "auto"
+                ),
+                "kdenlive_path": kdenlive_raw,
+                "job_state_path": str(summary.get("job_state_path") or ""),
+            }
+        except Exception as exc:  # noqa: BLE001 - per-style isolation
+            structured = _structured_exception(exc, stage=key)
+            errors.append(_structured_error_text(f"style:{key}", structured))
+            details.append(dict(structured))
+            projects[key] = {
+                "ok": False,
+                "key": key,
+                "published_name": str(entry["published_name"]),
+                "recipe_slug": str(entry["recipe_slug"]),
+                "caption_preset": str(entry["caption_preset"]),
+                "pip_mode": str(entry["pip_mode"]),
+                "error_code": structured["error_code"],
+                "message": structured["message"],
+                "kdenlive_path": "",
+                "job_state_path": "",
+            }
+    return projects, errors, details
+
+
 def _create_shorts(
     *,
     workspace: Path,
@@ -8496,6 +9211,8 @@ _TRANSIENT_OUTPUT_DIRS: tuple[str, ...] = (
     "inputs",
     "shorts",
     "kdenlive",
+    "long_dark_full_broll",
+    "long_broll_narrator_overlay",
 )
 _TRANSIENT_OUTPUT_FILES: tuple[str, ...] = (
     "decup_comparison.html",
@@ -9434,8 +10151,9 @@ def _publish_kdenlive_dir(
     *,
     engines: Mapping[str, Mapping[str, Any]],
     shorts: Mapping[str, Any],
+    style_projects: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> tuple[Path, dict[str, str], list[str]]:
-    """Copy the four final `.kdenlive` projects (+ `.ass` sidecars) centrally."""
+    """Copy the nine final `.kdenlive` projects (+ `.ass` sidecars) centrally."""
     from vf_core.workspace import copy_kdenlive_with_sidecar
 
     dest_dir = showcase_out / "kdenlive"
@@ -9449,12 +10167,30 @@ def _publish_kdenlive_dir(
         "short_02": str(shorts.get("short_02") or ""),
         "short_03": str(shorts.get("short_03") or ""),
     }
+    for entry in _STYLE_LONG_PROJECTS:
+        key = str(entry["key"])
+        style_info = (
+            style_projects.get(key)
+            if isinstance(style_projects, Mapping)
+            else None
+        )
+        sources[key] = str(
+            (style_info or {}).get("kdenlive_path") or ""
+        )
+    style_names = tuple(
+        (str(entry["published_name"]), str(entry["key"]))
+        for entry in _STYLE_LONG_PROJECTS
+    )
     copies: dict[str, str] = {}
     missing: list[str] = []
     optional_legacy = {
         key for _name, key in _LEGACY_PUBLISHED_KENLIVE_NAMES
     }
-    for name, key in (*_PUBLISHED_KENLIVE_NAMES, *_LEGACY_PUBLISHED_KENLIVE_NAMES):
+    for name, key in (
+        *_PUBLISHED_KENLIVE_NAMES,
+        *_LEGACY_PUBLISHED_KENLIVE_NAMES,
+        *style_names,
+    ):
         raw_source = sources.get(key, "")
         target = dest_dir / f"{name}.kdenlive"
         source = Path(raw_source).expanduser() if raw_source else None
@@ -10021,7 +10757,7 @@ def _write_dashboard(
     )
     content = (
         "<!doctype html>\n<html lang=\"pt-BR\"><head><meta charset=\"utf-8\">"
-        "<title>VideoFlow 1.0.10 — Showcase Dual</title>"
+        "<title>VideoFlow 1.0.11 — Showcase Dual</title>"
         "<style>body{font-family:system-ui,sans-serif;margin:24px;"
         "background:#0f172a;color:#f8fafc;}a{color:#38bdf8;}"
         "ul{line-height:1.9;}.composite-banner{padding:12px 16px;"
@@ -10031,7 +10767,7 @@ def _write_dashboard(
         ".composite-banner.fail{background:#fee2e2;}pre{white-space:pre-wrap;}"
         "</style></head><body>"
         f"{banner}"
-        "<h1>VideoFlow 1.0.10 — Showcase Dual</h1>"
+        "<h1>VideoFlow 1.0.11 — Showcase Dual</h1>"
         f"<p>Status composto: <strong>{_escape(composite_label)}</strong>"
         f" · melt_executed: {_escape(report.get('melt_executed'))}"
         f" · missing_effects: {_escape(report.get('missing_effects'))}</p>"
@@ -10519,6 +11255,7 @@ def _write_legacy_deliverables(
     kdenlive_copies: Mapping[str, str],
     published_validation: Mapping[str, Any],
     shorts_validation: Mapping[str, Any],
+    style_validation: Mapping[str, Any] | None = None,
     shorts_state: Mapping[str, str],
     short_jobs: Mapping[str, Any],
     vault_info: Mapping[str, Any],
@@ -10533,6 +11270,8 @@ def _write_legacy_deliverables(
         validation_maps.append(published_validation)
     if isinstance(shorts_validation, Mapping):
         validation_maps.append(shorts_validation)
+    if isinstance(style_validation, Mapping):
+        validation_maps.append(style_validation)
     attributions = _collect_legacy_attributions(
         validation_maps,
         vault_info,
@@ -10639,6 +11378,7 @@ def _write_final_validation_report(
     kdenlive_dir: Path,
     published_validation: Mapping[str, Any],
     shorts_validation: Mapping[str, Any],
+    style_validation: Mapping[str, Any] | None = None,
     attributions: Sequence[Mapping[str, str]],
     credits_path: str,
     errors: Sequence[str],
@@ -10663,7 +11403,7 @@ def _write_final_validation_report(
         "short_double_crop_detected": False,
     }
     all_validations: list[Mapping[str, Any]] = []
-    for mapping in (published_validation, shorts_validation):
+    for mapping in (published_validation, shorts_validation, style_validation):
         if not isinstance(mapping, Mapping):
             continue
         for value in mapping.values():
@@ -10833,6 +11573,14 @@ def _write_final_validation_report(
             for key, value in (
                 shorts_validation.items()
                 if isinstance(shorts_validation, Mapping)
+                else ()
+            )
+        },
+        "style_projects": {
+            str(key): value
+            for key, value in (
+                style_validation.items()
+                if isinstance(style_validation, Mapping)
                 else ()
             )
         },
@@ -11588,6 +12336,33 @@ def run_showcase(
             shorts_meta,
             short_jobs,
         )
+        style_projects: dict[str, dict[str, Any]] = {}
+        try:
+            (
+                style_projects,
+                style_errors,
+                style_error_details,
+            ) = _create_style_long_projects(
+                workspace=workspace,
+                showcase_out=showcase_out,
+                engines=engines,
+                a_roll=a_roll,
+                b_roll_source=b_roll_source,
+                stem=stem,
+                vault_data_dir=vault_data_dir,
+                vault_info=vault_info,
+                vault_enum=vault_enum,
+                screenshot_path=str(screenshot_path),
+                no_broll_source=bool(no_broll_source),
+                broll_shared_cache_dir=broll_shared_cache_dir,
+                offline=bool(offline),
+                synthetic_only=bool(synthetic_only),
+                auto_approve_clean=bool(auto_approve_clean),
+            )
+            errors.extend(style_errors)
+            error_details.extend(style_error_details)
+        except Exception as exc:  # noqa: BLE001 - style variants fail-closed
+            _capture_exception("style_projects", exc, stage="style_projects")
 
         missing_effects: list[str] = []
         if not shorts_state["derived"]:
@@ -11602,6 +12377,7 @@ def run_showcase(
             showcase_out,
             engines=engines,
             shorts=shorts_state,
+            style_projects=style_projects,
         )
         for name in kdenlive_missing:
             missing_effects.append(f"kdenlive_{name}")
@@ -11731,6 +12507,29 @@ def run_showcase(
                     + "; ".join(str(item) for item in result.get("errors") or [])
                 )
                 missing_effects.append(f"short_{key}_validation")
+
+        style_validation: dict[str, Any] = {}
+        for entry in _STYLE_LONG_PROJECTS:
+            key = str(entry["key"])
+            published_name = str(entry["published_name"])
+            style_info = style_projects.get(key) or {}
+            style_job = str(style_info.get("job_state_path") or "").strip()
+            if not style_job:
+                style_job = str(
+                    (engines.get("vf_cut") or {}).get("job_state_path") or ""
+                )
+            result = _validate_published_project(
+                kdenlive_copies.get(published_name, ""),
+                style_job,
+                kdenlive_dir,
+            )
+            style_validation[key] = result
+            if result.get("ok") is not True:
+                errors.append(
+                    f"style_validation_failed:{key}:"
+                    + "; ".join(str(item) for item in result.get("errors") or [])
+                )
+                missing_effects.append(f"style_{key}_validation")
 
         engines_validated = [
             engine
@@ -11901,6 +12700,13 @@ def run_showcase(
                 (showcase_out / "showcase_report.json").resolve()
             ),
         }
+        for entry in _STYLE_LONG_PROJECTS:
+            key = str(entry["key"])
+            info = style_projects.get(key) or {}
+            outputs[key] = str(info.get("kdenlive_path") or "")
+            outputs[f"kdenlive_{entry['published_name']}"] = str(
+                kdenlive_copies.get(str(entry["published_name"])) or ""
+            )
         for name, _key in (
             *_PUBLISHED_KENLIVE_NAMES,
             *_LEGACY_PUBLISHED_KENLIVE_NAMES,
@@ -11934,6 +12740,10 @@ def run_showcase(
                 shorts_validation.get(key, {}).get("ok") is True
                 for key in ("derived", "standalone", *legacy_short_keys)
             )
+            and all(
+                style_validation.get(str(entry["key"]), {}).get("ok") is True
+                for entry in _STYLE_LONG_PROJECTS
+            )
             and bool(shorts_state.get("derived"))
             and bool(shorts_state.get("standalone"))
         )
@@ -11962,6 +12772,7 @@ def run_showcase(
             kdenlive_copies=kdenlive_copies,
             published_validation=published_validation,
             shorts_validation=shorts_validation,
+            style_validation=style_validation,
             shorts_state=shorts_state,
             short_jobs=short_jobs,
             vault_info=vault_info,
@@ -11997,6 +12808,7 @@ def run_showcase(
                 kdenlive_dir=kdenlive_dir,
                 published_validation=published_validation,
                 shorts_validation=shorts_validation,
+                style_validation=style_validation,
                 attributions=legacy_attributions,
                 credits_path=str(legacy_paths.get("credits") or ""),
                 errors=errors,
@@ -12096,6 +12908,8 @@ def run_showcase(
             "stages_reused_from_previous_run": stages_reused_from_previous_run,
             "input_copies": input_copies,
             "shorts_tracking_summary": shorts_tracking_summary,
+            "style_projects": style_projects,
+            "style_validation": style_validation,
             "planner_mode_used": planner_mode_used,
             "golden_passed": golden_passed,
             "golden_failure_reasons": golden_failure_reasons,
@@ -12208,8 +13022,17 @@ def run_showcase(
                 },
             },
             "validation": {
-                engine: published_validation.get(engine, {})
-                for engine in ("vf_cut", "vf_decup")
+                **{
+                    engine: published_validation.get(engine, {})
+                    for engine in ("vf_cut", "vf_decup")
+                },
+                **{
+                    str(entry["key"]): style_validation.get(
+                        str(entry["key"]),
+                        {},
+                    )
+                    for entry in _STYLE_LONG_PROJECTS
+                },
             },
         }
         report["dashboard_path"] = str(

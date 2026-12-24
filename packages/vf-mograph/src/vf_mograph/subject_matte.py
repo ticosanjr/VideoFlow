@@ -196,6 +196,7 @@ def detect_face_band_y(
     except ImportError:
         cv2 = None  # type: ignore[assignment]
     if cv2 is not None:
+        capture: Any = None
         try:
             cascade = cv2.CascadeClassifier(
                 cv2.data.haarcascades
@@ -224,7 +225,6 @@ def detect_face_band_y(
                         bottom_frac, float(y + h) / height
                     )
                     found = True
-            capture.release()
             if found:
                 return (
                     round(max(0.0, top_frac), 6),
@@ -232,11 +232,13 @@ def detect_face_band_y(
                 )
         except Exception:  # noqa: BLE001 - detection is best-effort
             pass
+        finally:
+            if capture is not None:
+                try:
+                    capture.release()
+                except Exception:  # noqa: BLE001 - handle cleanup best effort
+                    pass
     # Fallback: skin-tone row density over extracted frames.
-    try:
-        from vf_core.ffmpeg import find_ffmpeg, run_ffmpeg_safe
-    except Exception:  # noqa: BLE001
-        return 0.0, 0.0
     top_frac = 1.0
     bottom_frac = 0.0
     found = False
@@ -465,10 +467,16 @@ def _segment_frames_via_worker(
     ]
     if allow_download:
         command.append("--allow-download")
+    stderr_file = tempfile.NamedTemporaryFile(
+        mode="wb",
+        delete=False,
+        suffix=".stderr.log",
+    )
+    stderr_path = Path(stderr_file.name)
     popen_kwargs: dict[str, Any] = {
         "stdin": subprocess.DEVNULL,
         "stdout": subprocess.DEVNULL,
-        "stderr": subprocess.PIPE,
+        "stderr": stderr_file,
     }
     if sys.platform == "win32":
         popen_kwargs["creationflags"] = (
@@ -477,10 +485,12 @@ def _segment_frames_via_worker(
         )
     else:
         popen_kwargs["start_new_session"] = True
-    process = subprocess.Popen(command, **popen_kwargs)
+    process: subprocess.Popen[bytes] | None = None
+    stderr_text = ""
     started = time.monotonic()
     last_callback_state: tuple[str, int] | None = None
     try:
+        process = subprocess.Popen(command, **popen_kwargs)
         while True:
             now = time.monotonic()
             if deadline is not None and now > deadline:
@@ -518,16 +528,26 @@ def _segment_frames_via_worker(
                 break
             time.sleep(0.05)
     finally:
-        if process.poll() is None:
+        if process is not None and process.poll() is None:
             _kill_process_tree(process)
-    stderr_text = ""
-    try:
-        _out, stderr_bytes = process.communicate(timeout=10)
-        stderr_text = (stderr_bytes or b"").decode(
-            "utf-8", errors="replace"
-        )
-    except subprocess.TimeoutExpired:
-        _kill_process_tree(process)
+        try:
+            stderr_file.close()
+        except Exception:
+            pass
+        if process is not None:
+            try:
+                process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                _kill_process_tree(process)
+        try:
+            if stderr_path.is_file():
+                stderr_text = stderr_path.read_text(
+                    encoding="utf-8",
+                    errors="replace",
+                )
+        finally:
+            stderr_path.unlink(missing_ok=True)
+    assert process is not None
     if process.returncode != 0:
         if "matte_dependency_missing" in stderr_text:
             raise RuntimeError("matte_dependency_missing")
@@ -707,100 +727,27 @@ def render_foreground_alpha_webm(
         raise ValueError("matte_window_too_long")
     if duration_sec <= 0 or fps <= 0:
         raise ValueError("invalid_matte_duration")
-    source = Path(source_video).expanduser()
-    if not source.is_file():
-        raise FileNotFoundError("video_not_found")
-    effective_fps = min(int(fps), 15)
-    expected_frames = max(1, int(round(duration_sec * effective_fps)))
-    budget = (
-        float(timeout_sec)
-        if timeout_sec is not None
-        else min(600.0, max(180.0, expected_frames * 2.5))
+    segment_start = max(0.0, float(source_start_sec))
+    return render_foreground_alpha_webm_from_segments(
+        source_video,
+        [
+            {
+                "source_start_sec": segment_start,
+                "source_end_sec": segment_start + float(duration_sec),
+            }
+        ],
+        output_webm,
+        fps=fps,
+        max_duration_sec=max_duration_sec,
+        feather_px=feather_px,
+        segment_frame_fn=segment_frame_fn,
+        timeout_sec=timeout_sec,
+        init_timeout_sec=init_timeout_sec,
+        matte_max_width=matte_max_width,
+        progress_dir=progress_dir,
+        allow_matte_download=allow_matte_download,
+        progress_callback=progress_callback,
     )
-    deadline = time.monotonic() + budget
-    if segment_frame_fn is None and not _rembg_available():
-        raise RuntimeError("matte_dependency_missing")
-    if (
-        segment_frame_fn is None
-        and not allow_matte_download
-        and not matte_model_cached()
-    ):
-        raise FileNotFoundError("matte_model_not_cached")
-    segment = segment_frame_fn
-    dest = Path(output_webm).expanduser()
-    if dest.suffix.lower() != ".webm":
-        dest = dest.with_suffix(".webm")
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    progress = TaskProgress(
-        progress_dir if progress_dir is not None else dest.parent,
-        "matte",
-        expected_frames,
-    )
-    progress.update(0, "matte_start")
-    _emit_matte_progress(
-        progress_callback, 0, expected_frames, "matte_start"
-    )
-
-    def _remaining() -> float:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise TimeoutError("matte_timeout")
-        return remaining
-
-    temporary = dest.with_name(
-        f".{dest.stem}.{uuid4().hex}.tmp.webm"
-    )
-    try:
-        ffmpeg = find_ffmpeg()
-        with tempfile.TemporaryDirectory(
-            prefix="vf_mograph_matte_"
-        ) as raw_dir:
-            work_dir = Path(raw_dir)
-            frames_dir = work_dir / "frames"
-            rgba_dir = work_dir / "rgba"
-            rgba_dir.mkdir()
-            frame_files = _extract_frames(
-                ffmpeg,
-                source,
-                float(source_start_sec),
-                float(duration_sec),
-                frames_dir,
-                fps=effective_fps,
-                timeout=_remaining(),
-            )
-            if not frame_files:
-                raise ValueError("invalid_matte_source")
-            _segment_frames_to_rgba(
-                frame_files,
-                rgba_dir,
-                segment=segment,
-                feather_px=feather_px,
-                matte_max_width=int(matte_max_width),
-                deadline=deadline,
-                progress=progress,
-                init_timeout_sec=init_timeout_sec,
-                allow_download=allow_matte_download,
-                progress_callback=progress_callback,
-            )
-            _encode_alpha_webm(
-                ffmpeg,
-                rgba_dir,
-                temporary,
-                fps=effective_fps,
-                timeout=_remaining(),
-            )
-        progress.done("matte_done")
-        _emit_matte_progress(
-            progress_callback,
-            len(frame_files),
-            len(frame_files),
-            "matte_done",
-        )
-        return _finish_alpha_webm(temporary, dest)
-    except CoreMediaError as exc:
-        raise ValueError("invalid_matte_source") from exc
-    finally:
-        temporary.unlink(missing_ok=True)
 
 
 def _segment_bounds(segment: Any) -> tuple[float, float] | None:

@@ -16,6 +16,7 @@ from vf_core.video_cache import compute_video_fingerprint
 
 from vf_cut import (
     acoustic,
+    asr,
     cli,
     mcp_server,
     models,
@@ -2102,3 +2103,285 @@ def test_opening_block_protected_from_automatic_drop_without_retake(
     )
     assert 1 in allowed.plan.dropped_clip_ids
     assert 2 not in allowed.plan.dropped_clip_ids
+
+
+def test_phase1_opening_aborted_ellipsis_retake_auto_drops(
+    tmp_path: Path,
+) -> None:
+    aborted = _word_clip(
+        1,
+        "Durante três anos o Vale do Silício martelou uma única...",
+        0.2,
+        2.0,
+    )
+    complete = _word_clip(
+        2,
+        "Durante três anos o Vale do Silício martelou uma única "
+        "empresa e mudou tudo",
+        2.2,
+        5.0,
+    )
+    assert planner_build._opening_retake_proven(
+        aborted, [aborted, complete]
+    )
+    warnings = planner_gates._destructive_drop_warnings(
+        [aborted, complete],
+        {1},
+        {2},
+        set(),
+        source_clips=[aborted, complete],
+    )
+    assert warnings == []
+
+    build = _auto_apply_with_action(
+        tmp_path,
+        [aborted, complete],
+        {"drop_clip_ids": [1]},
+        kind="aborted_clip",
+        sentence_ids=[1],
+    )
+    assert 1 in build.plan.dropped_clip_ids
+    assert build.plan.repetition_gate_passed is True
+    assert build.plan.destructive_drop_warnings == []
+    assert not any(
+        item.kind == "paraphrase_warning"
+        for item in build.plan.review_flags
+    )
+
+
+def test_phase1_rhetorical_intensifiers_not_internal_restart() -> None:
+    text = "Ele ficou muito mais rápido e acertou muito mais"
+    assert asr._detect_internal_restart(text) is False
+    assert (
+        planner._find_internal_restart_span(
+            ["muito", "mais"], ["muito", "mais"]
+        )
+        is None
+    )
+    clip = _word_clip(51, text, 0.0, 2.0).model_copy(
+        update={"flags": ["INTERNAL_RESTART"]}
+    )
+    assert planner_gates._internal_restart_residuals([clip], set()) == []
+    residuals, warnings = planner_gates._clip_gate(
+        [clip], {51}, set()
+    )
+    assert not any(item.kind == "internal_restart" for item in residuals)
+    assert not any(flag.kind == "internal_restart" for flag in warnings)
+
+
+def test_phase1_retake_105_106_converges_without_destructive_warning(
+    tmp_path: Path,
+) -> None:
+    earlier = _word_clip(
+        105,
+        "A empresa não sabia do problema e o advogado respondeu",
+        0.2,
+        2.0,
+    )
+    later = _word_clip(
+        106,
+        "A empresa não sabia do problema e o advogado explicou",
+        2.2,
+        4.0,
+    )
+    info = _fake_media(tmp_path)
+    rms = np.full(1000, -20.0, dtype=np.float64)
+    build = planner_build._build_clip_plan(
+        media=info,
+        clips=[earlier, later],
+        rms_db_10ms=rms,
+    )
+    similar = next(
+        item
+        for item in build.plan.residual_repetitions
+        if item.kind == "similar_sentence"
+        and item.sentence_ids == [105, 106]
+    )
+    assert similar.suggested_action
+    applied = planner_build._auto_apply_safe_actions(
+        build,
+        build_kwargs={
+            "media": info,
+            "clips": [earlier, later],
+            "rms_db_10ms": rms,
+        },
+        base_drop=[],
+        base_trims=[],
+    )
+    assert applied.plan.repetition_gate_passed is True
+    assert applied.plan.destructive_drop_warnings == []
+
+
+def test_phase1_verify_rejects_false_positives_and_chunk_boundary(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mapping = [
+        {
+            "edit_start_sample": 0,
+            "edit_end_sample": 60 * 16000,
+            "source_start_sample": 0,
+            "source_end_sample": 60 * 16000,
+            "clip_ids": [1],
+        }
+    ]
+
+    def heard(text: str) -> list[dict[str, object]]:
+        return [
+            {
+                "word": token,
+                "start_sec": index * 0.2,
+                "end_sec": index * 0.2 + 0.15,
+            }
+            for index, token in enumerate(text.split())
+        ]
+
+    contrast = verify._heard_repetitions(
+        heard(
+            "quem usa muito mais para trabalhar de quem usa muito "
+            "mais para viver"
+        ),
+        mapping,
+        [],
+    )
+    assert not any(
+        item["kind"] in {"ngram_repeat", "fuzzy_restart"}
+        for item in contrast
+    )
+    intensifier = verify._heard_repetitions(
+        heard("ficou muito mais rápido e acertou muito mais"),
+        mapping,
+        [],
+    )
+    assert not any(
+        item["kind"] in {"ngram_repeat", "fuzzy_restart", "consecutive_word"}
+        and "muito" in str(item.get("words", ""))
+        for item in intensifier
+    )
+
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(verify, "detect_cuda_available", lambda: False)
+
+    class _BoundaryModel:
+        def transcribe(self, audio: np.ndarray, **kwargs: object):
+            del kwargs
+            word = SimpleNamespace(
+                word="fim",
+                start=0.0,
+                end=0.1,
+                probability=0.9,
+            )
+            segment = SimpleNamespace(
+                start=0.0,
+                end=0.1,
+                text="fim",
+                words=[word],
+                compression_ratio=1.0,
+                no_speech_prob=0.0,
+            )
+            info = SimpleNamespace(
+                language="pt",
+                language_probability=0.9,
+                duration=audio.size / 16000.0,
+            )
+            return iter([segment]), info
+
+    boundary_mapping = [
+        {
+            "edit_start_sample": 0,
+            "edit_end_sample": 20 * 16000,
+            "source_start_sample": 0,
+            "source_end_sample": 20 * 16000,
+            "clip_ids": [1],
+        },
+        {
+            "edit_start_sample": 20 * 16000,
+            "edit_end_sample": 40 * 16000,
+            "source_start_sample": 20 * 16000,
+            "source_end_sample": 40 * 16000,
+            "clip_ids": [1],
+        },
+    ]
+    audio = np.full(40 * 16000, 0.05, dtype=np.float32)
+    boundary_heard, _texts = verify._transcribe_stitched(
+        audio,
+        boundary_mapping,
+        language="pt",
+        model_size="tiny",
+        asr_backend="faster_whisper",
+        hotwords=None,
+        model_factory=lambda *args, **kwargs: _BoundaryModel(),
+    )
+    assert len(boundary_heard) == 2
+    assert (
+        verify._heard_repetitions(
+            boundary_heard, boundary_mapping, []
+        )
+        == []
+    )
+
+
+def test_phase1_verify_chunk_cache_reuses_and_recovers(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(verify, "detect_cuda_available", lambda: False)
+
+    class _CountingModel:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def transcribe(self, audio: np.ndarray, **kwargs: object):
+            del kwargs
+            self.calls += 1
+            word = SimpleNamespace(
+                word="casa",
+                start=0.0,
+                end=0.1,
+                probability=0.9,
+            )
+            segment = SimpleNamespace(
+                start=0.0,
+                end=0.1,
+                text="casa",
+                words=[word],
+                compression_ratio=1.0,
+                no_speech_prob=0.0,
+            )
+            info = SimpleNamespace(
+                language="pt",
+                language_probability=0.9,
+                duration=audio.size / 16000.0,
+            )
+            return iter([segment]), info
+
+    model = _CountingModel()
+    factory = lambda *args, **kwargs: model  # noqa: E731
+    plan = _synthetic_plan(tmp_path)
+    audio = np.full(8 * 16000, 0.05, dtype=np.float32)
+    work = tmp_path / "phase1_chunk_cache"
+    first = verify.run_read_only_verify(
+        plan, [], audio, work, model_factory=factory
+    )
+    assert first.incremental_chunks_transcribed >= 1
+    cache_path = work / "verify_chunk_cache.json"
+    assert cache_path.is_file()
+    calls = model.calls
+    second = verify.run_read_only_verify(
+        plan, [], audio, work, model_factory=factory
+    )
+    assert second.incremental_chunks_reused >= 1
+    assert second.incremental_chunks_transcribed == 0
+    assert model.calls == calls
+
+    cache_path.write_text("{corrompido", encoding="utf-8")
+    third = verify.run_read_only_verify(
+        plan, [], audio, work, model_factory=factory
+    )
+    assert third.incremental_chunks_transcribed >= 1
+    assert model.calls > calls
+    repaired = json.loads(cache_path.read_text(encoding="utf-8"))
+    assert repaired["chunks"]

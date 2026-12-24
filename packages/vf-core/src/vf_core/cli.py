@@ -549,22 +549,20 @@ def _scene_map(args: argparse.Namespace) -> int:
             cache_map = resolve_video_cache_dir(video_for_cache) / "base_export" / "scene_map.json"
         force = bool(getattr(args, "force", False))
         reused = False
+        scene_map = None
         if (
             not force
             and cache_map is not None
             and cache_map.is_file()
-            and cache_map.resolve() != output
         ):
-            output.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(cache_map, output)
+            if cache_map.resolve() != output:
+                output.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(cache_map, output)
             scene_map = load_scene_map(output)
-            reused = True
-        else:
-            if cache_map is not None and cache_map.resolve() == output:
-                scene_map = load_scene_map(output)
-                reused = True
-            else:
-                scene_map = build_scene_map(base, output)
+            reused = scene_map is not None
+        if scene_map is None:
+            scene_map = build_scene_map(base, output)
+            reused = False
         if video_for_cache is not None and not reused:
             try:
                 save_scene_map_to_cache(video_for_cache, output)
@@ -822,7 +820,10 @@ def main(argv: list[str] | None = None) -> int:
             pass
         try:
             devnull = os.open(os.devnull, os.O_WRONLY)
-            os.dup2(devnull, sys.stdout.fileno())
+            try:
+                os.dup2(devnull, sys.stdout.fileno())
+            finally:
+                os.close(devnull)
         except (AttributeError, OSError, ValueError):
             pass
         return 0

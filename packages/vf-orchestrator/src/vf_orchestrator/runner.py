@@ -18,9 +18,9 @@ import sys
 import threading
 import time
 import xml.etree.ElementTree as ET
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -52,6 +52,7 @@ from vf_core.envelope import (
     compile_envelope_kdenlive,
     strip_final_suffix,
 )
+from vf_core.face_framing import detect_face_anchor
 from vf_core.ffmpeg import CoreMediaError, probe_media, probe_webm_has_alpha
 from vf_core.golden_benchmark import (
     build_decup_comparison,
@@ -96,6 +97,7 @@ from .models import (
     StudioRunSpec,
 )
 from .plan_translator import (
+    recipe_full_broll_coverage,
     resolve_mograph_template,
     to_audio_payload,
     to_broll_payload,
@@ -720,8 +722,8 @@ def _load_run_summary(path: Path) -> RunSummary | None:
 def _inspect_decup_plan_verify(
     work_dir: Path,
     plan_path_raw: object = "",
-) -> tuple[bool | None, dict[str, Any], list[str]]:
-    """Read verify verdict/reasons from the engine cut_plan.json."""
+) -> tuple[bool | None, dict[str, Any], list[str], str, int]:
+    """Read verify verdict/reasons/signature/residual count from cut_plan.json."""
     candidates: list[Path] = []
     if isinstance(plan_path_raw, str) and plan_path_raw.strip():
         candidate = Path(plan_path_raw).expanduser()
@@ -743,7 +745,7 @@ def _inspect_decup_plan_verify(
             payload = loaded
             break
     if not payload:
-        return None, {}, []
+        return None, {}, [], "", 0
     raw_verify_passed = payload.get("verify_passed")
     verify_passed = (
         raw_verify_passed if isinstance(raw_verify_passed, bool) else None
@@ -755,6 +757,15 @@ def _inspect_decup_plan_verify(
         else []
     )
     summary = payload.get("verify_summary")
+    plan_signature = ""
+    if isinstance(summary, Mapping):
+        raw_signature = summary.get("plan_signature")
+        if isinstance(raw_signature, str) and raw_signature.strip():
+            plan_signature = raw_signature.strip()
+    if not plan_signature:
+        raw_signature = payload.get("plan_signature")
+        if isinstance(raw_signature, str) and raw_signature.strip():
+            plan_signature = raw_signature.strip()
     if isinstance(summary, Mapping):
         dead_count = summary.get("dead_silences_count")
         dead_list = summary.get("dead_silences")
@@ -779,10 +790,20 @@ def _inspect_decup_plan_verify(
             )
         if pending > 0:
             reasons.append(f"heard_repetitions={pending}")
+    raw_residual = payload.get("residual_repetitions")
+    residual_count = (
+        len(raw_residual) if isinstance(raw_residual, list) else 0
+    )
+    if residual_count > 0 and not any(
+        reason.startswith("residual_repetitions=")
+        or reason == "repetition_gate_failed"
+        for reason in reasons
+    ):
+        reasons.append(f"residual_repetitions={residual_count}")
     if verify_passed is False and not reasons:
         reasons.append("verify_passed_false")
     deduped = list(dict.fromkeys(reasons))
-    return verify_passed, payload, deduped
+    return verify_passed, payload, deduped, plan_signature, residual_count
 
 
 def _verify_failure_is_convergeable(
@@ -798,6 +819,8 @@ def _verify_failure_is_convergeable(
             "verify",
             "dead_silence",
             "heard_repetition",
+            "residual_repetition",
+            "repetition_gate",
         )
     ):
         return True
@@ -863,6 +886,26 @@ def _report_validation_fields(report: StudioRunReport) -> tuple[bool, list[str]]
     return ok, errors
 
 
+def _ensure_validation_errors(
+    report: StudioRunReport,
+    validation_ok: bool,
+    validation_errors: Sequence[str] | None,
+) -> list[str]:
+    """Keep the fail-closed invariant: validation_ok=False needs errors."""
+    errors = _dedupe_strings(validation_errors or [])
+    if validation_ok or errors:
+        return errors
+    failed_stage, error_code = _report_error_fields(report)
+    if not report.ok:
+        stage = failed_stage or "unknown"
+        code = error_code or "failed"
+        return [f"stage_failed_before_finalize:{stage}:{code}"]
+    completed = set(report.stages_completed or [])
+    if "finalize" not in completed:
+        return ["finalize_not_executed"]
+    return ["final_validation_failed"]
+
+
 def _report_artifacts(report: StudioRunReport) -> dict[str, str]:
     artifacts = report.artifacts if isinstance(report.artifacts, Mapping) else {}
     kdenlive = str(report.final_kdenlive_path or "").strip()
@@ -913,6 +956,14 @@ def _build_run_summary(
 ) -> RunSummary:
     failed_stage, error_code = _report_error_fields(report)
     val_ok, val_errors = _report_validation_fields(report)
+    resolved_val_ok = (
+        val_ok if validation_ok is None else bool(validation_ok)
+    )
+    resolved_val_errors = _ensure_validation_errors(
+        report,
+        resolved_val_ok,
+        val_errors if validation_errors is None else validation_errors,
+    )
     timing_payload: dict[str, float] = {}
     for name, raw_value in (timings or {}).items():
         if isinstance(raw_value, bool) or not isinstance(raw_value, (int, float)):
@@ -955,14 +1006,8 @@ def _build_run_summary(
             if cache_stats is not None
             else _report_cache_stats(report)
         ),
-        validation_ok=(
-            val_ok if validation_ok is None else bool(validation_ok)
-        ),
-        validation_errors=(
-            val_errors
-            if validation_errors is None
-            else _dedupe_strings(validation_errors)
-        ),
+        validation_ok=resolved_val_ok,
+        validation_errors=resolved_val_errors,
         warnings=warning_list,
         artifacts=_report_artifacts(report),
         stages_reused=_dedupe_strings(report.stages_reused),
@@ -1042,6 +1087,12 @@ def refresh_run_summary(report: StudioRunReport) -> str:
         warnings = _dedupe_prefixed_warnings(
             [*report.warnings, *item_warnings]
         )
+        resolved_val_ok = val_ok if summaries else False
+        resolved_val_errors = _ensure_validation_errors(
+            report,
+            resolved_val_ok,
+            val_errors,
+        )
         existing = _load_run_summary(path)
         if existing is None:
             summary = _build_run_summary(
@@ -1049,8 +1100,8 @@ def refresh_run_summary(report: StudioRunReport) -> str:
                 counts=counts,
                 timings=timings,
                 cache_stats=_aggregate_cache_stats_summaries(summaries),
-                validation_ok=val_ok if summaries else False,
-                validation_errors=val_errors,
+                validation_ok=resolved_val_ok,
+                validation_errors=resolved_val_errors,
                 warnings=warnings,
             )
         else:
@@ -1066,8 +1117,8 @@ def refresh_run_summary(report: StudioRunReport) -> str:
                         if summaries
                         else _normalize_cache_stats(existing.cache_stats)
                     ),
-                    "validation_ok": val_ok if summaries else False,
-                    "validation_errors": val_errors,
+                    "validation_ok": resolved_val_ok,
+                    "validation_errors": resolved_val_errors,
                     "warnings": warnings,
                     "artifacts": _report_artifacts(report),
                     "stages_reused": _dedupe_strings(report.stages_reused),
@@ -1098,6 +1149,7 @@ def refresh_run_summary(report: StudioRunReport) -> str:
     else:
         failed_stage, error_code = _report_error_fields(report)
         val_ok, val_errors = _report_validation_fields(report)
+        val_errors = _ensure_validation_errors(report, val_ok, val_errors)
         summary = existing.model_copy(
             update={
                 "ok": bool(report.ok),
@@ -1170,7 +1222,9 @@ class StudioRunner:
         )
         self.timeout_sec = float(timeout_sec)
         self._catalog_enum_cache: dict[str, dict[str, Any]] = {}
+        self._catalog_enum_cache_lock = threading.Lock()
         self._media_probe_cache: dict[tuple[str, int, int], Any] = {}
+        self._media_probe_cache_lock = threading.Lock()
         self._vault_env_extra: dict[str, str] | None = None
         self._cache_stats_lock = threading.Lock()
         self._active_cache_stats: dict[str, dict[str, int]] | None = None
@@ -1362,6 +1416,15 @@ class StudioRunner:
             env["VF_VAULT_DATA_DIR"] = str(path.resolve())
         return env
 
+    @contextmanager
+    def _vault_env_scope(self, spec: StudioRunSpec) -> Iterator[None]:
+        previous = self._vault_env_extra
+        self._vault_env_extra = self._vault_env_for(spec.vault_data_dir)
+        try:
+            yield
+        finally:
+            self._vault_env_extra = previous
+
     # ------------------------------------------------------------------
     # Public API
     # ------------------------------------------------------------------
@@ -1382,66 +1445,64 @@ class StudioRunner:
                 worker_runner=runner,
                 timeout_sec=self.timeout_sec,
             )
-        active._vault_env_extra = active._vault_env_for(
-            spec.vault_data_dir
-        )
-        if spec.mode == "batch_independent":
-            return active.run_batch(
-                spec,
-                output_dir=output_dir,
-                resume=resume,
-                quiet=quiet,
-            )
-        if spec.mode == "short_from_long":
-            return active._run_short_from_long(
-                spec,
-                output_dir=output_dir,
-                resume=resume,
-                quiet=quiet,
-            )
-        if spec.mode == "multi_source":
+        with active._vault_env_scope(spec):
+            if spec.mode == "batch_independent":
+                return active.run_batch(
+                    spec,
+                    output_dir=output_dir,
+                    resume=resume,
+                    quiet=quiet,
+                )
+            if spec.mode == "short_from_long":
+                return active._run_short_from_long(
+                    spec,
+                    output_dir=output_dir,
+                    resume=resume,
+                    quiet=quiet,
+                )
+            if spec.mode == "multi_source":
+                return active._run_job(
+                    spec,
+                    output_dir=output_dir,
+                    inputs=list(spec.inputs),
+                    mode="multi_source",
+                    resume=resume,
+                    quiet=quiet,
+                )
+            if spec.mode == "short_standalone":
+                short_updates: dict[str, Any] = {
+                    "aspect_preset": "portrait_9_16",
+                    "auto_graphic": True,
+                }
+                if "stages" not in spec.model_fields_set:
+                    short_updates["stages"] = [
+                        "decup",
+                        "mograph",
+                        "captions",
+                        "audio",
+                        "finalize",
+                    ]
+                if "planner_mode" not in spec.model_fields_set:
+                    short_updates["planner_mode"] = "off"
+                if not str(spec.motion_template or "").strip():
+                    short_updates["motion_template"] = "lower_third"
+                spec = spec.model_copy(update=short_updates)
+                return active._run_job(
+                    spec,
+                    output_dir=output_dir,
+                    inputs=list(spec.inputs),
+                    mode="short_standalone",
+                    resume=resume,
+                    quiet=quiet,
+                )
             return active._run_job(
                 spec,
                 output_dir=output_dir,
                 inputs=list(spec.inputs),
-                mode="multi_source",
+                mode="single",
                 resume=resume,
                 quiet=quiet,
             )
-        if spec.mode == "short_standalone":
-            short_updates: dict[str, Any] = {
-                "aspect_preset": "portrait_9_16",
-                "auto_graphic": True,
-            }
-            if "stages" not in spec.model_fields_set:
-                short_updates["stages"] = [
-                    "decup",
-                    "mograph",
-                    "captions",
-                    "audio",
-                    "finalize",
-                ]
-            if "planner_mode" not in spec.model_fields_set:
-                short_updates["planner_mode"] = "off"
-            if not str(spec.motion_template or "").strip():
-                short_updates["motion_template"] = "lower_third"
-            spec = spec.model_copy(update=short_updates)
-            return active._run_job(
-                spec,
-                output_dir=output_dir,
-                inputs=list(spec.inputs),
-                mode="short_standalone",
-                resume=resume,
-                quiet=quiet,
-            )
-        return active._run_job(
-            spec,
-            output_dir=output_dir,
-            inputs=list(spec.inputs),
-            mode="single",
-            resume=resume,
-            quiet=quiet,
-        )
 
     def run_spec(
         self,
@@ -1515,176 +1576,173 @@ class StudioRunner:
                 worker_runner=runner,
                 timeout_sec=self.timeout_sec,
             )
-        if active._vault_env_extra is None:
-            active._vault_env_extra = active._vault_env_for(
-                spec.vault_data_dir
+        with active._vault_env_scope(spec):
+            started = time.perf_counter()
+            root = Path(
+                output_dir
+                or spec.output_dir
+                or (Path.cwd() / "studio_batch_out")
+            ).expanduser().resolve()
+            root.mkdir(parents=True, exist_ok=True)
+            report = StudioRunReport(
+                ok=True,
+                mode="batch_independent",
+                run_id=uuid4().hex,
+                output_dir=str(root),
+                input_paths=[item.path for item in spec.inputs],
+                decup_engine=spec.decup_engine,
+                decup_profile=spec.decup_profile,
+                channel_profile=spec.channel_profile,
+                recipe_slug=spec.recipe_slug,
+                aspect_preset=spec.aspect_preset,
+                stages_requested=[stage for stage in spec.ordered_stages()],
             )
-        started = time.perf_counter()
-        root = Path(
-            output_dir
-            or spec.output_dir
-            or (Path.cwd() / "studio_batch_out")
-        ).expanduser().resolve()
-        root.mkdir(parents=True, exist_ok=True)
-        report = StudioRunReport(
-            ok=True,
-            mode="batch_independent",
-            run_id=uuid4().hex,
-            output_dir=str(root),
-            input_paths=[item.path for item in spec.inputs],
-            decup_engine=spec.decup_engine,
-            decup_profile=spec.decup_profile,
-            channel_profile=spec.channel_profile,
-            recipe_slug=spec.recipe_slug,
-            aspect_preset=spec.aspect_preset,
-            stages_requested=[stage for stage in spec.ordered_stages()],
-        )
-        if not spec.inputs:
-            report.ok = False
-            report.errors.append(
+            if not spec.inputs:
+                report.ok = False
+                report.errors.append(
+                    {
+                        "stage": "setup",
+                        "code": "missing_inputs",
+                        "message": "batch_independent requires at least one input",
+                    }
+                )
+                report.stages_failed.append("setup")
+                report.elapsed_sec = round(time.perf_counter() - started, 3)
+                report.timings_sec["total"] = report.elapsed_sec
+                try:
+                    active._write_batch_run_summary(report, root)
+                except OSError:
+                    report.warnings.append("run_summary_write_failed")
+                return report
+            used_names: set[str] = set()
+            for index, item in enumerate(spec.inputs):
+                item_path = active._abs_input_path(item.path)
+                stem = item_path.stem or f"video_{index + 1:02d}"
+                slug = _slug_asset_id(stem, f"video_{index + 1:02d}")
+                folder_name = slug
+                suffix = 2
+                while folder_name in used_names:
+                    folder_name = f"{slug}_{suffix}"
+                    suffix += 1
+                used_names.add(folder_name)
+                child_spec = spec.model_copy(
+                    update={
+                        "mode": "single",
+                        "inputs": [item],
+                        "output_dir": str(root / folder_name),
+                    }
+                )
+                try:
+                    child = active._run_job(
+                        child_spec,
+                        output_dir=root / folder_name,
+                        inputs=[item],
+                        mode="single",
+                        item_index=index,
+                        resume=resume,
+                        quiet=quiet,
+                    )
+                except Exception as exc:  # noqa: BLE001 - batch isolation boundary
+                    child = StudioRunReport(
+                        ok=False,
+                        mode="single",
+                        output_dir=str(root / folder_name),
+                        input_path=str(item_path),
+                        input_paths=[str(item_path)],
+                        decup_engine=spec.decup_engine,
+                        decup_profile=spec.decup_profile,
+                        channel_profile=spec.channel_profile,
+                        item_index=index,
+                        errors=[
+                            {
+                                "stage": "setup",
+                                "code": type(exc).__name__,
+                                "message": str(exc),
+                                "item_index": index,
+                                "input": str(item_path),
+                            }
+                        ],
+                    )
+                child.item_index = index
+                report.items.append(child)
+                if not child.ok:
+                    for error in child.errors:
+                        aggregated = dict(error)
+                        aggregated.setdefault("item_index", index)
+                        aggregated.setdefault("input", str(item_path))
+                        report.errors.append(aggregated)
+            report.ok = bool(report.items) and all(item.ok for item in report.items)
+            report.stages_completed = sorted(
                 {
-                    "stage": "setup",
-                    "code": "missing_inputs",
-                    "message": "batch_independent requires at least one input",
-                }
+                    stage
+                    for item in report.items
+                    for stage in item.stages_completed
+                },
+                key=lambda stage: (
+                    FIXED_STAGE_ORDER.index(stage)
+                    if stage in FIXED_STAGE_ORDER
+                    else len(FIXED_STAGE_ORDER)
+                ),
             )
-            report.stages_failed.append("setup")
+            report.stages_skipped = sorted(
+                {
+                    stage
+                    for item in report.items
+                    for stage in item.stages_skipped
+                },
+                key=lambda stage: (
+                    FIXED_STAGE_ORDER.index(stage)
+                    if stage in FIXED_STAGE_ORDER
+                    else len(FIXED_STAGE_ORDER)
+                ),
+            )
+            report.stages_failed = sorted(
+                {
+                    stage
+                    for item in report.items
+                    for stage in item.stages_failed
+                },
+                key=lambda stage: (
+                    FIXED_STAGE_ORDER.index(stage)
+                    if stage in FIXED_STAGE_ORDER
+                    else len(FIXED_STAGE_ORDER)
+                ),
+            )
+            report.stages_reused = sorted(
+                {
+                    stage
+                    for item in report.items
+                    for stage in item.stages_reused
+                },
+                key=lambda stage: (
+                    FIXED_STAGE_ORDER.index(stage)
+                    if stage in FIXED_STAGE_ORDER
+                    else len(FIXED_STAGE_ORDER)
+                ),
+            )
+            report.stages_executed = sorted(
+                {
+                    stage
+                    for item in report.items
+                    for stage in item.stages_executed
+                },
+                key=lambda stage: (
+                    FIXED_STAGE_ORDER.index(stage)
+                    if stage in FIXED_STAGE_ORDER
+                    else len(FIXED_STAGE_ORDER)
+                ),
+            )
             report.elapsed_sec = round(time.perf_counter() - started, 3)
             report.timings_sec["total"] = report.elapsed_sec
             try:
                 active._write_batch_run_summary(report, root)
             except OSError:
                 report.warnings.append("run_summary_write_failed")
-            return report
-        used_names: set[str] = set()
-        for index, item in enumerate(spec.inputs):
-            item_path = active._abs_input_path(item.path)
-            stem = item_path.stem or f"video_{index + 1:02d}"
-            slug = _slug_asset_id(stem, f"video_{index + 1:02d}")
-            folder_name = slug
-            suffix = 2
-            while folder_name in used_names:
-                folder_name = f"{slug}_{suffix}"
-                suffix += 1
-            used_names.add(folder_name)
-            child_spec = spec.model_copy(
-                update={
-                    "mode": "single",
-                    "inputs": [item],
-                    "output_dir": str(root / folder_name),
-                }
-            )
             try:
-                child = active._run_job(
-                    child_spec,
-                    output_dir=root / folder_name,
-                    inputs=[item],
-                    mode="single",
-                    item_index=index,
-                    resume=resume,
-                    quiet=quiet,
-                )
-            except Exception as exc:  # noqa: BLE001 - batch isolation boundary
-                child = StudioRunReport(
-                    ok=False,
-                    mode="single",
-                    output_dir=str(root / folder_name),
-                    input_path=str(item_path),
-                    input_paths=[str(item_path)],
-                    decup_engine=spec.decup_engine,
-                    decup_profile=spec.decup_profile,
-                    channel_profile=spec.channel_profile,
-                    item_index=index,
-                    errors=[
-                        {
-                            "stage": "setup",
-                            "code": type(exc).__name__,
-                            "message": str(exc),
-                            "item_index": index,
-                            "input": str(item_path),
-                        }
-                    ],
-                )
-            child.item_index = index
-            report.items.append(child)
-            if not child.ok:
-                for error in child.errors:
-                    aggregated = dict(error)
-                    aggregated.setdefault("item_index", index)
-                    aggregated.setdefault("input", str(item_path))
-                    report.errors.append(aggregated)
-        report.ok = bool(report.items) and all(item.ok for item in report.items)
-        report.stages_completed = sorted(
-            {
-                stage
-                for item in report.items
-                for stage in item.stages_completed
-            },
-            key=lambda stage: (
-                FIXED_STAGE_ORDER.index(stage)
-                if stage in FIXED_STAGE_ORDER
-                else len(FIXED_STAGE_ORDER)
-            ),
-        )
-        report.stages_skipped = sorted(
-            {
-                stage
-                for item in report.items
-                for stage in item.stages_skipped
-            },
-            key=lambda stage: (
-                FIXED_STAGE_ORDER.index(stage)
-                if stage in FIXED_STAGE_ORDER
-                else len(FIXED_STAGE_ORDER)
-            ),
-        )
-        report.stages_failed = sorted(
-            {
-                stage
-                for item in report.items
-                for stage in item.stages_failed
-            },
-            key=lambda stage: (
-                FIXED_STAGE_ORDER.index(stage)
-                if stage in FIXED_STAGE_ORDER
-                else len(FIXED_STAGE_ORDER)
-            ),
-        )
-        report.stages_reused = sorted(
-            {
-                stage
-                for item in report.items
-                for stage in item.stages_reused
-            },
-            key=lambda stage: (
-                FIXED_STAGE_ORDER.index(stage)
-                if stage in FIXED_STAGE_ORDER
-                else len(FIXED_STAGE_ORDER)
-            ),
-        )
-        report.stages_executed = sorted(
-            {
-                stage
-                for item in report.items
-                for stage in item.stages_executed
-            },
-            key=lambda stage: (
-                FIXED_STAGE_ORDER.index(stage)
-                if stage in FIXED_STAGE_ORDER
-                else len(FIXED_STAGE_ORDER)
-            ),
-        )
-        report.elapsed_sec = round(time.perf_counter() - started, 3)
-        report.timings_sec["total"] = report.elapsed_sec
-        try:
-            active._write_batch_run_summary(report, root)
-        except OSError:
-            report.warnings.append("run_summary_write_failed")
-        try:
-            write_json_atomic(root / "studio_batch_report.json", report)
-        except OSError:
-            pass
-        return report
+                write_json_atomic(root / "studio_batch_report.json", report)
+            except OSError:
+                pass
+            return report
 
     def compare_decup(
         self,
@@ -1830,17 +1888,26 @@ class StudioRunner:
         if self.worker_runner is _default_worker_runner:
             env = dict(os.environ)
             env["PYTHONUTF8"] = "1"
+            run_kwargs: dict[str, Any] = {
+                "cwd": self.workspace_root,
+                "env": env,
+                "capture_output": True,
+                "text": True,
+                "encoding": "utf-8",
+                "errors": "replace",
+                "timeout": min(self.timeout_sec, 60.0),
+                "check": False,
+            }
+            if sys.platform == "win32":
+                run_kwargs["creationflags"] = getattr(
+                    subprocess,
+                    "CREATE_NO_WINDOW",
+                    0,
+                )
             try:
                 completed = subprocess.run(
                     [str(item) for item in command],
-                    cwd=self.workspace_root,
-                    env=env,
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    timeout=min(self.timeout_sec, 60.0),
-                    check=False,
+                    **run_kwargs,
                 )
             except subprocess.TimeoutExpired as exc:
                 raise _cli_bridge.WorkerBridgeError(
@@ -2302,19 +2369,24 @@ class StudioRunner:
         force_refresh: bool = False,
     ) -> dict[str, Any]:
         cache_key = str(data_dir)
-        if not force_refresh and cache_key in self._catalog_enum_cache:
-            self._bump_cache_stat("vault", True)
-            return json.loads(json.dumps(self._catalog_enum_cache[cache_key]))
-        command = self._vault_command(
-            "catalog-enum",
-            *(["--data-dir", data_dir] if data_dir else []),
-        )
-        payload = self._invoke(command)
-        if "tags_by_type" not in payload:
-            raise _cli_bridge.WorkerBridgeError("invalid_worker_json")
-        self._catalog_enum_cache[cache_key] = json.loads(json.dumps(payload))
-        self._bump_cache_stat("vault", False)
-        return payload
+        with self._catalog_enum_cache_lock:
+            if not force_refresh and cache_key in self._catalog_enum_cache:
+                self._bump_cache_stat("vault", True)
+                return json.loads(
+                    json.dumps(self._catalog_enum_cache[cache_key])
+                )
+            command = self._vault_command(
+                "catalog-enum",
+                *(["--data-dir", data_dir] if data_dir else []),
+            )
+            payload = self._invoke(command)
+            if "tags_by_type" not in payload:
+                raise _cli_bridge.WorkerBridgeError("invalid_worker_json")
+            self._catalog_enum_cache[cache_key] = json.loads(
+                json.dumps(payload)
+            )
+            self._bump_cache_stat("vault", False)
+            return payload
 
     def capabilities(self) -> dict[str, Any]:
         return {
@@ -2910,6 +2982,9 @@ class StudioRunner:
         warnings: list[str] = []
         attempts = 0
         request_auto_approve = bool(auto_approve_clean)
+        previous_signature = ""
+        previous_reason_count = 0
+        previous_residual_count = 0
         for attempt in range(1, 4):
             attempts = attempt
             request = DecupRequest(
@@ -2943,9 +3018,13 @@ class StudioRunner:
             last_result = result
             if not result.ok or result.status == "failed":
                 return result, warnings, attempts
-            verify_passed, plan_payload, reasons = (
-                _inspect_decup_plan_verify(work_dir, result.plan_path)
-            )
+            (
+                verify_passed,
+                plan_payload,
+                reasons,
+                plan_signature,
+                residual_count,
+            ) = _inspect_decup_plan_verify(work_dir, result.plan_path)
             if (
                 result.status == "completed"
                 and verify_passed is not False
@@ -2953,6 +3032,49 @@ class StudioRunner:
                 return result, warnings, attempts
             if not reasons:
                 reasons = list(result.blocking_reasons or [])
+            review_summary = (
+                result.review_summary
+                if isinstance(result.review_summary, Mapping)
+                else {}
+            )
+            current_signature = plan_signature
+            if not current_signature:
+                raw_review_signature = review_summary.get("plan_signature")
+                if isinstance(raw_review_signature, str):
+                    current_signature = raw_review_signature.strip()
+            stagnated_flag = review_summary.get("stagnated") is True
+            if attempt >= 2:
+                same_signature = bool(current_signature) and (
+                    current_signature == previous_signature
+                )
+                reasons_non_decreasing = (
+                    len(reasons) >= previous_reason_count
+                )
+                residual_non_decreasing = (
+                    residual_count >= previous_residual_count
+                )
+                if request_auto_approve and (
+                    stagnated_flag
+                    or (
+                        same_signature
+                        and reasons_non_decreasing
+                        and residual_non_decreasing
+                    )
+                ):
+                    detail = (
+                        ";".join(reasons)
+                        if reasons
+                        else (
+                            "review_summary_stagnated"
+                            if stagnated_flag
+                            else f"plan_signature={current_signature}"
+                        )
+                    )
+                    warnings.append(
+                        f"verify_not_converged:{engine}:attempts={attempt}"
+                        f":stagnated:{detail}"
+                    )
+                    break
             if not _verify_failure_is_convergeable(
                 reasons,
                 str(result.status),
@@ -2968,6 +3090,9 @@ class StudioRunner:
                     f"verify_not_converged:{engine}:attempts=3:{detail}"
                 )
                 break
+            previous_signature = current_signature
+            previous_reason_count = len(reasons)
+            previous_residual_count = residual_count
             # Safe convergence is delegated to the engine planner with
             # auto_approve_clean=True + merge, which filters suggestions
             # against destructive_drop_warnings before re-verifying.
@@ -3436,6 +3561,12 @@ class StudioRunner:
             if marker not in completed:
                 completed.append(marker)
         glossary = list(job.glossary) if job.glossary else list(profile.default_glossary)
+        recipe_hide_v1 = False
+        try:
+            recipe = self._load_recipe_for_spec(spec, stage="decup")
+            recipe_hide_v1 = bool(recipe.hide_v1)
+        except StageFailure:
+            recipe_hide_v1 = False
         return {
             "project_dir": str(output_dir.resolve()),
             "source_video": str(primary.resolve()),
@@ -3445,7 +3576,7 @@ class StudioRunner:
             "safe_area": safe_area_for(spec.aspect_preset),
             "inputs": merge_media_inputs(inputs),
             "channel_profile": profile.name,
-            "hide_v1": bool(profile.hide_v1),
+            "hide_v1": bool(profile.hide_v1 or recipe_hide_v1),
             "glossary": glossary,
             "video_fingerprint": fingerprint,
             "layout_version": 2,
@@ -5026,7 +5157,7 @@ class StudioRunner:
                 self._mark_stage_skipped(job_path, "broll")
             report.warnings.append("broll_disabled_by_recipe")
             return
-        payload = to_broll_payload(plan)
+        payload = to_broll_payload(plan, recipe=recipe, profile=profile)
         planned = payload.get("placements")
         planned_items = (
             [item for item in planned if isinstance(item, Mapping)]
@@ -5049,6 +5180,11 @@ class StudioRunner:
         orientation = self._plan_orientation(plan.aspect_preset)
         placements: list[dict[str, Any]] = []
         selection = _BrollCandidateSelection()
+        allow_source_reuse = bool(
+            payload.get("full_cover")
+            or recipe_full_broll_coverage(recipe, profile)
+            or spec.broll_allow_source_reuse
+        )
         for raw_item in planned_items:
             item = dict(raw_item)
             slot_label = str(item.get("slot_id") or "")
@@ -5063,6 +5199,7 @@ class StudioRunner:
                 pool_dir=pool_dir,
                 orientation=orientation,
                 selection=selection,
+                allow_reuse=allow_source_reuse,
             )
             if candidate is None:
                 report.warnings.append(f"broll_slot_unfilled:{slot_label}")
@@ -5077,6 +5214,11 @@ class StudioRunner:
         else:
             items_path = layout.state_dir / "broll_items.json"
             write_json_atomic(items_path, placements)
+            full_cover = bool(payload.get("full_cover")) or recipe_full_broll_coverage(
+                recipe,
+                profile,
+            )
+            pip_mode = str(payload.get("pip_mode") or "auto")
             apply_cmd = self._worker_command(
                 "vf-broll",
                 "vf-broll",
@@ -5092,10 +5234,14 @@ class StudioRunner:
                 "--review",
                 "--shared-cache-dir",
                 self._broll_shared_cache_dir(),
-                "--forbid-any-source-reuse",
             )
-            if profile.hide_v1 or profile.broll_coverage_mode == "full_cover":
+            if not full_cover and not bool(spec.broll_allow_source_reuse):
+                apply_cmd.append("--forbid-any-source-reuse")
+            if full_cover or profile.hide_v1 or profile.broll_coverage_mode == "full_cover":
                 apply_cmd.append("--full-cover")
+                apply_cmd.extend(["--no-avoid-screen-recording", "--allow-duplicates"])
+            if pip_mode in {"none", "always"}:
+                apply_cmd.extend(["--pip-mode", pip_mode])
             if self._broll_ingest_external_requested(spec):
                 apply_cmd.append("--ingest-external-to-vault")
             if defer_compile:
@@ -5148,12 +5294,13 @@ class StudioRunner:
         except OSError:
             return probe_media(path)
         cache_key = (str(resolved), int(stat.st_mtime_ns), int(stat.st_size))
-        cached = self._media_probe_cache.get(cache_key)
-        if cached is not None:
-            return cached
-        probe = probe_media(resolved)
-        self._media_probe_cache[cache_key] = probe
-        return probe
+        with self._media_probe_cache_lock:
+            cached = self._media_probe_cache.get(cache_key)
+            if cached is not None:
+                return cached
+            probe = probe_media(resolved)
+            self._media_probe_cache[cache_key] = probe
+            return probe
 
     def _broll_source_windows(
         self,
@@ -5332,6 +5479,7 @@ class StudioRunner:
         pool_dir: str,
         orientation: str,
         selection: _BrollCandidateSelection | None = None,
+        allow_reuse: bool = False,
     ) -> dict[str, Any] | None:
         _ = job
         state = selection or _BrollCandidateSelection()
@@ -5440,6 +5588,8 @@ class StudioRunner:
                 if self._candidate_asset_id(candidate) == vault_id
             ]
             if matches:
+                if allow_reuse:
+                    return dict(matches[0])
                 return state.choose(
                     matches,
                     expected_kind=requested_kind,
@@ -5456,6 +5606,8 @@ class StudioRunner:
                 expected_kind=requested_kind,
             )
             return selected
+        if allow_reuse and valid_candidates:
+            return dict(valid_candidates[0])
         selected = state.choose(
             valid_candidates,
             expected_kind=requested_kind,
@@ -5649,12 +5801,25 @@ class StudioRunner:
         if end_sec <= start_sec:
             report.warnings.append("narrator_pip_invalid_window")
             return
+        face_box = spec.narrator_pip_face_box
+        if face_box is None and source_path.suffix.lower() in _VIDEO_EXTENSIONS:
+            anchor = detect_face_anchor(
+                source_path,
+                start_sec=start_sec,
+                end_sec=end_sec,
+            )
+            face_box = [
+                anchor.cx_norm,
+                anchor.cy_norm,
+                anchor.box_w_norm,
+                anchor.box_h_norm,
+            ]
         try:
             entry = build_narrator_pip_entry(
                 source_path=source_path,
                 start_sec=start_sec,
                 end_sec=end_sec,
-                face_box=spec.narrator_pip_face_box,
+                face_box=face_box,
                 corner=spec.narrator_pip_corner,
                 profile=base_profile,
             )
@@ -5869,7 +6034,8 @@ class StudioRunner:
                 self._mark_stage_skipped(job_path, "mograph")
             report.warnings.append("mograph_disabled_by_recipe")
             return
-        payload = to_mograph_payload(plan)
+        payload = to_mograph_payload(plan, recipe=recipe, profile=profile)
+        allow_broll_overlap = recipe_full_broll_coverage(recipe, profile)
         raw_items = payload.get("items")
         planned_items = (
             [item for item in raw_items if isinstance(item, Mapping)]
@@ -5914,6 +6080,7 @@ class StudioRunner:
                 "end_sec": float(item.get("end_sec") or 0.0),
                 "local_path": rendered_path,
                 "approved": True,
+                "allow_broll_overlap": bool(allow_broll_overlap),
                 "peak_frame_ms": max(0, int(peak_frame_ms)),
             }
             dock = str(item.get("dock") or "auto")
@@ -7077,7 +7244,7 @@ class StudioRunner:
         plan: EditPlan,
         recipe: RecipeSpec,
     ) -> None:
-        payload = to_captions_payload(plan)
+        payload = to_captions_payload(plan, recipe=recipe, profile=profile)
         mode = str(payload.get("mode") or "off")
         if (
             recipe.captions_mode == "off"
@@ -7089,6 +7256,15 @@ class StudioRunner:
             return
         if mode not in {"smart", "full"}:
             mode = "smart"
+        caption_preset = (
+            str(getattr(recipe, "caption_preset", "") or "").strip()
+            or str(payload.get("preset") or "").strip()
+            or profile.caption_preset
+        )
+        allow_over_broll = bool(
+            profile.captions_allow_over_broll
+            or recipe_full_broll_coverage(recipe, profile)
+        )
         command = self._worker_command(
             "vf-captions",
             "vf-captions",
@@ -7100,7 +7276,7 @@ class StudioRunner:
             "--channel-profile",
             profile.name,
             "--preset",
-            profile.caption_preset,
+            caption_preset,
             "--mode",
             mode,
             "--caption-size",
@@ -7112,7 +7288,7 @@ class StudioRunner:
             "--theme",
             profile.theme,
             "--allow-over-broll"
-            if profile.captions_allow_over_broll
+            if allow_over_broll
             else "--no-allow-over-broll",
         )
         style_rotation = [

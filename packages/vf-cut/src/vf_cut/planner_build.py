@@ -489,6 +489,9 @@ OPENING_PROTECTION_WINDOW_SEC = 12.0
 OPENING_RETAKE_WINDOW_SEC = 25.0
 OPENING_MIN_CONTENT_WORDS = 2
 OPENING_RETAKE_MIN_LEXICAL_COVERAGE = 0.90
+OPENING_RETAKE_MIN_PREFIX_TOKENS = 4
+OPENING_RETAKE_MIN_PREFIX_CONTENT = 3
+_OPENING_ELLIPSIS_MARKERS = ("...", "…")
 _OPENING_TRIM_RESIDUAL_KINDS = frozenset(
     {"aborted_clip", "containment_retake", "fragmented_retake"}
 )
@@ -525,6 +528,39 @@ def _opening_lexical_coverage(
     return matched / len(content)
 
 
+def _opening_has_aborted_marker(opening_clip: AtomicClip) -> bool:
+    text = opening_clip.text.strip()
+    return bool(
+        text.endswith(_OPENING_ELLIPSIS_MARKERS)
+        or "ABORTED" in (opening_clip.flags or ())
+    )
+
+
+def _opening_prefix_retake(
+    opening_tokens: Sequence[str],
+    later_tokens: Sequence[str],
+) -> bool:
+    exact_prefix = 0
+    for opening_token, later_token in zip(
+        opening_tokens, later_tokens, strict=False
+    ):
+        if opening_token != later_token:
+            break
+        exact_prefix += 1
+    if exact_prefix >= OPENING_RETAKE_MIN_PREFIX_TOKENS:
+        return True
+    opening_content = _clip_content_tokens(opening_tokens)
+    later_content = _clip_content_tokens(later_tokens)
+    content_prefix = 0
+    for opening_token, later_token in zip(
+        opening_content, later_content, strict=False
+    ):
+        if opening_token != later_token:
+            break
+        content_prefix += 1
+    return content_prefix >= OPENING_RETAKE_MIN_PREFIX_CONTENT
+
+
 def _opening_retake_proven(
     opening_clip: AtomicClip,
     clips: Sequence[AtomicClip],
@@ -532,7 +568,13 @@ def _opening_retake_proven(
     opening_tokens = _clip_text_tokens(opening_clip.text)
     if len(_clip_content_tokens(opening_tokens)) < OPENING_MIN_CONTENT_WORDS:
         return True
-    max_later = int(round(OPENING_RETAKE_WINDOW_SEC * SAMPLE_RATE))
+    aborted = _opening_has_aborted_marker(opening_clip)
+    if aborted:
+        return True
+    max_later = (
+        opening_clip.start_sample
+        + int(round(OPENING_RETAKE_WINDOW_SEC * SAMPLE_RATE))
+    )
     for other in sorted(clips, key=lambda item: (item.start_sample, item.clip_id)):
         if other.kind != "speech" or other.clip_id == opening_clip.clip_id:
             continue
@@ -540,9 +582,12 @@ def _opening_retake_proven(
             continue
         if other.start_sample > max_later:
             continue
+        other_tokens = _clip_text_tokens(other.text)
+        if _opening_prefix_retake(opening_tokens, other_tokens):
+            return True
         coverage = _opening_lexical_coverage(
             opening_tokens,
-            _clip_text_tokens(other.text),
+            other_tokens,
         )
         if coverage + 1e-9 >= OPENING_RETAKE_MIN_LEXICAL_COVERAGE:
             return True
@@ -1192,11 +1237,12 @@ def _auto_apply_preserves_dropped_content(
         content = _clip_content_tokens(_clip_text_tokens(clip.text))
         if len(content) < 2:
             continue
-        if (
-            clip.clip_id in opening_ids
-            and not _opening_retake_proven(clip, clips)
-        ):
-            return False
+        if clip.clip_id in opening_ids:
+            if not _opening_retake_proven(clip, clips):
+                return False
+            # A proven retake/substitute carries the opening content
+            # forward even when surface lexical overlap is partial.
+            continue
         coverage = _drop_content_coverage_ratio(clip, kept_clips)
         if coverage + 1e-9 < AUTO_DROP_CONTENT_MIN_COVERAGE:
             return False
@@ -1212,11 +1258,11 @@ def _auto_apply_safe_actions(
     work: Path | None = None,
     dry_run: bool = False,
 ) -> Any:
-    """Apply deterministic suggested actions with rollback (<=3 passes).
+    """Apply deterministic suggested actions with rollback (<=4 passes).
 
     Each pass first tries the whole batch in a single rebuild;
-    only when the batch would introduce destructive warnings or a
-    take-order inversion does it fall back to per-action trials
+    only when the batch would introduce new destructive warnings or
+    a take-order inversion does it fall back to per-action trials
     with individual rollback.
     """
     applied: list[dict[str, Any]] = []
@@ -1226,6 +1272,7 @@ def _auto_apply_safe_actions(
     baseline_dropped = set(
         getattr(build.plan, "dropped_clip_ids", ()) or ()
     ) | set(base_drop)
+    baseline_warnings = _destructive_warning_keys(build.plan)
 
     def _trial(
         drop: list[int],
@@ -1244,7 +1291,7 @@ def _auto_apply_safe_actions(
             )
         except (PlannerError, ValueError):
             return None
-        if trial.plan.destructive_drop_warnings:
+        if _destructive_warning_keys(trial.plan) - baseline_warnings:
             return None
         if enforce_content_guard and not _auto_apply_preserves_dropped_content(
             trial,
@@ -1262,7 +1309,7 @@ def _auto_apply_safe_actions(
             return None
         return trial
 
-    for pass_index in range(3):
+    for pass_index in range(4):
         parsed: list[
             tuple[dict[str, Any], list[int], ClipTrim | None]
         ] = []
@@ -1325,6 +1372,7 @@ def _auto_apply_safe_actions(
             build = batch_trial
             cur_drop = batch_drop
             cur_trims = batch_trims
+            baseline_warnings = _destructive_warning_keys(build.plan)
             applied.extend(
                 {"action": action, "pass": pass_index + 1}
                 for action, _drops, _trim in parsed
@@ -1358,6 +1406,9 @@ def _auto_apply_safe_actions(
                 build = dropped_trial
                 cur_drop = dropped_drop
                 cur_trims = dropped_trims
+                baseline_warnings = _destructive_warning_keys(
+                    build.plan
+                )
                 applied.append(
                     {
                         "action": action,
@@ -1370,6 +1421,7 @@ def _auto_apply_safe_actions(
             build = trial
             cur_drop = trial_drop
             cur_trims = trial_trims
+            baseline_warnings = _destructive_warning_keys(build.plan)
             applied.append({"action": action, "pass": pass_index + 1})
             progressed = True
         if not progressed:
@@ -1790,7 +1842,21 @@ def _verify_suggestions(
             drop_ids = _verify_keep_last_take_drops(action, clips)
             if drop_ids:
                 action["drop_clip_ids"] = drop_ids
-        if action is not None and _verify_action_applyable(action):
+        discard_range = _verify_discard_range(item)
+        prefer_range = bool(
+            discard_range is not None
+            and action is not None
+            and action.get("drop_clip_ids")
+            and not any(
+                key in action
+                for key in (
+                    "trim_start_at_word_index",
+                    "trim_end_before_word_index",
+                    "excise_ranges",
+                )
+            )
+        )
+        if action is not None and not prefer_range and _verify_action_applyable(action):
             kind = _VERIFY_RESIDUAL_KINDS.get(
                 str(item.get("kind") or ""),
                 "similar_sentence",
@@ -1815,7 +1881,6 @@ def _verify_suggestions(
                 )
             )
             continue
-        discard_range = _verify_discard_range(item)
         if discard_range is not None:
             ranges.append(discard_range)
     for item in summary.dead_silences:
@@ -2059,7 +2124,7 @@ def _converge_verify_actions(
             work,
             rms,
             loaded_clips,
-            force_verify=True,
+            force_verify=False,
             verify_language=verify_language,
             verify_model_size=verify_model_size,
             verify_asr_backend=verify_asr_backend,
@@ -2071,7 +2136,10 @@ def _converge_verify_actions(
         if new_hash in seen_hashes:
             break
         seen_hashes.add(new_hash)
-        if _verify_summary_clean(build.plan.verify_summary):
+        if (
+            not build.plan.residual_repetitions
+            and _verify_summary_clean(build.plan.verify_summary)
+        ):
             break
     return build
 

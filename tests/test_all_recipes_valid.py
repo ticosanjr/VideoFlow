@@ -73,8 +73,10 @@ def test_all_recipe_allowed_camera_fx_exist_in_vf_mograph_catalog() -> None:
 
 def test_all_recipes_parse_with_unique_slugs_and_editorial_body() -> None:
     recipes = _load_recipes()
-    assert len(recipes) == 15
+    assert len(recipes) == 17
     assert "testar_vf_decup.md" in recipes
+    assert "long_dark_full_broll.md" in recipes
+    assert "long_broll_narrator_overlay.md" in recipes
     slugs = [spec.slug for spec in recipes.values()]
     assert len(slugs) == len(set(slugs))
     for filename, spec in recipes.items():
@@ -168,3 +170,40 @@ def test_recipe_style_invariants_match_plan() -> None:
     assert decupar.sfx_enabled is False
     assert decupar.music_enabled is False
     assert decupar.captions_mode == "off"
+
+
+def test_phase5_full_cover_style_recipes_contract() -> None:
+    recipes = _load_recipes()
+    dark = recipes["long_dark_full_broll.md"]
+    assert dark.slug == "long_dark_full_broll"
+    assert dark.video_kind == "dark_faceless"
+    assert dark.aspect_preset == "landscape_16_9"
+    assert dark.decup_profile == "balanced"
+    assert dark.hide_v1 is True
+    assert dark.pip_mode == "none"
+    assert dark.caption_preset == "obsidian_amber"
+    assert dark.allow_pip_narrator is False
+    assert dark.broll_enabled is True
+    assert dark.broll_coverage_target == (1.0, 1.0)
+    assert dark.mograph_enabled is True
+    assert dark.camera_fx_enabled is False
+    assert dark.sfx_enabled is True
+    assert dark.music_enabled is True
+    assert dark.captions_mode == "smart"
+
+    overlay = recipes["long_broll_narrator_overlay.md"]
+    assert overlay.slug == "long_broll_narrator_overlay"
+    assert overlay.video_kind == "youtube_long"
+    assert overlay.aspect_preset == "landscape_16_9"
+    assert overlay.decup_profile == "balanced"
+    assert overlay.hide_v1 is False
+    assert overlay.pip_mode == "always"
+    assert overlay.caption_preset == "royal_electric"
+    assert overlay.allow_pip_narrator is True
+    assert overlay.broll_enabled is True
+    assert overlay.broll_coverage_target == (1.0, 1.0)
+    assert overlay.mograph_enabled is True
+    assert overlay.camera_fx_enabled is False
+    assert overlay.sfx_enabled is True
+    assert overlay.music_enabled is True
+    assert overlay.captions_mode == "smart"

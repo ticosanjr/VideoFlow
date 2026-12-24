@@ -2319,7 +2319,7 @@ def test_camera_fx_split_interpolates_exact_clip_endpoints() -> None:
     assert short_clip.duration_frames == 10
     assert short_clip.transform_keyframes == []
 
-    for clip in clips[1:]:
+    for index, clip in enumerate(clips[1:]):
         assert clip.transform_keyframes
         first = clip.transform_keyframes[0]
         last = clip.transform_keyframes[-1]
@@ -2330,4 +2330,127 @@ def test_camera_fx_split_interpolates_exact_clip_endpoints() -> None:
         expected_start = 1920 + (2400 - 1920) * (global_start / 69)
         expected_end = 1920 + (2400 - 1920) * (global_end / 69)
         assert first.width == pytest.approx(expected_start, abs=1)
-        assert last.width == pytest.approx(expected_end, abs=1)
+        if index == len(clips) - 2:
+            # Last camera-fx clip must close at the neutral clip rect.
+            assert (last.x, last.y, last.width, last.height) == (
+                0,
+                0,
+                1920,
+                1080,
+            )
+            assert last.opacity == pytest.approx(1.0)
+        else:
+            assert last.width == pytest.approx(expected_end, abs=1)
+
+
+
+def test_run_melt_oserror_removes_stderr_temp(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import tempfile
+
+    import vf_core.melt as melt_module
+    from vf_core.ffmpeg import CoreMediaError
+
+    created: list[Path] = []
+    original_named_temp = tempfile.NamedTemporaryFile
+
+    def _tracking_named_temp(*args: object, **kwargs: object):
+        handle = original_named_temp(*args, **kwargs)
+        created.append(Path(handle.name))
+        return handle
+
+    def _failing_popen(*args: object, **kwargs: object):
+        raise OSError("melt binary missing")
+
+    monkeypatch.setattr(
+        melt_module.tempfile,
+        "NamedTemporaryFile",
+        _tracking_named_temp,
+    )
+    monkeypatch.setattr(melt_module.subprocess, "Popen", _failing_popen)
+    with pytest.raises(CoreMediaError) as error:
+        melt_module._run_melt(["melt"], cwd=tmp_path, timeout=5.0)
+    assert error.value.code == "melt_start_failed"
+    assert created
+    assert all(not path.exists() for path in created)
+
+
+def test_compile_kdenlive_project_preserves_sidecar_on_build_failure(
+    tmp_path: Path,
+) -> None:
+    source = _write_bytes(tmp_path / "source.mp4")
+    valid_ass = _ass_file(tmp_path / "new.ass")
+    overlap = KdenliveProjectSpec(
+        profile=_profile(1280, 720, 30),
+        assets=[
+            KdenliveAsset(
+                asset_id="source",
+                path=str(source),
+                kind="video",
+                duration_frames=120,
+            )
+        ],
+        tracks=[
+            KdenliveTrackSpec(name="A1", kind="audio"),
+            KdenliveTrackSpec(
+                name="V1",
+                kind="video",
+                clips=[
+                    KdenliveClipItem(
+                        asset_id="source",
+                        timeline_in_frame=0,
+                        source_in_frame=0,
+                        duration_frames=60,
+                    ),
+                    KdenliveClipItem(
+                        asset_id="source",
+                        timeline_in_frame=30,
+                        source_in_frame=60,
+                        duration_frames=60,
+                    ),
+                ],
+            ),
+        ],
+        subtitle_ass_path=str(valid_ass),
+    )
+    output = tmp_path / "project.kdenlive"
+    sidecar = output.with_name(f"{output.name}.ass")
+    sidecar.write_text("PRESERVED SIDECAR\n", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="kdenlive_track_overlap"):
+        compile_kdenlive_project(overlap, output)
+
+    assert sidecar.read_text(encoding="utf-8") == "PRESERVED SIDECAR\n"
+    assert not output.exists()
+
+
+
+def test_build_contact_sheet_writes_atomically(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from PIL import Image
+
+    from vf_core.qa_sheet import _build_contact_sheet
+
+    frame = tmp_path / "frame.png"
+    Image.new("RGB", (32, 32), "red").save(frame, format="PNG")
+    output_dir = tmp_path / "out"
+    replaced: list[tuple[Path, Path]] = []
+    original_replace = os.replace
+
+    def _tracking_replace(src: object, dst: object) -> None:
+        replaced.append((Path(src), Path(dst)))
+        original_replace(src, dst)
+
+    monkeypatch.setattr("vf_core.qa_sheet.os.replace", _tracking_replace)
+    sheet = _build_contact_sheet([(0, frame, "t=0.0s")], fps=30.0, output_dir=output_dir)
+
+    assert sheet.is_file()
+    assert any(
+        src.name.startswith(".qa_contact_sheet.png.") and dst == sheet
+        for src, dst in replaced
+    )
+    assert not list(output_dir.glob(".qa_contact_sheet.png.*"))

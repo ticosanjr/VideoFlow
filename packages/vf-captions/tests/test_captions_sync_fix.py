@@ -2191,3 +2191,87 @@ def test_aligner_reuses_vf_decup_exported_aligned_words(
     assert calls == []
     assert info_list["reused_cut_alignments"] == len(transcript.sentences)
     assert aligned_list.sentences[0].words[-1].source_end_sec == pytest.approx(1.45)
+
+
+
+def test_hygiene_chunk_preserves_timestamps_after_loose_punctuation() -> None:
+    from vf_captions.chunker import _hygiene_chunk
+    from vf_captions.models import CaptionChunk, CaptionWordTiming
+    from vf_captions.presets import resolve_preset
+
+    chunk = CaptionChunk(
+        words=[
+            CaptionWordTiming(text="olá", start_sec=0.0, end_sec=0.4, line_index=0),
+            CaptionWordTiming(text=",", start_sec=0.4, end_sec=0.5, line_index=0),
+            CaptionWordTiming(text="mundo", start_sec=0.8, end_sec=1.3, line_index=1),
+        ],
+        start_sec=0.0,
+        end_sec=1.3,
+        preset=resolve_preset("editorial_gold", 1920, 1080),
+    )
+    cleaned = _hygiene_chunk(chunk)
+    assert [word.text for word in cleaned.words] == ["Olá,", "mundo"]
+    assert cleaned.words[0].start_sec == pytest.approx(0.0)
+    assert cleaned.words[0].end_sec == pytest.approx(0.5)
+    assert cleaned.words[1].start_sec == pytest.approx(0.8)
+    assert cleaned.words[1].end_sec == pytest.approx(1.3)
+    assert cleaned.words[1].line_index == 1
+
+
+def test_aligner_cache_key_isolates_different_source_videos(tmp_path: Path) -> None:
+    import shutil
+
+    from vf_captions import aligner as aligner_module
+    from vf_captions.aligner import align_transcript_ranges
+
+    source_a = _make_mp4(tmp_path / "source_a.mp4")
+    source_b = tmp_path / "source_b.mp4"
+    shutil.copyfile(source_a, source_b)
+    transcript = _transcript(
+        [
+            ("um", 0.5, 0.7),
+            ("dois", 0.7, 0.9),
+        ],
+        sentence_start=0.5,
+        sentence_end=0.9,
+        duration=2.0,
+    )
+    sentence = transcript.sentences[0]
+    assert aligner_module._cache_key("model", sentence, "video-a") != (
+        aligner_module._cache_key("model", sentence, "video-b")
+    )
+    calls = {"align": 0}
+
+    class CountingAligner:
+        def align_words(
+            self,
+            audio: object,
+            sample_rate: int,
+            words: list[str],
+        ) -> list[tuple[float, float]]:
+            _ = audio, sample_rate, words
+            calls["align"] += 1
+            return [(0.15, 0.35), (0.35, 0.55)]
+
+    def loader(model_id: str, *, device: str) -> CountingAligner:
+        _ = model_id, device
+        return CountingAligner()
+
+    cache_dir = tmp_path / "aligner-cache"
+    align_transcript_ranges(
+        transcript,
+        source_a,
+        [(0.0, 2.0)],
+        mode="ctc",
+        model_loader=loader,
+        cache_dir=cache_dir,
+    )
+    align_transcript_ranges(
+        transcript,
+        source_b,
+        [(0.0, 2.0)],
+        mode="ctc",
+        model_loader=loader,
+        cache_dir=cache_dir,
+    )
+    assert calls["align"] == 2

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 from collections.abc import Sequence
 from pathlib import Path
@@ -91,6 +92,38 @@ SFX_TAXONOMY: dict[SfxCategory, dict[str, Any]] = {
 }
 
 
+def _camera_fx_starts(motion_manifest: StageManifest | None) -> list[float]:
+    if motion_manifest is None:
+        return []
+    fx_items = (motion_manifest.meta or {}).get("v1_camera_fx")
+    if not isinstance(fx_items, list):
+        return []
+    starts: list[float] = []
+    for item in fx_items:
+        if not isinstance(item, dict):
+            continue
+        effect = str(item.get("effect") or "")
+        if not (
+            effect
+            in {
+                "punch_in",
+                "jump_punch_in",
+                "snap_zoom_in",
+                "drop_in",
+            }
+            or "punch" in effect
+            or "snap" in effect
+        ):
+            continue
+        try:
+            start = float(item.get("start_sec"))
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(start):
+            starts.append(start)
+    return starts
+
+
 def _motion_visual_anchors(
     motion_manifest: StageManifest | None,
     *,
@@ -122,31 +155,16 @@ def _motion_visual_anchors(
         anchors.append((start, 4.0, category, reason, ["motion"]))
         end_sec = float(asset.end_sec)
         last_end = end_sec if last_end is None else max(last_end, end_sec)
-    fx_items = (motion_manifest.meta or {}).get("v1_camera_fx")
-    if isinstance(fx_items, list):
-        for item in fx_items:
-            if not isinstance(item, dict):
-                continue
-            effect = str(item.get("effect") or "")
-            if (
-                effect in {
-                    "punch_in",
-                    "jump_punch_in",
-                    "snap_zoom_in",
-                    "drop_in",
-                }
-                or "punch" in effect
-                or "snap" in effect
-            ):
-                anchors.append(
-                    (
-                        float(item.get("start_sec") or 0.0),
-                        4.0,
-                        "whoosh",
-                        "motion_camera_fx",
-                        ["camera_fx"],
-                    )
-                )
+    for fx_start in _camera_fx_starts(motion_manifest):
+        anchors.append(
+            (
+                fx_start,
+                4.0,
+                "whoosh",
+                "motion_camera_fx",
+                ["camera_fx"],
+            )
+        )
     if last_end is not None:
         anchors.append(
             (
@@ -455,34 +473,17 @@ def suggest_audio_cues(
     optional_fill_anchors: list[
         tuple[float, float, SfxCategory, str, list[str]]
     ] = []
-    if motion_manifest is not None:
-        fx_items = (motion_manifest.meta or {}).get("v1_camera_fx")
-        if isinstance(fx_items, list):
-            for item in fx_items:
-                if not isinstance(item, dict):
-                    continue
-                effect = str(item.get("effect") or "")
-                if effect not in {
-                    "punch_in",
-                    "jump_punch_in",
-                    "snap_zoom_in",
-                    "drop_in",
-                }:
-                    continue
-                try:
-                    fx_start = float(item.get("start_sec"))
-                except (TypeError, ValueError):
-                    continue
-                if 0.0 <= fx_start < duration:
-                    optional_fill_anchors.append(
-                        (
-                            fx_start,
-                            4.0,
-                            "whoosh",
-                            "motion_camera_fx",
-                            ["camera_fx"],
-                        )
-                    )
+    for fx_start in _camera_fx_starts(motion_manifest):
+        if 0.0 <= fx_start < duration:
+            optional_fill_anchors.append(
+                (
+                    fx_start,
+                    4.0,
+                    "whoosh",
+                    "motion_camera_fx",
+                    ["camera_fx"],
+                )
+            )
     if sentences:
         chapter_spacing = max(60.0, duration / 8.0)
         max_chapter_time = max(0.0, duration - 20.0)
@@ -629,13 +630,8 @@ def suggest_audio_cues(
                         float(item[0]),
                     ),
                 )
-                if not any(
-                    abs(float(chosen_fill[0]) - float(item[0]))
-                    < min_visual_gap - 1e-9
-                    for item in accepted
-                ):
-                    accepted.append(chosen_fill)
-                    continue
+                accepted.append(chosen_fill)
+                continue
             bias = 0.0
             if gap_start <= 1e-9:
                 bias = min(

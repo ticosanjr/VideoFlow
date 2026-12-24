@@ -699,9 +699,8 @@ def _donut_chart(
     accent = _accent_for(params, theme)
     secondary = theme.secondary_color if theme else "#22D3EE"
     palette = [accent, secondary, "#FACC15", "#EC4899", "#A3E635"]
-    import math as _math
 
-    circumference = 2 * _math.pi * 130
+    circumference = 2 * math.pi * 130
     arcs = ""
     legend = ""
     start_frac = 0.0

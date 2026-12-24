@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
@@ -20,8 +21,12 @@ _FENCE_RE = re.compile(
 )
 _REDACTED = "[REDACTED]"
 _BEARER_RE = re.compile(r"(?i)(bearer\s+)[A-Za-z0-9._~+/=-]+")
+_QUERY_SECRET_RE = re.compile(
+    r"(?i)([?&](?:api[_-]?key|apikey|access[_-]?token|token|secret|key)"
+    r"\s*=\s*)[^&#\s\"']+"
+)
 _API_KEY_ASSIGN_RE = re.compile(
-    r"(?i)((?:api[_-]?key|authorization)\s*[=:]\s*)[^\s,;\"'}]+"
+    r"(?i)((?:api[_-]?key|authorization)\s*[=:]\s*)[^\s,;\"'}&]+"
 )
 _KEY_TOKEN_RE = re.compile(r"\bsk-[A-Za-z0-9_\-]{8,}\b")
 
@@ -33,6 +38,7 @@ def _redact_secrets(text: object, secret: str = "") -> str:
     if secret_value:
         redacted = redacted.replace(secret_value, _REDACTED)
     redacted = _BEARER_RE.sub(r"\1" + _REDACTED, redacted)
+    redacted = _QUERY_SECRET_RE.sub(r"\1" + _REDACTED, redacted)
     redacted = _API_KEY_ASSIGN_RE.sub(r"\1" + _REDACTED, redacted)
     return _KEY_TOKEN_RE.sub(_REDACTED, redacted)
 
@@ -158,6 +164,8 @@ class LlmClient:
         self,
         payload: Mapping[str, Any],
         headers: Mapping[str, str],
+        *,
+        client: httpx.Client | None = None,
     ) -> Any:
         if self._post_fn is not None:
             post = self._post_fn
@@ -172,8 +180,9 @@ class LlmClient:
                     return post(self.endpoint, json=dict(payload))
                 except TypeError:
                     return post(self.endpoint, dict(payload))
-        if self._http_client is not None:
-            return self._http_client.post(
+        active_client = client or self._http_client
+        if active_client is not None:
+            return active_client.post(
                 self.endpoint,
                 headers=dict(headers),
                 json=dict(payload),
@@ -181,8 +190,8 @@ class LlmClient:
         with httpx.Client(
             timeout=self.timeout_sec,
             transport=self._transport,
-        ) as client:
-            return client.post(
+        ) as local_client:
+            return local_client.post(
                 self.endpoint,
                 headers=dict(headers),
                 json=dict(payload),
@@ -284,29 +293,53 @@ class LlmClient:
         headers = self._headers()
         last_status = 0
         last_text = ""
-        for attempt in range(self.max_retries + 1):
-            try:
-                response = self._post(payload, headers)
-            except httpx.HTTPError as exc:
-                raise LlmClientError(
-                    "llm_request_failed",
-                    self._redact(str(exc)),
-                ) from exc
-            status = self._status_code(response)
-            last_status = status
-            last_text = self._response_text(response)
-            retryable = status == 429 or 500 <= status < 600
-            if retryable and attempt < self.max_retries:
-                time.sleep(self.retry_delay_sec * (attempt + 1))
-                continue
-            if status >= 400:
-                detail = self._redact(last_text[-500:]).strip()
-                message = f"HTTP {status}"
-                if detail:
-                    message = f"{message}: {detail}"
-                raise LlmClientError("llm_request_failed", message)
-            parsed = self._response_payload(response)
-            return self._content_from_payload(parsed)
+        manage_client = self._post_fn is None and self._http_client is None
+        client_context: Any = (
+            httpx.Client(
+                timeout=self.timeout_sec,
+                transport=self._transport,
+            )
+            if manage_client
+            else contextlib.nullcontext(None)
+        )
+        with client_context as http_client:
+            for attempt in range(self.max_retries + 1):
+                try:
+                    response = self._post(
+                        payload,
+                        headers,
+                        client=http_client,
+                    )
+                except httpx.TransportError as exc:
+                    last_status = 0
+                    last_text = str(exc)
+                    if attempt < self.max_retries:
+                        time.sleep(self.retry_delay_sec * (attempt + 1))
+                        continue
+                    raise LlmClientError(
+                        "llm_request_failed",
+                        self._redact(str(exc)),
+                    ) from exc
+                except httpx.HTTPError as exc:
+                    raise LlmClientError(
+                        "llm_request_failed",
+                        self._redact(str(exc)),
+                    ) from exc
+                status = self._status_code(response)
+                last_status = status
+                last_text = self._response_text(response)
+                retryable = status == 429 or 500 <= status < 600
+                if retryable and attempt < self.max_retries:
+                    time.sleep(self.retry_delay_sec * (attempt + 1))
+                    continue
+                if status >= 400:
+                    detail = self._redact(last_text[-500:]).strip()
+                    message = f"HTTP {status}"
+                    if detail:
+                        message = f"{message}: {detail}"
+                    raise LlmClientError("llm_request_failed", message)
+                parsed = self._response_payload(response)
+                return self._content_from_payload(parsed)
         detail = self._redact(last_text[-500:]).strip()
         message = f"HTTP {last_status}"
         if detail:

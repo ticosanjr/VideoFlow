@@ -47,6 +47,7 @@ mcp = FastMCP("vf-broll", version=__version__)
 _FIX_HINTS = {
     "missing_broll_input": ("Informe job_state_path (modo 2b) ou video_path (mp4 avulso)."),
     "empty_broll_placements": ("Envie ao menos um placement em items."),
+    "invalid_pip_mode": ("Use pip_mode='auto', 'none' ou 'always'."),
     "broll_asset_missing": ("Confira local_path: o arquivo precisa existir antes do apply."),
     "broll_video_too_short": ("Use um vídeo B-roll com pelo menos 0,2 s."),
     "broll_duplicate_source_detected": (
@@ -149,7 +150,15 @@ def _load_transcript(
             raise FileNotFoundError("transcript_not_found")
         path = Path(raw).expanduser()
         if not path.is_absolute():
-            path = job_path.parent / path
+            candidate = job_path.parent / path
+            if (
+                not candidate.is_file()
+                and str(job.project_dir).strip()
+            ):
+                fallback = Path(job.project_dir).expanduser() / path
+                if fallback.is_file():
+                    candidate = fallback
+            path = candidate
         if not path.is_file():
             raise FileNotFoundError("transcript_not_found")
         try:
@@ -685,9 +694,13 @@ def broll_apply_impl(
     default_fit_mode: str = "auto",
     avoid_screen_recording: bool = True,
     full_cover: bool = False,
+    pip_mode: Literal["auto", "none", "always"] = "auto",
+    allow_duplicates: bool = False,
     reject_duplicates: bool = False,
     shared_cache_dir: str = "",
     forbid_any_source_reuse: bool = False,
+    ingest_external_to_vault: bool = False,
+    defer_compile: bool = False,
 ) -> dict[str, Any]:
     """Apply approved B-roll placements to a cumulative Kdenlive project."""
     result = apply_broll_project(
@@ -703,9 +716,13 @@ def broll_apply_impl(
         default_fit_mode=default_fit_mode,
         avoid_screen_recording=avoid_screen_recording,
         full_cover=full_cover,
+        pip_mode=pip_mode,
+        allow_duplicates=allow_duplicates,
         reject_duplicates=reject_duplicates,
         shared_cache_dir=shared_cache_dir or None,
         forbid_any_source_reuse=forbid_any_source_reuse,
+        ingest_external_to_vault=ingest_external_to_vault,
+        defer_compile=defer_compile,
     )
     return {"ok": True, **result.model_dump()}
 
@@ -724,9 +741,13 @@ def broll_apply(
     default_fit_mode: str = "auto",
     avoid_screen_recording: bool = True,
     full_cover: bool = False,
+    pip_mode: Literal["auto", "none", "always"] = "auto",
+    allow_duplicates: bool = False,
     reject_duplicates: bool = False,
     shared_cache_dir: str = "",
     forbid_any_source_reuse: bool = False,
+    ingest_external_to_vault: bool = False,
+    defer_compile: bool = False,
 ) -> dict[str, Any]:
     """Apply approved B-roll placements to a cumulative Kdenlive project."""
     return broll_apply_impl(
@@ -742,9 +763,13 @@ def broll_apply(
         default_fit_mode=default_fit_mode,
         avoid_screen_recording=avoid_screen_recording,
         full_cover=full_cover,
+        pip_mode=pip_mode,
+        allow_duplicates=allow_duplicates,
         reject_duplicates=reject_duplicates,
         shared_cache_dir=shared_cache_dir,
         forbid_any_source_reuse=forbid_any_source_reuse,
+        ingest_external_to_vault=ingest_external_to_vault,
+        defer_compile=defer_compile,
     )
 
 

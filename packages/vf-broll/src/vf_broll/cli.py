@@ -61,7 +61,7 @@ def main(argv: list[str] | None = None) -> int:
         default=True,
         dest="pair_video_and_image",
     )
-    slots_parser.add_argument("--pre-roll", type=float, default=0.15, dest="pre_roll_sec")
+    slots_parser.add_argument("--pre-roll", type=float, default=0.5, dest="pre_roll_sec")
     slots_parser.add_argument(
         "--variable-pacing",
         action=argparse.BooleanOptionalAction,
@@ -233,6 +233,17 @@ def main(argv: list[str] | None = None) -> int:
         dest="full_cover",
     )
     apply_parser.add_argument(
+        "--pip-mode",
+        choices=("auto", "none", "always"),
+        default="auto",
+        dest="pip_mode",
+    )
+    apply_parser.add_argument(
+        "--allow-duplicates",
+        action="store_true",
+        dest="allow_duplicates",
+    )
+    apply_parser.add_argument(
         "--ingest-external-to-vault",
         action="store_true",
         dest="ingest_external_to_vault",
@@ -249,6 +260,11 @@ def main(argv: list[str] | None = None) -> int:
         "--forbid-any-source-reuse",
         action="store_true",
         dest="forbid_any_source_reuse",
+    )
+    apply_parser.add_argument(
+        "--reject-duplicates",
+        action="store_true",
+        dest="reject_duplicates",
     )
 
     locate_parser = subparsers.add_parser("locate-phrase")
@@ -350,7 +366,7 @@ def main(argv: list[str] | None = None) -> int:
                 asset_ids=args.asset_id or None,
                 recent_used_ids=args.recent_used_id or None,
                 cooldown_window=args.cooldown_window,
-                vault_data_dir=args.vault_data_dir or None,
+                vault_data_dir=args.vault_data_dir,
                 use_vault_broll=args.use_vault_broll,
             )
         )
@@ -409,7 +425,7 @@ def main(argv: list[str] | None = None) -> int:
                 asset_ids=args.asset_id or None,
                 recent_used_ids=args.recent_used_id or None,
                 cooldown_window=args.cooldown_window,
-                vault_data_dir=args.vault_data_dir or None,
+                vault_data_dir=args.vault_data_dir,
                 use_vault_broll=args.use_vault_broll,
             )
         )
@@ -425,56 +441,6 @@ def main(argv: list[str] | None = None) -> int:
                     "fix_hint": "Use um arquivo JSON com uma lista.",
                 }
             )
-        if bool(getattr(args, "ingest_external_to_vault", False)) or bool(
-            getattr(args, "defer_compile", False)
-        ):
-            from .pipeline import apply_broll_project
-
-            try:
-                result = apply_broll_project(
-                    output_dir=Path(args.output_dir),
-                    placements=items,
-                    job_state_path=(
-                        Path(args.job_state) if args.job_state else None
-                    ),
-                    video_path=Path(args.video) if args.video else None,
-                    transcript_path=(
-                        Path(args.transcript) if args.transcript else None
-                    ),
-                    generate_review_html=args.generate_review_html,
-                    project_name=args.project_name,
-                    overrides_path=(
-                        Path(args.overrides) if args.overrides else None
-                    ),
-                    background_image_path=args.background_image,
-                    default_fit_mode=args.default_fit_mode,
-                    avoid_screen_recording=args.avoid_screen_recording,
-                    full_cover=args.full_cover,
-                    ingest_external_to_vault=bool(
-                        getattr(args, "ingest_external_to_vault", False)
-                    ),
-                    defer_compile=bool(
-                        getattr(args, "defer_compile", False)
-                    ),
-                    shared_cache_dir=(
-                        args.shared_cache_dir or None
-                    ),
-                    forbid_any_source_reuse=bool(
-                        getattr(args, "forbid_any_source_reuse", False)
-                    ),
-                )
-            except Exception as exc:  # noqa: BLE001 - structured CLI failure
-                code = str(
-                    getattr(exc, "code", "") or type(exc).__name__
-                )
-                return _print(
-                    {
-                        "ok": False,
-                        "error_code": code,
-                        "message": str(exc),
-                    }
-                )
-            return _print({"ok": True, **result.model_dump()})
         return _print(
             broll_apply_impl(
                 output_dir=args.output_dir,
@@ -489,10 +455,13 @@ def main(argv: list[str] | None = None) -> int:
                 default_fit_mode=args.default_fit_mode,
                 avoid_screen_recording=args.avoid_screen_recording,
                 full_cover=args.full_cover,
+                pip_mode=args.pip_mode,
+                allow_duplicates=bool(args.allow_duplicates),
+                reject_duplicates=bool(args.reject_duplicates),
                 shared_cache_dir=args.shared_cache_dir,
-                forbid_any_source_reuse=bool(
-                    getattr(args, "forbid_any_source_reuse", False)
-                ),
+                forbid_any_source_reuse=bool(args.forbid_any_source_reuse),
+                ingest_external_to_vault=bool(args.ingest_external_to_vault),
+                defer_compile=bool(args.defer_compile),
             )
         )
     if args.command == "render":

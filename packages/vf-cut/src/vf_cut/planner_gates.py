@@ -1920,6 +1920,52 @@ def _earlier_complete_take_covers(
     return complete_clause
 
 
+def _clip_is_aborted_take(clip: AtomicClip) -> bool:
+    text = clip.text.strip()
+    return bool(
+        text.endswith(("...", "…"))
+        or "ABORTED" in (clip.flags or ())
+        or "RETAKE_CANDIDATE" in (clip.flags or ())
+    )
+
+
+def _aborted_covered_by_adjacent(
+    clip: AtomicClip,
+    kept: Sequence[AtomicClip],
+) -> bool:
+    if not _clip_is_aborted_take(clip):
+        return False
+    content = _clip_content_tokens(_clip_text_tokens(clip.text))
+    if len(content) < 2:
+        return False
+    window = 30 * SAMPLE_RATE
+    matched = 0
+    for other in kept:
+        if other.clip_id == clip.clip_id or other.kind != "speech":
+            continue
+        if other.start_sample <= clip.start_sample:
+            continue
+        gap = max(
+            other.start_sample - clip.end_sample,
+            clip.start_sample - other.end_sample,
+            0,
+        )
+        if gap > window:
+            continue
+        other_content = _clip_content_tokens(
+            _clip_text_tokens(other.text)
+        )
+        if not other_content:
+            continue
+        ratio = _unordered_content_coverage(
+            _clip_text_tokens(clip.text),
+            _clip_text_tokens(other.text),
+        )
+        if ratio > matched:
+            matched = ratio
+    return matched >= 0.75
+
+
 def _destructive_drop_warnings(
     clips: Sequence[AtomicClip],
     dropped_ids: set[int],
@@ -1975,6 +2021,11 @@ def _destructive_drop_warnings(
         groups.append(current)
 
     for group in groups:
+        if all(
+            _aborted_covered_by_adjacent(clip, kept)
+            for clip in group
+        ):
+            continue
         content = [
             token
             for clip in group
@@ -2015,6 +2066,7 @@ def _destructive_drop_warnings(
         if (
             clip.clip_id not in inversion_eligible
             or clip.clip_id in warned_ids
+            or _aborted_covered_by_adjacent(clip, kept)
         ):
             continue
         clip_tokens = _clip_text_tokens(clip.text)
@@ -2148,6 +2200,8 @@ def _destructive_drop_warnings(
 
     for clip in ordered:
         if clip.clip_id not in eligible or clip.clip_id in warned_ids:
+            continue
+        if _aborted_covered_by_adjacent(clip, kept):
             continue
         tokens = _clip_text_tokens(clip.text)
         content = _clip_content_tokens(tokens)
@@ -4259,6 +4313,115 @@ def _annotate_keep_last_take_action(
     return annotated
 
 
+def _similar_sentence_prefix_count(
+    left_tokens: Sequence[str],
+    right_tokens: Sequence[str],
+) -> int:
+    count = 0
+    for left_token, right_token in zip(
+        left_tokens, right_tokens, strict=False
+    ):
+        if not _tokens_match(left_token, right_token):
+            break
+        count += 1
+    return count
+
+
+def _unordered_content_coverage(
+    tokens: Sequence[str],
+    reference_tokens: Sequence[str],
+) -> float:
+    content = _clip_content_tokens(tokens)
+    if not content:
+        return 0.0
+    reference = _clip_content_tokens(reference_tokens)
+    if not reference:
+        return 0.0
+    matched = sum(
+        1
+        for token in content
+        if any(
+            _tokens_match(token, candidate)
+            for candidate in reference
+        )
+    )
+    return matched / len(content)
+
+
+def _repeated_tail_start(
+    left_tokens: Sequence[str],
+    right_tokens: Sequence[str],
+) -> int | None:
+    maximum = min(len(left_tokens), len(right_tokens))
+    for length in range(maximum, 1, -1):
+        suffix = left_tokens[-length:]
+        if not any(_is_content_token(token) for token in suffix):
+            continue
+        for start in range(0, len(right_tokens) - length + 1):
+            if all(
+                _tokens_match(left_token, right_token)
+                for left_token, right_token in zip(
+                    suffix,
+                    right_tokens[start : start + length],
+                    strict=False,
+                )
+            ):
+                return len(left_tokens) - length
+    return None
+
+
+def _similar_sentence_action(
+    left: AtomicClip,
+    right: AtomicClip,
+    left_tokens: Sequence[str],
+    right_tokens: Sequence[str],
+    *,
+    score: float,
+) -> dict[str, object] | None:
+    left_content = _clip_content_tokens(left_tokens)
+    right_content = _clip_content_tokens(right_tokens)
+    if not left_content or not right_content:
+        return None
+    left_coverage = _unordered_content_coverage(
+        left_tokens, right_tokens
+    )
+    right_coverage = _unordered_content_coverage(
+        right_tokens, left_tokens
+    )
+    if left_coverage >= 0.85 and len(right_content) >= len(left_content) - 1:
+        return {"drop_clip_ids": [left.clip_id]}
+    tail_start = _repeated_tail_start(left_tokens, right_tokens)
+    if tail_start is not None and tail_start > 0:
+        trim_action = _trim_end_action_for_token(left, tail_start)
+        if trim_action is not None:
+            return trim_action
+    if right_coverage >= 0.85 or _earlier_complete_take_covers(left, right):
+        return {"drop_clip_ids": [right.clip_id]}
+    run_length, left_start, right_start, content = _longest_common_run(
+        left_tokens, right_tokens
+    )
+    if (
+        run_length >= 3
+        and content >= 1
+        and left_start > 0
+    ):
+        trim_action = _trim_end_action_for_token(left, left_start)
+        if trim_action is not None:
+            return trim_action
+    if left_coverage >= 0.70 and len(right_content) >= len(left_content):
+        return {"drop_clip_ids": [left.clip_id]}
+    if right_coverage >= 0.70 and len(left_content) > len(right_content):
+        return {"drop_clip_ids": [right.clip_id]}
+    if (
+        left_start == 0
+        and right_start == 0
+        and len(left_tokens) > len(right_tokens)
+        and right_coverage >= 0.60
+    ):
+        return {"drop_clip_ids": [right.clip_id]}
+    return None
+
+
 def _clip_gate(
     clips: Sequence[AtomicClip],
     kept_ids: set[int],
@@ -4279,6 +4442,7 @@ def _clip_gate(
     }
     residuals: list[ResidualRepetition] = []
     warnings: list[ReviewFlag] = []
+    similar_residuals: list[ResidualRepetition] = []
     for left_index in range(len(kept)):
         left = kept[left_index]
         left_tokens = _clip_text_tokens(left.text)
@@ -4310,7 +4474,15 @@ def _clip_gate(
             snippet = f"{left.text} | {right.text}"
             if score < 0.65:
                 continue
-            if score < 0.85 and fuzzy_score < 0.78:
+            prefix = _similar_sentence_prefix_count(
+                left_tokens, right_tokens
+            )
+            clear_retake = bool(
+                abs(right.start_sample - left.start_sample)
+                <= 90 * SAMPLE_RATE
+                and (prefix >= 4 or score >= 0.72)
+            )
+            if not clear_retake:
                 warnings.append(
                     ReviewFlag(
                         kind="paraphrase_warning",
@@ -4324,12 +4496,32 @@ def _clip_gate(
                 continue
             if left.clip_id in confirmed or right.clip_id in confirmed:
                 continue
-            residuals.append(
+            action = _similar_sentence_action(
+                left,
+                right,
+                left_tokens,
+                right_tokens,
+                score=score,
+            )
+            if action is None:
+                warnings.append(
+                    ReviewFlag(
+                        kind="paraphrase_warning",
+                        clip_ids=[left.clip_id, right.clip_id],
+                        source_start_sec=left.start_sample / SAMPLE_RATE,
+                        source_end_sec=right.end_sample / SAMPLE_RATE,
+                        snippet=snippet,
+                        note=f"similarity={score:.3f}",
+                    )
+                )
+                continue
+            similar_residuals.append(
                 ResidualRepetition(
                     kind="similar_sentence",
                     sentence_ids=sorted([left.clip_id, right.clip_id]),
                     snippet=snippet,
                     similarity=round(score, 3),
+                    suggested_action=action,
                 )
             )
     residuals.extend(_containment_residuals(kept, confirmed))
@@ -4358,6 +4550,7 @@ def _clip_gate(
         )
     )
     residuals.extend(_internal_restart_residuals(kept, confirmed))
+    residuals.extend(similar_residuals)
     clips_by_id = {clip.clip_id: clip for clip in clips}
     unique: list[ResidualRepetition] = []
     seen: set[tuple[str, tuple[int, ...]]] = set()

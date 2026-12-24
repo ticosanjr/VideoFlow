@@ -18,6 +18,12 @@ except ImportError:  # pragma: no cover - optional OpenCV runtime
     cv2 = None  # type: ignore[assignment]
 import numpy as np
 from PIL import Image
+from vf_core.face_framing import (
+    FaceAnchor,
+    compute_cover_crop_box,
+    compute_qtblend_cover_rect,
+    face_anchor_from_box,
+)
 from vf_core.ffmpeg import (
     CoreMediaError,
     MediaProbe,
@@ -1834,55 +1840,26 @@ def compute_safe_face_crop(
         face_h = 0.25 * source_height
     factor = 2.4 if tight_head else 1.8
     needed_w = max(face_w * factor, face_h * factor * aspect)
-    crop_w = min(float(source_width), needed_w)
-    crop_h = crop_w / aspect
-    if crop_h > source_height:
-        crop_h = float(source_height)
-        crop_w = crop_h * aspect
-    crop_w_i = max(1, int(round(crop_w)))
-    crop_h_i = max(1, int(round(crop_h)))
-    if crop_w_i > source_width:
-        crop_w_i = int(source_width)
-        crop_h_i = max(1, int(round(crop_w_i / aspect)))
-    if crop_h_i > source_height:
-        crop_h_i = int(source_height)
-        crop_w_i = max(1, int(round(crop_h_i * aspect)))
-    face_left = center_x * source_width - face_w / 2.0
-    face_right = face_left + face_w
-    face_top = center_y * source_height - face_h / 2.0
-    face_bottom = face_top + face_h
-
-    def _place(
-        ideal: float,
-        low_contain: float,
-        high_contain: float,
-        limit: int,
-        size: int,
-    ) -> int:
-        max_pos = max(0, int(limit) - int(size))
-        low = max(0.0, low_contain)
-        high = min(float(max_pos), high_contain)
-        if low <= high:
-            return int(round(min(high, max(low, ideal))))
-        return int(round(min(float(max_pos), max(0.0, ideal))))
-
-    crop_x = _place(
-        center_x * source_width - crop_w_i / 2.0,
-        face_right - crop_w_i,
-        face_left,
+    base_cover_w = min(float(source_width), float(source_height) * aspect)
+    zoom = 1.0
+    if base_cover_w > 0.0 and needed_w > 0.0 and needed_w < base_cover_w:
+        zoom = base_cover_w / needed_w
+    anchor = face_anchor_from_box(
+        center_x,
+        center_y,
+        float(bw),
+        float(bh),
+    )
+    x, y, crop_w, crop_h = compute_cover_crop_box(
         int(source_width),
-        crop_w_i,
-    )
-    crop_y = _place(
-        center_y * source_height - crop_h_i / 2.0,
-        face_bottom - crop_h_i,
-        face_top,
         int(source_height),
-        crop_h_i,
+        int(target_width),
+        int(target_height),
+        anchor,
+        target_eye_y_ratio=0.5,
+        zoom=zoom,
     )
-    crop_x = min(crop_x, max(0, int(source_width) - crop_w_i))
-    crop_y = min(crop_y, max(0, int(source_height) - crop_h_i))
-    return crop_w_i, crop_h_i, crop_x, crop_y
+    return int(crop_w), int(crop_h), int(x), int(y)
 
 
 def _cover_rect(
@@ -1896,35 +1873,25 @@ def _cover_rect(
     bw: float = 0.0,
     bh: float = 0.0,
 ) -> dict[str, Any]:
-    scale = max(
-        target_width / source_width,
-        target_height / source_height,
+    anchor: FaceAnchor = face_anchor_from_box(
+        anchor_cx,
+        anchor_cy,
+        float(bw),
+        float(bh),
     )
-    rect_w = int(round(source_width * scale))
-    rect_h = int(round(source_height * scale))
-    desired_x = int(round(target_width / 2.0 - anchor_cx * rect_w))
-    desired_y = int(round(target_height / 2.0 - anchor_cy * rect_h))
-    x = max(target_width - rect_w, min(0, desired_x))
-    y = max(target_height - rect_h, min(0, desired_y))
-    if bw > 0:
-        face_left = (anchor_cx - bw / 2.0) * rect_w
-        face_right = (anchor_cx + bw / 2.0) * rect_w
-        low = max(target_width - rect_w, -face_left)
-        high = min(0, target_width - face_right)
-        if low <= high:
-            x = min(high, max(low, desired_x))
-    if bh > 0:
-        face_top = (anchor_cy - bh / 2.0) * rect_h
-        face_bottom = (anchor_cy + bh / 2.0) * rect_h
-        low = max(target_height - rect_h, -face_top)
-        high = min(0, target_height - face_bottom)
-        if low <= high:
-            y = min(high, max(low, desired_y))
+    x, y, width, height = compute_qtblend_cover_rect(
+        int(source_width),
+        int(source_height),
+        int(target_width),
+        int(target_height),
+        anchor,
+        target_eye_y_ratio=0.5,
+    )
     return {
         "x": int(x),
         "y": int(y),
-        "width": int(rect_w),
-        "height": int(rect_h),
+        "width": int(width),
+        "height": int(height),
         "opacity": 1.0,
         "rotation": 0.0,
     }

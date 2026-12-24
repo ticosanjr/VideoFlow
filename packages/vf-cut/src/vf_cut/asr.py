@@ -236,6 +236,29 @@ _STOPWORDS = frozenset(
     }
 )
 _CONTRAST_NEGATORS = frozenset({"nao", "nunca", "jamais"})
+_RHETORICAL_INTENSIFIERS = frozenset(
+    {
+        "muito",
+        "mais",
+        "menos",
+        "bem",
+        "melhor",
+        "pior",
+        "cada",
+        "vez",
+        "tudo",
+        "todo",
+        "toda",
+        "todos",
+        "todas",
+        "tanto",
+        "tanta",
+        "sempre",
+        "nunca",
+        "ainda",
+        "agora",
+    }
+)
 _PT_GRAMMAR_WORDS = frozenset(
     {
         "para",
@@ -522,6 +545,25 @@ def _restart_token_matches(left: str, right: str) -> bool:
     return SequenceMatcher(None, left, right).ratio() >= 0.80
 
 
+def _has_restart_content(
+    tokens: Sequence[str],
+    *,
+    exact_two_word: bool = False,
+) -> bool:
+    for token in tokens:
+        if len(token) < 4 or token in _STOPWORDS:
+            continue
+        if token in _RHETORICAL_INTENSIFIERS and (
+            exact_two_word or all(
+                item in _STOPWORDS or item in _RHETORICAL_INTENSIFIERS
+                for item in tokens
+            )
+        ):
+            continue
+        return True
+    return False
+
+
 def _fuzzy_restart_match(
     left_tokens: Sequence[str],
     right_tokens: Sequence[str],
@@ -531,7 +573,9 @@ def _fuzzy_restart_match(
     right_content = [
         token
         for token in right_head
-        if token and token not in _STOPWORDS
+        if token
+        and token not in _STOPWORDS
+        and token not in _RHETORICAL_INTENSIFIERS
     ]
     if len(right_content) < 2:
         return None
@@ -540,7 +584,9 @@ def _fuzzy_restart_match(
         left_content = [
             token
             for token in left_tail[offset:]
-            if token and token not in _STOPWORDS
+            if token
+            and token not in _STOPWORDS
+            and token not in _RHETORICAL_INTENSIFIERS
         ]
         if len(left_content) < 2:
             continue
@@ -580,12 +626,10 @@ def _find_restart_match(
                 for offset in range(length)
             ):
                 continue
-            has_content = any(
-                len(left_tokens[position + offset]) >= 4
-                and left_tokens[position + offset] not in _STOPWORDS
-                for offset in range(length)
-            )
-            if has_content:
+            if _has_restart_content(
+                left_tokens[position : position + length],
+                exact_two_word=length == 2,
+            ):
                 return position, length
     return _fuzzy_restart_match(left_tokens, right_tokens)
 
@@ -609,12 +653,16 @@ def _fuzzy_unpunctuated_repeat_span(
             left_content = [
                 token
                 for token in left_span
-                if len(token) >= 4 and token not in _STOPWORDS
+                if len(token) >= 4
+                and token not in _STOPWORDS
+                and token not in _RHETORICAL_INTENSIFIERS
             ]
             right_content = [
                 token
                 for token in right_span
-                if len(token) >= 4 and token not in _STOPWORDS
+                if len(token) >= 4
+                and token not in _STOPWORDS
+                and token not in _RHETORICAL_INTENSIFIERS
             ]
             matched = 0
             cursor = 0
@@ -640,9 +688,9 @@ def _find_unpunctuated_repeat_span(
     for length in range(6, 2, -1):
         for position in range(0, len(tokens) - 2 * length + 1):
             left = tokens[position : position + length]
-            if not any(
-                len(token) >= 4 and token not in _STOPWORDS
-                for token in left
+            if not _has_restart_content(
+                left,
+                exact_two_word=length == 2,
             ):
                 continue
             for gap in (0, 1):

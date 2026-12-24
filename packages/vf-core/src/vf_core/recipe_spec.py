@@ -40,6 +40,7 @@ RecipeCameraFx = Literal[
     "slow_zoom_in_drop_out",
 ]
 RecipeCaptionsMode = Literal["off", "smart", "full"]
+RecipePipMode = Literal["auto", "none", "always"]
 
 
 class RecipeSpecError(ValueError):
@@ -58,6 +59,8 @@ class RecipeSpec(BaseModel):
     aspect_preset: AspectPreset = "landscape_16_9"
     decup_profile: Literal["conservative", "balanced", "aggressive"] = "balanced"
     hide_v1: bool = False
+    pip_mode: RecipePipMode = "auto"
+    caption_preset: str = ""
     broll_enabled: bool = True
     broll_cadence_sec: tuple[float, float] = (12.0, 35.0)
     broll_duration_sec: tuple[float, float] = (2.5, 8.0)
@@ -99,6 +102,26 @@ class RecipeSpec(BaseModel):
             raise ValueError("invalid_negative_bounds")
         if low > high:
             raise ValueError("invalid_bounds")
+        return value
+
+    @field_validator("caption_preset")
+    @classmethod
+    def _clean_caption_preset(cls, value: str) -> str:
+        return str(value or "").strip()
+
+    @field_validator("pip_mode", mode="before")
+    @classmethod
+    def _normalize_pip_mode(cls, value: object) -> object:
+        if value is None:
+            return "auto"
+        if isinstance(value, str):
+            cleaned = value.strip().lower().replace("-", "_")
+            if cleaned in {"", "auto"}:
+                return "auto"
+            if cleaned in {"none", "off"}:
+                return "none"
+            if cleaned in {"always", "full", "on"}:
+                return "always"
         return value
 
     @field_validator("broll_coverage_target")
@@ -157,6 +180,7 @@ def load_recipe_spec(path: Path) -> RecipeSpec:
 __all__ = [
     "RecipeCameraFx",
     "RecipeCaptionsMode",
+    "RecipePipMode",
     "RecipeSpec",
     "RecipeSpecError",
     "RecipeVideoKind",

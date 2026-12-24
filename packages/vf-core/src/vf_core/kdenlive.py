@@ -629,6 +629,90 @@ def _append_transform_filter(
     _property(transform_filter, "kdenlive:collapsed", "0")
 
 
+def build_slot_ken_burns_keyframes(
+    motion: str,
+    *,
+    slot_x: int,
+    slot_y: int,
+    slot_w: int,
+    slot_h: int,
+    duration_frames: int,
+    fps: int = 30,
+) -> list[dict[str, Any]]:
+    """Build slot-confined Ken Burns qtblend keyframes.
+
+    Every keyframe covers the target slot without bars and never
+    extends above/left of the slot's origin (``y == slot_y`` and
+    ``x <= slot_x``) so split-screen lower panels cannot invade the
+    presenter panel above.
+    """
+    width = int(slot_w)
+    height = int(slot_h)
+    if width <= 0 or height <= 0:
+        raise ValueError("invalid_slot")
+    if int(duration_frames) <= 0:
+        raise ValueError("invalid_duration_frames")
+    if int(fps) <= 0:
+        raise ValueError("invalid_fps")
+    origin_x = int(slot_x)
+    origin_y = int(slot_y)
+
+    def frame(
+        offset: int,
+        x: int,
+        y: int,
+        w: int,
+        h: int,
+        opacity: float = 1.0,
+    ) -> dict[str, Any]:
+        return {
+            "frame_offset": int(offset),
+            "x": int(x),
+            "y": int(y),
+            "width": int(w),
+            "height": int(h),
+            "opacity": float(opacity),
+            "rotation": 0.0,
+        }
+
+    supported = {
+        "static",
+        "zoom_in",
+        "zoom_out",
+        "pan_left",
+        "pan_right",
+        "tilt_up",
+        "tilt_down",
+        "diagonal_kb",
+        "slide_in_right",
+        "slide_in_bottom",
+    }
+    if motion not in supported:
+        raise ValueError("unknown_ken_burns_motion")
+    start = frame(0, origin_x, origin_y, width, height)
+    end_offset = int(duration_frames) - 1
+    if end_offset <= 0 or motion == "static":
+        return [start]
+    zoom = 1.06
+    dx = max(1, int(round(width * zoom)) - width)
+    dy = max(1, int(round(height * zoom)) - height)
+    enlarged_w = width + dx
+    enlarged_h = height + dy
+    centered_x = origin_x - (dx // 2)
+    right_x = origin_x - dx
+    if motion in {"zoom_in", "slide_in_right"}:
+        end = frame(end_offset, centered_x, origin_y, enlarged_w, enlarged_h)
+    elif motion in {"zoom_out", "slide_in_bottom"}:
+        end = frame(end_offset, origin_x, origin_y, enlarged_w, enlarged_h)
+    elif motion in {"pan_left", "tilt_up"}:
+        end = frame(end_offset, right_x, origin_y, enlarged_w, height)
+    elif motion in {"pan_right", "tilt_down"}:
+        end = frame(end_offset, origin_x, origin_y, enlarged_w, height)
+    else:
+        end = frame(end_offset, right_x, origin_y, enlarged_w, enlarged_h)
+    return [start, end]
+
+
 def _crop_active(clip: KdenliveClipItem) -> bool:
     crop = clip.crop
     return crop is not None and any(
@@ -1619,6 +1703,107 @@ def _property_text(parent: ET.Element, name: str) -> str:
     return prop.text if prop is not None and prop.text is not None else ""
 
 
+def _qtblend_rect_samples(
+    filter_element: ET.Element,
+) -> list[tuple[float, float, float, float, float]]:
+    raw = ""
+    for prop in filter_element.findall("property"):
+        if prop.get("name") == "rect":
+            raw = prop.text or ""
+            break
+    samples: list[tuple[float, float, float, float, float]] = []
+    for part in raw.split(";"):
+        tokens = part.split("=", 1)[-1].split()
+        if len(tokens) < 4:
+            continue
+        try:
+            x, y, w, h = (float(value) for value in tokens[:4])
+            opacity = float(tokens[4]) if len(tokens) >= 5 else 1.0
+        except ValueError:
+            continue
+        samples.append((x, y, w, h, opacity))
+    return samples
+
+
+def validate_no_black_bars_and_motion(
+    root: ET.Element,
+    profile: KdenliveProfile | None = None,
+) -> list[str]:
+    """Return coverage issues for full-canvas V1/V2 qtblend keyframes."""
+    canvas_w = int(profile.width) if profile is not None else 0
+    canvas_h = int(profile.height) if profile is not None else 0
+    if canvas_w <= 0 or canvas_h <= 0:
+        profile_element = root.find("profile")
+        if profile_element is not None:
+            try:
+                canvas_w = int(profile_element.get("width") or 0)
+                canvas_h = int(profile_element.get("height") or 0)
+            except ValueError:
+                canvas_w = canvas_h = 0
+    if canvas_w <= 0 or canvas_h <= 0:
+        return []
+    playlists = {
+        str(playlist.get("id") or ""): playlist
+        for playlist in root.findall("playlist")
+    }
+    issues: list[str] = []
+    for tractor in root.findall("tractor"):
+        tracks = tractor.findall("track")
+        if not tracks:
+            continue
+        if _property_text(tractor, "kdenlive:audio_track") == "1":
+            continue
+        if _property_text(tractor, "kdenlive:projectTractor") == "1":
+            continue
+        if not any(track.get("hide") for track in tracks):
+            continue
+        track_name = _property_text(tractor, "kdenlive:track_name").strip()
+        lower_name = track_name.casefold()
+        is_v1 = lower_name.startswith("v1") or "principal" in lower_name
+        is_v2 = lower_name.startswith("v2") or "b-roll" in lower_name
+        if not (is_v1 or is_v2):
+            continue
+        for track in tracks:
+            playlist = playlists.get(str(track.get("producer") or ""))
+            if playlist is None:
+                continue
+            for entry in playlist.findall("entry"):
+                rects: list[tuple[float, float, float, float, float]] = []
+                for item in entry.findall("filter"):
+                    service = _property_text(item, "mlt_service") or _property_text(
+                        item,
+                        "kdenlive_id",
+                    )
+                    if service != "qtblend":
+                        continue
+                    rects.extend(_qtblend_rect_samples(item))
+                if not rects:
+                    continue
+                steady = [rect for rect in rects if rect[4] >= 0.999]
+                if not steady:
+                    continue
+                if max(rect[3] for rect in steady) < float(canvas_h) * 0.90:
+                    continue
+                for x, y, w, h, _opacity in steady:
+                    if w <= 0 or h <= 0:
+                        issues.append(
+                            f"qtblend_black_bars:{track_name}:invalid_size"
+                        )
+                        continue
+                    if (
+                        x > 0
+                        or y > 0
+                        or x + w < float(canvas_w)
+                        or y + h < float(canvas_h)
+                    ):
+                        issues.append(
+                            f"qtblend_black_bars:{track_name}:"
+                            f"{int(round(x))},{int(round(y))},"
+                            f"{int(round(w))},{int(round(h))}"
+                        )
+    return issues
+
+
 def validate_kdenlive_file(
     path: Path,
     *,
@@ -1728,6 +1913,11 @@ def validate_kdenlive_file(
             ):
                 raise ValueError("invalid_kdenlive_file: subtitles filter missing")
 
+    coverage_issues = validate_no_black_bars_and_motion(root)
+    if coverage_issues:
+        raise ValueError(
+            f"invalid_kdenlive_file: {coverage_issues[0]}"
+        )
     total_frames = int(_property_text(sequence, "kdenlive:maxduration") or 0)
     return {
         "ok": True,
@@ -1750,9 +1940,16 @@ def compile_kdenlive_project(
     """Compile a project atomically and validate it before replacing output."""
     output = Path(output_path)
     output.parent.mkdir(parents=True, exist_ok=True)
+    _source_ass: Path | None = None
     if spec.subtitle_ass_path:
         _source_ass = Path(spec.subtitle_ass_path).expanduser()
         _validate_subtitle_file(_source_ass)
+    root = _build_project_tree(
+        spec,
+        output,
+        use_relative_inside_root=use_relative_inside_root,
+    )
+    if _source_ass is not None:
         _sidecar = output.with_name(f"{output.name}.ass")
         if _source_ass.resolve() != _sidecar.resolve():
             _tmp_sidecar = _sidecar.with_name(f".{_sidecar.name}.{uuid4().hex}.tmp")
@@ -1761,11 +1958,6 @@ def compile_kdenlive_project(
                 os.replace(_tmp_sidecar, _sidecar)
             finally:
                 _tmp_sidecar.unlink(missing_ok=True)
-    root = _build_project_tree(
-        spec,
-        output,
-        use_relative_inside_root=use_relative_inside_root,
-    )
     temporary = output.with_name(f".{output.name}.{uuid4().hex}.tmp")
     try:
         ET.ElementTree(root).write(

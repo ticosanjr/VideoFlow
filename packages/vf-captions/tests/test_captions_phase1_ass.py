@@ -95,13 +95,13 @@ def test_caption_models_and_range_validation() -> None:
 
 def test_presets_exact_values_and_auto() -> None:
     assert len(PRESETS) == 6
-    assert len(list_presets("16:9")) == 12
-    assert len(list_presets("9:16")) == 12
+    assert len(list_presets("16:9")) == 18
+    assert len(list_presets("9:16")) == 18
     assert {preset.orientation for preset in list_presets("all")} == {
         "16:9",
         "9:16",
     }
-    assert len(list_presets("all", include_legacy=True)) == 30
+    assert len(list_presets("all", include_legacy=True)) == 42
     for preset in PRESETS.values():
         assert re.fullmatch(ASS_COLOR_PATTERN, preset.primary_ass_color)
         assert re.fullmatch(ASS_COLOR_PATTERN, preset.active_ass_color)

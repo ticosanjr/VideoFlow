@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import wave
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -11,29 +12,69 @@ from vf_core.audio import read_wav_mono_float32
 from vf_core.contracts import AudioEnvelope, EditedTranscript
 
 
-def build_speech_intervals(
-    transcript: EditedTranscript,
+def build_audio_envelope_from_wav(
+    wav_path: Path,
     *,
-    merge_pause_sec: float = 0.40,
-    audio_envelope: AudioEnvelope | None = None,
-) -> list[tuple[float, float]]:
-    """Merge sentence bounds separated by pauses below the threshold.
-
-    With a non-empty ``audio_envelope``, speech spans come from the
-    edited RMS bins (real pauses at/below noise floor + 6 dB);
-    the transcript is only the fallback when the envelope is absent.
-    """
-    if audio_envelope is not None and audio_envelope.rms_db_10ms:
-        derived = _speech_intervals_from_envelope(
-            audio_envelope,
-            clip_start_sec=0.0,
-            clip_end_sec=max(
-                float(transcript.edited_duration_sec),
-                len(audio_envelope.rms_db_10ms) * max(1, int(audio_envelope.hop_ms)) / 1000.0,
-            ),
+    hop_ms: int = 10,
+) -> AudioEnvelope:
+    """Compute a 10 ms RMS envelope from a PCM dialogue WAV (streaming)."""
+    source = Path(wav_path)
+    hop = max(1, int(hop_ms))
+    with wave.open(str(source), "rb") as reader:
+        channels = int(reader.getnchannels())
+        sample_width = int(reader.getsampwidth())
+        frame_rate = int(reader.getframerate())
+        total_frames = int(reader.getnframes())
+        if channels <= 0 or frame_rate <= 0 or total_frames <= 0:
+            raise ValueError("invalid_audio_asset")
+        bin_frames = max(1, int(round(frame_rate * hop / 1000.0)))
+        bins: list[float] = []
+        while True:
+            raw = reader.readframes(bin_frames)
+            if not raw:
+                break
+            if sample_width == 2:
+                values = np.frombuffer(raw, dtype="<i2").astype(np.float64)
+                values /= 32768.0
+            elif sample_width == 1:
+                values = (
+                    np.frombuffer(raw, dtype=np.uint8).astype(np.float64)
+                    - 128.0
+                ) / 128.0
+            elif sample_width == 4:
+                values = np.frombuffer(raw, dtype="<i4").astype(np.float64)
+                values /= 2147483648.0
+            else:
+                raise ValueError("unsupported_audio_sample_width")
+            usable = (values.size // channels) * channels
+            if usable <= 0:
+                continue
+            frames = values[:usable].reshape(-1, channels)
+            rms = float(np.sqrt(np.mean(frames * frames)))
+            db = max(-120.0, 20.0 * math.log10(max(rms, 1e-9)))
+            bins.append(round(db, 3))
+    if not bins:
+        raise ValueError("invalid_audio_asset")
+    values = np.asarray(bins, dtype=np.float64)
+    valid = values[values > -75.0]
+    if valid.size == 0:
+        noise_floor = -65.0
+    else:
+        noise_floor = float(
+            max(-65.0, min(float(np.percentile(valid, 8.0)), -45.0))
         )
-        if derived:
-            return derived
+    return AudioEnvelope(
+        sample_rate=frame_rate,
+        hop_ms=hop,
+        noise_floor_db=round(noise_floor, 3),
+        rms_db_10ms=bins,
+    )
+
+
+def _transcript_speech_intervals(
+    transcript: EditedTranscript,
+    merge_pause_sec: float,
+) -> list[tuple[float, float]]:
     sentences = sorted(
         transcript.sentences,
         key=lambda item: item.edited_start_sec,
@@ -50,6 +91,83 @@ def build_speech_intervals(
         else:
             intervals.append((start, end))
     return intervals
+
+
+def _has_meaningful_pauses(
+    intervals: Sequence[tuple[float, float]],
+    *,
+    clip_start_sec: float,
+    clip_end_sec: float,
+    edge_margin_sec: float = 0.05,
+) -> bool:
+    clipped: list[tuple[float, float]] = []
+    for raw_start, raw_end in sorted(intervals):
+        start = max(float(clip_start_sec), float(raw_start))
+        end = min(float(clip_end_sec), float(raw_end))
+        if end <= start + 1e-9:
+            continue
+        if clipped and start <= clipped[-1][1] + 1e-9:
+            clipped[-1] = (clipped[-1][0], max(clipped[-1][1], end))
+        else:
+            clipped.append((start, end))
+    if not clipped:
+        return False
+    if len(clipped) >= 2:
+        return True
+    start, end = clipped[0]
+    return (
+        start > float(clip_start_sec) + edge_margin_sec + 1e-9
+        or end < float(clip_end_sec) - edge_margin_sec - 1e-9
+    )
+
+
+def build_speech_intervals(
+    transcript: EditedTranscript,
+    *,
+    merge_pause_sec: float = 0.40,
+    audio_envelope: AudioEnvelope | None = None,
+) -> list[tuple[float, float]]:
+    """Merge sentence bounds separated by pauses below the threshold.
+
+    With a non-empty ``audio_envelope``, speech spans come from the
+    edited RMS bins (real pauses at/below noise floor + 6 dB); when the
+    envelope has no meaningful long pauses, the transcript intervals
+    are used as fallback with the same threshold.
+    """
+    transcript_intervals = _transcript_speech_intervals(
+        transcript,
+        merge_pause_sec,
+    )
+    if audio_envelope is not None and audio_envelope.rms_db_10ms:
+        envelope_duration = (
+            len(audio_envelope.rms_db_10ms)
+            * max(1, int(audio_envelope.hop_ms))
+            / 1000.0
+        )
+        duration = max(
+            float(transcript.edited_duration_sec),
+            envelope_duration,
+        )
+        derived = _speech_intervals_from_envelope(
+            audio_envelope,
+            clip_start_sec=0.0,
+            clip_end_sec=duration,
+        )
+        if derived:
+            envelope_has_pauses = _has_meaningful_pauses(
+                derived,
+                clip_start_sec=0.0,
+                clip_end_sec=duration,
+            )
+            transcript_has_pauses = _has_meaningful_pauses(
+                transcript_intervals,
+                clip_start_sec=0.0,
+                clip_end_sec=duration,
+            )
+            if envelope_has_pauses or not transcript_has_pauses:
+                return derived
+            return transcript_intervals
+    return transcript_intervals
 
 
 def _merge_relative_intervals(
@@ -100,14 +218,43 @@ def analyze_sfx_envelope(wav_path: Path) -> tuple[float, float]:
     floor_db = float(np.percentile(db, 10))
     threshold_db = floor_db + 8.0
     bin_sec = bin_len / float(sample_rate)
-    active = [i for i, value in enumerate(db) if value > threshold_db]
-    if not active:
+    active = np.flatnonzero(db > threshold_db)
+    if active.size == 0:
         return 0.0, 0.0
-    leading = active[0] * bin_sec
+    leading = int(active[0]) * bin_sec
     peak_bin = int(np.argmax(db))
     trim_start = max(0.0, leading - 0.015)
     peak_offset = max(0.0, peak_bin * bin_sec - trim_start)
     return round(float(leading), 6), round(float(peak_offset), 6)
+
+
+def _envelope_energy_runs(
+    envelope: AudioEnvelope,
+    *,
+    above: bool,
+) -> list[tuple[float, float]]:
+    """Return contiguous RMS-bin runs above/below the speech threshold."""
+    if not envelope.rms_db_10ms:
+        return []
+    hop_sec = max(1, int(envelope.hop_ms)) / 1000.0
+    threshold = float(envelope.noise_floor_db) + 6.0
+    runs: list[tuple[float, float]] = []
+    run_start: float | None = None
+    run_end = 0.0
+    for index, db in enumerate(envelope.rms_db_10ms):
+        value = float(db)
+        active = value > threshold if above else value <= threshold
+        if active:
+            bin_start = index * hop_sec
+            if run_start is None:
+                run_start = bin_start
+            run_end = bin_start + hop_sec
+        elif run_start is not None:
+            runs.append((run_start, run_end))
+            run_start = None
+    if run_start is not None:
+        runs.append((run_start, run_end))
+    return runs
 
 
 def _speech_intervals_from_envelope(
@@ -117,25 +264,9 @@ def _speech_intervals_from_envelope(
     clip_end_sec: float,
 ) -> list[tuple[float, float]]:
     """Speech spans from edited RMS bins above the noise floor."""
-    hop_sec = max(1, int(envelope.hop_ms)) / 1000.0
-    # Real pauses: bins at/below noise floor + 6 dB for >= 0.55 s
-    # split speech (shorter blips are merged back below).
-    threshold = float(envelope.noise_floor_db) + 6.0
-    raw: list[tuple[float, float]] = []
-    start: float | None = None
-    prev_end = 0.0
-    for index, db in enumerate(envelope.rms_db_10ms):
-        bin_start = index * hop_sec
-        bin_end = bin_start + hop_sec
-        if float(db) > threshold:
-            if start is None:
-                start = bin_start
-            prev_end = bin_end
-        elif start is not None:
-            raw.append((start, prev_end))
-            start = None
-    if start is not None:
-        raw.append((start, prev_end))
+    # Real pauses: bins at/below noise floor + 6 dB split speech
+    # (shorter blips are merged back below).
+    raw = _envelope_energy_runs(envelope, above=True)
     merged: list[tuple[float, float]] = []
     for seg_start, seg_end in raw:
         seg_start = max(seg_start, clip_start_sec)
@@ -164,23 +295,7 @@ def _envelope_low_energy_runs(
     """Return clip-relative low-energy runs (pauses/breaths) >= min duration."""
     if not envelope.rms_db_10ms:
         return []
-    hop_sec = max(1, int(envelope.hop_ms)) / 1000.0
-    threshold = float(envelope.noise_floor_db) + 6.0
-    raw_runs: list[tuple[float, float]] = []
-    run_start: float | None = None
-    run_end = 0.0
-    for index, db in enumerate(envelope.rms_db_10ms):
-        bin_start = index * hop_sec
-        bin_end = bin_start + hop_sec
-        if float(db) <= threshold:
-            if run_start is None:
-                run_start = bin_start
-            run_end = bin_end
-        elif run_start is not None:
-            raw_runs.append((run_start, run_end))
-            run_start = None
-    if run_start is not None:
-        raw_runs.append((run_start, run_end))
+    raw_runs = _envelope_energy_runs(envelope, above=False)
     runs: list[tuple[float, float]] = []
     for start, end in raw_runs:
         clipped_start = max(clip_start_sec, start)
@@ -221,13 +336,25 @@ def build_ducking_keyframes(
     )
     effective_intervals = speech_intervals
     if audio_envelope is not None and audio_envelope.rms_db_10ms:
+        clip_end_global = clip_timeline_start_sec + clip_duration_sec
         envelope_intervals = _speech_intervals_from_envelope(
             audio_envelope,
             clip_start_sec=clip_timeline_start_sec,
-            clip_end_sec=clip_timeline_start_sec + clip_duration_sec,
+            clip_end_sec=clip_end_global,
         )
         if envelope_intervals:
-            effective_intervals = envelope_intervals
+            envelope_has_pauses = _has_meaningful_pauses(
+                envelope_intervals,
+                clip_start_sec=clip_timeline_start_sec,
+                clip_end_sec=clip_end_global,
+            )
+            transcript_has_pauses = _has_meaningful_pauses(
+                speech_intervals,
+                clip_start_sec=clip_timeline_start_sec,
+                clip_end_sec=clip_end_global,
+            )
+            if envelope_has_pauses or not transcript_has_pauses:
+                effective_intervals = envelope_intervals
     relative = [
         (start - clip_timeline_start_sec, end - clip_timeline_start_sec)
         for start, end in effective_intervals

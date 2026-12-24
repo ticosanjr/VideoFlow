@@ -11,7 +11,7 @@ import time
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from uuid import uuid4
 
 from pydantic import ValidationError
@@ -37,7 +37,7 @@ from vf_core.video_cache import compute_video_fingerprint
 # before they can reach stderr; main() re-applies the same setup.
 configure_clean_cli()
 
-from . import __version__, planner  # noqa: E402
+from . import __version__, asr, planner  # noqa: E402
 from .mcp_server import (  # noqa: E402
     ExportTarget,
     _analyze_impl,
@@ -1131,7 +1131,127 @@ def _review_summary(
     }
 
 
+def _protocol_plan_signature(plan_payload: Mapping[str, Any]) -> str:
+    summary = plan_payload.get("verify_summary")
+    candidates: list[object] = [plan_payload.get("plan_signature")]
+    if isinstance(summary, Mapping):
+        candidates.append(summary.get("plan_signature"))
+    for candidate in candidates:
+        if isinstance(candidate, str) and candidate.strip():
+            return candidate
+    stable_payload: dict[str, object] = {
+        key: plan_payload.get(key)
+        for key in (
+            "residual_repetitions",
+            "pending_heard_repetitions",
+            "destructive_drop_warnings",
+            "applied_trims",
+            "dropped_clip_ids",
+            "applied_discard_ranges",
+            "blocking_reasons",
+        )
+    }
+    if isinstance(summary, Mapping):
+        stable_payload["verify_summary"] = {
+            key: summary.get(key)
+            for key in (
+                "dead_silences_count",
+                "dead_silences",
+                "heard_repetitions_count",
+                "heard_repetitions",
+            )
+        }
+    return hashlib.sha256(
+        json.dumps(
+            stable_payload,
+            ensure_ascii=False,
+            sort_keys=True,
+            default=str,
+        ).encode("utf-8")
+    ).hexdigest()
+
+
+def _protocol_pending_count(plan_payload: Mapping[str, Any]) -> int:
+    count = 0
+    for key in (
+        "residual_repetitions",
+        "pending_heard_repetitions",
+        "destructive_drop_warnings",
+    ):
+        value = plan_payload.get(key)
+        if isinstance(value, list):
+            count += len(value)
+    summary = plan_payload.get("verify_summary")
+    if isinstance(summary, Mapping):
+        dead_count = summary.get("dead_silences_count")
+        dead_list = summary.get("dead_silences")
+        if isinstance(dead_count, (int, float)) and not isinstance(
+            dead_count, bool
+        ):
+            count += max(0, int(dead_count))
+        elif isinstance(dead_list, list):
+            count += len(dead_list)
+        if not isinstance(
+            plan_payload.get("pending_heard_repetitions"), list
+        ):
+            heard_count = summary.get("heard_repetitions_count")
+            heard_list = summary.get("heard_repetitions")
+            if isinstance(heard_count, (int, float)) and not isinstance(
+                heard_count, bool
+            ):
+                count += max(0, int(heard_count))
+            elif isinstance(heard_list, list):
+                count += len(heard_list)
+    if plan_payload.get("verify_passed") is not True:
+        count += 1
+    if plan_payload.get("repetition_gate_passed") is False:
+        count += 1
+    return count
+
+
+def _protocol_plan_converged(plan_payload: Mapping[str, Any]) -> bool:
+    if plan_payload.get("ok") is not True:
+        return False
+    if plan_payload.get("verify_passed") is not True:
+        return False
+    if plan_payload.get("repetition_gate_passed") is False:
+        return False
+    for key in (
+        "residual_repetitions",
+        "pending_heard_repetitions",
+        "destructive_drop_warnings",
+    ):
+        value = plan_payload.get(key)
+        if isinstance(value, list) and value:
+            return False
+    summary = plan_payload.get("verify_summary")
+    if isinstance(summary, Mapping):
+        dead_count = summary.get("dead_silences_count")
+        dead_list = summary.get("dead_silences")
+        if (
+            isinstance(dead_count, (int, float))
+            and not isinstance(dead_count, bool)
+            and dead_count > 0
+        ) or (isinstance(dead_list, list) and dead_list):
+            return False
+        heard = summary.get("heard_repetitions")
+        if isinstance(heard, list) and any(
+            isinstance(item, Mapping)
+            and item.get("status", "pending") != "confirmed"
+            for item in heard
+        ):
+            return False
+    return True
+
+
 def _run_protocol(request: DecupRequest) -> DecupResult:
+    try:
+        return _run_protocol_impl(request)
+    finally:
+        asr.unload_asr_models()
+
+
+def _run_protocol_impl(request: DecupRequest) -> DecupResult:
     video = Path(request.video_path).expanduser()
     if not video.is_file():
         return _failed_protocol_result("file_not_found")
@@ -1181,31 +1301,57 @@ def _run_protocol(request: DecupRequest) -> DecupResult:
         existing_profile = _existing_plan_profile(work)
         if existing_profile is not None:
             requested_profile = existing_profile
-    plan = _plan_impl(
-        work_dir=str(work),
-        aggressiveness=requested_profile,
-        cut_mode=preset["cut_mode"],
-        cut_offset_ms=120,
-        handle_check=True,
-        max_pause_ms=None,
-        min_silence_ms=None,
-        pad_before_ms=None,
-        pad_after_ms=None,
-        auto_drop_hallucinations=True,
-        auto_drop_retakes=False,
-        dry_run=False,
-        require_full_read=False,
-        update_mode=effective_update_mode,
-        discard_clip_ids=(
-            [] if effective_update_mode == "replace" else None
-        ),
-        auto_apply_safe_actions=request.auto_approve_clean,
-        verify_audio=True,
-    )
-    if plan.get("ok") is not True:
-        return _failed_protocol_result(
-            str(plan.get("error_code") or "planner_error")
+    max_passes = 3 if request.auto_approve_clean else 1
+    convergence_passes = 0
+    stagnated = False
+    previous_signature: str | None = None
+    previous_pending = 0
+    plan: dict[str, Any] = {}
+    for pass_index in range(max_passes):
+        convergence_passes = pass_index + 1
+        pass_update_mode: Literal["replace", "merge"] = (
+            effective_update_mode if pass_index == 0 else "merge"
         )
+        plan = _plan_impl(
+            work_dir=str(work),
+            aggressiveness=requested_profile,
+            cut_mode=preset["cut_mode"],
+            cut_offset_ms=120,
+            handle_check=True,
+            max_pause_ms=None,
+            min_silence_ms=None,
+            pad_before_ms=None,
+            pad_after_ms=None,
+            auto_drop_hallucinations=True,
+            auto_drop_retakes=False,
+            dry_run=False,
+            require_full_read=False,
+            update_mode=pass_update_mode,
+            discard_clip_ids=(
+                [] if pass_update_mode == "replace" else None
+            ),
+            auto_apply_safe_actions=request.auto_approve_clean,
+            verify_audio=True,
+        )
+        if plan.get("ok") is not True:
+            return _failed_protocol_result(
+                str(plan.get("error_code") or "planner_error")
+            )
+        if not request.auto_approve_clean:
+            break
+        if _protocol_plan_converged(plan):
+            break
+        signature = _protocol_plan_signature(plan)
+        pending = _protocol_pending_count(plan)
+        if (
+            previous_signature is not None
+            and signature == previous_signature
+            and pending >= previous_pending
+        ):
+            stagnated = True
+            break
+        previous_signature = signature
+        previous_pending = pending
     plan = _merge_plan_metadata(
         work,
         plan,
@@ -1215,6 +1361,10 @@ def _run_protocol(request: DecupRequest) -> DecupResult:
             "decup_cache_hit": decup_cache_hit,
         },
     )
+    convergence_metadata: dict[str, object] = {
+        "convergence_passes": convergence_passes,
+        "stagnated": stagnated,
+    }
     blocking_reasons, plan_path, verify_report_path, _verify_script = (
         _protocol_plan_details(plan, work)
     )
@@ -1234,6 +1384,8 @@ def _run_protocol(request: DecupRequest) -> DecupResult:
             time.perf_counter() - started,
             work=work,
         )
+        review_summary = _review_summary(plan, work)
+        review_summary.update(convergence_metadata)
         return DecupResult(
             ok=True,
             engine=_ENGINE,
@@ -1244,7 +1396,7 @@ def _run_protocol(request: DecupRequest) -> DecupResult:
             blocking_reasons=blocking_reasons,
             plan_path=plan_path,
             verify_report_path=verify_report_path,
-            review_summary=_review_summary(plan, work),
+            review_summary=review_summary,
         )
     export = _export_impl(
         str(work),
@@ -1285,6 +1437,10 @@ def _run_protocol(request: DecupRequest) -> DecupResult:
         blocking_reasons=blocking_reasons,
         plan_path=plan_path,
         verify_report_path=verify_report_path,
+        review_summary={
+            **_review_summary(plan, work),
+            **convergence_metadata,
+        },
     )
 
 

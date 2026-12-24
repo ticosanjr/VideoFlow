@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ast
+import math
 import os
 import wave
 from pathlib import Path
@@ -722,3 +723,80 @@ def test_probe_media_rotation_display_dimensions(
     assert probe.rotation in (90, 270)
     assert probe.display_width == probe.height
     assert probe.display_height == probe.width
+
+
+
+def test_load_audio_envelope_corrupt_json_returns_none(tmp_path: Path) -> None:
+    from vf_core.contracts import load_audio_envelope as _load_env
+
+    envelope_path = tmp_path / "edited_audio_envelope.json"
+    envelope_path.write_text("{broken", encoding="utf-8")
+    job = JobState(
+        job_id="job-corrupt",
+        project_dir=str(tmp_path),
+        source_video="/tmp/source.mp4",
+        audio_envelope_path="edited_audio_envelope.json",
+    )
+    assert _load_env(job) is None
+    assert _load_env(envelope_path) is None
+    job_path = tmp_path / "job_state.json"
+    write_json_atomic(job_path, job)
+    assert _load_env(job_path) is None
+
+
+def test_normalize_loudness_2pass_handles_silent_wav(tmp_path: Path) -> None:
+    source = tmp_path / "silent.wav"
+    output = tmp_path / "silent_normalized.wav"
+    _write_wav(source, amplitude=0.0, seconds=1.0)
+    result = normalize_loudness_2pass(
+        source,
+        output,
+        target_lufs=-16.0,
+        true_peak_dbtp=-1.5,
+    )
+    assert output.is_file()
+    assert result["applied_gain_db"] == 0.0
+    assert not math.isfinite(result["output_lufs"])
+
+
+def test_normalize_loudness_2pass_adds_true_peak_limiter(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import vf_core.audio as audio_module
+
+    source = tmp_path / "source.wav"
+    normalized = tmp_path / "normalized.wav"
+    _write_wav(source, amplitude=0.077)
+    recorded_commands: list[list[str]] = []
+    original_run = audio_module.run_ffmpeg_safe
+
+    def _recording_run(command, **kwargs):
+        recorded_commands.append([str(item) for item in command])
+        return original_run(command, **kwargs)
+
+    original_measure = audio_module.measure_loudness
+    measured_once = {"done": False}
+
+    def _fake_measure(path: Path) -> tuple[float, float]:
+        if not measured_once["done"]:
+            measured_once["done"] = True
+            return -30.0, -10.0
+        return original_measure(path)
+
+    monkeypatch.setattr(audio_module, "run_ffmpeg_safe", _recording_run)
+    monkeypatch.setattr(audio_module, "measure_loudness", _fake_measure)
+
+    result = normalize_loudness_2pass(
+        source,
+        normalized,
+        target_lufs=-16.0,
+        true_peak_dbtp=-1.5,
+    )
+    assert result["applied_gain_db"] == pytest.approx(14.0)
+    assert normalized.is_file()
+    assert any(
+        "alimiter=limit=-1.500dB:level=false" in part
+        for command in recorded_commands
+        for part in command
+    )

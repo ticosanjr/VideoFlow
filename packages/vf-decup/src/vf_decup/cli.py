@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import sys
 import time
@@ -32,7 +33,8 @@ from vf_core.kdenlive import validate_kdenlive_file
 # before they can reach stderr; main() re-applies the same setup.
 configure_clean_cli()
 
-from . import __version__  # noqa: E402
+from . import __version__, asr, verify  # noqa: E402
+from .aligner import unload_aligner_models  # noqa: E402
 from .mcp_server import (  # noqa: E402
     ExportTarget,
     _analyze_impl,
@@ -612,26 +614,199 @@ def _export_error_code(export: Mapping[str, object]) -> str:
     return "export_failed"
 
 
+def _protocol_plan_signature(payload: Mapping[str, object]) -> str:
+    plan_payload = payload.get("plan")
+    if isinstance(plan_payload, Mapping):
+        summary = plan_payload.get("verify_summary")
+        candidates: list[object] = [
+            plan_payload.get("plan_signature"),
+            summary.get("plan_signature")
+            if isinstance(summary, Mapping)
+            else None,
+        ]
+    else:
+        summary = None
+        candidates = []
+    for candidate in candidates:
+        if isinstance(candidate, str) and candidate.strip():
+            return candidate
+    stable: dict[str, object] = {}
+    if isinstance(plan_payload, Mapping):
+        stable = {
+            key: plan_payload.get(key)
+            for key in (
+                "residual_repetitions",
+                "pending_heard_repetitions",
+                "destructive_drop_warnings",
+                "applied_trims",
+                "dropped_clip_ids",
+                "dropped_word_ids",
+                "applied_discard_ranges",
+                "blocking_reasons",
+            )
+        }
+        if isinstance(summary, Mapping):
+            stable["verify_summary"] = {
+                key: summary.get(key)
+                for key in (
+                    "dead_silences_count",
+                    "dead_silences",
+                    "heard_repetitions_count",
+                    "heard_repetitions",
+                )
+            }
+    else:
+        stable = {
+            "status": payload.get("status"),
+            "error_code": payload.get("error_code"),
+        }
+    return hashlib.sha256(
+        json.dumps(
+            stable,
+            ensure_ascii=False,
+            sort_keys=True,
+            default=str,
+        ).encode("utf-8")
+    ).hexdigest()
+
+
+def _protocol_pending_count(payload: Mapping[str, object]) -> int:
+    plan_payload = payload.get("plan")
+    if not isinstance(plan_payload, Mapping):
+        return 0 if payload.get("ok") is True else 1
+    count = 0
+    for key in (
+        "residual_repetitions",
+        "pending_heard_repetitions",
+        "destructive_drop_warnings",
+    ):
+        value = plan_payload.get(key)
+        if isinstance(value, list):
+            count += len(value)
+    summary = plan_payload.get("verify_summary")
+    if isinstance(summary, Mapping):
+        dead_count = summary.get("dead_silences_count")
+        dead_list = summary.get("dead_silences")
+        if isinstance(dead_count, (int, float)) and not isinstance(
+            dead_count, bool
+        ):
+            count += max(0, int(dead_count))
+        elif isinstance(dead_list, list):
+            count += len(dead_list)
+        heard_count = summary.get("heard_repetitions_count")
+        heard_list = summary.get("heard_repetitions")
+        if isinstance(heard_count, (int, float)) and not isinstance(
+            heard_count, bool
+        ):
+            count += max(0, int(heard_count))
+        elif isinstance(heard_list, list):
+            count += len(heard_list)
+    if plan_payload.get("verify_passed") is not True:
+        count += 1
+    if plan_payload.get("repetition_gate_passed") is False:
+        count += 1
+    return count
+
+
+def _protocol_plan_converged(payload: Mapping[str, object]) -> bool:
+    if payload.get("ok") is not True:
+        return False
+    if str(payload.get("status") or "") in {"ok", "ok_with_advisories"}:
+        return True
+    plan_payload = payload.get("plan")
+    if not isinstance(plan_payload, Mapping):
+        return False
+    if plan_payload.get("verify_passed") is not True:
+        return False
+    if plan_payload.get("repetition_gate_passed") is False:
+        return False
+    for key in (
+        "residual_repetitions",
+        "pending_heard_repetitions",
+        "destructive_drop_warnings",
+    ):
+        value = plan_payload.get(key)
+        if isinstance(value, list) and value:
+            return False
+    summary = plan_payload.get("verify_summary")
+    if isinstance(summary, Mapping):
+        dead_count = summary.get("dead_silences_count")
+        dead_list = summary.get("dead_silences")
+        if (
+            isinstance(dead_count, (int, float))
+            and not isinstance(dead_count, bool)
+            and dead_count > 0
+        ) or (isinstance(dead_list, list) and dead_list):
+            return False
+        heard = summary.get("heard_repetitions")
+        if isinstance(heard, list) and any(
+            isinstance(item, Mapping)
+            and item.get("status", "pending") != "confirmed"
+            for item in heard
+        ):
+            return False
+    return True
+
+
 def _run_protocol(request: DecupRequest) -> DecupResult:
+    verify.set_model_keep_loaded(True)
+    try:
+        return _run_protocol_impl(request)
+    finally:
+        verify.set_model_keep_loaded(False)
+        asr.unload_asr_models()
+        unload_aligner_models()
+
+
+def _run_protocol_impl(request: DecupRequest) -> DecupResult:
     video = Path(request.video_path).expanduser()
     if not video.is_file():
         return _failed_protocol_result("file_not_found")
     started = time.perf_counter()
     preset = DECUP_PROFILE_PRESETS[request.profile]
-    payload = _run_impl(
-        str(video),
-        request.work_dir,
-        request.output_dir,
-        glossary=list(request.glossary),
-        aggressiveness=preset["aggressiveness"],
-        cut_mode=preset["cut_mode"],
-        targets=list(request.targets),
-        auto_clean=request.auto_approve_clean,
-        verify=True,
-        full_verify=False,
-        force=False,
-        update_mode="auto",
-    )
+    max_passes = 3 if request.auto_approve_clean else 1
+    convergence_passes = 0
+    stagnated = False
+    previous_signature: str | None = None
+    previous_pending = 0
+    payload: dict[str, object] = {}
+    for pass_index in range(max_passes):
+        convergence_passes = pass_index + 1
+        payload = _run_impl(
+            str(video),
+            request.work_dir,
+            request.output_dir,
+            glossary=list(request.glossary),
+            aggressiveness=preset["aggressiveness"],
+            cut_mode=preset["cut_mode"],
+            targets=list(request.targets),
+            auto_clean=request.auto_approve_clean,
+            verify=True,
+            full_verify=False,
+            force=False,
+            update_mode="auto",
+        )
+        if payload.get("ok") is not True:
+            break
+        if _protocol_plan_converged(payload):
+            break
+        if not request.auto_approve_clean:
+            break
+        signature = _protocol_plan_signature(payload)
+        pending = _protocol_pending_count(payload)
+        if (
+            previous_signature is not None
+            and signature == previous_signature
+            and pending >= previous_pending
+        ):
+            stagnated = True
+            break
+        previous_signature = signature
+        previous_pending = pending
+    convergence_metadata: dict[str, object] = {
+        "convergence_passes": convergence_passes,
+        "stagnated": stagnated,
+    }
     work = Path(
         str(payload.get("work_dir") or request.work_dir or ".")
     ).resolve()
@@ -668,7 +843,10 @@ def _run_protocol(request: DecupRequest) -> DecupResult:
             blocking_reasons=blocking_reasons,
             plan_path=plan_path,
             verify_report_path=verify_report_path,
-            review_summary=_review_summary(plan_payload, work),
+            review_summary={
+                **_review_summary(plan_payload, work),
+                **convergence_metadata,
+            },
         )
     if payload.get("ok") is True and raw_status in {
         "ok",
@@ -694,7 +872,10 @@ def _run_protocol(request: DecupRequest) -> DecupResult:
             blocking_reasons=blocking_reasons,
             plan_path=plan_path,
             verify_report_path=verify_report_path,
-            review_summary=_review_summary(plan_payload, work),
+            review_summary={
+                **_review_summary(plan_payload, work),
+                **convergence_metadata,
+            },
         )
     paths = _paths_from_source(export_payload, work)
     if paths["job_state_path"]:
@@ -726,7 +907,10 @@ def _run_protocol(request: DecupRequest) -> DecupResult:
         blocking_reasons=blocking_reasons,
         plan_path=plan_path,
         verify_report_path=verify_report_path,
-        review_summary=_review_summary(plan_payload, work),
+        review_summary={
+            **_review_summary(plan_payload, work),
+            **convergence_metadata,
+        },
     )
 
 

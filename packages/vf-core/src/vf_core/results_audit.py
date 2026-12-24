@@ -1183,21 +1183,38 @@ def _check_validation_consistency(
                     f"{relative}:validation_errors={validation_errors}",
                 ],
             )
-        if (
-            validation_ok is False
-            and not final_oks
-            and not showcase_oks
-        ):
-            errors = payload.get("validation_errors")
-            builder.add_blocking(
-                mcp="vf-orchestrator",
-                code="validation_failed",
-                detail=(
-                    "run_summary.validation_ok=False sem relatório de "
-                    f"validação positivo disponível: validation_errors={errors}"
-                ),
-                reference=f"{relative}:validation_ok=False",
+        if validation_ok is False:
+            raw_errors = payload.get("validation_errors")
+            error_list = (
+                [str(item).strip() for item in raw_errors if str(item).strip()]
+                if isinstance(raw_errors, list)
+                else []
             )
+            stage_failed_only = bool(error_list) and all(
+                item.startswith("stage_failed_before_finalize:")
+                for item in error_list
+            )
+            if stage_failed_only:
+                builder.add_warning(
+                    mcp="vf-orchestrator",
+                    code="validation_skipped_after_stage_failure",
+                    detail=(
+                        "Validação final não executada após falha de estágio: "
+                        + "; ".join(error_list)
+                    ),
+                    reference=f"{relative}:validation_errors={raw_errors}",
+                    severity="info",
+                )
+            elif not final_oks and not showcase_oks:
+                builder.add_blocking(
+                    mcp="vf-orchestrator",
+                    code="validation_failed",
+                    detail=(
+                        "run_summary.validation_ok=False sem relatório de "
+                        f"validação positivo disponível: validation_errors={raw_errors}"
+                    ),
+                    reference=f"{relative}:validation_ok=False",
+                )
 
 
 def _check_duration_drift(
@@ -1781,6 +1798,11 @@ def _check_timings(
             )
 
 
+def _is_stagnant_decup_warning(text: str) -> bool:
+    folded = str(text or "").casefold()
+    return "verify_not_converged" in folded and "stagnated" in folded
+
+
 def _check_showcase_reports(
     builder: _AuditBuilder,
     showcase_reports: Sequence[tuple[str, Any]],
@@ -1851,6 +1873,13 @@ def _check_showcase_reports(
                     detail=text,
                     reference=f"{relative}:warnings[{index}]={text}",
                 )
+                if _is_stagnant_decup_warning(text):
+                    builder.add_warning(
+                        mcp=_infer_mcp_from_text(text),
+                        code="decup_stagnant_convergence",
+                        detail=f"Convergência de decup estagnada: {text}",
+                        reference=f"{relative}:warnings[{index}]={text}",
+                    )
         stage_aborted = str(payload.get("stage_aborted") or "").strip()
         if stage_aborted:
             builder.add_blocking(
@@ -2027,6 +2056,15 @@ def _check_run_summaries(
                     detail=text,
                     reference=f"{relative}:warnings[{index}]={text}",
                 )
+                if _is_stagnant_decup_warning(text):
+                    builder.add_warning(
+                        mcp=_infer_mcp_from_text(
+                            text, default="vf-orchestrator"
+                        ),
+                        code="decup_stagnant_convergence",
+                        detail=f"Convergência de decup estagnada: {text}",
+                        reference=f"{relative}:warnings[{index}]={text}",
+                    )
 
 
 def _is_resolved_long_silent_gap(item: Any) -> bool:

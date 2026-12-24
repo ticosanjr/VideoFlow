@@ -2285,3 +2285,375 @@ def test_build_cut_plan_classifies_long_silent_gaps_and_drops_static_pause(
     )
     assert static_plan.long_silent_gaps == []
     assert media.path != media_static.path
+
+
+def test_phase2_auto_dead_silence_trim_stretched_word_tail(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    media = _media(tmp_path, total_frames=900)
+    word_start = int(1.9 * models.SAMPLE_RATE)
+    stretched_end = int(3.2 * models.SAMPLE_RATE)
+    word = models.WordNode(
+        word_id=0,
+        clip_id=0,
+        index_in_clip=0,
+        text="fala",
+        norm_text="fala",
+        phonetic_start_sample=word_start,
+        phonetic_end_sample=stretched_end,
+        acoustic_start_sample=word_start,
+        acoustic_end_sample=stretched_end,
+    )
+    graph = models.WordGraph(
+        duration_samples=media.duration_samples,
+        words=[word],
+        clips=[
+            models.AtomicClip(
+                clip_id=0,
+                kind="speech",
+                start_sample=word_start,
+                end_sample=stretched_end,
+                text="fala",
+                words=[
+                    models.Word(
+                        index=0,
+                        text="fala",
+                        start_sample=word_start,
+                        end_sample=stretched_end,
+                    )
+                ],
+            )
+        ],
+    )
+    work = tmp_path / "work_stretched_tail"
+    work.mkdir()
+    (work / "media.json").write_text(
+        media.model_dump_json(), encoding="utf-8"
+    )
+    (work / "word_graph.json").write_text(
+        graph.model_dump_json(), encoding="utf-8"
+    )
+    rms = np.full(3000, -60.0, dtype=np.float64)
+    rms[190:200] = -20.0
+    np.save(work / "rms_10ms.npy", rms)
+    np.save(work / "hf_rms_10ms.npy", np.full(3000, -80.0))
+    import wave
+
+    with wave.open(str(work / "analysis_16k.wav"), "wb") as handle:
+        handle.setnchannels(1)
+        handle.setsampwidth(2)
+        handle.setframerate(16000)
+        handle.writeframes(np.zeros(16000 * 10, dtype="<i2").tobytes())
+    dead_item = {
+        "edited_start_sec": 2.0,
+        "edited_end_sec": 2.65,
+        "duration_sec": 0.65,
+        "segment_id": "s1",
+        "source_start_sec": 2.0,
+        "source_end_sec": 2.65,
+        "source_start_sample": int(2.0 * models.SAMPLE_RATE),
+        "source_end_sample": int(2.65 * models.SAMPLE_RATE),
+        "discard_range_suggestion": [2.0, 2.65],
+    }
+    calls = 0
+
+    def fake_verify(
+        plan: models.CutPlan,
+        _graph: models.WordGraph,
+        _audio: np.ndarray,
+        work_dir: Path,
+        **kwargs: object,
+    ) -> models.VerifySummary:
+        nonlocal calls
+        del kwargs
+        calls += 1
+        dead = [dead_item] if calls == 1 else []
+        return models.VerifySummary(
+            dead_silences_count=len(dead),
+            dead_silences=dead,
+            plan_signature=verify.compute_plan_signature(plan),
+            verify_report_path=str(work_dir / "verify_report.json"),
+            verify_script_path=str(work_dir / "verify_script.md"),
+        )
+
+    monkeypatch.setattr(verify, "run_read_only_verify", fake_verify)
+    plan = planner.build_cut_plan(
+        work,
+        verify_audio=True,
+        auto_apply_safe_actions=True,
+        auto_drop_hallucinations=False,
+        inspect_long_gaps=False,
+    )
+    assert calls == 2
+    assert plan.verify_summary is not None
+    assert plan.verify_summary.dead_silences_count == 0
+    assert plan.verify_summary.dead_silences == []
+    applied = [
+        item
+        for item in plan.applied_discard_ranges
+        if item.get("reason") == "auto_dead_silence_trim"
+    ]
+    assert len(applied) == 1
+    assert (
+        int(applied[0]["start_sample"])
+        > int(round(2.15 * models.SAMPLE_RATE))
+    )
+    assert any(
+        segment.force_fade_out or segment.force_fade_in
+        for segment in plan.segments
+    )
+
+
+def test_phase2_verify_keep_model_loaded_skips_unload(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    plan = _make_plan(tmp_path, [(0, 300)])
+    graph = _empty_graph(plan)
+    audio = np.zeros(10 * verify.VERIFY_SAMPLE_RATE, dtype=np.float32)
+    unloads: list[bool] = []
+    monkeypatch.setattr(
+        verify.asr,
+        "unload_asr_models",
+        lambda: unloads.append(True),
+    )
+    monkeypatch.setattr(
+        verify,
+        "_transcribe_windows",
+        lambda *_args, **_kwargs: ([], []),
+    )
+    work = tmp_path / "keep_loaded"
+    first = verify.run_read_only_verify(
+        plan,
+        graph,
+        audio,
+        work,
+        keep_model_loaded=True,
+    )
+    assert first.plan_signature == verify.compute_plan_signature(plan)
+    second = verify.run_read_only_verify(
+        plan,
+        graph,
+        audio,
+        work,
+        keep_model_loaded=True,
+    )
+    assert second.plan_signature == first.plan_signature
+    assert unloads == []
+    verify.run_read_only_verify(
+        plan,
+        graph,
+        audio,
+        tmp_path / "unload_after",
+    )
+    assert unloads == [True]
+
+
+def test_phase2_protocol_run_converges_and_marks_stagnation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    video = tmp_path / "video.mp4"
+    video.write_bytes(b"fake video bytes")
+    work = tmp_path / "protocol_work"
+    work.mkdir()
+    output = tmp_path / "protocol_output"
+    plan_path = work / "cut_plan.json"
+    verify_report_path = work / "verify_report.json"
+    plan_path.write_text("{}", encoding="utf-8")
+    verify_report_path.write_text("{}", encoding="utf-8")
+    calls: list[dict[str, object]] = []
+    unloads: dict[str, int] = {"asr": 0, "aligner": 0}
+    keep_states: list[bool] = []
+
+    def stagnant_run_impl(
+        video_path: str,
+        work_dir: str,
+        output_dir: str,
+        **kwargs: object,
+    ) -> dict[str, object]:
+        del video_path, output_dir
+        calls.append(dict(kwargs))
+        return {
+            "ok": True,
+            "protocol_version": "2.0",
+            "status": "needs_review",
+            "work_dir": str(work),
+            "plan": {
+                "ok": True,
+                "status": "needs_review",
+                "export_blocked": True,
+                "blocking_reasons": ["residual_repetitions=1"],
+                "plan_path": str(plan_path),
+                "verify_passed": False,
+                "repetition_gate_passed": False,
+                "residual_repetitions": [
+                    {"kind": "internal_restart"}
+                ],
+                "destructive_drop_warnings": [],
+                "verify_summary": {
+                    "plan_signature": "stagnant-signature",
+                    "verify_report_path": str(verify_report_path),
+                },
+            },
+            "export": None,
+        }
+
+    monkeypatch.setattr(cli, "_run_impl", stagnant_run_impl)
+    monkeypatch.setattr(
+        cli.asr,
+        "unload_asr_models",
+        lambda: unloads.__setitem__("asr", unloads["asr"] + 1),
+    )
+    monkeypatch.setattr(
+        cli,
+        "unload_aligner_models",
+        lambda: unloads.__setitem__(
+            "aligner", unloads["aligner"] + 1
+        ),
+    )
+    monkeypatch.setattr(
+        cli.verify,
+        "set_model_keep_loaded",
+        lambda value: keep_states.append(bool(value)),
+    )
+    request = DecupRequest(
+        engine="vf_decup",
+        video_path=str(video),
+        work_dir=str(work),
+        output_dir=str(output),
+        profile="balanced",
+        auto_approve_clean=True,
+        targets=["kdenlive"],
+    )
+    result = cli._run_protocol(request)
+    assert result.ok is True
+    assert result.status == "needs_review"
+    assert result.review_summary["convergence_passes"] == 2
+    assert result.review_summary["stagnated"] is True
+    assert len(calls) == 2
+    assert all(call["auto_clean"] is True for call in calls)
+    assert unloads == {"asr": 1, "aligner": 1}
+    assert keep_states == [True, False]
+
+    calls.clear()
+    pass_number = {"value": 0}
+
+    def converging_run_impl(
+        video_path: str,
+        work_dir: str,
+        output_dir: str,
+        **kwargs: object,
+    ) -> dict[str, object]:
+        del video_path, work_dir, output_dir
+        calls.append(dict(kwargs))
+        pass_number["value"] += 1
+        if pass_number["value"] == 1:
+            return {
+                "ok": True,
+                "protocol_version": "2.0",
+                "status": "needs_review",
+                "work_dir": str(work),
+                "plan": {
+                    "ok": True,
+                    "status": "needs_review",
+                    "export_blocked": True,
+                    "blocking_reasons": ["residual_repetitions=1"],
+                    "plan_path": str(plan_path),
+                    "verify_passed": False,
+                    "repetition_gate_passed": False,
+                    "residual_repetitions": [
+                        {"kind": "internal_restart"}
+                    ],
+                    "destructive_drop_warnings": [],
+                    "verify_summary": {
+                        "plan_signature": "first-signature",
+                        "verify_report_path": str(verify_report_path),
+                    },
+                },
+                "export": None,
+            }
+        return {
+            "ok": True,
+            "protocol_version": "2.0",
+            "status": "ok",
+            "work_dir": str(work),
+            "plan": {
+                "ok": True,
+                "status": "ok",
+                "export_blocked": False,
+                "blocking_reasons": [],
+                "plan_path": str(plan_path),
+                "verify_passed": True,
+                "repetition_gate_passed": True,
+                "residual_repetitions": [],
+                "destructive_drop_warnings": [],
+                "verify_summary": {
+                    "plan_signature": "second-signature",
+                    "verify_report_path": str(verify_report_path),
+                },
+            },
+            "export": {"ok": True, "outputs": []},
+        }
+
+    monkeypatch.setattr(cli, "_run_impl", converging_run_impl)
+    converged = cli._run_protocol(
+        request.model_copy(
+            update={"output_dir": str(tmp_path / "protocol_output_2")}
+        )
+    )
+    assert converged.ok is True
+    assert converged.status == "completed"
+    assert converged.review_summary["convergence_passes"] == 2
+    assert converged.review_summary["stagnated"] is False
+    assert len(calls) == 2
+
+
+def test_phase2_verify_keep_model_loaded_reuses_factory_cache(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    plan = _make_plan(tmp_path, [(0, 300)])
+    graph = _empty_graph(plan)
+    audio = np.zeros(10 * verify.VERIFY_SAMPLE_RATE, dtype=np.float32)
+    factory_calls: list[bool] = []
+
+    class _Model:
+        def transcribe(self, audio_chunk: np.ndarray, **kwargs: object):
+            del audio_chunk, kwargs
+            info = SimpleNamespace(
+                language="pt",
+                language_probability=0.9,
+                duration=0.1,
+            )
+            return iter([]), info
+
+    def factory(*_args: object, **_kwargs: object) -> _Model:
+        factory_calls.append(True)
+        return _Model()
+
+    work = tmp_path / "keep_model_factory"
+    first = verify.run_read_only_verify(
+        plan,
+        graph,
+        audio,
+        work,
+        force_verify=True,
+        full_verify=True,
+        keep_model_loaded=True,
+        model_factory=factory,
+    )
+    second = verify.run_read_only_verify(
+        plan,
+        graph,
+        audio,
+        work,
+        force_verify=True,
+        full_verify=True,
+        keep_model_loaded=True,
+        model_factory=factory,
+    )
+    assert first.plan_signature == second.plan_signature
+    assert len(factory_calls) == 1
+    verify.set_model_keep_loaded(False)

@@ -131,9 +131,20 @@ def run_self_check() -> dict[str, Any]:
     return _health_payload()
 
 
-def _resolve_from(base: Path, raw: str) -> Path:
+def _resolve_from(
+    base: Path,
+    raw: str,
+    *,
+    project_dir: str | Path | None = None,
+) -> Path:
     path = Path(raw).expanduser()
-    return path if path.is_absolute() else base / path
+    if path.is_absolute():
+        return path
+    primary = base / path
+    if primary.exists() or not project_dir or not str(project_dir).strip():
+        return primary
+    fallback = Path(project_dir).expanduser() / path
+    return fallback if fallback.exists() else primary
 
 
 def _load_transcript(
@@ -149,7 +160,11 @@ def _load_transcript(
         raw = transcript_path or job.edited_transcript_path
         if not raw:
             raise FileNotFoundError("transcript_not_found")
-        path = _resolve_from(job_path.parent, raw)
+        path = _resolve_from(
+            job_path.parent,
+            raw,
+            project_dir=job.project_dir,
+        )
         if not path.is_file():
             raise FileNotFoundError("transcript_not_found")
         try:
@@ -175,12 +190,17 @@ def _load_base_timeline(
         if job is not None and job_path is not None:
             if job.base_timeline_path:
                 return read_json_model(
-                    _resolve_from(job_path.parent, job.base_timeline_path),
+                    _resolve_from(
+                        job_path.parent,
+                        job.base_timeline_path,
+                        project_dir=job.project_dir,
+                    ),
                     BaseTimeline,
                 )
             source = _resolve_from(
                 job_path.parent,
                 job.base_video or job.source_video,
+                project_dir=job.project_dir,
             )
             return base_timeline_from_video(source)
         if video_path:
@@ -202,7 +222,11 @@ def _load_manifest(
         return None
     try:
         return read_json_model(
-            _resolve_from(job_path.parent, raw),
+            _resolve_from(
+                job_path.parent,
+                raw,
+                project_dir=job.project_dir,
+            ),
             StageManifest,
         )
     except Exception:
@@ -225,7 +249,11 @@ def _find_captions_plan(
     ]
     captions_raw = job.manifests.get("captions")
     if captions_raw:
-        manifest_path = _resolve_from(job_path.parent, captions_raw)
+        manifest_path = _resolve_from(
+            job_path.parent,
+            captions_raw,
+            project_dir=job.project_dir,
+        )
         search_dirs.append(manifest_path.parent.parent / "assets" / "captions")
         search_dirs.append(manifest_path.parent)
     candidates: list[Path] = []
@@ -464,6 +492,55 @@ def audio_search(
     )
 
 
+def _batch_queries_with_profile(
+    queries: list[dict[str, Any]] | list[str],
+    *,
+    default_kind: str,
+    profile: Any,
+    min_duration_sec: float | None,
+) -> list[dict[str, Any]]:
+    music_min = (
+        float(min_duration_sec)
+        if min_duration_sec is not None
+        else float(profile.music_min_duration_sec)
+    )
+    normalized: list[dict[str, Any]] = []
+    for raw in queries:
+        if isinstance(raw, dict):
+            entry = dict(raw)
+            if "kind" in entry and entry.get("kind"):
+                item_kind = str(entry["kind"])
+            elif "kind" not in entry and entry.get("category"):
+                item_kind = "sfx"
+            else:
+                item_kind = str(default_kind)
+            if not entry.get("local_audio_dir"):
+                entry["local_audio_dir"] = (
+                    profile.local_music_dir
+                    if item_kind == "music"
+                    else profile.local_sfx_dir
+                )
+            if item_kind == "music":
+                if entry.get("min_duration_sec") is None:
+                    entry["min_duration_sec"] = music_min
+            elif "min_duration_sec" not in entry:
+                entry["min_duration_sec"] = None
+            normalized.append(entry)
+            continue
+        item_kind = str(default_kind)
+        entry = {
+            "query": str(raw),
+            "local_audio_dir": (
+                profile.local_music_dir
+                if item_kind == "music"
+                else profile.local_sfx_dir
+            ),
+            "min_duration_sec": music_min if item_kind == "music" else None,
+        }
+        normalized.append(entry)
+    return normalized
+
+
 @tool_guard
 def audio_search_batch_impl(
     queries: list[dict[str, Any]] | list[str],
@@ -503,16 +580,21 @@ def audio_search_batch_impl(
     load_workspace_env()
     effective_min = min_duration_sec
     effective_local = local_audio_dir
+    effective_queries: list[dict[str, Any]] | list[str] = queries
     if job_state_path:
         _profile = resolve_job_profile(job_state_path)
-        if effective_min is None and kind == "music":
-            effective_min = _profile.music_min_duration_sec
-        if not effective_local:
-            effective_local = (
-                _profile.local_music_dir if kind == "music" else _profile.local_sfx_dir
+        if local_audio_dir:
+            if effective_min is None and kind == "music":
+                effective_min = _profile.music_min_duration_sec
+        else:
+            effective_queries = _batch_queries_with_profile(
+                queries,
+                default_kind=kind,
+                profile=_profile,
+                min_duration_sec=min_duration_sec,
             )
     results, warnings = search_audio_batch(
-        queries,
+        effective_queries,
         Path(output_dir),
         kind=kind,
         limit=limit,

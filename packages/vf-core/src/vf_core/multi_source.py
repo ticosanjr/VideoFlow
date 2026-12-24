@@ -16,6 +16,12 @@ from .contracts import (
     safe_area_for,
 )
 from .envelope import BaseTimeline
+from .face_framing import (
+    FaceAnchor,
+    compute_cover_crop_box,
+    face_anchor_from_box,
+    stabilize_face_anchors,
+)
 from .ffmpeg import CoreMediaError, MediaProbe, probe_media
 from .kdenlive import (
     KdenliveAsset,
@@ -818,35 +824,40 @@ def _source_dimensions(
     return int(profile.width), int(profile.height)
 
 
-def _pip_crop_spec(
+def _pip_crop_spec_for_anchor(
     source_width: int,
     source_height: int,
-    *,
-    cx: float,
-    cy: float,
-    bw: float,
-    bh: float,
+    anchor: FaceAnchor,
     aspect: float,
 ) -> KdenliveCropSpec:
-    face_w = max(1.0, bw * source_width)
-    face_h = max(1.0, bh * source_height)
-    crop_w = max(face_w * 2.4, face_h * 2.4 * aspect, source_width * 0.30)
-    crop_w = min(float(source_width), crop_w)
-    crop_h = crop_w / max(0.01, aspect)
-    if crop_h > source_height:
-        crop_h = float(source_height)
-        crop_w = crop_h * aspect
-    crop_w_i = max(1, min(source_width, int(round(crop_w))))
-    crop_h_i = max(1, min(source_height, int(round(crop_h))))
-    left = int(round(cx * source_width - crop_w_i / 2.0))
-    top = int(round(cy * source_height - crop_h_i / 2.0))
-    left = max(0, min(source_width - crop_w_i, left))
-    top = max(0, min(source_height - crop_h_i, top))
+    safe_aspect = max(0.01, float(aspect))
+    target_h = 10000
+    target_w = max(1, int(round(safe_aspect * target_h)))
+    face_w = max(1.0, float(anchor.box_w_norm) * source_width)
+    face_h = max(1.0, float(anchor.box_h_norm) * source_height)
+    desired_w = max(
+        face_w * 2.4,
+        face_h * 2.4 * safe_aspect,
+        source_width * 0.30,
+    )
+    base_cover_w = min(float(source_width), float(source_height) * safe_aspect)
+    zoom = 1.0
+    if base_cover_w > 0.0 and desired_w > 0.0:
+        zoom = max(1.0, base_cover_w / min(desired_w, base_cover_w))
+    left, top, crop_w, crop_h = compute_cover_crop_box(
+        int(source_width),
+        int(source_height),
+        target_w,
+        target_h,
+        anchor,
+        target_eye_y_ratio=0.42,
+        zoom=zoom,
+    )
     return KdenliveCropSpec(
-        left=left,
-        right=max(0, source_width - left - crop_w_i),
-        top=top,
-        bottom=max(0, source_height - top - crop_h_i),
+        left=int(left),
+        right=max(0, int(source_width) - int(left) - int(crop_w)),
+        top=int(top),
+        bottom=max(0, int(source_height) - int(top) - int(crop_h)),
     )
 
 
@@ -904,15 +915,14 @@ def build_narrator_pip_entry(
         source_width=source_w,
         source_height=source_h,
     )
+    raw_anchor = face_anchor_from_box(cx, cy, bw, bh)
+    anchor = stabilize_face_anchors([raw_anchor], raw_anchor)[0]
     rect = _pip_rect(profile=profile, corner=normalized_corner)
-    crop = _pip_crop_spec(
+    crop = _pip_crop_spec_for_anchor(
         source_w,
         source_h,
-        cx=cx,
-        cy=cy,
-        bw=bw,
-        bh=bh,
-        aspect=float(rect["width"]) / max(1.0, float(rect["height"])),
+        anchor,
+        float(rect["width"]) / max(1.0, float(rect["height"])),
     )
     duration_frames = max(
         1,
@@ -950,7 +960,12 @@ def build_narrator_pip_entry(
             "height": source_h,
             "fps_num": profile.fps_num,
             "fps_den": profile.fps_den,
-            "face_box": [cx, cy, bw, bh],
+            "face_box": [
+                anchor.cx_norm,
+                anchor.cy_norm,
+                anchor.box_w_norm,
+                anchor.box_h_norm,
+            ],
             "crop": crop.model_dump(mode="json"),
             "transform_keyframes": [rect],
             "timing": timing,

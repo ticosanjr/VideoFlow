@@ -9,6 +9,20 @@ from pathlib import Path
 from typing import Any
 
 from .contracts import EditedTranscript, ReviewItem, read_json_model
+from .workspace import write_text_atomic
+
+_REVIEW_MOTION_PRESETS = (
+    "zoom_in",
+    "zoom_out",
+    "pan_left",
+    "pan_right",
+    "tilt_up",
+    "tilt_down",
+    "diagonal_kb",
+    "slide_in_right",
+    "slide_in_bottom",
+    "static",
+)
 
 
 def _format_clock(seconds: float) -> str:
@@ -202,16 +216,18 @@ def build_review_html(
         motion_badge = (
             f'<span class="motion-badge">{html.escape(item.motion)}</span>' if item.motion else ""
         )
+        desired_motion = item.motion or "zoom_in"
+        motion_values = list(_REVIEW_MOTION_PRESETS)
+        if desired_motion not in motion_values:
+            motion_values.append(desired_motion)
         motion_options = ""
-        for motion_value in (
-            "zoom_in",
-            "zoom_out",
-            "pan_left",
-            "pan_right",
-            "static",
-        ):
-            selected = " selected" if (item.motion or "zoom_in") == motion_value else ""
-            motion_options += f'<option value="{motion_value}"{selected}>{motion_value}</option>'
+        for motion_value in motion_values:
+            selected = " selected" if desired_motion == motion_value else ""
+            escaped_motion = html.escape(motion_value, quote=True)
+            motion_options += (
+                f'<option value="{escaped_motion}"{selected}>'
+                f"{escaped_motion}</option>"
+            )
         motion_select = (
             f'<select class="motion-select" data-asset-id="{asset_id}">{motion_options}</select>'
         )
@@ -436,7 +452,7 @@ document.getElementById('copy-decisions').addEventListener('click', async () => 
 </html>
 """
     output.parent.mkdir(parents=True, exist_ok=True)
-    output.write_text(document, encoding="utf-8")
+    write_text_atomic(output, document)
     return output
 
 
@@ -544,5 +560,5 @@ player.addEventListener('loadedmetadata', updateActive);
 </body>
 </html>
 """
-    output.write_text(document, encoding="utf-8")
+    write_text_atomic(output, document)
     return output

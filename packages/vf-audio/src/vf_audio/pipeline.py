@@ -62,6 +62,7 @@ from .cues import suggest_audio_cues
 from .dialogue import build_normalized_dialogue_wav, measure_dialogue_gain_db
 from .ducking import (
     analyze_sfx_envelope,
+    build_audio_envelope_from_wav,
     build_ducking_keyframes,
     build_speech_intervals,
 )
@@ -726,6 +727,35 @@ def _derive_music_asset_id(
     sanitized = re.sub(r"[^A-Za-z0-9_-]", "-", raw).strip("-_")[:64]
     derived = sanitized or f"music_{index + 1:02d}"
     return placement.model_copy(update={"asset_id": derived})
+
+
+def _explicit_music_block_spans(
+    resolved_music: Sequence[tuple[MusicPlacement, Path]],
+    edited_duration: float,
+) -> dict[int, tuple[float, float]] | None:
+    """Return explicit per-tile spans when contiguous/non-overlapping."""
+    if len(resolved_music) < 2 or edited_duration <= 0.0:
+        return None
+    spans: list[tuple[float, float]] = []
+    for placement, _local in resolved_music:
+        start = max(0.0, float(placement.start_sec))
+        raw_end = float(placement.end_sec)
+        end = (
+            min(float(edited_duration), raw_end)
+            if raw_end > start
+            else float(edited_duration)
+        )
+        if end <= start:
+            return None
+        spans.append((start, end))
+    if spans[0][0] > 0.05:
+        return None
+    if spans[-1][1] < float(edited_duration) - 0.15:
+        return None
+    for previous, current in zip(spans, spans[1:], strict=False):
+        if abs(current[0] - previous[1]) > 0.15:
+            return None
+    return {index: span for index, span in enumerate(spans)}
 
 
 def _music_spans_contiguous(
@@ -1451,11 +1481,6 @@ def apply_audio_project(
         if placement.start_sec >= edited_duration:
             raise ValueError("music_out_of_bounds")
 
-    speech_intervals = build_speech_intervals(
-        transcript,
-        merge_pause_sec=(0.22 if ducking_mode == "tight_adaptive" else 0.40),
-        audio_envelope=audio_envelope,
-    )
     breath_points_sec: list[float] = []
     _layout2_audio = int(getattr(job, "layout_version", 1) or 1) >= 2
     _layout_audio = ensure_project_layout(output) if _layout2_audio else None
@@ -1476,6 +1501,26 @@ def apply_audio_project(
             shared_cache_dir=shared_cache_dir,
         )
         dialogue_wav_path_str = str(dialogue_dest.resolve())
+        try:
+            normalized_envelope = build_audio_envelope_from_wav(dialogue_dest)
+        except (OSError, ValueError, wave.Error):
+            normalized_envelope = None
+        if normalized_envelope is not None:
+            audio_envelope = normalized_envelope
+            state_dir = (
+                _layout_audio.state_dir
+                if _layout_audio is not None
+                else job_path.parent
+            )
+            state_dir.mkdir(parents=True, exist_ok=True)
+            envelope_path = state_dir / "edited_audio_envelope.json"
+            write_json_atomic(envelope_path, audio_envelope)
+            job = job.model_copy(
+                update={
+                    "audio_envelope_path": str(envelope_path.resolve()),
+                }
+            )
+            write_json_atomic(job_path, job)
         raw_measured = built.get("measured_lufs")
         if raw_measured is not None:
             measured_lufs = float(raw_measured)
@@ -1484,6 +1529,11 @@ def apply_audio_project(
             true_peak_dbtp = float(raw_peak)
         dialogue_gain_db = 0.0
     dialogue_sec = round(time.perf_counter() - _dialogue_started, 3)
+    speech_intervals = build_speech_intervals(
+        transcript,
+        merge_pause_sec=(0.22 if ducking_mode == "tight_adaptive" else 0.40),
+        audio_envelope=audio_envelope,
+    )
 
     if use_normalized_wav:
         effective_lufs = measured_lufs
@@ -1521,21 +1571,28 @@ def apply_audio_project(
         )
     )
     if _multi_track_playlist:
-        _total_start = min(float(pl.start_sec) for pl, _loc in resolved_music)
-        _total_end = max(
-            float(pl.end_sec) if pl.end_sec != 0.0 else edited_duration
-            for pl, _loc in resolved_music
+        explicit_spans = _explicit_music_block_spans(
+            resolved_music,
+            edited_duration,
         )
-        _total_end = min(_total_end, edited_duration)
-        _track_span = max(0.0, _total_end - _total_start) / len(resolved_music)
-        for _idx in range(len(resolved_music)):
-            _span_start = _total_start + _idx * _track_span
-            _span_end = (
-                _total_end
-                if _idx == len(resolved_music) - 1
-                else _span_start + _track_span
+        if explicit_spans is not None:
+            music_block_spans = explicit_spans
+        else:
+            _total_start = min(float(pl.start_sec) for pl, _loc in resolved_music)
+            _total_end = max(
+                float(pl.end_sec) if pl.end_sec != 0.0 else edited_duration
+                for pl, _loc in resolved_music
             )
-            music_block_spans[_idx] = (_span_start, _span_end)
+            _total_end = min(_total_end, edited_duration)
+            _track_span = max(0.0, _total_end - _total_start) / len(resolved_music)
+            for _idx in range(len(resolved_music)):
+                _span_start = _total_start + _idx * _track_span
+                _span_end = (
+                    _total_end
+                    if _idx == len(resolved_music) - 1
+                    else _span_start + _track_span
+                )
+                music_block_spans[_idx] = (_span_start, _span_end)
     _music_started = time.perf_counter()
     music_uids = [
         _unique_id(placement.asset_id, used_ids)

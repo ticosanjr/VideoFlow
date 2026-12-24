@@ -39,7 +39,7 @@ vf-captions render ./captions/projeto.kdenlive ./captions/preview.mp4 --mode pre
 ## MCP (5 tools)
 
 - `captions_health` — FFmpeg, melt, NVENC, fontes, ASR e versões.
-- `captions_presets` — 5 estilos elegantes 16:9/9:16 (legados opcionais).
+- `captions_presets` — 18 estilos elegantes 16:9/9:16 (legados opcionais).
 - `captions_suggest_smart` — momentos-chave somente leitura.
 - `captions_generate` — gera `.ass`/`.srt`, manifesto e `.kdenlive`.
 - `captions_render` — render opt-in via `melt`.
@@ -47,7 +47,12 @@ vf-captions render ./captions/projeto.kdenlive ./captions/preview.mp4 --mode pre
 ## Estilos
 
 - `editorial_gold`, `opus_punch`, `cyber_neon`, `cinema_pill`,
-  `mono_terminal`: cada um resolve automaticamente 16:9 ou 9:16.
+  `mono_terminal`, `minimal_clean`, `viral_box`, `studio_serif`,
+  `bold_impact`, `podcast_warm`, `crimson_alert`, `mint_glass`:
+  cada um resolve automaticamente 16:9 ou 9:16.
+- Presets modernos WCAG AAA (`>= 7.0:1` em texto base e destaque ativo):
+  `obsidian_amber`, `royal_electric`, `emerald_dark`, `sunset_coral`,
+  `ivory_editorial` (cartão claro com `BorderStyle=3`) e `lavender_night`.
 - `auto`: horizontal → `editorial_gold`; vertical → `opus_punch`.
 - Legados `yt_*`/`short_*` continuam aceitos por `preset` e aparecem em
   `captions_presets` com `include_legacy=True`.

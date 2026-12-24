@@ -336,9 +336,9 @@ def _project(
                         },
                         {
                             "frame_offset": 30,
-                            "x": 100,
+                            "x": -100,
                             "y": 0,
-                            "width": 1280,
+                            "width": 1380,
                             "height": 720,
                         },
                     ],

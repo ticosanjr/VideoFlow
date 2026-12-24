@@ -222,3 +222,20 @@ def test_pipeline_extracts_b_roll_source_paths_from_job_state(
         ],
     )
     assert source_broll_paths_from_job_state(job) == [source.resolve()]
+
+
+
+def test_partition_windows_respects_min_sec_for_13s_source() -> None:
+    windows = source_slicer._partition_windows(
+        13.0,
+        min_sec=5.0,
+        max_sec=6.0,
+        max_clips=12,
+    )
+    assert windows
+    assert len(windows) == 2
+    for start, end in windows:
+        assert start >= 0.0
+        assert end <= 13.0
+        assert end - start >= 5.0
+        assert end - start <= 6.0

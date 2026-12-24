@@ -300,7 +300,10 @@ def load_audio_envelope(
         target = _resolve_bus_path(source, source.audio_envelope_path)
         if not target.is_file():
             return None
-        return read_json_model(target, AudioEnvelope)
+        try:
+            return read_json_model(target, AudioEnvelope)
+        except (OSError, ValueError, ValidationError):
+            return None
     path = Path(source).expanduser()
     if not path.is_file():
         return None

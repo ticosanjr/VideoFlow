@@ -238,12 +238,24 @@ def load_vault_enum(value: VaultEnumCatalog | Mapping[str, Any]) -> VaultEnumCat
         raise PlannerError("invalid_vault_catalog", str(exc)) from exc
 
 
-def _vault_command(workspace: Path, *args: str) -> list[str]:
+def _vault_command(
+    workspace: Path,
+    *args: str,
+    runner: WorkerRunner | None = None,
+) -> list[str]:
+    package_dir = workspace / "packages" / "vf-vault"
+    if runner is None and run_worker_json is _DEFAULT_RUN_WORKER_JSON:
+        return _cli_bridge.build_worker_command(
+            package_dir,
+            "vf-vault",
+            "vf_vault.cli",
+            args,
+        )
     return [
         "uv",
         "run",
         "--project",
-        str(workspace / "packages" / "vf-vault"),
+        str(package_dir),
         "vf-vault",
         *args,
     ]
@@ -304,7 +316,11 @@ def fetch_vault_enum(
         if workspace_root is not None
         else default_workspace_root()
     )
-    command = _vault_command(workspace, "catalog-enum")
+    command = _vault_command(
+        workspace,
+        "catalog-enum",
+        runner=worker_runner,
+    )
     if str(vault_data_dir).strip():
         command.extend(["--data-dir", str(vault_data_dir)])
     payload = _call_worker(worker_runner, command, workspace=workspace)
@@ -581,6 +597,7 @@ def _query_candidates(
         "--request-json",
         str(request_path),
         "--no-embed",
+        runner=runner,
     )
     if str(vault_data_dir).strip():
         command.extend(["--data-dir", str(vault_data_dir)])
@@ -800,6 +817,10 @@ def build_planner_brief(
         orientation = "any"
     broll_external_fallback = bool(resolved_recipe.broll_enabled)
     windows: list[PlannerWindow] = []
+    query_cache: dict[
+        tuple[str, str],
+        list[tuple[float, PlannerCandidate]],
+    ] = {}
     with tempfile.TemporaryDirectory(prefix="vf_planner_query_") as temp_dir:
         request_dir = Path(temp_dir)
         request_counter = 0
@@ -812,20 +833,24 @@ def build_planner_brief(
             ):
                 scored: list[tuple[float, PlannerCandidate]] = []
                 for media_type in _BROLL_MEDIA_TYPES:
-                    request_counter += 1
-                    scored.extend(
-                        _query_candidates(
+                    query_text = text or resolved_recipe.name
+                    cache_key = (media_type, query_text)
+                    cached_scored = query_cache.get(cache_key)
+                    if cached_scored is None:
+                        request_counter += 1
+                        cached_scored = _query_candidates(
                             workspace=workspace,
                             vault_data_dir=vault_data_dir,
                             runner=runner,
                             media_type=media_type,
-                            query=text or resolved_recipe.name,
+                            query=query_text,
                             orientation=orientation,
                             limit=limit,
                             request_dir=request_dir,
                             request_index=request_counter,
                         )
-                    )
+                        query_cache[cache_key] = cached_scored
+                    scored.extend(cached_scored)
                 scored.sort(
                     key=lambda pair: (
                         -pair[0],

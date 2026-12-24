@@ -514,9 +514,24 @@ def _aligned_sentence(
     )
 
 
+def _source_cache_signature(
+    source_video: Path | None,
+    transcript: EditedTranscript,
+) -> str:
+    if source_video is not None:
+        try:
+            resolved = Path(source_video).expanduser().resolve()
+            stat = resolved.stat()
+            return f"{resolved}|{stat.st_size}|{stat.st_mtime_ns}"
+        except OSError:
+            pass
+    return str(getattr(transcript, "source_video", "") or "")
+
+
 def _cache_key(
     model_id: str,
     sentence: EditedSentence,
+    source_sig: str = "",
 ) -> str:
     text = " ".join(word.word for word in sentence.words)
     payload = json.dumps(
@@ -525,6 +540,7 @@ def _cache_key(
             round(sentence.source_start_sec, 3),
             round(sentence.source_end_sec, 3),
             text,
+            source_sig,
         ],
         ensure_ascii=False,
     )
@@ -699,6 +715,7 @@ def _textual_reuse_spans(
     def is_free(start: int) -> bool:
         return all(start + offset not in used for offset in range(count))
 
+    by_window: dict[tuple[str, ...], list[int]] | None = None
     if index_cache is not None:
         by_window = index_cache.get(count)
         if by_window is None:
@@ -721,9 +738,14 @@ def _textual_reuse_spans(
             key=lambda start: abs(pool[start][1] - sentence.source_start_sec),
         )
     else:
-        occurrences = sum(
-            1 for start in range(len(pool) - count + 1) if pool_keys[start : start + count] == keys
-        )
+        if by_window is not None:
+            occurrences = len(by_window.get(tuple(keys), ()))
+        else:
+            occurrences = sum(
+                1
+                for start in range(len(pool) - count + 1)
+                if pool_keys[start : start + count] == keys
+            )
         unique_long = count >= 4 and occurrences == 1
         best_ratio = 0.0
         best_distance = 0.0
@@ -733,7 +755,10 @@ def _textual_reuse_spans(
             distance = abs(pool[start][1] - sentence.source_start_sec)
             if distance > 15.0 and not unique_long:
                 continue
-            ratio = SequenceMatcher(None, keys, pool_keys[start : start + count]).ratio()
+            matcher = SequenceMatcher(None, keys, pool_keys[start : start + count])
+            if matcher.quick_ratio() < 0.85:
+                continue
+            ratio = matcher.ratio()
             if ratio >= 0.85 and (
                 ratio > best_ratio or (ratio == best_ratio and distance < best_distance)
             ):
@@ -973,6 +998,7 @@ def align_transcript_ranges(
             "reason": "off",
         }
     windows = list(ranges) or [(0.0, transcript.edited_duration_sec)]
+    source_sig = _source_cache_signature(source_video, transcript)
     sentences = [sentence.model_copy(deep=True) for sentence in transcript.sentences]
     pool, pool_status = _load_cut_aligned_words(cut_aligned_words_path)
     pool_reuse_reason = pool_status or (
@@ -1051,7 +1077,7 @@ def align_transcript_ranges(
         if index in embedded_ctc or index in reused_spans:
             continue
         sentence = transcript.sentences[index]
-        key = _cache_key(MODEL_ID, sentence)
+        key = _cache_key(MODEL_ID, sentence, source_sig)
         spans = _cache_entry_spans(cache.get(key))
         if spans is not None:
             cached_spans[index] = spans
@@ -1261,7 +1287,7 @@ def align_transcript_ranges(
                 sample_rate,
                 [word.word for word in sentence.words],
             )
-            key = _cache_key(MODEL_ID, sentence)
+            key = _cache_key(MODEL_ID, sentence, source_sig)
             cache[key] = {
                 "spans": [[start, end] for start, end in spans],
                 "window_start": window_start,

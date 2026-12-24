@@ -2707,3 +2707,54 @@ def test_split_screen_auto_loads_broll_manifest_media(
     assets_by_id = {asset["asset_id"]: asset for asset in payload["assets"]}
     v2_assets = [assets_by_id[clip["asset_id"]] for clip in tracks["V2"]["clips"]]
     assert any(Path(asset["path"]).suffix == ".mkv" for asset in v2_assets)
+
+
+def test_v2_broll_short_clips_have_slot_ken_burns_keyframes(
+    tmp_path: Path,
+) -> None:
+    video = _make_video(tmp_path / "kb_base.mp4", color="blue")
+    green = _make_video(tmp_path / "kb_bottom.mp4", color="green")
+    job_path = _job_multi_cut(tmp_path, video, cuts=2)
+    result = create_short_project(
+        output_dir=tmp_path / "kb_out",
+        start_sec=0.0,
+        end_sec=8.0,
+        job_state_path=job_path,
+        layout="split_screen",
+        bottom_media_path=str(green),
+        track_face=False,
+        short_name="kb_short",
+    )
+    payload = json.loads(
+        Path(result.base_timeline_path).read_text(encoding="utf-8-sig")
+    )
+    tracks = {
+        track["name"]: track
+        for track in payload["tracks"]
+        if track["kind"] == "video"
+    }
+    assert tracks["V2"]["clips"]
+    for clip in tracks["V2"]["clips"]:
+        keyframes = clip["transform_keyframes"]
+        assert len(keyframes) >= 2
+        rects = {
+            (
+                int(item["x"]),
+                int(item["y"]),
+                int(item["width"]),
+                int(item["height"]),
+            )
+            for item in keyframes
+        }
+        assert len(rects) >= 2
+        for item in keyframes:
+            x = int(item["x"])
+            y = int(item["y"])
+            w = int(item["width"])
+            h = int(item["height"])
+            assert y >= 960
+            assert x <= 0
+            assert x + w >= 1080
+            assert y + h >= 1920
+    report = validate_kdenlive_file(Path(result.kdenlive_path))
+    assert report["ok"] is True

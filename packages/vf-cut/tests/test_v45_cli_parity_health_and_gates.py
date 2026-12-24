@@ -2401,9 +2401,14 @@ def test_verify_incremental_combined_trim_and_middle_drop(
         float(item.get("edit_sec", -1.0)) == 49.11
         for item in second.heard_repetitions
     )
-    # Echo exactly at the new junction (edited 24.0 s) is heard.
-    assert any(
+    # Boundary echo exactly at the new junction (edited 24.0 s)
+    # is deduplicated; the intra-chunk repeat at 24.11 s stays.
+    assert not any(
         float(item.get("edit_sec", -1.0)) == 24.0
+        for item in second.heard_repetitions
+    )
+    assert any(
+        float(item.get("edit_sec", -1.0)) == 24.11
         for item in second.heard_repetitions
     )
 
@@ -3194,3 +3199,152 @@ def test_high_vad_content_clip_is_protected_from_acoustic_hallucination() -> Non
     asr._mark_clip_flags([protected, isolated_low_vad])
     assert "HALLUCINATION" not in protected.flags
     assert "HALLUCINATION" in isolated_low_vad.flags
+
+
+def test_phase1_protocol_run_convergence_and_stagnation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vf_core.decup_protocol import DecupRequest
+
+    info = _fake_media(tmp_path)
+    clips = [
+        _word_clip(1, "alfa beta gama delta", 0.0, 1.5),
+        _word_clip(2, "outra fala unica aqui", 1.8, 3.2),
+    ]
+    work = tmp_path / "work_protocol_convergence"
+    _write_work_files(work, info, clips)
+    planner.build_cut_plan(work, clips=clips, inspect_long_gaps=False)
+    report = work / "verify_report.json"
+    script = work / "verify_script.md"
+    report.write_text("{}\n", encoding="utf-8")
+    script.write_text("# verify\n", encoding="utf-8")
+    calls: list[dict[str, object]] = []
+    unloaded: list[bool] = []
+
+    def fake_analyze(
+        _video_path: str,
+        work_dir: str = "",
+        **_kwargs: object,
+    ) -> dict[str, object]:
+        return {"ok": True, "work_dir": work_dir or str(work)}
+
+    monkeypatch.setattr(cli, "_analyze_impl", fake_analyze)
+    monkeypatch.setattr(
+        cli.asr,
+        "unload_asr_models",
+        lambda: unloaded.append(True),
+    )
+
+    def stagnant_plan(
+        work_dir: str,
+        **kwargs: object,
+    ) -> dict[str, object]:
+        calls.append({"work_dir": work_dir, **kwargs})
+        return {
+            "ok": True,
+            "status": "needs_review",
+            "verify_passed": False,
+            "repetition_gate_passed": False,
+            "export_blocked": True,
+            "blocking_reasons": [
+                "verify_not_passed",
+                "repetition_gate_failed",
+            ],
+            "plan_path": str(work / "cut_plan.json"),
+            "residual_repetitions": [
+                {"kind": "internal_restart", "sentence_ids": [1]}
+            ],
+            "pending_heard_repetitions": [],
+            "destructive_drop_warnings": [],
+            "verify_summary": {
+                "plan_signature": "stable-signature",
+                "verify_report_path": str(report),
+                "verify_script_path": str(script),
+            },
+        }
+
+    monkeypatch.setattr(cli, "_plan_impl", stagnant_plan)
+    request = DecupRequest(
+        engine="vf_cut",
+        video_path=info.path,
+        work_dir=str(work),
+        output_dir=str(tmp_path / "out_stagnant"),
+        auto_approve_clean=True,
+        update_mode="replace",
+    )
+    result = cli._run_protocol(request)
+    assert result.status == "needs_review"
+    assert result.review_summary["convergence_passes"] == 2
+    assert result.review_summary["stagnated"] is True
+    assert len(calls) == 2
+    assert calls[0]["auto_apply_safe_actions"] is True
+    assert calls[0]["update_mode"] == "replace"
+    assert calls[1]["update_mode"] == "merge"
+    assert unloaded == [True]
+
+    calls.clear()
+    pass_number = {"value": 0}
+
+    def converging_plan(
+        work_dir: str,
+        **kwargs: object,
+    ) -> dict[str, object]:
+        calls.append({"work_dir": work_dir, **kwargs})
+        pass_number["value"] += 1
+        if pass_number["value"] == 1:
+            return {
+                "ok": True,
+                "status": "needs_review",
+                "verify_passed": False,
+                "repetition_gate_passed": False,
+                "export_blocked": True,
+                "blocking_reasons": [
+                    "verify_not_passed",
+                    "repetition_gate_failed",
+                ],
+                "plan_path": str(work / "cut_plan.json"),
+                "residual_repetitions": [
+                    {"kind": "internal_restart", "sentence_ids": [1]}
+                ],
+                "pending_heard_repetitions": [],
+                "destructive_drop_warnings": [],
+                "verify_summary": {
+                    "plan_signature": "first-signature",
+                    "verify_report_path": str(report),
+                    "verify_script_path": str(script),
+                },
+            }
+        return {
+            "ok": True,
+            "status": "ok",
+            "verify_passed": True,
+            "repetition_gate_passed": True,
+            "export_blocked": False,
+            "blocking_reasons": [],
+            "plan_path": str(work / "cut_plan.json"),
+            "residual_repetitions": [],
+            "pending_heard_repetitions": [],
+            "destructive_drop_warnings": [],
+            "verify_summary": {
+                "plan_signature": "converged-signature",
+                "verify_report_path": str(report),
+                "verify_script_path": str(script),
+            },
+        }
+
+    monkeypatch.setattr(cli, "_plan_impl", converging_plan)
+    monkeypatch.setattr(
+        cli,
+        "_export_impl",
+        lambda *_args, **_kwargs: {"ok": True, "outputs": []},
+    )
+    converged = cli._run_protocol(
+        request.model_copy(
+            update={"output_dir": str(tmp_path / "out_converged")}
+        )
+    )
+    assert converged.status == "completed"
+    assert converged.review_summary["convergence_passes"] == 2
+    assert converged.review_summary["stagnated"] is False
+    assert len(calls) == 2

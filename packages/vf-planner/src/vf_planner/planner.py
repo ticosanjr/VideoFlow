@@ -71,6 +71,7 @@ def edit_plan_schema() -> dict[str, Any]:
             "source": {
                 "enum": ["vault_id", "vault_tags", "b_roll_source"],
             },
+            "kind": {"enum": ["video", "image", "auto"]},
             "vault_asset_id": number_or_null,
             "required_tags": {
                 "type": "array",
@@ -152,6 +153,14 @@ def edit_plan_schema() -> dict[str, Any]:
             "enabled": {"type": "boolean"},
             "mode": {"enum": ["off", "smart", "full"]},
             "safe_area_enforced": {"type": "boolean"},
+            "style_rotation": {
+                "type": "array",
+                "items": {"type": "string"},
+            },
+            "size_rotation": {
+                "type": "array",
+                "items": {"type": "string"},
+            },
         },
     )
     return {
@@ -331,16 +340,53 @@ def _allowed_values_text(values: Sequence[object]) -> str:
     return rendered or "(nenhum)"
 
 
+def _brief_candidate_ids(brief: PlannerBrief | None) -> set[int]:
+    if brief is None:
+        return set()
+    return {
+        int(candidate.asset_id)
+        for window in brief.windows
+        for candidate in window.candidates
+    }
+
+
 def _strict_plan_violations(
     plan: EditPlan,
     catalog: VaultEnumCatalog,
     recipe: RecipeSpec,
     edited_duration_sec: float,
+    brief_candidate_ids: set[int] | None = None,
 ) -> list[EditPlanViolation]:
     duration = float(edited_duration_sec)
-    violations = list(
+    brief_ids = {int(asset_id) for asset_id in (brief_candidate_ids or ())}
+    base_violations = list(
         validate_edit_plan(plan, recipe, catalog, duration)
     )
+    if brief_ids:
+        filtered: list[EditPlanViolation] = []
+        for violation in base_violations:
+            if (
+                violation.code == "asset_not_in_vault_enum"
+                and violation.field_path.startswith("brolls[")
+            ):
+                raw_index = violation.field_path[
+                    len("brolls[") :
+                ].split("]", 1)[0]
+                try:
+                    broll_index = int(raw_index)
+                except ValueError:
+                    broll_index = -1
+                if (
+                    0 <= broll_index < len(plan.brolls)
+                    and plan.brolls[broll_index].vault_asset_id is not None
+                    and int(plan.brolls[broll_index].vault_asset_id)
+                    in brief_ids
+                ):
+                    continue
+            filtered.append(violation)
+        violations = filtered
+    else:
+        violations = base_violations
     seen = {
         (violation.code, violation.field_path)
         for violation in violations
@@ -409,6 +455,8 @@ def _strict_plan_violations(
                 continue
             asset_id = int(raw_id)
             if asset_id in allowed_ids:
+                continue
+            if not required_list and asset_id in brief_ids:
                 continue
             if (
                 not required_list
@@ -620,7 +668,7 @@ def _debug_path(
     output_dir: Path | str | None,
     output_path: Path | str | None,
     edit_plan_path: Path | str | None,
-) -> Path:
+) -> Path | None:
     if output_dir is not None:
         return Path(output_dir).expanduser() / "edit_plan_failed_debug.json"
     plan_path = _output_path(
@@ -630,19 +678,21 @@ def _debug_path(
     )
     if plan_path is not None:
         return plan_path.parent / "edit_plan_failed_debug.json"
-    return Path.cwd() / "edit_plan_failed_debug.json"
+    return None
 
 
 def _write_debug(
     *,
-    path: Path,
+    path: Path | None,
     error_code: str,
     message: str,
     attempts: Sequence[Mapping[str, Any]],
     violations: Sequence[EditPlanViolation] | None = None,
     brief: PlannerBrief | None = None,
     extra: Mapping[str, Any] | None = None,
-) -> Path:
+) -> Path | None:
+    if path is None:
+        return None
     payload: dict[str, Any] = {
         "schema_version": 1,
         "error_code": error_code,
@@ -670,11 +720,12 @@ def _run_repair_loop(
     validation_duration: float,
     schema: Mapping[str, Any],
     retry_budget: int,
-    debug_path: Path,
+    debug_path: Path | None,
     extra_debug: Mapping[str, Any] | None = None,
 ) -> EditPlan:
     messages: list[dict[str, str]] = build_messages(brief)
     attempts: list[dict[str, Any]] = []
+    brief_candidate_ids = _brief_candidate_ids(brief)
     total_attempts = retry_budget + 1
     for attempt_number in range(1, total_attempts + 1):
         try:
@@ -732,6 +783,7 @@ def _run_repair_loop(
                 vault,
                 recipe,
                 validation_duration,
+                brief_candidate_ids=brief_candidate_ids,
             )
         if not violations and plan is not None:
             return plan
@@ -967,6 +1019,7 @@ def _merge_window_plans(
     duration: float,
     recipe: RecipeSpec,
     vault: VaultEnumCatalog,
+    brief_candidate_ids: set[int] | None = None,
 ) -> EditPlan:
     if not plans:
         raise PlannerError(
@@ -1029,23 +1082,41 @@ def _merge_window_plans(
                 }
             )
         ]
+    merged_brolls = _sort_and_resolve_overlaps(
+        brolls,
+        bounds=tuple(float(value) for value in recipe.broll_duration_sec),
+    )
+    merged_mographs = _sort_and_resolve_overlaps(
+        mographs,
+        bounds=tuple(
+            float(value) for value in recipe.mograph_duration_sec
+        ),
+    )
+    valid_visual_slots = {
+        str(item.slot_id)
+        for item in (*merged_brolls, *merged_mographs)
+    }
+    sanitized_sfx = _sanitize_merged_sfx(
+        sfx,
+        recipe=recipe,
+        vault=vault,
+    )
+    sanitized_sfx = [
+        item.model_copy(update={"linked_slot_id": ""})
+        if item.linked_slot_id
+        and item.linked_slot_id not in valid_visual_slots
+        else item
+        for item in sanitized_sfx
+    ]
     merged = plans[0].model_copy(
         update={
             "recipe_slug": recipe.slug,
             "aspect_preset": recipe.aspect_preset,
             "edited_duration_sec": round(float(duration), 6),
-            "brolls": _sort_and_resolve_overlaps(
-                brolls,
-                bounds=tuple(float(value) for value in recipe.broll_duration_sec),
-            ),
-            "mographs": _sort_and_resolve_overlaps(
-                mographs,
-                bounds=tuple(
-                    float(value) for value in recipe.mograph_duration_sec
-                ),
-            ),
+            "brolls": merged_brolls,
+            "mographs": merged_mographs,
             "camera_fx": _sort_and_resolve_overlaps(camera_fx),
-            "sfx": _sanitize_merged_sfx(sfx, recipe=recipe, vault=vault),
+            "sfx": sanitized_sfx,
             "music": merged_music,
         }
     )
@@ -1054,6 +1125,7 @@ def _merge_window_plans(
         vault,
         recipe,
         float(duration),
+        brief_candidate_ids=brief_candidate_ids,
     )
     if violations:
         raise PlannerError(
@@ -1078,7 +1150,7 @@ def _generate_windowed_edit_plan(
     target: Any,
     retry_budget: int,
     max_candidates_per_window: int,
-    debug_path: Path,
+    debug_path: Path | None,
     output_dir: Path | str | None,
     output_path: Path | str | None,
     edit_plan_path: Path | str | None,
@@ -1097,6 +1169,7 @@ def _generate_windowed_edit_plan(
     schema = edit_plan_schema()
     window_plans: list[EditPlan] = []
     recent_assets: list[dict[str, Any]] = []
+    brief_candidate_ids = _brief_candidate_ids(brief)
     for start, end in _planning_window_ranges(float(duration)):
         if brief is not None:
             window_brief = _slice_brief_for_window(
@@ -1120,6 +1193,7 @@ def _generate_windowed_edit_plan(
                 win_end=end,
                 recent_assets=recent_assets,
             )
+        brief_candidate_ids.update(_brief_candidate_ids(window_brief))
         plan = _run_repair_loop(
             target=target,
             brief=window_brief,
@@ -1138,6 +1212,7 @@ def _generate_windowed_edit_plan(
         duration=float(duration),
         recipe=recipe,
         vault=resolved_vault,
+        brief_candidate_ids=brief_candidate_ids,
     )
     plan_path = _output_path(
         output_dir=output_dir,
@@ -1429,6 +1504,7 @@ def validate_plan_payload(
         resolved_vault,
         resolved_recipe,
         duration,
+        brief_candidate_ids=_brief_candidate_ids(resolved_brief),
     )
     return {
         "ok": not violations,

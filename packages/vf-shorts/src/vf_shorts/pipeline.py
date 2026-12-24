@@ -39,6 +39,17 @@ from vf_core.envelope import (
     compile_envelope_kdenlive,
     map_edited_window_to_source,
 )
+from vf_core.face_framing import (
+    FALLBACK_BOX_H_NORM,
+    FALLBACK_BOX_W_NORM,
+    FALLBACK_CY_NORM,
+    FaceAnchor,
+    compute_cover_crop_box,
+    compute_qtblend_cover_rect,
+    face_anchor_from_box,
+    fallback_face_anchor,
+    stabilize_face_anchors,
+)
 from vf_core.ffmpeg import (
     CoreMediaError,
     atomic_replace_with_lock_fallback,
@@ -54,6 +65,7 @@ from vf_core.kdenlive import (
     KdenliveProfile,
     KdenliveTrackSpec,
     KdenliveTransformKeyframe,
+    build_slot_ken_burns_keyframes,
 )
 from vf_core.mcp_common import resolve_job_profile
 from vf_core.melt import MeltRenderResult, render_kdenlive_mp4
@@ -809,6 +821,43 @@ def _static_rect(
     }
 
 
+_SLOT_KEN_BURNS_MOTIONS: tuple[str, ...] = (
+    "zoom_in",
+    "zoom_out",
+    "pan_left",
+    "pan_right",
+    "diagonal_kb",
+)
+
+
+def _slot_motion_keyframes(
+    motion_index: int,
+    *,
+    slot_x: int,
+    slot_y: int,
+    slot_w: int,
+    slot_h: int,
+    duration_frames: int,
+    fps: float,
+) -> list[KdenliveTransformKeyframe]:
+    motion = _SLOT_KEN_BURNS_MOTIONS[
+        int(motion_index) % len(_SLOT_KEN_BURNS_MOTIONS)
+    ]
+    raw = build_slot_ken_burns_keyframes(
+        motion,
+        slot_x=int(slot_x),
+        slot_y=int(slot_y),
+        slot_w=int(slot_w),
+        slot_h=int(slot_h),
+        duration_frames=max(1, int(duration_frames)),
+        fps=max(1, int(round(float(fps)))),
+    )
+    return [
+        KdenliveTransformKeyframe.model_validate(item)
+        for item in raw
+    ]
+
+
 def _cover_area_rect(
     *,
     source_width: int,
@@ -828,23 +877,143 @@ def _cover_area_rect(
     """
     if source_width <= 0 or source_height <= 0:
         return _static_rect(origin_x, origin_y, area_width, area_height)
-    scale = max(
-        area_width / source_width,
-        area_height / source_height,
+    anchor = face_anchor_from_box(
+        center_x_frac,
+        center_y_frac,
+        FALLBACK_BOX_W_NORM,
+        FALLBACK_BOX_H_NORM,
     )
-    rect_w = int(round(source_width * scale))
-    rect_h = int(round(source_height * scale))
-    desired_x = int(round(origin_x + area_width / 2.0 - center_x_frac * rect_w))
-    desired_y = int(round(origin_y + area_height / 2.0 - center_y_frac * rect_h))
-    x = max(
-        origin_x + area_width - rect_w,
-        min(origin_x, desired_x),
+    rect_x, rect_y, rect_w, rect_h = compute_qtblend_cover_rect(
+        int(source_width),
+        int(source_height),
+        int(area_width),
+        int(area_height),
+        anchor,
+        target_eye_y_ratio=0.5,
     )
-    y = max(
-        origin_y + area_height - rect_h,
-        min(origin_y, desired_y),
+    return _static_rect(
+        int(origin_x) + int(rect_x),
+        int(origin_y) + int(rect_y),
+        int(rect_w),
+        int(rect_h),
     )
-    return _static_rect(int(x), int(y), rect_w, rect_h)
+
+
+def _anchor_from_face_points(
+    points: Sequence[FaceTrackPoint],
+    *,
+    fallback: FaceAnchor | None = None,
+    used_fallback: bool = False,
+) -> FaceAnchor:
+    if not points:
+        return (fallback or fallback_face_anchor()).model_copy(deep=True)
+    cx = float(statistics.median(point.cx for point in points))
+    cy = float(statistics.median(point.cy for point in points))
+    box_w = float(statistics.median(point.bw for point in points))
+    box_h = float(statistics.median(point.bh for point in points))
+    if box_w > 0.0 and box_h > 0.0:
+        aspect = box_w / box_h
+        if aspect < 0.55:
+            box_h = min(1.0, box_w / 0.60)
+        elif aspect > 1.80:
+            box_w = min(1.0, box_h * 1.70)
+    return face_anchor_from_box(
+        cx,
+        cy,
+        box_w,
+        box_h,
+        confidence=1.0,
+        sample_count=len(points),
+        used_fallback=used_fallback,
+    )
+
+
+def _global_face_prior(
+    scene_map_obj: SceneMap | None,
+    *,
+    scene_map_speaker_x: float | None,
+    speaker_x_hint: float | None,
+) -> FaceAnchor | None:
+    raw_x: Any = scene_map_speaker_x
+    if raw_x is None:
+        raw_x = speaker_x_hint
+    if raw_x is None and scene_map_obj is not None:
+        raw_x = getattr(scene_map_obj, "dominant_speaker_x", None)
+    if raw_x is None:
+        return None
+    try:
+        cx = min(1.0, max(0.0, float(raw_x)))
+    except (TypeError, ValueError):
+        return None
+    raw_y: Any = None
+    if scene_map_obj is not None:
+        raw_y = getattr(scene_map_obj, "dominant_speaker_y", None)
+    try:
+        cy = (
+            min(1.0, max(0.0, float(raw_y)))
+            if raw_y is not None
+            else FALLBACK_CY_NORM
+        )
+    except (TypeError, ValueError):
+        cy = FALLBACK_CY_NORM
+    return FaceAnchor(
+        cx_norm=cx,
+        cy_norm=cy,
+        box_w_norm=FALLBACK_BOX_W_NORM,
+        box_h_norm=FALLBACK_BOX_H_NORM,
+        confidence=0.8,
+        sample_count=1,
+        used_fallback=False,
+    )
+
+
+def _vertical_scale_mult(
+    *,
+    source_width: int,
+    source_height: int,
+    canvas_width: int,
+    canvas_height: int,
+    anchor: FaceAnchor,
+    target_eye_y_ratio: float = 0.40,
+) -> float:
+    _, _, _rect_w, rect_h = compute_qtblend_cover_rect(
+        int(source_width),
+        int(source_height),
+        int(canvas_width),
+        int(canvas_height),
+        anchor,
+        target_eye_y_ratio=target_eye_y_ratio,
+    )
+    if rect_h <= 0 or anchor.cy_norm <= 0.0:
+        return 1.0
+    desired_y = (
+        float(canvas_height) * target_eye_y_ratio
+        - float(anchor.cy_norm) * float(rect_h)
+    )
+    clamped_y = max(
+        float(canvas_height) - float(rect_h),
+        min(0.0, desired_y),
+    )
+    if abs(clamped_y - desired_y) <= max(1.0, float(canvas_height) * 0.01):
+        return 1.0
+    needed = 1.0
+    if anchor.cy_norm < 1.0:
+        needed = max(
+            needed,
+            float(canvas_height)
+            * (1.0 - float(target_eye_y_ratio))
+            / max(1e-6, float(rect_h) * (1.0 - float(anchor.cy_norm))),
+        )
+    if anchor.cy_norm > 0.0:
+        needed = max(
+            needed,
+            float(canvas_height)
+            * float(target_eye_y_ratio)
+            / max(1e-6, float(rect_h) * float(anchor.cy_norm)),
+        )
+    if needed <= 1.005:
+        return 1.0
+    return max(1.05, min(1.50, needed))
 
 
 def _zoom_cover_rect(
@@ -946,52 +1115,67 @@ def _closer_facepip_crop(
     """Closer 9:16 face crop centered on the face with top headroom."""
     sw = max(2, int(source_width))
     sh = max(2, int(source_height))
+    tw = max(2, int(target_width))
+    th = max(2, int(target_height))
     center_x = min(1.0, max(0.0, float(cx)))
     center_y = min(1.0, max(0.0, float(cy)))
-    base_w, base_h, _base_x, _base_y = compute_safe_face_crop(
+    _base_w, base_h, _base_x, _base_y = compute_safe_face_crop(
         sw,
         sh,
-        int(target_width),
-        int(target_height),
+        tw,
+        th,
         cx=center_x,
         cy=center_y,
         bw=float(bw),
         bh=float(bh),
     )
-    divisor = gcd(max(1, int(target_width)), max(1, int(target_height)))
-    ratio_w = max(1, int(target_width) // divisor)
-    ratio_h = max(1, int(target_height) // divisor)
-    if ratio_w % 2 or ratio_h % 2:
-        ratio_w *= 2
-        ratio_h *= 2
-    zoom = max(1.01, float(zoom_factor))
-    desired_h = max(1.0, float(base_h) / zoom)
-    steps = max(1, int(round(desired_h / max(1, ratio_h))))
-    crop_w = max(2, min(sw, int(ratio_w) * steps))
-    crop_h = max(2, min(sh, int(ratio_h) * steps))
-    if crop_w % 2:
-        crop_w -= 1
-    if crop_h % 2:
-        crop_h -= 1
-    if crop_w > sw:
-        crop_w = sw - (sw % 2)
-    if crop_h > sh:
-        crop_h = sh - (sh % 2)
-    crop_w = max(2, crop_w)
-    crop_h = max(2, crop_h)
-    crop_x = int(round(center_x * sw - crop_w / 2.0))
-    crop_x = max(0, min(max(0, sw - crop_w), crop_x))
+    zoom_factor_value = max(1.01, float(zoom_factor))
+    desired_h = max(2.0, float(base_h) / zoom_factor_value)
+    anchor = face_anchor_from_box(
+        center_x,
+        center_y,
+        float(bw),
+        float(bh),
+    )
+    _x0, _y0, _cover_w, cover_h = compute_cover_crop_box(
+        sw,
+        sh,
+        tw,
+        th,
+        anchor,
+        target_eye_y_ratio=0.5,
+        zoom=1.0,
+    )
+    zoom = max(1.0, float(cover_h) / desired_h)
+    _x, _y, crop_w, crop_h = compute_cover_crop_box(
+        sw,
+        sh,
+        tw,
+        th,
+        anchor,
+        target_eye_y_ratio=0.5,
+        zoom=zoom,
+    )
     face_h = (
         float(bh) * sh
         if float(bh) > 0
         else (0.25 * sh if float(bw) <= 0 else float(bw) * sw)
     )
     face_top = center_y * sh - face_h / 2.0
-    crop_y = int(
-        round(face_top - max(0.0, min(0.5, float(headroom_frac))) * crop_h)
+    headroom = max(0.0, min(0.5, float(headroom_frac)))
+    desired_y = face_top - headroom * float(crop_h)
+    eye_ratio = (center_y * sh - desired_y) / max(1.0, float(crop_h))
+    eye_ratio = min(1.0, max(0.0, eye_ratio))
+    crop_x, crop_y, crop_w, crop_h = compute_cover_crop_box(
+        sw,
+        sh,
+        tw,
+        th,
+        anchor,
+        target_eye_y_ratio=eye_ratio,
+        zoom=zoom,
     )
-    crop_y = max(0, min(max(0, sh - crop_h), crop_y))
-    return crop_w, crop_h, crop_x, crop_y
+    return int(crop_w), int(crop_h), int(crop_x), int(crop_y)
 
 
 def _compute_screen_only_crop(
@@ -1247,6 +1431,7 @@ def _prepare_screen_split_clip(
     graph_parts = [
         f"crop={int(crop_w)}:{int(crop_h)}:{int(crop_x)}:{int(crop_y)}",
         f"scale={int(target_width)}:{int(bottom_h)}:flags=lanczos",
+        "setsar=1",
         f"fps={float(fps):.6f}",
     ]
     if border_color and int(border_thickness) > 0:
@@ -1425,7 +1610,7 @@ def _prepare_bottom_cover_clip(
             f"zoompan=z='{zoom_expr}':"
             "x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
             f"d=1:s={width}x{height}:fps={frame_rate:.6f},"
-            "format=yuv420p"
+            "setsar=1,format=yuv420p"
         )
     else:
         duration_expr = f"{max(0.1, float(motion_duration)):.6f}"
@@ -1449,7 +1634,7 @@ def _prepare_bottom_cover_clip(
             pan_prefix += f",{tpad_filter}"
         graph = (
             f"{pan_prefix},"
-            f"fps={frame_rate:.6f},format=yuv420p"
+            f"setsar=1,fps={frame_rate:.6f},format=yuv420p"
         )
 
     dest_mkv.parent.mkdir(parents=True, exist_ok=True)
@@ -1716,25 +1901,41 @@ def _closer_split_presenter_crop(
         and sh == 1080
         and abs(ratio - (1080.0 / 960.0)) <= 0.01
     ):
-        crop_w, crop_h = 944, 840
+        desired_h = 840.0
     else:
-        crop_h = min(sh, _even_round(sh * 0.78))
-        if crop_h > sh:
-            crop_h = max(2, sh - (sh % 2))
-        crop_w = min(sw, _even_round(crop_h * ratio))
-        if crop_w > sw:
-            crop_w = max(2, sw - (sw % 2))
+        desired_h = float(min(sh, _even_round(sh * 0.78)))
     center_x = min(1.0, max(0.0, float(cx)))
     center_y = min(1.0, max(0.0, float(cy)))
-    crop_x = int(round(center_x * sw - crop_w / 2.0))
-    crop_x = max(0, min(max(0, sw - crop_w), crop_x))
-    crop_y = int(round(center_y * sh - crop_h * 0.42))
-    crop_y = max(0, min(max(0, sh - crop_h), crop_y))
+    anchor = face_anchor_from_box(
+        center_x,
+        center_y,
+        FALLBACK_BOX_W_NORM,
+        FALLBACK_BOX_H_NORM,
+    )
+    _x0, _y0, _cover_w, cover_h = compute_cover_crop_box(
+        sw,
+        sh,
+        tw,
+        th,
+        anchor,
+        target_eye_y_ratio=0.42,
+        zoom=1.0,
+    )
+    zoom = max(1.0, float(cover_h) / max(2.0, desired_h))
+    crop_x, crop_y, crop_w, crop_h = compute_cover_crop_box(
+        sw,
+        sh,
+        tw,
+        th,
+        anchor,
+        target_eye_y_ratio=0.42,
+        zoom=zoom,
+    )
     return KdenliveCropSpec(
-        left=crop_x,
-        top=crop_y,
-        right=max(0, sw - crop_x - crop_w),
-        bottom=max(0, sh - crop_y - crop_h),
+        left=int(crop_x),
+        top=int(crop_y),
+        right=max(0, sw - int(crop_x) - int(crop_w)),
+        bottom=max(0, sh - int(crop_y) - int(crop_h)),
     )
 
 
@@ -2087,11 +2288,11 @@ def _prepare_bottom_video_blurbg(
         "[0:v]split=2[a][b];"
         f"[a]scale={int(width)}:{int(height)}:"
         "force_original_aspect_ratio=increase,"
-        f"crop={int(width)}:{int(height)},gblur=sigma=20,"
+        f"crop={int(width)}:{int(height)},setsar=1,gblur=sigma=20,"
         "eq=brightness=-0.3[bg];"
         f"[b]scale={int(width)}:{int(height)}:"
-        "force_original_aspect_ratio=decrease[fg];"
-        "[bg][fg]overlay=(W-w)/2:(H-h)/2,format=yuv420p[v]"
+        "force_original_aspect_ratio=decrease,setsar=1[fg];"
+        "[bg][fg]overlay=(W-w)/2:(H-h)/2,setsar=1,format=yuv420p[v]"
     )
     needs_loop = (
         float(probe.duration_sec) < float(start_sec) + float(duration_sec)
@@ -2561,7 +2762,6 @@ def _rotating_bottom_clips(
     prepared: dict[Path, dict[str, Any]] = {}
     occurrences: dict[Path, int] = {path: 0 for path in paths}
     extension_assets: list[Any] = []
-    rect = _static_rect(0, int(top_h), int(target_width), int(bottom_h))
     clips: list[KdenliveClipItem] = []
     cursor = 0
     next_index = 0
@@ -2614,6 +2814,15 @@ def _rotating_bottom_clips(
                     warnings_out.append(warning)
 
     def _append_clip(entry: dict[str, Any], take: int) -> None:
+        keyframes = _slot_motion_keyframes(
+            len(clips),
+            slot_x=0,
+            slot_y=int(top_h),
+            slot_w=int(target_width),
+            slot_h=int(bottom_h),
+            duration_frames=int(take),
+            fps=fps,
+        )
         clips.append(
             KdenliveClipItem(
                 asset_id=entry["asset_id"],
@@ -2626,11 +2835,7 @@ def _rotating_bottom_clips(
                 duration_frames=take,
                 av_group_key=f"{clean_name}_bottom",
                 crop=entry.get("crop"),
-                transform_keyframes=[
-                    KdenliveTransformKeyframe.model_validate(
-                        dict(entry.get("rect") or rect)
-                    )
-                ],
+                transform_keyframes=keyframes,
             )
         )
 
@@ -2785,7 +2990,7 @@ def _normalize_rotated_bottom(
     height = int(bottom_h)
     graph = (
         f"scale={width}:{height}:force_original_aspect_ratio=increase,"
-        f"crop={width}:{height},format=yuv420p"
+        f"crop={width}:{height},setsar=1,format=yuv420p"
     )
     try:
         expected_duration = float(probe_media(source).duration_sec)
@@ -3240,6 +3445,22 @@ def _prepare_single_bottom_cover(
                 update={"duration_frames": new_previous_duration}
             )
             clips.pop()
+    clips = [
+        clip.model_copy(
+            update={
+                "transform_keyframes": _slot_motion_keyframes(
+                    clip_index,
+                    slot_x=0,
+                    slot_y=int(top_h),
+                    slot_w=int(target_width),
+                    slot_h=int(bottom_h),
+                    duration_frames=int(clip.duration_frames),
+                    fps=float(fps),
+                )
+            }
+        )
+        for clip_index, clip in enumerate(clips)
+    ]
     return asset, clips
 
 
@@ -3899,32 +4120,54 @@ def create_short_project(
             and facepip_source_probe.has_video
             and float(facepip_source_probe.duration_sec) > 0.0
         )
-
-        def _prepare_facepip_task(
-            item: tuple[int, KdenliveClipItem],
-        ) -> dict[str, Any]:
-            pip_index, source_clip = item
+        facepip_fallback_anchor = face_anchor_from_box(
+            pip_face_box[0],
+            pip_face_box[1],
+            pip_face_box[2],
+            pip_face_box[3],
+        )
+        facepip_raw_anchors: list[FaceAnchor] = []
+        for source_clip in source_clips:
+            clip_start = source_clip.timeline_in_frame / _fps_pip
+            clip_end = (
+                source_clip.timeline_in_frame + source_clip.duration_frames
+            ) / _fps_pip
+            clip_points = [
+                point
+                for point in points
+                if clip_start <= float(point.time_sec) < clip_end
+            ]
             if points and tracking_mode != TRACKING_MODE_CENTER:
-                _seg_cx, _seg_cy, _seg_bw, _seg_bh = _segment_face_box(
-                    points,
-                    clip_start=source_clip.timeline_in_frame / _fps_pip,
-                    clip_end=(
-                        source_clip.timeline_in_frame
-                        + source_clip.duration_frames
-                    )
-                    / _fps_pip,
+                facepip_raw_anchors.append(
+                    _anchor_from_face_points(clip_points or points)
                 )
             else:
-                _seg_cx, _seg_cy, _seg_bw, _seg_bh = pip_face_box
+                facepip_raw_anchors.append(
+                    facepip_fallback_anchor.model_copy(deep=True)
+                )
+        facepip_global_prior = _global_face_prior(
+            scene_map_obj,
+            scene_map_speaker_x=scene_map_speaker_x,
+            speaker_x_hint=speaker_x_hint,
+        )
+        facepip_anchors = stabilize_face_anchors(
+            facepip_raw_anchors,
+            facepip_global_prior,
+        )
+
+        def _prepare_facepip_task(
+            item: tuple[int, KdenliveClipItem, FaceAnchor],
+        ) -> dict[str, Any]:
+            pip_index, source_clip, face_anchor = item
             pip_crop = _closer_facepip_crop(
                 source_width,
                 source_height,
                 pip_w,
                 pip_h,
-                cx=_seg_cx,
-                cy=_seg_cy,
-                bw=_seg_bw,
-                bh=_seg_bh,
+                cx=face_anchor.cx_norm,
+                cy=face_anchor.cy_norm,
+                bw=face_anchor.box_w_norm,
+                bh=face_anchor.box_h_norm,
             )
             asset_id = f"{clean_name_early}_facepip_{pip_index}"
             dest = (
@@ -3971,7 +4214,13 @@ def create_short_project(
                     "crop": pip_crop,
                 }
 
-        pip_tasks = list(enumerate(source_clips, start=1))
+        pip_tasks = [
+            (index, source_clip, anchor)
+            for index, (source_clip, anchor) in enumerate(
+                zip(source_clips, facepip_anchors, strict=True),
+                start=1,
+            )
+        ]
         if len(pip_tasks) <= 1:
             pip_results = [
                 _prepare_facepip_task(item) for item in pip_tasks
@@ -4147,61 +4396,105 @@ def create_short_project(
         # uncropped producer is scaled to cover the whole
         # 1080x1920 canvas (never letterboxed by MLT's crop
         # normalizer) and camera_fx composes cleanly on top via
-        # the envelope's base-transform composition.
+        # the envelope's base-transform composition. Clip anchors
+        # are stabilized against the global median to reject false
+        # positive jumps (e.g. screen faces at cx=0.76).
         _fps_ff = sliced_base.profile.fps_num / max(1, sliced_base.profile.fps_den)
         _corner_warned = False
+        _full_face_prior = _global_face_prior(
+            scene_map_obj,
+            scene_map_speaker_x=scene_map_speaker_x,
+            speaker_x_hint=speaker_x_hint,
+        )
+        _native_anchor = fallback_face_anchor()
         new_tracks: list[KdenliveTrackSpec] = []
         for track in sliced_base.tracks:
             if track.kind != "video":
                 new_tracks.append(track)
                 continue
-            clips = []
+            clip_segment_points: list[list[FaceTrackPoint]] = []
+            raw_anchors: list[FaceAnchor] = []
             for clip in track.clips:
                 _clip_start = clip.timeline_in_frame / _fps_ff
                 _clip_end = (clip.timeline_in_frame + clip.duration_frames) / _fps_ff
                 _seg_points = [
                     pt for pt in points if _clip_start <= pt.time_sec < _clip_end
                 ] or points
+                clip_segment_points.append(_seg_points)
                 if preserve_native_framing:
-                    _rect = _cover_area_rect(
-                        source_width=source_width,
-                        source_height=source_height,
-                        area_width=int(target_width),
-                        area_height=int(target_height),
-                        origin_x=0,
-                        origin_y=0,
-                        center_x_frac=0.5,
-                        center_y_frac=0.5,
+                    raw_anchors.append(_native_anchor.model_copy(deep=True))
+                elif _seg_points:
+                    raw_anchors.append(_anchor_from_face_points(_seg_points))
+                else:
+                    raw_anchors.append(
+                        face_anchor_from_box(
+                            speaker_cx_median,
+                            FALLBACK_CY_NORM,
+                            0.0,
+                            0.0,
+                            confidence=0.0,
+                            sample_count=0,
+                            used_fallback=True,
+                        )
                     )
+            stable_anchors = stabilize_face_anchors(
+                raw_anchors,
+                None if preserve_native_framing else _full_face_prior,
+            )
+            clips = []
+            for clip, _seg_points, stable_anchor in zip(
+                track.clips,
+                clip_segment_points,
+                stable_anchors,
+                strict=True,
+            ):
+                if preserve_native_framing:
                     clips.append(
                         clip.model_copy(
                             update={
                                 "crop": None,
-                                "transform_keyframes": [
-                                    KdenliveTransformKeyframe.model_validate(dict(_rect))
-                                ],
+                                "transform_keyframes": _slot_motion_keyframes(
+                                    0,
+                                    slot_x=0,
+                                    slot_y=0,
+                                    slot_w=int(target_width),
+                                    slot_h=int(target_height),
+                                    duration_frames=int(clip.duration_frames),
+                                    fps=_fps_ff,
+                                ),
                             }
                         )
                     )
                     continue
-                _cx = (
-                    float(statistics.median(pt.cx for pt in _seg_points))
-                    if _seg_points
-                    else speaker_cx_median
+                else:
+                    anchor = stable_anchor
+                    scale_mult = (
+                        _vertical_scale_mult(
+                            source_width=source_width,
+                            source_height=source_height,
+                            canvas_width=int(target_width),
+                            canvas_height=int(target_height),
+                            anchor=anchor,
+                            target_eye_y_ratio=0.40,
+                        )
+                        if tracking_mode == TRACKING_MODE_FACE
+                        else 1.0
+                    )
+                rect_x, rect_y, rect_w, rect_h = compute_qtblend_cover_rect(
+                    int(source_width),
+                    int(source_height),
+                    int(target_width),
+                    int(target_height),
+                    anchor,
+                    scale_mult=scale_mult,
+                    target_eye_y_ratio=0.40,
                 )
-                _cy = float(statistics.median(pt.cy for pt in _seg_points)) if _seg_points else 0.5
-                _bw = float(statistics.median(pt.bw for pt in _seg_points)) if _seg_points else 0.0
-                _rect = _cover_area_rect(
-                    source_width=source_width,
-                    source_height=source_height,
-                    area_width=int(target_width),
-                    area_height=int(target_height),
-                    origin_x=0,
-                    origin_y=0,
-                    center_x_frac=_cx,
-                    center_y_frac=_cy,
-                )
-                if _is_corner_face(_seg_points, _cx, _bw):
+                _rect = _static_rect(rect_x, rect_y, rect_w, rect_h)
+                if not preserve_native_framing and _is_corner_face(
+                    _seg_points,
+                    anchor.cx_norm,
+                    anchor.box_w_norm,
+                ):
                     if not _corner_warned:
                         short_warnings.append(
                             "pip_corner_face_detected_consider_screen_speaker_split"
@@ -4210,8 +4503,8 @@ def create_short_project(
                     _rect = _zoom_cover_rect(
                         _rect,
                         zoom=1.45,
-                        center_x_frac=_cx,
-                        center_y_frac=_cy,
+                        center_x_frac=anchor.cx_norm,
+                        center_y_frac=anchor.cy_norm,
                         area_width=int(target_width),
                         area_height=int(target_height),
                     )
@@ -4243,14 +4536,6 @@ def create_short_project(
         else:
             center_x = 0.5
             center_y = 0.5
-        presenter_crop: KdenliveCropSpec | None = _closer_split_presenter_crop(
-            source_width=source_width,
-            source_height=source_height,
-            target_width=int(target_width),
-            top_h=top_h,
-            cx=center_x,
-            cy=center_y,
-        )
         top_rect = _static_rect(0, 0, int(target_width), top_h)
         if layout == "split_screen" and points:
             _median_bw = float(statistics.median(point.bw for point in points))
@@ -4262,6 +4547,12 @@ def create_short_project(
         _fallback_pip: tuple[float, float, float, float] | None = None
         _seg_non_screen: set[tuple[int, int]] = set()
         _any_screen_clip = False
+        _split_prior = _global_face_prior(
+            scene_map_obj,
+            scene_map_speaker_x=scene_map_speaker_x,
+            speaker_x_hint=speaker_x_hint,
+        )
+        _split_drift = 0.50 if tracking_method == "scene_map" else 0.14
         if is_speaker_split:
             _fallback_pip = _compute_fallback_pip(
                 scene_map_obj,
@@ -4300,25 +4591,61 @@ def create_short_project(
             if track.kind != "video":
                 new_tracks.append(track)
                 continue
-            clips = []
+            clip_samples: list[FaceAnchor] = []
             for clip in track.clips:
-                _seg_crop = presenter_crop
+                _clip_start = clip.timeline_in_frame / _fps
+                _clip_end = _clip_start + (clip.duration_frames / _fps)
+                clip_points = [
+                    point
+                    for point in points
+                    if _clip_start <= float(point.time_sec) < _clip_end
+                ]
+                if points and tracking_mode != TRACKING_MODE_CENTER:
+                    clip_samples.append(
+                        _anchor_from_face_points(clip_points or points)
+                    )
+                elif is_speaker_split and scene_map_obj is not None and not points:
+                    _seg_cx = _scene_map_segment_cx(
+                        scene_map_obj,
+                        start_sec=float(start_sec) + _clip_start,
+                        end_sec=float(start_sec) + _clip_end,
+                        fallback=center_x,
+                    )
+                    clip_samples.append(
+                        face_anchor_from_box(
+                            _seg_cx,
+                            center_y,
+                            FALLBACK_BOX_W_NORM,
+                            FALLBACK_BOX_H_NORM,
+                        )
+                    )
+                else:
+                    clip_samples.append(
+                        face_anchor_from_box(
+                            center_x,
+                            center_y,
+                            FALLBACK_BOX_W_NORM,
+                            FALLBACK_BOX_H_NORM,
+                            confidence=0.0,
+                            sample_count=0,
+                            used_fallback=True,
+                        )
+                    )
+            stable_split_anchors = stabilize_face_anchors(
+                clip_samples,
+                _split_prior,
+                max_drift_x=_split_drift,
+                max_drift_y=_split_drift,
+            )
+            clips = []
+            for clip, anchor in zip(
+                track.clips,
+                stable_split_anchors,
+                strict=True,
+            ):
+                _seg_crop: KdenliveCropSpec | None = None
                 _seg_rect = top_rect
                 if is_speaker_split:
-                    _clip_start = clip.timeline_in_frame / _fps
-                    _clip_end = _clip_start + (clip.duration_frames / _fps)
-                    _seg_cx, _seg_cy, _seg_bw, _seg_bh = _segment_face_box(
-                        points,
-                        clip_start=_clip_start,
-                        clip_end=_clip_end,
-                    )
-                    if scene_map_obj is not None and not points:
-                        _seg_cx = _scene_map_segment_cx(
-                            scene_map_obj,
-                            start_sec=float(start_sec) + _clip_start,
-                            end_sec=float(start_sec) + _clip_end,
-                            fallback=_seg_cx,
-                        )
                     if (
                         clip.timeline_in_frame,
                         clip.duration_frames,
@@ -4331,8 +4658,8 @@ def create_short_project(
                             area_height=int(target_height),
                             origin_x=0,
                             origin_y=0,
-                            center_x_frac=_seg_cx,
-                            center_y_frac=_seg_cy,
+                            center_x_frac=anchor.cx_norm,
+                            center_y_frac=anchor.cy_norm,
                         )
                     else:
                         _seg_crop = _closer_split_presenter_crop(
@@ -4340,12 +4667,21 @@ def create_short_project(
                             source_height=source_height,
                             target_width=int(target_width),
                             top_h=top_h,
-                            cx=_seg_cx,
-                            cy=_seg_cy,
+                            cx=anchor.cx_norm,
+                            cy=anchor.cy_norm,
                         )
                         _seg_rect = _static_rect(
                             0, 0, int(target_width), top_h
                         )
+                else:
+                    _seg_crop = _closer_split_presenter_crop(
+                        source_width=source_width,
+                        source_height=source_height,
+                        target_width=int(target_width),
+                        top_h=top_h,
+                        cx=anchor.cx_norm,
+                        cy=anchor.cy_norm,
+                    )
                 clips.append(
                     clip.model_copy(
                         update={
@@ -4565,9 +4901,6 @@ def create_short_project(
                                 "screen_speaker_split_adapted_non_screen_segments"
                             )
                 pip_segments_count = len(_mirror_clips)
-                _screen_rect = KdenliveTransformKeyframe.model_validate(
-                    dict(_static_rect(0, top_h, int(target_width), bottom_h))
-                )
                 bottom_clips: list[KdenliveClipItem] = []
                 for _screen_index, seg_clip in enumerate(_mirror_clips, start=1):
                     _clip_start = seg_clip.timeline_in_frame / _fps
@@ -4650,7 +4983,15 @@ def create_short_project(
                             duration_frames=seg_clip.duration_frames,
                             av_group_key=f"{clean_name}_bottom",
                             crop=None,
-                            transform_keyframes=[_screen_rect],
+                            transform_keyframes=_slot_motion_keyframes(
+                                _screen_index - 1,
+                                slot_x=0,
+                                slot_y=int(top_h),
+                                slot_w=int(target_width),
+                                slot_h=int(bottom_h),
+                                duration_frames=int(seg_clip.duration_frames),
+                                fps=_fps,
+                            ),
                         )
                     )
             else:

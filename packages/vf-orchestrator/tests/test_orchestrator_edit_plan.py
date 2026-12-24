@@ -1674,3 +1674,64 @@ def test_cli_render_mode_preview_melt_missing_preserves_kdenlive(
     assert Path(payload["final_kdenlive_path"]).is_file()
     assert not (out / "video_preview.mp4").exists()
     assert "finalize" in payload["stages_failed"]
+
+
+
+def test_mcp_build_spec_defaults_parity_and_optional_params() -> None:
+    default_spec = mcp_server._build_spec()
+    assert default_spec.allow_external_fallback is True
+    assert default_spec.audio_allow_external_fallback is False
+    assert default_spec.ab_primary == "vf_cut"
+    assert default_spec.source_job_state == ""
+
+    configured = mcp_server._build_spec(
+        allow_external_fallback=False,
+        audio_allow_external_fallback=True,
+        ab_primary="vf_decup",
+        source_job_state="source_job_state.json",
+    )
+    assert configured.allow_external_fallback is False
+    assert configured.audio_allow_external_fallback is True
+    assert configured.ab_primary == "vf_decup"
+    assert configured.source_job_state == "source_job_state.json"
+
+    tool_fn = getattr(mcp_server.studio_run, "fn", mcp_server.studio_run)
+    import inspect
+
+    parameters = set(inspect.signature(tool_fn).parameters)
+    assert {
+        "allow_external_fallback",
+        "audio_allow_external_fallback",
+        "ab_primary",
+        "source_job_state",
+    } <= parameters
+
+
+def test_plan_translator_filters_camera_fx_by_recipe_allowed_effects() -> None:
+    payload = _plan_payload()
+    payload["camera_fx"] = [
+        {
+            "slot_id": "fx1",
+            "start_sec": 0.1,
+            "end_sec": 1.8,
+            "effect": "zoom_in",
+            "intensity": 1.1,
+            "reason": "permitido",
+        },
+        {
+            "slot_id": "fx2",
+            "start_sec": 4.0,
+            "end_sec": 5.0,
+            "effect": "pan_right",
+            "intensity": 1.0,
+            "reason": "fora da receita",
+        },
+    ]
+    plan = EditPlan.model_validate(payload)
+    recipe = RecipeSpec.model_validate(
+        {**RECIPE_SPEC, "allowed_camera_fx": ["zoom_in"]}
+    )
+    mograph = to_mograph_payload(plan, recipe=recipe)
+    assert [item["slot_id"] for item in mograph["camera_fx"]] == ["fx1"]
+    assert [item["effect"] for item in mograph["camera_fx"]] == ["zoom_in"]
+    assert mograph["count"] == 3

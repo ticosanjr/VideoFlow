@@ -17,6 +17,7 @@ from .acoustic import (
 )
 from .asr import (
     _CONTRAST_NEGATORS,
+    _RHETORICAL_INTENSIFIERS,
     _restart_token_matches,
 )
 from .asr import (
@@ -831,6 +832,27 @@ _RESTART_SPLIT_RE = re.compile(r"(?:\.{3,}|…|[,;])\s*")
 
 
 
+def _restart_match_has_content(
+    tokens: Sequence[str],
+    *,
+    exact_two_word: bool,
+) -> bool:
+    for token in tokens:
+        if len(token) < 4 or token in _STOPWORDS:
+            continue
+        if token in _RHETORICAL_INTENSIFIERS and (
+            exact_two_word
+            or all(
+                candidate in _STOPWORDS
+                or candidate in _RHETORICAL_INTENSIFIERS
+                for candidate in tokens
+            )
+        ):
+            continue
+        return True
+    return False
+
+
 def _fuzzy_restart_match(
     left_tokens: Sequence[str],
     right_tokens: Sequence[str],
@@ -840,7 +862,9 @@ def _fuzzy_restart_match(
     right_content = [
         token
         for token in right_head
-        if token and token not in _STOPWORDS
+        if token
+        and token not in _STOPWORDS
+        and token not in _RHETORICAL_INTENSIFIERS
     ]
     if len(right_content) < 2:
         return None
@@ -849,7 +873,9 @@ def _fuzzy_restart_match(
         left_content = [
             token
             for token in left_tail[offset:]
-            if token and token not in _STOPWORDS
+            if token
+            and token not in _STOPWORDS
+            and token not in _RHETORICAL_INTENSIFIERS
         ]
         if len(left_content) < 2:
             continue
@@ -889,12 +915,10 @@ def _find_internal_restart_span(
                 for offset in range(length)
             ):
                 continue
-            has_content = any(
-                len(left_tokens[position + offset]) >= 4
-                and left_tokens[position + offset] not in _STOPWORDS
-                for offset in range(length)
-            )
-            if has_content:
+            if _restart_match_has_content(
+                left_tokens[position : position + length],
+                exact_two_word=length == 2,
+            ):
                 return position, length
     return _fuzzy_restart_match(left_tokens, right_tokens)
 

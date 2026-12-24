@@ -143,9 +143,6 @@ def _slug_id(raw: str, fallback: str) -> str:
     return (cleaned or fallback)[:64]
 
 
-_slug_asset_id = _slug_id
-
-
 def _normalize_motion(raw: str) -> str:
     cleaned = str(raw or "").strip().lower().replace("-", "_")
     if cleaned in _KEYS_MOTION:
@@ -266,6 +263,40 @@ def _broll_enabled_flag(
     return True
 
 
+def _pip_mode_flag(
+    recipe: RecipeSpec | None,
+    profile: ChannelProfile | None,
+) -> str:
+    if recipe is not None:
+        mode = str(getattr(recipe, "pip_mode", "auto") or "auto").strip().lower()
+        if mode in {"none", "always", "auto"}:
+            return mode
+    if profile is not None and profile.hide_v1:
+        return "none"
+    return "auto"
+
+
+def recipe_full_broll_coverage(
+    recipe: RecipeSpec | None,
+    profile: ChannelProfile | None = None,
+) -> bool:
+    """Return True when the recipe/profile requires continuous 100% B-roll."""
+    if _hide_v1_flag(recipe, profile):
+        return True
+    if _pip_mode_flag(recipe, profile) == "always":
+        return True
+    if recipe is not None and recipe.broll_enabled:
+        target = getattr(recipe, "broll_coverage_target", (0.0, 0.0))
+        try:
+            if float(target[0]) >= 0.99:
+                return True
+        except (TypeError, ValueError, IndexError):
+            pass
+    if profile is not None and str(profile.broll_coverage_mode) == "full_cover":
+        return True
+    return False
+
+
 def to_broll_payload(
     plan: EditPlan,
     *,
@@ -275,13 +306,26 @@ def to_broll_payload(
     """Translate ``plan.brolls`` into B-roll placement payload entries."""
     enabled = _broll_enabled_flag(recipe, profile)
     hide_v1 = _hide_v1_flag(recipe, profile)
+    pip_mode = _pip_mode_flag(recipe, profile)
     allow_pip = bool(recipe.allow_pip_narrator) if recipe is not None else True
     placements: list[dict[str, Any]] = []
     if enabled:
+        top_corner_index = 0
         for index, intent in enumerate(plan.brolls, start=1):
             item = _broll_item(intent, index)
-            if not allow_pip:
+            if pip_mode == "none" or not allow_pip:
                 item["pip_narrator"] = False
+            elif pip_mode == "always":
+                item["pip_narrator"] = True
+                corner = str(item.get("pip_corner") or "")
+                if corner not in {"top_right", "top_left"}:
+                    corner = (
+                        "top_right"
+                        if top_corner_index % 2 == 0
+                        else "top_left"
+                    )
+                item["pip_corner"] = corner
+                top_corner_index += 1
             placements.append(item)
     payload: dict[str, Any] = {
         "aspect_preset": plan.aspect_preset,
@@ -291,15 +335,13 @@ def to_broll_payload(
         "count": len(placements),
     }
     if recipe is not None or profile is not None:
-        full_cover = hide_v1 or (
-            profile is not None
-            and str(profile.broll_coverage_mode) == "full_cover"
-        )
+        full_cover = recipe_full_broll_coverage(recipe, profile)
         payload.update(
             {
                 "enabled": enabled,
                 "hide_v1": hide_v1,
                 "full_cover": bool(full_cover),
+                "pip_mode": pip_mode,
             }
         )
     return payload
@@ -370,6 +412,11 @@ def to_mograph_payload(
         if recipe is not None
         else None
     )
+    allowed_camera_effects = (
+        {str(effect) for effect in recipe.allowed_camera_fx}
+        if recipe is not None
+        else None
+    )
     mograph_items: list[dict[str, Any]] = []
     if mograph_enabled:
         for index, intent in enumerate(plan.mographs, start=1):
@@ -385,10 +432,14 @@ def to_mograph_payload(
             mograph_items.append(_mograph_item(intent, index))
     camera_items: list[dict[str, Any]] = []
     if camera_enabled:
-        camera_items = [
-            _camera_fx_item(intent, index)
-            for index, intent in enumerate(plan.camera_fx, start=1)
-        ]
+        for index, intent in enumerate(plan.camera_fx, start=1):
+            effect = str(intent.effect or "").strip()
+            if (
+                allowed_camera_effects is not None
+                and effect not in allowed_camera_effects
+            ):
+                continue
+            camera_items.append(_camera_fx_item(intent, index))
     cards = [item for item in mograph_items if item["category"] == "card"]
     lower_thirds = [
         item
@@ -451,7 +502,7 @@ def _sfx_item(intent: SfxIntent, index: int) -> dict[str, Any]:
         or "sfx"
     )
     linked = str(intent.linked_slot_id or "")
-    linked_asset_id = _slug_asset_id(linked, "") if linked else ""
+    linked_asset_id = _slug_id(linked, "") if linked else ""
     return {
         "slot_id": intent.slot_id,
         "asset_id": _slug_id(intent.slot_id, f"sfx_{index:02d}"),
@@ -565,6 +616,10 @@ def to_captions_payload(
         "aspect_preset": plan.aspect_preset,
         "safe_area_enforced": bool(plan.captions.safe_area_enforced),
     }
+    if recipe is not None:
+        preset = str(getattr(recipe, "caption_preset", "") or "").strip()
+        if preset:
+            payload["preset"] = preset
     if plan.captions.style_rotation:
         payload["style_rotation"] = [
             str(name).strip()
@@ -583,6 +638,7 @@ def to_captions_payload(
 __all__ = [
     "CARD_KIND_MAP",
     "NATIVE_TEMPLATE_NAMES",
+    "recipe_full_broll_coverage",
     "resolve_mograph_template",
     "to_audio_payload",
     "to_broll_payload",

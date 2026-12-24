@@ -961,7 +961,7 @@ def _prepared_audio_cache_paths(
     kind: AudioKind | None,
     trim_sfx_max_sec: float,
     shared_cache_dir: str | Path | None = None,
-) -> tuple[Path, Path] | None:
+) -> tuple[Path, Path, str] | None:
     if is_shared_cache_disabled():
         return None
     if shared_cache_dir is not None and str(shared_cache_dir).strip():
@@ -997,7 +997,7 @@ def _prepared_audio_cache_paths(
     )
     key = hashlib.sha256(f"{content_hash}|{params}".encode()).hexdigest()
     cached_wav = cache_dir / f"{key}.wav"
-    return cached_wav, cached_wav.with_suffix(".json")
+    return cached_wav, cached_wav.with_suffix(".json"), content_hash
 
 
 def _probe_prepared_wav(path: Path) -> MediaProbe | None:
@@ -1047,7 +1047,7 @@ def _prepare_audio_envelope_sidecar(
     )
     if paths is None:
         return None
-    sidecar = paths[1]
+    _cached_wav, sidecar, _content_hash = paths
     if not sidecar.is_file():
         return None
     try:
@@ -1132,7 +1132,7 @@ def prepare_audio_wav(
         shared_cache_dir=shared_cache_dir,
     )
     if cache_paths is not None:
-        cached_wav, _cached_sidecar = cache_paths
+        cached_wav, _cached_sidecar, _content_hash = cache_paths
         with _PREPARED_AUDIO_CACHE_LOCK:
             cached_probe = _probe_prepared_wav(cached_wav)
             if cached_probe is not None:
@@ -1201,7 +1201,7 @@ def prepare_audio_wav(
         temporary.replace(dest)
         final_probe = probe_media(dest)
         if cache_paths is not None:
-            cached_wav, cached_sidecar = cache_paths
+            cached_wav, cached_sidecar, source_content_hash = cache_paths
             leading_silence = 0.0
             peak_offset = 0.0
             if kind == "sfx":
@@ -1212,7 +1212,7 @@ def prepare_audio_wav(
                     cached_sidecar,
                     {
                         "schema_version": 1,
-                        "source_sha256": _sha256_file(source),
+                        "source_sha256": source_content_hash,
                         "target_lufs": (
                             None
                             if target_lufs is None
@@ -1306,11 +1306,15 @@ def _download_prepared(
     dest = pool_dir / f"{stem}.wav"
     cached = _cached_download(downloads_dir, stem)
     if cached is not None:
+        same_file = False
         try:
-            shutil.copyfile(cached, dest)
+            same_file = cached.resolve() == dest.resolve()
+            if not same_file:
+                shutil.copyfile(cached, dest)
             probe = probe_media(dest)
         except (OSError, CoreMediaError):
-            dest.unlink(missing_ok=True)
+            if not same_file:
+                dest.unlink(missing_ok=True)
         else:
             if candidate.kind == "sfx" and probe.duration_sec > MAX_SFX_DURATION_SEC:
                 dest.unlink(missing_ok=True)
@@ -1376,11 +1380,13 @@ _VOCAL_TERMS = _VOCAL_BLOCKLIST
 
 
 _COVERR_MUSIC_UNAVAILABLE = False
+_COVERR_LOCK = threading.Lock()
 
 
 def _set_coverr_music_unavailable() -> None:
     global _COVERR_MUSIC_UNAVAILABLE
-    _COVERR_MUSIC_UNAVAILABLE = True
+    with _COVERR_LOCK:
+        _COVERR_MUSIC_UNAVAILABLE = True
 
 
 def _coverr_music_candidates(
@@ -1537,58 +1543,63 @@ def _provider_order(
     return ordered
 
 
+_CATALOG_LOCK = threading.Lock()
+
+
 def _persist_audio_catalog(
     output_dir: Path,
     candidates: Sequence[AudioCandidate],
 ) -> None:
-    catalog_path = Path(output_dir) / "audio_catalog.json"
-    catalog: dict[str, Any] = {}
-    if catalog_path.is_file():
+    with _CATALOG_LOCK:
+        catalog_path = Path(output_dir) / "audio_catalog.json"
+        catalog: dict[str, Any] = {}
+        if catalog_path.is_file():
+            try:
+                existing = json.loads(catalog_path.read_text(encoding="utf-8-sig"))
+            except (OSError, ValueError):
+                existing = None
+            if isinstance(existing, dict):
+                catalog = existing
+        for candidate in candidates:
+            catalog[candidate.candidate_id] = {
+                "candidate_id": candidate.candidate_id,
+                "local_path": candidate.local_path,
+                "kind": candidate.kind,
+                "provider": candidate.provider,
+                "title": candidate.title,
+                "creator": candidate.creator,
+                "license": candidate.license,
+                "license_version": candidate.license_version,
+                "license_safe": candidate.license_safe,
+                "attribution_required": candidate.attribution_required,
+                "source_url": candidate.source_url,
+                "download_url": candidate.download_url,
+                "duration_sec": candidate.duration_sec,
+                "needs_peak_trim": bool(
+                    candidate.kind == "sfx"
+                    and candidate.duration_sec > SFX_MAX_SOURCE_DURATION_SEC
+                ),
+                "sample_rate": candidate.sample_rate,
+                "channels": candidate.channels,
+                "asset_id": candidate.asset_id,
+                "peak_frame_ms": candidate.peak_frame_ms,
+                "gain_jitter_db": candidate.gain_jitter_db,
+                "tags": list(candidate.tags),
+                "cooldown_relaxed": candidate.cooldown_relaxed,
+                "score": candidate.score,
+            }
+        if not catalog:
+            return
+        catalog_path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = catalog_path.with_name(f".{catalog_path.name}.tmp.{uuid4().hex}")
         try:
-            existing = json.loads(catalog_path.read_text(encoding="utf-8-sig"))
-        except (OSError, ValueError):
-            existing = None
-        if isinstance(existing, dict):
-            catalog = existing
-    for candidate in candidates:
-        catalog[candidate.candidate_id] = {
-            "candidate_id": candidate.candidate_id,
-            "local_path": candidate.local_path,
-            "kind": candidate.kind,
-            "provider": candidate.provider,
-            "title": candidate.title,
-            "creator": candidate.creator,
-            "license": candidate.license,
-            "license_version": candidate.license_version,
-            "license_safe": candidate.license_safe,
-            "attribution_required": candidate.attribution_required,
-            "source_url": candidate.source_url,
-            "download_url": candidate.download_url,
-            "duration_sec": candidate.duration_sec,
-            "needs_peak_trim": bool(
-                candidate.kind == "sfx" and candidate.duration_sec > SFX_MAX_SOURCE_DURATION_SEC
-            ),
-            "sample_rate": candidate.sample_rate,
-            "channels": candidate.channels,
-            "asset_id": candidate.asset_id,
-            "peak_frame_ms": candidate.peak_frame_ms,
-            "gain_jitter_db": candidate.gain_jitter_db,
-            "tags": list(candidate.tags),
-            "cooldown_relaxed": candidate.cooldown_relaxed,
-            "score": candidate.score,
-        }
-    if not catalog:
-        return
-    catalog_path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = catalog_path.with_name(f".{catalog_path.name}.tmp.{uuid4().hex}")
-    try:
-        temporary.write_text(
-            json.dumps(catalog, ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
-        )
-        temporary.replace(catalog_path)
-    finally:
-        temporary.unlink(missing_ok=True)
+            temporary.write_text(
+                json.dumps(catalog, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+            )
+            temporary.replace(catalog_path)
+        finally:
+            temporary.unlink(missing_ok=True)
 
 
 def _norm(value: str) -> str:
@@ -2437,7 +2448,9 @@ def search_audio(
                         allow_attribution=allow_attribution,
                     )
                 elif provider == "coverr":
-                    if _COVERR_MUSIC_UNAVAILABLE:
+                    with _COVERR_LOCK:
+                        coverr_unavailable = _COVERR_MUSIC_UNAVAILABLE
+                    if coverr_unavailable:
                         candidates = []
                     else:
                         try:
@@ -2630,41 +2643,43 @@ def search_audio(
                         break
                 if results:
                     break
-    if kind == "sfx" and deferred_sfx and len(results) < limit:
-        _trim_warned = False
-        for _provider, _cand, _eff_query in deferred_sfx:
-            if len(results) >= limit:
-                break
-            if _provider == "local":
-                results.append(_cand)
-                if not _trim_warned:
-                    warnings.append("sfx_long_candidate_will_trim_to_peak")
-                    _trim_warned = True
-                continue
-            try:
-                with _build_client(transport) as _client:
+        if kind == "sfx" and deferred_sfx and len(results) < limit:
+            _trim_warned = False
+            for _provider, _cand, _eff_query in deferred_sfx:
+                if len(results) >= limit:
+                    break
+                if _provider == "local":
+                    results.append(_cand)
+                    if not _trim_warned:
+                        warnings.append("sfx_long_candidate_will_trim_to_peak")
+                        _trim_warned = True
+                    continue
+                try:
                     _validated = _download_prepared(
                         _cand,
                         output,
-                        _client,
-                        downloads_dir=_shared_downloads_dir(output, shared_cache_dir),
+                        active_client,
+                        downloads_dir=_shared_downloads_dir(
+                            output,
+                            shared_cache_dir,
+                        ),
                     )
-            except (
-                httpx.HTTPError,
-                OSError,
-                ValueError,
-            ) as _exc:
-                warnings.append(f"{_provider}: {type(_exc).__name__}: {_exc}")
-                continue
-            if _validated.duration_sec > SFX_TRIM_FALLBACK_MAX_SEC:
-                Path(_validated.local_path).unlink(missing_ok=True)
-                continue
-            if _validated.query != _eff_query:
-                _validated = _validated.model_copy(update={"query": _eff_query})
-            results.append(_validated)
-            if not _trim_warned:
-                warnings.append("sfx_long_candidate_will_trim_to_peak")
-                _trim_warned = True
+                except (
+                    httpx.HTTPError,
+                    OSError,
+                    ValueError,
+                ) as _exc:
+                    warnings.append(f"{_provider}: {type(_exc).__name__}: {_exc}")
+                    continue
+                if _validated.duration_sec > SFX_TRIM_FALLBACK_MAX_SEC:
+                    Path(_validated.local_path).unlink(missing_ok=True)
+                    continue
+                if _validated.query != _eff_query:
+                    _validated = _validated.model_copy(update={"query": _eff_query})
+                results.append(_validated)
+                if not _trim_warned:
+                    warnings.append("sfx_long_candidate_will_trim_to_peak")
+                    _trim_warned = True
     if kind == "music" and results and resolved_min_duration > 0:
         long_tracks = [c for c in results if c.duration_sec >= resolved_min_duration]
         if long_tracks:

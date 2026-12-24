@@ -2270,3 +2270,124 @@ def test_text_behind_sign_breaks_long_text_balanced() -> None:
     )
     assert "<br>" in params_html
     assert "sub" in params_html
+
+
+
+def test_cache_store_streams_without_read_bytes_and_is_atomic(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vf_mograph import cache as cache_module
+    from vf_mograph.cache import cache_file_path, cache_store
+
+    source = tmp_path / "rendered.webm"
+    payload = b"streamed-video-bytes" * 1024
+    source.write_bytes(payload)
+    cache_dir = tmp_path / "cache"
+    key = "b" * 64
+
+    original_read_bytes = Path.read_bytes
+
+    def _forbidden_read_bytes(self: Path) -> bytes:
+        if self == source:
+            raise AssertionError("cache_store must stream with shutil.copyfile")
+        return original_read_bytes(self)
+
+    monkeypatch.setattr(Path, "read_bytes", _forbidden_read_bytes)
+    stored = cache_store(cache_dir, key, source, suffix=".webm")
+
+    assert stored == cache_file_path(cache_dir, key, suffix=".webm")
+    with stored.open("rb") as handle:
+        assert handle.read() == payload
+    assert not list(cache_dir.glob(".*.tmp"))
+
+    def _failing_copyfile(_src: object, dst: object) -> None:
+        Path(dst).write_bytes(b"partial")
+        raise OSError("disk full")
+
+    monkeypatch.setattr(cache_module.shutil, "copyfile", _failing_copyfile)
+    with pytest.raises(OSError, match="disk full"):
+        cache_store(cache_dir, "c" * 64, source, suffix=".webm")
+    failed_target = cache_file_path(cache_dir, "c" * 64, suffix=".webm")
+    assert not failed_target.exists()
+    assert not list(cache_dir.glob(".*.tmp"))
+
+
+def test_encode_png_stream_broken_pipe_reports_stderr(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vf_mograph.cards_engine import compat as compat_module
+
+    output = tmp_path / "broken.mp4"
+
+    class _BrokenStdin:
+        def write(self, _data: bytes) -> int:
+            raise BrokenPipeError("pipe closed")
+
+        def close(self) -> None:
+            return None
+
+    class _FakeProcess:
+        def __init__(self) -> None:
+            self.stdin = _BrokenStdin()
+            self.stdout = None
+            self.returncode: int | None = None
+
+        def poll(self) -> int | None:
+            return self.returncode
+
+        def wait(self, timeout: float | None = None) -> int:
+            _ = timeout
+            self.returncode = 1
+            return 1
+
+        def kill(self) -> None:
+            self.returncode = 1
+
+    def _fake_popen(_cmd: object, **kwargs: object) -> _FakeProcess:
+        stderr_handle = kwargs.get("stderr")
+        if stderr_handle is not None:
+            stderr_handle.write(b"Unknown encoder 'libx264'\n")
+            stderr_handle.flush()
+        return _FakeProcess()
+
+    monkeypatch.setattr(compat_module, "find_ffmpeg", lambda: "ffmpeg")
+    monkeypatch.setattr(compat_module.subprocess, "Popen", _fake_popen)
+    with pytest.raises(compat_module.MediaProcessingError) as exc_info:
+        compat_module.encode_png_stream(
+            [b"png-frame"],
+            output,
+            fps=5,
+            alpha=False,
+        )
+    assert "Unknown encoder 'libx264'" in str(exc_info.value)
+    assert not output.exists()
+
+
+def test_require_vp9_encoder_caches_probe_per_executable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from vf_mograph.cards_engine import compat as compat_module
+
+    calls: list[list[str]] = []
+
+    def _fake_run(command: list[str], **_kwargs: object) -> SimpleNamespace:
+        calls.append(list(command))
+        return SimpleNamespace(
+            returncode=0,
+            stdout="Encoders:\n V..... libvpx-vp9 VP9",
+            stderr="",
+        )
+
+    monkeypatch.setattr(compat_module.subprocess, "run", _fake_run)
+    executable = "ffmpeg-cached-vp9-probe"
+    compat_module._vp9_encoder_available.cache_clear()
+    try:
+        compat_module.require_vp9_encoder(executable)
+        compat_module.require_vp9_encoder(executable)
+    finally:
+        compat_module._vp9_encoder_available.cache_clear()
+    assert len(calls) == 1

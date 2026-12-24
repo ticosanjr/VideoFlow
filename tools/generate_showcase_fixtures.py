@@ -2778,6 +2778,259 @@ def _full_showcase_layout(
     }
 
 
+_FULL_COVER_KEN_BURNS: tuple[str, ...] = (
+    "zoom_in",
+    "zoom_out",
+    "pan_left",
+    "pan_right",
+    "tilt_up",
+    "tilt_down",
+    "diagonal_kb",
+)
+
+
+def _full_cover_slot_boundaries(
+    duration: float,
+    *,
+    b_min: float,
+    b_max: float,
+) -> list[tuple[float, float]]:
+    """Contiguous boundaries from 0 to duration within [b_min, b_max]."""
+    total = round(float(duration), 6)
+    if total <= 0.0:
+        return []
+    low = max(0.1, float(b_min))
+    high = max(low, float(b_max))
+    if total <= high:
+        return [(0.0, total)]
+    target = min(high, max(low, 4.5))
+    count = max(2, int(round(total / target)))
+    while count > 1 and total / count < low - 1e-9:
+        count -= 1
+    while total / count > high + 1e-9:
+        count += 1
+    base = total / count
+    amp = max(0.0, min(0.5, base - low, high - base))
+    durations = [base] * count
+    for index in range(0, count - 1, 2):
+        delta = amp if (index // 2) % 2 == 0 else -amp
+        if (
+            base + delta > high + 1e-9
+            or base - delta < low - 1e-9
+        ):
+            delta = 0.0
+        durations[index] = base + delta
+        durations[index + 1] = base - delta
+
+    def _bounds(values: Sequence[float]) -> list[tuple[float, float]]:
+        result: list[tuple[float, float]] = []
+        cursor = 0.0
+        for index, value in enumerate(values):
+            end = total if index == len(values) - 1 else round(min(total, cursor + value), 6)
+            if end <= cursor:
+                return []
+            result.append((round(cursor, 6), round(end, 6)))
+            cursor = end
+        return result
+
+    bounds = _bounds(durations)
+    if not bounds or any(
+        (end - start) < low - 1e-6 or (end - start) > high + 1e-6
+        for start, end in bounds
+    ):
+        bounds = _bounds([total / count] * count)
+    return bounds
+
+
+def _full_cover_showcase_layout(
+    *,
+    duration: float,
+    recipe: RecipeSpec,
+    vault_enum: VaultEnumCatalog,
+    vault_info: dict[str, Any],
+    screenshot: str,
+) -> dict[str, Any]:
+    """Continuous 100% B-roll layout for long dark / narrator-overlay styles."""
+    videos = _vault_video_records(vault_info)
+    images = _vault_image_records(vault_info)
+    sfx_records = _vault_sfx_records(vault_info)
+    music_records = _vault_music_records(vault_info)
+    b_min, b_max = (
+        float(recipe.broll_duration_sec[0]),
+        float(recipe.broll_duration_sec[1]),
+    )
+    m_min, m_max = (
+        float(recipe.mograph_duration_sec[0]),
+        float(recipe.mograph_duration_sec[1]),
+    )
+    bounds = _full_cover_slot_boundaries(
+        duration,
+        b_min=b_min,
+        b_max=b_max,
+    )
+    pip_always = str(getattr(recipe, "pip_mode", "auto")) == "always"
+    allow_pip = bool(getattr(recipe, "allow_pip_narrator", True)) and pip_always
+    brolls: list[dict[str, Any]] = []
+    video_cursor = 0
+    image_cursor = 0
+    previous_asset_id: int | None = None
+    chapter_size = 12
+    for index, (start, end) in enumerate(bounds):
+        kind = "video" if index % 2 == 0 else "image"
+        pool = videos if kind == "video" else images
+        if not pool:
+            pool = videos or images
+        if not pool:
+            raise FixtureError("vault_missing_broll_assets")
+        if kind == "video":
+            record = pool[video_cursor % len(pool)]
+            video_cursor += 1
+        else:
+            record = pool[image_cursor % len(pool)]
+            image_cursor += 1
+        record_id = _record_asset_id(record)
+        if (
+            len(pool) > 1
+            and record_id == previous_asset_id
+        ):
+            if kind == "video":
+                record = pool[video_cursor % len(pool)]
+                video_cursor += 1
+            else:
+                record = pool[image_cursor % len(pool)]
+                image_cursor += 1
+            record_id = _record_asset_id(record)
+        previous_asset_id = record_id
+        motion = _FULL_COVER_KEN_BURNS[index % len(_FULL_COVER_KEN_BURNS)]
+        if allow_pip:
+            pip_corner = (
+                "top_right"
+                if (index // chapter_size) % 2 == 0
+                else "top_left"
+            )
+        else:
+            pip_corner = "top_right"
+        brolls.append(
+            _broll_payload(
+                slot_id=f"b{index + 1:03d}",
+                start=start,
+                end=end,
+                record=record,
+                vault_enum=vault_enum,
+                motion=motion,
+                pip_narrator=allow_pip,
+                pip_corner=pip_corner,
+                query=f"cobertura continua {kind} {index + 1:03d}",
+                reason=(
+                    f"Full-coverage B-roll {kind} "
+                    f"{'com narrador em overlay' if allow_pip else 'sem narrador'}"
+                ),
+            )
+        )
+
+    mographs: list[dict[str, Any]] = []
+    allowed_templates = [
+        str(template)
+        for template in (recipe.allowed_mograph_templates or [])
+        if str(template).strip()
+        and (str(template) != "site_3d" or bool(recipe.allow_site_3d))
+    ]
+    if bool(recipe.mograph_enabled) and allowed_templates:
+        usable = max(0.0, float(duration) - 0.2)
+        if duration < 20.0:
+            count = 1
+        else:
+            count = max(3, min(6, int(float(duration) // 90.0) or 1))
+        count = max(
+            1,
+            min(
+                count,
+                int(usable // max(0.1, m_min)) or 1,
+            ),
+        )
+        slot_span = usable / count
+        if duration < 20.0:
+            mograph_duration = min(m_max, max(m_min, 2.5))
+        else:
+            mograph_duration = min(
+                m_max,
+                max(m_min, min(4.0, slot_span - 0.25)),
+            )
+        if mograph_duration > slot_span:
+            mograph_duration = slot_span
+        for index in range(count):
+            template = allowed_templates[index % len(allowed_templates)]
+            if duration < 20.0:
+                start = max(
+                    0.1,
+                    min(
+                        float(duration) - mograph_duration - 0.2,
+                        float(duration) * 0.55,
+                    ),
+                )
+            else:
+                slot_start = 0.1 + index * slot_span
+                start = slot_start + max(
+                    0.0,
+                    (slot_span - mograph_duration) / 2.0,
+                )
+            end = min(float(duration), start + mograph_duration)
+            if end <= start:
+                continue
+            mographs.append(
+                _mograph_payload(
+                    slot_id=f"mograph_{index + 1:02d}",
+                    start=start,
+                    end=end,
+                    template=template,
+                    screenshot=screenshot,
+                    dock="bottom" if template == "lower_third" else "auto",
+                    sync_sfx_tag="sfx:whoosh" if index == 0 else "",
+                    reason=f"Full-coverage MoGraph {template}",
+                )
+            )
+    sfx_events: list[dict[str, Any]] = [
+        {
+            "slot_id": str(item["slot_id"]),
+            "at_sec": float(item["start_sec"]) + 0.05,
+            "linked_slot_id": str(item["slot_id"]),
+            "reason": f"entrada do MoGraph {item['slot_id']}",
+        }
+        for item in mographs
+    ]
+    if not sfx_events and brolls:
+        sfx_events.extend(
+            {
+                "slot_id": str(item["slot_id"]),
+                "at_sec": float(item["start_sec"]) + 0.05,
+                "linked_slot_id": str(item["slot_id"]),
+                "reason": f"entrada do B-roll {item['slot_id']}",
+            }
+            for item in brolls[:2]
+        )
+    sfx = _sfx_slots_with_gap(
+        events=sfx_events,
+        sfx_records=sfx_records,
+        vault_enum=vault_enum,
+        recipe=recipe,
+        duration=duration,
+    )
+    music = _music_slots(
+        music_records=music_records,
+        vault_enum=vault_enum,
+        recipe=recipe,
+        duration=duration,
+        split_sec=duration * 0.5,
+    )
+    return {
+        "brolls": brolls,
+        "mographs": mographs,
+        "camera_fx": [],
+        "sfx": sfx,
+        "music": music,
+    }
+
+
 def build_showcase_edit_plan(
     *,
     edited_duration_sec: float,
@@ -2794,7 +3047,26 @@ def build_showcase_edit_plan(
             f"edited_duration_too_short_for_showcase: {duration:.3f}s"
         )
     screenshot = str(screenshot_path or "")
-    if duration <= 15.0:
+    full_cover_requested = bool(
+        getattr(recipe, "broll_enabled", True)
+        and (
+            str(getattr(recipe, "pip_mode", "auto")) == "always"
+            or float(getattr(recipe, "hide_v1", False))
+            or (
+                tuple(getattr(recipe, "broll_coverage_target", (0.0, 0.0)))[0]
+                >= 0.99
+            )
+        )
+    )
+    if full_cover_requested:
+        layout = _full_cover_showcase_layout(
+            duration=duration,
+            recipe=recipe,
+            vault_enum=vault_enum,
+            vault_info=vault_info,
+            screenshot=screenshot,
+        )
+    elif duration <= 15.0:
         layout = _short_showcase_layout(
             duration=duration,
             recipe=recipe,
@@ -2832,7 +3104,11 @@ def build_showcase_edit_plan(
             "enabled": recipe.captions_mode != "off",
             "mode": recipe.captions_mode,
             "safe_area_enforced": True,
-            "style_rotation": list(SHOWCASE_CAPTION_STYLE_ROTATION),
+            "style_rotation": (
+                []
+                if str(getattr(recipe, "caption_preset", "") or "").strip()
+                else list(SHOWCASE_CAPTION_STYLE_ROTATION)
+            ),
             "size_rotation": list(SHOWCASE_CAPTION_SIZE_ROTATION),
         },
     }

@@ -188,6 +188,20 @@ def _cmd_health(_args: argparse.Namespace) -> int:
     return _print(health_payload())
 
 
+def _handle_error(
+    exc: PlannerError | RecipeSpecError | LlmClientError,
+) -> int:
+    if isinstance(exc, PlannerError):
+        return _print(exc.to_dict())
+    return _print(
+        {
+            "ok": False,
+            "error_code": str(getattr(exc, "code", type(exc).__name__)),
+            "error": str(exc),
+        }
+    )
+
+
 def _cmd_build_brief(args: argparse.Namespace) -> int:
     try:
         recipe = load_recipe(args.recipe_path)
@@ -221,15 +235,7 @@ def _cmd_build_brief(args: argparse.Namespace) -> int:
             payload["brief_path"] = str(Path(output_path).expanduser().resolve())
         return _print(payload)
     except (PlannerError, RecipeSpecError, LlmClientError) as exc:
-        if isinstance(exc, PlannerError):
-            return _print(exc.to_dict())
-        return _print(
-            {
-                "ok": False,
-                "error_code": str(getattr(exc, "code", type(exc).__name__)),
-                "error": str(exc),
-            }
-        )
+        return _handle_error(exc)
 
 
 def _cmd_plan(args: argparse.Namespace) -> int:
@@ -292,15 +298,7 @@ def _cmd_plan(args: argparse.Namespace) -> int:
             )
         return _print(payload)
     except (PlannerError, RecipeSpecError, LlmClientError) as exc:
-        if isinstance(exc, PlannerError):
-            return _print(exc.to_dict())
-        return _print(
-            {
-                "ok": False,
-                "error_code": str(getattr(exc, "code", type(exc).__name__)),
-                "error": str(exc),
-            }
-        )
+        return _handle_error(exc)
 
 
 def _cmd_validate(args: argparse.Namespace) -> int:
@@ -318,18 +316,8 @@ def _cmd_validate(args: argparse.Namespace) -> int:
         )
         return _print(payload)
     except (PlannerError, RecipeSpecError, LlmClientError) as exc:
-        if isinstance(exc, PlannerError):
-            return _print(exc.to_dict())
-        return _print(
-            {
-                "ok": False,
-                "error_code": str(getattr(exc, "code", type(exc).__name__)),
-                "error": str(exc),
-            }
-        )
+        return _handle_error(exc)
 
-
-# Typing helper removed: all inputs are validated via load_recipe/generate.
 
 def main(argv: Sequence[str] | None = None) -> int:
     load_workspace_env()

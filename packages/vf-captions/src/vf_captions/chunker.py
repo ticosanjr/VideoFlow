@@ -506,23 +506,28 @@ def _capitalize_first_token(text: str) -> str:
 
 def _hygiene_chunk(chunk: CaptionChunk) -> CaptionChunk:
     """Collapse spaces, glue loose punctuation, capitalize start."""
-    texts: list[str] = []
+    new_words: list[CaptionWordTiming] = []
     for word in chunk.words:
         cleaned = " ".join(word.text.split())
         cleaned = re.sub(r"\s+([,.;:!?])", r"\1", cleaned)
         if not cleaned:
             continue
-        if cleaned in _PUNCT_ONLY and texts:
-            texts[-1] = texts[-1] + cleaned
-        else:
-            texts.append(cleaned)
-    if not texts:
+        if cleaned in _PUNCT_ONLY and new_words:
+            previous = new_words[-1]
+            new_words[-1] = previous.model_copy(
+                update={
+                    "text": previous.text + cleaned,
+                    "end_sec": max(previous.end_sec, word.end_sec),
+                }
+            )
+            continue
+        new_words.append(word.model_copy(update={"text": cleaned}))
+    if not new_words:
         return chunk
-    texts[0] = _capitalize_first_token(texts[0])
-    kept_words = chunk.words[: len(texts)]
-    new_words = [
-        word.model_copy(update={"text": text}) for word, text in zip(kept_words, texts, strict=True)
-    ]
+    first = new_words[0]
+    new_words[0] = first.model_copy(
+        update={"text": _capitalize_first_token(first.text)}
+    )
     return chunk.model_copy(update={"words": new_words})
 
 

@@ -729,10 +729,11 @@ def generate_qa_contact_sheet(
         label: str,
         frames_dir: Path,
         fallback_cache: _FallbackMkvCache,
-    ) -> tuple[int, Path, str, str, BaseException | None]:
+    ) -> tuple[int, int, str, str, Path | None]:
         if cancel_event.is_set() or time.monotonic() > deadline:
             cancel_event.set()
             return position, frame, label, "timeout", None
+        remaining = max(1.0, min(per_frame_timeout, deadline - time.monotonic()))
         dest_png = frames_dir / f"frame{position:03d}.png"
         try:
             ok = _extract_frame_png(
@@ -740,7 +741,7 @@ def generate_qa_contact_sheet(
                 project,
                 frame,
                 dest_png,
-                timeout_sec=per_frame_timeout,
+                timeout_sec=remaining,
                 cancel_event=cancel_event,
             )
             if not ok:
@@ -749,7 +750,7 @@ def generate_qa_contact_sheet(
                     project,
                     frame,
                     dest_png,
-                    timeout_sec=per_frame_timeout,
+                    timeout_sec=remaining,
                     fps=fps,
                     cancel_event=cancel_event,
                     fallback_cache=fallback_cache,
@@ -769,7 +770,7 @@ def generate_qa_contact_sheet(
         except OSError:
             cancel_event.set()
             return position, frame, label, "invalid", None
-        return position, frame, label, "ok", retained  # type: ignore[return-value]
+        return position, frame, label, "ok", retained
 
     try:
         with tempfile.TemporaryDirectory(prefix="vf_core_qa_frames_") as raw:
@@ -785,7 +786,7 @@ def generate_qa_contact_sheet(
                 workers = max(1, min(4, max(1, len(labelled))))
             else:
                 workers = max(1, min(int(max_workers), len(labelled)))
-            results: dict[int, tuple[int, Path, str, str, Any]] = {}
+            results: dict[int, tuple[int, int, str, str, Path | None]] = {}
             if workers == 1:
                 for position, (frame, label) in enumerate(labelled):
                     outcome = _extract_one(
@@ -858,7 +859,15 @@ def generate_qa_contact_sheet(
                         "message": f"frame {frame} is not a valid PNG",
                         "frame": frame,
                     }
-                extracted.append((frame, payload, label))
+                if kind == "ok" and isinstance(payload, Path):
+                    extracted.append((frame, payload, label))
+                    continue
+                return {
+                    "ok": False,
+                    "error_code": "qa_sheet_frame_failed",
+                    "message": f"frame {frame} extraction failed",
+                    "frame": frame,
+                }
             visual_frames: list[dict[str, Any]] = []
             for position, (frame, frame_path, label) in enumerate(extracted):
                 with Image.open(frame_path) as image:
@@ -960,7 +969,12 @@ def _build_contact_sheet(
         )
     sheet_path = output_dir / "qa_contact_sheet.png"
     sheet_path.parent.mkdir(parents=True, exist_ok=True)
-    sheet.save(sheet_path, format="PNG")
+    temporary = sheet_path.with_name(f".{sheet_path.name}.{uuid4().hex}.tmp")
+    try:
+        sheet.save(temporary, format="PNG")
+        os.replace(temporary, sheet_path)
+    finally:
+        temporary.unlink(missing_ok=True)
     return sheet_path
 
 

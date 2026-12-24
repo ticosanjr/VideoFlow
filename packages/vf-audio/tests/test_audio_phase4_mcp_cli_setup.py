@@ -619,3 +619,95 @@ def test_audio_search_batch_mcp_and_cli(tmp_path: Path) -> None:
     assert cli_payload["ok"] is True
     assert cli_payload["query_count"] == 2
     assert (cli_output / "audio_catalog.json").is_file()
+
+
+
+def test_audio_search_batch_inherits_profile_dirs_per_kind(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vf_core.profiles import ChannelProfile
+
+    profile = ChannelProfile(
+        name="custom-batch",
+        music_min_duration_sec=42.0,
+        local_music_dir=str(tmp_path / "music_local"),
+        local_sfx_dir=str(tmp_path / "sfx_local"),
+    )
+    monkeypatch.setattr(
+        mcp_server,
+        "resolve_job_profile",
+        lambda _src=None: profile,
+    )
+    captured: dict[str, object] = {}
+
+    def fake_batch(queries, output_dir, **kwargs):
+        captured["queries"] = queries
+        captured["kwargs"] = kwargs
+        _ = output_dir
+        return [], []
+
+    monkeypatch.setattr(mcp_server, "search_audio_batch", fake_batch)
+    job_path = tmp_path / "_dados" / "state" / "job_state.json"
+    job_path.parent.mkdir(parents=True)
+    job_path.write_text("{}", encoding="utf-8")
+    payload = mcp_server.audio_search_batch_impl(
+        queries=[
+            {"query": "bed", "kind": "music"},
+            {"query": "whoosh", "kind": "sfx"},
+        ],
+        output_dir=str(tmp_path / "out"),
+        kind="music",
+        job_state_path=str(job_path),
+        source_mode="online_only",
+    )
+
+    assert payload["ok"] is True
+    forwarded = captured["queries"]
+    assert isinstance(forwarded, list)
+    assert forwarded[0]["local_audio_dir"] == profile.local_music_dir
+    assert forwarded[1]["local_audio_dir"] == profile.local_sfx_dir
+    assert forwarded[0]["min_duration_sec"] == 42.0
+    assert forwarded[1].get("min_duration_sec") is None
+
+
+def test_load_transcript_v2_state_falls_back_to_project_dir(
+    tmp_path: Path,
+) -> None:
+    project = tmp_path / "v2_project"
+    state = project / "_dados" / "state"
+    state.mkdir(parents=True)
+    transcript_dir = project / "assets" / "transcripts"
+    transcript_dir.mkdir(parents=True)
+    video = project / "source.mp4"
+    video.write_bytes(b"video")
+    transcript = EditedTranscript(
+        source_video=str(video.resolve()),
+        width=640,
+        height=360,
+        fps_num=30,
+        fps_den=1,
+        edited_duration_sec=2.0,
+        sentences=[_sentence(0, 0.0, 1.0, "ola mundo")],
+    )
+    transcript_path = transcript_dir / "edited_transcript.json"
+    write_json_atomic(transcript_path, transcript)
+    job = JobState(
+        job_id="v2-audio-job",
+        project_dir=str(project.resolve()),
+        source_video=str(video.resolve()),
+        edited_transcript_path="assets/transcripts/edited_transcript.json",
+    )
+    job_path = state / "job_state.json"
+    write_json_atomic(job_path, job)
+
+    loaded, loaded_job, loaded_path = mcp_server._load_transcript(
+        str(job_path),
+        "",
+        "",
+    )
+
+    assert loaded.sentences[0].text == "ola mundo"
+    assert loaded_job is not None
+    assert loaded_job.job_id == "v2-audio-job"
+    assert loaded_path == job_path

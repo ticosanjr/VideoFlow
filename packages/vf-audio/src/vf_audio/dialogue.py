@@ -37,14 +37,11 @@ _STITCH_MICROFADE_SEC = 0.005
 _DIALOGUE_MICROFADE_VERSION = "lin5"
 _PCM48K_SAMPLE_RATE = 48000
 _PCM48K_CHANNELS = 2
-_PCM48K_BYTES_PER_FRAME = 4
-_STITCH_CHUNK_FRAMES = _PCM48K_SAMPLE_RATE * 5
 _FAST_DIALOGUE_THRESHOLD_SEC = 120.0
 _FAST_LUFS_NFFT = 16384
 _FAST_LUFS_OVERLAP = 1024
 _FAST_LUFS_BLOCK_SEC = 0.4
 _FAST_LUFS_STEP_SEC = 0.1
-_FAST_PROBE_CHUNK_SEC = 4.0
 
 
 def _audio_cache_root(
@@ -642,93 +639,6 @@ def _extract_source_pcm48k(
         temporary.unlink(missing_ok=True)
 
 
-def _write_silence_frames(writer: wave.Wave_write, frames: int) -> None:
-    remaining = max(0, int(frames))
-    chunk = b"\x00" * (_STITCH_CHUNK_FRAMES * _PCM48K_BYTES_PER_FRAME)
-    while remaining > 0:
-        take = min(remaining, _STITCH_CHUNK_FRAMES)
-        writer.writeframes(chunk[: take * _PCM48K_BYTES_PER_FRAME])
-        remaining -= take
-
-
-def _apply_chunk_fades(
-    samples: np.ndarray,
-    *,
-    chunk_start: int,
-    clip_samples: int,
-    fade_samples: int,
-) -> None:
-    if fade_samples <= 0 or samples.size == 0:
-        return
-    chunk_end = chunk_start + samples.shape[0]
-    denominator = float(max(1, fade_samples - 1))
-    if chunk_start < fade_samples:
-        end = min(chunk_end, fade_samples)
-        count = end - chunk_start
-        if count > 0:
-            indices = np.arange(chunk_start, end, dtype=np.float64)
-            ramp = 0.5 * (1.0 - np.cos(np.pi * indices / denominator))
-            samples[:count] *= ramp[:, None]
-    tail_start = clip_samples - fade_samples
-    if chunk_end > tail_start:
-        start = max(chunk_start, tail_start)
-        count = chunk_end - start
-        if count > 0:
-            indices = np.arange(start, chunk_end, dtype=np.float64)
-            t = (float(clip_samples - 1) - indices) / denominator
-            ramp = 0.5 * (1.0 - np.cos(np.pi * np.clip(t, 0.0, 1.0)))
-            offset = start - chunk_start
-            samples[offset : offset + count] *= ramp[:, None]
-
-
-def _write_faded_clip(
-    reader: wave.Wave_read,
-    writer: wave.Wave_write,
-    *,
-    source_start_sample: int,
-    clip_samples: int,
-    source_frames: int,
-) -> None:
-    if clip_samples <= 0:
-        return
-    fade_samples = min(
-        int(round(_DIALOGUE_MICROFADE_SEC * _PCM48K_SAMPLE_RATE)),
-        int(round(clip_samples * 0.25)),
-    )
-    safe_start = max(0, min(int(source_start_sample), int(source_frames)))
-    reader.setpos(safe_start)
-    source_position = safe_start
-    written = 0
-    while written < clip_samples:
-        want = min(_STITCH_CHUNK_FRAMES, clip_samples - written)
-        raw = b""
-        if source_position < source_frames:
-            raw = reader.readframes(min(want, source_frames - source_position))
-        available_frames = len(raw) // _PCM48K_BYTES_PER_FRAME
-        if available_frames > 0:
-            samples = np.frombuffer(
-                raw[: available_frames * _PCM48K_BYTES_PER_FRAME],
-                dtype="<i2",
-            ).reshape(available_frames, _PCM48K_CHANNELS).astype(np.float64)
-            _apply_chunk_fades(
-                samples,
-                chunk_start=written,
-                clip_samples=clip_samples,
-                fade_samples=fade_samples,
-            )
-            encoded = np.clip(
-                np.rint(samples),
-                -32768.0,
-                32767.0,
-            ).astype("<i2")
-            writer.writeframes(encoded.tobytes())
-            source_position += available_frames
-        missing_frames = want - available_frames
-        if missing_frames > 0:
-            _write_silence_frames(writer, missing_frames)
-        written += want
-
-
 def _apply_linear_fades_inplace(
     output: np.ndarray,
     *,
@@ -851,13 +761,7 @@ def _stitch_clips_wav(
         if timeline_start < cursor:
             trim = cursor - timeline_start
             clip_samples = max(0, clip_samples - trim)
-            source_trim = int(
-                round(
-                    trim
-                    * fps_num
-                    / (fps_den * _PCM48K_SAMPLE_RATE)
-                )
-            )
+            source_trim = trim
         else:
             source_trim = 0
         source_start = (
@@ -1148,7 +1052,9 @@ def build_normalized_dialogue_wav(
                         _measured, _measured_tp = measure_loudness(dest)
                 except (CoreMediaError, OSError, ValueError, wave.Error):
                     _measured, _measured_tp = None, None
-            _final_probe = probe_media(dest)
+            _final_probe = _cached_probe.model_copy(
+                update={"path": str(dest.resolve())}
+            )
             return {
                 "path": str(dest.resolve()),
                 "duration_sec": _final_probe.duration_sec,
@@ -1188,6 +1094,9 @@ def build_normalized_dialogue_wav(
     _used_fast_path = False
     _fast_measured_lufs: float | None = None
     _fast_measured_tp: float | None = None
+    _measured_final: float | None = None
+    _tp_final: float | None = None
+    final_probe: Any = None
     try:
         ffmpeg = find_ffmpeg()
         with tempfile.TemporaryDirectory(prefix="vf_audio_dialogue_norm_") as raw_dir:
@@ -1268,13 +1177,17 @@ def build_normalized_dialogue_wav(
         if abs(probe.duration_sec - expected_duration) > 0.25:
             raise ValueError("dialogue_wav_duration_mismatch")
         temporary.replace(dest)
+        final_probe = probe.model_copy(update={"path": str(dest.resolve())})
+        if _used_fast_path:
+            _measured_final = _fast_measured_lufs
+            _tp_final = _fast_measured_tp
+        else:
+            try:
+                _measured_final, _tp_final = measure_loudness(dest)
+            except CoreMediaError:
+                _measured_final, _tp_final = None, None
         if _cache_path is not None:
             link_or_copy_file(dest, _cache_path)
-            if _used_fast_path:
-                _measured_final = _fast_measured_lufs
-                _tp_final = _fast_measured_tp
-            else:
-                _measured_final, _tp_final = measure_loudness(dest)
             write_text_atomic(
                 _cache_path.with_suffix(".json"),
                 json.dumps(
@@ -1302,15 +1215,8 @@ def build_normalized_dialogue_wav(
         raise ValueError("invalid_dialogue_audio") from exc
     finally:
         temporary.unlink(missing_ok=True)
-    final_probe = probe_media(dest)
-    if _used_fast_path:
-        measured_lufs = _fast_measured_lufs
-        measured_tp = _fast_measured_tp
-    else:
-        try:
-            measured_lufs, measured_tp = measure_loudness(dest)
-        except CoreMediaError:
-            measured_lufs, measured_tp = None, None
+    measured_lufs = _measured_final
+    measured_tp = _tp_final
     return {
         "path": str(dest.resolve()),
         "duration_sec": final_probe.duration_sec,

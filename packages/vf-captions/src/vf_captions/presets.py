@@ -904,6 +904,173 @@ ELEGANT_PRESETS: dict[
 }
 
 
+def _modern_palette_variants(
+    name: str,
+    *,
+    primary: str,
+    active: str,
+    outline_color: str,
+    back_color: str,
+    font_name: str,
+    font_fallbacks: tuple[str, ...],
+    description: str,
+    bold: bool = True,
+    uppercase: bool = False,
+    font_size_landscape: int = 58,
+    font_size_portrait: int = 74,
+    max_words_landscape: int = 5,
+    max_words_portrait: int = 3,
+    max_chars_landscape: int = 34,
+    max_chars_portrait: int = 20,
+    outline: float = 6.0,
+    shadow: float = 0.0,
+) -> dict[Literal["16:9", "9:16"], CaptionStylePreset]:
+    common = {
+        "font_name": font_name,
+        "font_fallbacks": font_fallbacks,
+        "bold": bold,
+        "uppercase": uppercase,
+        "primary": primary,
+        "active": active,
+        "outline_color": outline_color,
+        "back_color": back_color,
+        "border_style": 3,
+        "outline": outline,
+        "shadow": shadow,
+        "active_scale": 100,
+        "max_lines": 1,
+        "description": description,
+    }
+    return {
+        "16:9": _elegant(
+            name,
+            "16:9",
+            font_size=font_size_landscape,
+            max_words=max_words_landscape,
+            max_chars=max_chars_landscape,
+            margin_v=78,
+            **common,
+        ),
+        "9:16": _elegant(
+            name,
+            "9:16",
+            font_size=font_size_portrait,
+            max_words=max_words_portrait,
+            max_chars=max_chars_portrait,
+            margin_v=420,
+            **common,
+        ),
+    }
+
+
+_MODERN_PALETTES = {
+    "obsidian_amber": _modern_palette_variants(
+        "obsidian_amber",
+        primary="&H00FCFAF8",
+        active="&H0024BFFB",
+        outline_color="&H00190F0B",
+        back_color="&H2E190F0B",
+        font_name="Montserrat",
+        font_fallbacks=(
+            "Inter",
+            "Segoe UI",
+            "DejaVu Sans",
+            "Liberation Sans",
+            "Arial",
+        ),
+        description="Obsidiana com destaque âmbar de alto contraste",
+        max_words_landscape=5,
+        max_chars_landscape=36,
+    ),
+    "royal_electric": _modern_palette_variants(
+        "royal_electric",
+        primary="&H00FFFFFF",
+        active="&H00F8BD38",
+        outline_color="&H002A170F",
+        back_color="&H262A170F",
+        font_name="Inter",
+        font_fallbacks=("Segoe UI", "DejaVu Sans", "Liberation Sans", "Arial"),
+        description="Azul royal com destaque elétrico ciano",
+        uppercase=True,
+        font_size_landscape=60,
+        font_size_portrait=78,
+        max_words_landscape=4,
+        max_words_portrait=3,
+        max_chars_landscape=28,
+        max_chars_portrait=18,
+    ),
+    "emerald_dark": _modern_palette_variants(
+        "emerald_dark",
+        primary="&H00FBFAF9",
+        active="&H0099D334",
+        outline_color="&H00162E05",
+        back_color="&H2610140A",
+        font_name="Montserrat",
+        font_fallbacks=(
+            "Inter",
+            "Segoe UI",
+            "DejaVu Sans",
+            "Liberation Sans",
+            "Arial",
+        ),
+        description="Verde esmeralda escuro com destaque menta",
+        max_words_landscape=5,
+        max_chars_landscape=36,
+    ),
+    "sunset_coral": _modern_palette_variants(
+        "sunset_coral",
+        primary="&H00EBFBFF",
+        active="&H00658AFF",
+        outline_color="&H001E1218",
+        back_color="&H291E1218",
+        font_name="Segoe UI",
+        font_fallbacks=("Inter", "DejaVu Sans", "Liberation Sans", "Arial"),
+        description="Pôr do sol coral com caixa escura quente",
+        max_words_landscape=5,
+        max_chars_landscape=36,
+    ),
+    "ivory_editorial": _modern_palette_variants(
+        "ivory_editorial",
+        primary="&H00271811",
+        active="&H00AF401E",
+        outline_color="&H00F2F7FA",
+        back_color="&H19F2F7FA",
+        font_name="Georgia",
+        font_fallbacks=(
+            "DejaVu Serif",
+            "Liberation Serif",
+            "Segoe UI",
+            "DejaVu Sans",
+            "Arial",
+        ),
+        description="Cartão editorial marfim com tinta escura e destaque azul",
+        bold=False,
+        max_words_landscape=5,
+        max_chars_landscape=36,
+    ),
+    "lavender_night": _modern_palette_variants(
+        "lavender_night",
+        primary="&H00FCFAF8",
+        active="&H00FDB5C4",
+        outline_color="&H001C1113",
+        back_color="&H241C1113",
+        font_name="Montserrat",
+        font_fallbacks=(
+            "Inter",
+            "Segoe UI",
+            "DejaVu Sans",
+            "Liberation Sans",
+            "Arial",
+        ),
+        description="Noite lavanda com destaque lilás suave",
+        max_words_landscape=5,
+        max_chars_landscape=36,
+    ),
+}
+
+ELEGANT_PRESETS.update(_MODERN_PALETTES)
+
+
 DEFAULT_STYLE_ROTATION: tuple[str, ...] = (
     "editorial_gold",
     "minimal_clean",
@@ -917,6 +1084,12 @@ DEFAULT_STYLE_ROTATION: tuple[str, ...] = (
     "mint_glass",
     "mono_terminal",
     "opus_punch",
+    "obsidian_amber",
+    "royal_electric",
+    "emerald_dark",
+    "sunset_coral",
+    "ivory_editorial",
+    "lavender_night",
 )
 
 
@@ -1046,6 +1219,9 @@ _FONT_ALIASES = {
         "couriernew",
     ),
     "couriernew": ("couriernew", "liberationmono", "dejavusansmono"),
+    "montserrat": ("montserrat", "montserratregular", "montserratbold"),
+    "georgia": ("georgia", "georgiaregular", "georgiabold"),
+    "arialblack": ("arialblack", "ariblk"),
 }
 
 

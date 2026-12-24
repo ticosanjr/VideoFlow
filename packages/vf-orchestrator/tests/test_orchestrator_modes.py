@@ -1686,7 +1686,7 @@ def test_root_recipes_channels_and_themes_migrated() -> None:
     recipes = sorted((root / "recipes").glob("*.md"))
     themes = sorted((root / "themes").glob("*.json"))
     assert len(channels) == 8
-    assert len(recipes) == 15
+    assert len(recipes) == 17
     assert {path.stem for path in themes} == {"bernardes_ai", "canal_principal"}
     for path in channels:
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -1773,6 +1773,111 @@ def test_decup_verify_convergence_exhaustion_reports_warnings(
     assert any("verify_not_converged" in item for item in warnings)
     assert any(
         "dead_silences=1" in item and "heard_repetitions=1" in item
+        for item in warnings
+    )
+    assert any(
+        item.startswith("decup_convergence_warning:")
+        for item in report.warnings
+    )
+
+
+@pytest.mark.parametrize(
+    ("stagnated_flag", "repeat_signature"),
+    [(False, True), (True, False)],
+)
+def test_decup_verify_convergence_stops_early_on_stagnation(
+    media_templates: dict[str, Path],
+    tmp_path: Path,
+    stagnated_flag: bool,
+    repeat_signature: bool,
+) -> None:
+    media = _copy_media(media_templates, tmp_path)
+
+    class StagnatingFakeWorkerRunner(FakeWorkerRunner):
+        def _handle_decup(
+            self,
+            binary: str,
+            args: list[str],
+        ) -> dict[str, Any]:
+            del binary
+            request_path = Path(self._arg(args, "--request-json"))
+            request = json.loads(request_path.read_text(encoding="utf-8"))
+            self.decup_requests.append(request)
+            attempt = len(self.decup_requests)
+            work_dir = Path(request["work_dir"])
+            work_dir.mkdir(parents=True, exist_ok=True)
+            plan_path = work_dir / "cut_plan.json"
+            blocking = ["verify_not_passed", "dead_silences=1"]
+            signature = (
+                "same-signature"
+                if repeat_signature
+                else f"signature-{attempt}"
+            )
+            write_json_atomic(
+                plan_path,
+                {
+                    "verify_passed": False,
+                    "blocking_reasons": blocking,
+                    "residual_repetitions": [],
+                    "verify_summary": {
+                        "plan_signature": signature,
+                        "dead_silences_count": 1,
+                        "dead_silences": [{}],
+                        "heard_repetitions_count": 0,
+                        "heard_repetitions": [],
+                    },
+                },
+            )
+            review_summary: dict[str, Any] = {
+                "blocking_reasons": blocking,
+            }
+            if stagnated_flag and attempt >= 2:
+                review_summary["stagnated"] = True
+            return DecupResult(
+                ok=True,
+                engine=str(request["engine"]),  # type: ignore[arg-type]
+                status="needs_review",
+                job_state_path="",
+                base_timeline_path="",
+                edited_transcript_path="",
+                aligned_words_path="",
+                audio_envelope_path="",
+                kdenlive_path="",
+                metrics={},
+                error_code="",
+                blocking_reasons=blocking,
+                plan_path=str(plan_path),
+                review_summary=review_summary,
+            ).model_dump(mode="json")
+
+    fake = StagnatingFakeWorkerRunner(
+        broll_asset=media["broll"],
+        music_asset=media["music"],
+        sfx_asset=media["sfx"],
+    )
+    studio = StudioRunner(worker_runner=fake, timeout_sec=30.0)
+    out = tmp_path / "stagnation_out"
+    report = studio.run(
+        StudioRunSpec(
+            mode="single",
+            inputs=[str(media["video"])],
+            output_dir=str(out),
+            channel_profile="default",
+            decup_engine="vf_cut",
+            decup_profile="balanced",
+            stages=["decup"],
+        )
+    )
+    assert report.ok is False
+    assert report.stages_failed == ["decup"]
+    assert report.errors[0]["code"] == "decup_needs_review"
+    assert len(fake.decup_requests) == 2
+    assert fake.decup_requests[0]["auto_approve_clean"] is False
+    assert fake.decup_requests[1]["auto_approve_clean"] is True
+    warnings = report.artifacts.get("decup_convergence_warnings")
+    assert warnings
+    assert any(
+        "verify_not_converged:vf_cut:attempts=2:stagnated:" in item
         for item in warnings
     )
     assert any(

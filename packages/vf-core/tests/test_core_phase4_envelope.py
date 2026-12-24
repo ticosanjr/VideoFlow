@@ -592,9 +592,9 @@ def test_broll_z_hint_overlap_and_audio_stage(
                         },
                         {
                             "frame_offset": 15,
-                            "x": 100,
+                            "x": -100,
                             "y": 0,
-                            "width": 1280,
+                            "width": 1380,
                             "height": 720,
                         },
                     ],

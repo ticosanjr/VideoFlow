@@ -48,7 +48,7 @@ SIMILAR_SENTENCE_RATIO = 0.72
 MIN_CONTENT_FUZZY_RATIO = 0.80
 AV_OFFSET_MAX_SEC = 0.5
 CONTENT_PROTECTION_OVERLAP_RATIO = 0.85
-CONTENT_PROTECTION_WINDOW_SEC = 45.0
+CONTENT_PROTECTION_WINDOW_SEC = 90.0
 BALANCED_RETAKE_MIN_COVERAGE = 0.85
 BALANCED_RETAKE_MIN_DURATION_RATIO = 0.90
 BALANCED_RETAKE_WINDOW_SEC = 35.0
@@ -65,10 +65,47 @@ FILLER_TOKENS = frozenset(
 STUTTER_STOPLIST = frozenset(
     {"muito", "bem", "mais", "ja", "devagar", "pouco", "nao", "sem", "nem", "nunca"}
 )
+_RHETORICAL_INTENSIFIERS = frozenset(
+    {
+        "muito",
+        "mais",
+        "menos",
+        "bem",
+        "melhor",
+        "pior",
+        "cada",
+        "vez",
+        "tudo",
+        "todo",
+        "toda",
+        "todos",
+        "todas",
+        "tanto",
+        "tanta",
+        "sempre",
+        "nunca",
+        "ainda",
+        "agora",
+    }
+)
 CLICHE_TOKENS = frozenset(
     {"tchau", "obrigado", "obrigada", "teste", "gravando", "valendo", "aham", "cof"}
 )
-FILLER_HALLUCINATION_TOKENS = frozenset({"ahem", "aham", "uhm", "hmm"})
+_VOCAL_NOISE_TOKENS = frozenset(
+    {
+        "ahem",
+        "aham",
+        "uhum",
+        "hum",
+        "hmm",
+        "cof",
+        "tosse",
+        "ehem",
+        "hem",
+        "shh",
+    }
+)
+FILLER_HALLUCINATION_TOKENS = _VOCAL_NOISE_TOKENS
 _DECIMAL_PAIR_RE = re.compile(r"\d+\s*[.,]\s*\d+")
 STOPWORDS = frozenset(
     {
@@ -248,15 +285,23 @@ def should_protect_content_node(
 ) -> bool:
     """Protect unique content nodes unless a kept neighbour covers them."""
     content = _content_tokens(tokens)
-    has_glossary = any(token in glossary_tokens for token in tokens)
-    if len(content) < 2 and not has_glossary:
+    glossary_in_tokens = {
+        token for token in tokens if token in glossary_tokens
+    }
+    if not content and not glossary_in_tokens:
         return False
-    if not content:
-        return bool(has_glossary)
-    return (
+    if len(content) < 2 and not glossary_in_tokens:
+        return False
+    if content and (
         content_overlap_ratio(tokens, adjacent_tokens)
         < CONTENT_PROTECTION_OVERLAP_RATIO
-    )
+    ):
+        return True
+    if glossary_in_tokens and not (
+        glossary_in_tokens <= _content_tokens(adjacent_tokens)
+    ):
+        return True
+    return False
 
 
 def _content_coverage_ratio(
@@ -300,14 +345,47 @@ def retake_content_preserved(
     return True
 
 
+def _opening_has_aborted_marker(
+    opening_tokens: Sequence[str],
+    opening_text: str | None = None,
+    opening_aborted: bool = False,
+) -> bool:
+    if opening_aborted:
+        return True
+    if opening_text is not None and str(opening_text).strip().endswith(
+        ("...", "…")
+    ):
+        return True
+    return any(
+        str(token).strip().endswith(("...", "…"))
+        for token in opening_tokens
+    )
+
+
+def _opening_exact_prefix_length(
+    opening_tokens: Sequence[str],
+    later_tokens: Sequence[str],
+) -> int:
+    matched = 0
+    for left_token, right_token in zip(
+        opening_tokens, later_tokens, strict=False
+    ):
+        if not left_token or left_token != right_token:
+            break
+        matched += 1
+    return matched
+
+
 def opening_retake_is_proven(
     opening_tokens: Sequence[str],
     later_tokens: Sequence[str],
     *,
     opening_start_sample: int | None = None,
     later_start_sample: int | None = None,
+    opening_text: str | None = None,
+    opening_aborted: bool = False,
 ) -> bool:
-    """Return whether a later take strictly proves an opening retake."""
+    """Return whether a later take proves an opening retake."""
     left = [token for token in opening_tokens if token]
     right = [token for token in later_tokens if token]
     if not left or not right:
@@ -315,9 +393,20 @@ def opening_retake_is_proven(
     if later_start_sample is not None:
         if opening_start_sample is not None and later_start_sample <= opening_start_sample:
             return False
-        max_later = int(round(OPENING_RETAKE_WINDOW_SEC * SAMPLE_RATE))
+        max_later = (
+            (opening_start_sample or 0)
+            + int(round(OPENING_RETAKE_WINDOW_SEC * SAMPLE_RATE))
+        )
         if later_start_sample > max_later:
             return False
+    if _opening_has_aborted_marker(
+        opening_tokens,
+        opening_text,
+        opening_aborted,
+    ):
+        return True
+    if _opening_exact_prefix_length(left, right) >= 4:
+        return True
     if len(right) + 1e-9 < STRONG_RETAKE_LENGTH_RATIO * len(left):
         return False
     if _content_coverage_ratio(left, right) + 1e-9 < STRONG_RETAKE_CONTENT_COVERAGE:
@@ -421,7 +510,22 @@ def _opening_retake_proven_after(
     opening_start = min(
         words[index].acoustic_start_sample for index in opening_indices
     )
-    max_later = int(round(OPENING_RETAKE_WINDOW_SEC * SAMPLE_RATE))
+    max_later = opening_start + int(
+        round(OPENING_RETAKE_WINDOW_SEC * SAMPLE_RATE)
+    )
+    opening_text = " ".join(
+        words[index].text
+        for index in sorted(opening_indices)
+        if words[index].text
+    )
+    opening_aborted = any(
+        clip.clip_id in opening_clip_ids
+        and (
+            "ABORTED" in clip.flags
+            or clip.text.strip().endswith(("...", "…"))
+        )
+        for clip in clips
+    )
     for clip in sorted(
         (item for item in clips if item.kind == "speech"),
         key=lambda item: (item.start_sample, item.clip_id),
@@ -442,6 +546,8 @@ def _opening_retake_proven_after(
             clip_tokens,
             opening_start_sample=opening_start,
             later_start_sample=clip.start_sample,
+            opening_text=opening_text,
+            opening_aborted=opening_aborted,
         ):
             return True
     return False
@@ -642,14 +748,22 @@ def _mark_hallucinations(
             for index in word_indices
             for token in (_tokens(words[index].text) or [_word_token(words[index])])
         ]
-        if (
-            len(clip_tokens) >= 2
-            and all(
-                token in FILLER_HALLUCINATION_TOKENS for token in clip_tokens
-            )
+        if clip_tokens and all(
+            token in _VOCAL_NOISE_TOKENS for token in clip_tokens
         ):
             for index in word_indices:
                 _add_word_flag(words[index], "HALLUCINATION")
+                words[index].flags = [
+                    flag
+                    for flag in words[index].flags
+                    if flag != "INTERNAL_STUTTER"
+                ]
+            _add_clip_flag(clip, "HALLUCINATION")
+            clip.flags = [
+                flag
+                for flag in clip.flags
+                if flag != "INTERNAL_STUTTER"
+            ]
             continue
 
     hotword_tokens = {
@@ -746,7 +860,10 @@ def _mark_stutters(words: list[WordNode]) -> None:
             or left_token != right_token
         ):
             continue
-        if left_token in STUTTER_STOPLIST:
+        if (
+            left_token in STUTTER_STOPLIST
+            or left_token in _VOCAL_NOISE_TOKENS
+        ):
             continue
         if _is_split_decimal_pair(left, right):
             continue
@@ -777,6 +894,23 @@ def _mark_retakes(
         min(words[index].acoustic_start_sample for index in opening_indices)
         if opening_indices
         else None
+    )
+    opening_text = (
+        " ".join(
+            words[index].text
+            for index in sorted(opening_indices)
+            if words[index].text
+        )
+        if opening_indices
+        else ""
+    )
+    opening_aborted = any(
+        clip.clip_id in opening_clip_ids
+        and (
+            "ABORTED" in clip.flags
+            or clip.text.strip().endswith(("...", "…"))
+        )
+        for clip in clips
     )
 
     def _retake_guard_allows(
@@ -818,15 +952,22 @@ def _mark_retakes(
             later_tokens,
             opening_start_sample=opening_start_sample,
             later_start_sample=later_start_sample,
+            opening_text=opening_text,
+            opening_aborted=opening_aborted,
         )
 
     def mark_retake(left_indices: Sequence[int], right_indices: Sequence[int]) -> None:
         nonlocal next_group
         all_indices = [*left_indices, *right_indices]
         same_clip = len({words[index].clip_id for index in all_indices}) == 1
+        retake_tokens = [tokens[index] for index in all_indices if tokens[index]]
+        intensifier_only = bool(retake_tokens) and all(
+            token in STOPWORDS or token in _RHETORICAL_INTENSIFIERS
+            for token in retake_tokens
+        )
         for index in all_indices:
             _add_word_flag(words[index], "RETAKE_CANDIDATE")
-            if same_clip:
+            if same_clip and not intensifier_only:
                 _add_word_flag(words[index], "INTERNAL_RESTART")
         involved_clips: list[AtomicClip] = []
         for index in all_indices:
@@ -847,7 +988,7 @@ def _mark_retakes(
         for clip in involved_clips:
             clip.retake_group = group
             _add_clip_flag(clip, "RETAKE_CANDIDATE")
-            if same_clip:
+            if same_clip and not intensifier_only:
                 _add_clip_flag(clip, "INTERNAL_RESTART")
 
     for right_start in range(1, len(words)):
@@ -897,7 +1038,9 @@ def _mark_retakes(
                     left_start : left_start + exact_prefix
                 ]
                 if not any(
-                    token and token not in STOPWORDS
+                    token
+                    and token not in STOPWORDS
+                    and token not in _RHETORICAL_INTENSIFIERS
                     for token in prefix_tokens
                 ):
                     continue
@@ -977,6 +1120,8 @@ def _mark_retakes(
                     _tokens(other.text),
                     opening_start_sample=opening_start_sample,
                     later_start_sample=other.start_sample,
+                    opening_text=opening_text,
+                    opening_aborted=opening_aborted,
                 )
                 for other in speech_clips[index + 1 :]
             ):

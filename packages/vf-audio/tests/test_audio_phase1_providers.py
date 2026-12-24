@@ -2380,3 +2380,161 @@ def test_keyless_429_and_timeout_open_circuit_breaker_and_cap_timeout(
         assert providers_module._http_timeout(120.0).read <= 10.0
     finally:
         client.close()
+
+
+
+def _long_sfx_handler() -> httpx.MockTransport:
+    tone_meta = {
+        "results": [
+            {
+                "id": "ov-long-client",
+                "title": "whoosh soft long",
+                "duration": 6.0,
+                "license": "cc0",
+                "url": "https://cdn.test/long_client.mp3",
+                "foreign_landing_url": "https://ov.test/long_client",
+            }
+        ]
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "api.openverse.org" in str(request.url):
+            return httpx.Response(200, json=tone_meta)
+        return httpx.Response(404)
+
+    return httpx.MockTransport(handler)
+
+
+def test_deferred_sfx_reuses_shared_client_without_new_clients(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import vf_audio.providers as providers_module
+
+    _clear_keys(monkeypatch)
+    built_clients: list[httpx.Client] = []
+    real_build = providers_module._build_client
+
+    def tracking_build(*args, **kwargs) -> httpx.Client:
+        client = real_build(*args, **kwargs)
+        built_clients.append(client)
+        return client
+
+    seen_clients: list[httpx.Client] = []
+
+    def fake_download(candidate, output_dir, client, **kwargs):
+        _ = output_dir, kwargs
+        seen_clients.append(client)
+        return candidate.model_copy(
+            update={"local_path": str(tmp_path / "fake.wav")}
+        )
+
+    monkeypatch.setattr(providers_module, "_build_client", tracking_build)
+    monkeypatch.setattr(providers_module, "_download_prepared", fake_download)
+    candidates, warnings = search_audio(
+        "whoosh",
+        tmp_path / "out",
+        kind="sfx",
+        limit=1,
+        providers=["openverse"],
+        transport=_long_sfx_handler(),
+        use_cache=False,
+        source_mode="online_only",
+    )
+
+    assert len(candidates) == 1
+    assert "sfx_long_candidate_will_trim_to_peak" in warnings
+    assert len(built_clients) == 1
+    assert seen_clients
+    assert all(client is built_clients[0] for client in seen_clients)
+
+
+def test_deferred_sfx_reuses_injected_client(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import vf_audio.providers as providers_module
+
+    _clear_keys(monkeypatch)
+    built_calls = {"count": 0}
+
+    def failing_build(*args, **kwargs):
+        _ = args, kwargs
+        built_calls["count"] += 1
+        raise AssertionError("_build_client must not be called")
+
+    seen_clients: list[httpx.Client] = []
+
+    def fake_download(candidate, output_dir, client, **kwargs):
+        _ = output_dir, kwargs
+        seen_clients.append(client)
+        return candidate.model_copy(
+            update={"local_path": str(tmp_path / "fake.wav")}
+        )
+
+    monkeypatch.setattr(providers_module, "_build_client", failing_build)
+    monkeypatch.setattr(providers_module, "_download_prepared", fake_download)
+    injected = httpx.Client(transport=_long_sfx_handler())
+    try:
+        candidates, warnings = search_audio(
+            "whoosh",
+            tmp_path / "out",
+            kind="sfx",
+            limit=1,
+            providers=["openverse"],
+            client=injected,
+            use_cache=False,
+            source_mode="online_only",
+        )
+    finally:
+        injected.close()
+
+    assert len(candidates) == 1
+    assert "sfx_long_candidate_will_trim_to_peak" in warnings
+    assert built_calls["count"] == 0
+    assert seen_clients
+    assert all(client is injected for client in seen_clients)
+
+
+def test_download_prepared_tolerates_cached_equal_dest(tmp_path: Path) -> None:
+    import vf_audio.providers as providers_module
+
+    pool = tmp_path / "audio_pool"
+    pool.mkdir(parents=True)
+    wav = _make_tone(
+        pool / "same.wav",
+        seconds=0.8,
+        sample_rate=48000,
+        channels=2,
+    )
+    candidate = AudioCandidate(
+        candidate_id="same",
+        kind="sfx",
+        provider="local",
+        license="cc0",
+        license_safe=True,
+        duration_sec=0.8,
+        download_url="https://cdn.test/same.mp3",
+    )
+    http_calls = {"count": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        _ = request
+        http_calls["count"] += 1
+        return httpx.Response(500)
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    try:
+        result = providers_module._download_prepared(
+            candidate,
+            tmp_path,
+            client,
+            downloads_dir=pool,
+        )
+    finally:
+        client.close()
+
+    assert http_calls["count"] == 0
+    assert Path(result.local_path) == wav.resolve()
+    assert result.duration_sec == pytest.approx(0.8, abs=0.05)
+    assert wav.is_file()

@@ -88,7 +88,13 @@ def _decimal_fragment_indices(
 
 
 def _is_short_connective_repeat(token: str) -> bool:
-    return bool(token) and token in asr._STOPWORDS
+    return bool(
+        token
+        and (
+            token in _VERIFY_STOPWORDS
+            or token in _VERIFY_INTENSIFIERS
+        )
+    )
 
 
 def _discard_range_seconds(raw: object) -> tuple[float, float] | None:
@@ -447,6 +453,11 @@ def _dead_silences(
 VERIFY_INCREMENTAL_MARGIN_SEC = 3.0
 _VERIFY_CHUNKS_CACHE_VERSION = "5.0"
 _VERIFY_CHUNKS_CACHE_NAME = "verify_chunks_cache.json"
+_VERIFY_CHUNK_CACHE_ALIAS_NAME = "verify_chunk_cache.json"
+_VERIFY_CHUNKS_CACHE_NAMES = (
+    _VERIFY_CHUNKS_CACHE_NAME,
+    _VERIFY_CHUNK_CACHE_ALIAS_NAME,
+)
 _VERIFY_WINDOW_CACHE_VERSION = "1.0"
 _VERIFY_WINDOW_CACHE_NAME = "verify_window_cache.json"
 
@@ -552,15 +563,33 @@ def _changed_edit_windows(
 
 
 def _load_verify_chunks_cache(work: Path) -> dict[str, Any]:
-    try:
-        payload = json.loads(
-            (work / _VERIFY_CHUNKS_CACHE_NAME).read_text(
-                encoding="utf-8-sig"
-            )
-        )
-    except (OSError, ValueError, json.JSONDecodeError):
-        return {}
-    return payload if isinstance(payload, dict) else {}
+    loaded: dict[str, Any] | None = None
+    for name in _VERIFY_CHUNKS_CACHE_NAMES:
+        path = work / name
+        if not path.is_file():
+            continue
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError, json.JSONDecodeError):
+            return {}
+        if not isinstance(payload, dict):
+            return {}
+        if loaded is None:
+            loaded = payload
+        elif payload != loaded:
+            # Divergent cache aliases (version/model/corruption):
+            # fail closed and rebuild both atomically.
+            return {}
+    return loaded or {}
+
+
+def _write_verify_chunks_cache(
+    work: Path,
+    payload: Mapping[str, Any],
+) -> None:
+    encoded = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+    for name in _VERIFY_CHUNKS_CACHE_NAMES:
+        write_text_atomic(work / name, encoded)
 
 
 def _load_verify_window_cache(
@@ -701,9 +730,10 @@ def _transcribe_stitched(
     window_corrupt = False
     chunks_present = False
     if work_path is not None:
-        chunks_present = (
-            work_path / _VERIFY_CHUNKS_CACHE_NAME
-        ).is_file()
+        chunks_present = any(
+            (work_path / name).is_file()
+            for name in _VERIFY_CHUNKS_CACHE_NAMES
+        )
         raw_cache = _load_verify_chunks_cache(work_path)
         loaded_windows, window_corrupt = _load_verify_window_cache(
             work_path
@@ -939,6 +969,10 @@ def _transcribe_stitched(
         if result is None:
             result = transcribed[index]
         chunk_words, chunk_texts = result
+        if chunk_words:
+            chunk_words = [dict(item) for item in chunk_words]
+            if index > 0:
+                chunk_words[0]["_chunk_boundary"] = True
         heard_all.extend(chunk_words)
         texts_all.extend(chunk_texts)
     if stats_out is not None:
@@ -969,22 +1003,17 @@ def _transcribe_stitched(
                 "words": raw_entry.get("words", []),
                 "text": str(raw_entry.get("text") or ""),
             }
-        write_text_atomic(
-            work_path / _VERIFY_CHUNKS_CACHE_NAME,
-            json.dumps(
-                {
-                    "version": _VERIFY_CHUNKS_CACHE_VERSION,
-                    "asr_key": asr_key,
-                    "prev_segments": [
-                        list(fingerprint)
-                        for fingerprint in curr_fingerprints
-                    ],
-                    "chunks": entries,
-                },
-                ensure_ascii=False,
-                indent=2,
-            )
-            + "\n",
+        _write_verify_chunks_cache(
+            work_path,
+            {
+                "version": _VERIFY_CHUNKS_CACHE_VERSION,
+                "asr_key": asr_key,
+                "prev_segments": [
+                    list(fingerprint)
+                    for fingerprint in curr_fingerprints
+                ],
+                "chunks": entries,
+            },
         )
         write_text_atomic(
             work_path / _VERIFY_WINDOW_CACHE_NAME,
@@ -1016,7 +1045,7 @@ def _is_rhetorical_contrast(
     index: int,
     length: int,
 ) -> bool:
-    window = tokens[max(0, index - 5) : index + length + 5]
+    window = tokens[max(0, index - 12) : index + length + 12]
     return (
         window.count("quem") >= 2
         and ("usa" in window or "usam" in window)
@@ -1038,6 +1067,98 @@ _NON_CONTENT_VERIFY_WORDS = frozenset(
         "tava",
     }
 )
+_VERIFY_INTENSIFIERS = frozenset(
+    asr._EMPHATIC_ECHO_STOPLIST
+    | getattr(asr, "_RHETORICAL_INTENSIFIERS", frozenset())
+)
+_VERIFY_STOPWORDS = frozenset(
+    asr._STOPWORDS
+    | _GENERIC_VERIFY_WORDS
+    | _NON_CONTENT_VERIFY_WORDS
+    | _VERIFY_INTENSIFIERS
+    | {
+        "como",
+        "quando",
+        "onde",
+        "porque",
+        "entao",
+        "tambem",
+        "sobre",
+        "entre",
+        "sem",
+        "nem",
+        "mas",
+        "ou",
+        "pelo",
+        "pela",
+        "pelos",
+        "pelas",
+        "num",
+        "numa",
+        "pra",
+        "pro",
+        "dos",
+        "das",
+        "ao",
+        "aos",
+        "seu",
+        "sua",
+        "seus",
+        "suas",
+        "nos",
+        "nas",
+        "meu",
+        "minha",
+        "voce",
+        "voces",
+        "ele",
+        "ela",
+        "eles",
+        "elas",
+        "este",
+        "esta",
+        "estes",
+        "estas",
+        "aquele",
+        "aquela",
+        "aquilo",
+        "isto",
+        "esses",
+        "essas",
+        "la",
+        "hoje",
+        "ontem",
+        "amanha",
+        "depois",
+        "antes",
+        "sempre",
+        "nunca",
+        "jamais",
+        "ainda",
+        "ja",
+        "quase",
+        "tudo",
+        "nada",
+        "tipo",
+        "coisa",
+        "coisas",
+        "forma",
+        "jeito",
+        "tempo",
+        "mundo",
+        "gente",
+        "fala",
+        "falava",
+        "usando",
+        "fazendo",
+        "vamos",
+        "pode",
+        "quer",
+        "sabe",
+        "dia",
+        "dias",
+    }
+)
 _AUTOCORRECTION_MAX_WORD_DISTANCE = 6
 
 
@@ -1046,10 +1167,7 @@ def _is_content_word(token: str) -> bool:
         return False
     normalized = asr._normalize_tokens(token)
     key = normalized[0] if normalized else token
-    return (
-        key not in asr._STOPWORDS
-        and key not in _NON_CONTENT_VERIFY_WORDS
-    )
+    return key not in _VERIFY_STOPWORDS
 
 
 def _is_fuzzy_content(token: str) -> bool:
@@ -1379,6 +1497,15 @@ def _heard_repetitions(
         else None
     )
 
+    def _is_chunk_boundary(index: int) -> bool:
+        if index < 0 or index >= len(heard):
+            return False
+        item = heard[index]
+        return bool(
+            item.get("chunk_boundary") is True
+            or item.get("_chunk_boundary") is True
+        )
+
     def _skip_false_echo(
         first_indices: Sequence[int],
         second_indices: Sequence[int],
@@ -1401,6 +1528,8 @@ def _heard_repetitions(
     for index in range(1, len(heard)):
         token = tokens[index]
         if _is_isolated_terminal_echo(heard, tokens, index):
+            continue
+        if _is_chunk_boundary(index):
             continue
         if index in decimal_fragments or (index - 1) in decimal_fragments:
             continue
@@ -1472,22 +1601,32 @@ def _heard_repetitions(
                 continue
             gram = tuple(tokens[index:end])
             if length == 3:
-                content_count = sum(
-                    1
+                legacy_content = [
+                    token
                     for token in gram
                     if len(token) >= 5
                     and token not in asr._STOPWORDS
                     and token not in _GENERIC_VERIFY_WORDS
-                )
-                if content_count < 2:
+                ]
+                if len(set(legacy_content)) < 2:
+                    continue
+                if not any(
+                    token not in _VERIFY_INTENSIFIERS
+                    and token not in _GENERIC_VERIFY_WORDS
+                    for token in legacy_content
+                ):
                     continue
             else:
                 content = [
                     token for token in gram if _is_content_word(token)
                 ]
                 if not (
-                    any(len(token) >= 5 for token in content)
-                    or len(content) >= 2
+                    any(
+                        len(token) >= 5
+                        and token not in _VERIFY_INTENSIFIERS
+                        for token in content
+                    )
+                    or len(set(content)) >= 2
                 ):
                     continue
             edit_sec = float(
@@ -1515,6 +1654,8 @@ def _heard_repetitions(
             left_index + 1 :
         ]:
             if right_gram != gram or abs(right_sec - edit_sec) > 12.0:
+                continue
+            if _is_chunk_boundary(right_index):
                 continue
             if any(
                 pos in decimal_fragments
@@ -1583,12 +1724,16 @@ def _heard_repetitions(
     for index in range(len(tokens)):
         if not _is_fuzzy_content(tokens[index]):
             continue
+        if _is_chunk_boundary(index):
+            continue
         for second in range(
             index + 2,
             min(len(tokens), index + 9),
         ):
             if starts[second] - starts[index] > 10.0:
                 break
+            if _is_chunk_boundary(second):
+                continue
             if not _tokens_match(tokens[index], tokens[second]):
                 continue
             second_pair = False
@@ -1608,6 +1753,17 @@ def _heard_repetitions(
                 if second_pair:
                     break
             if not second_pair:
+                continue
+            if _is_rhetorical_contrast(
+                tokens, index, second - index + 1
+            ) or _is_rhetorical_contrast(tokens, second, 1):
+                continue
+            distinct_content = {
+                token
+                for token in tokens[index : second + 1]
+                if _is_content_word(token)
+            }
+            if len(distinct_content) < 2:
                 continue
             if any(
                 item["kind"] == "ngram_repeat"

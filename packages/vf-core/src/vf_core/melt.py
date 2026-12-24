@@ -91,6 +91,7 @@ def _run_melt(
         popen_kwargs["start_new_session"] = True
     process: subprocess.Popen[bytes] | None = None
     timed_out = False
+    stderr_text = ""
     try:
         try:
             process = subprocess.Popen(
@@ -122,18 +123,14 @@ def _run_melt(
             stderr_file.close()
         except Exception:
             pass
-    # stderr_file was closed in the finally above (Windows-safe
-    # unlink/read); close again defensively before touching the path.
-    try:
-        stderr_file.close()
-    except Exception:  # noqa: BLE001 - already closed in finally
-        pass
-    stderr_text = ""
-    try:
-        if stderr_path.is_file():
-            stderr_text = stderr_path.read_text(encoding="utf-8", errors="replace")
-    finally:
-        stderr_path.unlink(missing_ok=True)
+        try:
+            if stderr_path.is_file():
+                stderr_text = stderr_path.read_text(
+                    encoding="utf-8",
+                    errors="replace",
+                )
+        finally:
+            stderr_path.unlink(missing_ok=True)
     if timed_out:
         raise CoreMediaError(
             f"melt timed out after {timeout:.1f}s",

@@ -66,10 +66,7 @@ from .models import (
     CaptionRange,
     SmartCaptionMoment,
 )
-from .presets import (
-    resolve_installed_font,
-    resolve_installed_font_status,
-)
+from .presets import resolve_installed_font_status
 from .smart_selector import (
     select_first_seconds_range,
     select_smart_caption_ranges,
@@ -334,6 +331,7 @@ def _dialogue_wav_candidates(
     output: Path,
 ) -> list[Path]:
     candidates = [
+        output / "_dados" / "assets" / "audio" / "dialogue_a1_norm.wav",
         output / "assets" / "audio" / "dialogue_a1_norm.wav",
         job_path.parent / "assets" / "audio" / "dialogue_a1_norm.wav",
     ]
@@ -390,7 +388,10 @@ def _load_edited_audio_16k(
             cap_frames = int(needed_until_sec * fps) + 1
             total_frames = min(total_frames, cap_frames)
             clips = [clip for clip in clips if clip.timeline_in_frame / fps < needed_until_sec]
-        buffer = np.zeros(int(total_frames / fps * 16000) + 16000, dtype=np.float64)
+        buffer = np.zeros(
+            int(total_frames / fps * 16000) + 16000,
+            dtype=np.float32,
+        )
         if not clips:
             return buffer, 16000
         span_start = min(clip.source_in_frame / fps for clip in clips)
@@ -439,7 +440,7 @@ def _load_edited_audio_16k(
                     if channels > 1 and segment.size:
                         segment = segment.reshape(-1, channels)[:, 0]
                     offset = int(clip.timeline_in_frame / fps * sample_rate)
-                    segment_values = np.asarray(segment, dtype=np.float64).reshape(-1)
+                    segment_values = np.asarray(segment, dtype=np.float32).reshape(-1)
                     end = min(buffer.size, offset + segment_values.size)
                     if offset < buffer.size and end > offset:
                         buffer[offset:end] = segment_values[: end - offset]
@@ -606,6 +607,17 @@ def generate_captions_project(
             glossary=_effective_glossary,
             replacements=effective_text_corrections or None,
         )
+    effective_channel_profile = channel_profile or str(getattr(job, "channel_profile", "") or "")
+    _job_profile = None
+    if effective_channel_profile:
+        _job_profile = load_channel_profile(
+            effective_channel_profile,
+            search_from=job_path.parent,
+        )
+        if not theme:
+            theme = _job_profile.theme
+        if preset == "auto":
+            preset = _job_profile.caption_preset
     explicit_ranges = [
         raw_range if isinstance(raw_range, CaptionRange) else CaptionRange.model_validate(raw_range)
         for raw_range in ranges
@@ -616,10 +628,6 @@ def generate_captions_project(
     selected_moments: list[SmartCaptionMoment] = []
     selection_diff: list[dict[str, Any]] = []
     computed_ranges = explicit_ranges
-    _job_profile = None
-    _effective_profile_name = channel_profile or str(getattr(job, "channel_profile", "") or "")
-    if _effective_profile_name:
-        _job_profile = load_channel_profile(_effective_profile_name, search_from=job_path.parent)
     effective_allow_over_broll = (
         allow_over_broll
         if allow_over_broll is not None
@@ -730,13 +738,6 @@ def generate_captions_project(
             for item in selected_moments
         ]
 
-    effective_channel_profile = channel_profile or str(getattr(job, "channel_profile", "") or "")
-    if effective_channel_profile:
-        _profile = load_channel_profile(effective_channel_profile, search_from=job_path.parent)
-        if not theme:
-            theme = _profile.theme
-        if preset == "auto":
-            preset = _profile.caption_preset
     source_video = _resolve_path(job_path.parent, job.source_video)
     range_windows = [(item.start_sec, item.end_sec) for item in computed_ranges]
     if not range_windows:
@@ -803,10 +804,18 @@ def generate_captions_project(
         caption_position=effective_caption_position,
     )
     fonts_resolved: list[str] = []
+    font_status_cache: dict[tuple[str, tuple[str, ...]], tuple[str, str]] = {}
     for _chunk in chunks:
         _requested_font = str(_chunk.preset.font_name or "")
-        _resolved_font = resolve_installed_font(_chunk.preset)
-        _font_status = resolve_installed_font_status(_chunk.preset)[1]
+        _font_cache_key = (
+            _requested_font,
+            tuple(_chunk.preset.font_fallbacks),
+        )
+        _font_result = font_status_cache.get(_font_cache_key)
+        if _font_result is None:
+            _font_result = resolve_installed_font_status(_chunk.preset)
+            font_status_cache[_font_cache_key] = _font_result
+        _resolved_font, _font_status = _font_result
         if _resolved_font and _resolved_font not in fonts_resolved:
             fonts_resolved.append(_resolved_font)
         if not _requested_font:

@@ -2375,3 +2375,104 @@ def test_audit_kdenlive_xml_phase5_preventive_gates(tmp_path: Path) -> None:
         "suspicious_low_bitrate_asset",
     } <= blocking_codes
     assert payload["summary"]["composite_status"] == "FAIL"
+
+
+def test_audit_results_stage_failed_before_finalize_is_context_warning(
+    tmp_path: Path,
+) -> None:
+    target = tmp_path / "stage_failed_before_finalize"
+    _write_json(
+        target / "run_summary.json",
+        {
+            "ok": False,
+            "failed_stage": "decup",
+            "error_code": "decup_needs_review",
+            "validation_ok": False,
+            "validation_errors": [
+                "stage_failed_before_finalize:decup:decup_needs_review"
+            ],
+            "warnings": [],
+        },
+    )
+    payload = audit_tool.audit_results(target, write_markdown=False)
+    blocking_codes = {
+        item.get("code") for item in payload["blocking_errors"]
+    }
+    assert "run_summary_not_ok" in blocking_codes
+    assert "validation_failed" not in blocking_codes
+    warnings = [
+        item
+        for item in payload["problems_and_warnings"]
+        if item.get("code") == "validation_skipped_after_stage_failure"
+    ]
+    assert len(warnings) == 1
+    assert warnings[0]["severity"] == "info"
+    assert "stage_failed_before_finalize:decup:decup_needs_review" in (
+        warnings[0]["detail"]
+    )
+    assert "run_summary.json:validation_errors=" in warnings[0]["reference"]
+    assert "validation_errors=[]" not in json.dumps(
+        payload, ensure_ascii=False
+    )
+
+
+def test_audit_results_validation_ok_false_empty_errors_still_blocks(
+    tmp_path: Path,
+) -> None:
+    target = tmp_path / "validation_empty_errors_run_summary"
+    _write_json(
+        target / "run_summary.json",
+        {
+            "ok": False,
+            "failed_stage": "finalize",
+            "error_code": "final_validation_failed",
+            "validation_ok": False,
+            "validation_errors": [],
+            "warnings": [],
+        },
+    )
+    payload = audit_tool.audit_results(target, write_markdown=False)
+    blocking = [
+        item
+        for item in payload["blocking_errors"]
+        if item.get("code") == "validation_failed"
+    ]
+    assert len(blocking) == 1
+    assert blocking[0]["reference"] == "run_summary.json:validation_ok=False"
+    assert "validation_errors=[]" in blocking[0]["detail"]
+    assert not any(
+        item.get("code") == "validation_skipped_after_stage_failure"
+        for item in payload["problems_and_warnings"]
+    )
+
+
+def test_audit_results_flags_decup_stagnant_convergence_warning(
+    tmp_path: Path,
+) -> None:
+    target = tmp_path / "decup_stagnant_convergence"
+    warning = (
+        "decup_convergence_warning:verify_not_converged:vf_cut:"
+        "attempts=2:stagnated:dead_silences=1"
+    )
+    _write_json(
+        target / "run_summary.json",
+        {
+            "ok": False,
+            "failed_stage": "decup",
+            "error_code": "decup_needs_review",
+            "validation_ok": False,
+            "validation_errors": [
+                "stage_failed_before_finalize:decup:decup_needs_review"
+            ],
+            "warnings": [warning],
+        },
+    )
+    payload = audit_tool.audit_results(target, write_markdown=False)
+    items = [
+        item
+        for item in payload["problems_and_warnings"]
+        if item.get("code") == "decup_stagnant_convergence"
+    ]
+    assert len(items) == 1
+    assert warning in items[0]["detail"]
+    assert "run_summary.json:warnings[0]=" in items[0]["reference"]

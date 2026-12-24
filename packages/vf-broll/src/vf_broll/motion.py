@@ -4,7 +4,33 @@ from __future__ import annotations
 
 from typing import Any
 
+from vf_core.kdenlive import (
+    build_slot_ken_burns_keyframes as _build_slot_ken_burns_keyframes,
+)
+
 from .models import KenBurnsMotion
+
+
+def build_slot_ken_burns_keyframes(
+    motion: KenBurnsMotion | str,
+    *,
+    slot_x: int,
+    slot_y: int,
+    slot_w: int,
+    slot_h: int,
+    duration_frames: int,
+    fps: int = 30,
+) -> list[dict[str, Any]]:
+    """Slot-confined Ken Burns keyframes for ``qtblend`` sub-rectangles."""
+    return _build_slot_ken_burns_keyframes(
+        str(motion),
+        slot_x=slot_x,
+        slot_y=slot_y,
+        slot_w=slot_w,
+        slot_h=slot_h,
+        duration_frames=duration_frames,
+        fps=fps,
+    )
 
 
 def build_ken_burns_keyframes(
@@ -24,14 +50,6 @@ def build_ken_burns_keyframes(
     if zoom_factor < 1.0:
         raise ValueError("invalid_zoom_factor")
 
-    scaled_width = int(round(canvas_width * zoom_factor))
-    scaled_height = int(round(canvas_height * zoom_factor))
-    dx = scaled_width - canvas_width
-    dy = scaled_height - canvas_height
-    end_offset = max(1, duration_frames - 1)
-    center_x = -dx // 2
-    center_y = -dy // 2
-
     def keyframe(
         frame_offset: int,
         x: int,
@@ -49,6 +67,17 @@ def build_ken_burns_keyframes(
             "opacity": float(opacity),
             "rotation": 0.0,
         }
+
+    if duration_frames == 1:
+        return [keyframe(0, 0, 0, canvas_width, canvas_height)]
+
+    scaled_width = int(round(canvas_width * zoom_factor))
+    scaled_height = int(round(canvas_height * zoom_factor))
+    dx = scaled_width - canvas_width
+    dy = scaled_height - canvas_height
+    end_offset = max(1, duration_frames - 1)
+    center_x = -dx // 2
+    center_y = -dy // 2
 
     if motion == "static":
         return [
@@ -163,7 +192,15 @@ def build_ken_burns_keyframes(
         ]
     if motion in {"slide_in_right", "slide_in_bottom"}:
         safe_fps = max(1, int(fps))
-        frame_enter = min(max(1, int(round(0.30 * safe_fps))), end_offset)
+        duration_sec = float(duration_frames) / float(safe_fps)
+        if duration_sec < 0.5:
+            enter_sec = min(0.30, 0.20, duration_sec * 0.4)
+        else:
+            enter_sec = 0.30
+        frame_enter = min(
+            end_offset,
+            max(1, int(round(enter_sec * safe_fps))),
+        )
         if motion == "slide_in_right":
             start = keyframe(
                 0,
@@ -192,13 +229,28 @@ def build_ken_burns_keyframes(
         )
         frames = [start, entered]
         if frame_enter < end_offset:
+            drift_scale = (
+                float(zoom_factor)
+                if float(zoom_factor) > 1.0
+                else 1.06
+            )
+            drift_w = max(
+                canvas_width,
+                int(round(canvas_width * drift_scale)),
+            )
+            drift_h = max(
+                canvas_height,
+                int(round(canvas_height * drift_scale)),
+            )
+            drift_x = -(drift_w - canvas_width) // 2
+            drift_y = -(drift_h - canvas_height) // 2
             frames.append(
                 keyframe(
                     end_offset,
-                    0,
-                    0,
-                    canvas_width,
-                    canvas_height,
+                    drift_x,
+                    drift_y,
+                    drift_w,
+                    drift_h,
                     opacity=1.0,
                 )
             )

@@ -113,6 +113,7 @@ class StudioRunSpec(BaseModel):
     motion_items: list[dict[str, Any]] = Field(default_factory=list)
     graphics: list[dict[str, Any]] = Field(default_factory=list)
     broll_items: list[dict[str, Any]] = Field(default_factory=list)
+    broll_allow_source_reuse: bool = False
     b_roll_source: str = ""
     broll_source: str = ""
     audio_music: list[dict[str, Any]] = Field(default_factory=list)

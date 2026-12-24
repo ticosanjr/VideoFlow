@@ -12,6 +12,7 @@ import threading
 import urllib.request
 from collections.abc import Iterable
 from datetime import UTC, datetime
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Literal
 from uuid import uuid4
@@ -139,9 +140,14 @@ def download_image_as_data_uri(
         return candidate
     if not candidate.startswith(("http://", "https://")):
         local = Path(candidate)
-        if local.is_file():
-            return _data_uri_for_local(local)
-        return None
+        if not local.is_file():
+            return None
+        try:
+            if local.stat().st_size > int(max_bytes):
+                return None
+        except OSError:
+            return None
+        return _data_uri_for_local(local)
     try:
         request = urllib.request.Request(
             candidate,
@@ -161,24 +167,33 @@ def download_image_as_data_uri(
     return f"data:{mime};base64,{encoded}"
 
 
+@lru_cache(maxsize=4)
+def _vp9_encoder_available(executable: str) -> bool:
+    try:
+        completed = subprocess.run(
+            [executable, "-hide_banner", "-encoders"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+            timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    combined = f"{completed.stdout}\n{completed.stderr}"
+    return completed.returncode == 0 and "libvpx-vp9" in combined
+
+
 def require_vp9_encoder(ffmpeg: str | None = None) -> None:
     """Fail closed when the FFmpeg build lacks libvpx-vp9."""
     executable = ffmpeg or find_ffmpeg()
-    completed = subprocess.run(
-        [executable, "-hide_banner", "-encoders"],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        check=False,
-        timeout=30,
+    if _vp9_encoder_available(executable):
+        return
+    raise MotionRenderError(
+        "vp9_encoder_missing",
+        "libvpx-vp9 encoder is not available in this FFmpeg build",
     )
-    combined = f"{completed.stdout}\n{completed.stderr}"
-    if completed.returncode != 0 or "libvpx-vp9" not in combined:
-        raise MotionRenderError(
-            "vp9_encoder_missing",
-            "libvpx-vp9 encoder is not available in this FFmpeg build",
-        )
 
 
 def _encode_args(
@@ -328,8 +343,28 @@ def encode_png_stream(
                 if not frame:
                     raise ValueError("frame PNG vazio não é permitido")
                 frame_count += 1
-                proc.stdin.write(bytes(frame))
-            proc.stdin.close()
+                try:
+                    proc.stdin.write(bytes(frame))
+                except BrokenPipeError as exc:
+                    with contextlib.suppress(Exception):
+                        proc.stdin.close()
+                    with contextlib.suppress(Exception):
+                        proc.wait(timeout=10)
+                    detail = _read_tail(stderr_file)
+                    message = "ffmpeg encerrou antes de receber todos os frames"
+                    if detail.strip():
+                        message = f"{message}: {detail}"
+                    raise MediaProcessingError(message) from exc
+            try:
+                proc.stdin.close()
+            except BrokenPipeError as exc:
+                with contextlib.suppress(Exception):
+                    proc.wait(timeout=10)
+                detail = _read_tail(stderr_file)
+                message = "ffmpeg encerrou antes de receber todos os frames"
+                if detail.strip():
+                    message = f"{message}: {detail}"
+                raise MediaProcessingError(message) from exc
             return_code = proc.wait(timeout=600)
             if frame_count == 0:
                 raise ValueError("encode_png_stream recebeu 0 frames")

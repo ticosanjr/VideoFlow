@@ -29,6 +29,8 @@ from .models import (
 )
 
 detect_cuda_available = asr.detect_cuda_available
+_MODEL_KEEP_LOADED = False
+_VERIFY_KEPT_MODEL_CACHE: dict[tuple[object, ...], Any] = {}
 
 VERIFY_SAMPLE_RATE = 16000
 SCALE_48K = SAMPLE_RATE // VERIFY_SAMPLE_RATE
@@ -543,18 +545,33 @@ def _transcribe_windows(
     model_size: str,
     hotwords: str | None,
     model_factory: Callable[..., Any] | None,
+    keep_model_loaded: bool = False,
 ) -> tuple[list[dict[str, object]], list[str]]:
     del plan
     if not windows:
         return [], []
     requested_device = "cuda" if detect_cuda_available() else "cpu"
     compute_type = "float16" if requested_device == "cuda" else "int8"
-    model = asr._transcription_model(
+    model_key = (
         model_size,
-        device=requested_device,
-        compute_type=compute_type,
-        model_factory=model_factory,
+        requested_device,
+        compute_type,
+        id(model_factory) if model_factory is not None else None,
     )
+    model = (
+        _VERIFY_KEPT_MODEL_CACHE.get(model_key)
+        if keep_model_loaded
+        else None
+    )
+    if model is None:
+        model = asr._transcription_model(
+            model_size,
+            device=requested_device,
+            compute_type=compute_type,
+            model_factory=model_factory,
+        )
+        if keep_model_loaded:
+            _VERIFY_KEPT_MODEL_CACHE[model_key] = model
     heard: list[dict[str, object]] = []
     texts: list[str] = []
     for start, end in windows:
@@ -989,6 +1006,14 @@ def _continuous_script(texts: Sequence[str]) -> str:
     return "\n\n".join(paragraph for paragraph in paragraphs if paragraph)
 
 
+def set_model_keep_loaded(value: bool) -> None:
+    """Toggle cross-call Whisper cache retention for convergence loops."""
+    global _MODEL_KEEP_LOADED
+    _MODEL_KEEP_LOADED = bool(value)
+    if not _MODEL_KEEP_LOADED:
+        _VERIFY_KEPT_MODEL_CACHE.clear()
+
+
 def run_read_only_verify(
     plan: CutPlan,
     graph: WordGraph,
@@ -1000,6 +1025,7 @@ def run_read_only_verify(
     hotwords: str | None = None,
     force_verify: bool = False,
     full_verify: bool = False,
+    keep_model_loaded: bool = False,
     model_factory: Callable[..., Any] | None = None,
 ) -> VerifySummary:
     """Audit the edited audio with deterministic silence checks and surgical ASR."""
@@ -1010,11 +1036,15 @@ def run_read_only_verify(
     if audio.ndim != 1:
         raise ValueError("audio_16k must be one-dimensional")
     signature = compute_plan_signature(plan)
+    keep_loaded = bool(keep_model_loaded or _MODEL_KEEP_LOADED)
+    if not keep_loaded:
+        _VERIFY_KEPT_MODEL_CACHE.clear()
 
     if not force_verify:
         cached = _cache_summary(work, signature)
         if cached is not None:
-            asr.unload_asr_models()
+            if not keep_loaded:
+                asr.unload_asr_models()
             return cached
 
     dead: list[dict[str, object]] = []
@@ -1062,9 +1092,11 @@ def run_read_only_verify(
             model_size=model_size,
             hotwords=hotwords,
             model_factory=model_factory,
+            keep_model_loaded=keep_loaded,
         )
     finally:
-        asr.unload_asr_models()
+        if not keep_loaded:
+            asr.unload_asr_models()
     repetitions = _heard_repetitions(heard, plan)
     elapsed = time.perf_counter() - started
 

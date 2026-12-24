@@ -854,6 +854,9 @@ def test_run_summary_written_on_mid_pipeline_failure(
     assert summary.failed_stage == "audio"
     assert summary.error_code == "worker_failed"
     assert summary.validation_ok is False
+    assert summary.validation_errors == [
+        "stage_failed_before_finalize:audio:worker_failed"
+    ]
     assert "audio" in summary.timings_sec
     assert "total" in summary.timings_sec
 
@@ -1843,3 +1846,144 @@ def test_final_validation_report_never_writes_ok_false_with_empty_errors(
     failed_summary = read_json_model(out / "run_summary.json", RunSummary)
     assert failed_summary.validation_ok is False
     assert failed_summary.validation_errors == failed_report["errors"]
+
+
+def test_run_summary_validation_errors_on_decup_failure_before_finalize(
+    real_media: dict[str, Path],
+    tmp_path: Path,
+) -> None:
+    media = _copy_media(real_media, tmp_path / "media")
+    fake = FakeWorkerRunner(
+        broll_asset=media["broll"],
+        music_asset=media["music"],
+        sfx_asset=media["sfx"],
+        verify_fail_attempts=5,
+    )
+    studio = StudioRunner(worker_runner=fake, timeout_sec=30.0)
+    out = tmp_path / "decup_failure_out"
+    report = studio.run(
+        StudioRunSpec(
+            mode="single",
+            inputs=[str(media["video"])],
+            output_dir=str(out),
+            channel_profile="default",
+            decup_engine="vf_cut",
+            decup_profile="balanced",
+            stages=["decup"],
+        )
+    )
+    assert report.ok is False
+    assert report.stages_failed == ["decup"]
+    summary = read_json_model(out / "run_summary.json", RunSummary)
+    assert summary.ok is False
+    assert summary.failed_stage == "decup"
+    assert summary.error_code == "decup_needs_review"
+    assert summary.validation_ok is False
+    assert summary.validation_errors == [
+        "stage_failed_before_finalize:decup:decup_needs_review"
+    ]
+
+
+def test_refresh_run_summary_fills_validation_errors_on_early_failure(
+    tmp_path: Path,
+) -> None:
+    out = tmp_path / "refresh_early_failure"
+    out.mkdir()
+    existing = RunSummary(
+        ok=True,
+        mode="single",
+        validation_ok=False,
+        validation_errors=[],
+    )
+    write_json_atomic(out / "run_summary.json", existing)
+    report = StudioRunReport(
+        ok=False,
+        mode="single",
+        output_dir=str(out),
+        stages_failed=["audio"],
+        errors=[
+            {
+                "stage": "audio",
+                "code": "worker_failed",
+                "message": "simulated audio failure",
+            }
+        ],
+    )
+    refreshed_path = studio_runner.refresh_run_summary(report)
+    assert refreshed_path
+    refreshed = read_json_model(Path(refreshed_path), RunSummary)
+    assert refreshed.ok is False
+    assert refreshed.validation_ok is False
+    assert refreshed.validation_errors == [
+        "stage_failed_before_finalize:audio:worker_failed"
+    ]
+
+
+
+def test_run_batch_reuses_runner_with_distinct_vault_env_without_leak(
+    real_media: dict[str, Path],
+    tmp_path: Path,
+) -> None:
+    media = _copy_media(real_media, tmp_path / "media")
+    observed_envs: list[dict[str, str]] = []
+
+    class EnvRecordingRunner(FakeWorkerRunner):
+        def __call__(self, command: list[str], **kwargs: Any) -> Any:
+            env_extra = kwargs.get("env_extra")
+            if isinstance(env_extra, dict) and "VF_VAULT_DATA_DIR" in env_extra:
+                observed_envs.append(dict(env_extra))
+            return super().__call__(command, **kwargs)
+
+    fake = EnvRecordingRunner(
+        broll_asset=media["broll"],
+        music_asset=media["music"],
+        sfx_asset=media["sfx"],
+    )
+    studio = StudioRunner(worker_runner=fake, timeout_sec=30.0)
+    vault_a = tmp_path / "vault_a"
+    vault_b = tmp_path / "vault_b"
+    vault_a.mkdir()
+    vault_b.mkdir()
+    out_a = tmp_path / "batch_env_a"
+    out_b = tmp_path / "batch_env_b"
+
+    first = studio.run_batch(
+        StudioRunSpec(
+            mode="batch_independent",
+            inputs=[str(media["video"])],
+            output_dir=str(out_a),
+            channel_profile="default",
+            vault_data_dir=str(vault_a),
+            use_cache=False,
+            decup_engine="vf_cut",
+            decup_profile="balanced",
+            stages=["decup"],
+        )
+    )
+    assert first.ok is True, first.errors
+    assert observed_envs
+    assert {
+        env["VF_VAULT_DATA_DIR"] for env in observed_envs
+    } == {str(vault_a.resolve())}
+    assert studio._vault_env_extra is None
+
+    observed_envs.clear()
+    second = studio.run_batch(
+        StudioRunSpec(
+            mode="batch_independent",
+            inputs=[str(media["video"])],
+            output_dir=str(out_b),
+            channel_profile="default",
+            vault_data_dir=str(vault_b),
+            use_cache=False,
+            decup_engine="vf_cut",
+            decup_profile="balanced",
+            stages=["decup"],
+        )
+    )
+    assert second.ok is True, second.errors
+    assert observed_envs
+    assert {
+        env["VF_VAULT_DATA_DIR"] for env in observed_envs
+    } == {str(vault_b.resolve())}
+    assert studio._vault_env_extra is None
