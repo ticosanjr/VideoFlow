@@ -374,6 +374,14 @@ def test_broll_with_face_pip_uses_v2_broll_and_v4_face_fallback(
     assert result.layout == "broll_with_face_pip"
     assert result.source_mode == "standalone_vertical"
     assert result.pip_segments_count >= 1
+    assert result.tracking_method == "native_portrait"
+    assert result.tracking_mode == "native_portrait"
+    assert result.segment_tracking
+    assert all(
+        int(entry.get("frames_decoded") or 0) >= 1
+        for entry in result.segment_tracking
+    )
+    assert "face_tracking_fallback_centered" not in result.warnings
     assert "face_not_detected_center_fallback" in result.warnings
     payload = json.loads(Path(result.base_timeline_path).read_text(encoding="utf-8"))
     tracks = {track["name"]: track for track in payload["tracks"] if track["kind"] == "video"}
@@ -2005,3 +2013,258 @@ def test_split_screen_v2_392s_has_no_tail_stub_below_180s(
         cursor += int(clip["duration_frames"])
     assert cursor == int(round(39.2 * 30.0))
     assert validate_kdenlive_file(Path(result.kdenlive_path))["ok"] is True
+
+
+def test_phase2_standalone_vertical_reports_native_portrait_frames(
+    tmp_path: Path,
+) -> None:
+    video = _make_video(
+        tmp_path / "phase2_vertical.mp4",
+        size="720x1280",
+        seconds=3.0,
+        color="blue",
+        audio=False,
+    )
+    transcript = _vertical_transcript(
+        video,
+        width=720,
+        height=1280,
+        duration=3.0,
+    )
+    result = create_short_project(
+        output_dir=tmp_path / "phase2_native_out",
+        start_sec=0.0,
+        end_sec=2.8,
+        video_path=video,
+        transcript_path=transcript,
+        layout="full_face",
+        track_face=False,
+        short_name="short_standalone_9x16",
+        source_mode="standalone_vertical",
+    )
+    assert result.tracking_mode in {"native_portrait", "face_detected", "face"}
+    assert result.tracking_mode == "native_portrait"
+    assert result.segment_tracking
+    assert all(
+        int(entry.get("frames_decoded") or 0) >= 1
+        for entry in result.segment_tracking
+    )
+    assert all(
+        entry.get("tracking_mode") == "native_portrait"
+        for entry in result.segment_tracking
+    )
+    assert "face_tracking_fallback_centered" not in result.warnings
+    short_job = read_json_model(Path(result.job_state_path), JobState)
+    manifest = read_json_model(
+        Path(short_job.manifests["shorts"]),
+        StageManifest,
+    )
+    assert manifest.meta["tracking_mode"] == "native_portrait"
+    assert manifest.meta["segment_tracking"][0]["frames_decoded"] >= 1
+
+
+def test_phase2_derived_assets_have_complete_attributions(
+    tmp_path: Path,
+) -> None:
+    from vf_core.validator import validate_final_project
+
+    presenter = _make_video(
+        tmp_path / "phase2_presenter.mp4",
+        size="1280x720",
+        seconds=3.0,
+        color="blue",
+        audio=False,
+    )
+    broll = _make_video(
+        tmp_path / "phase2_broll.mp4",
+        size="640x360",
+        seconds=3.0,
+        color="green",
+        audio=False,
+    )
+    transcript = _vertical_transcript(
+        presenter,
+        width=1280,
+        height=720,
+        duration=3.0,
+    )
+    base = base_timeline_from_video(presenter)
+    base_path = tmp_path / "phase2_base.json"
+    write_json_atomic(base_path, base)
+    manifest_path = tmp_path / "manifests" / "broll.json"
+    write_json_atomic(
+        manifest_path,
+        StageManifest(
+            stage="broll",
+            base_video=str(presenter.resolve()),
+            assets=[
+                AssetEntry(
+                    asset_id="catalog_broll",
+                    stage="broll",
+                    kind="video",
+                    path=str(broll.resolve()),
+                    start_sec=0.0,
+                    end_sec=2.8,
+                    duration_sec=2.8,
+                    provider="wikimedia",
+                    creator="Catalog Author",
+                    license="CC-BY-4.0",
+                    license_version="4.0",
+                    source_url="https://example.com/broll-source",
+                )
+            ],
+            created_at_utc="2026-12-24T00:00:00Z",
+        ),
+    )
+    job_path = tmp_path / "phase2_job.json"
+    write_json_atomic(
+        job_path,
+        JobState(
+            job_id="phase2_attr_job",
+            project_dir=str(tmp_path.resolve()),
+            source_video=str(presenter.resolve()),
+            base_timeline_path=str(base_path.resolve()),
+            edited_transcript_path=str(transcript.resolve()),
+            completed_stages=["cut"],
+            manifests={"broll": str(manifest_path.resolve())},
+            layout_version=2,
+        ),
+    )
+    result = create_short_project(
+        output_dir=tmp_path / "phase2_attr_out",
+        start_sec=0.0,
+        end_sec=2.8,
+        job_state_path=job_path,
+        layout="broll_with_face_pip",
+        track_face=False,
+        short_name="short_derived_9x16",
+    )
+    short_job = read_json_model(Path(result.job_state_path), JobState)
+    manifest = read_json_model(
+        Path(short_job.manifests["shorts"]),
+        StageManifest,
+    )
+    facepip_assets = [
+        asset for asset in manifest.assets if "facepip" in asset.asset_id
+    ]
+    bottom_assets = [
+        asset for asset in manifest.assets if "bottom" in asset.asset_id
+    ]
+    assert facepip_assets
+    assert bottom_assets
+    for asset in facepip_assets:
+        assert asset.provider == "self_aroll"
+        assert asset.creator == "Original Recording"
+        assert asset.license == "original_creator"
+        assert asset.provider and asset.license and asset.creator
+    for asset in bottom_assets:
+        assert asset.provider == "wikimedia"
+        assert asset.creator == "Catalog Author"
+        assert asset.license == "CC-BY-4.0"
+        assert asset.source_url == "https://example.com/broll-source"
+    report = validate_final_project(
+        Path(result.kdenlive_path),
+        Path(result.job_state_path),
+        output_dir=Path(result.output_dir),
+        write_reports=True,
+    )
+    assert report["attributions_complete"] is True
+    assert report["incomplete_attributions"] == []
+    assert Path(str(report["credits_path"])).is_file()
+
+
+def test_phase2_layout_auto_uses_screen_split_and_explicit_records_note(
+    tmp_path: Path,
+) -> None:
+    from vf_core.scene_map import SceneMap, SceneSegment
+
+    video = _make_video(
+        tmp_path / "phase2_corner.mp4",
+        size="1280x720",
+        seconds=3.0,
+        color="blue",
+        audio=False,
+    )
+    transcript = _vertical_transcript(
+        video,
+        width=1280,
+        height=720,
+        duration=3.0,
+    )
+    base = base_timeline_from_video(video)
+    base_path = tmp_path / "phase2_corner_base.json"
+    write_json_atomic(base_path, base)
+    scene_path = tmp_path / "phase2_corner_scene.json"
+    write_json_atomic(
+        scene_path,
+        SceneMap(
+            source_video=str(video.resolve()),
+            segments=[
+                SceneSegment(
+                    start_sec=0.0,
+                    end_sec=3.0,
+                    cx=0.88,
+                    cy=0.20,
+                    bw=0.12,
+                    bh=0.20,
+                    has_face=True,
+                    in_corner=True,
+                    is_screen_recording=False,
+                )
+            ],
+            dominant_speaker_x=0.88,
+        ),
+    )
+    job_path = tmp_path / "phase2_corner_job.json"
+    write_json_atomic(
+        job_path,
+        JobState(
+            job_id="phase2_layout_job",
+            project_dir=str(tmp_path.resolve()),
+            source_video=str(video.resolve()),
+            base_timeline_path=str(base_path.resolve()),
+            edited_transcript_path=str(transcript.resolve()),
+            scene_map_path=str(scene_path.resolve()),
+            completed_stages=["cut"],
+            manifests={},
+            layout_version=2,
+        ),
+    )
+    auto_result = create_short_project(
+        output_dir=tmp_path / "phase2_auto_out",
+        start_sec=0.0,
+        end_sec=2.8,
+        job_state_path=job_path,
+        layout="auto",
+        track_face=True,
+        short_name="short_auto_corner",
+    )
+    note = "pip_corner_face_detected_consider_screen_speaker_split"
+    assert auto_result.layout == "screen_speaker_split"
+    assert note not in auto_result.warnings
+    auto_job = read_json_model(Path(auto_result.job_state_path), JobState)
+    auto_manifest = read_json_model(
+        Path(auto_job.manifests["shorts"]),
+        StageManifest,
+    )
+    assert auto_manifest.meta["layout"] == "screen_speaker_split"
+    assert note not in auto_manifest.meta.get("layout_notes", [])
+
+    forced_result = create_short_project(
+        output_dir=tmp_path / "phase2_forced_out",
+        start_sec=0.0,
+        end_sec=2.8,
+        job_state_path=job_path,
+        layout="full_face",
+        track_face=True,
+        short_name="short_forced_corner",
+    )
+    assert forced_result.layout == "full_face"
+    assert note not in forced_result.warnings
+    assert note in forced_result.layout_notes
+    forced_job = read_json_model(Path(forced_result.job_state_path), JobState)
+    forced_manifest = read_json_model(
+        Path(forced_job.manifests["shorts"]),
+        StageManifest,
+    )
+    assert note in forced_manifest.meta.get("layout_notes", [])

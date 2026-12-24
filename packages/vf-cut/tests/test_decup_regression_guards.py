@@ -2385,3 +2385,168 @@ def test_phase1_verify_chunk_cache_reuses_and_recovers(
     assert model.calls > calls
     repaired = json.loads(cache_path.read_text(encoding="utf-8"))
     assert repaired["chunks"]
+
+
+def test_phase1_silence_guard_eliminates_residual_above_600ms(
+    tmp_path: Path,
+) -> None:
+    from vf_core.golden_benchmark import _detect_residual_silences
+
+    media = _fake_media(tmp_path, total_frames=480)
+    words = [
+        models.Word(
+            index=0,
+            text="antes",
+            start_sample=models.seconds_to_samples(3.2),
+            end_sample=models.seconds_to_samples(3.4),
+        ),
+        models.Word(
+            index=1,
+            text="depois",
+            start_sample=models.seconds_to_samples(4.28),
+            end_sample=models.seconds_to_samples(4.5),
+        ),
+    ]
+    clip = models.AtomicClip(
+        clip_id=0,
+        start_sample=models.seconds_to_samples(3.0),
+        end_sample=models.seconds_to_samples(4.8),
+        text="antes depois",
+        words=words,
+    )
+    rms = np.full(1600, -20.0, dtype=np.float64)
+    rms[:200] = -55.0
+    rms[340:428] = -45.0
+
+    plan = planner.build_plan(
+        media=media,
+        clips=[clip],
+        rms_db_10ms=rms,
+        auto_drop_hallucinations=False,
+    )
+
+    envelope = planner_reports.build_edited_audio_envelope(plan, rms)
+    count, max_ms, _missing = _detect_residual_silences(
+        envelope.rms_db_10ms,
+        hop_ms=10,
+        threshold_db=-42.0,
+        max_residual_silence_ms=600,
+        inclusive_limit=False,
+    )
+    assert count == 0
+    assert max_ms <= 600
+    assert len(plan.segments) >= 2
+    guard = int(round(0.040 * models.SAMPLE_RATE))
+    for word in words:
+        covering = [
+            segment
+            for segment in plan.segments
+            if segment.audio_source_in_sample < word.end_sample
+            and segment.audio_source_out_sample > word.start_sample
+        ]
+        assert len(covering) == 1
+        assert covering[0].audio_source_in_sample <= word.start_sample - guard
+        assert covering[0].audio_source_out_sample >= word.end_sample + guard
+
+
+def test_phase1_silent_non_speech_clip_is_not_left_as_silence_gap(
+    tmp_path: Path,
+) -> None:
+    from vf_core.golden_benchmark import _detect_residual_silences
+
+    media = _fake_media(tmp_path, total_frames=480)
+    first = _word_clip(10, "primeira fala", 0.2, 1.0)
+    second = _word_clip(11, "segunda fala", 3.0, 3.8)
+    silent_noise = models.AtomicClip(
+        clip_id=12,
+        kind="non_speech_audio",
+        start_sample=models.seconds_to_samples(1.5),
+        end_sample=models.seconds_to_samples(2.66),
+        flags=["NON_SPEECH_AUDIO"],
+    )
+    rms = np.full(1600, -20.0, dtype=np.float64)
+    rms[150:266] = -60.0
+
+    plan = planner.build_plan(
+        media=media,
+        clips=[first, silent_noise, second],
+        rms_db_10ms=rms,
+        auto_drop_hallucinations=False,
+    )
+
+    assert 12 in plan.dropped_clip_ids
+    assert all(
+        not (
+            segment.audio_source_in_sample < silent_noise.end_sample
+            and segment.audio_source_out_sample > silent_noise.start_sample
+        )
+        for segment in plan.segments
+    )
+    envelope = planner_reports.build_edited_audio_envelope(plan, rms)
+    count, max_ms, _missing = _detect_residual_silences(
+        envelope.rms_db_10ms,
+        hop_ms=10,
+        threshold_db=-42.0,
+        max_residual_silence_ms=600,
+        inclusive_limit=False,
+    )
+    assert count == 0
+    assert max_ms <= 600
+
+
+def test_phase1_auto_retake_guard_blocks_unique_words_and_flags_review(
+    tmp_path: Path,
+) -> None:
+    media = _fake_media(tmp_path, total_frames=1200)
+    prefix = " ".join(["que"] * 40)
+    candidate = _word_clip(
+        21,
+        f"{prefix} unicórnio roxo",
+        20.0,
+        24.0,
+    ).model_copy(update={"retake_group": 0})
+    keeper = _word_clip(
+        22,
+        f"{prefix} fênix azul",
+        26.0,
+        30.0,
+    ).model_copy(update={"retake_group": 0})
+    rms = np.full(4000, -20.0, dtype=np.float64)
+
+    plan = planner.build_plan(
+        media=media,
+        clips=[candidate, keeper],
+        rms_db_10ms=rms,
+        auto_drop_retakes=True,
+        auto_drop_hallucinations=False,
+    )
+
+    assert 21 not in plan.dropped_clip_ids
+    assert plan.stats.auto_dropped_retakes == 0
+    assert any(
+        flag.kind == "unique_word_recall_guard"
+        and 21 in flag.clip_ids
+        for flag in plan.review_flags
+    )
+
+
+def test_phase1_auto_apply_unique_drop_is_reverted_with_review_flag(
+    tmp_path: Path,
+) -> None:
+    clips = [
+        _word_clip(31, "insubstituível", 0.0, 1.0),
+        _word_clip(32, "outra fala totalmente diferente", 2.2, 4.0),
+    ]
+    build = _auto_apply_with_action(
+        tmp_path,
+        clips,
+        {"drop_clip_ids": [31]},
+        kind="internal_restart",
+    )
+
+    assert 31 not in build.plan.dropped_clip_ids
+    assert any(
+        flag.kind == "unique_word_recall_guard"
+        and 31 in flag.clip_ids
+        for flag in build.plan.review_flags
+    )

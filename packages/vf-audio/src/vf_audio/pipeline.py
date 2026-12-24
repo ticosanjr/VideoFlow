@@ -40,25 +40,27 @@ from vf_core.envelope import (
     compile_envelope_kdenlive,
     upsert_stage_manifest,
 )
-from vf_core.ffmpeg import find_ffmpeg, probe_media, run_ffmpeg_safe
+from vf_core.ffmpeg import CoreMediaError, find_ffmpeg, probe_media, run_ffmpeg_safe
 from vf_core.kdenlive import KdenliveProfile
 from vf_core.mcp_common import resolve_job_profile
 from vf_core.melt import MeltRenderResult, render_kdenlive_mp4
 from vf_core.review import build_review_html
 from vf_core.transcript import resolve_transcript
+from vf_core.video_cache import is_shared_cache_disabled
 from vf_core.workspace import (
     catalog_search_dirs,
     copy_kdenlive_with_sidecar,
     ensure_project_layout,
     record_stage_metric,
     resolve_or_copy_job_state,
+    resolve_shared_cache_dir,
     resolve_target_kdenlive_path,
     transactional_stage,
     uses_dados_layout,
 )
 
 from . import vault_adapter
-from .cues import suggest_audio_cues
+from .cues import MAX_SFX_REUSES, suggest_audio_cues
 from .dialogue import build_normalized_dialogue_wav, measure_dialogue_gain_db
 from .ducking import (
     analyze_sfx_envelope,
@@ -833,9 +835,57 @@ def _vault_asset_id_for(placement: Any) -> int:
     return 0
 
 
+_SFX_COMPATIBLE_CATEGORIES: dict[str, tuple[str, ...]] = {
+    "whoosh": ("whoosh", "riser", "pop", "click", "hit"),
+    "riser": ("riser", "whoosh", "hit"),
+    "hit": ("hit", "sub_drop", "pop", "click", "whoosh"),
+    "pop": ("pop", "click", "whoosh", "hit"),
+    "click": ("click", "pop", "whoosh", "hit"),
+    "ding": ("ding", "pop", "click"),
+    "sub_drop": ("sub_drop", "hit", "whoosh"),
+    "shutter": ("shutter", "click", "whoosh"),
+    "typewriter": ("typewriter", "click", "pop"),
+    "glitch": ("glitch", "click", "whoosh"),
+    "ambience": ("ambience", "riser"),
+}
+_SFX_PITCH_OFFSETS_PCT: tuple[float, ...] = (
+    1.5,
+    -1.5,
+    2.5,
+    -2.5,
+    3.5,
+    -3.5,
+    0.75,
+    -0.75,
+    4.0,
+    -4.0,
+    1.0,
+    -1.0,
+    2.0,
+    -2.0,
+    3.0,
+    -3.0,
+    0.5,
+    -0.5,
+    1.25,
+    -1.25,
+    1.75,
+    -1.75,
+    2.25,
+    -2.25,
+    2.75,
+    -2.75,
+    3.25,
+    -3.25,
+    3.75,
+    -3.75,
+)
+_SFX_VARIANT_CACHE_LOCK = threading.Lock()
+_SFX_VARIANT_DIGEST_CACHE: dict[tuple[str, int, int], str] = {}
 _SFX_CATEGORY_ALIASES: dict[str, str] = {
     "swoosh": "whoosh",
     "swish": "whoosh",
+    "transition": "whoosh",
     "impact": "hit",
     "boom": "hit",
     "mouse_click": "click",
@@ -918,6 +968,9 @@ def _infer_sfx_category(
     if raw_text:
         for candidate in (
             "whoosh",
+            "swoosh",
+            "swish",
+            "transition",
             "riser",
             "hit",
             "impact",
@@ -1047,20 +1100,165 @@ def _sfx_alternatives_by_category(
     return by_category
 
 
+def _sfx_variant_cache_dir(
+    output: Path,
+    shared_cache_dir: str | Path | None,
+) -> Path:
+    if is_shared_cache_disabled():
+        return Path(output) / "cache" / "sfx_variants"
+    root = resolve_shared_cache_dir(output, shared_cache_dir)
+    return root / "prepared_audio" / "sfx_variants"
+
+
+def _sfx_source_digest(source: Path) -> str:
+    try:
+        stat = source.stat()
+    except OSError:
+        return ""
+    key = (
+        os.path.normcase(str(source.resolve())),
+        int(stat.st_mtime_ns),
+        int(stat.st_size),
+    )
+    with _SFX_VARIANT_CACHE_LOCK:
+        cached = _SFX_VARIANT_DIGEST_CACHE.get(key)
+    if cached is not None:
+        return cached
+    digest = hashlib.sha256()
+    try:
+        with source.open("rb") as handle:
+            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                digest.update(chunk)
+    except OSError:
+        return ""
+    value = digest.hexdigest()
+    with _SFX_VARIANT_CACHE_LOCK:
+        _SFX_VARIANT_DIGEST_CACHE[key] = value
+        if len(_SFX_VARIANT_DIGEST_CACHE) > 1024:
+            _SFX_VARIANT_DIGEST_CACHE.pop(
+                next(iter(_SFX_VARIANT_DIGEST_CACHE))
+            )
+    return value
+
+
+def _sfx_pitch_offset_pct(variant_index: int) -> float:
+    index = max(1, int(variant_index))
+    if index <= len(_SFX_PITCH_OFFSETS_PCT):
+        return float(_SFX_PITCH_OFFSETS_PCT[index - 1])
+    return float(
+        ((index * 7) % 33 - 16) * 0.25
+        if ((index * 7) % 33 - 16) != 0
+        else 0.25
+    )
+
+
+def _ensure_sfx_pitch_variant(
+    source: Path,
+    variant_index: int,
+    *,
+    output: Path,
+    shared_cache_dir: str | Path | None,
+) -> Path | None:
+    """Create/reuse a deterministic pitch-shifted SFX variant WAV."""
+    base = Path(source).expanduser()
+    if not base.is_file():
+        return None
+    digest = _sfx_source_digest(base)
+    if not digest:
+        return None
+    pitch_pct = _sfx_pitch_offset_pct(variant_index)
+    sign = "p" if pitch_pct >= 0 else "m"
+    pitch_tag = f"{sign}{abs(pitch_pct):04.2f}".replace(".", "_")
+    stem = re.sub(
+        r"[^a-zA-Z0-9_-]+", "-", base.stem or "sfx"
+    ).strip("-_")[:48] or "sfx"
+    cache_dir = _sfx_variant_cache_dir(output, shared_cache_dir)
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    destination = cache_dir / (
+        f"{stem}__vf_{pitch_tag}_v{variant_index:02d}_{digest[:8]}.wav"
+    )
+    if destination.is_file() and destination.stat().st_size > 44:
+        return destination.resolve()
+    factor = 1.0 + pitch_pct / 100.0
+    temporary = destination.with_name(
+        f".{destination.name}.{uuid4().hex}.tmp.wav"
+    )
+    try:
+        run_ffmpeg_safe(
+            [
+                find_ffmpeg(),
+                "-y",
+                "-i",
+                str(base),
+                "-af",
+                (
+                    "aresample=48000,"
+                    f"asetrate={48000.0 * factor:.6f},"
+                    "aresample=48000"
+                ),
+                "-vn",
+                "-ac",
+                "2",
+                "-ar",
+                "48000",
+                "-c:a",
+                "pcm_s16le",
+                str(temporary),
+            ],
+            timeout=120.0,
+            stage="vf_audio_sfx_pitch_variant",
+        )
+        if not temporary.is_file() or temporary.stat().st_size <= 44:
+            return None
+        os.replace(temporary, destination)
+        return destination.resolve()
+    except (CoreMediaError, OSError, ValueError):
+        return None
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _make_sfx_variant_candidate(
+    base_entry: Mapping[str, Any],
+    base_path: Path,
+    variant_index: int,
+    *,
+    output: Path,
+    shared_cache_dir: str | Path | None,
+) -> tuple[str, Path, dict[str, Any]] | None:
+    variant_path = _ensure_sfx_pitch_variant(
+        base_path,
+        variant_index,
+        output=output,
+        shared_cache_dir=shared_cache_dir,
+    )
+    if variant_path is None:
+        return None
+    variant_key = os.path.normcase(str(variant_path.resolve()))
+    entry = dict(base_entry)
+    entry["local_path"] = str(variant_path.resolve())
+    entry["_resolved_local"] = str(variant_path.resolve())
+    entry["_is_variant"] = True
+    entry["_variant_index"] = int(variant_index)
+    entry["peak_frame_ms"] = None
+    return variant_key, variant_path.resolve(), entry
+
+
 def _rotate_sfx_placements(
     resolved_sfx: Sequence[tuple[SfxPlacement, Path]],
     *,
     catalog: Mapping[str, Mapping[str, Any]],
     output: Path,
     bases: Sequence[Path] = (),
+    shared_cache_dir: str | Path | None = None,
 ) -> list[tuple[SfxPlacement, Path]]:
-    """Rotate SFX files per category when duplicates have alternatives.
+    """Rotate SFX files per category with strict reuse <= ``MAX_SFX_REUSES``.
 
-    The rotation chooses the least-used same-category file (cooldown
-    of 2 placements for the same file when more options exist), keeping
-    deterministic order and preserving all timing/gain/credit fields.
-    With a single available category file the original placement is
-    preserved so the repeated-file warning still fires.
+    Uses every distinct same-category candidate in fair round-robin order,
+    expands to compatible SFX categories when the primary pool is small,
+    and finally creates deterministic pitch-varied WAV derivatives
+    (``asetrate`` +/-4% + ``aresample=48000``) in cache so no physical
+    source file is selected more than three times.
     """
     if not resolved_sfx:
         return []
@@ -1126,7 +1324,66 @@ def _rotate_sfx_placements(
                 continue
             seen_files.add(key)
             files.append((key, resolved, entry))
-        if len(files) <= 1:
+        required_candidates = max(
+            1, math.ceil(len(indexes) / MAX_SFX_REUSES)
+        )
+        if len(files) < required_candidates:
+            for compat_category in _SFX_COMPATIBLE_CATEGORIES.get(
+                category, ()
+            ):
+                if compat_category == category:
+                    continue
+                for entry in alternatives.get(compat_category, []):
+                    resolved = Path(
+                        str(
+                            entry.get("_resolved_local")
+                            or entry["local_path"]
+                        )
+                    ).resolve()
+                    key = os.path.normcase(str(resolved))
+                    if key in seen_files:
+                        continue
+                    seen_files.add(key)
+                    compat_entry = dict(entry)
+                    compat_entry["_sfx_category"] = compat_category
+                    files.append((key, resolved, compat_entry))
+                if len(files) >= required_candidates:
+                    break
+        if len(files) < required_candidates and files:
+            base_files = list(files)
+            variant_counts: dict[str, int] = {}
+            attempts = 0
+            max_attempts = max(
+                required_candidates * 2,
+                len(base_files) * 2,
+            )
+            while (
+                len(files) < required_candidates
+                and attempts < max_attempts
+            ):
+                base_key, base_path, base_entry = base_files[
+                    attempts % len(base_files)
+                ]
+                attempts += 1
+                variant_index = variant_counts.get(base_key, 0) + 1
+                variant_counts[base_key] = variant_index
+                candidate = _make_sfx_variant_candidate(
+                    base_entry,
+                    base_path,
+                    variant_index,
+                    output=output,
+                    shared_cache_dir=shared_cache_dir,
+                )
+                if candidate is None:
+                    continue
+                variant_key, variant_path, variant_entry = candidate
+                if variant_key in seen_files:
+                    continue
+                seen_files.add(variant_key)
+                files.append(
+                    (variant_key, variant_path, variant_entry)
+                )
+        if not files:
             continue
         counts = {key: 0 for key, _path, _entry in files}
         last_used: dict[str, int] = {}
@@ -1136,9 +1393,14 @@ def _rotate_sfx_placements(
         for sequence_index, resolved_index in enumerate(indexes):
             placement, original_local = resolved_sfx[resolved_index]
             original_key = os.path.normcase(str(original_local.resolve()))
-            chosen = files[0]
+            available = [
+                item
+                for item in files
+                if counts.get(item[0], 0) < MAX_SFX_REUSES
+            ] or list(files)
+            chosen = available[0]
             best_score: tuple[int, int, int, int] | None = None
-            for item in files:
+            for item in available:
                 item_key = item[0]
                 distance = sequence_index - last_used.get(item_key, -999)
                 recent_penalty = 0 if distance >= 3 else 1
@@ -1155,7 +1417,15 @@ def _rotate_sfx_placements(
             chosen_key, chosen_path, chosen_entry = chosen
             counts[chosen_key] = counts.get(chosen_key, 0) + 1
             last_used[chosen_key] = sequence_index
-            if chosen_key == original_key:
+            chosen_category = _normalize_sfx_category(
+                chosen_entry.get("_sfx_category")
+                or chosen_entry.get("category")
+            )
+            if (
+                chosen_key == original_key
+                and not chosen_entry.get("_is_variant")
+                and not chosen_entry.get("_sfx_category")
+            ):
                 result[resolved_index] = (placement, chosen_path)
                 continue
             raw_asset = chosen_entry.get("asset_id")
@@ -1163,15 +1433,18 @@ def _rotate_sfx_placements(
                 chosen_asset_id = int(raw_asset or 0)
             except (TypeError, ValueError):
                 chosen_asset_id = 0
-            raw_peak = chosen_entry.get("peak_frame_ms")
-            try:
-                chosen_peak = (
-                    int(raw_peak)
-                    if raw_peak is not None
-                    else placement.peak_frame_ms
-                )
-            except (TypeError, ValueError):
-                chosen_peak = placement.peak_frame_ms
+            if chosen_entry.get("_is_variant"):
+                chosen_peak = None
+            else:
+                raw_peak = chosen_entry.get("peak_frame_ms")
+                try:
+                    chosen_peak = (
+                        int(raw_peak)
+                        if raw_peak is not None
+                        else placement.peak_frame_ms
+                    )
+                except (TypeError, ValueError):
+                    chosen_peak = placement.peak_frame_ms
             raw_jitter = chosen_entry.get("gain_jitter_db")
             try:
                 chosen_jitter = (
@@ -1182,24 +1455,35 @@ def _rotate_sfx_placements(
             except (TypeError, ValueError):
                 chosen_jitter = placement.gain_jitter_db
             source_url = _clean_source_url(chosen_entry.get("source_url"))
-            updated = placement.model_copy(
-                update={
-                    "candidate_id": str(chosen_entry.get("candidate_id") or ""),
-                    "local_path": str(chosen_path.resolve()),
-                    "vault_asset_id": chosen_asset_id,
-                    "title": str(chosen_entry.get("title") or placement.title),
-                    "provider": str(chosen_entry.get("provider") or placement.provider),
-                    "creator": str(chosen_entry.get("creator") or placement.creator),
-                    "license": str(chosen_entry.get("license") or placement.license),
-                    "license_version": str(
-                        chosen_entry.get("license_version")
-                        or placement.license_version
-                    ),
-                    "source_url": source_url or placement.source_url,
-                    "peak_frame_ms": chosen_peak,
-                    "gain_jitter_db": chosen_jitter,
-                }
-            )
+            update: dict[str, Any] = {
+                "candidate_id": str(
+                    chosen_entry.get("candidate_id") or ""
+                ),
+                "local_path": str(chosen_path.resolve()),
+                "vault_asset_id": chosen_asset_id,
+                "title": str(
+                    chosen_entry.get("title") or placement.title
+                ),
+                "provider": str(
+                    chosen_entry.get("provider") or placement.provider
+                ),
+                "creator": str(
+                    chosen_entry.get("creator") or placement.creator
+                ),
+                "license": str(
+                    chosen_entry.get("license") or placement.license
+                ),
+                "license_version": str(
+                    chosen_entry.get("license_version")
+                    or placement.license_version
+                ),
+                "source_url": source_url or placement.source_url,
+                "peak_frame_ms": chosen_peak,
+                "gain_jitter_db": chosen_jitter,
+            }
+            if chosen_category:
+                update["category"] = chosen_category
+            updated = placement.model_copy(update=update)
             result[resolved_index] = (updated, chosen_path)
     return result
 
@@ -1212,80 +1496,22 @@ def _sfx_repeated_file_warnings(
     bases: Sequence[Path],
     edited_duration: float,
 ) -> list[str]:
-    """Warn only on biased or excessive same-file SFX reuse.
-
-    A file used at least 3x warns while another same-category file
-    has lower usage (round-robin imbalance). Long videos (>5 min) only
-    warn at >=5x so a small curated library is not flagged as a false
-    positive. Short videos keep the legacy single-file warning.
-    """
+    """Warn when any physical SFX file exceeds ``MAX_SFX_REUSES`` uses."""
+    _ = catalog, output, bases, edited_duration
     counts: dict[str, int] = {}
     labels: dict[str, str] = {}
-    categories: dict[str, str] = {}
-    category_files: dict[str, set[str]] = {}
-    for placement, local in resolved_sfx:
+    for _placement, local in resolved_sfx:
         key = os.path.normcase(str(local.resolve()))
         counts[key] = counts.get(key, 0) + 1
         labels.setdefault(key, Path(local).name)
-        category = _infer_sfx_category(
-            placement_category=placement.category,
-            display_text=" ".join(
-                [
-                    Path(local).stem,
-                    placement.title,
-                    placement.reason,
-                ]
-            ),
-        ) or "whoosh"
-        categories.setdefault(key, category)
-        category_files.setdefault(category, set()).add(key)
-    if not counts:
-        return []
-    try:
-        alternatives = _sfx_alternatives_by_category(
-            catalog=catalog,
-            output=output,
-            bases=bases,
-        )
-    except OSError:
-        alternatives = {}
-    for category, entries in alternatives.items():
-        if category not in category_files:
-            continue
-        for entry in entries:
-            raw = str(
-                entry.get("_resolved_local") or entry.get("local_path") or ""
-            ).strip()
-            if not raw:
-                continue
-            try:
-                key = os.path.normcase(str(Path(raw).resolve()))
-            except OSError:
-                continue
-            category_files.setdefault(category, set()).add(key)
     warnings: list[str] = []
-    duration = max(0.0, float(edited_duration))
     for key, count in counts.items():
-        if count < 3:
+        if count <= MAX_SFX_REUSES:
             continue
-        category = categories.get(key, "whoosh")
-        others = {
-            candidate
-            for candidate in category_files.get(category, {key})
-            if candidate != key
-        }
-        other_lower = any(
-            counts.get(candidate, 0) < count for candidate in others
+        warnings.append(
+            f"audio_sfx_repeated_same_file:"
+            f"{labels.get(key, Path(key).name)}:{count}x"
         )
-        should_warn = bool(
-            other_lower
-            or (duration > 300.0 and count >= 5)
-            or (not others and duration <= 300.0)
-        )
-        if should_warn:
-            warnings.append(
-                f"audio_sfx_repeated_same_file:{labels.get(key, Path(key).name)}:{count}x"
-            )
     return warnings
 
 
@@ -1421,6 +1647,7 @@ def apply_audio_project(
         catalog=catalog,
         output=output,
         bases=catalog_bases,
+        shared_cache_dir=shared_cache_dir,
     )
     parsed_sfx = [placement for placement, _local in resolved_sfx]
     base = _load_base_timeline(job, job_path)

@@ -42,9 +42,10 @@ from vf_core.ffmpeg import (
     probe_webm_has_alpha,
     run_ffmpeg_safe,
 )
-from vf_core.kdenlive import KdenliveProfile
+from vf_core.kdenlive import MIN_CAMERA_FX_CLIP_SEC, KdenliveProfile
 from vf_core.mcp_common import resolve_job_profile
 from vf_core.melt import MeltRenderResult, render_kdenlive_mp4
+from vf_core.mograph_diversity import ensure_distinct_mograph_items
 from vf_core.progress import TaskProgress
 from vf_core.review import build_review_html
 from vf_core.scene_map import SceneMap, load_scene_map
@@ -1141,6 +1142,46 @@ def _normalize_placements(
                             f"{orig_end:.2f}->{float(new_end):.2f}"
                         )
         normalized.append(placement)
+    graphic_indices: list[int] = []
+    graphic_items: list[dict[str, Any]] = []
+    for index, placement in enumerate(normalized):
+        if placement.kind != "graphic" or placement.template is None:
+            continue
+        window = max(
+            0.0, float(placement.end_sec - placement.start_sec)
+        )
+        duration_sec = (
+            float(placement.duration_sec)
+            if (placement.duration_sec or 0.0) > 0.0
+            else window
+        )
+        graphic_indices.append(index)
+        graphic_items.append(
+            {
+                "asset_id": placement.asset_id,
+                "family": "template",
+                "template": placement.template,
+                "params": dict(placement.params or {}),
+                "duration_sec": duration_sec,
+                "dock": placement.dock,
+                "theme": placement.theme,
+                "theme_path": placement.theme_path,
+            }
+        )
+    if graphic_items:
+        varied_items = ensure_distinct_mograph_items(graphic_items)
+        for index, varied_item in zip(
+            graphic_indices, varied_items, strict=True
+        ):
+            current = normalized[index]
+            varied_params = varied_item.get("params")
+            if (
+                isinstance(varied_params, dict)
+                and varied_params != current.params
+            ):
+                normalized[index] = current.model_copy(
+                    update={"params": varied_params}
+                )
     return normalized, warnings
 
 
@@ -1842,7 +1883,7 @@ def apply_motion_project(
             )
         elif placement.kind == "camera_fx":
             effect = placement.effect or "zoom_in"
-            if duration < 0.5:
+            if duration <= MIN_CAMERA_FX_CLIP_SEC + 1e-9:
                 warnings.append(f"camera_fx_clip_too_short:{uid}")
             else:
                 duration_frames = max(

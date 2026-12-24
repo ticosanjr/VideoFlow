@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import io
 import mimetypes
 import os
 import subprocess
@@ -17,6 +18,7 @@ from pathlib import Path
 from typing import Any, Literal
 from uuid import uuid4
 
+from PIL import Image
 from pydantic import BaseModel, ConfigDict, Field
 from vf_core.ffmpeg import find_ffmpeg, probe_media, probe_webm_has_alpha
 
@@ -234,7 +236,7 @@ def _encode_args(
             "-b:v",
             "0",
             "-crf",
-            "30",
+            "24",
         ]
     return [
         "-an",
@@ -281,6 +283,24 @@ def _probe_media_info(
         pix_fmt=str(probe.pix_fmt),
         total_frames=int(probe.total_frames),
     )
+
+
+def _png_frame_has_visible_pixels(frame: bytes) -> bool:
+    """True when a PNG frame has at least one pixel with alpha > 0."""
+    try:
+        with Image.open(io.BytesIO(frame)) as image:
+            if image.width <= 0 or image.height <= 0:
+                return False
+            if "A" in image.getbands():
+                _min_alpha, max_alpha = image.getchannel("A").getextrema()
+                return int(max_alpha) > 0
+            if image.mode == "P" and "transparency" in image.info:
+                rgba = image.convert("RGBA")
+                _min_alpha, max_alpha = rgba.getchannel("A").getextrema()
+                return int(max_alpha) > 0
+            return True
+    except OSError as exc:
+        raise MediaProcessingError("frame PNG inválido") from exc
 
 
 def encode_png_stream(
@@ -331,6 +351,7 @@ def encode_png_stream(
     with tempfile.TemporaryFile() as stderr_file:
         proc: subprocess.Popen[bytes] | None = None
         frame_count = 0
+        visible_frame_found = not alpha
         try:
             proc = subprocess.Popen(
                 cmd,
@@ -342,9 +363,14 @@ def encode_png_stream(
             for frame in frames:
                 if not frame:
                     raise ValueError("frame PNG vazio não é permitido")
+                frame_bytes = bytes(frame)
+                if not visible_frame_found and _png_frame_has_visible_pixels(
+                    frame_bytes
+                ):
+                    visible_frame_found = True
                 frame_count += 1
                 try:
-                    proc.stdin.write(bytes(frame))
+                    proc.stdin.write(frame_bytes)
                 except BrokenPipeError as exc:
                     with contextlib.suppress(Exception):
                         proc.stdin.close()
@@ -355,6 +381,12 @@ def encode_png_stream(
                     if detail.strip():
                         message = f"{message}: {detail}"
                     raise MediaProcessingError(message) from exc
+            if alpha and not visible_frame_found:
+                raise MotionRenderError(
+                    "mograph_empty_overlay",
+                    "PNG stream has no visible pixels (alpha > 0); "
+                    "refusing to encode an empty alpha WebM overlay",
+                )
             try:
                 proc.stdin.close()
             except BrokenPipeError as exc:

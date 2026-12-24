@@ -420,21 +420,11 @@ def test_keyless_fallback_downloads_openverse_and_wikimedia(
         "openverse",
         "wikimedia",
     ]
-    assert [
-        warning
-        for warning in warnings
-        if not warning.startswith("broll_image_below_hd_resolution:")
-    ] == []
-    assert (
-        len(
-            [
-                warning
-                for warning in warnings
-                if warning.startswith("broll_image_below_hd_resolution:")
-            ]
-        )
-        == 2
-    )
+    assert warnings == []
+    from vf_broll.providers import load_filter_stats
+
+    stats = load_filter_stats(tmp_path / "out")
+    assert stats["image_below_hd_resolution"] == 2
     for candidate in candidates:
         assert Path(candidate.local_path).is_file()
         assert candidate.local_path.endswith(".png")
@@ -519,7 +509,15 @@ def test_local_media_dir_finds_real_files(tmp_path: Path) -> None:
         providers=["local"],
         source_mode="online_only",
     )
-    assert any(warning.startswith("broll_image_below_hd_resolution:") for warning in image_warnings)
+    assert image_warnings == []
+    from vf_broll.providers import load_filter_stats
+
+    assert (
+        load_filter_stats(tmp_path / "image-out")[
+            "image_below_hd_resolution"
+        ]
+        >= 1
+    )
     assert len(images) == 1
     assert images[0].provider == "local"
     assert Path(images[0].local_path).name == "foto.png"
@@ -984,7 +982,10 @@ def test_relevance_drops_offtopic_results(
 
     assert [candidate.candidate_id for candidate in candidates] == ["openverse-ov-datacenter"]
     assert candidates[0].relevance_score == pytest.approx(1.0)
-    assert any("low_relevance_match" in warning for warning in warnings)
+    assert not any("low_relevance_match" in warning for warning in warnings)
+    from vf_broll.providers import load_filter_stats
+
+    assert load_filter_stats(tmp_path / "out")["low_relevance_match"] == 1
 
 
 def test_wikimedia_creator_license_version_and_truncated_url(
@@ -1628,12 +1629,17 @@ def test_search_broll_batch_one_client_and_fullhd(
         source_mode="online_only",
     )
     assert client_builds["count"] == 1
-    assert [
-        warning
-        for warning in warnings
-        if not warning.startswith("broll_image_below_hd_resolution:")
-    ] == ["missing_broll_query"]
-    assert any(warning.startswith("broll_image_below_hd_resolution:") for warning in warnings)
+    assert warnings == ["missing_broll_query"]
+    from vf_broll.providers import load_filter_stats
+
+    stats = load_filter_stats(tmp_path / "out")
+    assert stats["image_below_hd_resolution"] == 2
+    queries_doc = json.loads(
+        (tmp_path / "out" / "broll_api_queries.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert queries_doc["filter_stats"]["image_below_hd_resolution"] == 2
     assert len(results) == 3
     assert results[2]["items"] == []
     for entry in results[:2]:
@@ -2075,7 +2081,7 @@ def test_search_batch_warnings_deduped_and_capped(tmp_path: Path) -> None:
         return httpx.Response(404)
 
     queries = [f"tema{index}" for index in range(5)]
-    _results, warnings = search_broll_batch(
+    results, warnings = search_broll_batch(
         queries,
         tmp_path / "out",
         kind="image",
@@ -2086,9 +2092,18 @@ def test_search_batch_warnings_deduped_and_capped(tmp_path: Path) -> None:
         use_cache=False,
         source_mode="online_only",
     )
+    assert len(results) == 5
     assert len(warnings) <= 25
-    assert len(set(warnings)) == len(warnings)
-    assert warnings[-1] == "warnings_truncated_count"
+    assert "warnings_truncated_count" not in warnings
+    assert not any("low_relevance_match" in warning for warning in warnings)
+    from vf_broll.providers import load_filter_stats
+
+    stats = load_filter_stats(tmp_path / "out")
+    assert stats["low_relevance_match"] == 30
+    assert all(
+        entry["filter_stats"]["low_relevance_match"] == 6
+        for entry in results
+    )
 
 
 def test_search_broll_shared_cache_dir_across_outputs(
@@ -3025,7 +3040,11 @@ def test_pixabay_video_too_large_skips_only_candidate(
         source_mode="online_only",
     )
     assert [c.candidate_id for c in candidates] == ["pixabay-video-602"]
-    assert "broll_video_too_large_skipped:pixabay-video-601" in warnings
+    assert not any("too_large" in warning for warning in warnings)
+    from vf_broll.providers import load_filter_stats
+
+    stats = load_filter_stats(tmp_path / "out")
+    assert stats["video_too_large_skipped"] == 1
 
 
 def test_suggest_slots_min_two_seconds_near_half_end() -> None:
@@ -3388,10 +3407,14 @@ def test_search_image_below_hd_resolution_warns(
         source_mode="online_only",
     )
     assert len(candidates) == 1
-    assert any(
-        warning.startswith("broll_image_below_hd_resolution:") and warning.endswith(":1280x853")
+    assert not any(
+        warning.startswith("broll_image_below_hd_resolution:")
         for warning in warnings
     )
+    from vf_broll.providers import load_filter_stats
+
+    stats = load_filter_stats(tmp_path / "out")
+    assert stats["image_below_hd_resolution"] == 1
 
 
 def _word_at(text: str, start: float, end: float) -> EditedWord:
@@ -3925,7 +3948,11 @@ def test_search_negative_mismatch_filter_drops_woodworking_tool(
         source_mode="online_only",
     )
     assert [candidate.candidate_id for candidate in candidates] == ["openverse-ov-good"]
-    assert "broll_negative_mismatch_filtered" in warnings
+    assert "broll_negative_mismatch_filtered" not in warnings
+    from vf_broll.providers import load_filter_stats
+
+    stats = load_filter_stats(tmp_path / "out")
+    assert stats["negative_mismatch_filtered"] == 1
 
 
 def test_sanitize_search_query_en_portuguese_examples() -> None:

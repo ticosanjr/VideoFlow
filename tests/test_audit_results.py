@@ -123,6 +123,14 @@ def _build_v105_fixture(tmp_path: Path) -> Path:
         },
     )
     _write_json(
+        target / "_dados" / "relatorios" / "final_validation_report.json",
+        {
+            "ok": True,
+            "errors": [],
+            "warnings": [],
+        },
+    )
+    _write_json(
         target / "vf_cut" / "_dados" / "state" / "final_validation_report.json",
         {
             "ok": True,

@@ -30,6 +30,7 @@ from vf_core.contracts import (
     StageManifest,
     read_json_model,
     safe_area_for,
+    validate_source_url,
     write_json_atomic,
 )
 from vf_core.env import configure_clean_cli
@@ -88,6 +89,7 @@ from .face_tracker import (
     SCENE_MAP_HINT_REASON,
     TRACKING_MODE_CENTER,
     TRACKING_MODE_FACE,
+    TRACKING_MODE_NATIVE_PORTRAIT,
     TRACKING_MODE_PROFILE_HINT,
     TRACKING_MODE_SALIENCY,
     TRACKING_MODE_SCENE_MAP,
@@ -119,6 +121,8 @@ def _tracking_cache_key(
     *,
     speaker_x_hint: float | None,
     scene_map_speaker_x: float | None,
+    native_portrait: bool = False,
+    decode_only: bool = False,
 ) -> tuple[object, ...] | None:
     windows: list[tuple[float, float, float]] = []
     for segment in source_segments:
@@ -149,6 +153,8 @@ def _tracking_cache_key(
         tuple(windows),
         speaker_x_hint,
         scene_map_speaker_x,
+        bool(native_portrait),
+        bool(decode_only),
     )
 
 
@@ -159,12 +165,16 @@ def _track_segments_cached(
     speaker_x_hint: float | None = None,
     scene_map_speaker_x: float | None = None,
     progress_dir: Path | None = None,
+    native_portrait: bool = False,
+    decode_only: bool = False,
 ) -> tuple[list[FaceTrackPoint], str, list[dict[str, Any]]]:
     key = _tracking_cache_key(
         video_path,
         source_segments,
         speaker_x_hint=speaker_x_hint,
         scene_map_speaker_x=scene_map_speaker_x,
+        native_portrait=native_portrait,
+        decode_only=decode_only,
     )
     if key is not None and key in _TRACKING_WINDOW_CACHE:
         cached_points, cached_method, cached_tracking = (
@@ -187,6 +197,8 @@ def _track_segments_cached(
             scene_map_speaker_x=scene_map_speaker_x,
             progress_dir=progress_dir,
             probe=source_probe,
+            native_portrait=native_portrait,
+            decode_only=decode_only,
         )
     )
     if key is not None:
@@ -650,6 +662,257 @@ def _discover_job_broll_media(
                 continue
             _add(asset.path)
     return discovered[:max_items]
+
+
+def _safe_attribution_url(raw: object) -> str:
+    value = str(raw or "").strip()
+    if not value:
+        return ""
+    try:
+        validate_source_url(value)
+    except ValueError:
+        return ""
+    return value
+
+
+def _resolve_media_candidate(raw: str, bases: Sequence[Path]) -> Path | None:
+    candidate = Path(raw).expanduser()
+    if candidate.is_absolute():
+        return candidate.resolve() if candidate.is_file() else None
+    for base in bases:
+        option = (Path(base) / candidate).resolve()
+        if option.is_file():
+            return option
+    return None
+
+
+def _build_source_attribution_index(
+    original_job: JobState | None,
+    original_job_path: Path | None,
+) -> dict[str, dict[str, str]]:
+    """Index catalog/manifest attribution metadata by path and basename."""
+    index: dict[str, dict[str, str]] = {}
+    if original_job is None:
+        return index
+    bases: list[Path] = []
+    if original_job_path is not None:
+        bases.extend(
+            [
+                original_job_path.resolve().parent,
+                original_job_path.resolve().parent.parent,
+            ]
+        )
+    raw_project = str(original_job.project_dir or "").strip()
+    if raw_project:
+        project_dir = Path(raw_project).expanduser()
+        if not project_dir.is_absolute() and original_job_path is not None:
+            project_dir = original_job_path.resolve().parent / project_dir
+        bases.append(project_dir.resolve())
+    unique_bases: list[Path] = []
+    for base in bases:
+        if base not in unique_bases:
+            unique_bases.append(base)
+
+    def _record(raw_path: object, entry: dict[str, Any], path_bases: Sequence[Path]) -> None:
+        if not isinstance(raw_path, str) or not raw_path.strip():
+            return
+        raw = raw_path.strip()
+        metadata = {
+            "provider": str(entry.get("provider") or "").strip(),
+            "creator": str(
+                entry.get("creator")
+                or entry.get("author")
+                or entry.get("attribution")
+                or ""
+            ).strip(),
+            "license": str(entry.get("license") or "").strip(),
+            "license_version": str(entry.get("license_version") or "").strip(),
+            "source_url": _safe_attribution_url(entry.get("source_url")),
+        }
+        if not any(metadata.values()):
+            return
+        keys = [f"name:{Path(raw).name.casefold()}"]
+        resolved = _resolve_media_candidate(raw, path_bases)
+        if resolved is not None:
+            keys.insert(0, str(resolved).casefold())
+        for key in keys:
+            existing = index.get(key)
+            if existing is None:
+                index[key] = dict(metadata)
+                continue
+            for field_name, field_value in metadata.items():
+                if field_value and not existing.get(field_name):
+                    existing[field_name] = field_value
+
+    for raw_manifest_path in (original_job.manifests or {}).values():
+        raw = str(raw_manifest_path or "").strip()
+        if not raw:
+            continue
+        manifest_path = _resolve_media_candidate(raw, unique_bases)
+        if manifest_path is None:
+            continue
+        try:
+            payload = json.loads(
+                manifest_path.read_text(encoding="utf-8-sig")
+            )
+        except (OSError, ValueError, json.JSONDecodeError):
+            continue
+        if not isinstance(payload, dict):
+            continue
+        raw_assets = payload.get("assets")
+        if not isinstance(raw_assets, list):
+            continue
+        manifest_bases = [
+            manifest_path.parent,
+            *unique_bases,
+        ]
+        for asset in raw_assets:
+            if isinstance(asset, dict):
+                _record(asset.get("path"), asset, manifest_bases)
+    for base in unique_bases:
+        for catalog_candidate in (
+            base / "broll_catalog.json",
+            base / "_dados" / "manifests" / "broll_catalog.json",
+            base / "_dados" / "assets" / "broll" / "broll_catalog.json",
+            base / "state" / "broll_catalog.json",
+        ):
+            if not catalog_candidate.is_file():
+                continue
+            try:
+                payload = json.loads(
+                    catalog_candidate.read_text(encoding="utf-8-sig")
+                )
+            except (OSError, ValueError, json.JSONDecodeError):
+                continue
+            if not isinstance(payload, dict):
+                continue
+            for entry in payload.values():
+                if not isinstance(entry, dict):
+                    continue
+                _record(
+                    entry.get("local_path") or entry.get("path"),
+                    entry,
+                    [catalog_candidate.parent, *unique_bases],
+                )
+    return index
+
+
+def _attribution_for_source_media(
+    source_path: Path | None,
+    attribution_index: dict[str, dict[str, str]],
+    *,
+    role: str,
+) -> dict[str, str]:
+    if role in {"face_pip", "screen"}:
+        return {
+            "provider": "self_aroll",
+            "creator": "Original Recording",
+            "license": "original_creator",
+            "license_version": "",
+            "source_url": "",
+        }
+    entry: dict[str, str] | None = None
+    if source_path is not None:
+        try:
+            resolved_key = str(source_path.expanduser().resolve()).casefold()
+        except OSError:
+            resolved_key = str(source_path).casefold()
+        entry = attribution_index.get(resolved_key) or attribution_index.get(
+            f"name:{source_path.name.casefold()}"
+        )
+    if entry is not None:
+        provider = entry.get("provider") or "local_vault"
+        creator = entry.get("creator") or (
+            "Local Vault" if provider == "local_vault" else "Unknown Creator"
+        )
+        license_name = entry.get("license") or "royalty_free"
+        if license_name.casefold() == "unknown":
+            license_name = "royalty_free"
+        return {
+            "provider": provider,
+            "creator": creator,
+            "license": license_name,
+            "license_version": entry.get("license_version") or "",
+            "source_url": _safe_attribution_url(entry.get("source_url")),
+        }
+    return {
+        "provider": "local_vault",
+        "creator": "Local Vault",
+        "license": "royalty_free",
+        "license_version": "",
+        "source_url": "",
+    }
+
+
+def _derived_asset_entry(
+    *,
+    asset_id: str,
+    path: str,
+    kind: str,
+    start_sec: float,
+    end_sec: float,
+    duration_sec: float,
+    z_hint: int,
+    role: str,
+    attribution: dict[str, str],
+) -> AssetEntry:
+    meta: dict[str, Any] = {
+        "role": role,
+        "attribution": attribution.get("creator") or attribution.get("provider") or "",
+    }
+    if role in {"face_pip", "screen"}:
+        meta["author"] = "Original Recording"
+    return AssetEntry(
+        asset_id=asset_id,
+        stage="shorts",
+        kind=kind if kind in {"video", "image"} else "video",  # type: ignore[arg-type]
+        path=path,
+        start_sec=max(0.0, float(start_sec)),
+        end_sec=max(float(start_sec) + 1e-6, float(end_sec)),
+        duration_sec=max(1e-6, float(duration_sec)),
+        z_hint=z_hint,
+        provider=attribution["provider"],
+        creator=attribution["creator"],
+        license=attribution["license"],
+        license_version=attribution["license_version"],
+        source_url=attribution["source_url"],
+        meta=meta,
+    )
+
+
+def _append_bottom_asset_entries(
+    entries: list[AssetEntry],
+    assets: Sequence[Any],
+    source_by_asset: dict[str, Path],
+    attribution_index: dict[str, dict[str, str]],
+    *,
+    short_duration: float,
+    role: str,
+    z_hint: int = 10,
+) -> None:
+    for asset in assets:
+        asset_id = str(getattr(asset, "asset_id", "") or "")
+        if not asset_id:
+            continue
+        source_path = source_by_asset.get(asset_id)
+        attribution = _attribution_for_source_media(
+            source_path,
+            attribution_index,
+            role=role,
+        )
+        entries.append(
+            _derived_asset_entry(
+                asset_id=asset_id,
+                path=str(getattr(asset, "path", "") or ""),
+                kind=str(getattr(asset, "kind", "video") or "video"),
+                start_sec=0.0,
+                end_sec=float(short_duration),
+                duration_sec=float(short_duration),
+                z_hint=z_hint,
+                role=role,
+                attribution=attribution,
+            )
+        )
 
 
 def _frame_at(seconds: float, profile: KdenliveProfile) -> int:
@@ -2740,6 +3003,7 @@ def _rotating_bottom_clips(
     fit_mode: str,
     bottom_media_start_sec: float,
     warnings_out: list[str] | None = None,
+    source_paths_out: dict[str, Path] | None = None,
 ) -> tuple[list[Any], list[KdenliveClipItem], list[Path]]:
     """Rotate bottom media items round-robin with at most 3 loops each.
 
@@ -2808,6 +3072,8 @@ def _rotating_bottom_clips(
             )
     for path, entry, local_warnings in prepared_results:
         prepared[path] = entry
+        if source_paths_out is not None:
+            source_paths_out[str(entry["asset_id"])] = path
         if warnings_out is not None:
             for warning in local_warnings:
                 if warning not in warnings_out:
@@ -2874,6 +3140,8 @@ def _rotating_bottom_clips(
                 max_loops=3,
             )
             extension_assets.append(extension_entry["asset"])
+            if source_paths_out is not None:
+                source_paths_out[str(extension_entry["asset_id"])] = last_path
             usable = remaining
             if extension_entry["kind"] != "image":
                 usable = int(extension_entry.get("usable_frames") or remaining)
@@ -3699,6 +3967,10 @@ def create_short_project(
     if preserve_native_framing:
         if base.profile.height <= base.profile.width:
             raise ValueError("standalone_vertical_requires_portrait_video")
+    attribution_index = _build_source_attribution_index(
+        original_job,
+        original_job_path,
+    )
 
     if (
         not _raw_bottoms
@@ -3807,10 +4079,12 @@ def create_short_project(
     tracking_mode = TRACKING_MODE_CENTER
     segment_tracking: list[dict[str, Any]] = []
     short_warnings: list[str] = []
+    layout_notes: list[str] = []
     bottom_media_repeat_factor = 0.0
     adapted_non_screen_segments_count = 0
     pip_segments_count = 0
-    pip_asset_entries: list[AssetEntry] = []
+    derived_asset_entries: list[AssetEntry] = []
+    bottom_source_by_asset: dict[str, Path] = {}
     if layout in {"split_screen", "faceless_broll", "broll_with_face_pip"} and bottom_paths:
         _unique_bottom_duration = 0.0
         for _bottom in bottom_paths:
@@ -3829,6 +4103,22 @@ def create_short_project(
                 ):
                     raise ValueError("short_bottom_media_loop_exceeded")
                 short_warnings.append("short_bottom_media_excessive_loop")
+    native_portrait_requested = bool(
+        preserve_native_framing
+        and source_width > 0
+        and source_height > 0
+        and float(source_width) / float(source_height)
+        <= float(target_width) / float(target_height) + 0.03
+    )
+    source_decodable = False
+    try:
+        _source_probe = probe_media(source_video)
+        source_decodable = bool(
+            _source_probe.has_video
+            and float(_source_probe.duration_sec) > 0.0
+        )
+    except (CoreMediaError, OSError, ValueError):
+        source_decodable = False
     if speaker_x_hint is not None:
         source_segments = map_edited_window_to_source(
             base,
@@ -3840,16 +4130,17 @@ def create_short_project(
             source_segments,
             speaker_x_hint=float(speaker_x_hint),
             scene_map_speaker_x=scene_map_speaker_x,
+            progress_dir=output / clean_name_early / "work",
+            native_portrait=native_portrait_requested,
         )
-    elif (track_face or scene_map_obj is not None) and layout != "faceless_broll":
+    elif scene_map_obj is not None and not native_portrait_requested:
         scene_points: list[FaceTrackPoint] = []
         scene_tracking: list[dict[str, Any]] = []
-        if scene_map_obj is not None:
-            scene_points, scene_tracking = _points_from_scene_map(
-                scene_map_obj,
-                start_sec=float(start_sec),
-                end_sec=float(end_sec),
-            )
+        scene_points, scene_tracking = _points_from_scene_map(
+            scene_map_obj,
+            start_sec=float(start_sec),
+            end_sec=float(end_sec),
+        )
         scene_reuse_valid = bool(scene_points) and bool(scene_tracking) and all(
             isinstance(entry, dict)
             and int(entry.get("frames_decoded") or 0) > 0
@@ -3859,7 +4150,7 @@ def create_short_project(
             points = scene_points
             tracking_method = "scene_map"
             segment_tracking = scene_tracking
-        else:
+        elif source_decodable or track_face:
             source_segments = map_edited_window_to_source(
                 base,
                 float(start_sec),
@@ -3870,7 +4161,35 @@ def create_short_project(
                 source_segments,
                 scene_map_speaker_x=scene_map_speaker_x,
                 progress_dir=output / clean_name_early / "work",
+                native_portrait=native_portrait_requested,
             )
+    elif (
+        native_portrait_requested
+        or track_face
+        or source_decodable
+        or scene_map_obj is not None
+    ):
+        source_segments = map_edited_window_to_source(
+            base,
+            float(start_sec),
+            float(end_sec),
+        )
+        decode_only = bool(
+            not track_face
+            and not native_portrait_requested
+            and speaker_x_hint is None
+            and scene_map_obj is None
+        )
+        points, tracking_method, segment_tracking = _track_segments_cached(
+            source_video,
+            source_segments,
+            scene_map_speaker_x=scene_map_speaker_x,
+            progress_dir=output / clean_name_early / "work",
+            native_portrait=native_portrait_requested,
+            decode_only=decode_only,
+        )
+        if decode_only:
+            points = []
     if not segment_tracking:
         fallback_segments = map_edited_window_to_source(
             base,
@@ -3978,6 +4297,8 @@ def create_short_project(
             tracking_reason = "manual_hint"
         else:
             tracking_reason = "haar_frontal"
+    elif tracking_mode == TRACKING_MODE_NATIVE_PORTRAIT:
+        tracking_reason = "native_portrait_preserved"
     elif tracking_mode == TRACKING_MODE_SALIENCY:
         tracking_reason = "motion_saliency"
     elif tracking_mode == TRACKING_MODE_SCENE_MAP:
@@ -3986,6 +4307,28 @@ def create_short_project(
         tracking_reason = "profile_hint"
     else:
         tracking_reason = "static_frame_center"
+    _corner_face_detected = False
+    if points:
+        _pipeline_cx = float(statistics.median(point.cx for point in points))
+        _pipeline_bw = float(statistics.median(point.bw for point in points))
+        _corner_face_detected = _is_corner_face(
+            points,
+            _pipeline_cx,
+            _pipeline_bw,
+        )
+    if layout == "auto":
+        layout = (
+            "screen_speaker_split"
+            if _corner_face_detected
+            else "full_face"
+        )
+    elif (
+        _corner_face_detected
+        and layout != "screen_speaker_split"
+    ):
+        layout_notes.append(
+            "pip_corner_face_detected_consider_screen_speaker_split"
+        )
     if tracking_mode == TRACKING_MODE_CENTER:
         short_warnings.append("face_tracking_fallback_centered")
     pip_face_box: tuple[float, float, float, float] = (
@@ -4025,6 +4368,15 @@ def create_short_project(
             window_sec=None,
             fit_mode=bottom_fit_mode,
             bottom_media_start_sec=float(bottom_media_start_sec),
+            source_paths_out=bottom_source_by_asset,
+        )
+        _append_bottom_asset_entries(
+            derived_asset_entries,
+            _assets,
+            bottom_source_by_asset,
+            attribution_index,
+            short_duration=short_duration,
+            role="broll",
         )
         _tracks = []
         for _track in sliced_base.tracks:
@@ -4065,6 +4417,7 @@ def create_short_project(
                 fit_mode=bottom_fit_mode,
                 bottom_media_start_sec=float(bottom_media_start_sec),
                 warnings_out=short_warnings,
+                source_paths_out=bottom_source_by_asset,
             )
         except (CoreMediaError, ValueError):
             _assets = []
@@ -4306,18 +4659,21 @@ def create_short_project(
             )
             _pip_start_sec = source_clip.timeline_in_frame / _fps_pip
             _pip_duration_sec = source_clip.duration_frames / _fps_pip
-            pip_asset_entries.append(
-                AssetEntry(
+            derived_asset_entries.append(
+                _derived_asset_entry(
                     asset_id=asset_id,
-                    stage="shorts",
-                    kind="video",
                     path=str(prepared_pip),
+                    kind="video",
                     start_sec=_pip_start_sec,
                     end_sec=_pip_start_sec + _pip_duration_sec,
                     duration_sec=_pip_duration_sec,
                     z_hint=35,
-                    provider="vf-shorts",
-                    meta={"role": "face_pip"},
+                    role="face_pip",
+                    attribution=_attribution_for_source_media(
+                        None,
+                        attribution_index,
+                        role="face_pip",
+                    ),
                 )
             )
             pip_clips.append(
@@ -4334,22 +4690,14 @@ def create_short_project(
                 )
             )
         pip_segments_count = len(pip_clips)
-        if pip_asset_entries:
-            for _bottom_asset in _assets:
-                pip_asset_entries.append(
-                    AssetEntry(
-                        asset_id=_bottom_asset.asset_id,
-                        stage="shorts",
-                        kind="video",
-                        path=_bottom_asset.path,
-                        start_sec=0.0,
-                        end_sec=float(short_duration),
-                        duration_sec=float(short_duration),
-                        z_hint=10,
-                        provider="vf-shorts",
-                        meta={"role": "broll"},
-                    )
-                )
+        _append_bottom_asset_entries(
+            derived_asset_entries,
+            _assets,
+            bottom_source_by_asset,
+            attribution_index,
+            short_duration=short_duration,
+            role="broll",
+        )
         _framed_derived_tracks: list[KdenliveTrackSpec] = []
         for _track in sliced_base.tracks:
             if _track.kind == "video" and _track.name == "V1":
@@ -4495,10 +4843,12 @@ def create_short_project(
                     anchor.cx_norm,
                     anchor.box_w_norm,
                 ):
+                    corner_note = (
+                        "pip_corner_face_detected_consider_screen_speaker_split"
+                    )
                     if not _corner_warned:
-                        short_warnings.append(
-                            "pip_corner_face_detected_consider_screen_speaker_split"
-                        )
+                        if corner_note not in layout_notes:
+                            layout_notes.append(corner_note)
                         _corner_warned = True
                     _rect = _zoom_cover_rect(
                         _rect,
@@ -4540,7 +4890,11 @@ def create_short_project(
         if layout == "split_screen" and points:
             _median_bw = float(statistics.median(point.bw for point in points))
             if _is_corner_face(points, center_x, _median_bw):
-                short_warnings.append("pip_corner_face_detected_consider_screen_speaker_split")
+                corner_note = (
+                    "pip_corner_face_detected_consider_screen_speaker_split"
+                )
+                if corner_note not in layout_notes:
+                    layout_notes.append(corner_note)
         bottom_rect = _static_rect(0, top_h, int(target_width), bottom_h)
         new_tracks = []
         _fps = sliced_base.profile.fps_num / sliced_base.profile.fps_den
@@ -4710,11 +5064,20 @@ def create_short_project(
                 fit_mode=bottom_fit_mode,
                 bottom_media_start_sec=float(bottom_media_start_sec),
                 warnings_out=short_warnings,
+                source_paths_out=bottom_source_by_asset,
             )
             if _unused2:
                 short_warnings.append(
                     "short_bottom_media_unused:" + ",".join(path.name for path in _unused2)
                 )
+            _append_bottom_asset_entries(
+                derived_asset_entries,
+                _assets2,
+                bottom_source_by_asset,
+                attribution_index,
+                short_duration=short_duration,
+                role="broll",
+            )
             sliced_base = sliced_base.model_copy(
                 update={
                     "assets": [*sliced_base.assets, *_assets2],
@@ -4725,6 +5088,7 @@ def create_short_project(
                 }
             )
         elif bottom_path is not None:
+            _bottom_source_path = bottom_path
             if bottom_fit_mode == "cover":
                 bottom_asset, bottom_clips = _prepare_single_bottom_cover(
                     bottom_path,
@@ -4848,6 +5212,23 @@ def create_short_project(
                 ]
             else:
                 raise ValueError("invalid_bottom_media")
+            derived_asset_entries.append(
+                _derived_asset_entry(
+                    asset_id=bottom_asset.asset_id,
+                    path=bottom_asset.path,
+                    kind=bottom_asset.kind,
+                    start_sec=0.0,
+                    end_sec=float(short_duration),
+                    duration_sec=float(short_duration),
+                    z_hint=10,
+                    role="broll",
+                    attribution=_attribution_for_source_media(
+                        _bottom_source_path,
+                        attribution_index,
+                        role="bottom",
+                    ),
+                )
+            )
             sliced_base = sliced_base.model_copy(
                 update={
                     "assets": [
@@ -4975,6 +5356,26 @@ def create_short_project(
                             audio_index=-1,
                         )
                     )
+                    _screen_duration_sec = (
+                        seg_clip.duration_frames / max(1e-6, _fps)
+                    )
+                    derived_asset_entries.append(
+                        _derived_asset_entry(
+                            asset_id=_screen_asset_id,
+                            path=str(_screen_path),
+                            kind="video",
+                            start_sec=_clip_start,
+                            end_sec=_clip_start + _screen_duration_sec,
+                            duration_sec=_screen_duration_sec,
+                            z_hint=10,
+                            role="screen",
+                            attribution=_attribution_for_source_media(
+                                source_video,
+                                attribution_index,
+                                role="screen",
+                            ),
+                        )
+                    )
                     bottom_clips.append(
                         KdenliveClipItem(
                             asset_id=_screen_asset_id,
@@ -5012,6 +5413,23 @@ def create_short_project(
                     ),
                 )
                 new_bottom_assets.append(fallback_asset)
+                derived_asset_entries.append(
+                    _derived_asset_entry(
+                        asset_id=fallback_asset.asset_id,
+                        path=fallback_asset.path,
+                        kind=fallback_asset.kind,
+                        start_sec=0.0,
+                        end_sec=float(short_duration),
+                        duration_sec=float(short_duration),
+                        z_hint=10,
+                        role="broll",
+                        attribution=_attribution_for_source_media(
+                            source_video,
+                            attribution_index,
+                            role="bottom",
+                        ),
+                    )
+                )
             sliced_base = sliced_base.model_copy(
                 update={
                     "assets": [
@@ -5058,11 +5476,12 @@ def create_short_project(
     shorts_manifest = StageManifest(
         stage="shorts",
         base_video=base.source_video,
-        assets=list(pip_asset_entries),
+        assets=list(derived_asset_entries),
         kdenlive_path=str(kdenlive_path.resolve()),
         created_at_utc=datetime.now(UTC).isoformat(),
         meta={
             "layout": layout,
+            "layout_notes": layout_notes,
             "source_mode": source_mode,
             "tracking_method": tracking_method,
             "tracking_mode": tracking_mode,
@@ -5221,6 +5640,7 @@ def create_short_project(
         bottom_media_repeat_factor=bottom_media_repeat_factor,
         adapted_non_screen_segments_count=(adapted_non_screen_segments_count),
         pip_segments_count=pip_segments_count,
+        layout_notes=layout_notes,
         warnings=short_warnings,
     )
 

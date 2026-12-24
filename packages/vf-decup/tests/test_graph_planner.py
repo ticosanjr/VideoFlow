@@ -2499,3 +2499,224 @@ def test_phase2_gap_visual_cache_reused_across_build_passes(
     assert payload["version"] == planner.GAP_VISUAL_CACHE_VERSION
     assert payload["source_size"] == Path(media.path).stat().st_size
     assert payload["gaps"]
+
+
+def _write_phase1_work(
+    tmp_path: Path,
+    media: models.MediaInfo,
+    graph: models.WordGraph,
+    rms: np.ndarray,
+) -> Path:
+    work = tmp_path / "work_phase1"
+    work.mkdir(parents=True, exist_ok=True)
+    (work / "media.json").write_text(media.model_dump_json(), encoding="utf-8")
+    (work / "word_graph.json").write_text(
+        graph.model_dump_json(),
+        encoding="utf-8",
+    )
+    np.save(work / "rms_10ms.npy", rms)
+    np.save(
+        work / "hf_rms_10ms.npy",
+        np.full_like(rms, -80.0),
+    )
+    return work
+
+
+def test_phase1_guard_eliminates_quiet_residual_and_preserves_words(
+    tmp_path: Path,
+) -> None:
+    from vf_core.golden_benchmark import _detect_residual_silences
+
+    media = _media(tmp_path, total_frames=480)
+    first_start = int(round(3.2 * models.SAMPLE_RATE))
+    first_end = int(round(3.4 * models.SAMPLE_RATE))
+    second_start = int(round(4.1 * models.SAMPLE_RATE))
+    second_end = int(round(4.3 * models.SAMPLE_RATE))
+    word_nodes = [
+        _node(0, "antes", first_start, first_end, clip_id=0, index_in_clip=0),
+        _node(1, "depois", second_start, second_end, clip_id=0, index_in_clip=1),
+    ]
+    clip = models.AtomicClip(
+        clip_id=0,
+        kind="speech",
+        start_sample=int(round(3.0 * models.SAMPLE_RATE)),
+        end_sample=int(round(4.5 * models.SAMPLE_RATE)),
+        text="antes depois",
+        words=[
+            models.Word(
+                index=0,
+                text="antes",
+                start_sample=first_start,
+                end_sample=first_end,
+            ),
+            models.Word(
+                index=1,
+                text="depois",
+                start_sample=second_start,
+                end_sample=second_end,
+            ),
+        ],
+    )
+    graph = models.WordGraph(
+        duration_samples=media.duration_samples,
+        noise_floor_db=-55.0,
+        hf_noise_floor_db=-80.0,
+        words=word_nodes,
+        clips=[clip],
+    )
+    rms = np.full(1600, -20.0, dtype=np.float64)
+    rms[:200] = -55.0
+    rms[340:410] = -45.0
+    work = _write_phase1_work(tmp_path, media, graph, rms)
+
+    plan = planner.build_cut_plan(
+        work,
+        aggressiveness="balanced",
+        word_gap_ms=100,
+        sentence_gap_ms=200,
+        min_cut_silence_ms=1000,
+        auto_drop_hallucinations=False,
+        inspect_long_gaps=False,
+    )
+
+    envelope = reports.build_edited_audio_envelope(plan, rms)
+    count, max_ms, _missing = _detect_residual_silences(
+        envelope.rms_db_10ms,
+        hop_ms=10,
+        threshold_db=-42.0,
+        max_residual_silence_ms=600,
+        inclusive_limit=False,
+    )
+    assert count == 0
+    assert max_ms <= 600
+    assert len(plan.segments) >= 2
+    guard = int(round(0.040 * models.SAMPLE_RATE))
+    first_segments = [
+        segment
+        for segment in plan.segments
+        if segment.audio_source_in_sample < first_end
+        and segment.audio_source_out_sample > first_start
+    ]
+    second_segments = [
+        segment
+        for segment in plan.segments
+        if segment.audio_source_in_sample < second_end
+        and segment.audio_source_out_sample > second_start
+    ]
+    assert len(first_segments) == 1
+    assert len(second_segments) == 1
+    assert first_segments[0].audio_source_out_sample >= first_end + guard
+    assert second_segments[0].audio_source_in_sample <= second_start - guard
+
+
+def test_phase1_silent_non_speech_clip_is_dropped_without_residual_gap(
+    tmp_path: Path,
+) -> None:
+    from vf_core.golden_benchmark import _detect_residual_silences
+
+    media = _media(tmp_path, total_frames=480)
+    word = _node(
+        0,
+        "fala",
+        int(round(0.4 * models.SAMPLE_RATE)),
+        int(round(0.62 * models.SAMPLE_RATE)),
+        clip_id=0,
+        index_in_clip=0,
+    )
+    speech_clip = _clip(0, [word])
+    non_speech = models.AtomicClip(
+        clip_id=9,
+        kind="non_speech_audio",
+        start_sample=int(round(1.0 * models.SAMPLE_RATE)),
+        end_sample=int(round(2.16 * models.SAMPLE_RATE)),
+        flags=["NON_SPEECH_AUDIO"],
+    )
+    graph = models.WordGraph(
+        duration_samples=media.duration_samples,
+        noise_floor_db=-60.0,
+        hf_noise_floor_db=-80.0,
+        words=[word],
+        clips=[speech_clip, non_speech],
+    )
+    rms = np.full(1600, -20.0, dtype=np.float64)
+    rms[100:216] = -45.0
+    work = _write_phase1_work(
+        tmp_path / "non_speech",
+        media,
+        graph,
+        rms,
+    )
+
+    plan = planner.build_cut_plan(
+        work,
+        aggressiveness="balanced",
+        auto_drop_hallucinations=False,
+        inspect_long_gaps=False,
+    )
+
+    assert 9 in plan.dropped_clip_ids
+    envelope = reports.build_edited_audio_envelope(plan, rms)
+    count, max_ms, _missing = _detect_residual_silences(
+        envelope.rms_db_10ms,
+        hop_ms=10,
+        threshold_db=-42.0,
+        max_residual_silence_ms=600,
+        inclusive_limit=False,
+    )
+    assert count == 0
+    assert max_ms <= 600
+
+
+def test_phase1_retake_guard_preserves_unique_words_and_flags_review(
+    tmp_path: Path,
+) -> None:
+    media = _media(tmp_path, total_frames=1500)
+    tokens_a = ["que"] * 40 + ["unicórnio", "roxo"]
+    tokens_b = ["que"] * 40 + ["fênix", "azul"]
+    words: list[models.WordNode] = []
+    clip_nodes: list[list[models.WordNode]] = []
+    for clip_id, tokens, start_sec in (
+        (1, tokens_a, 20.0),
+        (2, tokens_b, 30.0),
+    ):
+        cursor = int(round(start_sec * models.SAMPLE_RATE))
+        current: list[models.WordNode] = []
+        for index_in_clip, token in enumerate(tokens):
+            node = _node(
+                len(words),
+                token,
+                cursor,
+                cursor + 4800,
+                clip_id=clip_id,
+                index_in_clip=index_in_clip,
+            )
+            words.append(node)
+            current.append(node)
+            cursor += 4800
+        clip_nodes.append(current)
+    graph = models.WordGraph(
+        duration_samples=media.duration_samples,
+        words=words,
+        clips=[
+            _clip(1, clip_nodes[0], retake_group=1),
+            _clip(2, clip_nodes[1], retake_group=1),
+        ],
+    )
+    work = _write_graph_work(tmp_path, media, graph, rms_value=-20.0)
+
+    plan = planner.build_cut_plan(
+        work,
+        aggressiveness="tight",
+        auto_drop_retakes=True,
+        auto_drop_hallucinations=False,
+        inspect_long_gaps=False,
+    )
+
+    assert 1 not in plan.dropped_clip_ids
+    assert plan.stats.auto_dropped_retakes == 0
+    assert any(
+        flag.kind == "unique_word_recall_guard"
+        and 1 in flag.clip_ids
+        for flag in plan.review_flags
+    )
+    assert all(not word.dropped for word in graph.words)

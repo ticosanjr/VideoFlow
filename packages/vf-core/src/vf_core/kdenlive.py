@@ -9,6 +9,7 @@ import os
 import shutil
 import threading
 import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Literal
 from uuid import uuid4
@@ -16,6 +17,7 @@ from uuid import uuid4
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from .contracts import KdenliveGuide
+from .ffmpeg import CoreMediaError, MediaProbe, probe_media
 
 MLT_VERSION = "7.43.0"
 KDENLIVE_VERSION = "26.08.2"
@@ -23,6 +25,7 @@ DOCUMENT_VERSION = "1.1"
 KDENLIVE_SEQUENCE_TYPE = "17"
 HASH_EDGE_BYTES = 1_000_000
 HASH_FULL_LIMIT = 2_000_000
+MIN_CAMERA_FX_CLIP_SEC = 0.50
 
 _PROFILE_IDS = {
     (1920, 1080, 24, 1): "atsc_1080p_24",
@@ -230,10 +233,25 @@ _KDENLIVE_HASH_CACHE: dict[tuple[str, int, int], str] = {}
 _KDENLIVE_HASH_LOCK = threading.Lock()
 
 
+_KDENLIVE_ASSET_CACHE_LIMIT = 2048
+_KDENLIVE_ASSET_CACHE: dict[
+    tuple[str, int, int],
+    tuple[int, str, MediaProbe | None],
+] = {}
+_KDENLIVE_ASSET_CACHE_LOCK = threading.Lock()
+
+
+def clear_kdenlive_asset_cache() -> None:
+    """Clear the stat-keyed Kdenlive asset metadata cache."""
+    with _KDENLIVE_ASSET_CACHE_LOCK:
+        _KDENLIVE_ASSET_CACHE.clear()
+
+
 def clear_kdenlive_hash_cache() -> None:
     """Clear the stat-keyed Kdenlive referenced-file hash cache."""
     with _KDENLIVE_HASH_LOCK:
         _KDENLIVE_HASH_CACHE.clear()
+    clear_kdenlive_asset_cache()
 
 
 def compute_kdenlive_file_hash(path: Path) -> str:
@@ -272,6 +290,154 @@ def compute_kdenlive_file_hash(path: Path) -> str:
         if len(_KDENLIVE_HASH_CACHE) > _KDENLIVE_HASH_CACHE_LIMIT:
             _KDENLIVE_HASH_CACHE.pop(next(iter(_KDENLIVE_HASH_CACHE)))
     return digest
+
+
+def _asset_cache_key(
+    resolved: Path,
+) -> tuple[tuple[str, int, int], os.stat_result] | None:
+    try:
+        stat = resolved.stat()
+    except OSError:
+        return None
+    return (
+        (
+            os.path.normcase(str(resolved)),
+            int(stat.st_mtime_ns),
+            int(stat.st_size),
+        ),
+        stat,
+    )
+
+
+def _load_kdenlive_asset_metadata(
+    path: Path,
+    *,
+    file_size_hint: int = 0,
+) -> tuple[int, str, MediaProbe | None]:
+    """Return cached ``(file_size, file_hash, probe)`` for an asset path."""
+    expanded = Path(path).expanduser()
+    try:
+        resolved = expanded.resolve()
+        is_file = resolved.is_file()
+    except OSError:
+        resolved = expanded
+        is_file = False
+    if not is_file:
+        return (
+            int(file_size_hint or 0),
+            compute_kdenlive_file_hash(expanded),
+            None,
+        )
+    key_info = _asset_cache_key(resolved)
+    if key_info is None:
+        return (
+            int(file_size_hint or 0),
+            compute_kdenlive_file_hash(expanded),
+            None,
+        )
+    cache_key, stat = key_info
+    with _KDENLIVE_ASSET_CACHE_LOCK:
+        cached = _KDENLIVE_ASSET_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    file_size = int(stat.st_size)
+    file_hash = compute_kdenlive_file_hash(resolved)
+    probe: MediaProbe | None
+    try:
+        probe = probe_media(resolved)
+    except (CoreMediaError, OSError, ValueError):
+        probe = None
+    metadata = (file_size, file_hash, probe)
+    with _KDENLIVE_ASSET_CACHE_LOCK:
+        _KDENLIVE_ASSET_CACHE[cache_key] = metadata
+        if len(_KDENLIVE_ASSET_CACHE) > _KDENLIVE_ASSET_CACHE_LIMIT:
+            _KDENLIVE_ASSET_CACHE.pop(
+                next(iter(_KDENLIVE_ASSET_CACHE))
+            )
+    return metadata
+
+
+def _prefetch_kdenlive_asset_metadata(
+    assets: list[KdenliveAsset],
+) -> dict[str, tuple[int, str, MediaProbe | None]]:
+    """Resolve unique asset paths/metadata in parallel with caching."""
+    requested: list[
+        tuple[str, tuple[str, int, int] | None, Path, int]
+    ] = []
+    unique_jobs: dict[tuple[str, int, int], Path] = {}
+    hints: dict[tuple[str, int, int], int] = {}
+    for asset in assets:
+        expanded = Path(asset.path).expanduser()
+        try:
+            resolved = expanded.resolve()
+            is_file = resolved.is_file()
+        except OSError:
+            resolved = expanded
+            is_file = False
+        path_for_fs = resolved if is_file else expanded
+        key_info = _asset_cache_key(path_for_fs) if is_file else None
+        cache_key = key_info[0] if key_info is not None else None
+        if cache_key is not None:
+            with _KDENLIVE_ASSET_CACHE_LOCK:
+                cached = _KDENLIVE_ASSET_CACHE.get(cache_key)
+            if cached is not None:
+                requested.append(
+                    (asset.asset_id, cache_key, path_for_fs, cached[0])
+                )
+                continue
+            unique_jobs.setdefault(cache_key, path_for_fs)
+            hints[cache_key] = max(
+                hints.get(cache_key, 0),
+                int(asset.file_size or 0),
+            )
+        requested.append(
+            (
+                asset.asset_id,
+                cache_key,
+                path_for_fs,
+                int(asset.file_size or 0),
+            )
+        )
+    computed: dict[tuple[str, int, int], tuple[int, str, MediaProbe | None]] = {}
+    if len(unique_jobs) == 1:
+        key, resolved = next(iter(unique_jobs.items()))
+        computed[key] = _load_kdenlive_asset_metadata(
+            resolved,
+            file_size_hint=hints.get(key, 0),
+        )
+    elif unique_jobs:
+        max_workers = min(4, os.cpu_count() or 2)
+        with ThreadPoolExecutor(max_workers=max_workers) as executor:
+            futures = {
+                key: executor.submit(
+                    _load_kdenlive_asset_metadata,
+                    resolved,
+                    file_size_hint=hints.get(key, 0),
+                )
+                for key, resolved in unique_jobs.items()
+            }
+            for key, future in futures.items():
+                computed[key] = future.result()
+    result: dict[str, tuple[int, str, MediaProbe | None]] = {}
+    unresolved: list[tuple[str, Path, int]] = []
+    for asset_id, cache_key, resolved, size_hint in requested:
+        if cache_key is not None and cache_key in computed:
+            result[asset_id] = computed[cache_key]
+        elif cache_key is not None:
+            with _KDENLIVE_ASSET_CACHE_LOCK:
+                cached = _KDENLIVE_ASSET_CACHE.get(cache_key)
+            if cached is not None:
+                result[asset_id] = cached
+            else:
+                unresolved.append((asset_id, resolved, size_hint))
+        else:
+            unresolved.append((asset_id, resolved, size_hint))
+    for asset_id, resolved, size_hint in unresolved:
+        result[asset_id] = _load_kdenlive_asset_metadata(
+            resolved,
+            file_size_hint=size_hint,
+        )
+    return result
 
 
 def _property(parent: ET.Element, name: str, value: object) -> None:
@@ -369,6 +535,8 @@ def _append_asset_element(
     clone: bool = False,
     test_audio: str = "0",
     test_image: str = "0",
+    file_size: int | None = None,
+    file_hash: str | None = None,
 ) -> ET.Element:
     out = frames_to_mlt_timecode(
         asset.duration_frames - 1,
@@ -405,11 +573,22 @@ def _append_asset_element(
     _property(element, "kdenlive:control_uuid", control_uuid)
     _property(element, "kdenlive:folderid", folder_id)
     _property(element, "kdenlive:clip_type", _asset_clip_type(asset))
-    _property(element, "kdenlive:file_size", _asset_file_size(asset))
+    resolved_file_size = (
+        int(file_size)
+        if file_size is not None
+        else _asset_file_size(asset)
+    )
+    _property(element, "kdenlive:file_size", resolved_file_size)
     _property(
         element,
         "kdenlive:file_hash",
-        compute_kdenlive_file_hash(Path(asset.path).expanduser()),
+        (
+            file_hash
+            if file_hash is not None
+            else compute_kdenlive_file_hash(
+                Path(asset.path).expanduser()
+            )
+        ),
     )
     _property(
         element,
@@ -1183,12 +1362,37 @@ def _append_bin_assets(
     output_dir: Path,
     *,
     use_relative_inside_root: bool,
+    asset_meta: dict[
+        str, tuple[int, str, MediaProbe | None]
+    ] | None = None,
 ) -> dict[str, tuple[str, int, str]]:
     bin_info: dict[str, tuple[str, int, str]] = {}
     active_assets = _referenced_assets(spec)
-    for index, asset in enumerate(active_assets):
-        mlt_id = f"chain{index}" if asset.kind != "image" else f"qimage{index}"
-        kdenlive_id = index + 4
+    if asset_meta is None:
+        asset_meta = _prefetch_kdenlive_asset_metadata(active_assets)
+    canonical_by_key: dict[
+        tuple[str, str], tuple[str, int, str]
+    ] = {}
+    unique_index = 0
+    for asset in active_assets:
+        metadata = asset_meta.get(asset.asset_id)
+        if metadata is None:
+            metadata = _load_kdenlive_asset_metadata(
+                Path(asset.path).expanduser(),
+                file_size_hint=int(asset.file_size or 0),
+            )
+        file_size, file_hash, _probe = metadata
+        dedupe_key = (file_hash, asset.kind)
+        existing = canonical_by_key.get(dedupe_key)
+        if existing is not None:
+            bin_info[asset.asset_id] = existing
+            continue
+        mlt_id = (
+            f"chain{unique_index}"
+            if asset.kind != "image"
+            else f"qimage{unique_index}"
+        )
+        kdenlive_id = unique_index + 4
         control_uuid = f"{{{uuid4()}}}"
         path_string = _asset_path(
             asset.path,
@@ -1204,12 +1408,16 @@ def _append_bin_assets(
             control_uuid=control_uuid,
             path_string=path_string,
             folder_id=_asset_folder_id(asset),
+            file_size=file_size,
+            file_hash=file_hash,
         )
         bin_info[asset.asset_id] = (
             mlt_id,
             kdenlive_id,
             control_uuid,
         )
+        canonical_by_key[dedupe_key] = bin_info[asset.asset_id]
+        unique_index += 1
     return bin_info
 
 
@@ -1242,11 +1450,30 @@ def _clone_track_assets(
     profile: KdenliveProfile,
     output_dir: Path,
     use_relative_inside_root: bool,
+    asset_meta: dict[
+        str, tuple[int, str, MediaProbe | None]
+    ] | None = None,
 ) -> dict[str, str]:
     producers: dict[str, str] = {}
+    clone_by_bin_id: dict[str, str] = {}
     for asset_id in dict.fromkeys(clip.asset_id for clip in track.clips):
         asset = asset_by_id[asset_id]
         bin_mlt_id, kdenlive_id, control_uuid = bin_info[asset_id]
+        existing_clone = clone_by_bin_id.get(bin_mlt_id)
+        if existing_clone is not None:
+            producers[asset_id] = existing_clone
+            continue
+        metadata = (
+            asset_meta.get(asset_id)
+            if asset_meta is not None
+            else None
+        )
+        if metadata is None:
+            metadata = _load_kdenlive_asset_metadata(
+                Path(asset.path).expanduser(),
+                file_size_hint=int(asset.file_size or 0),
+            )
+        file_size, file_hash, _probe = metadata
         clone_id = f"{bin_mlt_id}_t{track_index}"
         path_string = _asset_path(
             asset.path,
@@ -1265,8 +1492,11 @@ def _clone_track_assets(
             clone=True,
             test_audio="1" if track.kind == "video" else "0",
             test_image="0" if track.kind == "video" else "1",
+            file_size=file_size,
+            file_hash=file_hash,
         )
         producers[asset_id] = clone_id
+        clone_by_bin_id[bin_mlt_id] = clone_id
     return producers
 
 
@@ -1280,6 +1510,9 @@ def _append_tracks(
     use_relative_inside_root: bool,
     seq_out: str,
     filter_ids: list[int],
+    asset_meta: dict[
+        str, tuple[int, str, MediaProbe | None]
+    ] | None = None,
 ) -> tuple[list[str], list[tuple[str, int]]]:
     asset_by_id = {asset.asset_id: asset for asset in spec.assets}
     track_tractors: list[str] = []
@@ -1295,6 +1528,7 @@ def _append_tracks(
             profile=spec.profile,
             output_dir=output_dir,
             use_relative_inside_root=use_relative_inside_root,
+            asset_meta=asset_meta,
         )
         playlist_a = f"playlist{track_index * 2 - 2}"
         playlist_b = f"playlist{track_index * 2 - 1}"
@@ -1562,8 +1796,12 @@ def _append_main_bin(
         },
     )
     _property(sequence_entry, "kdenlive:id", 3)
+    seen_producers: set[str] = set()
     for asset in _referenced_assets(spec):
         mlt_id, kdenlive_id, _ = bin_info[asset.asset_id]
+        if mlt_id in seen_producers:
+            continue
+        seen_producers.add(mlt_id)
         asset_entry = ET.SubElement(
             main_bin,
             "entry",
@@ -1651,11 +1889,14 @@ def _build_project_tree(
         },
     )
     _append_profile(root, profile)
+    active_assets = _referenced_assets(spec)
+    asset_meta = _prefetch_kdenlive_asset_metadata(active_assets)
     bin_info = _append_bin_assets(
         root,
         spec,
         output_dir,
         use_relative_inside_root=use_relative_inside_root,
+        asset_meta=asset_meta,
     )
     _append_black_track(root, seq_out)
     track_tractors, track_transitions = _append_tracks(
@@ -1667,6 +1908,7 @@ def _build_project_tree(
         use_relative_inside_root=use_relative_inside_root,
         seq_out=seq_out,
         filter_ids=filter_ids,
+        asset_meta=asset_meta,
     )
     _append_sequence(
         root,

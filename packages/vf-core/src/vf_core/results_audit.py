@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import re
 import sys
 import unicodedata
@@ -1070,61 +1071,82 @@ def _is_showcase_aggregate_validation(
     return "pipeline_ok" in payload and "all_gates_passed" in payload
 
 
+def _relative_artifact_dir(relative: str) -> str:
+    normalized = str(relative or "").replace("\\", "/")
+    parent = Path(normalized).parent.as_posix()
+    return "" if parent in {"", "."} else parent
+
+
+def _normalize_artifact_relative(relative: str) -> str:
+    return str(relative or "").replace("\\", "/").lstrip("./")
+
+
 def _check_validation_consistency(
     builder: _AuditBuilder,
     run_summaries: Sequence[tuple[str, Any]],
     final_validations: Sequence[tuple[str, Any]],
     showcase_reports: Sequence[tuple[str, Any]],
 ) -> None:
-    aggregate_validations = [
-        (relative, payload)
-        for relative, payload in final_validations
-        if isinstance(payload, Mapping)
-        and _is_showcase_aggregate_validation(payload)
-    ]
-    has_aggregate = bool(aggregate_validations)
+    final_by_relative: dict[str, tuple[str, bool]] = {}
     final_oks: list[tuple[str, bool]] = []
     for relative, payload in final_validations:
         if not isinstance(payload, Mapping):
             continue
-        if has_aggregate and not _is_showcase_aggregate_validation(payload):
-            continue
         ok_value = payload.get("ok")
-        if isinstance(ok_value, bool):
-            final_oks.append((relative, ok_value))
+        if not isinstance(ok_value, bool):
+            continue
+        final_oks.append((relative, ok_value))
+        final_by_relative[_normalize_artifact_relative(relative)] = (
+            relative,
+            ok_value,
+        )
+    showcase_entries: list[tuple[str, str, str, bool]] = []
     showcase_oks: list[tuple[str, str, bool]] = []
-    if not has_aggregate:
-        for relative, payload in showcase_reports:
-            if not isinstance(payload, Mapping):
+    for relative, payload in showcase_reports:
+        if not isinstance(payload, Mapping):
+            continue
+        report_dir = _relative_artifact_dir(relative)
+        for container_key in ("validation", "long_validation"):
+            container = payload.get(container_key)
+            if not isinstance(container, Mapping):
                 continue
-            for container_key in ("validation", "long_validation"):
-                container = payload.get(container_key)
-                if not isinstance(container, Mapping):
-                    continue
-                for engine, item in container.items():
-                    if isinstance(item, Mapping):
-                        ok_value = item.get("ok")
-                        if isinstance(ok_value, bool):
-                            showcase_oks.append(
-                                (
-                                    relative,
-                                    f"{container_key}.{engine}.ok",
-                                    ok_value,
-                                )
-                            )
-                    elif isinstance(item, bool):
-                        showcase_oks.append(
-                            (relative, f"{container_key}.{engine}", item)
+            for engine, item in container.items():
+                if isinstance(item, Mapping):
+                    ok_value = item.get("ok")
+                    if isinstance(ok_value, bool):
+                        field = f"{container_key}.{engine}.ok"
+                        showcase_entries.append(
+                            (relative, report_dir, field, ok_value)
                         )
+                        showcase_oks.append((relative, field, ok_value))
+                elif isinstance(item, bool):
+                    field = f"{container_key}.{engine}"
+                    showcase_entries.append(
+                        (relative, report_dir, field, item)
+                    )
+                    showcase_oks.append((relative, field, item))
     for relative, payload in run_summaries:
         if not isinstance(payload, Mapping):
             continue
         validation_ok = payload.get("validation_ok")
         if not isinstance(validation_ok, bool):
             continue
+        run_dir = _relative_artifact_dir(relative)
+        prefix = f"{run_dir}/" if run_dir else ""
+        final_candidates = (
+            f"{prefix}_dados/relatorios/final_validation_report.json",
+            f"{prefix}final_validation_report.json",
+        )
+        paired_final: tuple[str, bool] | None = None
+        for candidate in final_candidates:
+            normalized_candidate = _normalize_artifact_relative(candidate)
+            if normalized_candidate in final_by_relative:
+                paired_final = final_by_relative[normalized_candidate]
+                break
         mismatch_refs = [f"{relative}:validation_ok={_fmt_value(validation_ok)}"]
         mismatch_labels: list[str] = []
-        for final_rel, final_ok in final_oks:
+        if paired_final is not None:
+            final_rel, final_ok = paired_final
             if final_ok != validation_ok:
                 mismatch_labels.append(
                     f"final_validation_report.ok={_fmt_value(final_ok)}"
@@ -1132,7 +1154,9 @@ def _check_validation_consistency(
                 mismatch_refs.append(
                     f"{final_rel}:ok={_fmt_value(final_ok)}"
                 )
-        for showcase_rel, field, showcase_ok in showcase_oks:
+        for showcase_rel, report_dir, field, showcase_ok in showcase_entries:
+            if report_dir != run_dir:
+                continue
             if showcase_ok != validation_ok:
                 mismatch_labels.append(
                     f"{field}={_fmt_value(showcase_ok)}"
@@ -2670,6 +2694,7 @@ _XML_FINDING_CODES = frozenset(
 )
 _XML_LOW_BITRATE_MIN_DURATION_SEC = 3.0
 _XML_LOW_BITRATE_MIN_BYTES_PER_SEC = 15_000.0
+_XML_MOTION_OVERLAY_MIN_BYTES_PER_SEC = 2_500.0
 _XML_V2_MICRO_FLASH_MIN_SEC = 0.05
 _XML_V2_MICRO_FLASH_MAX_SEC = 1.50
 _XML_V2_LONG_VIDEO_SEC = 120.0
@@ -2677,7 +2702,7 @@ _XML_V2_DESERT_VIDEO_SEC = 180.0
 _XML_V2_LATE_START_SEC = 35.0
 _XML_V2_INTERNAL_BLANK_SEC = 50.0
 _XML_CAMERA_FX_MIN_LABELS = 6
-_XML_CAMERA_FX_SLIVER_SEC = 0.45
+_XML_CAMERA_FX_SLIVER_SEC = 0.50
 _XML_MUSIC_MICRO_FADE_SEC = 0.05
 _XML_CHAPTER_LATE_MARGIN_SEC = 15.0
 _XML_PT_TRAILING_STOPWORDS = frozenset(
@@ -3337,6 +3362,82 @@ def _xml_is_a3_music_track(track: Mapping[str, Any]) -> bool:
     )
 
 
+def _xml_is_motion_track(track: Mapping[str, Any]) -> bool:
+    if track.get("kind") != "video":
+        return False
+    name = str(track.get("name") or "").casefold()
+    return bool(
+        re.match(r"^v3(?:b)?(?:\b|\s|$)", name)
+        or "motion" in name
+        or "mograph" in name
+    )
+
+
+def _xml_motion_resources(
+    tracks: Sequence[Mapping[str, Any]],
+) -> set[str]:
+    resources: set[str] = set()
+    for track in tracks:
+        if not _xml_is_motion_track(track):
+            continue
+        for entry in track.get("entries") or []:
+            raw = str(entry.get("resource") or "").strip()
+            if raw:
+                resources.add(raw.replace("\\", "/").casefold())
+    return resources
+
+
+def _xml_video_asset_classification(
+    *,
+    resource: str,
+    folder_id: str,
+    motion_resources: set[str],
+) -> tuple[str, bool]:
+    normalized = str(resource or "").replace("\\", "/").strip()
+    lowered = normalized.casefold()
+    parts = {part.casefold() for part in Path(lowered).parts}
+    filename = Path(lowered).name
+    is_motion = (
+        str(folder_id or "").strip() == "13"
+        or lowered in motion_resources
+        or "motion" in parts
+        or "mograph" in parts
+        or "motion" in filename
+        or "mograph" in filename
+    )
+    if is_motion:
+        return "vf-mograph", True
+    if (
+        str(folder_id or "").strip() == "12"
+        or "broll" in parts
+        or "b-roll" in parts
+        or "b_roll" in parts
+        or any(
+            marker in filename
+            for marker in ("broll", "b-roll", "b_roll")
+        )
+    ):
+        return "vf-broll", False
+    if (
+        "facepip" in filename
+        or "face_pip" in filename
+        or "bottom" in filename
+        or "pip" in parts
+        or "pip" in filename
+    ):
+        return "vf-shorts", False
+    if (
+        str(folder_id or "").strip() == "10"
+        or "a_roll" in lowered
+        or "a-roll" in lowered
+        or "aroll" in lowered
+        or filename == "source"
+        or filename.startswith("source.")
+    ):
+        return "vf-cut", False
+    return "vf-orchestrator", False
+
+
 def _xml_filter_identity(filter_element: ET.Element) -> str:
     return (
         _xml_prop_text(filter_element, "kdenlive_id")
@@ -3483,11 +3584,161 @@ def _xml_safe_area_guide_comments(
     return comments
 
 
+def _audit_payload_declares_full_broll(payload: object) -> bool:
+    if not isinstance(payload, Mapping):
+        return False
+    if payload.get("allow_v2_at_zero") is True:
+        return True
+    if payload.get("full_cover") is True or payload.get("hide_v1") is True:
+        return True
+    for key in ("coverage_mode", "broll_coverage_mode", "coverage"):
+        raw = payload.get(key)
+        if not isinstance(raw, str):
+            continue
+        normalized = raw.strip().lower().replace("-", "_")
+        if normalized in {
+            "full",
+            "full_cover",
+            "fullcover",
+            "full_coverage",
+            "100_broll",
+            "100broll",
+        }:
+            return True
+    return False
+
+
+def _xml_audit_json_declares_full_broll(path: Path) -> bool:
+    try:
+        if not path.is_file() or path.stat().st_size > 2_000_000:
+            return False
+        payload = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return False
+    if _audit_payload_declares_full_broll(payload):
+        return True
+    if not isinstance(payload, Mapping):
+        return False
+    for key in ("meta", "recipe", "plan", "broll", "config", "settings"):
+        if _audit_payload_declares_full_broll(payload.get(key)):
+            return True
+    if str(payload.get("channel_profile") or "") == "dark_channel":
+        return True
+    return False
+
+
+def _kdenlive_audit_is_full_broll(
+    *,
+    model: Mapping[str, Any],
+    tracks: Sequence[Mapping[str, Any]],
+    source_path: Path | None,
+    display_path: str,
+    file_hint: str,
+    duration: float,
+) -> bool:
+    hint_parts = [file_hint]
+    for raw in (display_path, str(source_path) if source_path is not None else ""):
+        if not raw:
+            continue
+        candidate_path = Path(raw)
+        hint_parts.append(candidate_path.name)
+        hint_parts.append(candidate_path.parent.name)
+    hint = " ".join(hint_parts).casefold().replace("-", "_")
+    if any(
+        token in hint
+        for token in (
+            "full_broll",
+            "100_broll",
+            "full_cover",
+            "long_dark",
+            "dark_channel",
+            "narrator_overlay",
+        )
+    ):
+        return True
+    if source_path is not None:
+        bases: list[Path] = []
+        for parent in (
+            source_path.parent,
+            source_path.parent.parent,
+            source_path.parent.parent.parent,
+        ):
+            if parent not in bases:
+                bases.append(parent)
+        for base in bases:
+            for candidate in (
+                base / "job_state.json",
+                base / "recipe.json",
+                base / "recipe.md",
+                base / "channel_profile.json",
+                base / "edit_plan.json",
+                base / "_dados" / "state" / "job_state.json",
+                base / "_dados" / "manifests" / "broll.json",
+                base / "manifests" / "broll.json",
+            ):
+                if candidate.suffix.lower() == ".md":
+                    try:
+                        if (
+                            candidate.is_file()
+                            and candidate.stat().st_size <= 500_000
+                        ):
+                            text = candidate.read_text(encoding="utf-8-sig")
+                            if re.search(
+                                r'"?(?:broll_)?coverage_mode"?\s*[:=]\s*'
+                                r'"?(?:full|full_cover|full_coverage|100_broll)"?',
+                                text,
+                                re.IGNORECASE,
+                            ) or re.search(
+                                r'"allow_v2_at_zero"\s*:\s*true',
+                                text,
+                                re.IGNORECASE,
+                            ):
+                                return True
+                    except (OSError, UnicodeError):
+                        pass
+                elif _xml_audit_json_declares_full_broll(candidate):
+                    return True
+            for pattern_dir in (base, base / "_dados" / "state"):
+                if not pattern_dir.is_dir():
+                    continue
+                for candidate in sorted(
+                    pattern_dir.glob("*job_state*.json")
+                )[:4]:
+                    if _xml_audit_json_declares_full_broll(candidate):
+                        return True
+    if duration <= 0.0:
+        return False
+    intervals: list[tuple[float, float]] = []
+    for track in tracks:
+        if not _xml_is_v2_broll_track(dict(track)):
+            continue
+        for entry in track.get("entries") or []:
+            start = float(entry.get("timeline_start") or 0.0)
+            end = float(entry.get("timeline_end") or 0.0)
+            if end > start:
+                intervals.append((max(0.0, start), min(duration, end)))
+    if not intervals:
+        return False
+    intervals.sort()
+    merged: list[tuple[float, float]] = []
+    for start, end in intervals:
+        if merged and start <= merged[-1][1] + 1e-6:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    covered = sum(max(0.0, end - start) for start, end in merged)
+    return covered >= duration * 0.99 - 1e-6 and (
+        merged[0][0] <= 1.0 + 1e-6
+        and merged[-1][1] >= duration - 1.0 - 1e-6
+    )
+
+
 def _audit_kdenlive_document(
     root: ET.Element,
     *,
     display_path: str,
     file_hint: str,
+    source_path: Path | None = None,
 ) -> list[dict[str, Any]]:
     findings: list[dict[str, Any]] = []
     model = _xml_document_model(root)
@@ -4022,7 +4273,16 @@ def _audit_kdenlive_document(
                 )
             ):
                 continue
+            full_broll_mode = _kdenlive_audit_is_full_broll(
+                model=model,
+                tracks=tracks,
+                source_path=source_path,
+                display_path=display_path,
+                file_hint=file_hint,
+                duration=duration,
+            )
             occurrences: dict[str, list[tuple[float, float, str]]] = {}
+            sequence: list[tuple[float, str]] = []
             for entry in track.get("entries") or []:
                 producer_id = str(entry.get("producer_id") or "")
                 producer_element = producers.get(producer_id)
@@ -4036,15 +4296,40 @@ def _audit_kdenlive_document(
                 key = file_hash or resource or producer_id
                 if not key:
                     continue
+                start_sec = float(entry.get("timeline_start") or 0.0)
                 occurrences.setdefault(key, []).append(
                     (
-                        float(entry.get("timeline_start") or 0.0),
+                        start_sec,
                         float(entry.get("timeline_end") or 0.0),
                         resource or producer_id,
                     )
                 )
+                sequence.append((start_sec, key))
+            sequence.sort(key=lambda item: item[0])
+            consecutive_keys = {
+                sequence[index][1]
+                for index in range(1, len(sequence))
+                if sequence[index][1] == sequence[index - 1][1]
+            }
+            total_v2_clips = len(sequence)
+            unique_v2_resources = len(occurrences)
+            full_balance_threshold = max(
+                2,
+                (
+                    math.ceil(total_v2_clips / unique_v2_resources)
+                    if unique_v2_resources > 0
+                    else 2
+                )
+                + 1,
+            )
             for key, uses in sorted(occurrences.items()):
-                if len(uses) < 2:
+                if full_broll_mode:
+                    if (
+                        len(uses) <= full_balance_threshold
+                        and key not in consecutive_keys
+                    ):
+                        continue
+                elif len(uses) < 2:
                     continue
                 resource_name = (
                     Path(uses[0][2]).name or uses[0][2] or key
@@ -4323,6 +4608,7 @@ def _audit_kdenlive_document(
 
     # (2) Video chains in main_bin with suspiciously low bitrate.
     if isinstance(main_bin, ET.Element):
+        motion_resources = _xml_motion_resources(tracks)
         for entry in main_bin.findall("entry"):
             producer_id = str(entry.get("producer") or "")
             producer_element = producers.get(producer_id)
@@ -4376,34 +4662,60 @@ def _audit_kdenlive_document(
             if size_bytes < 0.0:
                 continue
             bytes_per_sec = size_bytes / duration_sec
-            if (
-                bytes_per_sec
-                >= _XML_LOW_BITRATE_MIN_BYTES_PER_SEC - 1e-9
-            ):
-                continue
             resource = _xml_prop_text(producer_element, "resource")
+            folder_id = _xml_prop_text(
+                producer_element,
+                "kdenlive:folderid",
+            )
+            owner_mcp, is_motion_overlay = _xml_video_asset_classification(
+                resource=resource,
+                folder_id=folder_id,
+                motion_resources=motion_resources,
+            )
+            minimum_bytes_per_sec = (
+                _XML_MOTION_OVERLAY_MIN_BYTES_PER_SEC
+                if is_motion_overlay
+                else _XML_LOW_BITRATE_MIN_BYTES_PER_SEC
+            )
+            if bytes_per_sec >= minimum_bytes_per_sec - 1e-9:
+                continue
+            asset_label = (
+                "overlay alpha VP9 Motion"
+                if is_motion_overlay
+                else "chain de vídeo"
+            )
             findings.append(
                 _kdenlive_finding(
                     code="suspicious_low_bitrate_asset",
-                    mcp="vf-shorts",
+                    mcp=owner_mcp,
                     detail=(
-                        f"{display_path}: chain de vídeo {producer_id} "
+                        f"{display_path}: {asset_label} {producer_id} "
                         f"({Path(resource).name or resource}) com "
                         f"{size_bytes:.0f} bytes em {duration_sec:.2f}s "
                         f"({bytes_per_sec:.0f} B/s < "
-                        f"{int(_XML_LOW_BITRATE_MIN_BYTES_PER_SEC)} B/s)"
+                        f"{int(minimum_bytes_per_sec)} B/s)"
                     ),
                     references=[
                         (
                             f"{display_path}:main_bin:chain={producer_id}:"
                             f"file_size={int(size_bytes)}:"
                             f"duration={duration_sec:.3f}s:"
-                            f"bytes_per_sec={bytes_per_sec:.0f}"
+                            f"bytes_per_sec={bytes_per_sec:.0f}:"
+                            f"threshold={int(minimum_bytes_per_sec)}"
                         ),
                     ],
                     recommendation=(
-                        "Re-preparar o clipe com seek preciso e validar "
-                        "duração/bitrate/frame antes de entrar na timeline."
+                        (
+                            "Re-renderizar o overlay MoGraph com VP9 alpha "
+                            "válido e qualidade estável (-crf 24 -b:v 0) "
+                            "antes de entrar na timeline."
+                        )
+                        if is_motion_overlay
+                        else (
+                            "Re-preparar o clipe com seek preciso e validar "
+                            "duração/bitrate/frame antes de entrar na "
+                            "timeline."
+                        )
                     ),
                     priority="P0",
                     severity="error",
@@ -4670,7 +4982,7 @@ def _audit_kdenlive_document(
         camera_guide_times = [time for time, _label in camera_guides]
         for raw in _xml_track_raw_entries(v1, playlists, fps):
             duration_sec = float(raw["duration"])
-            if duration_sec >= _XML_CAMERA_FX_SLIVER_SEC - 1e-9:
+            if duration_sec > _XML_CAMERA_FX_SLIVER_SEC + 1e-9:
                 continue
             entry_element = raw["element"]
             has_camera_fx = False
@@ -4724,8 +5036,9 @@ def _audit_kdenlive_document(
                         ),
                     ],
                     recommendation=(
-                        "Absorver ou estender o sliver V1 para >= 0.45 s "
-                        "antes de aplicar camera_fx."
+                        "Absorver ou estender o sliver V1 para estritamente "
+                        "> 0.50 s antes de aplicar camera_fx, encerrando em "
+                        "neutro no clipe adjacente."
                     ),
                     priority="P1",
                     tractor=v1_id,
@@ -4956,6 +5269,7 @@ def audit_kdenlive_xml(
         root,
         display_path=display,
         file_hint=path.name,
+        source_path=path,
     )
     if _kdenlive_looks_short(path):
         current_window, current_v1_id = _xml_source_window_for_path(path)

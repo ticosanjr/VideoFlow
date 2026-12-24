@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import json
 import shutil
 import subprocess
@@ -16,6 +17,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+from PIL import Image
 from vf_core.browser import find_windows_browser
 from vf_core.contracts import AspectPreset, safe_area_for
 from vf_core.ffmpeg import (
@@ -73,6 +75,24 @@ def inject_safe_area_html(
     if head_index >= 0:
         return html_content[:head_index] + style + html_content[head_index:]
     return style + html_content
+
+
+def _png_frame_has_visible_pixels(frame: bytes) -> bool:
+    """True when a rendered PNG frame has at least one alpha > 0 pixel."""
+    try:
+        with Image.open(io.BytesIO(frame)) as image:
+            if image.width <= 0 or image.height <= 0:
+                return False
+            if "A" in image.getbands():
+                _min_alpha, max_alpha = image.getchannel("A").getextrema()
+                return int(max_alpha) > 0
+            if image.mode == "P" and "transparency" in image.info:
+                rgba = image.convert("RGBA")
+                _min_alpha, max_alpha = rgba.getchannel("A").getextrema()
+                return int(max_alpha) > 0
+            return True
+    except OSError:
+        return False
 
 
 def _require_vp9_encoder(ffmpeg: str) -> None:
@@ -525,7 +545,7 @@ def _render_html_alpha_webm_sync(
                         "-b:v",
                         "0",
                         "-crf",
-                        "28",
+                        "24",
                         str(temporary),
                     ],
                     stdin=subprocess.PIPE,
@@ -538,6 +558,7 @@ def _render_html_alpha_webm_sync(
                     10, max(1, total_frames // 10)
                 )
                 last_progress_at = time.monotonic()
+                visible_frame_found = False
                 for frame in range(total_frames):
                     _check_deadline()
                     now = time.monotonic()
@@ -559,7 +580,17 @@ def _render_html_alpha_webm_sync(
                         type="png",
                         omit_background=True,
                     )
+                    if not visible_frame_found and _png_frame_has_visible_pixels(
+                        bytes(png)
+                    ):
+                        visible_frame_found = True
                     process.stdin.write(png)
+                if not visible_frame_found:
+                    raise MotionRenderError(
+                        "mograph_empty_overlay",
+                        "rendered HTML produced no visible pixels "
+                        "(alpha > 0); refusing empty alpha WebM",
+                    )
                 _check_deadline()
                 progress.update(total_frames, "encoding webm")
                 process.stdin.close()

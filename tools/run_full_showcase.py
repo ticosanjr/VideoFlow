@@ -5787,6 +5787,7 @@ def _run_engine(
     pre_revised_job_state: Path | None = None,
     decup_cache_dir: Path | str | None = None,
     broll_shared_cache_dir: Path | str | None = None,
+    prepared_media_cache_dir: Path | str | None = None,
     no_broll_source: bool = False,
     resume_review: bool = False,
     review_patch: Path | None = None,
@@ -5820,6 +5821,7 @@ def _run_engine(
             screenshot_path=screenshot_path,
             no_broll_source=no_broll_source,
             broll_shared_cache_dir=broll_shared_cache_dir,
+            prepared_media_cache_dir=prepared_media_cache_dir,
             offline=offline,
             synthetic_only=synthetic_only,
         )
@@ -6192,9 +6194,16 @@ def _run_engine(
         job_path,
         output_dir=engine_out,
         require_zero_mp4=True,
-        write_reports=False,
+        write_reports=True,
         strict_editorial=False,
     )
+    rest_report.validation = validation
+    if not rest_report.output_dir:
+        rest_report.output_dir = str(engine_out.resolve())
+    try:
+        runner_module.refresh_run_summary(rest_report)
+    except OSError:
+        pass
     if validation.get("ok") is not True:
         raise ShowcaseError(
             "final_validation_failed",
@@ -8549,6 +8558,7 @@ def _run_style_long_project(
     screenshot_path: str,
     no_broll_source: bool = False,
     broll_shared_cache_dir: Path | str | None = None,
+    prepared_media_cache_dir: Path | str | None = None,
     offline: bool = False,
     synthetic_only: bool = False,
 ) -> dict[str, Any]:
@@ -8675,9 +8685,16 @@ def _run_style_long_project(
         job_path,
         output_dir=out_dir,
         require_zero_mp4=True,
-        write_reports=False,
+        write_reports=True,
         strict_editorial=False,
     )
+    report.validation = validation
+    if not report.output_dir:
+        report.output_dir = str(out_dir.resolve())
+    try:
+        runner_module.refresh_run_summary(report)
+    except OSError:
+        pass
     if validation.get("ok") is not True:
         raise ShowcaseError(
             "final_validation_failed",
@@ -8731,6 +8748,7 @@ def _create_style_long_projects(
     screenshot_path: str,
     no_broll_source: bool = False,
     broll_shared_cache_dir: Path | str | None = None,
+    prepared_media_cache_dir: Path | str | None = None,
     offline: bool = False,
     synthetic_only: bool = False,
     auto_approve_clean: bool = False,
@@ -8768,6 +8786,7 @@ def _create_style_long_projects(
                 screenshot_path=screenshot_path,
                 auto_approve_clean=bool(auto_approve_clean),
                 broll_shared_cache_dir=broll_shared_cache_dir,
+                prepared_media_cache_dir=prepared_media_cache_dir,
                 no_broll_source=bool(no_broll_source),
                 offline=bool(offline),
                 synthetic_only=bool(synthetic_only),
@@ -10757,7 +10776,7 @@ def _write_dashboard(
     )
     content = (
         "<!doctype html>\n<html lang=\"pt-BR\"><head><meta charset=\"utf-8\">"
-        "<title>VideoFlow 1.0.11 — Showcase Dual</title>"
+        "<title>VideoFlow 1.0.12 — Showcase Dual</title>"
         "<style>body{font-family:system-ui,sans-serif;margin:24px;"
         "background:#0f172a;color:#f8fafc;}a{color:#38bdf8;}"
         "ul{line-height:1.9;}.composite-banner{padding:12px 16px;"
@@ -10767,7 +10786,7 @@ def _write_dashboard(
         ".composite-banner.fail{background:#fee2e2;}pre{white-space:pre-wrap;}"
         "</style></head><body>"
         f"{banner}"
-        "<h1>VideoFlow 1.0.11 — Showcase Dual</h1>"
+        "<h1>VideoFlow 1.0.12 — Showcase Dual</h1>"
         f"<p>Status composto: <strong>{_escape(composite_label)}</strong>"
         f" · melt_executed: {_escape(report.get('melt_executed'))}"
         f" · missing_effects: {_escape(report.get('missing_effects'))}</p>"
@@ -11340,34 +11359,186 @@ def _write_legacy_deliverables(
     return paths, attributions
 
 
+def _showcase_project_validation(
+    project_dir: Path,
+    fallback: Mapping[str, Any],
+) -> dict[str, Any]:
+    report_path = (
+        project_dir / "_dados" / "relatorios" / "final_validation_report.json"
+    )
+    if report_path.is_file():
+        try:
+            payload = json.loads(report_path.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError, json.JSONDecodeError):
+            payload = None
+        if isinstance(payload, dict) and "ok" in payload:
+            return payload
+    return dict(fallback)
+
+
 def _sync_showcase_run_summaries(
     showcase_out: Path,
     validation_payload: Mapping[str, Any],
 ) -> list[str]:
-    """Sync engine run_summary validation verdict with showcase final report."""
-    validation_ok = validation_payload.get("ok") is True
-    raw_errors = validation_payload.get("errors")
-    validation_errors = (
-        [str(item) for item in raw_errors]
-        if isinstance(raw_errors, list)
-        else []
-    )
+    """Sync each subproject run_summary with its own final validation report."""
+    from vf_orchestrator.models import StudioRunReport
+    from vf_orchestrator.runner import refresh_run_summary
+
+    known_dirs: list[Path] = [
+        showcase_out / key
+        for key in (
+            "vf_cut",
+            "vf_decup",
+            *[str(entry["key"]) for entry in _STYLE_LONG_PROJECTS],
+        )
+    ]
+    project_dirs: list[Path] = [
+        project_dir
+        for project_dir in known_dirs
+        if (project_dir / "run_summary.json").is_file()
+    ]
+    known_resolved = {path.resolve() for path in project_dirs}
+    for summary_candidate in sorted(showcase_out.rglob("run_summary.json")):
+        project_dir = summary_candidate.parent
+        try:
+            resolved = project_dir.resolve()
+        except OSError:
+            resolved = project_dir
+        if resolved in known_resolved:
+            continue
+        if not (
+            project_dir
+            / "_dados"
+            / "relatorios"
+            / "final_validation_report.json"
+        ).is_file():
+            continue
+        known_resolved.add(resolved)
+        project_dirs.append(project_dir)
     updated: list[str] = []
-    for engine in ("vf_cut", "vf_decup"):
-        summary_path = showcase_out / engine / "run_summary.json"
+    for project_dir in project_dirs:
+        summary_path = project_dir / "run_summary.json"
         if not summary_path.is_file():
             continue
         try:
-            payload = json.loads(
+            existing_payload = json.loads(
                 summary_path.read_text(encoding="utf-8-sig")
             )
         except (OSError, ValueError, json.JSONDecodeError):
             continue
-        if not isinstance(payload, dict):
+        if not isinstance(existing_payload, dict):
             continue
-        payload["validation_ok"] = validation_ok
-        payload["validation_errors"] = list(validation_errors)
-        _write_json_atomic(summary_path, payload)
+        project_validation = _showcase_project_validation(
+            project_dir,
+            validation_payload,
+        )
+        validation_ok = project_validation.get("ok") is True
+        raw_errors = project_validation.get("errors")
+        validation_errors = (
+            [str(item) for item in raw_errors if str(item).strip()]
+            if isinstance(raw_errors, list)
+            else []
+        )
+        refreshed_path = ""
+        try:
+            existing_artifacts = (
+                existing_payload.get("artifacts")
+                if isinstance(existing_payload.get("artifacts"), Mapping)
+                else {}
+            )
+            timings = existing_payload.get("timings_sec")
+            timing_payload = (
+                {
+                    str(name): float(value)
+                    for name, value in timings.items()
+                    if isinstance(value, (int, float))
+                    and not isinstance(value, bool)
+                }
+                if isinstance(timings, Mapping)
+                else {}
+            )
+            warnings = existing_payload.get("warnings")
+            stages_reused = existing_payload.get("stages_reused")
+            stages_executed = existing_payload.get("stages_executed")
+            artifacts_for_run = dict(existing_artifacts)
+            if (
+                artifacts_for_run.get("preview_mp4_path")
+                and not artifacts_for_run.get("preview_mp4")
+            ):
+                artifacts_for_run["preview_mp4"] = artifacts_for_run.get(
+                    "preview_mp4_path"
+                )
+            existing_ok = bool(existing_payload.get("ok", True))
+            existing_errors: list[dict[str, Any]] = []
+            if not existing_ok:
+                failed_stage = str(
+                    existing_payload.get("failed_stage") or ""
+                )
+                error_code = str(
+                    existing_payload.get("error_code") or "failed"
+                )
+                existing_errors.append(
+                    {
+                        "stage": failed_stage or "finalize",
+                        "code": error_code,
+                        "message": error_code,
+                    }
+                )
+            report = StudioRunReport(
+                ok=existing_ok,
+                errors=existing_errors,
+                mode=str(existing_payload.get("mode") or ""),
+                recipe_slug=str(existing_payload.get("recipe") or ""),
+                decup_engine=str(
+                    existing_payload.get("decup_engine") or "vf_cut"
+                ),
+                decup_profile=str(
+                    existing_payload.get("decup_profile") or "balanced"
+                ),
+                aspect_preset=str(
+                    existing_payload.get("aspect_preset")
+                    or "landscape_16_9"
+                ),
+                output_dir=str(project_dir.resolve()),
+                elapsed_sec=float(timing_payload.get("total", 0.0)),
+                timings_sec=timing_payload,
+                warnings=(
+                    [str(item) for item in warnings]
+                    if isinstance(warnings, list)
+                    else []
+                ),
+                stages_reused=(
+                    [str(item) for item in stages_reused]
+                    if isinstance(stages_reused, list)
+                    else []
+                ),
+                stages_executed=(
+                    [str(item) for item in stages_executed]
+                    if isinstance(stages_executed, list)
+                    else []
+                ),
+                artifacts=artifacts_for_run,
+                final_kdenlive_path=str(
+                    existing_artifacts.get("kdenlive_path") or ""
+                ),
+                dashboard_path=str(
+                    existing_artifacts.get("dashboard_path") or ""
+                ),
+                qa_sheet_path=str(
+                    existing_artifacts.get("qa_contact_sheet_path") or ""
+                ),
+                run_summary_path=str(summary_path.resolve()),
+                validation=dict(project_validation),
+            )
+            refreshed_path = refresh_run_summary(report)
+        except Exception:  # noqa: BLE001 - fallback keeps fail-closed sync
+            refreshed_path = ""
+        if refreshed_path:
+            updated.append(str(Path(refreshed_path).resolve()))
+            continue
+        existing_payload["validation_ok"] = validation_ok
+        existing_payload["validation_errors"] = list(validation_errors)
+        _write_json_atomic(summary_path, existing_payload)
         updated.append(str(summary_path.resolve()))
     return updated
 
@@ -11907,6 +12078,8 @@ def run_showcase(
         for path in (cut_job_path, decup_job_path)
         if path is not None
     ]
+    if (showcase_out / "_cache").is_dir():
+        preserved_dirs.add("_cache")
     _prepare_showcase_out(
         showcase_out,
         keep_out=bool(keep_out),
@@ -11966,15 +12139,18 @@ def run_showcase(
         error_details.append(dict(structured))
         return structured
 
+    prepared_media_dir = showcase_out / "_cache" / "prepared_media"
+    prepared_media_dir.mkdir(parents=True, exist_ok=True)
     previous_cache_env = os.environ.get("VF_STUDIO_VIDEO_CACHE_DIR")
     os.environ["VF_STUDIO_VIDEO_CACHE_DIR"] = str(cache_dir)
-    broll_pool_root = cache_dir / "media_pool"
-    broll_pool_root.mkdir(parents=True, exist_ok=True)
-    broll_shared_cache_dir = broll_pool_root / "broll"
+    broll_pool_root = prepared_media_dir
+    broll_shared_cache_dir = prepared_media_dir
     previous_broll_pool_env = os.environ.get("VF_STUDIO_MEDIA_POOL_DIR")
     os.environ["VF_STUDIO_MEDIA_POOL_DIR"] = str(broll_pool_root)
+    previous_studio_cache_env = os.environ.get("VF_STUDIO_CACHE_DIR")
+    os.environ["VF_STUDIO_CACHE_DIR"] = str(prepared_media_dir)
     previous_probe_env = os.environ.get("VF_PROBE_CACHE_DIR")
-    probe_cache_dir = broll_pool_root / "audio" / "probe_cache"
+    probe_cache_dir = prepared_media_dir / "audio" / "probe_cache"
     probe_cache_dir.mkdir(parents=True, exist_ok=True)
     os.environ["VF_PROBE_CACHE_DIR"] = str(probe_cache_dir)
     cache_info = {
@@ -11982,6 +12158,7 @@ def run_showcase(
         "mode": cache_mode,
         "enabled": True,
         "env_var": "VF_STUDIO_VIDEO_CACHE_DIR",
+        "prepared_media_dir": str(prepared_media_dir.resolve()),
     }
     decup_needs_review_state: dict[str, Any] = {}
     pending_review_states: dict[str, dict[str, Any]] = {}
@@ -12009,6 +12186,7 @@ def run_showcase(
                     ),
                     decup_cache_dir=str(cache_dir),
                     broll_shared_cache_dir=broll_shared_cache_dir,
+                    prepared_media_cache_dir=str(prepared_media_dir),
                     no_broll_source=bool(no_broll_source),
                     resume_review=bool(resume_review),
                     review_patch=review_patches.get(engine),
@@ -12355,6 +12533,7 @@ def run_showcase(
                 screenshot_path=str(screenshot_path),
                 no_broll_source=bool(no_broll_source),
                 broll_shared_cache_dir=broll_shared_cache_dir,
+                prepared_media_cache_dir=str(prepared_media_dir),
                 offline=bool(offline),
                 synthetic_only=bool(synthetic_only),
                 auto_approve_clean=bool(auto_approve_clean),
@@ -13009,6 +13188,7 @@ def run_showcase(
                 "decup_cache_dir": str(cache_dir),
                 "decup_cache_mode": cache_mode,
                 "decup_cache_enabled": True,
+                "prepared_media_dir": str(prepared_media_dir.resolve()),
                 "keep_out": bool(keep_out),
                 "no_broll_source": bool(no_broll_source),
                 "resume_review": bool(resume_review),
@@ -13109,6 +13289,10 @@ def run_showcase(
             os.environ.pop("VF_STUDIO_MEDIA_POOL_DIR", None)
         else:
             os.environ["VF_STUDIO_MEDIA_POOL_DIR"] = previous_broll_pool_env
+        if previous_studio_cache_env is None:
+            os.environ.pop("VF_STUDIO_CACHE_DIR", None)
+        else:
+            os.environ["VF_STUDIO_CACHE_DIR"] = previous_studio_cache_env
         if previous_probe_env is None:
             os.environ.pop("VF_PROBE_CACHE_DIR", None)
         else:

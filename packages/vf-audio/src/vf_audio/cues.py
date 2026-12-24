@@ -37,6 +37,7 @@ _EDITORIAL_TERMS = {
 }
 
 
+MAX_SFX_REUSES = 3
 BASIC_SFX_CATEGORIES: tuple[SfxCategory, ...] = (
     "whoosh",
     "click",
@@ -47,7 +48,7 @@ BASIC_SFX_CATEGORIES: tuple[SfxCategory, ...] = (
 SFX_TAXONOMY: dict[SfxCategory, dict[str, Any]] = {
     "whoosh": {
         "gain_db": -18.0,
-        "queries": ["whoosh", "swoosh", "swish"],
+        "queries": ["whoosh", "swoosh", "transition"],
     },
     "riser": {
         "gain_db": -18.0,

@@ -56,6 +56,9 @@ _FIX_HINTS = {
     "melt_not_found": ("Instale Kdenlive ou defina VF_MELT_PATH para render opt-in."),
     "output_file_locked": ("Feche o arquivo no player/editor e tente novamente."),
     "validation_error": "Revise os parâmetros da tool e os caminhos.",
+    "media_decode_failed": (
+        "Não foi possível decodificar frames do vídeo via OpenCV ou FFmpeg."
+    ),
     "media_error": "Confira FFmpeg/ffprobe, mídia e caminhos informados.",
 }
 
@@ -199,6 +202,7 @@ def shorts_create_impl(
     transcript_path: str = "",
     scene_map_path: str = "",
     layout: Literal[
+        "auto",
         "full_face",
         "split_screen",
         "screen_speaker_split",
@@ -272,6 +276,7 @@ def shorts_create(
     transcript_path: str = "",
     scene_map_path: str = "",
     layout: Literal[
+        "auto",
         "full_face",
         "split_screen",
         "screen_speaker_split",

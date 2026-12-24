@@ -1919,15 +1919,15 @@ def test_qa_sheet_portrait_full_span_complement(tmp_path: Path) -> None:
 
 
 def test_main_bin_native_folders_and_asset_folderids(tmp_path: Path) -> None:
-    source = _write_bytes(tmp_path / "source.mp4")
-    music = _write_bytes(tmp_path / "music.wav")
+    source = _write_bytes(tmp_path / "source.mp4", 31)
+    music = _write_bytes(tmp_path / "music.wav", 32)
     broll_dir = tmp_path / "assets" / "broll"
     broll_dir.mkdir(parents=True)
-    broll = _write_bytes(broll_dir / "clip.mp4")
+    broll = _write_bytes(broll_dir / "clip.mp4", 33)
     motion_dir = tmp_path / "assets" / "motion"
     motion_dir.mkdir(parents=True)
-    motion = _write_bytes(motion_dir / "card.webm")
-    generic = _write_bytes(tmp_path / "overlay.png")
+    motion = _write_bytes(motion_dir / "card.webm", 34)
+    generic = _write_bytes(tmp_path / "overlay.png", 35)
     spec = KdenliveProjectSpec(
         profile=_profile(1280, 720, 30),
         assets=[

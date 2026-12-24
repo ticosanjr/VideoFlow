@@ -476,6 +476,106 @@ def _dedupe_prefixed_warnings(values: Any) -> list[str]:
     return output
 
 
+MAX_RUN_SUMMARY_WARNINGS = 100
+_MAX_RUN_SUMMARY_WARNINGS = MAX_RUN_SUMMARY_WARNINGS
+
+_WARNING_P0_TOKENS = (
+    "p0",
+    "critical",
+    "fatal",
+    "error",
+    "failed",
+    "failure",
+    "blocking",
+    "blocked",
+    "verify_passed_false",
+    "validation_failed",
+    "stage_failed",
+)
+_WARNING_P1_TOKENS = (
+    "p1",
+    "missing",
+    "invalid",
+    "unavailable",
+    "unfilled",
+    "exceeded",
+    "duplicate",
+    "repeated",
+    "desert",
+    "micro_flash",
+    "micro_sliver",
+    "incomplete",
+    "mismatch",
+)
+
+
+def _summary_warning_priority(text: str) -> int:
+    folded = str(text or "").casefold()
+    if folded.startswith("error_detail:"):
+        return 0
+    if any(token in folded for token in _WARNING_P0_TOKENS):
+        return 0
+    if any(token in folded for token in _WARNING_P1_TOKENS):
+        return 1
+    return 2
+
+
+def _prepare_summary_warnings(
+    values: Any,
+    *,
+    cap: int = MAX_RUN_SUMMARY_WARNINGS,
+) -> list[str]:
+    """Dedupe, prioritize P0/P1/errors and cap only after deduplication."""
+    normalized = _dedupe_prefixed_warnings(values)
+    filtered = [
+        item for item in normalized if item != "warnings_truncated_count"
+    ]
+    indexed = list(enumerate(filtered))
+    ordered = [
+        text
+        for _index, text in sorted(
+            indexed,
+            key=lambda pair: (_summary_warning_priority(pair[1]), pair[0]),
+        )
+    ]
+    limit = max(1, int(cap or MAX_RUN_SUMMARY_WARNINGS))
+    if len(ordered) <= limit:
+        return ordered
+    return ordered[: limit - 1] + ["warnings_truncated_count"]
+
+
+def _report_error_warning_lines(report: StudioRunReport) -> list[str]:
+    if report.ok:
+        return []
+    lines: list[str] = []
+    for error in report.errors:
+        code = str(error.get("code") or error.get("error_code") or "").strip()
+        detail = str(
+            error.get("error_detail")
+            or error.get("error")
+            or error.get("message")
+            or ""
+        ).strip()
+        if detail:
+            lines.append(
+                f"error_detail:{code}:{detail}"
+                if code
+                else f"error_detail:{detail}"
+            )
+        elif code:
+            lines.append(f"error_detail:{code}")
+    return lines
+
+
+def _summary_warnings_for_report(
+    report: StudioRunReport,
+    base: Any = None,
+) -> list[str]:
+    values = list(report.warnings if base is None else base)
+    values.extend(_report_error_warning_lines(report))
+    return _prepare_summary_warnings(values)
+
+
 def _sha256_file_cached(path: Path, cache: dict[str, str]) -> str:
     key = os.path.normcase(str(path))
     cached = cache.get(key)
@@ -972,20 +1072,10 @@ def _build_run_summary(
     total = float(report.elapsed_sec or 0.0)
     if total > 0.0 or "total" not in timing_payload:
         timing_payload["total"] = round(total, 3)
-    warning_list = _dedupe_prefixed_warnings(
-        report.warnings if warnings is None else warnings
+    warning_list = _summary_warnings_for_report(
+        report,
+        report.warnings if warnings is None else warnings,
     )
-    if not report.ok:
-        for error in report.errors:
-            code = str(error.get("code") or error.get("error_code") or "").strip()
-            detail = str(
-                error.get("error_detail") or error.get("error") or ""
-            ).strip()
-            if detail:
-                warning_list.append(
-                    f"error_detail:{code}:{detail}" if code else f"error_detail:{detail}"
-                )
-        warning_list = _dedupe_prefixed_warnings(warning_list)
     return RunSummary(
         schema_version=1,
         ok=bool(report.ok),
@@ -1051,7 +1141,7 @@ def _aggregate_run_summaries(
         timings,
         validation_ok,
         _dedupe_strings(validation_errors),
-        _dedupe_prefixed_warnings(warnings),
+        _prepare_summary_warnings(warnings),
     )
 
 
@@ -1084,8 +1174,9 @@ def refresh_run_summary(report: StudioRunReport) -> str:
             _aggregate_run_summaries(summaries)
         )
         timings["total"] = round(float(report.elapsed_sec), 3)
-        warnings = _dedupe_prefixed_warnings(
-            [*report.warnings, *item_warnings]
+        warnings = _summary_warnings_for_report(
+            report,
+            [*report.warnings, *item_warnings],
         )
         resolved_val_ok = val_ok if summaries else False
         resolved_val_errors = _ensure_validation_errors(
@@ -1170,7 +1261,7 @@ def refresh_run_summary(report: StudioRunReport) -> str:
                 ),
                 "validation_ok": val_ok,
                 "validation_errors": val_errors,
-                "warnings": _dedupe_prefixed_warnings(report.warnings),
+                "warnings": _summary_warnings_for_report(report),
                 "artifacts": _report_artifacts(report),
                 "stages_reused": _dedupe_strings(report.stages_reused),
                 "stages_executed": _dedupe_strings(report.stages_executed),
@@ -2936,7 +3027,7 @@ class StudioRunner:
             report.elapsed_sec = round(time.perf_counter() - started, 3)
             report.timings_sec["total"] = report.elapsed_sec
             report.artifacts["cache_stats"] = self._finish_cache_stats()
-            report.warnings = _dedupe_prefixed_warnings(report.warnings)
+            report.warnings = _prepare_summary_warnings(report.warnings)
             if layout is not None:
                 try:
                     self._write_run_summary(
@@ -7929,6 +8020,7 @@ class StudioRunner:
         finally:
             report.elapsed_sec = round(time.perf_counter() - started, 3)
             report.timings_sec["total"] = report.elapsed_sec
+            report.warnings = _prepare_summary_warnings(report.warnings)
             if root is not None and root.is_dir():
                 if layout is None:
                     layout = ensure_project_layout(root)
@@ -8099,6 +8191,12 @@ class StudioRunner:
             validation.get("report_path") or ""
         )
         report.artifacts["credits_path"] = str(validation.get("credits_path") or "")
+        if not report.output_dir:
+            report.output_dir = str(Path(output_dir).resolve())
+        try:
+            refresh_run_summary(report)
+        except OSError:
+            report.warnings.append("run_summary_write_failed")
         if validation.get("ok") is not True:
             errors = validation.get("errors")
             message = (
@@ -9180,6 +9278,7 @@ class StudioRunner:
         report: StudioRunReport,
         current_job_path: Path | None,
     ) -> None:
+        report_warnings = _summary_warnings_for_report(report)
         payload = {
             "schema_version": 1,
             "run_id": report.run_id,
@@ -9199,14 +9298,14 @@ class StudioRunner:
             "stages_failed": report.stages_failed,
             "edit_plan_hash": self._edit_plan_hash(layout),
             "errors": report.errors,
-            "warnings": _dedupe_prefixed_warnings(report.warnings),
+            "warnings": report_warnings,
             "updated_at_utc": _utc_now(),
         }
         write_json_atomic(layout.state_dir / "studio_state.json", payload)
         if report.errors or report.stages_completed:
             write_json_atomic(
                 layout.state_dir / "studio_run_report.json",
-                report,
+                report.model_copy(update={"warnings": report_warnings}),
             )
         _ = output_dir
 

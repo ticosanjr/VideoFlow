@@ -13,6 +13,12 @@ from pathlib import Path
 from typing import Any, Literal
 
 import numpy as np
+from vf_core.decup_guards import (
+    DEFAULT_MAX_SILENCE_MS,
+    DEFAULT_WORD_PAD_MS,
+    guard_unique_word_recall,
+    split_internal_silences,
+)
 
 from . import aligner
 from .acoustic import (
@@ -37,6 +43,7 @@ from .models import (
     MediaInfo,
     RemovedSegment,
     ResidualRepetition,
+    ReviewFlag,
     VerifySummary,
     Word,
     frame_to_sample,
@@ -650,7 +657,7 @@ def _clip_ids(
     add_discard_clip_ids: Sequence[int] = (),
     remove_discard_clip_ids: Sequence[int] = (),
     add_confirm_keep_clip_ids: Sequence[int] = (),
-) -> tuple[set[int], set[int], int, int, set[int]]:
+) -> tuple[set[int], set[int], int, int, set[int], list[dict[str, object]]]:
     known = {clip.clip_id for clip in clips}
     dropped = {
         clip_id
@@ -683,6 +690,7 @@ def _clip_ids(
                 dropped.add(clip.clip_id)
     auto_retakes = 0
     auto_retake_ids: set[int] = set()
+    guard_flags: list[dict[str, object]] = []
     if auto_drop_retakes:
         groups: dict[int, list[AtomicClip]] = {}
         for clip in clips:
@@ -706,6 +714,24 @@ def _clip_ids(
                     auto_retake_ids.add(clip.clip_id)
                 dropped.add(clip.clip_id)
     dropped.difference_update(confirmed)
+    if auto_retake_ids:
+        candidate_clips = [
+            clip for clip in clips if clip.clip_id in auto_retake_ids
+        ]
+        kept_clips = [
+            clip for clip in clips if clip.clip_id not in dropped
+        ]
+        recall_result = guard_unique_word_recall(kept_clips, candidate_clips)
+        reverted_ids = {
+            int(clip_id)
+            for clip_id in recall_result.reverted_clip_ids
+            if isinstance(clip_id, int) and not isinstance(clip_id, bool)
+        }
+        if reverted_ids:
+            dropped.difference_update(reverted_ids)
+            auto_retake_ids.difference_update(reverted_ids)
+            auto_retakes = len(auto_retake_ids)
+            guard_flags.extend(recall_result.review_flags)
     auto_hallucinations = sum(
         1
         for clip in clips
@@ -721,6 +747,7 @@ def _clip_ids(
         auto_hallucinations,
         auto_retakes,
         auto_retake_ids,
+        guard_flags,
     )
 
 
@@ -1179,37 +1206,58 @@ def _auto_apply_over_prunes(
     return kept * 100 < len(speech_ids) * 30
 
 
-AUTO_DROP_CONTENT_WINDOW_SEC = 45.0
-AUTO_DROP_CONTENT_MIN_COVERAGE = 0.85
-
-
-def _drop_content_coverage_ratio(
-    clip: AtomicClip,
-    kept_clips: Sequence[AtomicClip],
+def _auto_apply_guard_candidates(
     *,
-    window_sec: float = AUTO_DROP_CONTENT_WINDOW_SEC,
-) -> float:
-    content = _clip_content_tokens(_clip_text_tokens(clip.text))
-    if len(content) < 2:
-        return 1.0
-    window = int(round(window_sec * SAMPLE_RATE))
-    reference_tokens = [
-        token
-        for other in kept_clips
-        if other.clip_id != clip.clip_id
-        and other.kind == "speech"
-        and other.end_sample >= clip.start_sample - window
-        and other.start_sample <= clip.end_sample + window
-        for token in _clip_text_tokens(other.text)
-    ]
-    if not reference_tokens:
-        return 0.0
-    matched = sum(
-        1
-        for token in content
-        if any(_tokens_match(token, candidate) for candidate in reference_tokens)
+    clips: Sequence[AtomicClip],
+    drop_ids: set[int],
+    excluded_ids: set[int],
+    final_dropped_ids: set[int] | None = None,
+) -> tuple[list[AtomicClip], list[AtomicClip]]:
+    candidate_ids = drop_ids - excluded_ids
+    if not candidate_ids:
+        return [], []
+    final_dropped = (
+        set(final_dropped_ids)
+        if final_dropped_ids is not None
+        else set(candidate_ids)
     )
-    return matched / len(content)
+    kept_clips = [
+        clip for clip in clips if clip.clip_id not in final_dropped
+    ]
+    by_id = {clip.clip_id: clip for clip in clips}
+    opening_ids = _opening_block_clip_ids(clips)
+    dropped_candidates: list[AtomicClip] = []
+    for clip_id in sorted(candidate_ids & final_dropped):
+        clip = by_id.get(clip_id)
+        if clip is None or clip.kind != "speech":
+            continue
+        if clip.clip_id in opening_ids:
+            if not _opening_retake_proven(clip, clips):
+                return kept_clips, [clip]
+            # A proven retake/substitute carries the opening content
+            # forward even when surface lexical overlap is partial.
+            continue
+        dropped_candidates.append(clip)
+    return kept_clips, dropped_candidates
+
+
+def _auto_apply_guard_notes(
+    *,
+    clips: Sequence[AtomicClip],
+    drop_ids: set[int],
+    excluded_ids: set[int],
+    final_dropped_ids: set[int] | None = None,
+) -> list[dict[str, object]]:
+    kept_clips, dropped_candidates = _auto_apply_guard_candidates(
+        clips=clips,
+        drop_ids=drop_ids,
+        excluded_ids=excluded_ids,
+        final_dropped_ids=final_dropped_ids,
+    )
+    if not dropped_candidates:
+        return []
+    result = guard_unique_word_recall(kept_clips, dropped_candidates)
+    return result.review_flags
 
 
 def _auto_apply_preserves_dropped_content(
@@ -1225,28 +1273,45 @@ def _auto_apply_preserves_dropped_content(
     final_dropped = set(
         getattr(trial.plan, "dropped_clip_ids", ()) or ()
     ) | set(candidate_ids)
-    kept_clips = [
-        clip for clip in clips if clip.clip_id not in final_dropped
+    kept_clips, dropped_candidates = _auto_apply_guard_candidates(
+        clips=clips,
+        drop_ids=drop_ids,
+        excluded_ids=excluded_ids,
+        final_dropped_ids=final_dropped,
+    )
+    if not dropped_candidates:
+        return True
+    result = guard_unique_word_recall(kept_clips, dropped_candidates)
+    return not result.reverted_clips
+
+
+def _review_flag_from_dict(note: Mapping[str, object]) -> ReviewFlag:
+    raw_ids = note.get("clip_ids")
+    clip_ids = [
+        int(item)
+        for item in (raw_ids if isinstance(raw_ids, (list, tuple)) else [])
+        if isinstance(item, int) and not isinstance(item, bool)
     ]
-    by_id = {clip.clip_id: clip for clip in clips}
-    opening_ids = _opening_block_clip_ids(clips)
-    for clip_id in sorted(candidate_ids & final_dropped):
-        clip = by_id.get(clip_id)
-        if clip is None or clip.kind != "speech":
-            continue
-        content = _clip_content_tokens(_clip_text_tokens(clip.text))
-        if len(content) < 2:
-            continue
-        if clip.clip_id in opening_ids:
-            if not _opening_retake_proven(clip, clips):
-                return False
-            # A proven retake/substitute carries the opening content
-            # forward even when surface lexical overlap is partial.
-            continue
-        coverage = _drop_content_coverage_ratio(clip, kept_clips)
-        if coverage + 1e-9 < AUTO_DROP_CONTENT_MIN_COVERAGE:
-            return False
-    return True
+    start = float(note.get("source_start_sec") or 0.0)
+    end = max(start + 1e-6, float(note.get("source_end_sec") or start + 1e-6))
+    kind = str(note.get("kind") or "unique_word_recall_guard")
+    if kind not in {
+        "internal_stutter",
+        "non_speech_audio",
+        "paraphrase_warning",
+        "empty_asr_check",
+        "internal_restart",
+        "unique_word_recall_guard",
+    }:
+        kind = "unique_word_recall_guard"
+    return ReviewFlag(
+        kind=kind,  # type: ignore[arg-type]
+        clip_ids=clip_ids,
+        source_start_sec=max(0.0, start),
+        source_end_sec=end,
+        snippet=str(note.get("snippet") or ""),
+        note=str(note.get("note") or ""),
+    )
 
 
 def _auto_apply_safe_actions(
@@ -1273,6 +1338,34 @@ def _auto_apply_safe_actions(
         getattr(build.plan, "dropped_clip_ids", ()) or ()
     ) | set(base_drop)
     baseline_warnings = _destructive_warning_keys(build.plan)
+    guard_notes: dict[tuple[object, ...], dict[str, object]] = {}
+
+    def _record_guard_notes(
+        drop: list[int],
+        trial: Any | None,
+    ) -> None:
+        final_dropped = set(drop)
+        if trial is not None:
+            final_dropped.update(
+                int(item)
+                for item in (
+                    getattr(trial.plan, "dropped_clip_ids", ()) or ()
+                )
+                if isinstance(item, int) and not isinstance(item, bool)
+            )
+        notes = _auto_apply_guard_notes(
+            clips=all_clips,
+            drop_ids=set(drop),
+            excluded_ids=baseline_dropped,
+            final_dropped_ids=final_dropped,
+        )
+        for note in notes:
+            raw_ids = note.get("clip_ids")
+            key = (
+                tuple(raw_ids) if isinstance(raw_ids, (list, tuple)) else (),
+                str(note.get("note") or ""),
+            )
+            guard_notes.setdefault(key, note)
 
     def _trial(
         drop: list[int],
@@ -1299,6 +1392,7 @@ def _auto_apply_safe_actions(
             drop_ids=set(drop),
             excluded_ids=baseline_dropped,
         ):
+            _record_guard_notes(drop, trial)
             return None
         if _auto_apply_over_prunes(all_clips, drop, trial):
             return None
@@ -1473,6 +1567,25 @@ def _auto_apply_safe_actions(
         build.plan = build.plan.model_copy(
             update={"auto_applied_actions": []}
         )
+    if guard_notes:
+        existing_keys = {
+            (tuple(flag.clip_ids), flag.note)
+            for flag in build.plan.review_flags
+        }
+        new_flags = [
+            _review_flag_from_dict(note)
+            for key, note in guard_notes.items()
+            if key not in existing_keys
+        ]
+        if new_flags:
+            build.plan = build.plan.model_copy(
+                update={
+                    "review_flags": [
+                        *build.plan.review_flags,
+                        *new_flags,
+                    ]
+                }
+            )
     return _auto_discard_static_long_gaps(
         build,
         work=work,
@@ -2820,6 +2933,185 @@ def _trim_boundary_concatenated_silences_cut(
     )
 
 
+def _silent_non_speech_clip_ids(
+    clips: Sequence[AtomicClip],
+    rms_db_10ms: np.ndarray | None,
+) -> set[int]:
+    if rms_db_10ms is None:
+        return set()
+    values = np.asarray(rms_db_10ms, dtype=np.float64).ravel()
+    if values.size == 0:
+        return set()
+    noise_floor = estimate_noise_floor_db(values)
+    adaptive = max(-55.0, min(-35.0, float(noise_floor) + 6.0))
+    threshold = max(-42.0, adaptive)
+    max_silence_samples = int(
+        round(DEFAULT_MAX_SILENCE_MS * SAMPLE_RATE / 1000.0)
+    )
+    bin_samples = SAMPLE_RATE // 100
+    silent_ids: set[int] = set()
+    for clip in clips:
+        if clip.kind != "non_speech_audio":
+            continue
+        if clip.end_sample - clip.start_sample <= max_silence_samples:
+            continue
+        start_bin = max(0, int(clip.start_sample) // bin_samples)
+        end_bin = min(
+            int(values.size),
+            max(
+                start_bin + 1,
+                (int(clip.end_sample) + bin_samples - 1) // bin_samples,
+            ),
+        )
+        if start_bin >= end_bin:
+            continue
+        window = values[start_bin:end_bin]
+        if (
+            window.size > 0
+            and bool(np.all(np.isfinite(window)))
+            and bool(np.all(window <= threshold))
+        ):
+            silent_ids.add(clip.clip_id)
+    return silent_ids
+
+
+def _apply_shared_silence_guard_cut(
+    segments: Sequence[CutSegment],
+    rms_db_10ms: np.ndarray,
+    media: MediaInfo,
+    working_clips: Sequence[AtomicClip],
+) -> list[CutSegment]:
+    if not segments or not np.asarray(rms_db_10ms).size:
+        return list(segments)
+    if any(segment.applied_join_in != "hard" for segment in segments):
+        return list(segments)
+    word_timings = [
+        word
+        for clip in working_clips
+        if clip.kind == "speech"
+        for word in clip.words
+    ]
+    non_speech_ranges = [
+        (clip.start_sample, clip.end_sample)
+        for clip in working_clips
+        if clip.kind == "non_speech_audio"
+    ]
+    proxies: list[dict[str, Any]] = []
+    for index, segment in enumerate(segments):
+        start = int(segment.audio_source_in_sample)
+        end = int(segment.audio_source_out_sample)
+        has_speech_word = any(
+            word.start_sample < end and word.end_sample > start
+            for word in word_timings
+        )
+        is_non_speech = bool(
+            not has_speech_word
+            and any(
+                start < range_end and end > range_start
+                for range_start, range_end in non_speech_ranges
+            )
+        )
+        proxy: dict[str, Any] = {
+            "clip_id": segment.clip_id,
+            "kind": "non_speech_audio" if is_non_speech else "speech",
+            "start_sample": start,
+            "end_sample": end,
+            "_segment": segment,
+            "_orig_index": index,
+        }
+        if not is_non_speech:
+            proxy["first_word_start_sample"] = segment.first_word_start_sample
+            proxy["last_word_end_sample"] = segment.last_word_end_sample
+        proxies.append(proxy)
+    pieces = split_internal_silences(
+        proxies,
+        rms_db_10ms,
+        word_timings,
+        max_silence_ms=DEFAULT_MAX_SILENCE_MS,
+        word_pad_ms=DEFAULT_WORD_PAD_MS,
+    )
+    if not pieces:
+        return list(segments)
+    min_cut_fade = int(round(15 * SAMPLE_RATE / 1000.0))
+    mapped: list[CutSegment] = []
+    for piece in pieces:
+        original = piece.get("_segment")
+        if not isinstance(original, CutSegment):
+            continue
+        orig_start = int(original.audio_source_in_sample)
+        orig_end = int(original.audio_source_out_sample)
+        start = max(orig_start, min(int(piece.get("start_sample", orig_start)), orig_end - 1))
+        end = max(start + 1, min(int(piece.get("end_sample", orig_end)), orig_end))
+        if start == orig_start and end == orig_end:
+            mapped.append(original)
+            continue
+        source_in = original.source_in_frame
+        source_out = original.source_out_frame
+        if start > orig_start:
+            source_in = max(
+                original.source_in_frame,
+                min(
+                    _floor_frame(start, media.fps_num, media.fps_den),
+                    original.source_out_frame - 1,
+                ),
+            )
+        if end < orig_end:
+            source_out = min(
+                original.source_out_frame,
+                max(
+                    _ceil_frame(end, media.fps_num, media.fps_den),
+                    source_in + 1,
+                ),
+            )
+        if source_out <= source_in:
+            continue
+        audio_in = frame_to_sample(source_in, media.fps_num, media.fps_den)
+        audio_out = frame_to_sample(source_out, media.fps_num, media.fps_den)
+        duration_audio = max(1, audio_out - audio_in)
+        first_word = max(
+            audio_in,
+            min(int(original.first_word_start_sample), audio_out),
+        )
+        last_word = max(
+            first_word,
+            min(int(original.last_word_end_sample), audio_out),
+        )
+        fade_in = original.fade_in_samples
+        fade_out = original.fade_out_samples
+        if start > orig_start:
+            fade_in = max(fade_in, min_cut_fade)
+        if end < orig_end:
+            fade_out = max(fade_out, min_cut_fade)
+        fade_in = min(fade_in, max(0, duration_audio - 1))
+        fade_out = min(fade_out, max(0, duration_audio - 1 - fade_in))
+        mapped.append(
+            original.model_copy(
+                update={
+                    "source_in_frame": source_in,
+                    "source_out_frame": source_out,
+                    "timeline_in_frame": 0,
+                    "timeline_out_frame": max(1, source_out - source_in),
+                    "audio_source_in_sample": audio_in,
+                    "audio_source_out_sample": audio_out,
+                    "audio_timeline_in_sample": 0,
+                    "audio_timeline_out_sample": duration_audio,
+                    "fade_in_samples": max(0, fade_in),
+                    "fade_out_samples": max(0, fade_out),
+                    "first_word_start_sample": max(0, first_word),
+                    "last_word_end_sample": max(first_word, last_word),
+                    "applied_join_in": "hard",
+                }
+            )
+        )
+    if not mapped:
+        return list(segments)
+    return _normalize_cut_segments(
+        mapped,
+        fps_num=media.fps_num,
+        fps_den=media.fps_den,
+    )
+
+
 def _build_clip_plan(
     *,
     media: MediaInfo,
@@ -2886,6 +3178,7 @@ def _build_clip_plan(
         auto_hallucinations,
         auto_retakes,
         auto_retake_ids,
+        guard_flags,
     ) = _clip_ids(
         clips,
         discard_clip_ids,
@@ -2896,6 +3189,12 @@ def _build_clip_plan(
         remove_discard_clip_ids=remove_discard_clip_ids,
         add_confirm_keep_clip_ids=add_confirm_keep_clip_ids,
     )
+    silent_non_speech_ids = _silent_non_speech_clip_ids(
+        clips,
+        rms_db_10ms,
+    )
+    if silent_non_speech_ids:
+        dropped.update(silent_non_speech_ids - confirmed)
     kept_ids = {
         clip.clip_id for clip in clips if clip.clip_id not in dropped
     }
@@ -3101,11 +3400,17 @@ def _build_clip_plan(
             rms_db_10ms,
             media=media,
         )
+        guarded_segments = _apply_shared_silence_guard_cut(
+            boundary_segments,
+            rms_db_10ms,
+            media,
+            working_clips,
+        )
         if (
-            len(boundary_segments) != len(segments)
-            or boundary_segments != segments
+            len(guarded_segments) != len(segments)
+            or guarded_segments != segments
         ):
-            segments = boundary_segments
+            segments = guarded_segments
             total_timeline_samples = frame_to_sample(
                 segments[-1].timeline_out_frame,
                 media.fps_num,
@@ -3143,6 +3448,9 @@ def _build_clip_plan(
         for flag in _clip_review_flags(working_clips, kept_ids)
     ]
     review_flags.extend(warnings)
+    review_flags.extend(
+        _review_flag_from_dict(note) for note in guard_flags
+    )
     destructive_drop_warnings = _destructive_drop_warnings(
         working_clips,
         manual_drop_ids,

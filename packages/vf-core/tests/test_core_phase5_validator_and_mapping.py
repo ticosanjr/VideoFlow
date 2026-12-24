@@ -2837,3 +2837,91 @@ def test_extract_thumbnail_candidates_opencv_fast_path_and_fallback(
     assert len(ClosedCapture.instances) == 1
     assert ClosedCapture.instances[0].released is True
     assert len(fallback_calls) == 4
+
+
+def test_validator_suppresses_unplanned_v2_overlay_at_zero_for_full_broll(
+    tmp_path: Path,
+) -> None:
+    raw_overlay = tmp_path / "b_roll_source.mp4"
+    raw_overlay.write_bytes(b"raw overlay")
+
+    def _run_case(
+        name: str,
+        *,
+        job_update: dict[str, object] | None = None,
+        recipe_payload: dict[str, object] | None = None,
+        manifest_meta: dict[str, object] | None = None,
+    ) -> dict[str, object]:
+        kdenlive, job_path, _base = _sync_project(
+            tmp_path / name,
+            video_seconds=10.0,
+            v2_overlay=raw_overlay,
+        )
+        job_payload = json.loads(job_path.read_text(encoding="utf-8"))
+        if manifest_meta is not None:
+            manifest_path = job_path.parent / "manifests" / "broll.json"
+            manifest_path.parent.mkdir(parents=True, exist_ok=True)
+            manifest_path.write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "stage": "broll",
+                        "base_video": job_payload["base_video"],
+                        "assets": [],
+                        "created_at_utc": "2026-12-20T00:00:00Z",
+                        "meta": manifest_meta,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            job_payload.setdefault("manifests", {})["broll"] = str(
+                manifest_path
+            )
+        if job_update:
+            job_payload.update(job_update)
+        job_path.write_text(
+            json.dumps(job_payload, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        if recipe_payload is not None:
+            (job_path.parent / "recipe.json").write_text(
+                json.dumps(recipe_payload) + "\n",
+                encoding="utf-8",
+            )
+        return validate_final_project(
+            kdenlive,
+            job_path,
+            write_reports=False,
+        )
+
+    coverage = _run_case(
+        "coverage_full",
+        job_update={"coverage_mode": "full"},
+    )
+    assert coverage["ok"] is True, coverage["errors"]
+    assert coverage["timeline_sync"]["unplanned_v2_overlay_at_zero"] is False
+    assert "unplanned_v2_overlay_at_zero" not in coverage["warnings"]
+
+    allow_zero = _run_case(
+        "allow_zero",
+        job_update={"allow_v2_at_zero": True},
+    )
+    assert allow_zero["ok"] is True, allow_zero["errors"]
+    assert allow_zero["timeline_sync"]["unplanned_v2_overlay_at_zero"] is False
+    assert "unplanned_v2_overlay_at_zero" not in allow_zero["warnings"]
+
+    recipe = _run_case(
+        "recipe_full",
+        recipe_payload={"coverage_mode": "full"},
+    )
+    assert recipe["ok"] is True, recipe["errors"]
+    assert recipe["timeline_sync"]["unplanned_v2_overlay_at_zero"] is False
+    assert "unplanned_v2_overlay_at_zero" not in recipe["warnings"]
+
+    manifest = _run_case(
+        "manifest_full",
+        manifest_meta={"coverage_mode": "full"},
+    )
+    assert manifest["ok"] is True, manifest["errors"]
+    assert manifest["timeline_sync"]["unplanned_v2_overlay_at_zero"] is False
+    assert "unplanned_v2_overlay_at_zero" not in manifest["warnings"]

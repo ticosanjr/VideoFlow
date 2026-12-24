@@ -515,7 +515,7 @@ def test_real_card_render_webm_alpha_and_cache(
         out,
         aspect_preset="landscape_16_9",
         duration_sec=0.5,
-        fps=2,
+        fps=10,
         alpha=True,
         cache_dir=cache_dir,
     )
@@ -537,7 +537,7 @@ def test_real_card_render_webm_alpha_and_cache(
         out,
         aspect_preset="landscape_16_9",
         duration_sec=0.5,
-        fps=2,
+        fps=10,
         alpha=True,
         cache_dir=cache_dir,
     )

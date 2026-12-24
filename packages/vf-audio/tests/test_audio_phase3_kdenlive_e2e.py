@@ -1819,12 +1819,31 @@ def test_apply_sfx_repeated_same_file_warns(tmp_path: Path) -> None:
                 "asset_id": f"s{index}",
                 "local_path": str(tone),
                 "at_sec": at_sec,
+                "max_duration_sec": 0.5,
             }
-            for index, at_sec in enumerate((0.5, 2.0, 3.5))
+            for index, at_sec in enumerate((0.5, 2.0, 3.5, 4.5))
         ],
         normalize_dialogue=False,
     )
-    assert "audio_sfx_repeated_same_file:click.wav:3x" in result.warnings
+    assert not any(
+        "audio_sfx_repeated_same_file" in warning
+        for warning in result.warnings
+    )
+    manifest = json.loads(
+        Path(result.manifest_path).read_text(encoding="utf-8")
+    )
+    sfx_assets = [
+        asset for asset in manifest["assets"] if asset["kind"] == "sfx"
+    ]
+    assert len(sfx_assets) == 4
+    assert max(
+        sum(
+            1
+            for other in sfx_assets
+            if other["path"] == asset["path"]
+        )
+        for asset in sfx_assets
+    ) <= 3
 
 
 def test_apply_sfx_rotates_catalog_same_category_zeroing_warning(
@@ -1947,16 +1966,30 @@ def test_apply_sfx_single_catalog_file_keeps_repeated_warning(
                 "max_duration_sec": 0.5,
                 "category": "whoosh",
             }
-            for index, at_sec in enumerate((0.5, 2.0, 3.5))
+            for index, at_sec in enumerate((0.5, 2.0, 3.5, 4.5))
         ],
         normalize_dialogue=False,
         generate_review_html=False,
     )
-    assert any(
+    assert not any(
         warning.startswith("audio_sfx_repeated_same_file:")
-        and warning.endswith(":3x")
         for warning in result.warnings
     )
+    manifest = json.loads(
+        Path(result.manifest_path).read_text(encoding="utf-8")
+    )
+    sfx_assets = [
+        asset for asset in manifest["assets"] if asset["kind"] == "sfx"
+    ]
+    assert len(sfx_assets) == 4
+    assert max(
+        sum(
+            1
+            for other in sfx_assets
+            if other["path"] == asset["path"]
+        )
+        for asset in sfx_assets
+    ) <= 3
 
 
 def test_replay_sfx_remap_rotates_files_per_category() -> None:

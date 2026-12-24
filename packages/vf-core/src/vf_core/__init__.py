@@ -35,6 +35,13 @@ from .ctc_utils import (
     release_cuda_cache,
     viterbi_align_tokens,
 )
+from .decup_guards import (
+    DEFAULT_MAX_SILENCE_MS,
+    DEFAULT_WORD_PAD_MS,
+    UniqueWordRecallResult,
+    guard_unique_word_recall,
+    split_internal_silences,
+)
 from .edit_plan import (
     BrollIntent,
     CameraFxIntent,
@@ -202,6 +209,11 @@ from .workspace import (
 
 __all__ = [
     "__version__",
+    "DEFAULT_MAX_SILENCE_MS",
+    "DEFAULT_WORD_PAD_MS",
+    "UniqueWordRecallResult",
+    "guard_unique_word_recall",
+    "split_internal_silences",
     "ctc_char_id",
     "fold_text_for_ctc",
     "normalize_word_for_ctc",

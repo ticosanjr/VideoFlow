@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import re
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 from vf_core.contracts import (
@@ -2375,6 +2376,508 @@ def _postprocess_sparse_pair_slots(
     return sorted(ordered, key=lambda item: item.start_sec)
 
 
+def _interval_slot_update(
+    slot: Any,
+    start: float,
+    end: float,
+    *,
+    transition: str | None = None,
+) -> Any:
+    update: dict[str, Any] = {
+        "start_sec": round(max(0.0, float(start)), 6),
+        "end_sec": round(max(float(start) + 0.01, float(end)), 6),
+    }
+    if hasattr(slot, "anchor_word_sec"):
+        raw_anchor = getattr(slot, "anchor_word_sec", None)
+        if raw_anchor is None:
+            update["anchor_word_sec"] = None
+        else:
+            try:
+                anchor = float(raw_anchor)
+            except (TypeError, ValueError):
+                anchor = update["start_sec"]
+            clamped = min(
+                max(anchor, update["start_sec"]),
+                update["end_sec"],
+            )
+            update["anchor_word_sec"] = round(clamped, 6)
+            if hasattr(slot, "anchor_lead_sec"):
+                update["anchor_lead_sec"] = min(
+                    1.0,
+                    max(
+                        0.0,
+                        round(
+                            update["anchor_word_sec"] - update["start_sec"],
+                            3,
+                        ),
+                    ),
+                )
+    if hasattr(slot, "duration_sec"):
+        current_duration = getattr(slot, "duration_sec", None)
+        if current_duration is not None:
+            update["duration_sec"] = round(
+                update["end_sec"] - update["start_sec"], 6
+            )
+    if transition is not None and hasattr(slot, "transition"):
+        update["transition"] = transition
+    copy_method = getattr(slot, "model_copy", None)
+    if callable(copy_method):
+        return copy_method(update=update)
+    return slot
+
+
+def _spacing_fill_slot(
+    donor: Any,
+    start: float,
+    end: float,
+    index: int,
+    *,
+    coverage_mode: str,
+) -> Any:
+    if isinstance(donor, BrollSlotSuggestion):
+        kind: BrollKind = "video" if index % 2 == 0 else "image"
+        motion = _MOTIONS[index % len(_MOTIONS)]
+        text = donor.spoken_context or "b roll spacing fill"
+        return _make_slot(
+            start=round(start, 6),
+            end=round(end, 6),
+            kind=kind,
+            motion=motion,
+            text=text,
+            terms=_content_terms(text),
+            score=float(donor.score or 0.5),
+            signals=["spacing_fill"],
+            covered_text=donor.covered_text,
+            window_index=index,
+        ).model_copy(
+            update={
+                "transition": "cut"
+                if coverage_mode == "full"
+                else donor.transition
+            }
+        )
+    return _interval_slot_update(
+        donor,
+        start,
+        end,
+        transition="cut" if coverage_mode == "full" else None,
+    )
+
+
+def _full_coverage_boundaries(
+    total_duration_sec: float,
+    *,
+    target_sec: float = 6.0,
+    min_sec: float = 5.0,
+    max_sec: float = 7.5,
+) -> list[tuple[float, float]]:
+    duration = max(0.0, float(total_duration_sec))
+    if duration <= 0.0:
+        return []
+    if duration <= max_sec + 1e-9:
+        count = 1
+    else:
+        count = max(1, int(round(duration / target_sec)))
+        if duration / count > max_sec + 1e-9:
+            count = int(math.ceil(duration / max_sec - 1e-9))
+        if count > 1 and duration / count < min_sec - 1e-9:
+            reduced = count - 1
+            if duration / reduced <= max_sec + 1e-9:
+                count = reduced
+    count = max(1, count)
+    boundaries = [0.0]
+    for index in range(1, count):
+        boundaries.append(round(duration * index / count, 6))
+    boundaries.append(round(duration, 6))
+    intervals: list[tuple[float, float]] = []
+    for left, right in zip(boundaries, boundaries[1:], strict=False):
+        if right > left + 1e-9:
+            intervals.append((round(left, 6), round(right, 6)))
+    return intervals
+
+
+def _subtract_blocked_ranges(
+    start: float,
+    end: float,
+    blocked_ranges: Sequence[tuple[float, float]] | None,
+) -> list[tuple[float, float]]:
+    free: list[tuple[float, float]] = [(float(start), float(end))]
+    if not blocked_ranges:
+        return free
+    for raw_start, raw_end in blocked_ranges:
+        try:
+            block_start = float(raw_start)
+            block_end = float(raw_end)
+        except (TypeError, ValueError):
+            continue
+        if block_end <= start + 1e-9 or block_start >= end - 1e-9:
+            continue
+        next_free: list[tuple[float, float]] = []
+        for left, right in free:
+            if block_end <= left + 1e-9 or block_start >= right - 1e-9:
+                next_free.append((left, right))
+                continue
+            if block_start > left + 1e-9:
+                next_free.append((left, min(right, block_start)))
+            if block_end < right - 1e-9:
+                next_free.append((max(left, block_end), right))
+        free = next_free
+        if not free:
+            break
+    return [(left, right) for left, right in free if right - left > 1e-6]
+
+
+def _place_fills_in_free_ranges(
+    *,
+    gap_start: float,
+    gap_end: float,
+    needed: int,
+    fill_duration: float,
+    min_gap: float,
+    max_gap: float,
+    blocked_ranges: Sequence[tuple[float, float]] | None,
+) -> list[tuple[float, float]]:
+    """Fallback fill placement avoiding occupied windows when possible."""
+    if needed <= 0 or gap_end <= gap_start:
+        return []
+    free_ranges = _subtract_blocked_ranges(gap_start, gap_end, blocked_ranges)
+    if not free_ranges:
+        return []
+    placements: list[tuple[float, float]] = []
+    cursor = gap_start
+    for index in range(needed):
+        remaining = needed - index
+        lower = cursor + (min_gap if placements or cursor > gap_start + 1e-9 else 0.0)
+        chosen: tuple[float, float] | None = None
+        for free_left, free_right in free_ranges:
+            start_allowed = max(lower, free_left)
+            end_allowed = free_right - fill_duration
+            if end_allowed < start_allowed - 1e-9:
+                continue
+            reserve = remaining - 1
+            latest = end_allowed
+            if reserve == 0:
+                desired_end = max(start_allowed, gap_end - max_gap)
+                desired_start = min(latest, max(start_allowed, desired_end))
+                if gap_end - (desired_start + fill_duration) > max_gap + 1e-9:
+                    desired_start = min(latest, gap_end - max_gap - fill_duration)
+                chosen = (
+                    max(start_allowed, desired_start),
+                    max(start_allowed, desired_start) + fill_duration,
+                )
+                break
+            desired = max(
+                start_allowed,
+                min(
+                    latest,
+                    gap_end - max_gap * (reserve + 1) - fill_duration * reserve,
+                ),
+            )
+            chosen = (desired, desired + fill_duration)
+            break
+        if chosen is None:
+            break
+        start, end = chosen
+        if end > gap_end + 1e-9:
+            break
+        placements.append((round(start, 6), round(end, 6)))
+        cursor = end
+    if placements and placements[-1][1] < gap_end - 1e-9:
+        tail_gap = gap_end - placements[-1][1]
+        if 0.0 < tail_gap < min_gap - 1e-9:
+            adjusted_end = gap_end
+            adjusted_start = adjusted_end - fill_duration
+            if adjusted_start < gap_start - 1e-9:
+                placements.pop()
+            else:
+                placements[-1] = (
+                    round(adjusted_start, 6),
+                    round(adjusted_end, 6),
+                )
+    return placements
+
+
+def enforce_broll_spacing(
+    slots: Sequence[BrollSlotSuggestion],
+    total_duration_sec: float,
+    *,
+    max_gap_sec: float = 35.0,
+    min_gap_sec: float = 3.0,
+    coverage_mode: str = "standard",
+    blocked_ranges: Sequence[tuple[float, float]] | None = None,
+    preserve_gap_below_sec: float = 0.0,
+) -> list[BrollSlotSuggestion]:
+    """Normalize B-roll slot rhythm against desert/micro-flash defects.
+
+    Standard mode removes gaps in ``(0, min_gap_sec)`` and subdivides
+    internal gaps larger than ``max_gap_sec``. Full coverage mode
+    rebuilds contiguous slots using a 6.0 s target (5.0–7.5 s) with no
+    blanks from 0 to ``total_duration_sec``.
+    """
+    duration = float(total_duration_sec)
+    if duration <= 0.0 or not slots:
+        return []
+    max_gap = max(1.0, float(max_gap_sec))
+    min_gap = max(0.0, float(min_gap_sec))
+    preserve_below = max(0.0, float(preserve_gap_below_sec))
+    normalized_mode = (
+        str(coverage_mode or "standard")
+        .strip()
+        .lower()
+        .replace("-", "_")
+    )
+    is_full = normalized_mode in {"full", "full_cover", "fullcover", "full_coverage"}
+    normalized_mode = "full" if is_full else "standard"
+    cleaned: list[Any] = []
+    for raw in slots:
+        try:
+            start = max(0.0, float(getattr(raw, "start_sec", 0.0)))
+            end = min(duration, float(getattr(raw, "end_sec", 0.0)))
+        except (TypeError, ValueError):
+            continue
+        if end <= start + 1e-9:
+            continue
+        cleaned.append(
+            _interval_slot_update(
+                raw,
+                start,
+                end,
+                transition="cut" if is_full else None,
+            )
+        )
+    if not cleaned:
+        return []
+    cleaned.sort(key=lambda item: (float(item.start_sec), float(item.end_sec)))
+    # Resolve any overlap while keeping input object types/counts.
+    resolved: list[Any] = []
+    for slot in cleaned:
+        if resolved and float(slot.start_sec) < float(resolved[-1].end_sec) - 1e-9:
+            new_start = float(resolved[-1].end_sec)
+            if float(slot.end_sec) <= new_start + 1e-9:
+                continue
+            slot = _interval_slot_update(
+                slot,
+                new_start,
+                float(slot.end_sec),
+                transition="cut" if is_full else None,
+            )
+        resolved.append(slot)
+    if not resolved:
+        return []
+
+    if is_full:
+        boundaries = _full_coverage_boundaries(duration)
+        donors = list(resolved)
+        full_slots: list[Any] = []
+        for index, (start, end) in enumerate(boundaries):
+            donor = donors[index % len(donors)]
+            if isinstance(donor, BrollSlotSuggestion):
+                slot = _spacing_fill_slot(
+                    donor,
+                    start,
+                    end,
+                    index,
+                    coverage_mode="full",
+                )
+                slot = slot.model_copy(
+                    update={
+                        "spoken_context": donor.spoken_context,
+                        "score": donor.score,
+                        "signals": list(donor.signals or ["full_cover"]),
+                        "covered_text": donor.covered_text,
+                        "transition": "cut",
+                    }
+                )
+            else:
+                slot = _interval_slot_update(
+                    donor,
+                    start,
+                    end,
+                    transition="cut",
+                )
+            full_slots.append(slot)
+        return sorted(full_slots, key=lambda item: float(item.start_sec))
+
+    def _overlaps_blocked(start: float, end: float) -> bool:
+        if not blocked_ranges:
+            return False
+        for raw_start, raw_end in blocked_ranges:
+            try:
+                block_start = float(raw_start)
+                block_end = float(raw_end)
+            except (TypeError, ValueError):
+                continue
+            if start < block_end - 1e-9 and end > block_start + 1e-9:
+                return True
+        return False
+
+    # Standard: keep leading gap bounded by max_gap_sec.
+    first = resolved[0]
+    first_start = float(first.start_sec)
+    if first_start > max_gap + 1e-9:
+        first_duration = float(first.end_sec) - first_start
+        new_start = max(0.0, max_gap - first_duration)
+        candidate = _interval_slot_update(
+            first,
+            new_start,
+            min(duration, new_start + first_duration),
+        )
+        if not _overlaps_blocked(
+            float(candidate.start_sec),
+            float(candidate.end_sec),
+        ):
+            resolved[0] = candidate
+            first = resolved[0]
+
+    # Remove micro gaps by snapping the next slot back (gap = 0),
+    # preserving its own duration; larger gaps stay untouched.
+    absorbed: list[Any] = [resolved[0]]
+    for slot in resolved[1:]:
+        previous = absorbed[-1]
+        gap = float(slot.start_sec) - float(previous.end_sec)
+        if (
+            preserve_below - 1e-9 <= gap < min_gap - 1e-9
+            and gap > 0.0
+        ):
+            span = float(slot.end_sec) - float(slot.start_sec)
+            new_start = float(previous.end_sec)
+            slot = _interval_slot_update(
+                slot,
+                new_start,
+                new_start + span,
+            )
+        absorbed.append(slot)
+    resolved = absorbed
+
+    # Subdivide internal gaps larger than max_gap_sec.
+    fill_duration = min(4.0, max(1.0, max_gap / 8.0))
+    result: list[Any] = [resolved[0]]
+    insertion_index = 0
+    for slot in resolved[1:]:
+        previous = result[-1]
+        gap = float(slot.start_sec) - float(previous.end_sec)
+        if gap > max_gap + 1e-9:
+            insert_duration = min(fill_duration, max(1.0, gap - 2.0 * min_gap))
+            needed = max(
+                1,
+                int(
+                    math.ceil(
+                        (gap - max_gap) / (max_gap + insert_duration) - 1e-9
+                    )
+                ),
+            )
+            while needed * insert_duration + (needed + 1) * min_gap > gap + 1e-9 and needed > 1:
+                needed -= 1
+            spacing_gap = (
+                gap - needed * insert_duration
+            ) / float(needed + 1)
+            if spacing_gap < min_gap - 1e-9:
+                insert_duration = max(
+                    0.5,
+                    (gap - (needed + 1) * min_gap) / max(1, needed),
+                )
+                spacing_gap = (
+                    gap - needed * insert_duration
+                ) / float(needed + 1)
+            spacing_gap = min(max_gap, max(0.0, spacing_gap))
+            cursor = float(previous.end_sec) + spacing_gap
+            inserted_placements: list[tuple[float, float]] = []
+            for _ in range(needed):
+                inserted_end = min(
+                    float(slot.start_sec) - 1e-6,
+                    cursor + insert_duration,
+                )
+                if inserted_end > cursor + 1e-6:
+                    inserted_placements.append((cursor, inserted_end))
+                cursor = inserted_end + spacing_gap
+            if blocked_ranges and any(
+                _overlaps_blocked(left, right)
+                for left, right in inserted_placements
+            ):
+                extended_end = float(slot.start_sec) - max_gap
+                if (
+                    extended_end > float(previous.end_sec) + 1e-9
+                    and extended_end - float(previous.end_sec) <= 5.0 + 1e-9
+                    and not _overlaps_blocked(
+                        float(previous.start_sec),
+                        extended_end,
+                    )
+                ):
+                    result[-1] = _interval_slot_update(
+                        previous,
+                        float(previous.start_sec),
+                        extended_end,
+                    )
+                    inserted_placements = []
+                else:
+                    inserted_placements = _place_fills_in_free_ranges(
+                        gap_start=float(previous.end_sec),
+                        gap_end=float(slot.start_sec),
+                        needed=needed,
+                        fill_duration=insert_duration,
+                        min_gap=min_gap,
+                        max_gap=max_gap,
+                        blocked_ranges=blocked_ranges,
+                    )
+            for inserted_start, inserted_end in inserted_placements:
+                result.append(
+                    _spacing_fill_slot(
+                        previous,
+                        inserted_start,
+                        inserted_end,
+                        insertion_index,
+                        coverage_mode=normalized_mode,
+                    )
+                )
+                insertion_index += 1
+        result.append(slot)
+    result.sort(key=lambda item: float(item.start_sec))
+    # Re-absorb any tiny gaps introduced by rounding/insertions.
+    final: list[Any] = []
+    for slot in result:
+        if final:
+            previous = final[-1]
+            gap = float(slot.start_sec) - float(previous.end_sec)
+            if (
+                preserve_below - 1e-9 <= gap < min_gap - 1e-9
+                and gap > 0.0
+            ):
+                final[-1] = _interval_slot_update(
+                    previous,
+                    float(previous.start_sec),
+                    float(slot.start_sec),
+                )
+        final.append(slot)
+    return sorted(final, key=lambda item: float(item.start_sec))
+
+
+def _occupancy_blocked_ranges(
+    occupancy: Any,
+) -> list[tuple[float, float]]:
+    if occupancy is None:
+        return []
+    ranges: list[tuple[float, float]] = []
+    windows = getattr(occupancy, "windows", None)
+    if windows is None and isinstance(occupancy, Mapping):
+        windows = occupancy.get("windows")
+    if isinstance(windows, Sequence):
+        for window in windows:
+            if isinstance(window, Mapping):
+                start = window.get("start_sec")
+                end = window.get("end_sec")
+            else:
+                start = getattr(window, "start_sec", None)
+                end = getattr(window, "end_sec", None)
+            try:
+                start_value = float(start)
+                end_value = float(end)
+            except (TypeError, ValueError):
+                continue
+            if end_value > start_value:
+                ranges.append((start_value, end_value))
+    return ranges
+
+
 def suggest_broll_slots(
     transcript: EditedTranscript,
     *,
@@ -2426,13 +2929,10 @@ def suggest_broll_slots(
     if coverage_mode == "off":
         return []
     if coverage_mode == "full_cover":
-        return _filter_min_slot_duration(
-            _full_cover_slots(
-                transcript,
-                min_slot_duration_sec=min_slot_duration_sec,
-                max_slot_duration_sec=max_slot_duration_sec,
-            ),
-            duration,
+        return _full_cover_slots(
+            transcript,
+            min_slot_duration_sec=min_slot_duration_sec,
+            max_slot_duration_sec=max_slot_duration_sec,
         )
     if coverage_mode == "dense":
         dense_slots = _dense_slots(
@@ -2453,7 +2953,15 @@ def suggest_broll_slots(
         )
         dense_slots = _drop_occupancy_slots(dense_slots, occupancy)
         dense_slots = _filter_min_slot_duration(dense_slots, duration)
-        return _truncate_balanced(dense_slots, max_slots)
+        dense_slots = _truncate_balanced(dense_slots, max_slots)
+        return enforce_broll_spacing(
+            dense_slots,
+            duration,
+            max_gap_sec=35.0,
+            min_gap_sec=max(3.0, float(min_gap_sec)),
+            coverage_mode="standard",
+            blocked_ranges=_occupancy_blocked_ranges(occupancy),
+        )
     if pair_video_and_image:
         slots = _paired_slots(
             transcript,
@@ -2502,7 +3010,15 @@ def suggest_broll_slots(
             occupancy=occupancy,
             min_gap_sec=min_gap_sec,
         )
-        return _truncate_balanced(slots, max_slots)
+        slots = _truncate_balanced(slots, max_slots)
+        return enforce_broll_spacing(
+            slots,
+            duration,
+            max_gap_sec=35.0,
+            min_gap_sec=max(3.0, float(min_gap_sec)),
+            coverage_mode="standard",
+            blocked_ranges=_occupancy_blocked_ranges(occupancy),
+        )
     legacy = _legacy_slots(
         transcript,
         max_slots=max_slots,
@@ -2521,7 +3037,15 @@ def suggest_broll_slots(
         warnings_out=warnings_out,
     )
     legacy = _drop_occupancy_slots(legacy, occupancy)
-    return _filter_min_slot_duration(legacy, duration)
+    legacy = _filter_min_slot_duration(legacy, duration)
+    return enforce_broll_spacing(
+        legacy,
+        duration,
+        max_gap_sec=35.0,
+        min_gap_sec=max(3.0, float(min_gap_sec)),
+        coverage_mode="standard",
+        blocked_ranges=_occupancy_blocked_ranges(occupancy),
+    )
 
 
 def _dense_slots(
@@ -2649,52 +3173,14 @@ def _full_cover_slots(
     min_slot_duration_sec: float,
     max_slot_duration_sec: float,
 ) -> list[BrollSlotSuggestion]:
-    """Contiguous 100% coverage in min..max blocks (zero gaps)."""
+    """Contiguous 100% coverage with 6.0 s target (5.0–7.5 s), zero gaps."""
+    _ = min_slot_duration_sec, max_slot_duration_sec
     duration = float(transcript.edited_duration_sec)
     if duration <= 0:
         return []
-    target = min(
-        max(
-            (min_slot_duration_sec + max_slot_duration_sec) / 2.0,
-            min_slot_duration_sec,
-        ),
-        max_slot_duration_sec,
-    )
-    boundaries = [0.0]
-    cursor = 0.0
-    sentence_starts = sorted(float(sentence.edited_start_sec) for sentence in transcript.sentences)
-    while cursor < duration - 1e-9:
-        remaining = duration - cursor
-        if remaining <= max_slot_duration_sec:
-            end = duration
-        else:
-            end = cursor + target
-            snapped = [
-                point
-                for point in sentence_starts
-                if abs(point - end) <= 1.0
-                and point > cursor + min_slot_duration_sec * 0.5
-                and point < cursor + max_slot_duration_sec
-            ]
-            if snapped:
-                end = min(
-                    snapped,
-                    key=lambda point: abs(point - end),
-                )
-            if duration - end < 3.0:
-                end = duration
-            end = max(end, cursor + min_slot_duration_sec)
-            end = min(end, cursor + max_slot_duration_sec)
-            if duration - end < 3.0:
-                end = duration
-        boundaries.append(round(float(end), 6))
-        cursor = float(end)
+    boundaries = _full_coverage_boundaries(duration)
     slots: list[BrollSlotSuggestion] = []
-    for index in range(len(boundaries) - 1):
-        block_start = boundaries[index]
-        block_end = boundaries[index + 1]
-        if block_end <= block_start:
-            continue
+    for index, (block_start, block_end) in enumerate(boundaries):
         kind: BrollKind = "video" if index % 2 == 0 else "image"
         motion = _MOTIONS[index % len(_MOTIONS)]
         midpoint = (block_start + block_end) / 2.0
@@ -2725,5 +3211,7 @@ def _full_cover_slots(
             covered_text=covered,
             window_index=index,
         )
-        slots.append(slot.model_copy(update={"transition": "cut"}))
+        slots.append(
+            slot.model_copy(update={"transition": "cut"})
+        )
     return slots

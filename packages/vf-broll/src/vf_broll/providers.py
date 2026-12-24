@@ -184,6 +184,280 @@ def _cap_batch_warnings(warnings: Sequence[str]) -> list[str]:
     return unique[: _MAX_BATCH_WARNINGS - 1] + ["warnings_truncated_count"]
 
 
+_FILTER_CATEGORY_KEYS = (
+    "low_relevance_match",
+    "negative_mismatch_filtered",
+    "image_below_hd_resolution",
+    "video_too_large_skipped",
+    "video_too_long",
+)
+
+
+def _new_filter_stats() -> dict[str, Any]:
+    counts = {key: 0 for key in _FILTER_CATEGORY_KEYS}
+    stats: dict[str, Any] = {
+        "total": 0,
+        "counts": dict(counts),
+        "by_provider": {},
+        "by_query": {},
+    }
+    stats.update(counts)
+    return stats
+
+
+def _ensure_filter_stats(stats: dict[str, Any]) -> dict[str, Any]:
+    counts = stats.get("counts")
+    if not isinstance(counts, dict):
+        counts = {}
+        stats["counts"] = counts
+    for key in _FILTER_CATEGORY_KEYS:
+        value = stats.get(key, counts.get(key, 0))
+        try:
+            count = max(0, int(value or 0))
+        except (TypeError, ValueError):
+            count = 0
+        counts[key] = count
+        stats[key] = count
+    if not isinstance(stats.get("by_provider"), dict):
+        stats["by_provider"] = {}
+    if not isinstance(stats.get("by_query"), dict):
+        stats["by_query"] = {}
+    stats["total"] = sum(int(value or 0) for value in counts.values())
+    return stats
+
+
+def _record_filter_stat(
+    stats: dict[str, Any] | None,
+    category: str,
+    *,
+    provider: str = "unknown",
+    query: str = "",
+    count: int = 1,
+    lock: threading.Lock | None = None,
+) -> None:
+    if stats is None or count <= 0:
+        return
+    if not isinstance(stats.get("counts"), dict):
+        _ensure_filter_stats(stats)
+    elif category not in stats.get("counts", {}):
+        stats["counts"][category] = 0
+        stats[category] = 0
+
+    def _apply() -> None:
+        counts = stats.setdefault("counts", {})
+        counts[category] = int(counts.get(category, 0)) + int(count)
+        stats[category] = counts[category]
+        stats["total"] = int(stats.get("total", 0)) + int(count)
+        provider_key = str(provider or "unknown")
+        by_provider = stats.setdefault("by_provider", {})
+        provider_counts = by_provider.setdefault(provider_key, {})
+        provider_counts[category] = (
+            int(provider_counts.get(category, 0)) + int(count)
+        )
+        query_key = str(query or "")
+        by_query = stats.setdefault("by_query", {})
+        query_counts = by_query.setdefault(query_key, {})
+        query_counts[category] = (
+            int(query_counts.get(category, 0)) + int(count)
+        )
+
+    if lock is not None:
+        with lock:
+            _apply()
+    else:
+        _apply()
+
+
+def _merge_filter_stats(
+    target: dict[str, Any],
+    source: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    _ensure_filter_stats(target)
+    if not isinstance(source, Mapping):
+        return _ensure_filter_stats(target)
+    source_counts = source.get("counts")
+    if not isinstance(source_counts, Mapping):
+        source_counts = {
+            key: source.get(key, 0)
+            for key in _FILTER_CATEGORY_KEYS
+            if source.get(key)
+        }
+    for category, raw_count in source_counts.items():
+        try:
+            count = max(0, int(raw_count or 0))
+        except (TypeError, ValueError):
+            continue
+        if count <= 0:
+            continue
+        category_key = str(category)
+        counts = target.setdefault("counts", {})
+        counts[category_key] = int(counts.get(category_key, 0)) + count
+        target[category_key] = counts[category_key]
+        target["total"] = int(target.get("total", 0)) + count
+    source_by_provider = source.get("by_provider")
+    if isinstance(source_by_provider, Mapping):
+        by_provider = target.setdefault("by_provider", {})
+        for provider_key, raw_counts in source_by_provider.items():
+            if not isinstance(raw_counts, Mapping):
+                continue
+            target_counts = by_provider.setdefault(str(provider_key), {})
+            for category, raw_count in raw_counts.items():
+                try:
+                    count = max(0, int(raw_count or 0))
+                except (TypeError, ValueError):
+                    continue
+                if count <= 0:
+                    continue
+                key = str(category)
+                target_counts[key] = int(target_counts.get(key, 0)) + count
+    source_by_query = source.get("by_query")
+    if isinstance(source_by_query, Mapping):
+        by_query = target.setdefault("by_query", {})
+        for query_key, raw_counts in source_by_query.items():
+            if not isinstance(raw_counts, Mapping):
+                continue
+            target_counts = by_query.setdefault(str(query_key), {})
+            for category, raw_count in raw_counts.items():
+                try:
+                    count = max(0, int(raw_count or 0))
+                except (TypeError, ValueError):
+                    continue
+                if count <= 0:
+                    continue
+                key = str(category)
+                target_counts[key] = int(target_counts.get(key, 0)) + count
+    return _ensure_filter_stats(target)
+
+
+def _write_json_atomic_simple(path: Path, payload: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(f".{path.name}.{uuid4().hex}.tmp")
+    try:
+        temporary.write_text(
+            json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _persist_filter_stats(
+    output: Path,
+    stats: Mapping[str, Any],
+    *,
+    queries: Sequence[Any] | None = None,
+) -> dict[str, Any]:
+    output = Path(output)
+    existing_stats: Mapping[str, Any] | None = None
+    queries_payload: Any = list(queries or [])
+    queries_path = output / "broll_api_queries.json"
+    existing_doc: Any = None
+    if queries_path.is_file():
+        try:
+            existing_doc = json.loads(
+                queries_path.read_text(encoding="utf-8-sig")
+            )
+        except (OSError, ValueError):
+            existing_doc = None
+    if isinstance(existing_doc, Mapping):
+        if isinstance(existing_doc.get("filter_stats"), Mapping):
+            existing_stats = existing_doc["filter_stats"]
+        if queries is None:
+            queries_payload = existing_doc.get("queries", [])
+    elif isinstance(existing_doc, list):
+        queries_payload = existing_doc
+    merged = _new_filter_stats()
+    _merge_filter_stats(merged, existing_stats)
+    _merge_filter_stats(merged, stats)
+    merged = _ensure_filter_stats(merged)
+    try:
+        _write_json_atomic_simple(
+            output / "broll_filter_stats.json",
+            merged,
+        )
+        _write_json_atomic_simple(
+            output / "cache" / "broll_filter_stats.json",
+            merged,
+        )
+        _write_json_atomic_simple(
+            queries_path,
+            {
+                "queries": queries_payload,
+                "filter_stats": merged,
+            },
+        )
+    except OSError:
+        pass
+    return merged
+
+
+def load_filter_stats(output_dir: Path | str) -> dict[str, Any]:
+    output = Path(output_dir)
+    for candidate in (
+        output / "cache" / "broll_filter_stats.json",
+        output / "broll_filter_stats.json",
+    ):
+        if not candidate.is_file():
+            continue
+        try:
+            payload = json.loads(candidate.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(payload, dict):
+            return _ensure_filter_stats(payload)
+    queries_path = output / "broll_api_queries.json"
+    if queries_path.is_file():
+        try:
+            payload = json.loads(queries_path.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            payload = None
+        if isinstance(payload, dict) and isinstance(
+            payload.get("filter_stats"), dict
+        ):
+            return _ensure_filter_stats(dict(payload["filter_stats"]))
+    return _new_filter_stats()
+
+
+def _append_zero_valid_filter_warning(
+    stats: Mapping[str, Any],
+    warnings: list[str],
+    *,
+    query: str = "",
+) -> None:
+    counts = stats.get("counts") if isinstance(stats, Mapping) else None
+    if not isinstance(counts, Mapping):
+        return
+    nonzero = {
+        str(key): int(value or 0)
+        for key, value in counts.items()
+        if int(value or 0) > 0
+    }
+    if not nonzero:
+        return
+    warning_by_category = {
+        "low_relevance_match": "broll_low_relevance_filtered",
+        "negative_mismatch_filtered": "broll_negative_mismatch_filtered",
+        "video_too_large_skipped": "broll_video_too_large_skipped",
+        "video_too_long": "broll_video_too_long_skipped",
+    }
+    candidate_categories = [
+        key for key in nonzero if key in warning_by_category
+    ]
+    if len(candidate_categories) == 1:
+        warning = warning_by_category[candidate_categories[0]]
+    elif candidate_categories:
+        detail = ",".join(
+            f"{key}={nonzero[key]}"
+            for key in sorted(candidate_categories)
+        )
+        warning = f"broll_filters_zeroed_results:{detail}"
+    else:
+        return
+    if warning not in warnings:
+        warnings.append(warning)
+
+
 def providers_status() -> dict[str, Any]:
     """Report optional API keys and the always-available keyless providers."""
     load_workspace_env()
@@ -2715,6 +2989,8 @@ def search_broll(
     context_text: str = "",
     min_relevance_score: float = 0.18,
     exclude_candidate_ids: Sequence[str] | None = None,
+    _filter_stats: dict[str, Any] | None = None,
+    _persist_filter_stats_output: bool = True,
 ) -> tuple[list[BrollCandidate], list[str]]:
     """Vault-first cascade with automatic external fallback and safe downloads."""
     load_workspace_env()
@@ -2737,11 +3013,24 @@ def search_broll(
         return [], []
     kinds: list[Literal["video", "image"]] = ["video", "image"] if kind == "any" else [kind]
     output = Path(output_dir)
+    filter_stats = (
+        _filter_stats
+        if isinstance(_filter_stats, dict)
+        else _new_filter_stats()
+    )
+    _ensure_filter_stats(filter_stats)
+    stats_lock = threading.Lock()
     excluded_ids = set(exclude_candidate_ids or [])
     excluded_queries: dict[str, list[str]] = {}
     _warned_excluded: set[str] = set()
     results: list[BrollCandidate] = []
     warnings: list[str] = []
+
+    def _finalize_stats_output() -> None:
+        _ensure_filter_stats(filter_stats)
+        if _persist_filter_stats_output and int(filter_stats.get("total", 0)) > 0:
+            _persist_filter_stats(output, filter_stats, queries=[query])
+
     if _generic_expanded:
         warnings.append("broll_generic_query_expanded")
     if source_mode not in {
@@ -2801,6 +3090,7 @@ def search_broll(
         if len(results) >= limit:
             if persist_catalog:
                 _persist_catalog(output, results[:limit], excluded_queries)
+            _finalize_stats_output()
             return results[:limit], warnings
     if source_mode in {"vault_first", "vault_only"}:
         vault_unavailable_code = ""
@@ -2860,10 +3150,12 @@ def search_broll(
                     warnings.append("gap_unfilled")
             if persist_catalog and results:
                 _persist_catalog(output, results, excluded_queries)
+            _finalize_stats_output()
             return results[:limit], warnings
         if vault_sufficient and len(results) >= limit:
             if persist_catalog:
                 _persist_catalog(output, results, excluded_queries)
+            _finalize_stats_output()
             return results[:limit], warnings
         # vault_first + fallback permitted: fill gaps via external providers.
         if vault_unavailable_code:
@@ -2884,8 +3176,13 @@ def search_broll(
             if len(results) >= limit:
                 break
             if _negative_mismatch_hits(query, _cand.title):
-                if "broll_negative_mismatch_filtered" not in warnings:
-                    warnings.append("broll_negative_mismatch_filtered")
+                _record_filter_stat(
+                    filter_stats,
+                    "negative_mismatch_filtered",
+                    provider="approved",
+                    query=query,
+                    lock=stats_lock,
+                )
                 continue
             if _cand.candidate_id in excluded_ids:
                 continue
@@ -2899,12 +3196,19 @@ def search_broll(
     if legacy_source_mode == "approved_only":
         if not results:
             warnings.append("approved_broll_dir_empty")
+            _append_zero_valid_filter_warning(
+                filter_stats,
+                warnings,
+                query=query,
+            )
         if persist_catalog and results:
             _persist_catalog(output, results, excluded_queries)
+        _finalize_stats_output()
         return results[:limit], warnings
     if len(results) >= limit:
         if persist_catalog:
             _persist_catalog(output, results[:limit], excluded_queries)
+        _finalize_stats_output()
         return results[:limit], warnings
     cache = (
         SearchCache(
@@ -3077,6 +3381,14 @@ def search_broll(
                 or _negative_mismatch_hits(provider_query, candidate.title)
             ]
             if mismatched:
+                _record_filter_stat(
+                    filter_stats,
+                    "negative_mismatch_filtered",
+                    provider=provider,
+                    query=effective_query,
+                    count=len(mismatched),
+                    lock=stats_lock,
+                )
                 candidates = [
                     candidate
                     for candidate in candidates
@@ -3087,14 +3399,16 @@ def search_broll(
                         provider_query, candidate.title
                     )
                 ]
-                if "broll_negative_mismatch_filtered" not in warnings:
-                    warnings.append("broll_negative_mismatch_filtered")
             if current_kind == "video":
                 kept_videos: list[BrollCandidate] = []
                 for candidate in candidates:
                     if candidate.duration_sec > MAX_VIDEO_DURATION_SEC:
-                        warnings.append(
-                            f"{provider}: broll_video_too_long dropped {candidate.candidate_id}"
+                        _record_filter_stat(
+                            filter_stats,
+                            "video_too_long",
+                            provider=provider,
+                            query=effective_query,
+                            lock=stats_lock,
                         )
                         continue
                     kept_videos.append(candidate)
@@ -3119,11 +3433,20 @@ def search_broll(
                 ]
                 relevant = [candidate for candidate in candidates if candidate.relevance_score > 0]
                 if relevant:
-                    for dropped in candidates:
-                        if dropped.relevance_score <= 0:
-                            warnings.append(
-                                f"{provider}: low_relevance_match dropped {dropped.candidate_id}"
-                            )
+                    dropped_count = sum(
+                        1
+                        for dropped in candidates
+                        if dropped.relevance_score <= 0
+                    )
+                    if dropped_count:
+                        _record_filter_stat(
+                            filter_stats,
+                            "low_relevance_match",
+                            provider=provider,
+                            query=effective_query,
+                            count=dropped_count,
+                            lock=stats_lock,
+                        )
                     candidates = sorted(
                         relevant,
                         key=lambda item: -item.relevance_score,
@@ -3150,7 +3473,14 @@ def search_broll(
 
                     kept = [candidate for candidate in candidates if _passes_relevance(candidate)]
                     if len(kept) < len(candidates):
-                        warnings.append("broll_low_relevance_filtered")
+                        _record_filter_stat(
+                            filter_stats,
+                            "low_relevance_match",
+                            provider=provider,
+                            query=effective_query,
+                            count=len(candidates) - len(kept),
+                            lock=stats_lock,
+                        )
                     candidates = kept
                 if current_kind == "image":
                     candidates = sorted(
@@ -3187,8 +3517,12 @@ def search_broll(
                     ValueError,
                 ) as exc:
                     if isinstance(exc, ValueError) and "broll_video_too_large" in str(exc):
-                        candidate_warnings.append(
-                            f"broll_video_too_large_skipped:{candidate.candidate_id}"
+                        _record_filter_stat(
+                            filter_stats,
+                            "video_too_large_skipped",
+                            provider=_provider,
+                            query=effective_query,
+                            lock=stats_lock,
                         )
                     else:
                         candidate_warnings.append(
@@ -3199,10 +3533,12 @@ def search_broll(
                     validated.kind == "image"
                     and max(validated.width, validated.height) < 1600
                 ):
-                    candidate_warnings.append(
-                        "broll_image_below_hd_resolution:"
-                        f"{validated.candidate_id}:"
-                        f"{validated.width}x{validated.height}"
+                    _record_filter_stat(
+                        filter_stats,
+                        "image_below_hd_resolution",
+                        provider=validated.provider or _provider,
+                        query=effective_query,
+                        lock=stats_lock,
                     )
                 return candidate, claim_key, validated, candidate_warnings
 
@@ -3429,8 +3765,15 @@ def search_broll(
     if source_mode == "vault_first" and not results:
         if "gap_unfilled" not in warnings:
             warnings.append("gap_unfilled")
+    if not results:
+        _append_zero_valid_filter_warning(
+            filter_stats,
+            warnings,
+            query=query,
+        )
     if persist_catalog:
         _persist_catalog(output, results, excluded_queries)
+    _finalize_stats_output()
     return results, warnings
 
 
@@ -3642,11 +3985,14 @@ def search_broll_batch(
         cooldown_window=cooldown_window,
     )
 
-    def run_one(item: dict[str, Any]) -> tuple[list[BrollCandidate], list[str]]:
+    def run_one(
+        item: dict[str, Any],
+    ) -> tuple[list[BrollCandidate], list[str], dict[str, Any]]:
+        local_stats = _new_filter_stats()
         if not item["query"].strip():
-            return [], ["missing_broll_query"]
+            return [], ["missing_broll_query"], local_stats
         try:
-            return search_broll(
+            candidates_result, warnings_result = search_broll(
                 item["query"],
                 output,
                 kind=item["kind"],
@@ -3684,13 +4030,20 @@ def search_broll_batch(
                 context_text=str(item.get("context_text") or ""),
                 min_relevance_score=min_relevance_score,
                 exclude_candidate_ids=exclude_candidate_ids,
+                _filter_stats=local_stats,
+                _persist_filter_stats_output=False,
             )
+            return candidates_result, warnings_result, local_stats
         except ValueError as exc:
-            return [], [str(exc)]
+            return [], [str(exc)], local_stats
 
     results_by_key: dict[
         tuple[str, str, str, int, int],
         tuple[list[BrollCandidate], list[str]],
+    ] = {}
+    stats_by_key: dict[
+        tuple[str, str, str, int, int],
+        dict[str, Any],
     ] = {}
     breaker = _RateLimitBreaker()
     used_ids: set[str] = set()
@@ -3699,12 +4052,20 @@ def search_broll_batch(
     with client_ctx as shared_client:
         if len(unique) <= 1:
             for key, item in unique.items():
-                results_by_key[key] = run_one(item)
+                items, item_warnings, item_stats = run_one(item)
+                results_by_key[key] = (items, item_warnings)
+                stats_by_key[key] = item_stats
         else:
             with ThreadPoolExecutor(max_workers=min(6, len(unique))) as executor:
-                futures = {executor.submit(run_one, item): key for key, item in unique.items()}
+                futures = {
+                    executor.submit(run_one, item): key
+                    for key, item in unique.items()
+                }
                 for fut in as_completed(futures):
-                    results_by_key[futures[fut]] = fut.result()
+                    key = futures[fut]
+                    items, item_warnings, item_stats = fut.result()
+                    results_by_key[key] = (items, item_warnings)
+                    stats_by_key[key] = item_stats
         for key, item in unique.items():
             requested_limit = int(item["limit"])
             if requested_limit < 8:
@@ -3714,6 +4075,10 @@ def search_broll_batch(
                 continue
             expanded_items = list(items)
             expanded_warnings = list(item_warnings)
+            expanded_stats = stats_by_key.setdefault(
+                key,
+                _new_filter_stats(),
+            )
             seen_ids = {candidate.candidate_id for candidate in expanded_items}
             base_query = sanitize_search_query_en(
                 str(item["query"]),
@@ -3730,13 +4095,14 @@ def search_broll_batch(
             for variant in variants:
                 if len(expanded_items) >= requested_limit:
                     break
-                variant_items, variant_warnings = run_one(
+                variant_items, variant_warnings, variant_stats = run_one(
                     {
                         **item,
                         "query": variant,
                         "limit": requested_limit - len(expanded_items),
                     }
                 )
+                _merge_filter_stats(expanded_stats, variant_stats)
                 expanded_warnings.extend(variant_warnings)
                 for candidate in variant_items:
                     if candidate.candidate_id in seen_ids:
@@ -3751,16 +4117,39 @@ def search_broll_batch(
     ]
     if all_candidates:
         _persist_catalog(output, all_candidates)
+    aggregate_stats = _new_filter_stats()
+    for key in unique:
+        _merge_filter_stats(aggregate_stats, stats_by_key.get(key))
+    aggregate_stats = _ensure_filter_stats(aggregate_stats)
+    persist_queries: list[Any] = [
+        {
+            "query": item["query"],
+            "kind": item["kind"],
+            "orientation": item["orientation"],
+            "limit": item["limit"],
+            "page": item["page"],
+        }
+        for item in parsed
+    ]
+    if int(aggregate_stats.get("total", 0)) > 0 or (
+        output / "broll_api_queries.json"
+    ).is_file():
+        _persist_filter_stats(output, aggregate_stats, queries=persist_queries)
     results_by_query: list[dict[str, Any]] = []
     all_warnings: list[str] = []
     for item in parsed:
-        items, warnings = results_by_key[dedup_key(item)]
+        key = dedup_key(item)
+        items, warnings = results_by_key[key]
+        item_stats = _ensure_filter_stats(
+            stats_by_key.get(key) or _new_filter_stats()
+        )
         results_by_query.append(
             {
                 "query": item["query"],
                 "kind": item["kind"],
                 "items": items,
                 "warnings": warnings,
+                "filter_stats": item_stats,
             }
         )
         all_warnings.extend(warnings)

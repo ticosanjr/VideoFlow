@@ -36,6 +36,7 @@ from .pipeline import (
     render_broll_kdenlive,
 )
 from .providers import (
+    load_filter_stats,
     providers_status,
     search_broll,
     search_broll_batch,
@@ -432,6 +433,7 @@ def broll_search_impl(
         "candidates": [candidate.model_dump(mode="json") for candidate in candidates],
         "count": len(candidates),
         "warnings": warnings,
+        "filter_stats": load_filter_stats(output_dir),
     }
 
 
@@ -590,9 +592,11 @@ def broll_search_batch_impl(
                 ],
                 "count": len(entry["items"]),
                 "warnings": entry["warnings"],
+                "filter_stats": entry.get("filter_stats"),
             }
             for entry in results_by_query
         ],
+        "filter_stats": load_filter_stats(output_dir),
         "query_count": len(results_by_query),
         "candidates_html_path": next(
             (

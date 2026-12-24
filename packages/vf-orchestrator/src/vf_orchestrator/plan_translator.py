@@ -17,6 +17,7 @@ from vf_core.edit_plan import (
     MusicIntent,
     SfxIntent,
 )
+from vf_core.mograph_diversity import ensure_distinct_mograph_items
 from vf_core.profiles import ChannelProfile
 from vf_core.recipe_spec import RecipeSpec
 
@@ -440,6 +441,7 @@ def to_mograph_payload(
             ):
                 continue
             camera_items.append(_camera_fx_item(intent, index))
+    mograph_items = ensure_distinct_mograph_items(mograph_items)
     cards = [item for item in mograph_items if item["category"] == "card"]
     lower_thirds = [
         item

@@ -35,6 +35,7 @@ from .face_framing import (
 )
 from .ffmpeg import CoreMediaError, probe_media
 from .kdenlive import (
+    MIN_CAMERA_FX_CLIP_SEC,
     KdenliveAsset,
     KdenliveClipItem,
     KdenliveCornersSpec,
@@ -1055,6 +1056,15 @@ def _continuity_bridge_keyframes(
     ]
 
 
+def _min_camera_fx_clip_frames(profile: KdenliveProfile) -> int:
+    """Minimum V1 clip length strictly greater than 0.50 s."""
+    fps = profile.fps_num / max(1, profile.fps_den)
+    return max(
+        1,
+        int(math.floor(MIN_CAMERA_FX_CLIP_SEC * fps + 1e-9)) + 1,
+    )
+
+
 def _heal_camera_fx_flash_gaps(
     clips: Sequence[KdenliveClipItem],
     profile: KdenliveProfile,
@@ -1064,6 +1074,7 @@ def _heal_camera_fx_flash_gaps(
     """Bridge short V1 runs without qtblend between two transformed clips."""
     fps = profile.fps_num / max(1, profile.fps_den)
     min_gap_frames = max(1, int(round(float(min_gap_sec) * fps)))
+    min_fx_clip_frames = _min_camera_fx_clip_frames(profile)
     result = list(clips)
     index = 0
     while index < len(result):
@@ -1100,6 +1111,8 @@ def _heal_camera_fx_flash_gaps(
             start_fraction = cumulative / total_frames
             cumulative += clip_frames
             end_fraction = cumulative / total_frames
+            if clip_frames < min_fx_clip_frames:
+                continue
             keyframes = _continuity_bridge_keyframes(
                 start_rect,
                 end_rect,
@@ -1155,6 +1168,23 @@ def _strip_identity_transform_keyframes(
     return track.model_copy(update={"clips": clips}) if changed else track
 
 
+def _strip_camera_fx_micro_clips(
+    track: KdenliveTrackSpec,
+    profile: KdenliveProfile,
+) -> KdenliveTrackSpec:
+    """Remove qtblend keyframes from V1 clips <= 0.50 s."""
+    min_frames = _min_camera_fx_clip_frames(profile)
+    changed = False
+    clips: list[KdenliveClipItem] = []
+    for clip in track.clips:
+        if clip.transform_keyframes and clip.duration_frames < min_frames:
+            clips.append(clip.model_copy(update={"transform_keyframes": []}))
+            changed = True
+        else:
+            clips.append(clip)
+    return track.model_copy(update={"clips": clips}) if changed else track
+
+
 def _aspect_preset_for_profile(profile: KdenliveProfile) -> AspectPreset:
     if int(profile.width) > int(profile.height):
         return "landscape_16_9"
@@ -1163,7 +1193,7 @@ def _aspect_preset_for_profile(profile: KdenliveProfile) -> AspectPreset:
     return "square_1_1"
 
 
-_V1_MIN_FX_CLIP_SEC = 0.45
+_V1_MIN_FX_CLIP_SEC = MIN_CAMERA_FX_CLIP_SEC
 _V1_FX_EDGE_SNAP_SEC = 0.50
 
 
@@ -1177,7 +1207,7 @@ def _adjust_v1_camera_fx_windows(
     if not ordered:
         return list(windows)
     fps = profile.fps_num / max(1, profile.fps_den)
-    min_clip_frames = max(1, int(math.ceil(_V1_MIN_FX_CLIP_SEC * fps - 1e-9)))
+    min_clip_frames = _min_camera_fx_clip_frames(profile)
     snap_frames = max(1, int(round(_V1_FX_EDGE_SNAP_SEC * fps)))
     clipped: list[tuple[int, int, list[dict[str, Any]]]] = []
     for raw_start, raw_end, keyframes in windows:
@@ -1193,13 +1223,13 @@ def _adjust_v1_camera_fx_windows(
                 if clip_end - clip_start < min_clip_frames:
                     continue
                 if (
-                    clip_start < start < clip_start + snap_frames
+                    clip_start < start <= clip_start + snap_frames
                     and start < clip_end
                 ):
                     start = clip_start
                     changed = True
                 if (
-                    clip_end - snap_frames < end < clip_end
+                    clip_end - snap_frames <= end < clip_end
                     and end > clip_start
                 ):
                     end = clip_end
@@ -1308,7 +1338,10 @@ def _apply_v1_camera_fx(
         effect = str(raw.get("effect") or "").strip().casefold()
         accepted.append((fx_start, fx_end, keyframes, effect))
     if not accepted:
-        return _strip_identity_transform_keyframes(v1_track, profile)
+        return _strip_camera_fx_micro_clips(
+            _strip_identity_transform_keyframes(v1_track, profile),
+            profile,
+        )
     accepted.sort(key=lambda item: item[0])
     fps_value = profile.fps_num / max(1, profile.fps_den)
     min_fx_gap_frames = max(1, int(round(2.0 * fps_value)))
@@ -1362,10 +1395,7 @@ def _apply_v1_camera_fx(
         v1_track.clips,
         profile,
     )
-    min_sliver_frames = max(
-        1,
-        int(math.ceil(_V1_MIN_FX_CLIP_SEC * fps_value - 1e-9)),
-    )
+    min_sliver_frames = _min_camera_fx_clip_frames(profile)
     new_clips: list[KdenliveClipItem] = []
     applied_window_segments: dict[
         int,
@@ -1376,7 +1406,12 @@ def _apply_v1_camera_fx(
         clip_start = clip.timeline_in_frame
         clip_end = clip_start + clip.duration_frames
         if clip.duration_frames < min_sliver_frames:
-            new_clips.append(clip)
+            if clip.transform_keyframes:
+                new_clips.append(
+                    clip.model_copy(update={"transform_keyframes": []})
+                )
+            else:
+                new_clips.append(clip)
             continue
         clip_windows: list[tuple[int, int, int, int, list[dict[str, Any]]]] = []
         for window_index, (fx_start, fx_end, kfs) in enumerate(accepted_windows):
@@ -1543,8 +1578,11 @@ def _apply_v1_camera_fx(
             update={"transform_keyframes": keyframes}
         )
     healed = _heal_camera_fx_flash_gaps(new_clips, profile)
-    return _strip_identity_transform_keyframes(
-        v1_track.model_copy(update={"clips": healed}),
+    return _strip_camera_fx_micro_clips(
+        _strip_identity_transform_keyframes(
+            v1_track.model_copy(update={"clips": healed}),
+            profile,
+        ),
         profile,
     )
 

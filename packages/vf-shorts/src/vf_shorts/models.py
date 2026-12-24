@@ -12,6 +12,7 @@ from pydantic import (
 )
 
 ShortLayout = Literal[
+    "auto",
     "full_face",
     "split_screen",
     "screen_speaker_split",
@@ -85,4 +86,5 @@ class ShortCreateResult(BaseModel):
     bottom_media_repeat_factor: float = Field(default=0.0, ge=0.0)
     adapted_non_screen_segments_count: int = Field(default=0, ge=0)
     pip_segments_count: int = Field(default=0, ge=0)
+    layout_notes: list[str] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)

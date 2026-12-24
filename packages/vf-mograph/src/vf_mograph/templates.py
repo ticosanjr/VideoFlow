@@ -1295,12 +1295,25 @@ def render_template(
         body, script = _prompt_card(values, brand_theme)
     else:
         raise ValueError("unknown_motion_template")
+    theme_css = _theme_css(brand_theme)
+    variant_accent = values.get("_vf_variant_css")
+    if (
+        isinstance(variant_accent, str)
+        and _COLOR_RE.match(variant_accent)
+    ):
+        theme_css += (
+            f":root{{--vf-accent:{variant_accent};"
+            f"--vf-accent-2:{variant_accent};"
+            f"--vf-muted:{variant_accent};}}"
+            f".card{{border-color:{variant_accent} !important;}}"
+            f".lt-text{{border-color:{variant_accent} !important;}}"
+        )
     return _document(
         body,
         script,
         width=width,
         height=height,
-        theme_css=_theme_css(brand_theme),
+        theme_css=theme_css,
         bottom_safe_px=int(bottom_safe_px),
         dock=dock,
         safe_area_css=_safe_area_css(width, height, aspect_preset),

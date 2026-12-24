@@ -31,6 +31,7 @@ ReviewFlagKind = Literal[
     "paraphrase_warning",
     "empty_asr_check",
     "internal_restart",
+    "unique_word_recall_guard",
 ]
 ResidualKind = Literal[
     "consecutive_word",

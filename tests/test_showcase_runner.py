@@ -1843,6 +1843,20 @@ def test_keep_out_cache_and_central_kdenlive_plus_missing_job_state(
     assert cache_sentinel.read_text(encoding="utf-8") == "cache"
     assert len(captured) == 4
     assert all(item["auto_approve_clean"] is True for item in captured)
+    prepared_media_dir = (
+        target / "showcase_out" / "_cache" / "prepared_media"
+    ).resolve()
+    assert prepared_media_dir.is_dir()
+    assert all(
+        Path(item["prepared_media_cache_dir"]).resolve()
+        == prepared_media_dir
+        for item in captured
+    )
+    assert all(
+        Path(item["broll_shared_cache_dir"]).resolve()
+        == prepared_media_dir
+        for item in captured
+    )
     assert captured[0]["pre_revised_job_state"] == job_state.resolve()
     assert captured[1]["pre_revised_job_state"] == job_state.resolve()
     assert [item["engine"] for item in captured[2:]] == [

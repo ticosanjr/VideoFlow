@@ -49,7 +49,10 @@ TRACKING_SKIN = "skin_region"
 TRACKING_SCENE_MAP_HINT = "scene_map_hint"
 TRACKING_CENTERED = "centered_fallback"
 TRACKING_SALIENCY = "saliency"
+TRACKING_NATIVE_PORTRAIT = "native_portrait"
 TRACKING_MODE_FACE = "face"
+TRACKING_MODE_FACE_DETECTED = "face"
+TRACKING_MODE_NATIVE_PORTRAIT = "native_portrait"
 TRACKING_MODE_SALIENCY = "saliency"
 TRACKING_MODE_SCENE_MAP = "scene_map_hint"
 TRACKING_MODE_PROFILE_HINT = "profile_hint"
@@ -61,6 +64,7 @@ FALLBACK_MIN_FRAMES = 3
 FALLBACK_MAX_FRAMES = 6
 
 _TRACKING_MODE_BY_METHOD = {
+    TRACKING_NATIVE_PORTRAIT: TRACKING_MODE_NATIVE_PORTRAIT,
     TRACKING_FACE: TRACKING_MODE_FACE,
     TRACKING_CORNER: TRACKING_MODE_FACE,
     TRACKING_UPPERBODY: TRACKING_MODE_FACE,
@@ -70,6 +74,7 @@ _TRACKING_MODE_BY_METHOD = {
     TRACKING_CENTERED: TRACKING_MODE_CENTER,
     TRACKING_MANUAL: TRACKING_MODE_PROFILE_HINT,
     "scene_map": TRACKING_MODE_FACE,
+    "face_detected": TRACKING_MODE_FACE,
 }
 
 
@@ -951,6 +956,8 @@ def _read_frames_ffmpeg_rgb(
 def _segment_reason(method: str, stats: dict[str, Any]) -> str:
     if int(stats.get("frames_decoded") or 0) <= 0:
         return "no_frames_decoded"
+    if method == TRACKING_NATIVE_PORTRAIT:
+        return "native_portrait_preserved"
     if method == TRACKING_MOTION:
         return "saliency_fallback"
     if method == TRACKING_SCENE_MAP_HINT:
@@ -972,6 +979,8 @@ def tracking_reason_for_method(
 ) -> str:
     """Objective reason matching the canonical tracking modes."""
     data = stats or {}
+    if method == TRACKING_NATIVE_PORTRAIT:
+        return "native_portrait_preserved"
     if method == TRACKING_FACE:
         profile_hits = int(data.get("profile_hits") or 0)
         frontal_hits = int(data.get("frontal_hits") or 0)
@@ -1098,9 +1107,12 @@ def _track_points_in_range(
     scene_map_speaker_x: float | None = None,
     profile_speaker_x: float | None = None,
     probe: MediaProbe | None = None,
+    native_portrait: bool = False,
+    decode_only: bool = False,
 ) -> tuple[list[FaceTrackPoint], dict[str, int], dict[str, Any]]:
     points: list[FaceTrackPoint] = []
     counts = {
+        TRACKING_NATIVE_PORTRAIT: 0,
         TRACKING_FACE: 0,
         TRACKING_CORNER: 0,
         TRACKING_UPPERBODY: 0,
@@ -1194,8 +1206,34 @@ def _track_points_in_range(
                 decode_backend = "ffmpeg_rgb"
             elif fallback_error:
                 decode_errors.append(f"ffmpeg_rgb:{fallback_error}")
+            if len(frames) < FALLBACK_MIN_FRAMES:
+                try:
+                    png_frames = _extract_frames_fallback(
+                        source,
+                        ffmpeg,
+                        source_start_sec=source_start_sec,
+                        source_end_sec=source_end_sec,
+                        sample_fps=sample_fps,
+                        expected_frames=expected_frames,
+                        probe=probe,
+                    )
+                except Exception as exc:  # noqa: BLE001 - report decode failure
+                    png_frames = []
+                    decode_errors.append(
+                        f"ffmpeg_png:{type(exc).__name__}: {exc}"
+                    )
+                if len(png_frames) > len(frames):
+                    frames = png_frames
+                    decode_backend = "ffmpeg_png"
+                elif not png_frames:
+                    decode_errors.append("ffmpeg_png:no_frames_decoded")
         stats["decode_backend"] = decode_backend
         stats["decode_error"] = "; ".join(decode_errors)
+        if not frames:
+            raise CoreMediaError(
+                "media_decode_failed",
+                code="media_decode_failed",
+            )
         previous_gray: Any = None
         luma_total = 0.0
         for index, image in frames:
@@ -1218,6 +1256,26 @@ def _track_points_in_range(
             stats["variance"] = max(
                 float(stats.get("variance") or 0.0), variance
             )
+            if decode_only:
+                decode_point: FaceTrackPoint | None = None
+                if (
+                    not native_portrait
+                    and variance >= SALIENCY_VARIANCE_THRESHOLD
+                ):
+                    static_centroid = _static_saliency_centroid(gray)
+                    if static_centroid is not None:
+                        decode_point = FaceTrackPoint(
+                            time_sec=edited_start_sec + index / sample_fps,
+                            cx=static_centroid[0],
+                            cy=static_centroid[1],
+                            detected=True,
+                        )
+                        counts[TRACKING_MOTION] += 1
+                        stats["motion_hits"] += 1
+                previous_gray = gray
+                if decode_point is not None:
+                    points.append(decode_point)
+                continue
             rect = _detect_largest_two_scales(
                 detectors.get("alt2"), gray
             )
@@ -1361,7 +1419,23 @@ def _track_points_in_range(
                 luma_total / int(stats["frames_decoded"]),
                 6,
             )
-        if _method_from_counts(counts) == TRACKING_CENTERED:
+        else:
+            raise CoreMediaError(
+                "media_decode_failed",
+                code="media_decode_failed",
+            )
+        face_hits = (
+            counts.get(TRACKING_FACE, 0)
+            + counts.get(TRACKING_CORNER, 0)
+            + counts.get(TRACKING_UPPERBODY, 0)
+        )
+        if native_portrait:
+            for key in counts:
+                counts[key] = 0
+            counts[TRACKING_NATIVE_PORTRAIT] = int(
+                stats["frames_decoded"]
+            )
+        elif face_hits == 0:
             hint_value: float | None = None
             hint_method = ""
             if scene_map_speaker_x is not None:
@@ -1378,7 +1452,14 @@ def _track_points_in_range(
                     sample_fps=sample_fps,
                     hint=hint_value,
                 )
-                points.extend(hint_points)
+                points = hint_points
+                for key in (
+                    TRACKING_MOTION,
+                    TRACKING_SKIN,
+                    TRACKING_MANUAL,
+                    TRACKING_SCENE_MAP_HINT,
+                ):
+                    counts[key] = 0
                 counts[hint_method] = len(hint_points)
                 if hint_method == TRACKING_SCENE_MAP_HINT:
                     stats["scene_map_hits"] = len(hint_points)
@@ -1389,20 +1470,22 @@ def _track_points_in_range(
 
 
 def _method_from_counts(counts: dict[str, int]) -> str:
+    if counts.get(TRACKING_NATIVE_PORTRAIT, 0) > 0:
+        return TRACKING_NATIVE_PORTRAIT
     if counts.get(TRACKING_FACE, 0) > 0:
         return TRACKING_FACE
     if counts.get(TRACKING_CORNER, 0) > 0:
         return TRACKING_CORNER
     if counts.get(TRACKING_UPPERBODY, 0) > 0:
         return TRACKING_UPPERBODY
-    if counts.get(TRACKING_MOTION, 0) > 0:
-        return TRACKING_MOTION
-    if counts.get(TRACKING_SKIN, 0) > 0:
-        return TRACKING_SKIN
     if counts.get(TRACKING_SCENE_MAP_HINT, 0) > 0:
         return TRACKING_SCENE_MAP_HINT
     if counts.get(TRACKING_MANUAL, 0) > 0:
         return TRACKING_MANUAL
+    if counts.get(TRACKING_MOTION, 0) > 0:
+        return TRACKING_MOTION
+    if counts.get(TRACKING_SKIN, 0) > 0:
+        return TRACKING_SKIN
     return TRACKING_CENTERED
 
 
@@ -1443,6 +1526,8 @@ def track_speaker(
     timeout_sec: float | None = None,
     progress_dir: Path | None = None,
     probe: MediaProbe | None = None,
+    native_portrait: bool = False,
+    decode_only: bool = False,
 ) -> tuple[list[FaceTrackPoint], str]:
     """Track the speaker over ``[start, end)``; return points + method."""
     hint = _validate_hint(speaker_x_hint)
@@ -1491,6 +1576,8 @@ def track_speaker(
         scene_map_speaker_x=scene_hint,
         profile_speaker_x=hint,
         probe=probe,
+        native_portrait=native_portrait,
+        decode_only=decode_only,
     )
     return points, _method_from_counts(counts)
 
@@ -1549,14 +1636,17 @@ def track_speaker_from_segments_detailed(
     timeout_sec: float | None = None,
     progress_dir: Path | None = None,
     probe: MediaProbe | None = None,
+    native_portrait: bool = False,
+    decode_only: bool = False,
 ) -> tuple[list[FaceTrackPoint], str, list[dict[str, Any]]]:
     """Per-segment tracking with a ``segment_tracking`` breakdown.
 
-    Segment order of preference is haar_face -> corner_facecam ->
-    haar_upperbody -> saliency motion centroid -> skin_region ->
-    scene_map_hint -> centered_fallback, applied independently per
-    BaseTimeline segment so framing can change between full-screen and
-    PIP sources within one Short.
+    Segment order of preference is native_portrait -> haar_face ->
+    corner_facecam -> haar_upperbody -> scene_map_hint ->
+    profile_hint -> saliency motion centroid -> skin_region ->
+    centered_fallback, applied independently per BaseTimeline segment
+    so framing can change between full-screen and PIP sources within
+    one Short.
     """
     hint = _validate_hint(speaker_x_hint)
     scene_hint = _validate_scene_hint(scene_map_speaker_x)
@@ -1602,6 +1692,7 @@ def track_speaker_from_segments_detailed(
             resolved_probe = None
     points: list[FaceTrackPoint] = []
     total_counts = {
+        TRACKING_NATIVE_PORTRAIT: 0,
         TRACKING_FACE: 0,
         TRACKING_CORNER: 0,
         TRACKING_UPPERBODY: 0,
@@ -1649,6 +1740,8 @@ def track_speaker_from_segments_detailed(
             scene_map_speaker_x=scene_hint,
             profile_speaker_x=hint,
             probe=resolved_probe,
+            native_portrait=native_portrait,
+            decode_only=decode_only,
         )
         return (
             seg_index,
@@ -1757,6 +1850,8 @@ def track_speaker_from_segments(
     timeout_sec: float | None = None,
     progress_dir: Path | None = None,
     probe: MediaProbe | None = None,
+    native_portrait: bool = False,
+    decode_only: bool = False,
 ) -> tuple[list[FaceTrackPoint], str]:
     """Track speakers over real source segments, in edited (Short) time.
 
@@ -1776,6 +1871,8 @@ def track_speaker_from_segments(
         timeout_sec=timeout_sec,
         progress_dir=progress_dir,
         probe=probe,
+        native_portrait=native_portrait,
+        decode_only=decode_only,
     )
     return points, method
 

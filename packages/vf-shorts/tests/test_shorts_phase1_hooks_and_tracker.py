@@ -1816,3 +1816,200 @@ def test_face_tracker_rawvideo_fallback_without_cv2_uses_saliency(
     assert entry["decode_backend"] == "ffmpeg_rgb"
     assert "decode_error" in entry
     assert points
+
+
+def test_phase2_ffmpeg_png_fallback_after_zero_cv2_and_raw_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import tempfile
+
+    video = tmp_path / "png_fallback.mp4"
+    run_ffmpeg_safe(
+        [
+            find_ffmpeg(),
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=black:s=640x360:d=3:r=10",
+            "-vf",
+            "drawbox=x=220:y=30:w=200:h=150:color=0xD9A066:t=fill",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            str(video),
+        ],
+        timeout=120.0,
+        stage="phase2_png_fallback_video",
+    )
+
+    class _ZeroFrameCapture:
+        def __init__(self, *_args: object, **_kwargs: object) -> None:
+            pass
+
+        def isOpened(self) -> bool:
+            return True
+
+        def get(self, *_args: object, **_kwargs: object) -> float:
+            return 10.0
+
+        def set(self, *_args: object, **_kwargs: object) -> bool:
+            return True
+
+        def read(self) -> tuple[bool, None]:
+            return False, None
+
+        def release(self) -> None:
+            pass
+
+    class _EmptyCascade:
+        def empty(self) -> bool:
+            return False
+
+        def detectMultiScale(self, gray, **_kwargs):
+            del gray
+            return []
+
+    monkeypatch.setattr(face_tracker.cv2, "VideoCapture", _ZeroFrameCapture)
+    monkeypatch.setattr(
+        face_tracker.cv2,
+        "CascadeClassifier",
+        lambda _path: _EmptyCascade(),
+    )
+    monkeypatch.setattr(
+        face_tracker,
+        "_read_frames_ffmpeg_rgb",
+        lambda *_args, **_kwargs: ([], "forced_raw_rgb_failure"),
+    )
+    temp_root = Path(tempfile.gettempdir())
+    before = {path.name for path in temp_root.glob("vf_shorts_frames_*")}
+
+    points, method, tracking = track_speaker_from_segments_detailed(
+        video,
+        [
+            {
+                "source_start_sec": 0.0,
+                "source_end_sec": 3.0,
+                "edited_start_sec": 0.0,
+                "duration_sec": 3.0,
+            }
+        ],
+    )
+
+    after = {path.name for path in temp_root.glob("vf_shorts_frames_*")}
+    entry = tracking[0]
+    assert after == before
+    assert entry["decode_backend"] == "ffmpeg_png"
+    assert entry["frames_decoded"] >= 3
+    assert entry["mean_luma"] > 0.0
+    assert method in {"skin_region", "motion_centroid"}
+    assert entry["tracking_mode"] == "saliency"
+    assert points
+
+
+def test_phase2_invalid_video_raises_media_decode_failed(
+    tmp_path: Path,
+) -> None:
+    corrupt = tmp_path / "corrupt.mp4"
+    corrupt.write_bytes(b"not-a-valid-video")
+
+    with pytest.raises(RuntimeError, match="media_decode_failed"):
+        track_speaker_from_segments_detailed(
+            corrupt,
+            [
+                {
+                    "source_start_sec": 0.0,
+                    "source_end_sec": 2.0,
+                    "edited_start_sec": 0.0,
+                    "duration_sec": 2.0,
+                }
+            ],
+        )
+
+
+def test_phase2_scene_map_hint_has_priority_over_saliency(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    video = _make_testsrc(tmp_path / "scene_priority.mp4")
+
+    class _EmptyCascade:
+        def empty(self) -> bool:
+            return False
+
+        def detectMultiScale(self, gray, **_kwargs):
+            del gray
+            return []
+
+    monkeypatch.setattr(
+        face_tracker.cv2,
+        "CascadeClassifier",
+        lambda _path: _EmptyCascade(),
+    )
+    points, method, tracking = track_speaker_from_segments_detailed(
+        video,
+        [
+            {
+                "source_start_sec": 0.0,
+                "source_end_sec": 3.0,
+                "edited_start_sec": 0.0,
+                "duration_sec": 3.0,
+            }
+        ],
+        scene_map_speaker_x=0.38,
+    )
+    entry = tracking[0]
+    assert method == "scene_map_hint"
+    assert entry["tracking_mode"] == "scene_map_hint"
+    assert entry["tracking_reason"] == (
+        "inherited_scene_map_dominant_speaker_x"
+    )
+    assert entry["frames_decoded"] > 0
+    assert points
+    assert all(point.cx == pytest.approx(0.38) for point in points)
+
+
+def test_phase2_native_portrait_mode_decodes_samples(
+    tmp_path: Path,
+) -> None:
+    video = tmp_path / "native_portrait.mp4"
+    run_ffmpeg_safe(
+        [
+            find_ffmpeg(),
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=blue:s=720x1280:d=2:r=10",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            str(video),
+        ],
+        timeout=120.0,
+        stage="phase2_native_portrait_video",
+    )
+    _points, method, tracking = track_speaker_from_segments_detailed(
+        video,
+        [
+            {
+                "source_start_sec": 0.0,
+                "source_end_sec": 2.0,
+                "edited_start_sec": 0.0,
+                "duration_sec": 2.0,
+            }
+        ],
+        native_portrait=True,
+    )
+    entry = tracking[0]
+    assert method == "native_portrait"
+    assert entry["tracking_method"] == "native_portrait"
+    assert entry["tracking_mode"] == "native_portrait"
+    assert entry["tracking_reason"] == "native_portrait_preserved"
+    assert entry["frames_decoded"] >= 3
+    assert entry["fallback_used"] is False

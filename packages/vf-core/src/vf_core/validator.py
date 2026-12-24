@@ -1319,6 +1319,144 @@ def _playlist_entry_at_zero(playlist: ET.Element) -> ET.Element | None:
     return None
 
 
+def _payload_declares_full_broll(payload: object) -> bool:
+    if not isinstance(payload, dict):
+        return False
+    if payload.get("allow_v2_at_zero") is True:
+        return True
+    if payload.get("full_cover") is True or payload.get("hide_v1") is True:
+        return True
+    for key in ("coverage_mode", "broll_coverage_mode", "coverage"):
+        raw = payload.get(key)
+        if not isinstance(raw, str):
+            continue
+        normalized = raw.strip().lower().replace("-", "_")
+        if normalized in {
+            "full",
+            "full_cover",
+            "fullcover",
+            "full_coverage",
+            "100_broll",
+            "100broll",
+        }:
+            return True
+    return False
+
+
+def _json_declares_full_broll(path: Path) -> bool:
+    try:
+        if not path.is_file() or path.stat().st_size > 2_000_000:
+            return False
+        payload = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return False
+    if _payload_declares_full_broll(payload):
+        return True
+    if not isinstance(payload, dict):
+        return False
+    for key in ("meta", "recipe", "plan", "broll", "config", "settings"):
+        nested = payload.get(key)
+        if _payload_declares_full_broll(nested):
+            return True
+    return False
+
+
+def _text_declares_full_broll(path: Path) -> bool:
+    try:
+        if not path.is_file() or path.stat().st_size > 500_000:
+            return False
+        text = path.read_text(encoding="utf-8-sig")
+    except (OSError, UnicodeError):
+        return False
+    if re.search(
+        r'"?(?:broll_)?coverage_mode"?\s*[:=]\s*"?(?:full|full_cover|'
+        r'full_coverage|100_broll)"?',
+        text,
+        re.IGNORECASE,
+    ):
+        return True
+    if re.search(
+        r'"?coverage_mode"?\s*[:=]\s*"?(?:full|full_cover|full_coverage|'
+        r'100_broll)"?',
+        text,
+        re.IGNORECASE,
+    ):
+        return True
+    return bool(
+        re.search(
+            r'"allow_v2_at_zero"\s*:\s*true',
+            text,
+            re.IGNORECASE,
+        )
+    )
+
+
+def _declares_full_broll_coverage(
+    job: dict[str, Any],
+    manifests: list[tuple[str, Path, dict[str, Any]]],
+    bases: list[Path],
+) -> bool:
+    for payload in (job, job.get("meta")):
+        if _payload_declares_full_broll(payload):
+            return True
+    profile_name = job.get("channel_profile")
+    if isinstance(profile_name, str) and profile_name.strip():
+        try:
+            from .profiles import load_channel_profile
+
+            search_from = next((base for base in bases if base.is_dir()), None)
+            profile = load_channel_profile(
+                profile_name.strip(),
+                search_from=search_from,
+            )
+            if (
+                str(profile.broll_coverage_mode) == "full_cover"
+                or bool(profile.hide_v1)
+            ):
+                return True
+        except Exception:  # noqa: BLE001 - unknown profile is non-blocking
+            pass
+    for _stage, _manifest_path, payload in manifests:
+        if _payload_declares_full_broll(payload):
+            return True
+        if isinstance(payload, dict):
+            for key in ("meta", "recipe", "plan", "broll", "config"):
+                if _payload_declares_full_broll(payload.get(key)):
+                    return True
+    candidate_names = (
+        "recipe.json",
+        "recipe_spec.json",
+        "recipe.md",
+        "channel_profile.json",
+        "project.json",
+        "edit_plan.json",
+        "plan.json",
+        "studio_state.json",
+        "showcase_report.json",
+        "run_summary.json",
+    )
+    seen: set[Path] = set()
+    for base in bases[:2]:
+        for name in candidate_names:
+            candidate = base / name
+            if candidate in seen:
+                continue
+            seen.add(candidate)
+            if candidate.suffix.lower() == ".md":
+                if _text_declares_full_broll(candidate):
+                    return True
+            elif _json_declares_full_broll(candidate):
+                return True
+        if base.is_dir():
+            for candidate in sorted(base.glob("recipe*.md"))[:4]:
+                if candidate in seen:
+                    continue
+                seen.add(candidate)
+                if _text_declares_full_broll(candidate):
+                    return True
+    return False
+
+
 def _unplanned_v2_overlay_at_zero(
     *,
     root: ET.Element | None,
@@ -1326,6 +1464,8 @@ def _unplanned_v2_overlay_at_zero(
     manifests: list[tuple[str, Path, dict[str, Any]]],
     bases: list[Path],
 ) -> bool:
+    if _declares_full_broll_coverage(job, manifests, bases):
+        return False
     allowed_paths: set[str] = set()
     shorts_stage_has_assets = False
     for stage, manifest_path, payload in manifests:

@@ -49,6 +49,7 @@ def main(argv: list[str] | None = None) -> int:
     create_parser.add_argument(
         "--layout",
         choices=(
+            "auto",
             "full_face",
             "split_screen",
             "screen_speaker_split",

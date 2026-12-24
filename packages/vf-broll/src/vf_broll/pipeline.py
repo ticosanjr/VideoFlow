@@ -82,6 +82,7 @@ from .slot_selector import (
     DEFAULT_ANCHOR_LEAD_SEC,
     MAX_ANCHOR_LEAD_SEC,
     _pick_anchor_word,
+    enforce_broll_spacing,
 )
 
 
@@ -2487,6 +2488,391 @@ def _close_full_cover_gaps(
     return closed
 
 
+def _resolved_broll_local(raw: str, output: Path) -> Path | None:
+    if not raw.strip():
+        return None
+    path = Path(raw).expanduser()
+    if not path.is_absolute():
+        path = output / path
+    try:
+        resolved = path.resolve()
+    except OSError:
+        resolved = path
+    return resolved if resolved.is_file() else None
+
+
+def _descriptor_for_local(
+    local: Path,
+    *,
+    kind: str = "",
+    candidate_id: str = "",
+    provider: str = "local",
+    creator: str = "",
+    license_name: str = "local_curated",
+    license_version: str = "",
+    source_url: str = "",
+    title: str = "",
+    query: str = "",
+    vault_asset_id: int = 0,
+    peak_frame_ms: int = 0,
+    has_alpha: bool = False,
+    tags: Sequence[str] = (),
+    use_vault_broll: bool = False,
+) -> dict[str, Any]:
+    suffix = local.suffix.lower()
+    if suffix in {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif"}:
+        resolved_kind = "image"
+    elif suffix in {".mp4", ".mkv", ".mov", ".webm", ".avi", ".m4v"}:
+        resolved_kind = "video"
+    else:
+        resolved_kind = kind if kind in {"video", "image"} else "video"
+    if kind in {"video", "image"} and suffix in {
+        ".png",
+        ".jpg",
+        ".jpeg",
+        ".webp",
+        ".bmp",
+        ".gif",
+        ".mp4",
+        ".mkv",
+        ".mov",
+        ".webm",
+        ".avi",
+        ".m4v",
+    }:
+        resolved_kind = kind
+    return {
+        "local_path": str(local),
+        "kind": resolved_kind,
+        "candidate_id": candidate_id,
+        "provider": provider or "local",
+        "creator": creator,
+        "license": license_name or "local_curated",
+        "license_version": license_version,
+        "source_url": source_url,
+        "title": title or local.stem,
+        "query": query,
+        "vault_asset_id": max(0, int(vault_asset_id or 0)),
+        "peak_frame_ms": max(0, int(peak_frame_ms or 0)),
+        "has_alpha": bool(has_alpha),
+        "tags": [str(tag) for tag in tags],
+        "use_vault_broll": bool(use_vault_broll),
+        "source_in_sec": 0.0,
+    }
+
+
+def _asset_descriptors_from_placements(
+    placements: Sequence[BrollPlacement],
+    output: Path,
+) -> list[dict[str, Any]]:
+    descriptors: list[dict[str, Any]] = []
+    for placement in placements:
+        local = _resolved_broll_local(placement.local_path, output)
+        if local is None:
+            continue
+        descriptors.append(
+            _descriptor_for_local(
+                local,
+                kind=placement.kind,
+                candidate_id=placement.candidate_id,
+                provider=placement.provider,
+                creator=placement.creator,
+                license_name=placement.license,
+                license_version=placement.license_version,
+                source_url=placement.source_url,
+                title=placement.title,
+                query=placement.query,
+                vault_asset_id=placement.vault_asset_id,
+                peak_frame_ms=placement.peak_frame_ms,
+                has_alpha=placement.has_alpha,
+                tags=placement.tags,
+                use_vault_broll=placement.use_vault_broll,
+            )
+        )
+    return descriptors
+
+
+def _asset_descriptors_from_catalog(
+    catalog: Mapping[str, Mapping[str, Any]],
+    output: Path,
+) -> list[dict[str, Any]]:
+    descriptors: list[dict[str, Any]] = []
+    for candidate_id, entry in catalog.items():
+        if not isinstance(entry, Mapping):
+            continue
+        local = _resolved_broll_local(
+            str(entry.get("local_path") or ""),
+            output,
+        )
+        if local is None:
+            continue
+        try:
+            vault_id = int(entry.get("asset_id") or 0)
+        except (TypeError, ValueError):
+            vault_id = 0
+        try:
+            peak = int(entry.get("peak_frame_ms") or 0)
+        except (TypeError, ValueError):
+            peak = 0
+        raw_tags = entry.get("tags")
+        tags = (
+            [str(tag) for tag in raw_tags if str(tag).strip()]
+            if isinstance(raw_tags, list)
+            else []
+        )
+        descriptors.append(
+            _descriptor_for_local(
+                local,
+                kind=str(entry.get("kind") or ""),
+                candidate_id=str(candidate_id),
+                provider=str(entry.get("provider") or "local"),
+                creator=str(entry.get("creator") or ""),
+                license_name=str(entry.get("license") or "local_curated"),
+                license_version=str(entry.get("license_version") or ""),
+                source_url=str(entry.get("source_url") or ""),
+                title=str(entry.get("title") or ""),
+                query=str(entry.get("query") or ""),
+                vault_asset_id=vault_id,
+                peak_frame_ms=peak,
+                has_alpha=bool(entry.get("has_alpha", False)),
+                tags=tags,
+                use_vault_broll=bool(
+                    entry.get("use_vault_broll", vault_id > 0)
+                ),
+            )
+        )
+    return descriptors
+
+
+def _asset_descriptors_from_vault_db(
+    output: Path,
+    *,
+    job_path: Path,
+    catalog: Mapping[str, Mapping[str, Any]],
+    vault_data_dir: str | Path | None,
+) -> list[dict[str, Any]]:
+    try:
+        data_dir = _resolve_broll_vault_data_dir(
+            vault_data_dir,
+            job_path=job_path,
+            catalog=catalog,
+        )
+    except Exception:  # noqa: BLE001 - optional pool enrichment
+        return []
+    db_path = Path(data_dir) / "broll.db"
+    if not db_path.is_file():
+        return []
+    descriptors: list[dict[str, Any]] = []
+    try:
+        with sqlite3.connect(
+            f"file:{db_path.as_posix()}?mode=ro",
+            uri=True,
+        ) as connection:
+            rows = connection.execute(
+                "SELECT id, file_path, source_url, media_type, title, "
+                "has_alpha FROM assets WHERE status = 'approved' "
+                "AND media_type IN ('video', 'image') ORDER BY id"
+            ).fetchall()
+    except sqlite3.Error:
+        return []
+    for row in rows:
+        asset_id = int(row[0] or 0)
+        local = _resolved_broll_local(str(row[1] or ""), output)
+        if local is None:
+            continue
+        descriptors.append(
+            _descriptor_for_local(
+                local,
+                kind=str(row[3] or ""),
+                candidate_id=f"vault-{asset_id}" if asset_id > 0 else "",
+                provider="vf_vault",
+                creator="",
+                license_name="local_curated",
+                license_version="",
+                source_url=str(row[2] or ""),
+                title=str(row[4] or ""),
+                vault_asset_id=asset_id,
+                has_alpha=bool(row[5]),
+                use_vault_broll=True,
+            )
+        )
+    return descriptors
+
+
+def _asset_descriptors_from_source_slices(
+    output: Path,
+    source_paths: Sequence[Path],
+    *,
+    max_slots: int,
+    warnings_out: list[str] | None = None,
+) -> list[dict[str, Any]]:
+    if not source_paths:
+        return []
+    from .source_slicer import slice_broll_source
+
+    slice_root = output / "broll_source_slices"
+    try:
+        slice_root.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return []
+    max_clips = max(12, min(48, max(12, int(max_slots))))
+    descriptors: list[dict[str, Any]] = []
+    for source in source_paths:
+        if not source.is_file():
+            continue
+        try:
+            sliced = slice_broll_source(
+                source,
+                slice_root,
+                min_sec=3.0,
+                max_sec=6.0,
+                max_clips=max_clips,
+                query="full_cover",
+            )
+        except (CoreMediaError, OSError, ValueError) as exc:
+            if warnings_out is not None:
+                warning = (
+                    f"broll_full_pool_slice_failed:{source.name}:"
+                    f"{type(exc).__name__}"
+                )
+                if warning not in warnings_out:
+                    warnings_out.append(warning)
+            continue
+        for candidate in sliced:
+            local = _resolved_broll_local(candidate.local_path, output)
+            if local is None:
+                continue
+            descriptors.append(
+                _descriptor_for_local(
+                    local,
+                    kind="video",
+                    candidate_id=candidate.candidate_id,
+                    provider="local",
+                    creator="",
+                    license_name="local_curated",
+                    license_version="local_source",
+                    source_url=str(source.resolve()),
+                    title=candidate.title,
+                    query=candidate.query or "full_cover",
+                    has_alpha=False,
+                )
+            )
+    return descriptors
+
+
+def _interleave_pool_by_kind(
+    descriptors: Sequence[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    videos = [item for item in descriptors if item.get("kind") == "video"]
+    images = [item for item in descriptors if item.get("kind") == "image"]
+    others = [
+        item
+        for item in descriptors
+        if item.get("kind") not in {"video", "image"}
+    ]
+    ordered: list[dict[str, Any]] = []
+    index_video = 0
+    index_image = 0
+    while index_video < len(videos) or index_image < len(images):
+        if index_video < len(videos):
+            ordered.append(videos[index_video])
+            index_video += 1
+        if index_image < len(images):
+            ordered.append(images[index_image])
+            index_image += 1
+    ordered.extend(others)
+    return ordered
+
+
+def _rebalance_full_cover_placements(
+    placements: list[BrollPlacement],
+    *,
+    output: Path,
+    catalog: Mapping[str, Mapping[str, Any]],
+    job_path: Path,
+    source_paths: Sequence[Path],
+    vault_data_dir: str | Path | None,
+    warnings_out: list[str] | None = None,
+) -> list[BrollPlacement]:
+    if not placements:
+        return placements
+    current_keys = [
+        str(_resolved_broll_local(item.local_path, output) or item.local_path)
+        for item in placements
+    ]
+    if len(set(current_keys)) >= len(placements):
+        return placements
+    candidates: list[dict[str, Any]] = []
+    candidates.extend(
+        _asset_descriptors_from_placements(placements, output)
+    )
+    candidates.extend(
+        _asset_descriptors_from_catalog(catalog, output)
+    )
+    candidates.extend(
+        _asset_descriptors_from_vault_db(
+            output,
+            job_path=job_path,
+            catalog=catalog,
+            vault_data_dir=vault_data_dir,
+        )
+    )
+    candidates.extend(
+        _asset_descriptors_from_source_slices(
+            output,
+            source_paths,
+            max_slots=len(placements),
+            warnings_out=warnings_out,
+        )
+    )
+    deduped: dict[str, dict[str, Any]] = {}
+    for item in candidates:
+        key = str(item.get("local_path") or "")
+        if key and key not in deduped:
+            deduped[key] = item
+    pool = _interleave_pool_by_kind(list(deduped.values()))
+    if not pool:
+        return placements
+    slot_count = len(placements)
+    if len(pool) >= slot_count:
+        assignment = pool[:slot_count]
+    else:
+        assignment = [pool[index % len(pool)] for index in range(slot_count)]
+    rebalanced: list[BrollPlacement] = []
+    for index, (template, asset) in enumerate(
+        zip(placements, assignment, strict=False)
+    ):
+        asset_id = template.asset_id or f"broll_{index:02d}"
+        rebalanced.append(
+            template.model_copy(
+                update={
+                    "asset_id": asset_id,
+                    "candidate_id": str(asset.get("candidate_id") or ""),
+                    "local_path": str(asset.get("local_path") or ""),
+                    "kind": asset.get("kind") or template.kind,
+                    "source_in_sec": 0.0,
+                    "provider": str(asset.get("provider") or "local"),
+                    "creator": str(asset.get("creator") or ""),
+                    "license": str(asset.get("license") or "local_curated"),
+                    "license_version": str(
+                        asset.get("license_version") or ""
+                    ),
+                    "source_url": str(asset.get("source_url") or ""),
+                    "title": str(asset.get("title") or ""),
+                    "query": str(asset.get("query") or ""),
+                    "vault_asset_id": int(asset.get("vault_asset_id") or 0),
+                    "peak_frame_ms": int(asset.get("peak_frame_ms") or 0),
+                    "has_alpha": bool(asset.get("has_alpha", False)),
+                    "tags": list(asset.get("tags") or []),
+                    "use_vault_broll": bool(
+                        asset.get("use_vault_broll", False)
+                    ),
+                }
+            )
+        )
+    return rebalanced
+
+
 def _placement_source_window(
     placement: BrollPlacement,
 ) -> tuple[float, float]:
@@ -2673,21 +3059,30 @@ def apply_broll_project(
     parsed, _overlap_warnings = _resolve_v2_overlaps(
         parsed, min_gap_sec=0.0 if is_full_cover else 0.10
     )
-    if is_full_cover:
-        parsed = _close_full_cover_gaps(
-            parsed,
-            float(transcript.edited_duration_sec) if transcript is not None else 0.0,
-        )
     base = _load_base_timeline(job, job_path)
     profile = base.profile
+    project_duration = (
+        float(transcript.edited_duration_sec)
+        if transcript is not None
+        else float(base.edited_duration_sec or 0.0)
+    )
+    if project_duration > 0.0:
+        parsed = enforce_broll_spacing(
+            parsed,
+            project_duration,
+            max_gap_sec=35.0,
+            min_gap_sec=3.0,
+            coverage_mode="full" if is_full_cover else "standard",
+            preserve_gap_below_sec=(
+                0.0 if is_full_cover or project_duration >= 120.0 else 0.25
+            ),
+        )
+    if is_full_cover:
+        parsed = _close_full_cover_gaps(parsed, project_duration)
     scene_map = load_scene_map(job)
     repositioned_slots: list[dict[str, Any]] = []
     if avoid_screen_recording and scene_map is not None:
-        screen_duration = (
-            float(transcript.edited_duration_sec)
-            if transcript is not None
-            else float(base.edited_duration_sec)
-        )
+        screen_duration = project_duration
         parsed, _screen_warnings, repositioned_slots = (
             _reposition_placements_out_of_screen(
                 parsed,
@@ -2696,6 +3091,26 @@ def apply_broll_project(
             )
         )
         _overlap_warnings.extend(_screen_warnings)
+        if project_duration > 0.0 and not is_full_cover:
+            screen_blocked: list[tuple[float, float]] = []
+            if scene_map is not None:
+                screen_blocked = [
+                    (float(segment.start_sec), float(segment.end_sec))
+                    for segment in scene_map.segments
+                    if segment.is_screen_recording
+                    and float(segment.end_sec) > float(segment.start_sec)
+                ]
+            parsed = enforce_broll_spacing(
+                parsed,
+                project_duration,
+                max_gap_sec=35.0,
+                min_gap_sec=3.0,
+                coverage_mode="standard",
+                blocked_ranges=screen_blocked or None,
+                preserve_gap_below_sec=(
+                    0.0 if project_duration >= 120.0 else 0.25
+                ),
+            )
     if any(placement.pip_narrator for placement in parsed):
         resolved_pip: list[BrollPlacement] = []
         pip_face_box_cache: dict[str, list[float]] = {}
@@ -2718,6 +3133,16 @@ def apply_broll_project(
             resolved_pip.append(placement)
         parsed = resolved_pip
     catalog = _load_broll_catalogs(output, job_path)
+    if is_full_cover:
+        parsed = _rebalance_full_cover_placements(
+            parsed,
+            output=output,
+            catalog=catalog,
+            job_path=job_path,
+            source_paths=source_broll_paths_from_job_state(job),
+            vault_data_dir=vault_data_dir,
+            warnings_out=_overlap_warnings,
+        )
     resolved: list[tuple[BrollPlacement, Path]] = []
     image_promotion_warnings: list[str] = []
     used_image_candidate_ids: set[str] = set()
@@ -2889,8 +3314,8 @@ def apply_broll_project(
         errors: dict[int, BaseException] = {}
         with ThreadPoolExecutor(
             max_workers=min(
-                6,
-                os.cpu_count() or 4,
+                4,
+                os.cpu_count() or 2,
                 len(tasks),
             )
         ) as executor:

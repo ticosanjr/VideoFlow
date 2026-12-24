@@ -3031,7 +3031,8 @@ def test_apply_v1_camera_fx_heals_flash_gap_and_audits_clean(
         ],
         profile,
     )
-    assert len(single_frame[1].transform_keyframes) == 1
+    # Micro clips <= 0.50 s must never receive camera_fx keyframes.
+    assert single_frame[1].transform_keyframes == []
     preserved = _heal_camera_fx_flash_gaps(
         [
             transformed_prev,
