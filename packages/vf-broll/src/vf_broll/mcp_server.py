@@ -686,6 +686,8 @@ def broll_apply_impl(
     avoid_screen_recording: bool = True,
     full_cover: bool = False,
     reject_duplicates: bool = False,
+    shared_cache_dir: str = "",
+    forbid_any_source_reuse: bool = False,
 ) -> dict[str, Any]:
     """Apply approved B-roll placements to a cumulative Kdenlive project."""
     result = apply_broll_project(
@@ -702,6 +704,8 @@ def broll_apply_impl(
         avoid_screen_recording=avoid_screen_recording,
         full_cover=full_cover,
         reject_duplicates=reject_duplicates,
+        shared_cache_dir=shared_cache_dir or None,
+        forbid_any_source_reuse=forbid_any_source_reuse,
     )
     return {"ok": True, **result.model_dump()}
 
@@ -721,6 +725,8 @@ def broll_apply(
     avoid_screen_recording: bool = True,
     full_cover: bool = False,
     reject_duplicates: bool = False,
+    shared_cache_dir: str = "",
+    forbid_any_source_reuse: bool = False,
 ) -> dict[str, Any]:
     """Apply approved B-roll placements to a cumulative Kdenlive project."""
     return broll_apply_impl(
@@ -737,6 +743,8 @@ def broll_apply(
         avoid_screen_recording=avoid_screen_recording,
         full_cover=full_cover,
         reject_duplicates=reject_duplicates,
+        shared_cache_dir=shared_cache_dir,
+        forbid_any_source_reuse=forbid_any_source_reuse,
     )
 
 

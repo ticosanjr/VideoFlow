@@ -39,7 +39,7 @@ from vf_core import (
 ROOT = Path(__file__).resolve().parent.parent
 RECIPE_SLUG = "teste_completo"
 SAMPLE_RATE = 48000
-FIXTURE_VERSION = 5
+FIXTURE_VERSION = 6
 BROLL_WIDTH = 1920
 BROLL_HEIGHT = 1080
 SHOWCASE_CAPTION_STYLE_ROTATION: tuple[str, ...] = (
@@ -191,8 +191,12 @@ SFX_SPECS: tuple[dict[str, Any], ...] = (
         "tag": "sfx:whoosh",
         "category": "whoosh",
         "duration_sec": 0.8,
-        "peak_offset_sec": 0.25,
+        "peak_offset_sec": 0.4,
         "base_hz": 880.0,
+        "noise_mix": 0.55,
+        "envelope_power": 1.4,
+        "sweep_low": 0.6,
+        "sweep_high": 1.4,
     },
     {
         "key": "sfx_whoosh_2",
@@ -201,8 +205,68 @@ SFX_SPECS: tuple[dict[str, Any], ...] = (
         "tag": "sfx:whoosh",
         "category": "whoosh",
         "duration_sec": 0.65,
-        "peak_offset_sec": 0.20,
+        "peak_offset_sec": 0.32,
         "base_hz": 990.0,
+        "noise_mix": 0.42,
+        "envelope_power": 1.8,
+        "sweep_low": 0.7,
+        "sweep_high": 1.6,
+    },
+    {
+        "key": "sfx_whoosh_3",
+        "filename": "sfx_whoosh_3.wav",
+        "title": "Showcase SFX Whoosh 3",
+        "tag": "sfx:whoosh",
+        "category": "whoosh",
+        "duration_sec": 0.55,
+        "peak_offset_sec": 0.24,
+        "base_hz": 640.0,
+        "noise_mix": 0.68,
+        "envelope_power": 1.1,
+        "sweep_low": 0.45,
+        "sweep_high": 1.15,
+    },
+    {
+        "key": "sfx_whoosh_4",
+        "filename": "sfx_whoosh_4.wav",
+        "title": "Showcase SFX Whoosh 4",
+        "tag": "sfx:whoosh",
+        "category": "whoosh",
+        "duration_sec": 0.95,
+        "peak_offset_sec": 0.5,
+        "base_hz": 1180.0,
+        "noise_mix": 0.32,
+        "envelope_power": 2.0,
+        "sweep_low": 0.8,
+        "sweep_high": 1.9,
+    },
+    {
+        "key": "sfx_whoosh_5",
+        "filename": "sfx_whoosh_5.wav",
+        "title": "Showcase SFX Whoosh 5",
+        "tag": "sfx:whoosh",
+        "category": "whoosh",
+        "duration_sec": 0.72,
+        "peak_offset_sec": 0.22,
+        "base_hz": 760.0,
+        "noise_mix": 0.78,
+        "envelope_power": 0.9,
+        "sweep_low": 0.5,
+        "sweep_high": 1.05,
+    },
+    {
+        "key": "sfx_whoosh_6",
+        "filename": "sfx_whoosh_6.wav",
+        "title": "Showcase SFX Whoosh 6",
+        "tag": "sfx:whoosh",
+        "category": "whoosh",
+        "duration_sec": 0.86,
+        "peak_offset_sec": 0.52,
+        "base_hz": 1320.0,
+        "noise_mix": 0.48,
+        "envelope_power": 1.65,
+        "sweep_low": 0.72,
+        "sweep_high": 1.5,
     },
     {
         "key": "sfx_pop",
@@ -213,6 +277,9 @@ SFX_SPECS: tuple[dict[str, Any], ...] = (
         "duration_sec": 0.36,
         "peak_offset_sec": 0.04,
         "base_hz": 620.0,
+        "decay": 7.5,
+        "noise_mix": 0.0,
+        "pitch_drop": 0.08,
     },
     {
         "key": "sfx_pop_2",
@@ -223,26 +290,61 @@ SFX_SPECS: tuple[dict[str, Any], ...] = (
         "duration_sec": 0.28,
         "peak_offset_sec": 0.03,
         "base_hz": 740.0,
+        "decay": 9.5,
+        "noise_mix": 0.04,
+        "pitch_drop": 0.12,
     },
     {
-        "key": "sfx_impact",
-        "filename": "sfx_impact.wav",
-        "title": "Showcase SFX Impact",
-        "tag": "sfx:impact",
-        "category": "hit",
-        "duration_sec": 0.7,
+        "key": "sfx_pop_3",
+        "filename": "sfx_pop_3.wav",
+        "title": "Showcase SFX Pop 3",
+        "tag": "sfx:pop",
+        "category": "pop",
+        "duration_sec": 0.42,
         "peak_offset_sec": 0.05,
-        "base_hz": 110.0,
+        "base_hz": 510.0,
+        "decay": 6.2,
+        "noise_mix": 0.02,
+        "pitch_drop": 0.04,
     },
     {
-        "key": "sfx_hit_2",
-        "filename": "sfx_hit_2.wav",
-        "title": "Showcase SFX Hit 2",
-        "tag": "sfx:impact",
-        "category": "hit",
-        "duration_sec": 0.55,
+        "key": "sfx_pop_4",
+        "filename": "sfx_pop_4.wav",
+        "title": "Showcase SFX Pop 4",
+        "tag": "sfx:pop",
+        "category": "pop",
+        "duration_sec": 0.24,
+        "peak_offset_sec": 0.025,
+        "base_hz": 860.0,
+        "decay": 11.0,
+        "noise_mix": 0.08,
+        "pitch_drop": 0.16,
+    },
+    {
+        "key": "sfx_pop_5",
+        "filename": "sfx_pop_5.wav",
+        "title": "Showcase SFX Pop 5",
+        "tag": "sfx:pop",
+        "category": "pop",
+        "duration_sec": 0.33,
         "peak_offset_sec": 0.04,
-        "base_hz": 132.0,
+        "base_hz": 430.0,
+        "decay": 8.2,
+        "noise_mix": 0.05,
+        "pitch_drop": 0.06,
+    },
+    {
+        "key": "sfx_pop_6",
+        "filename": "sfx_pop_6.wav",
+        "title": "Showcase SFX Pop 6",
+        "tag": "sfx:pop",
+        "category": "pop",
+        "duration_sec": 0.38,
+        "peak_offset_sec": 0.035,
+        "base_hz": 690.0,
+        "decay": 9.0,
+        "noise_mix": 0.10,
+        "pitch_drop": 0.10,
     },
     {
         "key": "sfx_click",
@@ -253,6 +355,8 @@ SFX_SPECS: tuple[dict[str, Any], ...] = (
         "duration_sec": 0.22,
         "peak_offset_sec": 0.01,
         "base_hz": 1400.0,
+        "decay": 16.0,
+        "noise_mix": 0.0,
     },
     {
         "key": "sfx_click_2",
@@ -263,6 +367,104 @@ SFX_SPECS: tuple[dict[str, Any], ...] = (
         "duration_sec": 0.18,
         "peak_offset_sec": 0.01,
         "base_hz": 1750.0,
+        "decay": 19.0,
+        "noise_mix": 0.05,
+    },
+    {
+        "key": "sfx_click_3",
+        "filename": "sfx_click_3.wav",
+        "title": "Showcase SFX Click 3",
+        "tag": "sfx:click",
+        "category": "click",
+        "duration_sec": 0.13,
+        "peak_offset_sec": 0.008,
+        "base_hz": 2250.0,
+        "decay": 24.0,
+        "noise_mix": 0.12,
+    },
+    {
+        "key": "sfx_click_4",
+        "filename": "sfx_click_4.wav",
+        "title": "Showcase SFX Click 4",
+        "tag": "sfx:click",
+        "category": "click",
+        "duration_sec": 0.24,
+        "peak_offset_sec": 0.012,
+        "base_hz": 1180.0,
+        "decay": 13.0,
+        "noise_mix": 0.02,
+    },
+    {
+        "key": "sfx_impact",
+        "filename": "sfx_impact.wav",
+        "title": "Showcase SFX Impact",
+        "tag": "sfx:impact",
+        "category": "hit",
+        "duration_sec": 0.7,
+        "peak_offset_sec": 0.05,
+        "base_hz": 110.0,
+        "decay": 4.2,
+        "noise_mix": 0.22,
+    },
+    {
+        "key": "sfx_hit_2",
+        "filename": "sfx_hit_2.wav",
+        "title": "Showcase SFX Hit 2",
+        "tag": "sfx:impact",
+        "category": "hit",
+        "duration_sec": 0.55,
+        "peak_offset_sec": 0.04,
+        "base_hz": 132.0,
+        "decay": 5.0,
+        "noise_mix": 0.30,
+    },
+    {
+        "key": "sfx_hit_3",
+        "filename": "sfx_hit_3.wav",
+        "title": "Showcase SFX Hit 3",
+        "tag": "sfx:impact",
+        "category": "hit",
+        "duration_sec": 0.85,
+        "peak_offset_sec": 0.06,
+        "base_hz": 86.0,
+        "decay": 3.6,
+        "noise_mix": 0.16,
+    },
+    {
+        "key": "sfx_hit_4",
+        "filename": "sfx_hit_4.wav",
+        "title": "Showcase SFX Hit 4",
+        "tag": "sfx:impact",
+        "category": "hit",
+        "duration_sec": 0.48,
+        "peak_offset_sec": 0.035,
+        "base_hz": 164.0,
+        "decay": 5.8,
+        "noise_mix": 0.36,
+    },
+    {
+        "key": "sfx_click_5",
+        "filename": "sfx_click_5.wav",
+        "title": "Showcase SFX Click 5",
+        "tag": "sfx:click",
+        "category": "click",
+        "duration_sec": 0.16,
+        "peak_offset_sec": 0.009,
+        "base_hz": 2600.0,
+        "decay": 27.0,
+        "noise_mix": 0.16,
+    },
+    {
+        "key": "sfx_click_6",
+        "filename": "sfx_click_6.wav",
+        "title": "Showcase SFX Click 6",
+        "tag": "sfx:click",
+        "category": "click",
+        "duration_sec": 0.20,
+        "peak_offset_sec": 0.010,
+        "base_hz": 1600.0,
+        "decay": 17.0,
+        "noise_mix": 0.08,
     },
 )
 
@@ -624,33 +826,69 @@ def _generate_sfx_wave(path: Path, spec: dict[str, Any], index: int) -> Path:
     total = max(1, int(round(duration * SAMPLE_RATE)))
     category = str(spec.get("category") or "whoosh")
     base_hz = float(spec.get("base_hz") or 440.0)
-    rng = random.Random(1000 + index)
+    noise_mix = float(spec.get("noise_mix", 0.55 if category == "whoosh" else 0.22))
+    decay = float(
+        spec.get(
+            "decay",
+            7.5 if category == "pop" else 4.2 if category in {"impact", "hit"} else 16.0,
+        )
+    )
+    envelope_power = float(spec.get("envelope_power") or 1.4)
+    sweep_low = float(spec.get("sweep_low") or 0.6)
+    sweep_high = float(spec.get("sweep_high") or 1.4)
+    pitch_drop = float(spec.get("pitch_drop") or 0.0)
+    tone_mix = max(0.0, 1.0 - min(1.0, max(0.0, noise_mix)))
+    rng = random.Random(1000 + index * 7919)
     left = array("h")
     right = array("h")
+    two_pi = 2.0 * math.pi
     for sample_index in range(total):
         t = sample_index / SAMPLE_RATE
         progress = t / max(0.001, duration)
         if category == "whoosh":
-            envelope = math.sin(math.pi * progress) ** 1.4
+            envelope = math.sin(math.pi * progress) ** envelope_power
             noise = rng.uniform(-1.0, 1.0)
-            sweep = math.sin(2.0 * math.pi * (base_hz * (0.6 + 0.8 * progress)) * t)
-            value = (0.55 * noise + 0.45 * sweep) * envelope * 0.72
-            pan = 0.35 * math.sin(2.0 * math.pi * progress)
+            sweep_hz = base_hz * (
+                sweep_low + (sweep_high - sweep_low) * progress
+            )
+            sweep = math.sin(two_pi * sweep_hz * t)
+            value = (
+                noise_mix * noise + tone_mix * sweep
+            ) * envelope * 0.72
+            pan = 0.35 * math.sin(two_pi * progress)
         elif category == "pop":
-            envelope = math.exp(-progress * 7.5)
-            value = math.sin(2.0 * math.pi * base_hz * t) * envelope * 0.85
+            envelope = math.exp(-progress * decay)
+            freq = base_hz * max(0.3, 1.0 - pitch_drop * progress)
+            value = math.sin(two_pi * freq * t) * envelope * 0.85
+            if noise_mix > 0.0:
+                value += (
+                    noise_mix
+                    * rng.uniform(-1.0, 1.0)
+                    * math.exp(-progress * decay * 2.2)
+                    * 0.35
+                )
             pan = 0.0
         elif category in {"impact", "hit"}:
-            envelope = math.exp(-progress * 4.2)
-            noise = rng.uniform(-1.0, 1.0) * math.exp(-progress * 12.0)
+            envelope = math.exp(-progress * decay)
+            noise = (
+                rng.uniform(-1.0, 1.0)
+                * math.exp(-progress * decay * 2.8)
+            )
             value = (
-                0.78 * math.sin(2.0 * math.pi * base_hz * t)
-                + 0.22 * noise
+                tone_mix * math.sin(two_pi * base_hz * t)
+                + noise_mix * noise
             ) * envelope * 0.9
             pan = 0.0
         else:
-            envelope = math.exp(-progress * 16.0)
-            value = math.sin(2.0 * math.pi * base_hz * t) * envelope * 0.8
+            envelope = math.exp(-progress * decay)
+            noise = (
+                rng.uniform(-1.0, 1.0)
+                * math.exp(-progress * decay * 2.0)
+            )
+            value = (
+                tone_mix * math.sin(two_pi * base_hz * t)
+                + noise_mix * noise
+            ) * envelope * 0.8
             pan = 0.0
         # Tiny fade edges guarantee clean tails.
         edge = min(1.0, t / 0.005, max(0.0, duration - t) / 0.012)
@@ -881,7 +1119,7 @@ def _ffmpeg_media(
         accent="#22d3ee",
         shape="bars",
     )
-    # Eight distinct SFX (2 variants per category) and two music beds.
+    # 22 distinct SFX variations (6 whoosh/pop/click + 4 hit) and 2 music beds.
     for index, spec in enumerate(SFX_SPECS):
         _generate_sfx_wave(paths[str(spec["key"])], spec, index)
     for index, spec in enumerate(MUSIC_SPECS):

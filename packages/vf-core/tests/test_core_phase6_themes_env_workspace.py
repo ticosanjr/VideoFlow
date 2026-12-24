@@ -2743,3 +2743,102 @@ def test_extract_chapters_missing_speech_only_emits_inicio(
         encoding="utf-8",
     )
     assert extract_chapters_from_job(job_path) == [("00:00", "Início")]
+
+
+def test_extract_chapters_stopwords_and_last_20s_guard(tmp_path: Path) -> None:
+    from vf_core.workspace import (
+        _PT_TRAILING_STOPWORDS_FOLDED,
+        _chapter_words,
+        _fold_chapter_token,
+        extract_chapters_from_job,
+    )
+
+    transcript_path = tmp_path / "edited_transcript.json"
+    transcript_path.write_text(
+        json.dumps(
+            {
+                "edited_duration_sec": 300.0,
+                "sentences": [
+                    {
+                        "edited_start_sec": 0.0,
+                        "text": "Abertura oficial do video completo",
+                    },
+                    {
+                        "edited_start_sec": 70.0,
+                        "text": "Falando isso que te",
+                    },
+                    {
+                        "edited_start_sec": 90.0,
+                        "text": "Como configurar o ambiente local",
+                    },
+                    {
+                        "edited_start_sec": 150.0,
+                        "text": "Aprender a fazer isso para ver se",
+                    },
+                    {
+                        "edited_start_sec": 230.0,
+                        "text": "Configurar sistema local em segundo",
+                    },
+                    {
+                        "edited_start_sec": 290.0,
+                        "text": "Fechamento final do video completo",
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    job_path = tmp_path / "job_state.json"
+    job_path.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "job_id": "chapter-stopwords-last20",
+                "project_dir": str(tmp_path),
+                "source_video": str(tmp_path / "source.mp4"),
+                "edited_transcript_path": str(transcript_path),
+            }
+        ),
+        encoding="utf-8",
+    )
+    chapters = extract_chapters_from_job(job_path)
+    assert chapters[0] == ("00:00", "Início")
+    assert any(
+        title == "Como configurar o ambiente local"
+        for _stamp, title in chapters
+    )
+    for stamp, title in chapters[1:]:
+        words = _chapter_words(title)
+        assert len(words) >= 3, (stamp, title)
+        assert _fold_chapter_token(words[-1]) not in _PT_TRAILING_STOPWORDS_FOLDED
+        assert not title.rstrip().endswith(("...", "…"))
+        minutes, seconds = (int(part) for part in stamp.split(":"))
+        assert minutes * 60 + seconds <= 280
+
+    short_transcript = tmp_path / "short_transcript.json"
+    short_transcript.write_text(
+        json.dumps(
+            {
+                "edited_duration_sec": 40.0,
+                "sentences": [
+                    {"edited_start_sec": 5.0, "text": "Abertura curta do video"},
+                    {"edited_start_sec": 35.0, "text": "Encerramento quase final"},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    short_job = tmp_path / "short_job.json"
+    short_job.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "job_id": "short-chapter",
+                "project_dir": str(tmp_path),
+                "source_video": str(tmp_path / "source.mp4"),
+                "edited_transcript_path": str(short_transcript),
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert extract_chapters_from_job(short_job) == [("00:00", "Início")]

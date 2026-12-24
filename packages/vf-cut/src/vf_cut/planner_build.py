@@ -45,9 +45,11 @@ from .models import (
 from .planner_gates import (
     _auto_apply_action_safety,
     _broken_continuity_warnings,
+    _clip_content_tokens,
     _clip_gate,
     _clip_review_flags,
     _destructive_drop_warnings,
+    _tokens_match,
 )
 from .planner_reports import JoinDecision, PlanBuild, audit_risky_cuts
 from .planner_trims import (
@@ -68,6 +70,8 @@ CUT_DEAD_SILENCE_MAX_SEC = 0.58
 CUT_DEAD_SILENCE_MARGIN_DB = 4.5
 CUT_DEAD_SILENCE_EDGE_MARGIN_MS = 40
 CUT_DEAD_SILENCE_FADE_MS = 15
+CUT_BOUNDARY_SILENCE_MAX_COMBINED_MS = 520
+CUT_BOUNDARY_SILENCE_MIN_BREATH_MS = 60
 _RMS_BIN_SAMPLES = SAMPLE_RATE // 100
 _LEGACY_REVIEW_NOTE_REPLACEMENTS = {
     "não cortar automaticamente; revisar no Recut": (
@@ -481,6 +485,116 @@ def _safe_retake_drop(
     return similarity >= 0.94
 
 
+OPENING_PROTECTION_WINDOW_SEC = 12.0
+OPENING_RETAKE_WINDOW_SEC = 25.0
+OPENING_MIN_CONTENT_WORDS = 2
+OPENING_RETAKE_MIN_LEXICAL_COVERAGE = 0.90
+_OPENING_TRIM_RESIDUAL_KINDS = frozenset(
+    {"aborted_clip", "containment_retake", "fragmented_retake"}
+)
+
+
+def _opening_block_clip_ids(
+    clips: Sequence[AtomicClip],
+) -> set[int]:
+    window_samples = int(round(OPENING_PROTECTION_WINDOW_SEC * SAMPLE_RATE))
+    for clip in sorted(clips, key=lambda item: (item.start_sample, item.clip_id)):
+        if clip.kind != "speech":
+            continue
+        if clip.start_sample > window_samples:
+            break
+        tokens = _clip_content_tokens(_clip_text_tokens(clip.text))
+        if len(tokens) >= OPENING_MIN_CONTENT_WORDS:
+            return {clip.clip_id}
+    return set()
+
+
+def _opening_lexical_coverage(
+    opening_tokens: Sequence[str],
+    later_tokens: Sequence[str],
+) -> float:
+    content = _clip_content_tokens(opening_tokens)
+    if len(content) < OPENING_MIN_CONTENT_WORDS:
+        return 1.0
+    later_content = _clip_content_tokens(later_tokens)
+    matched = sum(
+        1
+        for token in content
+        if any(_tokens_match(token, candidate) for candidate in later_content)
+    )
+    return matched / len(content)
+
+
+def _opening_retake_proven(
+    opening_clip: AtomicClip,
+    clips: Sequence[AtomicClip],
+) -> bool:
+    opening_tokens = _clip_text_tokens(opening_clip.text)
+    if len(_clip_content_tokens(opening_tokens)) < OPENING_MIN_CONTENT_WORDS:
+        return True
+    max_later = int(round(OPENING_RETAKE_WINDOW_SEC * SAMPLE_RATE))
+    for other in sorted(clips, key=lambda item: (item.start_sample, item.clip_id)):
+        if other.kind != "speech" or other.clip_id == opening_clip.clip_id:
+            continue
+        if other.start_sample <= opening_clip.start_sample:
+            continue
+        if other.start_sample > max_later:
+            continue
+        coverage = _opening_lexical_coverage(
+            opening_tokens,
+            _clip_text_tokens(other.text),
+        )
+        if coverage + 1e-9 >= OPENING_RETAKE_MIN_LEXICAL_COVERAGE:
+            return True
+    return False
+
+
+def _opening_action_issue(
+    action: Mapping[str, object],
+    clips: Sequence[AtomicClip],
+    residual_kind: str = "",
+) -> str | None:
+    opening_ids = _opening_block_clip_ids(clips)
+    if not opening_ids:
+        return None
+    by_id = {clip.clip_id: clip for clip in clips}
+    raw_drops = action.get("drop_clip_ids")
+    drops = (
+        [
+            int(item)
+            for item in raw_drops
+            if isinstance(item, int) and not isinstance(item, bool)
+        ]
+        if isinstance(raw_drops, list)
+        else []
+    )
+    for clip_id in drops:
+        if clip_id not in opening_ids:
+            continue
+        clip = by_id.get(clip_id)
+        if clip is not None and not _opening_retake_proven(clip, clips):
+            return "opening_content_protected"
+    trim_clip_id = action.get("clip_id")
+    if (
+        isinstance(trim_clip_id, int)
+        and not isinstance(trim_clip_id, bool)
+        and trim_clip_id in opening_ids
+        and str(residual_kind or "") in _OPENING_TRIM_RESIDUAL_KINDS
+        and any(
+            action.get(key) not in (None, [], ())
+            for key in (
+                "trim_start_at_word_index",
+                "trim_end_before_word_index",
+                "excise_ranges",
+            )
+        )
+    ):
+        clip = by_id.get(trim_clip_id)
+        if clip is not None and not _opening_retake_proven(clip, clips):
+            return "opening_content_protected"
+    return None
+
+
 def _clip_ids(
     clips: Sequence[AtomicClip],
     discard_clip_ids: Sequence[int],
@@ -512,9 +626,15 @@ def _clip_ids(
     confirmed.update(
         clip_id for clip_id in add_confirm_keep_clip_ids if clip_id in known
     )
+    opening_ids = _opening_block_clip_ids(clips)
     if auto_drop_hallucinations:
         for clip in clips:
             if "HALLUCINATION" in clip.flags and clip.clip_id not in confirmed:
+                if (
+                    clip.clip_id in opening_ids
+                    and not _opening_retake_proven(clip, clips)
+                ):
+                    continue
                 dropped.add(clip.clip_id)
     auto_retakes = 0
     auto_retake_ids: set[int] = set()
@@ -530,6 +650,11 @@ def _clip_ids(
                 if clip.clip_id in confirmed:
                     continue
                 if not _safe_retake_drop(clip, keeper):
+                    continue
+                if (
+                    clip.clip_id in opening_ids
+                    and not _opening_retake_proven(clip, clips)
+                ):
                     continue
                 if clip.clip_id not in dropped:
                     auto_retakes += 1
@@ -1009,6 +1134,75 @@ def _auto_apply_over_prunes(
     return kept * 100 < len(speech_ids) * 30
 
 
+AUTO_DROP_CONTENT_WINDOW_SEC = 45.0
+AUTO_DROP_CONTENT_MIN_COVERAGE = 0.85
+
+
+def _drop_content_coverage_ratio(
+    clip: AtomicClip,
+    kept_clips: Sequence[AtomicClip],
+    *,
+    window_sec: float = AUTO_DROP_CONTENT_WINDOW_SEC,
+) -> float:
+    content = _clip_content_tokens(_clip_text_tokens(clip.text))
+    if len(content) < 2:
+        return 1.0
+    window = int(round(window_sec * SAMPLE_RATE))
+    reference_tokens = [
+        token
+        for other in kept_clips
+        if other.clip_id != clip.clip_id
+        and other.kind == "speech"
+        and other.end_sample >= clip.start_sample - window
+        and other.start_sample <= clip.end_sample + window
+        for token in _clip_text_tokens(other.text)
+    ]
+    if not reference_tokens:
+        return 0.0
+    matched = sum(
+        1
+        for token in content
+        if any(_tokens_match(token, candidate) for candidate in reference_tokens)
+    )
+    return matched / len(content)
+
+
+def _auto_apply_preserves_dropped_content(
+    trial: Any,
+    *,
+    clips: Sequence[AtomicClip],
+    drop_ids: set[int],
+    excluded_ids: set[int],
+) -> bool:
+    candidate_ids = drop_ids - excluded_ids
+    if not candidate_ids:
+        return True
+    final_dropped = set(
+        getattr(trial.plan, "dropped_clip_ids", ()) or ()
+    ) | set(candidate_ids)
+    kept_clips = [
+        clip for clip in clips if clip.clip_id not in final_dropped
+    ]
+    by_id = {clip.clip_id: clip for clip in clips}
+    opening_ids = _opening_block_clip_ids(clips)
+    for clip_id in sorted(candidate_ids & final_dropped):
+        clip = by_id.get(clip_id)
+        if clip is None or clip.kind != "speech":
+            continue
+        content = _clip_content_tokens(_clip_text_tokens(clip.text))
+        if len(content) < 2:
+            continue
+        if (
+            clip.clip_id in opening_ids
+            and not _opening_retake_proven(clip, clips)
+        ):
+            return False
+        coverage = _drop_content_coverage_ratio(clip, kept_clips)
+        if coverage + 1e-9 < AUTO_DROP_CONTENT_MIN_COVERAGE:
+            return False
+    return True
+
+
 def _auto_apply_safe_actions(
     build: Any,
     *,
@@ -1029,8 +1223,16 @@ def _auto_apply_safe_actions(
     cur_drop = list(base_drop)
     cur_trims = list(base_trims)
     all_clips = list(build_kwargs.get("clips") or build.clips or ())
+    baseline_dropped = set(
+        getattr(build.plan, "dropped_clip_ids", ()) or ()
+    ) | set(base_drop)
 
-    def _trial(drop: list[int], trims: list[Any]) -> Any | None:
+    def _trial(
+        drop: list[int],
+        trims: list[Any],
+        *,
+        enforce_content_guard: bool = True,
+    ) -> Any | None:
         try:
             trial = _build_clip_plan(
                 **{
@@ -1043,6 +1245,13 @@ def _auto_apply_safe_actions(
         except (PlannerError, ValueError):
             return None
         if trial.plan.destructive_drop_warnings:
+            return None
+        if enforce_content_guard and not _auto_apply_preserves_dropped_content(
+            trial,
+            clips=all_clips,
+            drop_ids=set(drop),
+            excluded_ids=baseline_dropped,
+        ):
             return None
         if _auto_apply_over_prunes(all_clips, drop, trial):
             return None
@@ -1071,6 +1280,15 @@ def _auto_apply_safe_actions(
                 similarity=residual.similarity,
             )
             if issue is not None:
+                continue
+            if (
+                _opening_action_issue(
+                    action,
+                    all_clips,
+                    str(residual.kind or ""),
+                )
+                is not None
+            ):
                 continue
             drops, trim = _parse_safe_action(action)
             if drops or trim is not None:
@@ -1130,7 +1348,11 @@ def _auto_apply_safe_actions(
                     for item in trial_trims
                     if getattr(item, "clip_id", None) != trim.clip_id
                 ]
-                dropped_trial = _trial(dropped_drop, dropped_trims)
+                dropped_trial = _trial(
+                    dropped_drop,
+                    dropped_trims,
+                    enforce_content_guard=False,
+                )
                 if dropped_trial is None:
                     continue
                 build = dropped_trial
@@ -1168,11 +1390,19 @@ def _auto_apply_safe_actions(
                     similarity=residual.similarity,
                 )
             )
+            if raw_issue is None:
+                raw_issue = _opening_action_issue(
+                    action,
+                    all_clips,
+                    str(residual.kind or ""),
+                )
             issue = action.get("safe") is False or raw_issue is not None
             if issue and action.get("safe") is not False:
                 updated_action = {**action, "safe": False}
                 if raw_issue == "ungrammatical_seam":
                     updated_action["reason"] = "ungrammatical_seam"
+                elif raw_issue == "opening_content_protected":
+                    updated_action["reason"] = "opening_content_protected"
                 action = updated_action
                 residual = residual.model_copy(
                     update={"suggested_action": action}
@@ -2045,6 +2275,7 @@ def _normalize_cut_segments(
     *,
     fps_num: int,
     fps_den: int,
+    preserve_audio_source: bool = False,
 ) -> list[CutSegment]:
     normalized: list[CutSegment] = []
     cursor_frame = 0
@@ -2055,12 +2286,19 @@ def _normalize_cut_segments(
         timeline_in = cursor_frame
         timeline_out = timeline_in + duration_frames
         cursor_frame = timeline_out
-        audio_source_in = frame_to_sample(
-            segment.source_in_frame, fps_num, fps_den
-        )
-        audio_source_out = frame_to_sample(
-            segment.source_out_frame, fps_num, fps_den
-        )
+        if preserve_audio_source:
+            audio_source_in = max(0, int(segment.audio_source_in_sample))
+            audio_source_out = max(
+                audio_source_in + 1,
+                int(segment.audio_source_out_sample),
+            )
+        else:
+            audio_source_in = frame_to_sample(
+                segment.source_in_frame, fps_num, fps_den
+            )
+            audio_source_out = frame_to_sample(
+                segment.source_out_frame, fps_num, fps_den
+            )
         if audio_source_out <= audio_source_in:
             audio_source_out = audio_source_in + 1
         audio_timeline_in = frame_to_sample(
@@ -2275,6 +2513,242 @@ def _split_internal_dead_silences_cut(
         pieces,
         fps_num=fps_num,
         fps_den=fps_den,
+    )
+
+
+def _cut_segment_edge_silence_samples(
+    segment: CutSegment,
+    silent_mask: np.ndarray,
+    *,
+    leading: bool,
+) -> int:
+    start = int(segment.audio_source_in_sample)
+    end = int(segment.audio_source_out_sample)
+    if end <= start or silent_mask.size == 0:
+        return 0
+    bin_samples = _RMS_BIN_SAMPLES
+    start_bin = max(0, start // bin_samples)
+    end_bin = min(
+        int(silent_mask.size),
+        max(start_bin + 1, (end + bin_samples - 1) // bin_samples),
+    )
+    if start_bin >= end_bin:
+        return 0
+    if leading:
+        first_active: int | None = None
+        for bin_index in range(start_bin, end_bin):
+            if not bool(silent_mask[bin_index]):
+                first_active = bin_index
+                break
+        if first_active is None:
+            silent_end = end
+        else:
+            silent_end = max(start, first_active * bin_samples)
+        word_start = int(segment.first_word_start_sample)
+        return max(0, min(silent_end, word_start) - start)
+    last_active: int | None = None
+    for bin_index in range(end_bin - 1, start_bin - 1, -1):
+        if not bool(silent_mask[bin_index]):
+            last_active = bin_index
+            break
+    if last_active is None:
+        silent_start = start
+    else:
+        silent_start = min(end, (last_active + 1) * bin_samples)
+    word_end = int(segment.last_word_end_sample)
+    return max(0, end - max(silent_start, word_end))
+
+
+def _trim_cut_segment_boundary_audio(
+    segment: CutSegment,
+    *,
+    lead_trim: int,
+    trail_trim: int,
+    fps_num: int = 30,
+    fps_den: int = 1,
+) -> CutSegment | None:
+    start = int(segment.audio_source_in_sample)
+    end = int(segment.audio_source_out_sample)
+    source_in = int(segment.source_in_frame)
+    source_out = int(segment.source_out_frame)
+    frame_span = source_out - source_in
+    audio_span = end - start
+    if frame_span <= 0 or audio_span <= 0:
+        return None
+    if lead_trim > 0:
+        target = min(end, start + max(0, lead_trim))
+        offset = math.ceil(
+            (target - start) * frame_span / audio_span - 1e-12
+        )
+        source_in = max(source_in, min(source_in + offset, source_out - 1))
+    if trail_trim > 0:
+        target = max(start, end - max(0, trail_trim))
+        offset = math.floor(
+            (target - start) * frame_span / audio_span + 1e-12
+        )
+        source_out = min(
+            source_out,
+            max(source_in + 1, int(segment.source_in_frame) + offset),
+        )
+    if source_out <= source_in:
+        return None
+    aligned_start = frame_to_sample(source_in, fps_num, fps_den)
+    aligned_end = frame_to_sample(source_out, fps_num, fps_den)
+    if aligned_end <= aligned_start:
+        return None
+    duration_audio = aligned_end - aligned_start
+    first_word = max(
+        aligned_start,
+        min(int(segment.first_word_start_sample), aligned_end),
+    )
+    last_word = max(
+        first_word,
+        min(int(segment.last_word_end_sample), aligned_end),
+    )
+    return segment.model_copy(
+        update={
+            "source_in_frame": source_in,
+            "source_out_frame": source_out,
+            "audio_source_in_sample": aligned_start,
+            "audio_source_out_sample": aligned_end,
+            "audio_timeline_in_sample": 0,
+            "audio_timeline_out_sample": duration_audio,
+            "fade_in_samples": min(
+                segment.fade_in_samples,
+                max(0, duration_audio - 1),
+            ),
+            "fade_out_samples": min(
+                segment.fade_out_samples,
+                max(0, duration_audio - 1),
+            ),
+            "first_word_start_sample": first_word,
+            "last_word_end_sample": last_word,
+        }
+    )
+
+
+def _trim_boundary_concatenated_silences_cut(
+    segments: Sequence[CutSegment],
+    rms_db_10ms: np.ndarray,
+    max_combined_ms: int = CUT_BOUNDARY_SILENCE_MAX_COMBINED_MS,
+    *,
+    media: MediaInfo | None = None,
+) -> list[CutSegment]:
+    """Trim excessive silence formed by adjacent segment edges."""
+    if len(segments) < 2:
+        return list(segments)
+    values = np.asarray(rms_db_10ms, dtype=np.float64).ravel()
+    if values.size == 0:
+        return list(segments)
+    noise_floor_db = estimate_noise_floor_db(values)
+    if not np.isfinite(noise_floor_db):
+        return list(segments)
+    threshold = float(noise_floor_db) + CUT_DEAD_SILENCE_MARGIN_DB
+    silent_mask = np.isfinite(values) & (values <= threshold)
+    if not bool(np.any(silent_mask)):
+        return list(segments)
+    if media is not None:
+        fps_num = int(media.fps_num)
+        fps_den = int(media.fps_den)
+    else:
+        fps_num, fps_den = 30, 1
+        for candidate in ((30, 1), (60, 1), (24, 1), (25, 1), (50, 1)):
+            if all(
+                segment.audio_source_in_sample
+                == frame_to_sample(segment.source_in_frame, *candidate)
+                and segment.audio_source_out_sample
+                == frame_to_sample(segment.source_out_frame, *candidate)
+                for segment in segments
+            ):
+                fps_num, fps_den = candidate
+                break
+    ordered = sorted(
+        segments,
+        key=lambda item: (item.timeline_in_frame, item.source_in_frame),
+    )
+    working = list(ordered)
+    max_combined = max(
+        0,
+        int(round(max_combined_ms * SAMPLE_RATE / 1000.0)),
+    )
+    min_keep = max(
+        0,
+        int(round(CUT_BOUNDARY_SILENCE_MIN_BREATH_MS * SAMPLE_RATE / 1000.0)),
+    )
+    changed = False
+
+    def _hard_like_segment(segment: CutSegment) -> bool:
+        return (
+            int(segment.audio_source_in_sample)
+            == frame_to_sample(
+                int(segment.source_in_frame), fps_num, fps_den
+            )
+            and int(segment.audio_source_out_sample)
+            == frame_to_sample(
+                int(segment.source_out_frame), fps_num, fps_den
+            )
+        )
+
+    for index in range(len(working) - 1):
+        left = working[index]
+        right = working[index + 1]
+        if not (_hard_like_segment(left) and _hard_like_segment(right)):
+            # Preserve J/L-offset joins (audio/video shift parity).
+            continue
+        trailing = _cut_segment_edge_silence_samples(
+            left,
+            silent_mask,
+            leading=False,
+        )
+        leading = _cut_segment_edge_silence_samples(
+            right,
+            silent_mask,
+            leading=True,
+        )
+        combined = trailing + leading
+        if combined <= max_combined:
+            continue
+        excess = combined - max_combined
+        max_left = max(0, trailing - min_keep)
+        max_right = max(0, leading - min_keep)
+        trim_left = min(max_left, excess // 2)
+        trim_right = min(max_right, excess - trim_left)
+        remaining = excess - trim_left - trim_right
+        if remaining > 0:
+            extra = min(remaining, max_left - trim_left)
+            trim_left += extra
+            remaining -= extra
+        if remaining > 0:
+            extra = min(remaining, max_right - trim_right)
+            trim_right += extra
+        if trim_left <= 0 and trim_right <= 0:
+            continue
+        updated_left = _trim_cut_segment_boundary_audio(
+            left,
+            lead_trim=0,
+            trail_trim=trim_left,
+            fps_num=fps_num,
+            fps_den=fps_den,
+        )
+        updated_right = _trim_cut_segment_boundary_audio(
+            right,
+            lead_trim=trim_right,
+            trail_trim=0,
+            fps_num=fps_num,
+            fps_den=fps_den,
+        )
+        if updated_left is None or updated_right is None:
+            continue
+        working[index] = updated_left
+        working[index + 1] = updated_right
+        changed = True
+    if not changed:
+        return list(ordered)
+    return _normalize_cut_segments(
+        working,
+        fps_num=fps_num,
+        fps_den=fps_den,
+        preserve_audio_source=True,
     )
 
 
@@ -2554,8 +3028,16 @@ def _build_clip_plan(
             rms_db_10ms,
             media=media,
         )
-        if len(split_segments) != len(segments):
-            segments = split_segments
+        boundary_segments = _trim_boundary_concatenated_silences_cut(
+            split_segments,
+            rms_db_10ms,
+            media=media,
+        )
+        if (
+            len(boundary_segments) != len(segments)
+            or boundary_segments != segments
+        ):
+            segments = boundary_segments
             total_timeline_samples = frame_to_sample(
                 segments[-1].timeline_out_frame,
                 media.fps_num,

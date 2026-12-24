@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import sqlite3
 import tempfile
 import threading
@@ -13,10 +14,12 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import UTC, datetime
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Literal
 from uuid import uuid4
 
+import numpy as np
 from PIL import Image, ImageEnhance, ImageFilter, ImageOps, UnidentifiedImageError
 from vf_core import cli_bridge as _cli_bridge
 from vf_core.contracts import (
@@ -48,6 +51,7 @@ from vf_core.kdenlive import KdenliveProfile
 from vf_core.mcp_common import resolve_job_profile
 from vf_core.melt import MeltRenderResult, render_kdenlive_mp4
 from vf_core.multi_source import choose_safe_pip_corner
+from vf_core.nvenc import nvenc_args, probe_nvenc
 from vf_core.progress import TaskProgress
 from vf_core.review import build_review_html
 from vf_core.scene_map import SceneMap, load_scene_map
@@ -55,7 +59,6 @@ from vf_core.transcript import locate_phrase, resolve_transcript
 from vf_core.validator import validate_final_project
 from vf_core.video_cache import (
     is_shared_cache_disabled,
-    link_or_copy_file,
     resolve_shared_media_pool,
 )
 from vf_core.workspace import (
@@ -189,6 +192,57 @@ def _sha256_file(path: Path) -> str:
         return ""
 
 
+@lru_cache(maxsize=4)
+def _preview_video_encoder_args_cached(
+    probe_fn: Any,
+) -> tuple[str, ...]:
+    try:
+        nvenc_probe = probe_fn()
+    except Exception:  # noqa: BLE001 - fallback to CPU encoder
+        nvenc_probe = None
+    if nvenc_probe is not None and nvenc_probe.available:
+        return tuple(nvenc_args(nvenc_probe, quality="preview"))
+    return (
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-crf",
+        "22",
+        "-pix_fmt",
+        "yuv420p",
+    )
+
+
+def _preview_video_encoder_args() -> list[str]:
+    return list(_preview_video_encoder_args_cached(probe_nvenc))
+
+
+def _materialize_link_or_copy(source: Path, destination: Path) -> Path:
+    """Hardlink cache entry into project, atomically copying on cross-volume."""
+    src = Path(source)
+    dest = Path(destination)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if dest.exists():
+        try:
+            if os.path.samefile(src, dest):
+                return dest
+        except OSError:
+            pass
+        dest.unlink()
+    try:
+        os.link(src, dest)
+        return dest
+    except OSError:
+        temporary = dest.with_name(f".{dest.name}.{uuid4().hex}.tmp")
+        try:
+            shutil.copy2(src, temporary)
+            os.replace(temporary, dest)
+        finally:
+            temporary.unlink(missing_ok=True)
+        return dest
+
+
 _PREPARED_BROLL_CACHE_LOCK = threading.Lock()
 
 
@@ -255,7 +309,7 @@ def _restore_prepared_broll_cache(
     try:
         if not cache_path.is_file() or cache_path.stat().st_size <= 0:
             return False
-        link_or_copy_file(cache_path, destination)
+        _materialize_link_or_copy(cache_path, destination)
     except OSError:
         return False
     return destination.is_file() and destination.stat().st_size > 0
@@ -276,7 +330,7 @@ def _store_prepared_broll_cache(
                 f".{cache_path.name}.{uuid4().hex}.tmp"
             )
             try:
-                link_or_copy_file(prepared, temporary)
+                _materialize_link_or_copy(prepared, temporary)
                 os.replace(temporary, cache_path)
             finally:
                 temporary.unlink(missing_ok=True)
@@ -570,6 +624,290 @@ def _ingest_external_placements_to_vault(
             request_path.unlink(missing_ok=True)
 
 
+_IMAGE_KEN_BURNS_MOTIONS: tuple[str, ...] = (
+    "zoom_in",
+    "zoom_out",
+    "pan_left",
+    "pan_right",
+    "tilt_up",
+    "tilt_down",
+    "diagonal_kb",
+    "slide_in_right",
+    "slide_in_bottom",
+)
+_PREPARED_PNG_MIN_RGB_STD = 6.0
+_PREPARED_PNG_1080P_MIN_BYTES = 300_000
+
+
+def _prepared_png_stats(
+    path: Path,
+) -> tuple[int, int, float, int]:
+    target = Path(path)
+    size_bytes = int(target.stat().st_size)
+    with Image.open(target) as image:
+        image.load()
+        rgb = image.convert("RGB")
+        width, height = rgb.size
+        array = np.asarray(rgb, dtype=np.float64)
+    spatial_std = (
+        float(array.std(axis=(0, 1)).mean())
+        if array.size
+        else 0.0
+    )
+    return int(width), int(height), spatial_std, size_bytes
+
+
+def _validate_prepared_png(
+    path: Path,
+    *,
+    expected_width: int,
+    expected_height: int,
+) -> tuple[bool, str]:
+    target = Path(path)
+    if not target.is_file():
+        return False, "missing_file"
+    try:
+        width, height, rgb_std, size_bytes = _prepared_png_stats(target)
+    except (UnidentifiedImageError, OSError, ValueError) as exc:
+        return False, f"decode_failed:{type(exc).__name__}"
+    if width != int(expected_width) or height != int(expected_height):
+        return False, (
+            f"dimension_mismatch:{width}x{height}"
+            f"!={int(expected_width)}x{int(expected_height)}"
+        )
+    if rgb_std < _PREPARED_PNG_MIN_RGB_STD - 1e-9:
+        return False, f"flat_image:std={rgb_std:.3f}"
+    if (
+        int(expected_width) * int(expected_height) >= 1920 * 1080
+        and size_bytes < _PREPARED_PNG_1080P_MIN_BYTES
+        and rgb_std < 12.0
+    ):
+        return False, (
+            f"degraded_png:size={size_bytes}"
+            f"<{_PREPARED_PNG_1080P_MIN_BYTES}"
+        )
+    return True, "ok"
+
+
+def _require_valid_prepared_png(
+    path: Path,
+    *,
+    expected_width: int,
+    expected_height: int,
+) -> None:
+    ok, reason = _validate_prepared_png(
+        path,
+        expected_width=expected_width,
+        expected_height=expected_height,
+    )
+    if not ok:
+        raise ValueError(f"broll_image_placeholder_rejected:{reason}")
+
+
+_IMAGE_QUALITY_CACHE: dict[tuple[str, int, int], bool] = {}
+_IMAGE_QUALITY_CACHE_LOCK = threading.Lock()
+
+
+def _image_source_is_valid(path: Path) -> bool:
+    source = Path(path)
+    try:
+        stat = source.stat()
+        key = (
+            str(source.expanduser().resolve()),
+            int(stat.st_mtime_ns),
+            int(stat.st_size),
+        )
+    except OSError:
+        key = None
+    if key is not None:
+        with _IMAGE_QUALITY_CACHE_LOCK:
+            cached = _IMAGE_QUALITY_CACHE.get(key)
+        if cached is not None:
+            return cached
+    try:
+        width, height, rgb_std, _size_bytes = _prepared_png_stats(source)
+        valid = (
+            width > 0
+            and height > 0
+            and rgb_std >= _PREPARED_PNG_MIN_RGB_STD - 1e-9
+        )
+    except (UnidentifiedImageError, OSError, ValueError):
+        valid = False
+    if key is not None:
+        with _IMAGE_QUALITY_CACHE_LOCK:
+            _IMAGE_QUALITY_CACHE[key] = valid
+    return valid
+
+
+def _normalize_image_placement_motion(
+    placement: BrollPlacement,
+) -> BrollPlacement:
+    if placement.kind != "image" or placement.motion != "static":
+        return placement
+    seed = hashlib.sha256(
+        (
+            f"{placement.asset_id}|{placement.candidate_id}|"
+            f"{placement.local_path}|{float(placement.start_sec):.3f}"
+        ).encode()
+    ).hexdigest()
+    index = int(seed[:8], 16) % len(_IMAGE_KEN_BURNS_MOTIONS)
+    return placement.model_copy(
+        update={"motion": _IMAGE_KEN_BURNS_MOTIONS[index]}
+    )  # type: ignore[arg-type]
+
+
+def _image_keyframe(
+    frame_offset: int,
+    x: int,
+    y: int,
+    width: int,
+    height: int,
+    *,
+    opacity: float = 1.0,
+) -> dict[str, Any]:
+    return {
+        "frame_offset": int(frame_offset),
+        "x": int(x),
+        "y": int(y),
+        "width": int(width),
+        "height": int(height),
+        "opacity": float(opacity),
+        "rotation": 0.0,
+    }
+
+
+def _build_image_motion_keyframes(
+    motion: str,
+    *,
+    canvas_width: int,
+    canvas_height: int,
+    duration_frames: int,
+    zoom_factor: float,
+    fps: int,
+) -> list[dict[str, Any]]:
+    effective_motion = "zoom_in" if motion == "static" else motion
+    if effective_motion not in {"slide_in_right", "slide_in_bottom"}:
+        base = build_ken_burns_keyframes(
+            effective_motion,  # type: ignore[arg-type]
+            canvas_width=canvas_width,
+            canvas_height=canvas_height,
+            duration_frames=duration_frames,
+            zoom_factor=zoom_factor,
+            fps=fps,
+        )
+        if len(base) >= 2:
+            end_offset = max(1, int(duration_frames) - 1)
+            safe_fps = max(1, int(fps))
+            frame_enter = min(
+                max(1, int(round(0.30 * safe_fps))),
+                end_offset,
+            )
+            after_enter = [
+                item
+                for item in base
+                if int(item.get("frame_offset") or 0) >= frame_enter
+            ]
+            distinct_after = {
+                (
+                    int(item.get("x") or 0),
+                    int(item.get("y") or 0),
+                    int(item.get("width") or 0),
+                    int(item.get("height") or 0),
+                    round(float(item.get("opacity", 1.0)), 6),
+                )
+                for item in after_enter
+            }
+            if frame_enter < end_offset and len(distinct_after) < 2:
+                start = base[0]
+                end = base[-1]
+                progress = frame_enter / float(end_offset)
+                mid = _image_keyframe(
+                    frame_enter,
+                    int(round(int(start["x"]) + (int(end["x"]) - int(start["x"])) * progress)),
+                    int(round(int(start["y"]) + (int(end["y"]) - int(start["y"])) * progress)),
+                    int(
+                        round(
+                            int(start["width"])
+                            + (int(end["width"]) - int(start["width"])) * progress
+                        )
+                    ),
+                    int(
+                        round(
+                            int(start["height"])
+                            + (int(end["height"]) - int(start["height"])) * progress
+                        )
+                    ),
+                    opacity=float(start.get("opacity", 1.0))
+                    + (float(end.get("opacity", 1.0)) - float(start.get("opacity", 1.0)))
+                    * progress,
+                )
+                base = sorted(
+                    [item for item in base if int(item.get("frame_offset") or 0) != frame_enter]
+                    + [mid],
+                    key=lambda item: int(item.get("frame_offset") or 0),
+                )
+        return base
+    base = build_ken_burns_keyframes(
+        effective_motion,  # type: ignore[arg-type]
+        canvas_width=canvas_width,
+        canvas_height=canvas_height,
+        duration_frames=duration_frames,
+        zoom_factor=zoom_factor,
+        fps=fps,
+    )
+    safe_fps = max(1, int(fps))
+    end_offset = max(1, int(duration_frames) - 1)
+    frame_enter = min(
+        max(1, int(round(0.30 * safe_fps))),
+        end_offset,
+    )
+    if frame_enter >= end_offset:
+        return base
+    drift_scale = max(1.04, min(1.18, float(zoom_factor)))
+    drift_w = int(round(canvas_width * drift_scale))
+    drift_h = int(round(canvas_height * drift_scale))
+    drift_dx = max(0, drift_w - canvas_width)
+    drift_dy = max(0, drift_h - canvas_height)
+    end_x = -(drift_dx // 2)
+    end_y = -(drift_dy // 2)
+    mid_offset = frame_enter + max(1, (end_offset - frame_enter) // 2)
+    mid_w = int(round((canvas_width + drift_w) / 2.0))
+    mid_h = int(round((canvas_height + drift_h) / 2.0))
+    mid_x = int(round(end_x / 2.0))
+    mid_y = int(round(end_y / 2.0))
+    frames: list[dict[str, Any]] = [
+        base[0],
+        _image_keyframe(
+            frame_enter,
+            0,
+            0,
+            canvas_width,
+            canvas_height,
+            opacity=1.0,
+        ),
+    ]
+    if mid_offset < end_offset:
+        frames.append(
+            _image_keyframe(
+                mid_offset,
+                mid_x,
+                mid_y,
+                mid_w,
+                mid_h,
+            )
+        )
+    frames.append(
+        _image_keyframe(
+            end_offset,
+            end_x,
+            end_y,
+            drift_w,
+            drift_h,
+        )
+    )
+    return frames
+
+
 def _prepare_cover_image(
     source: Path,
     dest: Path,
@@ -602,6 +940,11 @@ def _prepare_cover_image(
                 method=Image.LANCZOS,
             )
             fitted.save(temporary, format="PNG")
+        _require_valid_prepared_png(
+            temporary,
+            expected_width=target_size[0],
+            expected_height=target_size[1],
+        )
         temporary.replace(dest)
     except (UnidentifiedImageError, OSError) as exc:
         raise ValueError("invalid_image_asset") from exc
@@ -611,13 +954,45 @@ def _prepare_cover_image(
     return dest.resolve()
 
 
+_IMAGE_SIZE_CACHE: dict[tuple[str, int, int], tuple[int, int]] = {}
+_IMAGE_SIZE_CACHE_LOCK = threading.Lock()
+
+
+def _prepared_image_dimensions(
+    profile: KdenliveProfile,
+) -> tuple[int, int]:
+    return (
+        _even_dimension(profile.width * 1.20),
+        _even_dimension(profile.height * 1.20),
+    )
+
+
 def _image_size(path: Path) -> tuple[int, int]:
+    source = Path(path)
     try:
-        with Image.open(path) as image:
+        stat = source.stat()
+        cache_key = (
+            str(source.expanduser().resolve()),
+            int(stat.st_mtime_ns),
+            int(stat.st_size),
+        )
+    except OSError:
+        cache_key = None
+    if cache_key is not None:
+        with _IMAGE_SIZE_CACHE_LOCK:
+            cached = _IMAGE_SIZE_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+    try:
+        with Image.open(source) as image:
             image.load()
-            return image.size
+            dimensions = (int(image.size[0]), int(image.size[1]))
     except (UnidentifiedImageError, OSError) as exc:
         raise ValueError("invalid_image_asset") from exc
+    if cache_key is not None:
+        with _IMAGE_SIZE_CACHE_LOCK:
+            _IMAGE_SIZE_CACHE[cache_key] = dimensions
+    return dimensions
 
 
 def _video_frames(
@@ -680,10 +1055,13 @@ def _prepare_blur_bg_image(
             (target_size[1] - foreground.height) // 2,
         )
         canvas.paste(foreground, offset)
-    _store_prepared_broll_cache(
-        cache_path,
-        _save_png_atomic(canvas.convert("RGB"), dest),
+    saved = _save_png_atomic(canvas.convert("RGB"), dest)
+    _require_valid_prepared_png(
+        saved,
+        expected_width=target_size[0],
+        expected_height=target_size[1],
     )
+    _store_prepared_broll_cache(cache_path, saved)
     return dest.resolve()
 
 
@@ -717,10 +1095,13 @@ def _prepare_contain_rgba(
             (target_size[1] - foreground.height) // 2,
         )
         canvas.paste(foreground, offset, foreground)
-    _store_prepared_broll_cache(
-        cache_path,
-        _save_png_atomic(canvas, dest),
+    saved = _save_png_atomic(canvas, dest)
+    _require_valid_prepared_png(
+        saved,
+        expected_width=target_size[0],
+        expected_height=target_size[1],
     )
+    _store_prepared_broll_cache(cache_path, saved)
     return dest.resolve()
 
 
@@ -777,14 +1158,7 @@ def _prepare_video_clip(
         "-an",
         "-t",
         f"{prepare_sec:.6f}",
-        "-c:v",
-        "libx264",
-        "-preset",
-        "ultrafast",
-        "-crf",
-        "18",
-        "-pix_fmt",
-        "yuv420p",
+        *_preview_video_encoder_args(),
         "-metadata:s:v:0",
         "rotate=0",
         str(temporary),
@@ -851,12 +1225,7 @@ def _prepare_blur_bg_video(
         "-map",
         "[v]",
         "-an",
-        "-c:v",
-        "libx264",
-        "-preset",
-        "ultrafast",
-        "-crf",
-        "18",
+        *_preview_video_encoder_args(),
         "-metadata:s:v:0",
         "rotate=0",
         str(temporary),
@@ -962,7 +1331,7 @@ def _background_asset_entry(
     asset_id: str,
     duration_frames: int,
 ) -> AssetEntry:
-    width, height = _image_size(bg_prepared)
+    width, height = _prepared_image_dimensions(profile)
     return AssetEntry(
         asset_id=asset_id,
         stage="broll",
@@ -1212,7 +1581,7 @@ def _asset_from_placement(
                     shared_cache_dir=shared_cache_dir,
                 ),
             )
-        width, height = _image_size(prepared)
+        width, height = _prepared_image_dimensions(profile)
         meta.update(
             {
                 "width": width,
@@ -1220,7 +1589,7 @@ def _asset_from_placement(
                 "asset_duration_frames": duration_frames,
             }
         )
-        meta["transform_keyframes"] = build_ken_burns_keyframes(
+        meta["transform_keyframes"] = _build_image_motion_keyframes(
             placement.motion,
             canvas_width=profile.width,
             canvas_height=profile.height,
@@ -1658,6 +2027,101 @@ def _catalog_alternatives(
         if len(alternatives) >= 4:
             break
     return alternatives
+
+
+def _promote_valid_image_placement(
+    placement: BrollPlacement,
+    local: Path,
+    *,
+    catalog: dict[str, dict[str, Any]],
+    output: Path,
+    used_candidate_ids: set[str],
+    used_paths: set[str],
+) -> tuple[BrollPlacement, Path, str | None]:
+    if placement.kind != "image" or _image_source_is_valid(local):
+        return placement, local, None
+    bad_label = placement.candidate_id or local.name
+    candidates: list[dict[str, Any]] = []
+    seen_ids: set[str] = {str(placement.candidate_id or "")}
+    for alt in placement.alternatives or []:
+        if not isinstance(alt, dict):
+            continue
+        alt_id = str(alt.get("candidate_id") or "")
+        if alt_id and alt_id in seen_ids:
+            continue
+        if alt_id:
+            seen_ids.add(alt_id)
+        candidates.append(dict(alt))
+    own_entry = catalog.get(placement.candidate_id) or {}
+    own_query = str(own_entry.get("query") or placement.query or "")
+    for candidate_id, entry in catalog.items():
+        if candidate_id in seen_ids or str(entry.get("kind") or "") != "image":
+            continue
+        queries = entry.get("queries")
+        query_matches = (
+            not own_query
+            or str(entry.get("query") or "") == own_query
+            or (
+                isinstance(queries, list)
+                and own_query in {str(item) for item in queries}
+            )
+        )
+        if not query_matches:
+            continue
+        seen_ids.add(candidate_id)
+        candidates.append(
+            {
+                "candidate_id": candidate_id,
+                "local_path": str(entry.get("local_path") or ""),
+                "title": str(entry.get("title") or ""),
+                "creator": str(entry.get("creator") or ""),
+                "provider": str(entry.get("provider") or ""),
+            }
+        )
+    for alt in candidates:
+        alt_id = str(alt.get("candidate_id") or "")
+        entry = catalog.get(alt_id) or {}
+        raw_local = str(alt.get("local_path") or entry.get("local_path") or "")
+        if not raw_local:
+            continue
+        candidate_path = Path(raw_local).expanduser()
+        if not candidate_path.is_absolute():
+            candidate_path = output / candidate_path
+        if not candidate_path.is_file():
+            continue
+        resolved_path = candidate_path.resolve()
+        path_key = str(resolved_path)
+        if resolved_path == local.resolve() or path_key in used_paths:
+            continue
+        if alt_id and alt_id in used_candidate_ids:
+            continue
+        if not _image_source_is_valid(resolved_path):
+            continue
+        updates: dict[str, Any] = {
+            "local_path": str(resolved_path),
+        }
+        if alt_id:
+            updates["candidate_id"] = alt_id
+        for field in (
+            "title",
+            "creator",
+            "provider",
+            "license",
+            "license_version",
+            "source_url",
+        ):
+            value = alt.get(field)
+            if value in (None, ""):
+                value = entry.get(field)
+            if value not in (None, ""):
+                updates[field] = str(value)
+        updated = placement.model_copy(update=updates)
+        warning = (
+            f"broll_image_placeholder_rejected:{bad_label}:"
+            f"promoted:{alt_id or resolved_path.name}"
+        )
+        return updated, resolved_path, warning
+    raise ValueError(f"broll_image_placeholder_rejected:{bad_label}")
 
 
 def _apply_review_overrides(
@@ -2270,6 +2734,7 @@ def apply_broll_project(
     )
     if overrides_path is not None:
         parsed = _apply_review_overrides(parsed, Path(overrides_path))
+    parsed = [_normalize_image_placement_motion(item) for item in parsed]
     parsed, _anchor_warnings = _resolve_anchor_lead(parsed)
     parsed, _overlap_warnings = _resolve_v2_overlaps(
         parsed, min_gap_sec=0.0 if is_full_cover else 0.10
@@ -2315,6 +2780,9 @@ def apply_broll_project(
         parsed = resolved_pip
     catalog = _load_broll_catalogs(output, job_path)
     resolved: list[tuple[BrollPlacement, Path]] = []
+    image_promotion_warnings: list[str] = []
+    used_image_candidate_ids: set[str] = set()
+    used_image_paths: set[str] = set()
     for placement_index, placement in enumerate(parsed):
         placement = _resolve_candidate(placement, catalog)
         if not placement.asset_id:
@@ -2353,14 +2821,33 @@ def apply_broll_project(
                 local = fallback
         if not local.is_file():
             raise FileNotFoundError("broll_asset_missing")
-        resolved.append((placement, local.resolve()))
+        local = local.resolve()
+        placement, local, promotion_warning = _promote_valid_image_placement(
+            placement,
+            local,
+            catalog=catalog,
+            output=output,
+            used_candidate_ids=used_image_candidate_ids,
+            used_paths=used_image_paths,
+        )
+        if promotion_warning and promotion_warning not in image_promotion_warnings:
+            image_promotion_warnings.append(promotion_warning)
+        if placement.kind == "image":
+            if placement.candidate_id:
+                used_image_candidate_ids.add(placement.candidate_id)
+            used_image_paths.add(str(local))
+        resolved.append((placement, local))
     _layout2 = int(getattr(job, "layout_version", 1) or 1) >= 2
     _layout = ensure_project_layout(output) if _layout2 else None
     prepared_dir = _layout.broll_dir if _layout is not None else output / "assets" / "broll"
     prepared_dir.mkdir(parents=True, exist_ok=True)
     assets: list[AssetEntry] = []
     review_items: list[ReviewItem] = []
-    warnings: list[str] = [*_overlap_warnings, *_anchor_warnings]
+    warnings: list[str] = [
+        *_overlap_warnings,
+        *_anchor_warnings,
+        *image_promotion_warnings,
+    ]
     _seen_sources: dict[str, list[tuple[str, float, float]]] = {}
     _forbidden_source_keys: set[str] = set()
     duplicate_sources: list[str] = []
@@ -2372,6 +2859,9 @@ def apply_broll_project(
             _keys.append(f"url:{_placement.source_url}")
         _keys.append(f"path:{_local.resolve()}")
         if forbid_any_source_reuse:
+            _content_hash = _sha256_file(_local)
+            if _content_hash:
+                _keys.append(f"hash:{_content_hash}")
             if any(key in _forbidden_source_keys for key in _keys):
                 raise ValueError("broll_duplicate_source_forbidden")
             _forbidden_source_keys.update(_keys)
@@ -2460,8 +2950,8 @@ def apply_broll_project(
         errors: dict[int, BaseException] = {}
         with ThreadPoolExecutor(
             max_workers=min(
-                4,
-                os.cpu_count() or 2,
+                6,
+                os.cpu_count() or 4,
                 len(tasks),
             )
         ) as executor:

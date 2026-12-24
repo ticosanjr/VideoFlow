@@ -1606,6 +1606,25 @@ def test_review_patch_snapshot_and_export_transcript_sync(
     )
     planned = json.loads(capsys.readouterr().out)
     assert planned["ok"] is True
+    planned_work_transcript = EditedTranscript.model_validate_json(
+        (work / "edited_transcript.json").read_text(encoding="utf-8")
+    )
+    stale_state_dir = output / "_dados" / "state"
+    stale_state_dir.mkdir(parents=True, exist_ok=True)
+    stale_state_path = (
+        stale_state_dir
+        / f"{synthetic_video.stem}_edited_transcript.json"
+    )
+    stale_state_path.write_text(
+        planned_work_transcript.model_copy(
+            update={
+                "edited_duration_sec": (
+                    planned_work_transcript.edited_duration_sec + 12.0
+                )
+            }
+        ).model_dump_json(indent=2),
+        encoding="utf-8",
+    )
 
     exported = mcp_server._export_impl(
         str(work),
@@ -1632,3 +1651,15 @@ def test_review_patch_snapshot_and_export_transcript_sync(
         (work / "edited_transcript.json").read_text(encoding="utf-8")
     )
     assert abs(plan.edited_duration_sec - edited.edited_duration_sec) <= 0.5
+    state_edited = EditedTranscript.model_validate_json(
+        stale_state_path.read_text(encoding="utf-8")
+    )
+    assert abs(plan.edited_duration_sec - state_edited.edited_duration_sec) <= 0.5
+    state_base_path = (
+        stale_state_dir
+        / f"{synthetic_video.stem}_base_timeline.json"
+    )
+    assert state_base_path.is_file()
+    BaseTimeline.model_validate_json(
+        state_base_path.read_text(encoding="utf-8")
+    )

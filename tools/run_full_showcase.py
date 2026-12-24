@@ -5697,6 +5697,60 @@ def _validate_long_engine_output(
         )
 
 
+def _duplicate_long_broll_resources(
+    job: Any,
+    job_path: Path,
+) -> list[str]:
+    """Return duplicate V2 B-Roll resources declared in the broll manifest."""
+    raw_manifest = str((getattr(job, "manifests", {}) or {}).get("broll") or "")
+    if not raw_manifest.strip():
+        return []
+    manifest_path = Path(raw_manifest).expanduser()
+    if not manifest_path.is_absolute():
+        candidates = [
+            job_path.parent / manifest_path,
+            Path(str(getattr(job, "project_dir", "") or "")).expanduser()
+            / manifest_path,
+        ]
+        manifest_path = next(
+            (candidate for candidate in candidates if candidate.is_file()),
+            candidates[0],
+        )
+    if not manifest_path.is_file():
+        return []
+    payload = _read_json_object_safe(manifest_path)
+    assets = payload.get("assets")
+    if not isinstance(assets, list):
+        return []
+    counts: dict[str, int] = {}
+    for asset in assets:
+        if not isinstance(asset, Mapping) or asset.get("approved") is False:
+            continue
+        meta = asset.get("meta")
+        meta_map = meta if isinstance(meta, Mapping) else {}
+        keys: list[str] = []
+        candidate_id = str(meta_map.get("candidate_id") or "").strip()
+        if candidate_id:
+            keys.append(f"candidate:{candidate_id}")
+        raw_path = str(asset.get("path") or "").strip()
+        if raw_path:
+            path = Path(raw_path).expanduser()
+            if not path.is_absolute():
+                path = manifest_path.parent / path
+            try:
+                keys.append(
+                    "path:"
+                    + str(path.resolve())
+                )
+            except OSError:
+                keys.append("path:" + str(path))
+        if not keys:
+            keys.append(f"asset:{asset.get('asset_id') or ''}")
+        for key in keys:
+            counts[key] = counts.get(key, 0) + 1
+    return sorted(key for key, count in counts.items() if count > 1)
+
+
 def _run_engine(
     *,
     workspace: Path,
@@ -5716,6 +5770,7 @@ def _run_engine(
     auto_approve_clean: bool = False,
     pre_revised_job_state: Path | None = None,
     decup_cache_dir: Path | str | None = None,
+    broll_shared_cache_dir: Path | str | None = None,
     no_broll_source: bool = False,
     resume_review: bool = False,
     review_patch: Path | None = None,
@@ -5960,6 +6015,7 @@ def _run_engine(
             transcript=transcript,
             output_dir=engine_out,
             vault_data_dir=vault_data_dir,
+            shared_cache_dir=broll_shared_cache_dir,
             offline=bool(offline),
             synthetic_only=bool(synthetic_only),
         )
@@ -6065,6 +6121,19 @@ def _run_engine(
     job_path = Path(rest_report.job_state_path or job_path)
     _ensure_engine_job_inputs(job_path, inputs)
     job = read_json_model(job_path, JobState)
+    duplicate_broll_resources = _duplicate_long_broll_resources(
+        job,
+        job_path,
+    )
+    if duplicate_broll_resources:
+        raise ShowcaseError(
+            "broll_duplicate_resources",
+            (
+                f"{engine}: recursos B-roll repetidos em V2: "
+                + ", ".join(duplicate_broll_resources[:8])
+            ),
+            stage="broll",
+        )
     final_path = (
         Path(rest_report.final_kdenlive_path)
         if rest_report.final_kdenlive_path
@@ -6083,6 +6152,25 @@ def _run_engine(
             "final_validation_failed",
             "; ".join(str(item) for item in validation.get("errors") or []),
             stage="validation",
+        )
+    editorial_duplicate_broll = list(
+        (
+            (validation.get("editorial_checks") or {}).get(
+                "broll_duplicate_sources"
+            )
+            if isinstance(validation.get("editorial_checks"), Mapping)
+            else []
+        )
+        or []
+    )
+    if editorial_duplicate_broll:
+        raise ShowcaseError(
+            "broll_duplicate_resources",
+            (
+                f"{engine}: validator detectou recursos B-roll repetidos: "
+                + ", ".join(str(item) for item in editorial_duplicate_broll[:8])
+            ),
+            stage="broll",
         )
     transcript_doc = _read_json(Path(job.edited_transcript_path))
     words_kept = 0
@@ -6641,18 +6729,10 @@ def _short_audio_media_files(
         _collect(shorts_media.get(key))
     music_files = list(collected)
     collected = []
-    for key in (
-        "sfx_files",
-        "sfx_whoosh",
-        "sfx_whoosh_2",
-        "sfx_pop",
-        "sfx_pop_2",
-        "sfx_impact",
-        "sfx_hit_2",
-        "sfx_click",
-        "sfx_click_2",
-    ):
+    for key in ("sfx_files",):
         _collect(shorts_media.get(key))
+    for spec in fixtures.SFX_SPECS:
+        _collect(shorts_media.get(str(spec["key"])))
     return music_files, list(collected)
 
 
@@ -7743,6 +7823,14 @@ def _enrich_showcase_short(
         audio_args.extend(["--music", str(music_json_path)])
     if sfx_json_path is not None:
         audio_args.extend(["--sfx", str(sfx_json_path)])
+    from vf_core.video_cache import resolve_shared_media_pool
+
+    audio_args.extend(
+        [
+            "--shared-cache-dir",
+            str(resolve_shared_media_pool("audio")),
+        ]
+    )
     if vault_data_dir is not None and str(vault_data_dir).strip():
         audio_args.extend(["--vault-data-dir", str(vault_data_dir)])
     try:
@@ -8058,6 +8146,29 @@ def _create_shorts(
         shorts_media,
         b_roll_source,
     )
+    scene_map_candidates = [
+        _engine_output_dir(showcase_out, "vf_cut")
+        / "_dados"
+        / "state"
+        / "scene_map.json",
+        Path(vf_cut_job_path).expanduser().resolve().parent
+        / "scene_map.json",
+    ]
+    parent_scene_map_path = next(
+        (
+            candidate.resolve()
+            for candidate in scene_map_candidates
+            if candidate.is_file()
+        ),
+        None,
+    )
+
+    def _append_scene_map_arg(command: list[str]) -> None:
+        if parent_scene_map_path is not None:
+            command.extend(
+                ["--scene-map-path", str(parent_scene_map_path)]
+            )
+
     short_source_duration, short_source_sentences = (
         _load_short_source_sentences(vf_cut_job_path, vf_cut_duration)
     )
@@ -8089,6 +8200,7 @@ def _create_shorts(
         "short_derived_9x16",
         "--no-track-face",
     ]
+    _append_scene_map_arg(derived_command)
     if len(bottom_paths) >= 2:
         derived_command.extend(
             ["--bottom-media-paths", ",".join(bottom_paths)]
@@ -8282,6 +8394,7 @@ def _create_shorts(
             short_name,
             "--no-track-face",
         ]
+        _append_scene_map_arg(legacy_command)
         if legacy_layout == "split_screen" and len(bottom_paths) >= 6:
             legacy_command.extend(
                 ["--bottom-media-paths", ",".join(bottom_paths)]
@@ -9908,7 +10021,7 @@ def _write_dashboard(
     )
     content = (
         "<!doctype html>\n<html lang=\"pt-BR\"><head><meta charset=\"utf-8\">"
-        "<title>VideoFlow 1.0.9 — Showcase Dual</title>"
+        "<title>VideoFlow 1.0.10 — Showcase Dual</title>"
         "<style>body{font-family:system-ui,sans-serif;margin:24px;"
         "background:#0f172a;color:#f8fafc;}a{color:#38bdf8;}"
         "ul{line-height:1.9;}.composite-banner{padding:12px 16px;"
@@ -9918,7 +10031,7 @@ def _write_dashboard(
         ".composite-banner.fail{background:#fee2e2;}pre{white-space:pre-wrap;}"
         "</style></head><body>"
         f"{banner}"
-        "<h1>VideoFlow 1.0.9 — Showcase Dual</h1>"
+        "<h1>VideoFlow 1.0.10 — Showcase Dual</h1>"
         f"<p>Status composto: <strong>{_escape(composite_label)}</strong>"
         f" · melt_executed: {_escape(report.get('melt_executed'))}"
         f" · missing_effects: {_escape(report.get('missing_effects'))}</p>"
@@ -11107,6 +11220,15 @@ def run_showcase(
 
     previous_cache_env = os.environ.get("VF_STUDIO_VIDEO_CACHE_DIR")
     os.environ["VF_STUDIO_VIDEO_CACHE_DIR"] = str(cache_dir)
+    broll_pool_root = cache_dir / "media_pool"
+    broll_pool_root.mkdir(parents=True, exist_ok=True)
+    broll_shared_cache_dir = broll_pool_root / "broll"
+    previous_broll_pool_env = os.environ.get("VF_STUDIO_MEDIA_POOL_DIR")
+    os.environ["VF_STUDIO_MEDIA_POOL_DIR"] = str(broll_pool_root)
+    previous_probe_env = os.environ.get("VF_PROBE_CACHE_DIR")
+    probe_cache_dir = broll_pool_root / "audio" / "probe_cache"
+    probe_cache_dir.mkdir(parents=True, exist_ok=True)
+    os.environ["VF_PROBE_CACHE_DIR"] = str(probe_cache_dir)
     cache_info = {
         "dir": str(cache_dir),
         "mode": cache_mode,
@@ -11138,6 +11260,7 @@ def run_showcase(
                         cut_job_path if engine == "vf_cut" else decup_job_path
                     ),
                     decup_cache_dir=str(cache_dir),
+                    broll_shared_cache_dir=broll_shared_cache_dir,
                     no_broll_source=bool(no_broll_source),
                     resume_review=bool(resume_review),
                     review_patch=review_patches.get(engine),
@@ -12159,6 +12282,14 @@ def run_showcase(
             os.environ.pop("VF_STUDIO_VIDEO_CACHE_DIR", None)
         else:
             os.environ["VF_STUDIO_VIDEO_CACHE_DIR"] = previous_cache_env
+        if previous_broll_pool_env is None:
+            os.environ.pop("VF_STUDIO_MEDIA_POOL_DIR", None)
+        else:
+            os.environ["VF_STUDIO_MEDIA_POOL_DIR"] = previous_broll_pool_env
+        if previous_probe_env is None:
+            os.environ.pop("VF_PROBE_CACHE_DIR", None)
+        else:
+            os.environ["VF_PROBE_CACHE_DIR"] = previous_probe_env
 
 
 def main(argv: Sequence[str] | None = None) -> int:

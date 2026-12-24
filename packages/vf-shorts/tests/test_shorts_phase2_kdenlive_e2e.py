@@ -1470,12 +1470,12 @@ def test_screen_speaker_split_per_segment_crops(
     assert all(clip.get("crop") is not None for clip in v1["clips"])
     crop_specs = [clip["crop"] for clip in v1["clips"]]
     assert all(
-        WIDTH - int(crop["left"]) - int(crop["right"]) == 810
-        and HEIGHT - int(crop["top"]) - int(crop["bottom"]) == 720
+        WIDTH - int(crop["left"]) - int(crop["right"]) == 632
+        and HEIGHT - int(crop["top"]) - int(crop["bottom"]) == 562
         for crop in crop_specs
     )
-    assert int(crop_specs[0]["left"]) == 0
-    assert int(crop_specs[1]["left"]) == WIDTH - 810
+    assert int(crop_specs[0]["left"]) == 4
+    assert int(crop_specs[1]["left"]) == WIDTH - 632
     assert crop_specs[0] != crop_specs[1]
     rects = [clip["transform_keyframes"][0] for clip in v1["clips"]]
     assert all(
@@ -2282,7 +2282,7 @@ def test_screen_speaker_split_only_mirrors_screen_segments(
     assert (
         WIDTH - int(screen_crop["left"]) - int(screen_crop["right"]),
         HEIGHT - int(screen_crop["top"]) - int(screen_crop["bottom"]),
-    ) == (810, 720)
+    ) == (632, 562)
     closeup_rect = v1_clips[0]["transform_keyframes"][0]
     assert (
         closeup_rect["x"],
@@ -2358,9 +2358,9 @@ def test_screen_speaker_split_uses_per_segment_scene_centers(
     assert (
         WIDTH - int(screen_crop["left"]) - int(screen_crop["right"]),
         HEIGHT - int(screen_crop["top"]) - int(screen_crop["bottom"]),
-    ) == (810, 720)
-    assert int(screen_crop["left"]) == WIDTH - 810
-    assert int(screen_crop["right"]) == 0
+    ) == (632, 562)
+    assert int(screen_crop["left"]) == 606
+    assert int(screen_crop["right"]) == WIDTH - 606 - 632
     assert (
         v1_clips[1]["transform_keyframes"][0]["x"],
         v1_clips[1]["transform_keyframes"][0]["y"],

@@ -1,6 +1,6 @@
 # Motores de decupagem: `vf-cut` vs `vf-decup`
 
-O VideoFlow 1.0.9 traz dois motores intercambiáveis atrás do mesmo
+O VideoFlow 1.0.10 traz dois motores intercambiáveis atrás do mesmo
 protocolo (`vf_core.decup_protocol`). Ambos recebem `DecupRequest`, produzem
 `DecupResult` e exportam para Kdenlive por padrão (`targets=["kdenlive"]`).
 MP4 `preview`/`final` são opt-in via `melt`.

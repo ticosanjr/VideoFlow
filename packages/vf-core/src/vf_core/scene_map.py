@@ -7,11 +7,12 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any, Literal
 
+import numpy as np
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from .contracts import JobState, read_json_model, write_json_atomic
 from .envelope import BaseTimeline
-from .ffmpeg import CoreMediaError
+from .ffmpeg import CoreMediaError, decode_video_frame_rgb
 
 
 class SceneSegment(BaseModel):
@@ -301,19 +302,121 @@ def _edge_density(cv2: Any, frame: Any) -> float:
     return float((edges > 0).mean())
 
 
+def _rgb_array(frame: Any) -> np.ndarray | None:
+    try:
+        array = np.asarray(frame, dtype=np.float32)
+    except (TypeError, ValueError):
+        return None
+    if array.ndim != 3 or array.shape[2] < 3:
+        return None
+    if array.shape[0] <= 0 or array.shape[1] <= 0:
+        return None
+    return array[:, :, :3]
+
+
+def _numpy_edge_density(rgb: np.ndarray) -> float:
+    red = rgb[:, :, 0]
+    green = rgb[:, :, 1]
+    blue = rgb[:, :, 2]
+    gray = 0.299 * red + 0.587 * green + 0.114 * blue
+    grad_x = np.abs(np.diff(gray, axis=1, prepend=gray[:, :1]))
+    grad_y = np.abs(np.diff(gray, axis=0, prepend=gray[:1, :]))
+    magnitude = grad_x + grad_y
+    peak = float(magnitude.max())
+    if not np.isfinite(peak) or peak <= 1e-6:
+        return 0.0
+    threshold = max(8.0, peak * 0.15)
+    return float((magnitude > threshold).mean())
+
+
+def _numpy_saliency_detection(
+    rgb: np.ndarray,
+) -> tuple[float, float, float, float, bool] | None:
+    """Estimate speaker/face centroid from RGB skin + edge saliency."""
+    height, width = rgb.shape[:2]
+    if width <= 0 or height <= 0:
+        return None
+    red = rgb[:, :, 0]
+    green = rgb[:, :, 1]
+    blue = rgb[:, :, 2]
+    cb = 128.0 - 0.168736 * red - 0.331264 * green + 0.5 * blue
+    cr = 128.0 + 0.5 * red - 0.418688 * green - 0.081312 * blue
+    skin = (
+        (cb >= 77.0)
+        & (cb <= 127.0)
+        & (cr >= 133.0)
+        & (cr <= 173.0)
+        & (red > 60.0)
+        & (green > 30.0)
+        & (blue > 15.0)
+    )
+    gray = 0.299 * red + 0.587 * green + 0.114 * blue
+    grad_x = np.abs(np.diff(gray, axis=1, prepend=gray[:, :1]))
+    grad_y = np.abs(np.diff(gray, axis=0, prepend=gray[:1, :]))
+    gradient = grad_x + grad_y
+    grad_peak = float(gradient.max())
+    if not np.isfinite(grad_peak):
+        grad_peak = 0.0
+    skin_fraction = float(skin.mean()) if skin.size else 0.0
+    if grad_peak < 6.0 and skin_fraction < 0.004:
+        return None
+    row_start = max(0, min(height - 1, int(round(height * 0.10))))
+    row_end = max(row_start + 1, min(height, int(round(height * 0.65)) + 1))
+    band = np.zeros((height, width), dtype=np.float32)
+    band[row_start:row_end, :] = 1.0
+    edge_weight = (
+        gradient / max(grad_peak, 1.0) if grad_peak > 0.0 else gradient
+    )
+    weights = band * (
+        skin.astype(np.float32) * 3.0 + np.clip(edge_weight, 0.0, 1.0)
+    )
+    total = float(weights.sum())
+    if not np.isfinite(total) or total <= 0.0:
+        return None
+    col_weights = weights.sum(axis=0)
+    row_weights = weights.sum(axis=1)
+    cx_px = float(
+        (col_weights * np.arange(width, dtype=np.float64)).sum() / total
+    )
+    cy_px = float(
+        (row_weights * np.arange(height, dtype=np.float64)).sum() / total
+    )
+    active_cols = np.nonzero(col_weights > max(col_weights.max() * 0.12, 1e-6))[0]
+    active_rows = np.nonzero(row_weights > max(row_weights.max() * 0.12, 1e-6))[0]
+    if active_cols.size:
+        bw = float(active_cols[-1] - active_cols[0] + 1) / float(width)
+    else:
+        bw = 0.25
+    if active_rows.size:
+        bh = float(active_rows[-1] - active_rows[0] + 1) / float(height)
+    else:
+        bh = 0.30
+    cx = min(0.90, max(0.10, cx_px / float(width)))
+    cy = min(1.0, max(0.0, cy_px / float(height)))
+    return (
+        round(cx, 6),
+        round(cy, 6),
+        round(min(0.8, max(0.10, bw)), 6),
+        round(min(0.8, max(0.10, bh)), 6),
+        True,
+    )
+
+
 def build_scene_map(
     base_timeline: BaseTimeline,
     output_path: Path,
 ) -> SceneMap:
-    """Analyze each edited ``V1`` segment with one light OpenCV pass.
+    """Analyze each edited ``V1`` segment with OpenCV + FFmpeg RGB fallback.
 
     Samples the source frame at each segment midpoint, detects the
-    largest face (Haar cascade) and edge density, and classifies
-    screen-recording segments. The capture handle is always
-    released. Raises ``CoreMediaError("opencv_unavailable")`` when
-    OpenCV is not installed.
+    largest face (Haar cascade) or falls back to a pure-NumPy skin/edge
+    saliency estimator on binary FFmpeg RGB frames, and classifies
+    screen-recording segments.
     """
-    cv2 = _import_cv2()
+    try:
+        cv2: Any | None = _import_cv2()
+    except CoreMediaError:
+        cv2 = None
     profile = base_timeline.profile
     fps = profile.fps_num / max(1, profile.fps_den)
     video_track = next(
@@ -327,14 +430,27 @@ def build_scene_map(
         scene_map = SceneMap(source_video=str(base_timeline.source_video))
         write_json_atomic(Path(output_path), scene_map)
         return scene_map
-    capture = cv2.VideoCapture(str(base_timeline.source_video))
+    source_video = Path(str(base_timeline.source_video)).expanduser()
+    capture: Any | None = None
+    if cv2 is not None:
+        capture_factory = getattr(cv2, "VideoCapture", None)
+        if callable(capture_factory):
+            try:
+                candidate_capture = capture_factory(str(source_video))
+                opened_fn = getattr(candidate_capture, "isOpened", None)
+                if callable(opened_fn):
+                    if opened_fn():
+                        capture = candidate_capture
+                    else:
+                        release = getattr(candidate_capture, "release", None)
+                        if callable(release):
+                            release()
+                else:
+                    capture = candidate_capture
+            except Exception:  # noqa: BLE001 - FFmpeg fallback takes over
+                capture = None
     segments: list[SceneSegment] = []
     try:
-        if not capture.isOpened():
-            raise CoreMediaError(
-                "scene_map_video_unreadable",
-                code="scene_map_video_unreadable",
-            )
         ordered = sorted(video_track.clips, key=lambda clip: clip.timeline_in_frame)
         for clip in ordered:
             edited_start = clip.timeline_in_frame / fps
@@ -355,12 +471,28 @@ def build_scene_map(
                     rel_sec += 4.5
             samples: list[dict[str, float]] = []
             for offset in sample_offsets:
-                capture.set(
-                    cv2.CAP_PROP_POS_FRAMES,
-                    int(clip.source_in_frame + offset),
-                )
-                ok, frame = capture.read()
-                if not ok or frame is None:
+                frame: Any | None = None
+                frame_is_rgb = False
+                if capture is not None and cv2 is not None:
+                    try:
+                        capture.set(
+                            cv2.CAP_PROP_POS_FRAMES,
+                            int(clip.source_in_frame + offset),
+                        )
+                        ok, candidate = capture.read()
+                        if ok and candidate is not None:
+                            frame = candidate
+                    except Exception:  # noqa: BLE001 - FFmpeg fallback
+                        frame = None
+                if frame is None:
+                    decoded = decode_video_frame_rgb(
+                        source_video,
+                        (clip.source_in_frame + offset) / fps,
+                    )
+                    if decoded is not None:
+                        frame = decoded
+                        frame_is_rgb = True
+                if frame is None:
                     cx_i, cy_i, bw_i, bh_i, face_i = (
                         0.5,
                         0.5,
@@ -369,13 +501,80 @@ def build_scene_map(
                         False,
                     )
                     density_i = 0.0
-                else:
-                    analysis_frame = _downscale_frame(cv2, frame)
-                    cx_i, cy_i, bw_i, bh_i, face_i = _detect_face(
-                        cv2,
-                        analysis_frame,
+                elif cv2 is not None:
+                    bgr_frame = (
+                        np.asarray(frame)[:, :, ::-1].copy()
+                        if frame_is_rgb
+                        else frame
                     )
-                    density_i = _edge_density(cv2, analysis_frame)
+                    analysis_frame = _downscale_frame(cv2, bgr_frame)
+                    try:
+                        cx_i, cy_i, bw_i, bh_i, face_i = _detect_face(
+                            cv2,
+                            analysis_frame,
+                        )
+                    except Exception:  # noqa: BLE001 - NumPy fallback
+                        cx_i, cy_i, bw_i, bh_i, face_i = (
+                            0.5,
+                            0.5,
+                            0.0,
+                            0.0,
+                            False,
+                        )
+                    try:
+                        density_i = _edge_density(cv2, analysis_frame)
+                    except Exception:  # noqa: BLE001 - NumPy fallback
+                        rgba = _rgb_array(
+                            np.asarray(frame)
+                            if frame_is_rgb
+                            else np.asarray(frame)[:, :, ::-1]
+                        )
+                        density_i = (
+                            _numpy_edge_density(rgba)
+                            if rgba is not None
+                            else 0.0
+                        )
+                    if not face_i:
+                        rgb_frame = _rgb_array(
+                            np.asarray(frame)
+                            if frame_is_rgb
+                            else np.asarray(frame)[:, :, ::-1]
+                        )
+                        saliency = (
+                            _numpy_saliency_detection(rgb_frame)
+                            if rgb_frame is not None
+                            else None
+                        )
+                        if saliency is not None:
+                            cx_i, cy_i, bw_i, bh_i, face_i = saliency
+                else:
+                    rgb_frame = _rgb_array(
+                        np.asarray(frame)
+                        if frame_is_rgb
+                        else np.asarray(frame)[:, :, ::-1]
+                    )
+                    if rgb_frame is None:
+                        cx_i, cy_i, bw_i, bh_i, face_i = (
+                            0.5,
+                            0.5,
+                            0.0,
+                            0.0,
+                            False,
+                        )
+                        density_i = 0.0
+                    else:
+                        saliency = _numpy_saliency_detection(rgb_frame)
+                        if saliency is not None:
+                            cx_i, cy_i, bw_i, bh_i, face_i = saliency
+                        else:
+                            cx_i, cy_i, bw_i, bh_i, face_i = (
+                                0.5,
+                                0.5,
+                                0.0,
+                                0.0,
+                                False,
+                            )
+                        density_i = _numpy_edge_density(rgb_frame)
                 corner_i, screen_i = _classify_segment(
                     cx=cx_i,
                     cy=cy_i,
@@ -439,7 +638,10 @@ def build_scene_map(
                     )
                 )
     finally:
-        capture.release()
+        if capture is not None:
+            release = getattr(capture, "release", None)
+            if callable(release):
+                release()
     (
         dominant_speaker_x,
         dominant_speaker_y,

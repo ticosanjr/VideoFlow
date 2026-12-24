@@ -32,6 +32,7 @@ from vf_core.ffmpeg import (
     CoreMediaError,
     atomic_replace_with_lock_fallback,
     build_filter_complex_args,
+    decode_video_frame_rgb,
     find_ffmpeg,
     probe_media,
     run_ffmpeg_safe,
@@ -212,6 +213,26 @@ def _make_mp4(tmp_path: Path) -> Path:
         stage="test_mp4",
     )
     return output
+
+
+def test_decode_video_frame_rgb_binary_and_spaces_path(tmp_path: Path) -> None:
+    directory = tmp_path / "pasta com espacos"
+    directory.mkdir()
+    source = _make_mp4(directory)
+    frame = decode_video_frame_rgb(source, 0.5)
+    assert frame is not None
+    assert frame.shape == (180, 320, 3)
+    assert frame.dtype == np.uint8
+    assert frame.size > 0
+    assert int(frame.max()) >= int(frame.min())
+    clamped = decode_video_frame_rgb(source, 999.0)
+    assert clamped is not None
+    assert clamped.shape == (180, 320, 3)
+    assert clamped.dtype == np.uint8
+    invalid = tmp_path / "invalid.mp4"
+    invalid.write_bytes(b"not a video")
+    assert decode_video_frame_rgb(invalid, 0.1) is None
+    assert decode_video_frame_rgb(tmp_path / "missing.mp4", 0.1) is None
 
 
 def test_probe_media_reports_full_metadata(tmp_path: Path) -> None:

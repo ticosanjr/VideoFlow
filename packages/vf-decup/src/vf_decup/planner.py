@@ -21,6 +21,7 @@ from .acoustic import (
     trim_dead_tail_bounds,
 )
 from .graph import (
+    BALANCED_RETAKE_WINDOW_SEC,
     CONTENT_PROTECTION_WINDOW_SEC,
     STOPWORDS,
     STUTTER_STOPLIST,
@@ -74,6 +75,8 @@ COALESCE_SILENT_RUN_MAX_SEC = 0.40
 DEAD_SILENCE_ACOUSTIC_MARGIN_DB = 4.5
 DEAD_SILENCE_VAD_MAX = 0.25
 DEAD_SILENCE_SPLIT_MAX_SEC = 0.55
+BOUNDARY_SILENCE_MAX_COMBINED_MS = 520
+BOUNDARY_SILENCE_MIN_BREATH_MS = 60
 COALESCE_BRIDGE_SEC_BY_PROFILE = {
     "relaxed": 0.42,
     "balanced": 0.32,
@@ -1256,6 +1259,11 @@ def _auto_drop_retakes(
                     for word in word_nodes
                     if word.clip_id == clip.clip_id
                 ]
+                last_words = [
+                    word
+                    for word in word_nodes
+                    if word.clip_id == last_clip.clip_id
+                ]
                 clip_start = min(
                     (word.acoustic_start_sample for word in clip_words),
                     default=clip.start_sample,
@@ -1264,8 +1272,21 @@ def _auto_drop_retakes(
                     (word.acoustic_end_sample for word in clip_words),
                     default=clip.end_sample,
                 )
+                last_start = min(
+                    (
+                        word.acoustic_start_sample
+                        for word in last_words
+                    ),
+                    default=last_clip.start_sample,
+                )
+                last_end = max(
+                    (word.acoustic_end_sample for word in last_words),
+                    default=last_clip.end_sample,
+                )
+                clip_duration = max(1, clip_end - clip_start)
+                last_duration = max(1, last_end - last_start)
                 window_samples = int(
-                    round(CONTENT_PROTECTION_WINDOW_SEC * SAMPLE_RATE)
+                    round(BALANCED_RETAKE_WINDOW_SEC * SAMPLE_RATE)
                 )
                 nearby_tokens = [
                     token
@@ -1281,6 +1302,8 @@ def _auto_drop_retakes(
                 if not retake_content_preserved(
                     clip_tokens,
                     nearby_tokens,
+                    clip_duration_samples=clip_duration,
+                    reference_duration_samples=last_duration,
                 ):
                     continue
             for word_id in clip_word_ids:
@@ -2456,6 +2479,182 @@ def _normalize_split_segments(
     return normalized
 
 
+def _segment_edge_silence_samples(
+    segment: CutSegment,
+    silent_mask: np.ndarray,
+    *,
+    leading: bool,
+) -> int:
+    start = int(segment.audio_source_in_sample)
+    end = int(segment.audio_source_out_sample)
+    if end <= start or silent_mask.size == 0:
+        return 0
+    bin_samples = BIN_SAMPLES_48K
+    start_bin = max(0, start // bin_samples)
+    end_bin = min(
+        int(silent_mask.size),
+        max(start_bin + 1, (end + bin_samples - 1) // bin_samples),
+    )
+    if start_bin >= end_bin:
+        return 0
+    if leading:
+        first_active: int | None = None
+        for bin_index in range(start_bin, end_bin):
+            if not bool(silent_mask[bin_index]):
+                first_active = bin_index
+                break
+        if first_active is None:
+            silent_end = end
+        else:
+            silent_end = max(start, first_active * bin_samples)
+        word_start = int(segment.first_word_start_sample)
+        return max(0, min(silent_end, word_start) - start)
+    last_active: int | None = None
+    for bin_index in range(end_bin - 1, start_bin - 1, -1):
+        if not bool(silent_mask[bin_index]):
+            last_active = bin_index
+            break
+    if last_active is None:
+        silent_start = start
+    else:
+        silent_start = min(end, (last_active + 1) * bin_samples)
+    word_end = int(segment.last_word_end_sample)
+    return max(0, end - max(silent_start, word_end))
+
+
+def _trim_segment_boundary_audio(
+    segment: CutSegment,
+    *,
+    lead_trim: int,
+    trail_trim: int,
+) -> CutSegment | None:
+    start = int(segment.audio_source_in_sample) + max(0, lead_trim)
+    end = int(segment.audio_source_out_sample) - max(0, trail_trim)
+    if end <= start:
+        return None
+    source_in = int(segment.source_in_frame)
+    source_out = int(segment.source_out_frame)
+    if lead_trim > 0:
+        mapped = _segment_frame_for_sample(segment, start)
+        source_in = max(source_in, min(mapped, source_out - 1))
+    if trail_trim > 0:
+        mapped = _segment_frame_for_sample(segment, end)
+        source_out = min(source_out, max(mapped, source_in + 1))
+    if source_out <= source_in:
+        return None
+    duration = end - start
+    fade_in = min(segment.fade_in_samples, max(0, duration - 1))
+    fade_out = min(
+        segment.fade_out_samples,
+        max(0, duration - 1 - fade_in),
+    )
+    first_word = max(
+        start,
+        min(int(segment.first_word_start_sample), end),
+    )
+    last_word = max(
+        first_word,
+        min(int(segment.last_word_end_sample), end),
+    )
+    return segment.model_copy(
+        update={
+            "source_in_frame": source_in,
+            "source_out_frame": source_out,
+            "audio_source_in_sample": start,
+            "audio_source_out_sample": end,
+            "fade_in_samples": fade_in,
+            "fade_out_samples": fade_out,
+            "first_word_start_sample": first_word,
+            "last_word_end_sample": last_word,
+            "force_fade_in": bool(segment.force_fade_in or lead_trim > 0),
+            "force_fade_out": bool(segment.force_fade_out or trail_trim > 0),
+        }
+    )
+
+
+def _trim_boundary_concatenated_silences(
+    segments: Sequence[CutSegment],
+    rms_db_10ms: np.ndarray,
+    max_combined_ms: int = BOUNDARY_SILENCE_MAX_COMBINED_MS,
+) -> list[CutSegment]:
+    """Trim excessive silence formed by adjacent segment edges."""
+    if len(segments) < 2:
+        return list(segments)
+    values = np.asarray(rms_db_10ms, dtype=np.float64).ravel()
+    if values.size == 0:
+        return list(segments)
+    noise_floor_db = estimate_noise_floor_db(values)
+    if not np.isfinite(noise_floor_db):
+        return list(segments)
+    threshold = float(noise_floor_db) + DEAD_SILENCE_ACOUSTIC_MARGIN_DB
+    silent_mask = np.isfinite(values) & (values <= threshold)
+    if not bool(np.any(silent_mask)):
+        return list(segments)
+    ordered = sorted(
+        segments,
+        key=lambda item: (item.timeline_in_frame, item.source_in_frame),
+    )
+    working = list(ordered)
+    max_combined = max(
+        0,
+        int(round(max_combined_ms * SAMPLE_RATE / 1000.0)),
+    )
+    min_keep = max(
+        0,
+        int(round(BOUNDARY_SILENCE_MIN_BREATH_MS * SAMPLE_RATE / 1000.0)),
+    )
+    changed = False
+    for index in range(len(working) - 1):
+        left = working[index]
+        right = working[index + 1]
+        trailing = _segment_edge_silence_samples(
+            left,
+            silent_mask,
+            leading=False,
+        )
+        leading = _segment_edge_silence_samples(
+            right,
+            silent_mask,
+            leading=True,
+        )
+        combined = trailing + leading
+        if combined <= max_combined:
+            continue
+        excess = combined - max_combined
+        max_left = max(0, trailing - min_keep)
+        max_right = max(0, leading - min_keep)
+        trim_left = min(max_left, excess // 2)
+        trim_right = min(max_right, excess - trim_left)
+        remaining = excess - trim_left - trim_right
+        if remaining > 0:
+            extra = min(remaining, max_left - trim_left)
+            trim_left += extra
+            remaining -= extra
+        if remaining > 0:
+            extra = min(remaining, max_right - trim_right)
+            trim_right += extra
+        if trim_left <= 0 and trim_right <= 0:
+            continue
+        updated_left = _trim_segment_boundary_audio(
+            left,
+            lead_trim=0,
+            trail_trim=trim_left,
+        )
+        updated_right = _trim_segment_boundary_audio(
+            right,
+            lead_trim=trim_right,
+            trail_trim=0,
+        )
+        if updated_left is None or updated_right is None:
+            continue
+        working[index] = updated_left
+        working[index + 1] = updated_right
+        changed = True
+    if not changed:
+        return list(ordered)
+    return _normalize_split_segments(working)
+
+
 def _split_internal_dead_silences(
     segments: Sequence[CutSegment],
     rms_db_10ms: np.ndarray,
@@ -2893,6 +3092,52 @@ def _balanced_protected_hallucination_clip_ids(
             adjacent_tokens,
             glossary_tokens=glossary_tokens,
         ):
+            protected.add(clip.clip_id)
+            continue
+        content_count = len(
+            {
+                token
+                for token in clip_tokens
+                if token not in STOPWORDS and len(token) >= 2
+            }
+        )
+        if content_count < 2:
+            continue
+        clip_duration = max(1, clip_end - clip_start)
+        window = int(
+            round(BALANCED_RETAKE_WINDOW_SEC * SAMPLE_RATE)
+        )
+        has_equivalent_neighbour = False
+        for neighbour in speech_clips:
+            if neighbour.clip_id == clip.clip_id:
+                continue
+            if "HALLUCINATION" in neighbour.flags:
+                continue
+            neighbour_start, neighbour_end = clip_spans[neighbour.clip_id]
+            if (
+                neighbour_end < clip_start - window
+                or neighbour_start > clip_end + window
+            ):
+                continue
+            neighbour_tokens = [
+                token
+                for word in words_by_clip.get(neighbour.clip_id, [])
+                if not word.dropped
+                for token in (_tokens(word.text) or [_word_token(word)])
+            ]
+            if not retake_content_preserved(
+                clip_tokens,
+                neighbour_tokens,
+                clip_duration_samples=clip_duration,
+                reference_duration_samples=max(
+                    1,
+                    neighbour_end - neighbour_start,
+                ),
+            ):
+                continue
+            has_equivalent_neighbour = True
+            break
+        if not has_equivalent_neighbour:
             protected.add(clip.clip_id)
     return protected
 
@@ -3480,6 +3725,7 @@ def _build_once(
             update={"segment_count": len(segments)}
         )
     segments = _split_internal_dead_silences(segments, rms)
+    segments = _trim_boundary_concatenated_silences(segments, rms)
     stats = stats.model_copy(update={"segment_count": len(segments)})
     _apply_dead_silence_fades(segments, state.dead_silence_ranges)
     total_timeline_samples = frame_to_sample(
@@ -3759,6 +4005,9 @@ def _apply_auto_actions(
 def _probe_unchecked_long_silent_gaps(plan: CutPlan) -> CutPlan:
     """Probe pending long gaps and drop static_pause gaps > 2 s."""
     if not plan.long_silent_gaps:
+        return plan
+    source = Path(plan.source_path).expanduser()
+    if not source.is_file():
         return plan
     gaps: list[LongSilentGap] = []
     changed = False

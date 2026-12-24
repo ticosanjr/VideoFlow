@@ -90,6 +90,68 @@ def test_probe_media_cache_avoids_spawn_and_invalidates_on_mtime(
     assert third.width == original_width
 
 
+def test_probe_media_disk_cache_persists_invalidates_and_recovers(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cache_dir = tmp_path / "probe_cache"
+    monkeypatch.setenv("VF_PROBE_CACHE_DIR", str(cache_dir))
+    video = _make_video(tmp_path / "disk_probe.mp4")
+    clear_probe_cache()
+    spawns: list[list[str]] = []
+    original_run = ffmpeg_module.run_ffmpeg_safe
+
+    def counting_run(argv: list[str], **kwargs: object) -> object:
+        if argv and "ffprobe" in Path(str(argv[0])).name:
+            spawns.append(list(argv))
+        return original_run(argv, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(ffmpeg_module, "run_ffmpeg_safe", counting_run)
+    first = probe_media(video)
+    assert len(spawns) == 1
+    cache_files = sorted(cache_dir.glob("probe_*.json"))
+    assert len(cache_files) == 1
+    cache_file = cache_files[0]
+    stored = json.loads(cache_file.read_text(encoding="utf-8"))
+    stat = video.stat()
+    assert stored["st_size"] == stat.st_size
+    assert stored["st_mtime_ns"] == stat.st_mtime_ns
+    assert stored["resolved_path"] == str(video.resolve())
+
+    clear_probe_cache()
+
+    def forbid_ffprobe(*_args: object, **_kwargs: object) -> object:
+        raise AssertionError("disk cache hit must not spawn ffprobe")
+
+    monkeypatch.setattr(ffmpeg_module, "run_ffmpeg_safe", forbid_ffprobe)
+    second = probe_media(video)
+    assert second.width == first.width
+    assert len(spawns) == 1
+
+    monkeypatch.setattr(ffmpeg_module, "run_ffmpeg_safe", counting_run)
+    _make_video(video)
+    changed_stat = video.stat()
+    os.utime(
+        video,
+        ns=(
+            changed_stat.st_atime_ns,
+            changed_stat.st_mtime_ns + 1_000_000,
+        ),
+    )
+    clear_probe_cache()
+    third = probe_media(video)
+    assert len(spawns) == 2
+    assert third.duration_sec > 0
+
+    cache_file.write_text("{corrupted-json", encoding="utf-8")
+    clear_probe_cache()
+    recovered = probe_media(video)
+    assert len(spawns) == 3
+    assert recovered.width == first.width
+    rewritten = json.loads(cache_file.read_text(encoding="utf-8"))
+    assert rewritten["resolved_path"] == str(video.resolve())
+
+
 def _make_video_with_audio(path: Path) -> Path:
     run_ffmpeg_safe(
         [

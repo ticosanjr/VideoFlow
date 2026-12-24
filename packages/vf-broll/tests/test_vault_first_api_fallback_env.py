@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+import numpy as np
 import pytest
 from PIL import Image
 from vf_core.env import _parse_env_file
@@ -25,10 +26,13 @@ ROOT = Path(__file__).resolve().parents[3]
 
 def _png_bytes(width: int = 1920, height: int = 1080) -> bytes:
     buffer = io.BytesIO()
-    Image.new("RGB", (width, height), (30, 120, 200)).save(
-        buffer,
-        format="PNG",
+    yy, xx = np.mgrid[0:height, 0:width]
+    pattern = (((xx // 16 + yy // 16) % 2) * 36 - 18).astype(np.int16)
+    base = np.asarray((30, 120, 200), dtype=np.int16)
+    array = np.clip(base[None, None, :] + pattern[:, :, None], 0, 255).astype(
+        np.uint8
     )
+    Image.fromarray(array, mode="RGB").save(buffer, format="PNG")
     return buffer.getvalue()
 
 

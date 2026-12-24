@@ -1618,11 +1618,16 @@ def validate_final_project(
     require_zero_mp4: bool = True,
     write_reports: bool = True,
     strict_editorial: bool = False,
+    parsed_root: ET.Element | None = None,
+    precomputed_kdenlive_report: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Validate a final cumulative project and (optionally) write reports.
 
     Never raises for validation failures: every failed check is
     reported in the returned dict with ``ok=False`` plus ``errors``.
+    ``parsed_root`` and ``precomputed_kdenlive_report`` allow callers
+    that already validated the same ``.kdenlive`` to reuse the parse
+    and the validation report without re-reading the XML.
     """
     kdenlive = Path(kdenlive_path).expanduser().resolve()
     job_path = Path(job_state_path).expanduser().resolve()
@@ -1640,8 +1645,8 @@ def validate_final_project(
 
     project_root = resolve_project_root(job_path)
 
-    root: ET.Element | None = None
-    if kdenlive.is_file():
+    root: ET.Element | None = parsed_root
+    if root is None and kdenlive.is_file():
         try:
             root = ET.parse(kdenlive).getroot()
         except (ET.ParseError, OSError) as exc:
@@ -1650,14 +1655,20 @@ def validate_final_project(
 
     kdenlive_report: dict[str, Any] | None = None
     kdenlive_ok = True
-    try:
-        kdenlive_report = validate_kdenlive_file(kdenlive, parsed_root=root)
+    if isinstance(precomputed_kdenlive_report, dict):
+        kdenlive_report = dict(precomputed_kdenlive_report)
         if kdenlive_report.get("ok") is not True:
             kdenlive_ok = False
             errors.append("kdenlive_validation_failed")
-    except (OSError, ValueError) as exc:
-        kdenlive_ok = False
-        errors.append(f"invalid_kdenlive_file: {exc}")
+    else:
+        try:
+            kdenlive_report = validate_kdenlive_file(kdenlive, parsed_root=root)
+            if kdenlive_report.get("ok") is not True:
+                kdenlive_ok = False
+                errors.append("kdenlive_validation_failed")
+        except (OSError, ValueError) as exc:
+            kdenlive_ok = False
+            errors.append(f"invalid_kdenlive_file: {exc}")
 
     bad_filters = _count_bad_user_filters(root)
     internal_added_ok = bad_filters == 0

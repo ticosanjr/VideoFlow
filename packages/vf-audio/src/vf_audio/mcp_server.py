@@ -646,6 +646,7 @@ def audio_apply_impl(
     generate_review_html: bool = True,
     project_name: str = "",
     vault_data_dir: str = "",
+    shared_cache_dir: str = "",
 ) -> dict[str, Any]:
     """Apply dialogue gain, ducked music and SFX without generating MP4."""
     result = apply_audio_project(
@@ -666,6 +667,7 @@ def audio_apply_impl(
         generate_review_html=generate_review_html,
         project_name=project_name,
         vault_data_dir=vault_data_dir or None,
+        shared_cache_dir=shared_cache_dir or None,
     )
     return {"ok": True, **result.model_dump()}
 
@@ -689,6 +691,7 @@ def audio_apply(
     generate_review_html: bool = True,
     project_name: str = "",
     vault_data_dir: str = "",
+    shared_cache_dir: str = "",
 ) -> dict[str, Any]:
     """Apply dialogue gain, ducked music and SFX without generating MP4.
 
@@ -716,6 +719,7 @@ def audio_apply(
         generate_review_html=generate_review_html,
         project_name=project_name,
         vault_data_dir=vault_data_dir,
+        shared_cache_dir=shared_cache_dir,
     )
 
 

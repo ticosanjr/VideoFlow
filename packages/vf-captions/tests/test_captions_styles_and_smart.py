@@ -1929,6 +1929,62 @@ def test_style_rotation_uses_new_elegant_styles(tmp_path: Path) -> None:
         )
 
 
+def test_declared_font_fallback_is_clean_and_missing_fonts_warn(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vf_core.contracts import StageManifest, read_json_model
+
+    transcript = _transcript_from_texts(
+        ["um dois tres quatro cinco seis sete"],
+        sentence_sec=3.5,
+        duration_sec=10.0,
+    )
+    job_path = _pipeline_case(tmp_path, transcript, name="declared-font")
+    monkeypatch.setattr(
+        presets,
+        "_installed_font_keys",
+        lambda: {"segoeui"},
+    )
+    declared = generate_captions_project(
+        output_dir=tmp_path / "declared-font-out",
+        job_state_path=job_path,
+        caption_mode="full",
+        preset="viral_box",
+    )
+    assert declared.font_resolved == "Segoe UI"
+    assert not any(
+        warning.startswith("caption_font_fallback_used:")
+        for warning in declared.warnings
+    )
+    declared_plan = read_json_model(
+        Path(declared.caption_plan_path),
+        CaptionPlan,
+    )
+    assert declared_plan.font_resolved == "Segoe UI"
+    declared_manifest = read_json_model(
+        Path(declared.manifest_path),
+        StageManifest,
+    )
+    assert declared_manifest.meta["font_resolved"] == "Segoe UI"
+
+    monkeypatch.setattr(
+        presets,
+        "_installed_font_keys",
+        lambda: set(),
+    )
+    missing = generate_captions_project(
+        output_dir=tmp_path / "missing-font-out",
+        job_state_path=job_path,
+        caption_mode="full",
+        preset="viral_box",
+    )
+    assert any(
+        warning.startswith("caption_font_fallback_used:")
+        for warning in missing.warnings
+    )
+
+
 def test_brand_theme_preserves_box_preset_rules() -> None:
     for name in (
         "viral_box",

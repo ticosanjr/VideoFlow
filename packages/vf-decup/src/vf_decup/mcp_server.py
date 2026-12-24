@@ -68,6 +68,8 @@ from .asr import (
     compute_vad_probs_10ms,
     detect_cuda_available,
     extract_post_transcript_glossary_candidates,
+    recompute_clip_editorial_flags,
+    recompute_graph_editorial_flags,
     sample_audio_for_glossary,
     transcribe_audio_batched,
     unload_asr_models,
@@ -657,6 +659,9 @@ def _load_transcript(work: Path) -> dict[str, object]:
     payload = json.loads(path.read_text(encoding="utf-8-sig"))
     if not isinstance(payload, dict):
         raise ValueError("transcript.json must contain an object")
+    raw_clips = payload.get("clips")
+    if isinstance(raw_clips, list):
+        payload["clips"] = recompute_clip_editorial_flags(raw_clips)
     return payload
 
 
@@ -694,6 +699,43 @@ def _load_work_graph(work: Path) -> WordGraph | None:
         )
     except (OSError, ValueError):
         return None
+
+
+def _sanitize_cached_editorial_flags(
+    work: Path,
+    transcript: dict[str, object],
+) -> None:
+    """Persist hygienic editorial flags when reusing an old analyze cache."""
+    raw_clips = transcript.get("clips")
+    if isinstance(raw_clips, list):
+        transcript["clips"] = recompute_clip_editorial_flags(raw_clips)
+        write_json_atomic(work / "transcript.json", transcript)
+    clips_path = work / "clips.json"
+    if clips_path.is_file():
+        try:
+            clips_payload = json.loads(
+                clips_path.read_text(encoding="utf-8-sig")
+            )
+        except (OSError, ValueError):
+            clips_payload = None
+        if isinstance(clips_payload, dict) and isinstance(
+            clips_payload.get("clips"), list
+        ):
+            clips_payload["clips"] = recompute_clip_editorial_flags(
+                clips_payload["clips"]
+            )
+            write_json_atomic(clips_path, clips_payload)
+    graph_path = work / "word_graph.json"
+    if graph_path.is_file():
+        try:
+            graph = WordGraph.model_validate_json(
+                graph_path.read_text(encoding="utf-8-sig")
+            )
+        except (OSError, ValueError):
+            graph = None
+        if graph is not None:
+            recompute_graph_editorial_flags(graph)
+            write_json_atomic(graph_path, graph.model_dump(mode="json"))
 
 
 _VFR_WARNING_MESSAGE = (
@@ -1037,6 +1079,7 @@ def _analyze_impl(
         hotwords=hotwords_used,
     ):
         transcript = _load_transcript(work)
+        _sanitize_cached_editorial_flags(work, transcript)
         clips_payload = transcript.get("clips", [])
         if not isinstance(clips_payload, list):
             clips_payload = []
@@ -2140,6 +2183,10 @@ def _plan_impl_core(
                     work / "cut_audit.md",
                     reports._render_audit(plan),
                 )
+    if not dry_run:
+        sync_error = _sync_plan_bridge_artifacts(work, plan)
+        if sync_error is not None:
+            return sync_error
     if verify_progress is not None and not dry_run:
         verify_progress.done("ok")
     auto_apply_replaced_saved_plan = False
@@ -2796,6 +2843,31 @@ def _run_impl(
                 "Corrija o plano com decup_apply(work_dir=...) e tente novamente."
             ),
         }
+    final_plan = _load_plan(actual_work)
+    sync_error = _sync_plan_bridge_artifacts(
+        actual_work,
+        final_plan,
+        output_dir=output_dir or None,
+    )
+    if sync_error is not None:
+        return {
+            "ok": False,
+            "protocol_version": "2.0",
+            "status": "plan_failed",
+            "stage_stopped": "plan",
+            "error_code": sync_error.get("error_code", "transcript_duration_drift"),
+            "error": sync_error,
+            "fix_hint": sync_error.get("fix_hint"),
+            "work_dir": str(actual_work),
+            "analyze": analyze,
+            "plan": plan,
+            "review": _review_impl(str(actual_work)),
+            "export": None,
+            "next_step": (
+                "Recompile edited_transcript.json a partir do cut_plan.json "
+                "e tente novamente."
+            ),
+        }
     can_export = plan.get("export_blocked") is False and (
         not verify or plan.get("verify_passed") is True
     )
@@ -3032,6 +3104,83 @@ def _transcript_duration_drift_payload(
             "efetivo antes de exportar."
         ),
     }
+
+
+def _infer_output_root(work: Path) -> Path | None:
+    resolved = work.expanduser().resolve()
+    for ancestor in (resolved, *resolved.parents):
+        if ancestor.name == "_dados":
+            return ancestor.parent
+    job_path = resolved / "job_state.json"
+    if job_path.is_file():
+        try:
+            job = read_json_model(job_path, JobState)
+        except Exception:  # noqa: BLE001 - optional inference fallback
+            job = None
+        if job is not None and job.project_dir:
+            return Path(job.project_dir).expanduser().resolve()
+    return None
+
+
+def _state_artifact_stems(
+    work: Path,
+    plan: CutPlan,
+    state_dir: Path,
+) -> set[str]:
+    stems = {Path(plan.source_path).stem}
+    source = str(Path(plan.source_path).expanduser().resolve())
+    if state_dir.is_dir():
+        for job_path in sorted(state_dir.glob("*_job_state.json")):
+            try:
+                job = read_json_model(job_path, JobState)
+            except Exception:  # noqa: BLE001 - ignore unrelated/corrupt jobs
+                continue
+            if (
+                job.source_video
+                and str(Path(job.source_video).expanduser().resolve())
+                == source
+            ):
+                suffix = "_job_state.json"
+                if job_path.name.endswith(suffix):
+                    stems.add(job_path.name[: -len(suffix)])
+    return {stem for stem in stems if stem}
+
+
+def _sync_plan_bridge_artifacts(
+    work: Path,
+    plan: CutPlan,
+    *,
+    output_dir: str | Path | None = None,
+    create_output: bool = False,
+) -> dict[str, object] | None:
+    """Rebuild and persist work/state transcript + base timeline from plan."""
+    transcript = _recompile_edited_transcript(work, plan)
+    drift_error = _transcript_duration_drift_payload(plan, transcript)
+    if drift_error is not None:
+        return drift_error
+    base_timeline = nle.build_base_timeline(plan)
+    write_json_atomic(work / "base_timeline.json", base_timeline)
+    output_root = (
+        Path(output_dir).expanduser().resolve()
+        if output_dir is not None and str(output_dir).strip()
+        else _infer_output_root(work)
+    )
+    if output_root is None:
+        return None
+    if not create_output and not output_root.is_dir():
+        return None
+    layout = ensure_project_layout(output_root)
+    for stem in _state_artifact_stems(work, plan, layout.state_dir):
+        write_json_atomic(
+            layout.state_dir / f"{stem}_base_timeline.json",
+            base_timeline,
+        )
+        if transcript is not None:
+            write_json_atomic(
+                layout.state_dir / f"{stem}_edited_transcript.json",
+                transcript,
+            )
+    return None
 
 
 def _archive_review_patch_snapshot(
@@ -3291,7 +3440,7 @@ def _load_work_clips(work: Path) -> list[AtomicClip]:
                 clips.append(AtomicClip.model_validate(item))
             except Exception:  # noqa: BLE001 - skip malformed clip
                 continue
-    return clips
+    return recompute_clip_editorial_flags(clips)
 
 
 def _bridge_bus_artifacts(
@@ -3755,13 +3904,16 @@ def _export_impl_locked(
             "kdenlive_final_path": "",
         }
 
-    recompiled = _recompile_edited_transcript(work, plan)
-    drift_error = _transcript_duration_drift_payload(plan, recompiled)
-    if drift_error is not None:
-        return drift_error
-    plan, _patch_path, _patch_sha = _archive_review_patch_snapshot(work, plan)
-
     output = Path(output_dir).resolve() if output_dir else work / "exports"
+    plan, _patch_path, _patch_sha = _archive_review_patch_snapshot(work, plan)
+    sync_error = _sync_plan_bridge_artifacts(
+        work,
+        plan,
+        output_dir=output,
+        create_output=True,
+    )
+    if sync_error is not None:
+        return sync_error
     output.mkdir(parents=True, exist_ok=True)
     outputs: list[dict[str, object]] = []
 

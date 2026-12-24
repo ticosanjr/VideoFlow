@@ -197,6 +197,7 @@ def shorts_create_impl(
     job_state_path: str = "",
     video_path: str = "",
     transcript_path: str = "",
+    scene_map_path: str = "",
     layout: Literal[
         "full_face",
         "split_screen",
@@ -241,6 +242,7 @@ def shorts_create_impl(
         job_state_path=(Path(job_state_path) if job_state_path else None),
         video_path=(Path(video_path) if video_path else None),
         transcript_path=(Path(transcript_path) if transcript_path else None),
+        scene_map_path=(Path(scene_map_path) if scene_map_path else None),
         layout=layout,
         bottom_media_path=effective_bottom_media_path,
         bottom_media_paths=effective_bottom_media_paths,
@@ -268,6 +270,7 @@ def shorts_create(
     job_state_path: str = "",
     video_path: str = "",
     transcript_path: str = "",
+    scene_map_path: str = "",
     layout: Literal[
         "full_face",
         "split_screen",
@@ -298,6 +301,7 @@ def shorts_create(
         job_state_path=job_state_path,
         video_path=video_path,
         transcript_path=transcript_path,
+        scene_map_path=scene_map_path,
         layout=layout,
         bottom_media_path=bottom_media_path,
         bottom_media_paths=bottom_media_paths,

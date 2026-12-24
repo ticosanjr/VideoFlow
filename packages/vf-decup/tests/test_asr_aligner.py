@@ -1629,3 +1629,40 @@ def test_internal_stutter_cache_hygiene_for_clips_52_and_109() -> None:
         asr.ASR_FLAG_HYGIENE_VERSION
     )
     assert payload["flag_hygiene_version"] >= 2
+
+    clip_objects = [
+        models.AtomicClip(
+            clip_id=52,
+            start_sample=0,
+            end_sample=48000,
+            text=str(clean_clips[0]["text"]),
+            flags=["INTERNAL_STUTTER"],
+        ),
+        models.AtomicClip(
+            clip_id=109,
+            start_sample=48000,
+            end_sample=96000,
+            text=str(clean_clips[1]["text"]),
+            flags=["INTERNAL_STUTTER"],
+        ),
+        models.AtomicClip(
+            clip_id=110,
+            start_sample=96000,
+            end_sample=144000,
+            text="do do modelo",
+            flags=[],
+        ),
+    ]
+    recomputed = asr.recompute_clip_editorial_flags(clip_objects)
+    assert recomputed == clip_objects
+    assert "INTERNAL_STUTTER" not in clip_objects[0].flags
+    assert "INTERNAL_STUTTER" not in clip_objects[1].flags
+    assert "INTERNAL_STUTTER" in clip_objects[2].flags
+
+    mapping_clips = [dict(item) for item in clean_clips]
+    recomputed_maps = asr.recompute_clip_editorial_flags(mapping_clips)
+    assert "INTERNAL_STUTTER" not in recomputed_maps[0]["flags"]
+    assert "INTERNAL_STUTTER" not in recomputed_maps[1]["flags"]
+    assert "INTERNAL_STUTTER" in recomputed_maps[2]["flags"]
+    assert "INTERNAL_STUTTER" not in mapping_clips[0]["flags"]
+    assert "INTERNAL_STUTTER" not in mapping_clips[1]["flags"]

@@ -47,8 +47,11 @@ RETAKE_WINDOW_SEC = 60.0
 SIMILAR_SENTENCE_RATIO = 0.72
 MIN_CONTENT_FUZZY_RATIO = 0.80
 AV_OFFSET_MAX_SEC = 0.5
-CONTENT_PROTECTION_OVERLAP_RATIO = 0.70
+CONTENT_PROTECTION_OVERLAP_RATIO = 0.85
 CONTENT_PROTECTION_WINDOW_SEC = 45.0
+BALANCED_RETAKE_MIN_COVERAGE = 0.85
+BALANCED_RETAKE_MIN_DURATION_RATIO = 0.90
+BALANCED_RETAKE_WINDOW_SEC = 35.0
 STRONG_RETAKE_SIMILARITY = 0.80
 STRONG_RETAKE_LENGTH_RATIO = 1.2
 STRONG_RETAKE_CONTENT_COVERAGE = 0.90
@@ -270,34 +273,31 @@ def retake_content_preserved(
     tokens: Sequence[str],
     reference_tokens: Sequence[str],
     *,
-    min_coverage: float = 0.75,
+    min_coverage: float = BALANCED_RETAKE_MIN_COVERAGE,
     min_similarity: float = STRONG_RETAKE_SIMILARITY,
+    clip_duration_samples: int | None = None,
+    reference_duration_samples: int | None = None,
 ) -> bool:
-    """True when nearby speech already covers the clip's unique content."""
+    """True when nearby speech covers the clip content without losing words.
+
+    Lexical coverage is mandatory (no similarity-only shortcut); when
+    durations are provided the kept take must also preserve at least 90% of
+    the candidate take duration.
+    """
+    del min_similarity
     content = _content_tokens(tokens)
     if len(content) < 2:
         return True
-    if _content_coverage_ratio(tokens, reference_tokens) + 1e-9 >= min_coverage:
-        return True
-    left = [
-        token
-        for token in tokens
-        if token in content and token
-    ]
-    right = [
-        token
-        for token in reference_tokens
-        if token in content and token
-    ]
-    if not left or not right:
+    if _content_coverage_ratio(tokens, reference_tokens) + 1e-9 < min_coverage:
         return False
-    similarity = SequenceMatcher(
-        None,
-        left,
-        right,
-        autojunk=False,
-    ).ratio()
-    return similarity + 1e-9 >= min_similarity
+    if (
+        clip_duration_samples is not None
+        and reference_duration_samples is not None
+        and reference_duration_samples + 1e-9
+        < BALANCED_RETAKE_MIN_DURATION_RATIO * clip_duration_samples
+    ):
+        return False
+    return True
 
 
 def opening_retake_is_proven(

@@ -1141,6 +1141,76 @@ def _aspect_preset_for_profile(profile: KdenliveProfile) -> AspectPreset:
     return "square_1_1"
 
 
+_V1_MIN_FX_CLIP_SEC = 0.45
+_V1_FX_EDGE_SNAP_SEC = 0.50
+
+
+def _adjust_v1_camera_fx_windows(
+    windows: Sequence[tuple[int, int, list[dict[str, Any]]]],
+    clips: Sequence[KdenliveClipItem],
+    profile: KdenliveProfile,
+) -> list[tuple[int, int, list[dict[str, Any]]]]:
+    """Snap/trim FX windows against V1 cuts to prevent micro-slivers."""
+    ordered = sorted(clips, key=lambda clip: clip.timeline_in_frame)
+    if not ordered:
+        return list(windows)
+    fps = profile.fps_num / max(1, profile.fps_den)
+    min_clip_frames = max(1, int(math.ceil(_V1_MIN_FX_CLIP_SEC * fps - 1e-9)))
+    snap_frames = max(1, int(round(_V1_FX_EDGE_SNAP_SEC * fps)))
+    clipped: list[tuple[int, int, list[dict[str, Any]]]] = []
+    for raw_start, raw_end, keyframes in windows:
+        start = int(raw_start)
+        end = int(raw_end)
+        for _pass in range(4):
+            if end <= start:
+                break
+            changed = False
+            for clip in ordered:
+                clip_start = int(clip.timeline_in_frame)
+                clip_end = clip_start + int(clip.duration_frames)
+                if clip_end - clip_start < min_clip_frames:
+                    continue
+                if (
+                    clip_start < start < clip_start + snap_frames
+                    and start < clip_end
+                ):
+                    start = clip_start
+                    changed = True
+                if (
+                    clip_end - snap_frames < end < clip_end
+                    and end > clip_start
+                ):
+                    end = clip_end
+                    changed = True
+            if changed:
+                continue
+            for clip in ordered:
+                clip_start = int(clip.timeline_in_frame)
+                clip_end = clip_start + int(clip.duration_frames)
+                if clip_end - clip_start < min_clip_frames:
+                    continue
+                overlap_start = max(start, clip_start)
+                overlap_end = min(end, clip_end)
+                if overlap_end <= overlap_start:
+                    continue
+                if overlap_end - overlap_start >= min_clip_frames:
+                    continue
+                if start >= clip_start and start < clip_end and end > clip_end:
+                    start = clip_end
+                    changed = True
+                    break
+                if start < clip_start and clip_start < end <= clip_end:
+                    end = clip_start
+                    changed = True
+                    break
+            if not changed:
+                break
+        if end - start < min_clip_frames:
+            continue
+        clipped.append((start, end, keyframes))
+    return clipped
+
+
 def _apply_v1_camera_fx(
     v1_track: KdenliveTrackSpec,
     fx_items: Sequence[Any],
@@ -1231,24 +1301,39 @@ def _apply_v1_camera_fx(
             )
         accepted_windows.append((fx_start, fx_end, effective_keyframes))
 
-    min_sliver_frames = max(12, int(round(0.20 * fps_value)))
+    accepted_windows = _adjust_v1_camera_fx_windows(
+        accepted_windows,
+        v1_track.clips,
+        profile,
+    )
+    min_sliver_frames = max(
+        1,
+        int(math.ceil(_V1_MIN_FX_CLIP_SEC * fps_value - 1e-9)),
+    )
     new_clips: list[KdenliveClipItem] = []
     ordered = sorted(v1_track.clips, key=lambda clip: clip.timeline_in_frame)
     for clip in ordered:
         clip_start = clip.timeline_in_frame
         clip_end = clip_start + clip.duration_frames
-        # Snap fx edges that would leave < min_sliver orphan frames
-        # on either side of this clip into the clip edges.
+        if clip.duration_frames < min_sliver_frames:
+            new_clips.append(clip)
+            continue
         clip_windows: list[tuple[int, int, int, list[dict[str, Any]]]] = []
         for fx_start, fx_end, kfs in accepted_windows:
             if fx_end <= clip_start or fx_start >= clip_end:
                 continue
             adj_start = fx_start
             adj_end = fx_end
-            if fx_start - clip_start < min_sliver_frames:
+            if (
+                0 < adj_start - clip_start < min_sliver_frames
+            ):
                 adj_start = clip_start
-            if clip_end - fx_end < min_sliver_frames:
+            if (
+                0 < clip_end - adj_end < min_sliver_frames
+            ):
                 adj_end = clip_end
+            if adj_end <= adj_start:
+                continue
             clip_windows.append((adj_start, adj_end, fx_start, kfs))
         boundaries = {clip_start, clip_end}
         for adj_start, adj_end, _orig, _kfs in clip_windows:
@@ -1256,6 +1341,16 @@ def _apply_v1_camera_fx(
                 if clip_start < boundary < clip_end:
                     boundaries.add(boundary)
         ordered_bounds = sorted(boundaries)
+        if len(ordered_bounds) > 2 and any(
+            right - left < min_sliver_frames
+            for left, right in zip(
+                ordered_bounds,
+                ordered_bounds[1:],
+                strict=False,
+            )
+        ):
+            new_clips.append(clip)
+            continue
         for seg_start, seg_end in zip(ordered_bounds, ordered_bounds[1:], strict=False):
             if seg_end <= seg_start:
                 continue
@@ -1843,11 +1938,43 @@ def _filter_properties(element: ET.Element) -> dict[str, str]:
     }
 
 
+def _normalized_pip_resource_key(raw: str, base_dir: Path) -> str:
+    value = str(raw or "").strip()
+    if not value:
+        return ""
+    path = Path(value).expanduser()
+    if not path.is_absolute():
+        path = base_dir / path
+    try:
+        return os.path.normcase(str(path.resolve()))
+    except OSError:
+        return os.path.normcase(str(path))
+
+
+def _pip_filter_rank(filter_element: ET.Element) -> int:
+    props = _filter_properties(filter_element)
+    service = str(
+        props.get("kdenlive_id") or props.get("mlt_service") or ""
+    ).casefold()
+    if service == "avfilter.crop":
+        return 0
+    if service == "avfilter.drawbox":
+        return 1
+    if service == "fade_from_black":
+        return 2
+    if service == "fade_to_black":
+        return 3
+    if service == "qtblend":
+        return 5
+    return 4
+
+
 def _apply_v4_pip_drawbox_filters(
     output_path: Path,
     *,
     job: JobState,
     profile: KdenliveProfile,
+    baked_border_paths: Sequence[str | Path] = (),
 ) -> None:
     output = Path(output_path)
     if not output.is_file():
@@ -1868,6 +1995,19 @@ def _apply_v4_pip_drawbox_filters(
                 pip_playlists.add(playlist_id)
     if not pip_playlists:
         return
+    base_dir = output.parent
+    baked_keys = {
+        _normalized_pip_resource_key(str(path), base_dir)
+        for path in baked_border_paths
+        if str(path or "").strip()
+    }
+    producer_properties: dict[str, dict[str, str]] = {}
+    for element in root.iter():
+        if element.tag not in {"chain", "producer"}:
+            continue
+        element_id = str(element.get("id") or "")
+        if element_id:
+            producer_properties[element_id] = _filter_properties(element)
     max_filter_id = 0
     for filter_element in root.iter("filter"):
         match = re.fullmatch(
@@ -1885,64 +2025,98 @@ def _apply_v4_pip_drawbox_filters(
         for entry in playlist.findall("entry"):
             filters = entry.findall("filter")
             existing = {
-                _filter_properties(item).get("mlt_service", "")
+                str(
+                    _filter_properties(item).get("kdenlive_id")
+                    or _filter_properties(item).get("mlt_service")
+                    or ""
+                )
                 for item in filters
             }
-            if "avfilter.drawbox" in existing:
-                continue
-            crop_w = default_crop_w
-            insert_at: int | None = None
-            qtblend_index: int | None = None
-            for index, item in enumerate(filters):
-                props = _filter_properties(item)
-                service = props.get("mlt_service", "")
-                if service == "avfilter.crop":
-                    try:
-                        parsed = int(float(props.get("av.w") or 0))
-                    except (TypeError, ValueError):
-                        parsed = 0
-                    if parsed > 0:
-                        crop_w = parsed
-                    insert_at = index + 1
-                if service == "qtblend" and qtblend_index is None:
-                    qtblend_index = index
-            if insert_at is None:
-                insert_at = (
-                    qtblend_index
-                    if qtblend_index is not None
-                    else len(filters)
+            producer_id = str(entry.get("producer") or "")
+            chain_props = producer_properties.get(producer_id, {})
+            entry_props = _filter_properties(entry)
+            resource = str(
+                chain_props.get("resource")
+                or entry_props.get("resource")
+                or ""
+            )
+            clip_name = str(
+                chain_props.get("kdenlive:clipname")
+                or entry_props.get("kdenlive:clipname")
+                or ""
+            )
+            baked = bool(
+                "_facepip_" in f"{resource} {clip_name}".casefold()
+                or (
+                    resource
+                    and _normalized_pip_resource_key(
+                        resource,
+                        base_dir,
+                    )
+                    in baked_keys
                 )
-            thickness = max(8, int(round(float(crop_w) * 0.012)))
-            max_filter_id += 1
-            drawbox = ET.Element("filter", id=f"filter{max_filter_id}")
-            for name, value in (
-                ("mlt_service", "avfilter.drawbox"),
-                ("kdenlive_id", "avfilter.drawbox"),
-                ("av.x", 0),
-                ("av.y", 0),
-                ("av.w", "iw"),
-                ("av.h", "ih"),
-                ("av.color", f"{accent}@0.95"),
-                ("av.t", thickness),
-                ("kdenlive:collapsed", 0),
-            ):
-                prop = ET.SubElement(drawbox, "property", name=name)
-                prop.text = str(value)
-            children = list(entry)
-            filter_positions = [
-                position
-                for position, child in enumerate(children)
-                if child.tag == "filter"
-            ]
-            if filter_positions:
-                if int(insert_at) >= len(filter_positions):
-                    position = filter_positions[-1] + 1
-                else:
-                    position = filter_positions[int(insert_at)]
-            else:
-                position = len(children)
-            entry.insert(position, drawbox)
-            changed = True
+            )
+            if not baked and "avfilter.drawbox" not in existing:
+                crop_w = default_crop_w
+                for item in filters:
+                    props = _filter_properties(item)
+                    if props.get("mlt_service") == "avfilter.crop":
+                        try:
+                            parsed = int(float(props.get("av.w") or 0))
+                        except (TypeError, ValueError):
+                            parsed = 0
+                        if parsed > 0:
+                            crop_w = parsed
+                thickness = max(8, int(round(float(crop_w) * 0.012)))
+                max_filter_id += 1
+                drawbox = ET.Element(
+                    "filter",
+                    id=f"filter{max_filter_id}",
+                )
+                for name, value in (
+                    ("mlt_service", "avfilter.drawbox"),
+                    ("kdenlive_id", "avfilter.drawbox"),
+                    ("av.x", 0),
+                    ("av.y", 0),
+                    ("av.w", "iw"),
+                    ("av.h", "ih"),
+                    ("av.color", f"{accent}@0.95"),
+                    ("av.t", thickness),
+                    ("kdenlive:collapsed", 0),
+                ):
+                    prop = ET.SubElement(drawbox, "property", name=name)
+                    prop.text = str(value)
+                entry.append(drawbox)
+                filters = entry.findall("filter")
+                changed = True
+            if baked:
+                for item in list(filters):
+                    props = _filter_properties(item)
+                    service = str(
+                        props.get("kdenlive_id")
+                        or props.get("mlt_service")
+                        or ""
+                    ).casefold()
+                    if service == "avfilter.drawbox":
+                        entry.remove(item)
+                        changed = True
+                filters = entry.findall("filter")
+            ranked = sorted(
+                enumerate(filters),
+                key=lambda pair: (
+                    _pip_filter_rank(pair[1]),
+                    pair[0],
+                ),
+            )
+            ordered_filters = [item for _index, item in ranked]
+            if [id(item) for item in filters] != [
+                id(item) for item in ordered_filters
+            ]:
+                for item in filters:
+                    entry.remove(item)
+                for item in ordered_filters:
+                    entry.append(item)
+                changed = True
     if not changed:
         return
     temporary = output.with_name(f".{output.name}.{uuid4().hex}.tmp")
@@ -1968,6 +2142,92 @@ def _overlaps_interval(
     return start_sec < interval[1] and end_sec > interval[0]
 
 
+def _is_v3_motion_entry(stage: str, entry: AssetEntry) -> bool:
+    if not entry.approved or _is_semantic_pip_entry(entry):
+        return False
+    if str(entry.stage or stage or "").strip().casefold() == "motion":
+        return True
+    return _semantic_video_band(entry) == "V3"
+
+
+def _is_face_pip_entry(entry: AssetEntry) -> bool:
+    meta = entry.meta if isinstance(entry.meta, dict) else {}
+    role = str(meta.get("role") or "").strip().casefold()
+    kind = str(meta.get("kind") or "").strip().casefold()
+    if role == "face_pip" or kind == "face_pip":
+        return True
+    filename = (
+        str(entry.path or "")
+        .replace("\\", "/")
+        .rsplit("/", 1)[-1]
+        .casefold()
+    )
+    return "facepip" in filename
+
+
+def _portrait_face_pip_rect(
+    profile: KdenliveProfile,
+) -> tuple[int, int, int, int]:
+    width = max(1, int(profile.width))
+    height = max(1, int(profile.height))
+    x = int(round(596.0 * width / 1080.0))
+    y = int(round(200.0 * height / 1920.0))
+    w = max(2, int(round(324.0 * width / 1080.0)))
+    h = max(2, int(round(576.0 * height / 1920.0)))
+    return x, y, w, h
+
+
+def _guard_portrait_face_pip_motion(
+    entries: Sequence[tuple[str, AssetEntry]],
+    profile: KdenliveProfile,
+) -> list[tuple[str, AssetEntry]]:
+    if int(profile.height) <= int(profile.width):
+        return list(entries)
+    face_pip_windows = [
+        (float(entry.start_sec), float(entry.end_sec))
+        for _stage, entry in entries
+        if entry.approved and _is_face_pip_entry(entry)
+    ]
+    if not face_pip_windows:
+        return list(entries)
+    _pip_x, pip_y, _pip_w, pip_h = _portrait_face_pip_rect(profile)
+    new_y = min(int(profile.height) - 1, pip_y + pip_h + 1)
+    new_h = max(1, int(profile.height) - new_y)
+    safe_rect = {
+        "frame_offset": 0,
+        "x": 0,
+        "y": int(new_y),
+        "width": int(profile.width),
+        "height": int(new_h),
+        "opacity": 1.0,
+        "rotation": 0.0,
+    }
+    result: list[tuple[str, AssetEntry]] = []
+    for stage, entry in entries:
+        if not _is_v3_motion_entry(stage, entry):
+            result.append((stage, entry))
+            continue
+        overlaps = any(
+            float(entry.start_sec) < pip_end
+            and float(entry.end_sec) > pip_start
+            for pip_start, pip_end in face_pip_windows
+        )
+        if not overlaps:
+            result.append((stage, entry))
+            continue
+        meta = dict(entry.meta or {})
+        duration_frames = _entry_frames(entry, profile)[1]
+        meta["transform_keyframes"] = [
+            dict(safe_rect),
+            {
+                **safe_rect,
+                "frame_offset": max(0, int(duration_frames) - 1),
+            },
+        ]
+        result.append((stage, entry.model_copy(update={"meta": meta})))
+    return result
+
+
 def _synthesize_broll_pip_entries(
     base: BaseTimeline,
     job: JobState,
@@ -1988,11 +2248,16 @@ def _synthesize_broll_pip_entries(
                 RuntimeWarning,
                 stacklevel=2,
             )
-        return entries
+        return _guard_portrait_face_pip_motion(entries, base.profile)
     existing_v3: list[tuple[float, float]] = [
         (float(entry.start_sec), float(entry.end_sec))
         for _stage, entry in entries
         if entry.approved and _is_pip_v3_entry(entry)
+    ]
+    motion_windows: list[tuple[float, float]] = [
+        (float(entry.start_sec), float(entry.end_sec))
+        for stage, entry in entries
+        if _is_v3_motion_entry(stage, entry)
     ]
     from .multi_source import (
         build_narrator_pip_entry,
@@ -2075,19 +2340,34 @@ def _synthesize_broll_pip_entries(
             source_in_frame,
             duration_frames,
         ) in valid_segments:
+            segment_corner = corner
+            if (
+                int(profile.width) > int(profile.height)
+                and corner in {"top_left", "top_right"}
+                and any(
+                    _overlaps_interval(seg_start, seg_end, window)
+                    for window in motion_windows
+                )
+            ):
+                segment_corner = (
+                    "top_left" if corner == "top_right" else "top_right"
+                )
             try:
                 pip_entry = build_narrator_pip_entry(
                     source_path=source_video,
                     start_sec=seg_start,
                     end_sec=seg_end,
                     face_box=face_box,
-                    corner=corner,
+                    corner=segment_corner,
                     profile=profile,
                 )
             except ValueError:
                 continue
             pip_meta = dict(pip_entry.meta or {})
             pip_meta["kind"] = "narrator_pip"
+            pip_meta["pip_corner"] = segment_corner
+            if meta.get("baked_border") is True:
+                pip_meta["baked_border"] = True
             pip_meta["source_in_frame"] = source_in_frame
             pip_meta["asset_duration_frames"] = int(
                 source_in_frame + duration_frames
@@ -2121,7 +2401,7 @@ def _synthesize_broll_pip_entries(
             existing_v3.append(
                 (float(pip_entry.start_sec), float(pip_entry.end_sec))
             )
-    return entries
+    return _guard_portrait_face_pip_motion(entries, profile)
 
 
 def _canonical_video_band(
@@ -2483,10 +2763,11 @@ def compile_envelope_kdenlive(
 
     normalized_tracks: list[KdenliveTrackSpec] = []
     for track in tracks:
-        if track.kind == "video" and (
-            track.name == "V1" or track.name.startswith("V1 ")
-        ):
-            if job.hide_v1 or bool(getattr(track, "hide", False)):
+        if track.kind == "video":
+            hide_v1_track = job.hide_v1 and (
+                track.name == "V1" or track.name.startswith("V1 ")
+            )
+            if hide_v1_track or bool(getattr(track, "hide", False)):
                 track = track.model_copy(
                     update={
                         "clips": [
@@ -2557,6 +2838,12 @@ def compile_envelope_kdenlive(
         sequence_name=sequence_name,
         guides=guides,
     )
+    baked_border_paths = [
+        str(entry.path)
+        for _stage, entry in video_entries
+        if isinstance(entry.meta, dict)
+        and bool(entry.meta.get("baked_border"))
+    ]
     compiled = compile_kdenlive_project(
         spec,
         Path(output_kdenlive_path),
@@ -2566,5 +2853,6 @@ def compile_envelope_kdenlive(
         compiled,
         job=job,
         profile=base.profile,
+        baked_border_paths=baked_border_paths,
     )
     return compiled

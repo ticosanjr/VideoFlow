@@ -66,7 +66,10 @@ from .models import (
     CaptionRange,
     SmartCaptionMoment,
 )
-from .presets import resolve_installed_font
+from .presets import (
+    resolve_installed_font,
+    resolve_installed_font_status,
+)
 from .smart_selector import (
     select_first_seconds_range,
     select_smart_caption_ranges,
@@ -799,18 +802,31 @@ def generate_captions_project(
         caption_size=effective_caption_size,
         caption_position=effective_caption_position,
     )
+    fonts_resolved: list[str] = []
     for _chunk in chunks:
         _requested_font = str(_chunk.preset.font_name or "")
+        _resolved_font = resolve_installed_font(_chunk.preset)
+        _font_status = resolve_installed_font_status(_chunk.preset)[1]
+        if _resolved_font and _resolved_font not in fonts_resolved:
+            fonts_resolved.append(_resolved_font)
         if not _requested_font:
             continue
-        _resolved_font = resolve_installed_font(_chunk.preset)
-        if _resolved_font.casefold() != _requested_font.casefold():
+        _declared_fallbacks = {
+            str(_fallback).casefold()
+            for _fallback in _chunk.preset.font_fallbacks
+        }
+        _fallback_outside_declared = (
+            _resolved_font.casefold() != _requested_font.casefold()
+            and _resolved_font.casefold() not in _declared_fallbacks
+        )
+        if _font_status == "missing" or _fallback_outside_declared:
             _font_warning = (
                 f"caption_font_fallback_used:"
                 f"{_requested_font}->{_resolved_font}"
             )
             if _font_warning not in chunk_warnings:
                 chunk_warnings.append(_font_warning)
+    font_resolved_text = ",".join(fonts_resolved)
     sizes_used: list[str] = []
     for chunk in chunks:
         chunk_size = chunk.caption_size or effective_caption_size
@@ -927,6 +943,7 @@ def generate_captions_project(
         fps_num=fps_num,
         fps_den=fps_den,
         preset=preset,
+        font_resolved=font_resolved_text,
         caption_size=effective_caption_size,
         caption_position=effective_caption_position,
         sizes_used=sizes_used,
@@ -1003,13 +1020,17 @@ def generate_captions_project(
                 meta={
                     "highlight_mode": highlight_mode,
                     "preset": _unique_presets(chunks),
+                    "font_resolved": font_resolved_text,
                     "dialogue_count": total_dialogues,
                 },
             )
         ],
         kdenlive_path=str(kdenlive_path.resolve()),
         created_at_utc=datetime.now(UTC).isoformat(),
-        meta={"replay_spec": replay_spec},
+        meta={
+            "replay_spec": replay_spec,
+            "font_resolved": font_resolved_text,
+        },
     )
     manifest_path = (
         _layout.manifests_dir / "captions.json"
@@ -1049,6 +1070,7 @@ def generate_captions_project(
         job_state_path=str(job_path.resolve()),
         caption_plan_path=str(plan_path.resolve()),
         preset_used=_unique_presets(chunks),
+        font_resolved=font_resolved_text,
         chunk_count=len(chunks),
         dialogue_count=total_dialogues,
         transcript_origin=transcript.origin,

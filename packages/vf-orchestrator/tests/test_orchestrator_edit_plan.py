@@ -1229,6 +1229,135 @@ def test_planned_mograph_unknown_template_fails_closed(
     assert not fake.calls_for("vf-mograph", "apply")
 
 
+def test_planned_broll_selection_uses_global_unique_pool_for_six_slots(
+    plan_media: dict[str, Path],
+    tmp_path: Path,
+) -> None:
+    from PIL import Image as _Image
+
+    from vf_orchestrator import runner as studio_runner
+
+    media = _copy_media(plan_media, tmp_path)
+    video_paths: list[Path] = []
+    for index in range(3):
+        target = tmp_path / f"video_pool_{index}.mp4"
+        target.write_bytes(f"fake-unique-video-{index}".encode())
+        video_paths.append(target)
+    image_paths: list[Path] = []
+    for index in range(3):
+        target = tmp_path / f"image_pool_{index}.png"
+        _Image.new("RGB", (1280, 720), (30 + index * 20, 120, 90)).save(
+            target,
+            format="PNG",
+        )
+        image_paths.append(target)
+    video_pool = [
+        {
+            "candidate_id": f"local-video-{index + 1}",
+            "kind": "video",
+            "provider": "local",
+            "title": f"Video {index + 1}",
+            "creator": "Local",
+            "license": "local_curated",
+            "source_url": "",
+            "local_path": str(path),
+            "relevance_score": 0.9,
+        }
+        for index, path in enumerate(video_paths)
+    ]
+    image_pool = [
+        {
+            "candidate_id": f"local-image-{index + 1}",
+            "kind": "image",
+            "provider": "local",
+            "title": f"Image {index + 1}",
+            "creator": "Local",
+            "license": "local_curated",
+            "source_url": "",
+            "local_path": str(path),
+            "relevance_score": 0.9,
+        }
+        for index, path in enumerate(image_paths)
+    ]
+
+    class _PoolRunner(EditPlanWorkerRunner):
+        def _handle_broll(self, args: list[str]) -> dict[str, Any]:
+            if args and args[0] == "search":
+                kind = self._arg(args, "--kind") or "any"
+                pool = image_pool if kind == "image" else video_pool
+                return {
+                    "ok": True,
+                    "query": self._arg(args, "--query"),
+                    "kind": kind,
+                    "orientation": self._arg(args, "--orientation"),
+                    "candidates": [dict(item) for item in pool],
+                    "count": len(pool),
+                    "warnings": [],
+                }
+            return super()._handle_broll(args)
+
+    fake = _PoolRunner(
+        broll_asset=media["broll"],
+        music_asset=media["music"],
+        sfx_asset=media["sfx"],
+    )
+    studio = StudioRunner(worker_runner=fake, timeout_sec=30.0)
+    payload = _plan_payload()
+    kinds = ["video", "video", "video", "image", "image", "image"]
+    payload["brolls"] = [
+        {
+            "slot_id": f"b{index + 1}",
+            "start_sec": round(0.2 + index * 1.25, 2),
+            "end_sec": round(1.35 + index * 1.25, 2),
+            "source": "vault_tags",
+            "kind": kinds[index],
+            "required_tags": [],
+            "query": f"shared query {index + 1}",
+            "motion": "zoom_in",
+            "reason": "unique pool selection",
+        }
+        for index in range(6)
+    ]
+    payload["sfx"] = []
+    payload["music"] = []
+    plan_path = tmp_path / "unique_six_plan.json"
+    write_json_atomic(plan_path, payload)
+    recipe_path = _write_recipe(tmp_path)
+    out = tmp_path / "unique_six_out"
+    spec = StudioRunSpec(
+        mode="single",
+        inputs=[str(media["video"])],
+        output_dir=str(out),
+        channel_profile="default",
+        recipe_slug=str(recipe_path),
+        planner_mode="explicit_plan",
+        edit_plan_path=str(plan_path),
+        stages=["decup", "plan", "broll"],
+    )
+    report = studio.run(spec)
+    assert report.ok is True, report.errors
+    assert fake.broll_items_seen
+    placements = fake.broll_items_seen[0]
+    assert len(placements) == 6
+    candidate_ids = [str(item.get("candidate_id")) for item in placements]
+    local_paths = [str(item.get("local_path")) for item in placements]
+    assert len(set(candidate_ids)) == 6
+    assert len(set(local_paths)) == 6
+    assert [item.get("kind") for item in placements] == kinds
+    assert all(
+        "--shared-cache-dir" in command
+        and "--forbid-any-source-reuse" in command
+        for command in fake.calls_for("vf-broll", "apply")
+    )
+    normalized = studio_runner._dedupe_prefixed_warnings(
+        [
+            "broll:vault_fallback_to_external",
+            "broll_vault_fallback_to_external",
+        ]
+    )
+    assert normalized == ["broll:vault_fallback_to_external"]
+
+
 def test_planned_broll_query_only_and_fallback_flags(
     plan_media: dict[str, Path],
     tmp_path: Path,

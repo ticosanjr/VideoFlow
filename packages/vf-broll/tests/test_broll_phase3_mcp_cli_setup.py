@@ -134,10 +134,15 @@ def _broll_job(tmp_path: Path) -> tuple[Path, Path]:
 
 
 def _write_png(path: Path) -> Path:
-    Image.new("RGB", (800, 600), (180, 40, 40)).save(
-        path,
-        format="PNG",
-    )
+    from PIL import ImageDraw
+
+    image = Image.new("RGB", (800, 600), (180, 40, 40))
+    draw = ImageDraw.Draw(image)
+    for y in range(0, 600, 32):
+        for x in range(0, 800, 32):
+            if (x // 32 + y // 32) % 2 == 0:
+                draw.rectangle((x, y, x + 15, y + 15), fill=(145, 25, 25))
+    image.save(path, format="PNG")
     return path
 
 

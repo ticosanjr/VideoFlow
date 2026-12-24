@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -536,6 +537,9 @@ def probe_webm_has_alpha(path: str | Path) -> bool:
 _PROBE_CACHE_LIMIT = 512
 _PROBE_CACHE: OrderedDict[tuple[str, int, int], MediaProbe] = OrderedDict()
 _PROBE_CACHE_LOCK = threading.Lock()
+_FRAME_RGB_CACHE_LIMIT = 64
+_FRAME_RGB_CACHE: OrderedDict[tuple[object, ...], np.ndarray] = OrderedDict()
+_FRAME_RGB_CACHE_LOCK = threading.Lock()
 
 
 def clear_probe_cache() -> None:
@@ -544,6 +548,8 @@ def clear_probe_cache() -> None:
         _PROBE_CACHE.clear()
     with _ALPHA_CACHE_LOCK:
         _ALPHA_CACHE.clear()
+    with _FRAME_RGB_CACHE_LOCK:
+        _FRAME_RGB_CACHE.clear()
 
 
 def _probe_cache_key(
@@ -561,9 +567,108 @@ def _probe_cache_key(
     )
 
 
+def _probe_disk_cache_dir() -> Path | None:
+    raw = os.environ.get("VF_PROBE_CACHE_DIR", "").strip()
+    if not raw:
+        return None
+    try:
+        return Path(raw).expanduser()
+    except (OSError, ValueError):
+        return None
+
+
+def _probe_disk_cache_path(cache_dir: Path, source: Path) -> Path:
+    digest = hashlib.sha1(
+        str(source).encode("utf-8", errors="surrogateescape")
+    ).hexdigest()
+    return cache_dir / f"probe_{digest}.json"
+
+
+def _read_probe_disk_cache(
+    cache_path: Path,
+    source: Path,
+    stat: os.stat_result,
+) -> MediaProbe | None:
+    try:
+        payload = json.loads(cache_path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError, json.JSONDecodeError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    stored_path = str(payload.get("resolved_path") or payload.get("path") or "")
+    try:
+        stored_size = int(payload.get("st_size", -1))
+        stored_mtime = int(payload.get("st_mtime_ns", -1))
+    except (TypeError, ValueError):
+        return None
+    if (
+        stored_path != str(source)
+        or stored_size != int(stat.st_size)
+        or stored_mtime != int(stat.st_mtime_ns)
+    ):
+        return None
+    raw_probe = payload.get("probe")
+    if not isinstance(raw_probe, dict):
+        return None
+    try:
+        probe = MediaProbe.model_validate(raw_probe)
+    except (TypeError, ValueError):
+        return None
+    if probe.path != str(source):
+        return None
+    return probe
+
+
+def _write_probe_disk_cache(
+    cache_path: Path,
+    source: Path,
+    stat: os.stat_result,
+    probe: MediaProbe,
+) -> None:
+    temporary: Path | None = None
+    try:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "schema_version": 1,
+            "path": str(source),
+            "resolved_path": str(source),
+            "st_size": int(stat.st_size),
+            "st_mtime_ns": int(stat.st_mtime_ns),
+            "probe": probe.model_dump(mode="json"),
+        }
+        temporary = cache_path.with_name(
+            f".{cache_path.name}.{uuid4().hex}.tmp"
+        )
+        temporary.write_text(
+            json.dumps(payload, ensure_ascii=False, sort_keys=True),
+            encoding="utf-8",
+        )
+        os.replace(temporary, cache_path)
+    except OSError:
+        return
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+def _store_probe_memory(
+    cache_key: tuple[str, int, int],
+    probe: MediaProbe,
+) -> None:
+    with _PROBE_CACHE_LOCK:
+        _PROBE_CACHE[cache_key] = probe.model_copy(deep=True)
+        _PROBE_CACHE.move_to_end(cache_key)
+        while len(_PROBE_CACHE) > _PROBE_CACHE_LIMIT:
+            _PROBE_CACHE.popitem(last=False)
+
+
 def probe_media(path: str | Path) -> MediaProbe:
     source = Path(path).resolve()
-    cache_key = _probe_cache_key(source)
+    try:
+        stat_result: os.stat_result | None = source.stat()
+    except OSError:
+        stat_result = None
+    cache_key = _probe_cache_key(source, stat_result)
     if cache_key is not None:
         with _PROBE_CACHE_LOCK:
             cached = _PROBE_CACHE.get(cache_key)
@@ -571,6 +676,23 @@ def probe_media(path: str | Path) -> MediaProbe:
                 _PROBE_CACHE.move_to_end(cache_key)
         if cached is not None:
             return cached.model_copy(deep=True)
+    disk_cache_path: Path | None = None
+    if stat_result is not None:
+        disk_cache_dir = _probe_disk_cache_dir()
+        if disk_cache_dir is not None:
+            disk_cache_path = _probe_disk_cache_path(
+                disk_cache_dir,
+                source,
+            )
+            disk_probe = _read_probe_disk_cache(
+                disk_cache_path,
+                source,
+                stat_result,
+            )
+            if disk_probe is not None:
+                if cache_key is not None:
+                    _store_probe_memory(cache_key, disk_probe)
+                return disk_probe.model_copy(deep=True)
     if not source.is_file():
         raise CoreMediaError(
             f"media file not found: {source}",
@@ -741,12 +863,133 @@ def probe_media(path: str | Path) -> MediaProbe:
         audio_nb_frames=audio_nb_frames,
     )
     if cache_key is not None:
-        with _PROBE_CACHE_LOCK:
-            _PROBE_CACHE[cache_key] = probe.model_copy(deep=True)
-            _PROBE_CACHE.move_to_end(cache_key)
-            while len(_PROBE_CACHE) > _PROBE_CACHE_LIMIT:
-                _PROBE_CACHE.popitem(last=False)
+        _store_probe_memory(cache_key, probe)
+        if disk_cache_path is not None:
+            store_stat = stat_result
+            if store_stat is None:
+                try:
+                    store_stat = source.stat()
+                except OSError:
+                    store_stat = None
+            if store_stat is not None:
+                _write_probe_disk_cache(
+                    disk_cache_path,
+                    source,
+                    store_stat,
+                    probe,
+                )
     return probe
+
+
+def decode_video_frame_rgb(
+    video_path: Path | str,
+    timestamp_sec: float,
+    *,
+    width: int = 320,
+    height: int = 180,
+) -> np.ndarray | None:
+    """Decode one video frame as binary RGB24 through FFmpeg.
+
+    Uses a pure binary pipe (``text=False``) with fixed output geometry
+    ``(height, width, 3)`` and ``dtype=np.uint8``. Returns ``None`` only when
+    the source is invalid/unreadable or the frame cannot be decoded.
+    """
+    target_width = int(width)
+    target_height = int(height)
+    if target_width <= 0 or target_height <= 0:
+        raise ValueError("width and height must be positive")
+    source = Path(video_path).expanduser()
+    try:
+        if not source.is_file():
+            return None
+        stat = source.stat()
+    except OSError:
+        return None
+    try:
+        timestamp = float(timestamp_sec)
+    except (TypeError, ValueError):
+        timestamp = 0.0
+    if not np.isfinite(timestamp) or timestamp < 0.0:
+        timestamp = 0.0
+    try:
+        info = probe_media(source)
+    except (CoreMediaError, OSError, ValueError):
+        return None
+    duration = max(0.0, float(info.duration_sec or 0.0))
+    if duration > 0.0 and timestamp >= duration:
+        timestamp = max(0.0, duration - 0.15)
+    resolved = source.resolve()
+    cache_key = (
+        os.path.normcase(str(resolved)),
+        int(stat.st_size),
+        int(stat.st_mtime_ns),
+        round(timestamp, 3),
+        target_width,
+        target_height,
+    )
+    with _FRAME_RGB_CACHE_LOCK:
+        cached = _FRAME_RGB_CACHE.get(cache_key)
+        if cached is not None:
+            _FRAME_RGB_CACHE.move_to_end(cache_key)
+            return cached.copy()
+    try:
+        ffmpeg = find_ffmpeg()
+    except CoreMediaError:
+        return None
+    command = [
+        ffmpeg,
+        "-nostdin",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-ss",
+        f"{timestamp:.6f}",
+        "-i",
+        str(source),
+        "-frames:v",
+        "1",
+        "-vf",
+        f"scale={target_width}:{target_height}:flags=bilinear",
+        "-an",
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "rgb24",
+        "pipe:1",
+    ]
+    run_kwargs: dict[str, Any] = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "timeout": 15.0,
+        "check": False,
+        "text": False,
+    }
+    if sys.platform == "win32":
+        run_kwargs["creationflags"] = getattr(
+            subprocess,
+            "CREATE_NO_WINDOW",
+            0,
+        )
+    try:
+        completed = subprocess.run(command, **run_kwargs)
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        return None
+    if completed.returncode != 0:
+        return None
+    raw = completed.stdout or b""
+    expected = target_width * target_height * 3
+    if len(raw) < expected:
+        return None
+    frame = np.frombuffer(raw[:expected], dtype=np.uint8).reshape(
+        (target_height, target_width, 3)
+    ).copy()
+    with _FRAME_RGB_CACHE_LOCK:
+        _FRAME_RGB_CACHE[cache_key] = frame.copy()
+        _FRAME_RGB_CACHE.move_to_end(cache_key)
+        while len(_FRAME_RGB_CACHE) > _FRAME_RGB_CACHE_LIMIT:
+            _FRAME_RGB_CACHE.popitem(last=False)
+    return frame
 
 
 def wrap_audio_to_black_mkv(

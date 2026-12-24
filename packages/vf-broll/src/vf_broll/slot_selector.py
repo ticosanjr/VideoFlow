@@ -2235,6 +2235,42 @@ def _enforce_pair_kind_alternation(
     return ordered
 
 
+def _repair_sparse_min_gaps(
+    ordered: list[BrollSlotSuggestion],
+    *,
+    duration: float,
+    blockers: list[tuple[float, float]],
+    min_gap_sec: float,
+) -> list[BrollSlotSuggestion]:
+    required_gap = max(3.0, float(min_gap_sec))
+    for index in range(1, len(ordered)):
+        previous = ordered[index - 1]
+        current = ordered[index]
+        gap = float(current.start_sec) - float(previous.end_sec)
+        if gap >= required_gap - 1e-9:
+            continue
+        slot_duration = max(
+            0.2,
+            float(current.end_sec) - float(current.start_sec),
+        )
+        target_start = round(float(previous.end_sec) + required_gap, 6)
+        limit = max(0.0, float(duration) - slot_duration)
+        if target_start > limit + 1e-6:
+            continue
+        search = target_start
+        chosen: float | None = None
+        while search <= limit + 1e-6:
+            candidate_end = min(float(duration), search + slot_duration)
+            if not _hits_windows(search, candidate_end, blockers):
+                chosen = round(search, 6)
+                break
+            search = round(search + 0.25, 6)
+        if chosen is None:
+            continue
+        ordered[index] = _slot_shift(current, chosen)
+    return ordered
+
+
 def _postprocess_sparse_pair_slots(
     slots: list[BrollSlotSuggestion],
     *,
@@ -2242,6 +2278,7 @@ def _postprocess_sparse_pair_slots(
     density_sec: float,
     scene_map: SceneMap | None,
     occupancy: Any,
+    min_gap_sec: float = 10.0,
 ) -> list[BrollSlotSuggestion]:
     if not slots:
         return []
@@ -2250,25 +2287,26 @@ def _postprocess_sparse_pair_slots(
         *_occupancy_windows(occupancy),
     ]
     ordered = sorted(slots, key=lambda item: item.start_sec)
+    effective_min_gap = max(3.0, float(min_gap_sec))
+    # Stratified rhythm: keep the opening slot inside [12, 25] s
+    # unless blockers (screen recording / occupancy) occupy that band.
     if duration >= 30.0:
         first = ordered[0]
-        if not (10.0 - 1e-9 <= first.start_sec <= 25.0 + 1e-9):
+        if not (12.0 - 1e-9 <= first.start_sec <= 25.0 + 1e-9):
             slot_duration = max(
                 0.5,
                 float(first.end_sec) - float(first.start_sec),
             )
-            upper = min(25.0, max(10.0, float(duration) - slot_duration))
-            start = 10.0
+            upper = min(25.0, max(12.0, float(duration) - slot_duration))
+            start = 12.0
             test_starts: list[float] = []
             while start <= upper + 1e-9:
                 test_starts.append(round(start, 3))
                 start += 0.5
-            if first.start_sec > 25.0:
-                test_starts = sorted(set(test_starts), reverse=False)
             candidates = [
                 value
                 for value in test_starts
-                if 10.0 - 1e-9 <= value <= max(10.0, upper) + 1e-9
+                if 12.0 - 1e-9 <= value <= max(12.0, upper) + 1e-9
                 and not _hits_windows(
                     value,
                     min(duration, value + slot_duration),
@@ -2280,12 +2318,31 @@ def _postprocess_sparse_pair_slots(
                 )
             ]
             if candidates:
-                ordered[0] = _slot_shift(first, candidates[0])
+                gap_safe = [
+                    value
+                    for value in candidates
+                    if all(
+                        other.start_sec
+                        - (float(value) + slot_duration)
+                        >= effective_min_gap - 1e-9
+                        for other in ordered[1:2]
+                    )
+                ]
+                ordered[0] = _slot_shift(
+                    first,
+                    (gap_safe or candidates)[0],
+                )
+    ordered = _repair_sparse_min_gaps(
+        ordered,
+        duration=duration,
+        blockers=blockers,
+        min_gap_sec=min_gap_sec,
+    )
     for index in range(1, len(ordered)):
         previous = ordered[index - 1]
         current = ordered[index]
         gap = float(current.start_sec) - float(previous.end_sec)
-        if gap <= 32.0 + 1e-9:
+        if gap <= 35.0 + 1e-9:
             continue
         if _hits_windows(
             float(previous.end_sec),
@@ -2293,7 +2350,10 @@ def _postprocess_sparse_pair_slots(
             blockers,
         ):
             continue
-        target_start = float(previous.end_sec) + 32.0
+        target_gap = max(32.0, effective_min_gap)
+        if target_gap > 35.0 + 1e-9:
+            continue
+        target_start = float(previous.end_sec) + target_gap
         if target_start >= float(current.start_sec) - 1e-9:
             continue
         if target_start + (float(current.end_sec) - float(current.start_sec)) > duration + 1e-6:
@@ -2304,6 +2364,12 @@ def _postprocess_sparse_pair_slots(
         if target_start < float(previous.end_sec) + 0.8:
             continue
         ordered[index] = shifted
+    ordered = _repair_sparse_min_gaps(
+        ordered,
+        duration=duration,
+        blockers=blockers,
+        min_gap_sec=min_gap_sec,
+    )
     ordered = _enforce_pair_kind_alternation(
         ordered,
         duration=duration,
@@ -2432,6 +2498,7 @@ def suggest_broll_slots(
             density_sec=density_sec,
             scene_map=scene_map,
             occupancy=occupancy,
+            min_gap_sec=min_gap_sec,
         )
         return _truncate_balanced(slots, max_slots)
     legacy = _legacy_slots(

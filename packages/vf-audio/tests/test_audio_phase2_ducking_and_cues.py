@@ -582,7 +582,9 @@ def test_build_normalized_dialogue_wav_reuses_source_48k_cache(
         voice_polish="off",
     )
     assert len(commands) == 1
-    assert list(tmp_path.rglob("source_48k.wav"))
+    source_cache_files = list(tmp_path.rglob("*_48k.wav"))
+    assert source_cache_files
+    assert all(path.parent.name == "source_audio" for path in source_cache_files)
 
 
 def test_build_normalized_dialogue_wav(tmp_path: Path) -> None:
@@ -985,9 +987,20 @@ def test_suggest_cues_visual_manifests_only_basic_at_visual_starts() -> None:
     sfx = [cue for cue in cues if cue.kind == "sfx"]
     assert {cue.category for cue in sfx} <= set(BASIC_SFX_CATEGORIES)
     starts = {cue.start_sec for cue in sfx}
-    # Visual starts (10, 60) plus the motion block end (64) only.
-    assert starts <= {10.0, 60.0, 64.0}
-    assert 10.0 in starts and 60.0 in starts
+    # Visual starts (10, 60) remain; large gaps (> 28 s) may be
+    # filled by chapter markers or controlled visual gap fillers.
+    assert {10.0, 60.0} <= starts
+    assert all(
+        cue.reason
+        in {
+            "broll_transition",
+            "motion_kpi",
+            "motion_block_end",
+            "chapter_marker",
+            "visual_gap_fill",
+        }
+        for cue in sfx
+    )
     assert all(cue.start_sec >= 0.5 for cue in sfx)
     assert all(cue.reason != "uniform_distribution" for cue in sfx)
 
@@ -1016,7 +1029,7 @@ def test_tight_adaptive_no_pumping_on_short_pauses() -> None:
     assert base_frames == [284]  # only after the final interval
 
 
-def test_tight_adaptive_breath_smooth_envelope() -> None:
+def test_tight_adaptive_breath_point_does_not_pump_active_speech() -> None:
     keyframes = build_ducking_keyframes(
         0.0,
         30.0,
@@ -1026,22 +1039,14 @@ def test_tight_adaptive_breath_smooth_envelope() -> None:
         ducking_mode="tight_adaptive",
         breath_points_sec=[10.0],
     )
-    by_frame = {
-        int(item["frame_offset"]): float(item["db"])  # type: ignore[arg-type]
+    dbs = {float(item["db"]) for item in keyframes}  # type: ignore[arg-type]
+    # Synthetic periodic/grid points never lift the bed during speech.
+    assert -25.5 not in dbs
+    assert all(
+        float(item["db"]) == -30.0  # type: ignore[arg-type]
         for item in keyframes
-    }
-    # Elevated plateau at duck+4.5 = -25.5 around the breath point,
-    # with duck-level points 0.35 s before/after the ramps.
-    assert by_frame[300] == -25.5
-    assert by_frame[312] == -25.5
-    assert by_frame[290] == -30.0 or by_frame[289] == -30.0
-    assert by_frame[322] == -30.0 or by_frame[323] == -30.0
-    # No single-frame jump: consecutive keyframe deltas near the
-    # breath are the ramp steps, never duck->elevated in one frame.
-    frames_sorted = sorted(by_frame)
-    for prev, cur in zip(frames_sorted, frames_sorted[1:], strict=False):
-        if 280 <= cur <= 330:
-            assert abs(by_frame[cur] - by_frame[prev]) <= 4.5
+        if int(item["frame_offset"]) <= 750  # type: ignore[arg-type]
+    )
 
 
 def test_cues_skip_broll_suppressed_by_motion_v3() -> None:
@@ -1655,3 +1660,212 @@ def test_suggest_audio_cues_covers_all_visual_entries_without_large_gaps() -> No
     for previous, following in zip(starts, starts[1:], strict=False):
         assert following - previous >= 4.0 - 1e-6
         assert following - previous <= 35.0 + 1e-6
+
+
+def test_ducking_continuous_90s_has_zero_periodic_bumps() -> None:
+    from vf_core.contracts import AudioEnvelope
+
+    envelope = AudioEnvelope(
+        noise_floor_db=-55.0,
+        rms_db_10ms=[-20.0] * 9000,
+    )
+    keyframes = build_ducking_keyframes(
+        0.0,
+        90.0,
+        [(0.0, 90.0)],
+        fps_num=30,
+        fps_den=1,
+        base_gain_db=-18.0,
+        duck_gain_db=-30.0,
+        ducking_mode="tight_adaptive",
+        breath_points_sec=[30.0, 60.0],
+        audio_envelope=envelope,
+    )
+    assert keyframes
+    assert {float(item["db"]) for item in keyframes} == {-30.0}  # type: ignore[arg-type]
+    for forbidden in (30.0, 60.0):
+        frame = int(round(forbidden * 30.0))
+        nearby = [
+            float(item["db"])  # type: ignore[arg-type]
+            for item in keyframes
+            if abs(int(item["frame_offset"]) - frame) <= 30  # type: ignore[arg-type]
+        ]
+        assert not nearby or all(db == -30.0 for db in nearby)
+
+
+def test_ducking_loop_segment_start_clamps_to_active_envelope() -> None:
+    from vf_core.contracts import AudioEnvelope
+
+    envelope = AudioEnvelope(
+        noise_floor_db=-55.0,
+        rms_db_10ms=[-20.0] * 6000,
+    )
+    keyframes = build_ducking_keyframes(
+        30.0,
+        30.0,
+        [(0.0, 90.0)],
+        fps_num=30,
+        fps_den=1,
+        base_gain_db=-18.0,
+        duck_gain_db=-28.0,
+        ducking_mode="tight_adaptive",
+        audio_envelope=envelope,
+    )
+    assert keyframes
+    assert keyframes[0]["frame_offset"] == 0
+    assert float(keyframes[0]["db"]) == -28.0  # type: ignore[arg-type]
+    assert float(keyframes[-1]["db"]) == -28.0  # type: ignore[arg-type]
+
+
+def test_ducking_short_real_envelope_breath_lifts_smoothly_only_in_pause() -> None:
+    from vf_core.contracts import AudioEnvelope
+
+    # 0-10 s speech, 0.30 s real breath, 10.3-20 s speech.
+    bins = [-20.0] * 1000 + [-60.0] * 30 + [-20.0] * 970
+    envelope = AudioEnvelope(noise_floor_db=-55.0, rms_db_10ms=bins)
+    keyframes = build_ducking_keyframes(
+        0.0,
+        20.0,
+        [(0.0, 20.0)],
+        fps_num=30,
+        fps_den=1,
+        base_gain_db=-18.0,
+        duck_gain_db=-28.0,
+        ducking_mode="tight_adaptive",
+        audio_envelope=envelope,
+    )
+    dbs = [float(item["db"]) for item in keyframes]  # type: ignore[arg-type]
+    assert -28.0 in dbs
+    assert max(dbs) == pytest.approx(-23.5)
+    for item in keyframes:
+        frame = int(item["frame_offset"])  # type: ignore[arg-type]
+        db = float(item["db"])  # type: ignore[arg-type]
+        if db > -28.0:
+            assert 300 <= frame <= 309  # inside the 10.0-10.3 s breath
+
+
+def test_continuous_music_wav_150s_has_no_microfade_stutter(tmp_path: Path) -> None:
+    import wave as wav_module
+
+    from vf_audio.pipeline import (
+        _clean_music_fade_seconds,
+        _render_continuous_music_wav,
+    )
+
+    source = tmp_path / "music_60s.wav"
+    rate = 48000
+    frames = 60 * rate
+    t = np.arange(frames, dtype=np.float64) / rate
+    tone = (0.25 * np.sin(2.0 * np.pi * 220.0 * t) * 32767.0).astype("<i2")
+    stereo = np.repeat(tone.reshape(-1, 1), 2, axis=1)
+    with wav_module.open(str(source), "wb") as writer:
+        writer.setnchannels(2)
+        writer.setsampwidth(2)
+        writer.setframerate(rate)
+        writer.writeframes(stereo.tobytes())
+    dest = tmp_path / "music_continuous.wav"
+    rendered = _render_continuous_music_wav(
+        source,
+        dest,
+        duration_sec=150.0,
+        crossfade_sec=1.5,
+    )
+    with wav_module.open(str(rendered), "rb") as reader:
+        duration = reader.getnframes() / float(reader.getframerate())
+        raw = reader.readframes(reader.getnframes())
+    assert duration >= 150.0
+    pcm = np.frombuffer(raw, dtype="<i2").reshape(-1, 2).astype(np.float64)
+    # Energy stays continuous in the crossfaded seam zone (no 33 ms hole).
+    seam_start = int(round(58.5 * rate))
+    window = pcm[seam_start : seam_start + int(0.10 * rate), 0]
+    assert float(np.sqrt(np.mean(window * window))) > 1000.0
+    assert _clean_music_fade_seconds(0.033) == 0.0
+    assert _clean_music_fade_seconds(0.35) == pytest.approx(0.35)
+
+
+def test_suggest_audio_cues_gap_gt28_uses_camera_fx_events() -> None:
+    transcript = _transcript(
+        [_sentence(0, 0.0, 4.0, "abertura do video completa")],
+        duration=180.0,
+    )
+    broll = StageManifest(
+        stage="broll",
+        base_video="/tmp/x.mp4",
+        assets=[
+            AssetEntry(
+                asset_id=f"b{index}",
+                stage="broll",
+                kind="video",
+                path=f"/tmp/b{index}.mp4",
+                start_sec=start,
+                end_sec=start + 4.0,
+                duration_sec=4.0,
+                z_hint=10,
+                approved=True,
+            )
+            for index, start in enumerate((10.0, 50.0))
+        ],
+        created_at_utc="2026-01-01T00:00:00Z",
+    )
+    motion = StageManifest(
+        stage="motion",
+        base_video="/tmp/x.mp4",
+        assets=[
+            AssetEntry(
+                asset_id=f"m{index}",
+                stage="motion",
+                kind="video",
+                path=f"/tmp/m{index}.webm",
+                start_sec=start,
+                end_sec=start + 4.0,
+                duration_sec=4.0,
+                z_hint=20,
+                approved=True,
+                meta={"template": "kpi_counter"},
+            )
+            for index, start in enumerate((90.0, 130.0))
+        ],
+        created_at_utc="2026-01-01T00:00:00Z",
+        meta={
+            "v1_camera_fx": [
+                {
+                    "start_sec": 70.0,
+                    "end_sec": 72.0,
+                    "effect": "drop_in",
+                },
+                {
+                    "start_sec": 110.0,
+                    "end_sec": 112.0,
+                    "effect": "punch_in",
+                },
+            ]
+        },
+    )
+    cues = suggest_audio_cues(
+        transcript,
+        broll_manifest=broll,
+        motion_manifest=motion,
+        max_sfx=12,
+        min_sfx_gap_sec=6.0,
+    )
+    sfx = sorted(
+        (cue for cue in cues if cue.kind == "sfx"),
+        key=lambda cue: cue.start_sec,
+    )
+    starts = [cue.start_sec for cue in sfx]
+    assert 70.0 in starts
+    assert 110.0 in starts
+    assert all(
+        cue.reason == "motion_camera_fx"
+        for cue in sfx
+        if abs(cue.start_sec - 70.0) < 1e-6
+        or abs(cue.start_sec - 110.0) < 1e-6
+    )
+    assert all(
+        following - previous >= 4.0 - 1e-6
+        for previous, following in zip(starts, starts[1:], strict=False)
+    )
+    assert all(
+        following - previous <= 32.0 + 1e-6
+        for previous, following in zip(starts, starts[1:], strict=False)
+    )

@@ -1792,6 +1792,134 @@ def test_audit_results_dedupes_canonical_short_copies_prefer_deliverable(
     assert "shorts/_projects/short_derived_9x16/short_derived_9x16.kdenlive" not in serialized
 
 
+def test_audit_slow_stage_ignores_aggregate_timing_keys(
+    tmp_path: Path,
+) -> None:
+    target = tmp_path / "timing_out"
+    _write_json(
+        target / "run_summary.json",
+        {
+            "ok": True,
+            "timings_sec": {"total": 188.7, "audio": 12.0},
+        },
+    )
+    clean = audit_tool.audit_results(target, write_markdown=False)
+    assert not any(
+        item.get("code") == "slow_stage_bottleneck"
+        for item in clean["problems_and_warnings"]
+    )
+
+    _write_json(
+        target / "run_summary.json",
+        {
+            "ok": True,
+            "timings_sec": {"total": 188.7, "audio": 45.0},
+        },
+    )
+    warned = audit_tool.audit_results(target, write_markdown=False)
+    bottlenecks = [
+        item
+        for item in warned["problems_and_warnings"]
+        if item.get("code") == "slow_stage_bottleneck"
+    ]
+    assert len(bottlenecks) == 1
+    assert "audio" in bottlenecks[0]["detail"]
+    assert "total" not in bottlenecks[0]["detail"]
+
+
+def test_audit_results_dedupes_canonical_long_root_only_copy(
+    tmp_path: Path,
+) -> None:
+    target = tmp_path / "canonical_long_out"
+    engine_path = _write_bad_long_kdenlive(
+        target / "vf_cut" / "video_vf_cut_final.kdenlive"
+    )
+    engine_text = engine_path.read_text(encoding="utf-8").replace(
+        "<mlt ",
+        '<mlt root="/tmp/project/vf_cut" ',
+        1,
+    )
+    engine_path.write_text(engine_text, encoding="utf-8")
+    kdenlive_path = (
+        target
+        / "kdenlive"
+        / "01_longo_vf_cut_completo_16x9.kdenlive"
+    )
+    kdenlive_path.parent.mkdir(parents=True, exist_ok=True)
+    kdenlive_path.write_text(
+        engine_text.replace(
+            'root="/tmp/project/vf_cut"',
+            'root="/tmp/project/kdenlive"',
+        ),
+        encoding="utf-8",
+    )
+    payload = audit_tool.audit_results(target, write_markdown=False)
+    assert (
+        "kdenlive/01_longo_vf_cut_completo_16x9.kdenlive"
+        in payload["artifacts_scanned"]
+    )
+    assert (
+        "vf_cut/video_vf_cut_final.kdenlive"
+        not in payload["artifacts_scanned"]
+    )
+    track_warnings = [
+        item
+        for item in payload["problems_and_warnings"]
+        if item.get("code") == "track_name_mismatch"
+    ]
+    assert track_warnings
+    assert all(
+        "kdenlive/01_longo_vf_cut_completo_16x9.kdenlive" in item["detail"]
+        for item in track_warnings
+    )
+    serialized = json.dumps(payload, ensure_ascii=False)
+    assert "vf_cut/video_vf_cut_final.kdenlive" not in serialized
+
+
+def test_audit_results_dedupes_propagated_warnings_per_engine(
+    tmp_path: Path,
+) -> None:
+    target = tmp_path / "propagated_warnings_out"
+    raw = "audio_music_ducking_no_speech_intervals"
+    prefixed = "audio:music_ducking_no_speech_intervals"
+    _write_json(
+        target / "vf_cut" / "run_summary.json",
+        {"ok": True, "warnings": [raw]},
+    )
+    _write_json(
+        target / "showcase_report.json",
+        {"ok": True, "errors": [], "warnings": [prefixed]},
+    )
+    _write_json(
+        target / "vf_cut" / "_dados" / "state" / "final_validation_report.json",
+        {"ok": True, "errors": [], "warnings": [raw]},
+    )
+    payload = audit_tool.audit_results(target, write_markdown=False)
+    items = [
+        item
+        for item in payload["problems_and_warnings"]
+        if "music_ducking_no_speech_intervals" in str(item.get("detail"))
+    ]
+    assert len(items) == 1
+    assert items[0]["detail"] == prefixed
+    assert "vf_cut/run_summary.json" in items[0]["reference"]
+
+    _write_json(
+        target / "vf_decup" / "run_summary.json",
+        {"ok": True, "warnings": [prefixed]},
+    )
+    split = audit_tool.audit_results(target, write_markdown=False)
+    split_items = [
+        item
+        for item in split["problems_and_warnings"]
+        if "music_ducking_no_speech_intervals" in str(item.get("detail"))
+    ]
+    assert len(split_items) == 2
+    references = [str(item.get("reference")) for item in split_items]
+    assert any(ref.startswith("vf_cut/") for ref in references)
+    assert any(ref.startswith("vf_decup/") for ref in references)
+
+
 def test_audit_results_preserves_utf8_without_mojibake(
     tmp_path: Path,
 ) -> None:
@@ -1843,3 +1971,407 @@ def test_audit_results_preserves_utf8_without_mojibake(
     assert "—" in stdout_text
     assert "├" not in stdout_text
     assert "ΓÇ" not in stdout_text
+
+
+
+def test_audit_kdenlive_xml_phase5_preventive_gates(tmp_path: Path) -> None:
+    from vf_core.results_audit import audit_kdenlive_xml
+
+    def _write(name: str, xml: str) -> Path:
+        path = tmp_path / name
+        path.write_text(xml, encoding="utf-8")
+        return path
+
+    def _prop(name: str, value: object) -> str:
+        return _xml_prop(name, value)
+
+    # (1) V4 PiP fade before drawbox (blocking) and clean order.
+    pip_bad = _write(
+        "pip_bad.kdenlive",
+        f"""<mlt LC_NUMERIC="en_US.UTF-8">
+  <profile frame_rate_num="30" frame_rate_den="1" width="1080" height="1920"/>
+  <chain id="chain_pip">
+    {_prop("resource", "/tmp/facepip_1.mkv")}
+  </chain>
+  <playlist id="main_bin">
+    <entry producer="chain_pip" in="00:00:00.000" out="00:00:02.000"/>
+  </playlist>
+  <playlist id="pl_pip">
+    <entry producer="chain_pip" in="00:00:00.000" out="00:00:02.000">
+      <filter id="fade1">
+        {_prop("mlt_service", "brightness")}
+        {_prop("kdenlive_id", "fade_from_black")}
+      </filter>
+      <filter id="box1">
+        {_prop("mlt_service", "avfilter.drawbox")}
+        {_prop("kdenlive_id", "avfilter.drawbox")}
+      </filter>
+      <filter id="blend1">
+        {_prop("mlt_service", "qtblend")}
+        {_prop("kdenlive_id", "qtblend")}
+        {_prop("rect", "00:00:00.000=596 200 324 576 1.000000")}
+      </filter>
+    </entry>
+  </playlist>
+  <tractor id="tractor_pip">
+    {_prop("kdenlive:track_name", "V4 PiP")}
+    <track producer="pl_pip"/>
+  </tractor>
+  <tractor id="sequence_main">
+    {_prop("kdenlive:producer_type", 17)}
+    {_prop("kdenlive:maxduration", 90)}
+    <track producer="tractor_pip"/>
+  </tractor>
+</mlt>""",
+    )
+    pip_findings = audit_kdenlive_xml(pip_bad)
+    pip_errors = [
+        item for item in pip_findings
+        if item["code"] == "pip_fade_before_drawbox"
+    ]
+    assert len(pip_errors) == 1
+    assert pip_errors[0]["severity"] == "error"
+    pip_good = _write(
+        "pip_good.kdenlive",
+        pip_bad.read_text(encoding="utf-8")
+        .replace(
+            '<filter id="fade1">\n'
+            '        <property name="mlt_service">brightness</property>\n'
+            '        <property name="kdenlive_id">fade_from_black</property>\n'
+            '      </filter>\n'
+            '      <filter id="box1">\n'
+            '        <property name="mlt_service">avfilter.drawbox</property>\n'
+            '        <property name="kdenlive_id">avfilter.drawbox</property>\n'
+            '      </filter>',
+            '<filter id="box1">\n'
+            '        <property name="mlt_service">avfilter.drawbox</property>\n'
+            '        <property name="kdenlive_id">avfilter.drawbox</property>\n'
+            '      </filter>\n'
+            '      <filter id="fade1">\n'
+            '        <property name="mlt_service">brightness</property>\n'
+            '        <property name="kdenlive_id">fade_from_black</property>\n'
+            '      </filter>',
+        ),
+    )
+    assert "pip_fade_before_drawbox" not in {
+        item["code"] for item in audit_kdenlive_xml(pip_good)
+    }
+
+    # (2) suspicious low bitrate video chain (blocking), audio ignored.
+    low_bitrate = _write(
+        "low_bitrate.kdenlive",
+        f"""<mlt LC_NUMERIC="en_US.UTF-8">
+  <profile frame_rate_num="30" frame_rate_den="1" width="1920" height="1080"/>
+  <chain id="chain_video">
+    {_prop("resource", "/tmp/facepip_1.mkv")}
+    {_prop("kdenlive:clip_type", 0)}
+    {_prop("video_index", 0)}
+    {_prop("kdenlive:duration", "00:00:10.000")}
+    {_prop("kdenlive:file_size", 79000)}
+  </chain>
+  <chain id="chain_audio">
+    {_prop("resource", "/tmp/music.wav")}
+    {_prop("kdenlive:clip_type", 1)}
+    {_prop("video_index", -1)}
+    {_prop("kdenlive:duration", "00:00:10.000")}
+    {_prop("kdenlive:file_size", 1000)}
+  </chain>
+  <playlist id="main_bin">
+    <entry producer="chain_video" in="00:00:00.000" out="00:00:10.000"/>
+    <entry producer="chain_audio" in="00:00:00.000" out="00:00:10.000"/>
+  </playlist>
+  <tractor id="sequence_main">
+    {_prop("kdenlive:producer_type", 17)}
+    {_prop("kdenlive:maxduration", 300)}
+  </tractor>
+</mlt>""",
+    )
+    low_findings = audit_kdenlive_xml(low_bitrate)
+    low_errors = [
+        item for item in low_findings
+        if item["code"] == "suspicious_low_bitrate_asset"
+    ]
+    assert len(low_errors) == 1
+    assert low_errors[0]["severity"] == "error"
+    assert "facepip_1.mkv" in low_errors[0]["detail"]
+    high_bitrate = _write(
+        "high_bitrate.kdenlive",
+        low_bitrate.read_text(encoding="utf-8").replace(
+            '<property name="kdenlive:file_size">79000</property>',
+            '<property name="kdenlive:file_size">200000</property>',
+        ),
+    )
+    assert "suspicious_low_bitrate_asset" not in {
+        item["code"] for item in audit_kdenlive_xml(high_bitrate)
+    }
+
+    # (3)/(4)/(5) V2 B-Roll no-op, micro flash gap, late/desert.
+    v2_bad = _write(
+        "v2_bad.kdenlive",
+        f"""<mlt LC_NUMERIC="en_US.UTF-8">
+  <profile frame_rate_num="30" frame_rate_den="1" width="1920" height="1080"/>
+  <chain id="chain_broll">
+    {_prop("resource", "/tmp/broll.mp4")}
+  </chain>
+  <playlist id="main_bin">
+    <entry producer="chain_broll" in="00:00:00.000" out="00:00:04.000"/>
+  </playlist>
+  <playlist id="pl_v2">
+    <blank length="00:00:40.000"/>
+    <entry producer="chain_broll" in="00:00:00.000" out="00:00:04.000">
+      <filter id="noop1">
+        {_prop("mlt_service", "qtblend")}
+        {_prop("kdenlive_id", "qtblend")}
+        {_prop("rect", "00:00:00.000=0 0 1920 1080 1.000000")}
+      </filter>
+    </entry>
+    <blank length="00:00:00.500"/>
+    <entry producer="chain_broll" in="00:00:00.000" out="00:00:04.000"/>
+    <blank length="00:00:55.000"/>
+    <entry producer="chain_broll" in="00:00:00.000" out="00:00:04.000"/>
+  </playlist>
+  <tractor id="tractor_v2">
+    {_prop("kdenlive:track_name", "V2 B-Roll")}
+    <track producer="pl_v2"/>
+  </tractor>
+  <tractor id="sequence_main">
+    {_prop("kdenlive:producer_type", 17)}
+    {_prop("kdenlive:maxduration", 6000)}
+    <track producer="tractor_v2"/>
+  </tractor>
+</mlt>""",
+    )
+    v2_codes = {item["code"] for item in audit_kdenlive_xml(v2_bad)}
+    assert {
+        "v2_broll_noop_qtblend",
+        "v2_broll_micro_flash_gap",
+        "v2_broll_desert_or_late_start",
+    } <= v2_codes
+    v2_short = _write(
+        "v2_short.kdenlive",
+        v2_bad.read_text(encoding="utf-8").replace(
+            '<property name="kdenlive:maxduration">6000</property>',
+            '<property name="kdenlive:maxduration">240</property>',
+        ),
+    )
+    short_codes = {item["code"] for item in audit_kdenlive_xml(v2_short)}
+    assert "v2_broll_micro_flash_gap" not in short_codes
+    assert "v2_broll_desert_or_late_start" not in short_codes
+
+    # (6)/(7) camera_fx collapsed styles and V1 micro sliver.
+    def _camera_xml(same_curve: bool) -> str:
+        entries = []
+        guides = []
+        labels = (
+            "zoom_in",
+            "zoom_out",
+            "punch_in",
+            "drop_in",
+            "snap_zoom_in",
+            "jump_punch_in",
+        )
+        for index, label in enumerate(labels):
+            if same_curve:
+                rect = (
+                    "00:00:00.000=0 0 1920 1080 1.000000;"
+                    "00:00:01.000=-50 -30 2030 1140 1.000000"
+                )
+            else:
+                rect = (
+                    "00:00:00.000=0 0 1920 1080 1.000000;"
+                    f"00:00:01.000={-20 - index * 10} "
+                    f"{-10 - index * 5} {1960 + index * 20} "
+                    f"{1100 + index * 10} 1.000000"
+                )
+            entries.append(
+                '<entry producer="chain_v1" '
+                'in="00:00:00.000" out="00:00:02.000">'
+                f'<filter id="fx{index}">'
+                f'{_prop("mlt_service", "qtblend")}'
+                f'{_prop("kdenlive_id", "qtblend")}'
+                f'{_prop("rect", rect)}</filter></entry>'
+            )
+            guides.append(
+                {
+                    "pos": index * 60,
+                    "comment": f"camera_fx {label}",
+                    "type": 3,
+                }
+            )
+        guides_json = json.dumps(guides, ensure_ascii=False)
+        return f"""<mlt LC_NUMERIC="en_US.UTF-8">
+  <profile frame_rate_num="30" frame_rate_den="1" width="1920" height="1080"/>
+  <chain id="chain_v1">
+    {_prop("resource", "/tmp/source.mp4")}
+  </chain>
+  <playlist id="main_bin">
+    <entry producer="chain_v1" in="00:00:00.000" out="00:00:12.000"/>
+  </playlist>
+  <playlist id="pl_v1">{''.join(entries)}</playlist>
+  <tractor id="tractor_v1">
+    {_prop("kdenlive:track_name", "V1 Principal")}
+    <track producer="pl_v1"/>
+  </tractor>
+  <tractor id="sequence_main">
+    {_prop("kdenlive:producer_type", 17)}
+    {_prop("kdenlive:maxduration", 360)}
+    {_prop("kdenlive:sequenceproperties.guides", guides_json)}
+    <track producer="tractor_v1"/>
+  </tractor>
+</mlt>"""
+
+    collapsed = _write("camera_collapsed.kdenlive", _camera_xml(True))
+    assert "camera_fx_collapsed_styles" in {
+        item["code"] for item in audit_kdenlive_xml(collapsed)
+    }
+    distinct = _write("camera_distinct.kdenlive", _camera_xml(False))
+    assert "camera_fx_collapsed_styles" not in {
+        item["code"] for item in audit_kdenlive_xml(distinct)
+    }
+    sliver = _write(
+        "camera_sliver.kdenlive",
+        f"""<mlt LC_NUMERIC="en_US.UTF-8">
+  <profile frame_rate_num="30" frame_rate_den="1" width="1920" height="1080"/>
+  <chain id="chain_v1">
+    {_prop("resource", "/tmp/source.mp4")}
+  </chain>
+  <playlist id="main_bin">
+    <entry producer="chain_v1" in="00:00:00.000" out="00:00:02.000"/>
+  </playlist>
+  <playlist id="pl_v1">
+    <entry producer="chain_v1" in="00:00:00.000" out="00:00:00.300">
+      <filter id="fx_sliver">
+        {_prop("mlt_service", "qtblend")}
+        {_prop("kdenlive_id", "qtblend")}
+        {_prop("rect", "00:00:00.000=0 0 1920 1080 1.000000;"
+               "00:00:00.300=-40 -20 2000 1120 1.000000")}
+      </filter>
+    </entry>
+  </playlist>
+  <tractor id="tractor_v1">
+    {_prop("kdenlive:track_name", "V1 Principal")}
+    <track producer="pl_v1"/>
+  </tractor>
+  <tractor id="sequence_main">
+    {_prop("kdenlive:producer_type", 17)}
+    {_prop("kdenlive:maxduration", 90)}
+    <track producer="tractor_v1"/>
+  </tractor>
+</mlt>""",
+    )
+    assert "camera_fx_micro_sliver" in {
+        item["code"] for item in audit_kdenlive_xml(sliver)
+    }
+
+    # (8) A3 Música micro fade dip; normal fade is clean.
+    music_bad = _write(
+        "music_micro_fade.kdenlive",
+        f"""<mlt LC_NUMERIC="en_US.UTF-8">
+  <profile frame_rate_num="30" frame_rate_den="1" width="1920" height="1080"/>
+  <chain id="chain_music">
+    {_prop("resource", "/tmp/music.wav")}
+    {_prop("video_index", -1)}
+  </chain>
+  <playlist id="main_bin">
+    <entry producer="chain_music" in="00:00:00.000" out="00:00:10.000"/>
+  </playlist>
+  <playlist id="pl_a3">
+    <entry producer="chain_music" in="00:00:00.000" out="00:00:10.000">
+      <filter id="fade_micro">
+        {_prop("mlt_service", "volume")}
+        {_prop("kdenlive_id", "fadein")}
+        {_prop("level", "00:00:00.033=-60;00:00:00.067=0")}
+      </filter>
+    </entry>
+  </playlist>
+  <tractor id="tractor_a3">
+    {_prop("kdenlive:track_name", "A3 Música")}
+    {_prop("kdenlive:audio_track", 1)}
+    <track producer="pl_a3"/>
+  </tractor>
+  <tractor id="sequence_main">
+    {_prop("kdenlive:producer_type", 17)}
+    {_prop("kdenlive:maxduration", 300)}
+    <track producer="tractor_a3"/>
+  </tractor>
+</mlt>""",
+    )
+    assert "music_loop_micro_fade_dip" in {
+        item["code"] for item in audit_kdenlive_xml(music_bad)
+    }
+    music_good = _write(
+        "music_normal_fade.kdenlive",
+        music_bad.read_text(encoding="utf-8").replace(
+            "00:00:00.033=-60;00:00:00.067=0",
+            "00:00:00.000=-60;00:00:01.000=0",
+        ),
+    )
+    assert "music_loop_micro_fade_dip" not in {
+        item["code"] for item in audit_kdenlive_xml(music_good)
+    }
+
+    # (9) chapter dangling stopword / late chapter; clean chapter passes.
+    chapter_bad = _write(
+        "chapter_bad.kdenlive",
+        _minimal_kdenlive(
+            width=1920,
+            height=1080,
+            maxduration=18000,
+            body="",
+            guides=[
+                {
+                    "pos": 1800,
+                    "comment": "01:00 Como configurar tudo que te",
+                    "type": 0,
+                },
+                {
+                    "pos": 17700,
+                    "comment": "09:50 Fechamento final do video",
+                    "type": 0,
+                },
+            ],
+        ),
+    )
+    chapter_findings = [
+        item for item in audit_kdenlive_xml(chapter_bad)
+        if item["code"] == "chapter_dangling_or_late"
+    ]
+    assert len(chapter_findings) == 2
+    chapter_good = _write(
+        "chapter_good.kdenlive",
+        _minimal_kdenlive(
+            width=1920,
+            height=1080,
+            maxduration=18000,
+            body="",
+            guides=[
+                {
+                    "pos": 1800,
+                    "comment": "01:00 Como configurar o ambiente local",
+                    "type": 0,
+                }
+            ],
+        ),
+    )
+    assert "chapter_dangling_or_late" not in {
+        item["code"] for item in audit_kdenlive_xml(chapter_good)
+    }
+
+    # Blocking errors propagate to audit_results composite FAIL.
+    audit_root = tmp_path / "audit_phase5_blocking"
+    audit_root.mkdir()
+    (audit_root / "pip_bad.kdenlive").write_text(
+        pip_bad.read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    (audit_root / "low_bitrate.kdenlive").write_text(
+        low_bitrate.read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    payload = audit_tool.audit_results(audit_root, write_markdown=False)
+    blocking_codes = {item["code"] for item in payload["blocking_errors"]}
+    assert {
+        "pip_fade_before_drawbox",
+        "suspicious_low_bitrate_asset",
+    } <= blocking_codes
+    assert payload["summary"]["composite_status"] == "FAIL"

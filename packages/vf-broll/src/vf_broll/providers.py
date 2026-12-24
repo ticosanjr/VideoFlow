@@ -12,6 +12,7 @@ import threading
 import time
 import unicodedata
 from collections.abc import Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import quote
@@ -39,7 +40,7 @@ from .slot_selector import (
 from .source_slicer import slice_broll_source
 
 USER_AGENT = "VFStudio/2.0 (https://github.com/ticosanjr/vf-studio; contact@bernardes.ai) httpx"
-_DEFAULT_MAX_VIDEO_BYTES = 40 * 1024 * 1024
+_DEFAULT_MAX_VIDEO_BYTES = 25 * 1024 * 1024
 MAX_VIDEO_BYTES = _DEFAULT_MAX_VIDEO_BYTES
 MAX_DOWNLOAD_BYTES = _DEFAULT_MAX_VIDEO_BYTES
 MAX_VIDEO_DURATION_SEC = 180.0
@@ -49,6 +50,13 @@ def _max_video_bytes_limit() -> int:
     if MAX_DOWNLOAD_BYTES != _DEFAULT_MAX_VIDEO_BYTES:
         return int(MAX_DOWNLOAD_BYTES)
     return int(MAX_VIDEO_BYTES)
+
+
+def _search_page_size(limit: int) -> int:
+    requested = max(1, int(limit))
+    if requested >= 6:
+        return max(12, requested * 2)
+    return requested
 
 
 _UNSAFE_CONTENT_TERMS = (
@@ -76,7 +84,7 @@ _UNSAFE_CONTENT_TERMS = (
     "suicide",
 )
 ARCHIVE_MAX_VIDEO_BYTES = MAX_VIDEO_BYTES
-HTTP_TIMEOUT_SEC = 20.0
+HTTP_TIMEOUT_SEC = 10.0
 MIN_LONG_SIDE = 640
 MIN_VIDEO_LONG_SIDE = 960
 _SPACE_QUERY_TERMS = (
@@ -124,16 +132,14 @@ class _RateLimitBreaker:
         self._lock = threading.Lock()
         self._counts: dict[str, int] = {}
         self._open: set[str] = set()
+        self._warned: set[str] = set()
 
     def is_open(self, provider: str) -> bool:
         with self._lock:
             return provider in self._open
 
-    def record_rate_limit(self, provider: str) -> bool:
-        """Count one 429 failure; True only on the transition to open."""
+    def _register_rate_limit(self, provider: str) -> bool:
         with self._lock:
-            if provider in self._open:
-                return False
             self._counts[provider] = self._counts.get(provider, 0) + 1
             threshold = (
                 1
@@ -142,6 +148,21 @@ class _RateLimitBreaker:
             )
             if self._counts[provider] >= threshold:
                 self._open.add(provider)
+            return provider in self._open
+
+    def record_rate_limit(self, provider: str) -> bool:
+        """Count one 429 failure; True only once when opening warning."""
+        with self._lock:
+            self._counts[provider] = self._counts.get(provider, 0) + 1
+            threshold = (
+                1
+                if provider in _KEYLESS_RATE_LIMIT_PROVIDERS
+                else _RATE_LIMIT_THRESHOLD
+            )
+            if self._counts[provider] >= threshold:
+                self._open.add(provider)
+            if provider in self._open and provider not in self._warned:
+                self._warned.add(provider)
                 return True
             return False
 
@@ -229,9 +250,23 @@ def _request_with_retry(
     retry_delays: Sequence[float] | None = None,
     timeout: float | None = None,
     retry_rate_limit: bool = True,
+    rate_limit_state: _RateLimitBreaker | None = None,
+    provider: str = "",
 ) -> httpx.Response:
     delays = list(RETRY_DELAYS if retry_delays is None else retry_delays)
     while True:
+        if (
+            rate_limit_state is not None
+            and provider
+            and rate_limit_state.is_open(provider)
+        ):
+            request = client.build_request(
+                "GET",
+                url,
+                params=params,
+                headers=headers,
+            )
+            return httpx.Response(429, request=request)
         try:
             request_kwargs: dict[str, Any] = {
                 "params": params,
@@ -245,8 +280,15 @@ def _request_with_retry(
                 raise
             time.sleep(delays.pop(0))
             continue
-        if response.status_code == 429 and not retry_rate_limit:
-            return response
+        if response.status_code == 429:
+            if (
+                rate_limit_state is not None
+                and provider
+                and rate_limit_state._register_rate_limit(provider)
+            ):
+                return response
+            if not retry_rate_limit:
+                return response
         if response.status_code in RETRY_STATUS_CODES and delays:
             time.sleep(delays.pop(0))
             continue
@@ -261,6 +303,8 @@ def _get_json(
     headers: dict[str, str] | None = None,
     retry_delays: Sequence[float] | None = None,
     retry_rate_limit: bool = True,
+    rate_limit_state: _RateLimitBreaker | None = None,
+    provider: str = "",
 ) -> Any:
     response = _request_with_retry(
         client,
@@ -269,6 +313,8 @@ def _get_json(
         headers=headers,
         retry_delays=retry_delays,
         retry_rate_limit=retry_rate_limit,
+        rate_limit_state=rate_limit_state,
+        provider=provider,
     )
     response.raise_for_status()
     return response.json()
@@ -600,6 +646,7 @@ def _pexels_candidates(
     limit: int,
     *,
     page: int = 1,
+    rate_limit_state: _RateLimitBreaker | None = None,
 ) -> list[BrollCandidate]:
     key = os.environ.get("PEXELS_API_KEY", "")
     if not key:
@@ -607,7 +654,7 @@ def _pexels_candidates(
     headers = {"Authorization": key}
     params: dict[str, Any] = {
         "query": query,
-        "per_page": max(1, limit),
+        "per_page": _search_page_size(limit),
         "page": max(1, int(page)),
     }
     if orientation != "any":
@@ -618,6 +665,8 @@ def _pexels_candidates(
             "https://api.pexels.com/videos/search",
             params=params,
             headers=headers,
+            rate_limit_state=rate_limit_state,
+            provider="pexels",
         )
         candidates: list[BrollCandidate] = []
         for item in (payload.get("videos") or [])[:limit]:
@@ -654,6 +703,8 @@ def _pexels_candidates(
         "https://api.pexels.com/v1/search",
         params=params,
         headers=headers,
+        rate_limit_state=rate_limit_state,
+        provider="pexels",
     )
     candidates = []
     for item in (payload.get("photos") or [])[:limit]:
@@ -743,11 +794,12 @@ def _pixabay_candidates(
     *,
     allow_ai_generated: bool = False,
     page: int = 1,
+    rate_limit_state: _RateLimitBreaker | None = None,
 ) -> list[BrollCandidate]:
     key = os.environ.get("PIXABAY_API_KEY", "")
     if not key:
         return []
-    per_page = max(1, min(limit, 200))
+    per_page = min(_search_page_size(limit), 200)
     if kind == "video":
         payload = _get_json(
             client,
@@ -759,6 +811,8 @@ def _pixabay_candidates(
                 "page": max(1, int(page)),
                 "safesearch": "true",
             },
+            rate_limit_state=rate_limit_state,
+            provider="pixabay",
         )
         candidates: list[BrollCandidate] = []
         for item in (payload.get("hits") or [])[:limit]:
@@ -804,6 +858,8 @@ def _pixabay_candidates(
         client,
         "https://pixabay.com/api/",
         params=params,
+        rate_limit_state=rate_limit_state,
+        provider="pixabay",
     )
     candidates = []
     for item in (payload.get("hits") or [])[:limit]:
@@ -1310,9 +1366,10 @@ def _download_with_limit(
     is_video: bool,
 ) -> int:
     max_video_bytes = _max_video_bytes_limit()
+    request_timeout = min(10.0, float(HTTP_TIMEOUT_SEC))
     if is_video:
         try:
-            head = client.head(url, timeout=60.0)
+            head = client.head(url, timeout=request_timeout)
         except httpx.HTTPError:
             head = None
         if head is not None and head.status_code < 400:
@@ -1325,7 +1382,7 @@ def _download_with_limit(
                 if declared > max_video_bytes:
                     raise ValueError("broll_video_too_large")
     total = 0
-    with client.stream("GET", url, timeout=60.0) as response:
+    with client.stream("GET", url, timeout=request_timeout) as response:
         response.raise_for_status()
         with dest_tmp.open("wb") as handle:
             for chunk in response.iter_bytes():
@@ -1508,13 +1565,14 @@ def _unsplash_candidates(
     orientation: Orientation = "any",
     *,
     page: int = 1,
+    rate_limit_state: _RateLimitBreaker | None = None,
 ) -> list[BrollCandidate]:
     key = os.environ.get("UNSPLASH_ACCESS_KEY", "")
     if not key:
         return []
     params: dict[str, Any] = {
         "query": query,
-        "per_page": max(1, limit),
+        "per_page": _search_page_size(limit),
         "page": max(1, int(page)),
     }
     if orientation in {"landscape", "portrait"}:
@@ -1527,6 +1585,8 @@ def _unsplash_candidates(
             "Authorization": f"Client-ID {key}",
             "Accept-Version": "v1",
         },
+        rate_limit_state=rate_limit_state,
+        provider="unsplash",
     )
     candidates: list[BrollCandidate] = []
     for item in (payload.get("results") or [])[:limit]:
@@ -1657,6 +1717,7 @@ def _fetch_provider_page(
     allow_ai_generated: bool = False,
     local_media_dir: Path | str | None = None,
     warnings_out: list[str] | None = None,
+    rate_limit_state: _RateLimitBreaker | None = None,
 ) -> tuple[list[BrollCandidate], int]:
     if provider == "local":
         return (
@@ -1679,6 +1740,7 @@ def _fetch_provider_page(
                 orientation,
                 limit,
                 page=page,
+                rate_limit_state=rate_limit_state,
             ),
             0,
         )
@@ -1692,6 +1754,7 @@ def _fetch_provider_page(
                 limit,
                 allow_ai_generated=allow_ai_generated,
                 page=page,
+                rate_limit_state=rate_limit_state,
             ),
             0,
         )
@@ -1713,6 +1776,7 @@ def _fetch_provider_page(
                 limit,
                 orientation=orientation,
                 page=page,
+                rate_limit_state=rate_limit_state,
             ),
             0,
         )
@@ -1835,6 +1899,20 @@ def _claim_used(
         return False
     used_ids.add(candidate_id)
     return True
+
+
+def _release_used(
+    used_ids: set[str] | None,
+    used_lock: threading.Lock | None,
+    candidate_id: str,
+) -> None:
+    if used_ids is None:
+        return
+    if used_lock is not None:
+        with used_lock:
+            used_ids.discard(candidate_id)
+    else:
+        used_ids.discard(candidate_id)
 
 
 def _approved_candidates(
@@ -2603,6 +2681,7 @@ def search_broll(
     kind: SearchKind = "any",
     orientation: Orientation = "landscape",
     limit: int = 5,
+    page: int = 1,
     local_media_dir: Path | str | None = None,
     source_broll_paths: Sequence[Path | str] | None = None,
     providers: Sequence[str] | None = None,
@@ -2836,9 +2915,11 @@ def search_broll(
         else None
     )
     cache_namespace = "broll"
+    start_page = max(1, int(page or 1))
     cache_key_parts = [
-        kind,
+        f"media_kind={kind}",
         orientation,
+        f"page={start_page}",
         ",".join(providers or []),
         f"ai={allow_ai_generated}",
         f"min={min_long_side}",
@@ -2941,10 +3022,11 @@ def search_broll(
                     current_kind,
                     orientation,
                     page_limit,
-                    page=1,
+                    page=start_page,
                     allow_ai_generated=allow_ai_generated,
                     local_media_dir=local_media_dir,
                     warnings_out=warnings,
+                    rate_limit_state=rate_limit_state,
                 )
                 if limit >= 8 and len(candidates) < min(fetch_limit, limit):
                     second_page, filtered_ai_second = _fetch_provider_page(
@@ -2954,10 +3036,11 @@ def search_broll(
                         current_kind,
                         orientation,
                         page_limit,
-                        page=2,
+                        page=start_page + 1,
                         allow_ai_generated=allow_ai_generated,
                         local_media_dir=local_media_dir,
                         warnings_out=warnings,
+                        rate_limit_state=rate_limit_state,
                     )
                     filtered_ai += filtered_ai_second
                     seen_page_ids = {
@@ -3074,40 +3157,18 @@ def search_broll(
                         candidates,
                         key=lambda item: -(item.relevance_score + _resolution_bonus(item.width)),
                     )
-            for candidate in candidates:
-                if len(results) >= limit:
-                    break
-                if candidate.candidate_id in excluded_ids:
-                    fallback_signals["duplicate_skip"] = True
-                    excluded_queries.setdefault(candidate.candidate_id, []).append(effective_query)
-                    if candidate.candidate_id not in _warned_excluded:
-                        _warned_excluded.add(candidate.candidate_id)
-                        warnings.append(
-                            "broll_duplicate_candidate_excluded: " + candidate.candidate_id
-                        )
-                    continue
-                if (
-                    not allow_ai_generated
-                    and provider != "local"
-                    and is_ai_generated_candidate(candidate)
-                ):
-                    warnings.append(f"{provider}: ai_generated_dropped {candidate.candidate_id}")
-                    continue
-                if provider != "local" and _is_unsafe_content(candidate):
-                    warnings.append(f"{provider}: unsafe_content_dropped {candidate.candidate_id}")
-                    continue
-                _claim_key = (
-                    f"{candidate.candidate_id}|{candidate.download_url or candidate.local_path}"
-                )
-                if not _claim_used(_used_ids, _used_lock, _claim_key):
-                    fallback_signals["duplicate_skip"] = True
-                    excluded_queries.setdefault(candidate.candidate_id, []).append(effective_query)
-                    if candidate.candidate_id not in _warned_excluded:
-                        _warned_excluded.add(candidate.candidate_id)
-                        warnings.append(
-                            "broll_duplicate_candidate_excluded: " + candidate.candidate_id
-                        )
-                    continue
+            def _validate_claimed_candidate(
+                claimed_item: tuple[BrollCandidate, str],
+                *,
+                _provider: str = provider,
+            ) -> tuple[
+                BrollCandidate,
+                str,
+                BrollCandidate | None,
+                list[str],
+            ]:
+                candidate, claim_key = claimed_item
+                candidate_warnings: list[str] = []
                 try:
                     validated = _validated_candidate(
                         candidate,
@@ -3115,7 +3176,10 @@ def search_broll(
                         client,
                         min_long_side=min_long_side,
                         orientation=orientation,
-                        downloads_dir=_shared_downloads_dir(output, shared_cache_dir),
+                        downloads_dir=_shared_downloads_dir(
+                            output,
+                            shared_cache_dir,
+                        ),
                     )
                 except (
                     httpx.HTTPError,
@@ -3123,32 +3187,132 @@ def search_broll(
                     ValueError,
                 ) as exc:
                     if isinstance(exc, ValueError) and "broll_video_too_large" in str(exc):
-                        warnings.append(f"broll_video_too_large_skipped:{candidate.candidate_id}")
+                        candidate_warnings.append(
+                            f"broll_video_too_large_skipped:{candidate.candidate_id}"
+                        )
                     else:
-                        warnings.append(f"{provider}: {type(exc).__name__}: {exc}")
-                    continue
-                results.append(validated)
-                if validated.kind == "image" and max(validated.width, validated.height) < 1600:
-                    _warning = (
+                        candidate_warnings.append(
+                            f"{_provider}: {type(exc).__name__}: {exc}"
+                        )
+                    return candidate, claim_key, None, candidate_warnings
+                if (
+                    validated.kind == "image"
+                    and max(validated.width, validated.height) < 1600
+                ):
+                    candidate_warnings.append(
                         "broll_image_below_hd_resolution:"
                         f"{validated.candidate_id}:"
                         f"{validated.width}x{validated.height}"
                     )
-                    if _warning not in warnings:
-                        warnings.append(_warning)
-                _mark_used(
-                    _used_ids,
-                    _used_lock,
-                    f"{validated.candidate_id}|{validated.download_url or validated.local_path}",
-                )
-                if validated.provider == "unsplash" and validated.download_location:
-                    try:
-                        client.get(
-                            validated.download_location,
-                            timeout=5.0,
+                return candidate, claim_key, validated, candidate_warnings
+
+            cursor = 0
+            while cursor < len(candidates) and len(results) < limit:
+                needed = limit - len(results)
+                claimed_batch: list[tuple[BrollCandidate, str]] = []
+                while cursor < len(candidates) and len(claimed_batch) < needed:
+                    candidate = candidates[cursor]
+                    cursor += 1
+                    if candidate.candidate_id in excluded_ids:
+                        fallback_signals["duplicate_skip"] = True
+                        excluded_queries.setdefault(
+                            candidate.candidate_id, []
+                        ).append(effective_query)
+                        if candidate.candidate_id not in _warned_excluded:
+                            _warned_excluded.add(candidate.candidate_id)
+                            warnings.append(
+                                "broll_duplicate_candidate_excluded: "
+                                + candidate.candidate_id
+                            )
+                        continue
+                    if (
+                        not allow_ai_generated
+                        and provider != "local"
+                        and is_ai_generated_candidate(candidate)
+                    ):
+                        warnings.append(
+                            f"{provider}: ai_generated_dropped {candidate.candidate_id}"
                         )
-                    except httpx.HTTPError:
-                        warnings.append("unsplash: download_location_ping_failed")
+                        continue
+                    if provider != "local" and _is_unsafe_content(candidate):
+                        warnings.append(
+                            f"{provider}: unsafe_content_dropped {candidate.candidate_id}"
+                        )
+                        continue
+                    claim_key = (
+                        f"{candidate.candidate_id}|"
+                        f"{candidate.download_url or candidate.local_path}"
+                    )
+                    if not _claim_used(_used_ids, _used_lock, claim_key):
+                        fallback_signals["duplicate_skip"] = True
+                        excluded_queries.setdefault(
+                            candidate.candidate_id, []
+                        ).append(effective_query)
+                        if candidate.candidate_id not in _warned_excluded:
+                            _warned_excluded.add(candidate.candidate_id)
+                            warnings.append(
+                                "broll_duplicate_candidate_excluded: "
+                                + candidate.candidate_id
+                            )
+                        continue
+                    claimed_batch.append((candidate, claim_key))
+                if not claimed_batch:
+                    continue
+                if len(claimed_batch) <= 1:
+                    batch_results = [
+                        _validate_claimed_candidate(claimed_batch[0])
+                    ]
+                else:
+                    with ThreadPoolExecutor(
+                        max_workers=min(6, len(claimed_batch))
+                    ) as executor:
+                        batch_results = list(
+                            executor.map(
+                                _validate_claimed_candidate,
+                                claimed_batch,
+                            )
+                        )
+                for batch_index, (
+                    _candidate,
+                    _claim_key,
+                    validated,
+                    candidate_warnings,
+                ) in enumerate(batch_results):
+                    if len(results) >= limit:
+                        for _c, unused_key, _v, _w in batch_results[
+                            batch_index:
+                        ]:
+                            _release_used(
+                                _used_ids,
+                                _used_lock,
+                                unused_key,
+                            )
+                        break
+                    for warning in candidate_warnings:
+                        if warning not in warnings:
+                            warnings.append(warning)
+                    if validated is None:
+                        continue
+                    results.append(validated)
+                    _mark_used(
+                        _used_ids,
+                        _used_lock,
+                        f"{validated.candidate_id}|"
+                        f"{validated.download_url or validated.local_path}",
+                    )
+                    if (
+                        validated.provider == "unsplash"
+                        and validated.download_location
+                    ):
+                        try:
+                            client.get(
+                                validated.download_location,
+                                timeout=5.0,
+                            )
+                        except httpx.HTTPError:
+                            warnings.append(
+                                "unsplash: download_location_ping_failed"
+                            )
 
     from contextlib import nullcontext
 
@@ -3427,6 +3591,7 @@ def search_broll_batch(
                         or entry.get("kind")
                         or default_kind
                     ),
+                    "page": max(1, int(entry.get("page") or 1)),
                     "limit": requested_limit,
                     "orientation": entry.get("orientation") or orientation,
                     "context_text": str(entry.get("context_text") or context_text),
@@ -3437,22 +3602,24 @@ def search_broll_batch(
                 {
                     "query": str(entry),
                     "kind": default_kind,
+                    "page": 1,
                     "limit": max(limit, int(min_pool or 0)),
                     "orientation": orientation,
                     "context_text": context_text,
                 }
             )
 
-    def dedup_key(item: dict[str, Any]) -> tuple[str, str, str, int]:
+    def dedup_key(item: dict[str, Any]) -> tuple[str, str, str, int, int]:
         normalized_query = " ".join(item["query"].casefold().split())
         return (
             normalized_query,
             str(item["kind"]),
             str(item["orientation"]),
+            int(item["page"]),
             int(item["limit"]),
         )
 
-    unique: dict[tuple[str, str, str, int], dict[str, Any]] = {}
+    unique: dict[tuple[str, str, str, int, int], dict[str, Any]] = {}
     for item in parsed:
         unique.setdefault(dedup_key(item), item)
     shared_vault_adapter = vault_adapter.VaultAdapter(
@@ -3485,6 +3652,7 @@ def search_broll_batch(
                 kind=item["kind"],
                 orientation=item["orientation"],
                 limit=item["limit"],
+                page=int(item.get("page") or 1),
                 local_media_dir=local_media_dir,
                 source_broll_paths=source_broll_paths,
                 providers=providers,
@@ -3520,7 +3688,10 @@ def search_broll_batch(
         except ValueError as exc:
             return [], [str(exc)]
 
-    results_by_key: dict[tuple[str, str, str, int], tuple[list[BrollCandidate], list[str]]] = {}
+    results_by_key: dict[
+        tuple[str, str, str, int, int],
+        tuple[list[BrollCandidate], list[str]],
+    ] = {}
     breaker = _RateLimitBreaker()
     used_ids: set[str] = set()
     used_lock = threading.Lock()
@@ -3530,7 +3701,7 @@ def search_broll_batch(
             for key, item in unique.items():
                 results_by_key[key] = run_one(item)
         else:
-            with ThreadPoolExecutor(max_workers=min(2, len(unique))) as executor:
+            with ThreadPoolExecutor(max_workers=min(6, len(unique))) as executor:
                 futures = {executor.submit(run_one, item): key for key, item in unique.items()}
                 for fut in as_completed(futures):
                     results_by_key[futures[fut]] = fut.result()

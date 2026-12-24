@@ -1298,7 +1298,19 @@ def test_fixture_media_native_1080p_and_auto_approved_in_showcase_vault(
     photos = media["broll_photos"]
     assert len(clips) == 6 and len(set(clips)) == 6
     assert len(photos) == 3 and len(set(photos)) == 3
-    assert len(media["sfx_files"]) == 8
+    sfx_files = [Path(item) for item in media["sfx_files"]]
+    assert len(sfx_files) == 22
+    sfx_categories: dict[str, int] = {}
+    for spec in showcase_fixtures.SFX_SPECS:
+        category = str(spec["category"])
+        sfx_categories[category] = sfx_categories.get(category, 0) + 1
+    assert sfx_categories == {
+        "whoosh": 6,
+        "pop": 6,
+        "click": 6,
+        "hit": 4,
+    }
+    assert len({path.read_bytes() for path in sfx_files}) == 22
     assert len(media["music_files"]) == 2
     clip_fps: set[int] = set()
     for clip_path in clips:

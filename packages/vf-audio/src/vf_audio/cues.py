@@ -128,7 +128,16 @@ def _motion_visual_anchors(
             if not isinstance(item, dict):
                 continue
             effect = str(item.get("effect") or "")
-            if "punch" in effect or "snap" in effect:
+            if (
+                effect in {
+                    "punch_in",
+                    "jump_punch_in",
+                    "snap_zoom_in",
+                    "drop_in",
+                }
+                or "punch" in effect
+                or "snap" in effect
+            ):
                 anchors.append(
                     (
                         float(item.get("start_sec") or 0.0),
@@ -443,6 +452,58 @@ def suggest_audio_cues(
         "motion_block_end",
         "cut_transition",
     }
+    optional_fill_anchors: list[
+        tuple[float, float, SfxCategory, str, list[str]]
+    ] = []
+    if motion_manifest is not None:
+        fx_items = (motion_manifest.meta or {}).get("v1_camera_fx")
+        if isinstance(fx_items, list):
+            for item in fx_items:
+                if not isinstance(item, dict):
+                    continue
+                effect = str(item.get("effect") or "")
+                if effect not in {
+                    "punch_in",
+                    "jump_punch_in",
+                    "snap_zoom_in",
+                    "drop_in",
+                }:
+                    continue
+                try:
+                    fx_start = float(item.get("start_sec"))
+                except (TypeError, ValueError):
+                    continue
+                if 0.0 <= fx_start < duration:
+                    optional_fill_anchors.append(
+                        (
+                            fx_start,
+                            4.0,
+                            "whoosh",
+                            "motion_camera_fx",
+                            ["camera_fx"],
+                        )
+                    )
+    if sentences:
+        chapter_spacing = max(60.0, duration / 8.0)
+        max_chapter_time = max(0.0, duration - 20.0)
+        chapter_times: list[float] = []
+        for sentence in sentences:
+            marker = float(sentence.edited_start_sec)
+            if marker <= 0.0 or marker > max_chapter_time + 1e-9:
+                continue
+            previous_marker = chapter_times[-1] if chapter_times else 0.0
+            if marker - previous_marker < chapter_spacing - 1e-9:
+                continue
+            chapter_times.append(marker)
+            optional_fill_anchors.append(
+                (
+                    marker,
+                    2.0,
+                    "pop" if basic_only else "click",
+                    "chapter_marker",
+                    ["chapter"],
+                )
+            )
     valid_anchors = [
         anchor
         for anchor in anchors
@@ -525,17 +586,20 @@ def suggest_audio_cues(
             ):
                 continue
             accepted.append(anchor)
-    if has_visual_events and len(visual_entry_anchors) >= 3:
-        max_visual_gap = 35.0
+    if has_visual_events and (
+        optional_fill_anchors or len(visual_entry_anchors) >= 3
+    ):
+        fill_trigger_gap = 28.0
+        fill_target_gap = 32.0
         while len(accepted) < effective_max_sfx:
             starts = sorted(float(item[0]) for item in accepted)
             gaps: list[tuple[float, float]] = []
             cursor = 0.0
             for moment in starts:
-                if moment - cursor > max_visual_gap + 1e-9:
+                if moment - cursor > fill_trigger_gap + 1e-9:
                     gaps.append((cursor, moment))
                 cursor = max(cursor, moment)
-            if duration - cursor > max_visual_gap + 1e-9:
+            if duration - cursor > fill_trigger_gap + 1e-9:
                 gaps.append((cursor, duration))
             if not gaps:
                 break
@@ -543,25 +607,59 @@ def suggest_audio_cues(
                 gaps,
                 key=lambda item: (item[1] - item[0], -item[0]),
             )
+            midpoint = (gap_start + gap_end) / 2.0
+            optional_candidates = [
+                anchor
+                for anchor in optional_fill_anchors
+                if gap_start + min_visual_gap - 1e-9
+                <= float(anchor[0])
+                <= gap_end - min_visual_gap + 1e-9
+                and all(
+                    abs(float(anchor[0]) - float(item[0]))
+                    >= max(min_visual_gap, 4.0) - 1e-9
+                    for item in accepted
+                )
+            ]
+            if optional_candidates:
+                chosen_fill = min(
+                    optional_candidates,
+                    key=lambda item: (
+                        0 if str(item[3]) == "motion_camera_fx" else 1,
+                        abs(float(item[0]) - midpoint),
+                        float(item[0]),
+                    ),
+                )
+                if not any(
+                    abs(float(chosen_fill[0]) - float(item[0]))
+                    < min_visual_gap - 1e-9
+                    for item in accepted
+                ):
+                    accepted.append(chosen_fill)
+                    continue
+            bias = 0.0
             if gap_start <= 1e-9:
-                candidate = min(
-                    max_visual_gap,
-                    gap_end - min_visual_gap,
+                bias = min(
+                    fill_target_gap,
+                    max(0.0, gap_end - min_visual_gap),
                 )
-                candidate = max(0.5, candidate)
             elif gap_end >= duration - 1e-9:
-                candidate = min(
-                    gap_start + max_visual_gap,
-                    duration - 0.5,
+                bias = max(
+                    gap_start,
+                    min(gap_end - fill_target_gap, duration - 0.5),
                 )
-            else:
-                candidate = min(
-                    gap_start + max_visual_gap,
+            candidate = (
+                bias
+                if bias > 0.0
+                else min(
+                    max(midpoint, gap_start + min_visual_gap),
                     gap_end - min_visual_gap,
                 )
+            )
             if (
                 candidate <= gap_start + min_visual_gap - 1e-9
-                or candidate >= duration - 1e-9
+                or candidate >= gap_end - min_visual_gap + 1e-9
+                or candidate >= duration - 0.5 - 1e-9
+                or candidate < 0.5
             ):
                 break
             if any(

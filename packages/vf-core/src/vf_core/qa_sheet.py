@@ -32,15 +32,20 @@ from .workspace import resolve_project_root, uses_dados_layout
 
 def _parse_project_timing(
     project: Path,
+    *,
+    parsed_root: ET.Element | None = None,
+    prevalidated_report: dict[str, Any] | None = None,
 ) -> tuple[Any, int, int, int]:
     """Single XML parse returning (root, fps_num, fps_den, total_frames)."""
-    try:
-        root = ET.parse(project).getroot()
-    except (ET.ParseError, OSError) as exc:
-        raise CoreMediaError(
-            f"could not read Kdenlive profile: {exc}",
-            code="invalid_kdenlive_file",
-        ) from exc
+    root = parsed_root
+    if root is None:
+        try:
+            root = ET.parse(project).getroot()
+        except (ET.ParseError, OSError) as exc:
+            raise CoreMediaError(
+                f"could not read Kdenlive profile: {exc}",
+                code="invalid_kdenlive_file",
+            ) from exc
     profile = root.find("profile")
     if profile is None:
         raise CoreMediaError(
@@ -60,11 +65,20 @@ def _parse_project_timing(
             "invalid Kdenlive frame rate",
             code="invalid_kdenlive_file",
         )
-    try:
-        report = validate_kdenlive_file(project, parsed_root=root)
-        total_frames = int(report.get("total_frames") or 0)
-    except (OSError, ValueError):
-        total_frames = 0
+    total_frames = 0
+    used_prevalidated = False
+    if isinstance(prevalidated_report, dict):
+        try:
+            total_frames = int(prevalidated_report.get("total_frames") or 0)
+            used_prevalidated = total_frames > 0
+        except (TypeError, ValueError):
+            total_frames = 0
+    if not used_prevalidated:
+        try:
+            report = validate_kdenlive_file(project, parsed_root=root)
+            total_frames = int(report.get("total_frames") or 0)
+        except (OSError, ValueError):
+            total_frames = 0
     return root, fps_num, fps_den, total_frames
 
 
@@ -571,8 +585,15 @@ def generate_qa_contact_sheet(
     min_frames: int = 6,
     motion_multiview: bool = False,
     max_workers: int | None = None,
+    prevalidated_kdenlive_report: dict[str, Any] | None = None,
+    parsed_project_root: ET.Element | None = None,
 ) -> dict[str, Any]:
-    """Extract real frames via melt and build a contact-sheet grid."""
+    """Extract real frames via melt and build a contact-sheet grid.
+
+    ``prevalidated_kdenlive_report``/``parsed_project_root`` let the
+    finalize stage reuse an already-validated XML tree instead of
+    re-parsing and re-validating the same ``.kdenlive``.
+    """
     project = Path(kdenlive_path).expanduser().resolve()
     output = Path(output_dir).expanduser()
     melt = find_melt()
@@ -585,7 +606,19 @@ def generate_qa_contact_sheet(
             "message": f"project not found: {project}",
         }
     try:
-        _root, fps_num, fps_den, total_frames = _parse_project_timing(project)
+        if (
+            parsed_project_root is not None
+            or prevalidated_kdenlive_report is not None
+        ):
+            _root, fps_num, fps_den, total_frames = _parse_project_timing(
+                project,
+                parsed_root=parsed_project_root,
+                prevalidated_report=prevalidated_kdenlive_report,
+            )
+        else:
+            _root, fps_num, fps_den, total_frames = (
+                _parse_project_timing(project)
+            )
     except CoreMediaError as exc:
         return {
             "ok": False,

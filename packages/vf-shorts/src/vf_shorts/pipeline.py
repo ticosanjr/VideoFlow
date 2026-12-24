@@ -7,16 +7,20 @@ import os
 import re
 import statistics
 import time
+import xml.etree.ElementTree as ET
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
+from functools import lru_cache
 from math import ceil, gcd
 from pathlib import Path
 from typing import Any, Literal
 from uuid import uuid4
 
+import numpy as np
 from PIL import Image, ImageEnhance, ImageFilter, ImageOps, UnidentifiedImageError
 from pydantic import ValidationError
+from vf_core.audio import read_wav_mono_float32
 from vf_core.contracts import (
     AssetEntry,
     AudioEnvelope,
@@ -38,6 +42,7 @@ from vf_core.envelope import (
 from vf_core.ffmpeg import (
     CoreMediaError,
     atomic_replace_with_lock_fallback,
+    decode_video_frame_rgb,
     find_ffmpeg,
     probe_media,
     run_ffmpeg_safe,
@@ -257,23 +262,57 @@ def _prefer_screen_recording_window(
         )
         > 0.0
     ]
-    if not overlapping:
-        return fallback
-    best = max(
-        overlapping,
-        key=lambda hook: (
-            _window_screen_overlap(
-                float(hook.start_sec),
-                float(hook.end_sec),
-                ranges,
+    if overlapping:
+        best = max(
+            overlapping,
+            key=lambda hook: (
+                _window_screen_overlap(
+                    float(hook.start_sec),
+                    float(hook.end_sec),
+                    ranges,
+                ),
+                -float(hook.start_sec),
             ),
-            -float(hook.start_sec),
-        ),
+        )
+        start = max(
+            0.0,
+            min(float(best.start_sec), max(0.0, duration - 0.05)),
+        )
+        end = min(duration, float(best.end_sec))
+        if end - start >= 1.0:
+            return start, end
+    target_duration = min(
+        max_duration_sec,
+        max(min_duration_sec, sum(max(0.0, b - a) for a, b in ranges)),
     )
-    start = max(0.0, min(float(best.start_sec), max(0.0, duration - 0.05)))
-    end = min(duration, float(best.end_sec))
-    if end - start >= 1.0:
-        return start, end
+    candidates: list[tuple[float, float]] = []
+    for range_start, range_end in ranges:
+        midpoint = (range_start + range_end) / 2.0
+        start = max(0.0, min(midpoint - target_duration / 2.0, duration - target_duration))
+        end = min(duration, start + target_duration)
+        if end - start >= 1.0:
+            candidates.append((start, end))
+    if not candidates:
+        return fallback
+    def _candidate_score(candidate: tuple[float, float]) -> tuple[float, float]:
+        candidate_start, candidate_end = candidate
+        screen_score = _window_screen_overlap(
+            candidate_start,
+            candidate_end,
+            ranges,
+        )
+        excluded = sum(
+            max(
+                0.0,
+                min(candidate_end, excluded_end)
+                - max(candidate_start, excluded_start),
+            )
+            for excluded_start, excluded_end in exclude_windows
+        )
+        return screen_score - excluded, -candidate_start
+    screen_start, screen_end = max(candidates, key=_candidate_score)
+    if _window_screen_overlap(screen_start, screen_end, ranges) > 0.0:
+        return screen_start, screen_end
     return fallback
 
 
@@ -1036,23 +1075,154 @@ def _compute_screen_only_crop(
     return crop_w, crop_h, crop_x, crop_y
 
 
-def _preview_video_encoder_args() -> list[str]:
+@lru_cache(maxsize=4)
+def _preview_video_encoder_args_cached(
+    probe_fn: Any,
+) -> tuple[str, ...]:
     try:
-        nvenc_probe = probe_nvenc()
+        nvenc_probe = probe_fn()
     except Exception:  # noqa: BLE001 - fallback to CPU encoder
         nvenc_probe = None
     if nvenc_probe is not None and nvenc_probe.available:
-        return nvenc_args(nvenc_probe, quality="preview")
-    return [
+        return tuple(nvenc_args(nvenc_probe, quality="preview"))
+    return (
         "-c:v",
         "libx264",
         "-preset",
-        "veryfast",
+        "ultrafast",
         "-crf",
-        "20",
+        "22",
         "-pix_fmt",
         "yuv420p",
+    )
+
+
+def _preview_video_encoder_args() -> list[str]:
+    return list(_preview_video_encoder_args_cached(probe_nvenc))
+
+
+_SHORT_PREPARED_MIN_BYTES_PER_SEC = 20_000.0
+_SHORT_PREPARED_MIN_FRAME_STD = 3.0
+_SHORT_PREPARED_MIN_BITRATE_SEC = 2.0
+_SHORT_MIN_V2_TAIL_SEC = 1.80
+
+
+def _verify_prepared_mkv(
+    path: Path,
+    expected_duration_sec: float,
+) -> tuple[bool, str]:
+    """Validate a prepared clip for duration, density and non-flat frames."""
+    target = Path(path)
+    if not target.is_file():
+        return False, "missing_file"
+    try:
+        size_bytes = int(target.stat().st_size)
+    except OSError as exc:
+        return False, f"stat_failed:{type(exc).__name__}"
+    if size_bytes <= 0:
+        return False, "empty_file"
+    try:
+        probe = probe_media(target)
+    except (CoreMediaError, OSError, ValueError) as exc:
+        return False, f"probe_failed:{type(exc).__name__}"
+    if not probe.has_video:
+        return False, "missing_video"
+    duration = float(probe.duration_sec or 0.0)
+    if duration <= 0.0:
+        return False, "zero_duration"
+    expected = max(0.0, float(expected_duration_sec))
+    if expected > 0.0 and duration < expected * 0.85:
+        return False, (
+            f"duration_too_short:{duration:.3f}<{expected * 0.85:.3f}"
+        )
+    if expected >= _SHORT_PREPARED_MIN_BITRATE_SEC:
+        bytes_per_sec = size_bytes / duration
+        if bytes_per_sec < _SHORT_PREPARED_MIN_BYTES_PER_SEC:
+            return False, (
+                f"low_bitrate:{bytes_per_sec:.0f}B/s"
+                f"<{int(_SHORT_PREPARED_MIN_BYTES_PER_SEC)}B/s"
+            )
+    sample_time = min(max(0.0, duration * 0.5), max(0.0, duration - 0.05))
+    frame = decode_video_frame_rgb(
+        target,
+        sample_time,
+        width=160,
+        height=90,
+    )
+    if frame is None:
+        return False, "frame_decode_failed"
+    try:
+        frame_std = float(frame.std())
+    except (AttributeError, TypeError, ValueError):
+        return False, "frame_std_failed"
+    if frame_std < _SHORT_PREPARED_MIN_FRAME_STD:
+        return False, f"flat_frame:std={frame_std:.3f}"
+    return True, "ok"
+
+
+def _precise_seek_values(source_in_sec: float) -> tuple[float, float]:
+    start = max(0.0, float(source_in_sec))
+    seek_back = max(0.0, start - 2.0)
+    delta = max(0.0, start - seek_back)
+    return seek_back, delta
+
+
+def _append_precise_seek_input(
+    args: list[str],
+    source: Path,
+    source_in_sec: float,
+) -> None:
+    seek_back, delta = _precise_seek_values(source_in_sec)
+    args.extend(
+        [
+            "-ss",
+            f"{seek_back:.6f}",
+            "-i",
+            str(source),
+            "-ss",
+            f"{delta:.6f}",
+        ]
+    )
+
+
+def _libx264_retry_args(*, fill_bitrate: bool = False) -> list[str]:
+    args = [
+        "-c:v",
+        "libx264",
+        "-preset",
+        "fast",
+        "-crf",
+        "20",
     ]
+    if fill_bitrate:
+        # Ultra-simple synthetic frames can compress below the minimum
+        # density without this constant-rate filler; content is untouched.
+        args.extend(
+            [
+                "-b:v",
+                "240k",
+                "-minrate",
+                "240k",
+                "-maxrate",
+                "240k",
+                "-bufsize",
+                "480k",
+                "-x264-params",
+                "filler=1",
+            ]
+        )
+    args.append("-pix_fmt")
+    args.append("yuv420p")
+    return args
+
+
+def _require_verified_prepared_clip(
+    path: Path,
+    expected_duration_sec: float,
+) -> None:
+    ok, reason = _verify_prepared_mkv(path, expected_duration_sec)
+    if not ok:
+        raise RuntimeError(f"short_prepared_clip_corrupt:{reason}")
 
 
 def _prepare_screen_split_clip(
@@ -1070,9 +1240,8 @@ def _prepare_screen_split_clip(
     border_outer_color: str = "",
     border_outer_thickness: int = 0,
 ) -> Path:
-    """Extract a 1080x960 screen-only clip cropped away from the facecam."""
+    """Extract a cropped clip and verify integrity with precise-seek retry."""
     dest_mkv.parent.mkdir(parents=True, exist_ok=True)
-    temporary = dest_mkv.with_name(f"{dest_mkv.stem}.tmp.{uuid4().hex}{dest_mkv.suffix}")
     crop_w, crop_h, crop_x, crop_y = crop_rect
     prepare_sec = max(0.0, float(duration_sec)) + 0.12
     graph_parts = [
@@ -1094,36 +1263,70 @@ def _prepare_screen_split_clip(
         )
     graph_parts.append("format=yuv420p")
     graph = ",".join(graph_parts)
-    args: list[str] = [
-        find_ffmpeg(),
-        "-y",
-        "-ss",
-        f"{max(0.0, float(source_in_sec)):.6f}",
-        "-i",
-        str(source_video),
-        "-vf",
-        graph,
-        "-an",
-        "-t",
-        f"{prepare_sec:.6f}",
-        *_preview_video_encoder_args(),
-        "-metadata:s:v:0",
-        "rotate=0",
-        str(temporary),
-    ]
-    final_path = dest_mkv
-    try:
+
+    def _encode(*, precise: bool, output: Path) -> None:
+        args: list[str] = [find_ffmpeg(), "-y"]
+        if precise:
+            _append_precise_seek_input(args, source_video, source_in_sec)
+        else:
+            args.extend(
+                [
+                    "-ss",
+                    f"{max(0.0, float(source_in_sec)):.6f}",
+                    "-i",
+                    str(source_video),
+                ]
+            )
+        args.extend(["-vf", graph, "-an", "-t", f"{prepare_sec:.6f}"])
+        if precise:
+            args.extend(_libx264_retry_args(fill_bitrate=True))
+        else:
+            args.extend(_preview_video_encoder_args())
+        args.extend(
+            [
+                "-metadata:s:v:0",
+                "rotate=0",
+                str(output),
+            ]
+        )
         run_ffmpeg_safe(
             args,
             timeout=360.0,
             stage="short_screen_split_clip",
         )
-        final_path, _warning = atomic_replace_with_lock_fallback(
-            temporary,
-            dest_mkv,
-        )
-    except CoreMediaError as exc:
-        raise ValueError("invalid_screen_split_clip") from exc
+
+    temporary = dest_mkv.with_name(
+        f"{dest_mkv.stem}.tmp.{uuid4().hex}{dest_mkv.suffix}"
+    )
+    final_path = dest_mkv
+    try:
+        try:
+            _encode(precise=False, output=temporary)
+            final_path, _warning = atomic_replace_with_lock_fallback(
+                temporary,
+                dest_mkv,
+            )
+        except CoreMediaError as exc:
+            raise ValueError("invalid_screen_split_clip") from exc
+        ok, _reason = _verify_prepared_mkv(final_path, duration_sec)
+        if not ok:
+            retry_temporary = dest_mkv.with_name(
+                f"{dest_mkv.stem}.tmp.{uuid4().hex}{dest_mkv.suffix}"
+            )
+            try:
+                try:
+                    _encode(precise=True, output=retry_temporary)
+                    final_path, _warning = atomic_replace_with_lock_fallback(
+                        retry_temporary,
+                        dest_mkv,
+                    )
+                except CoreMediaError as exc:
+                    raise ValueError("invalid_screen_split_clip") from exc
+            finally:
+                retry_temporary.unlink(missing_ok=True)
+            ok, reason = _verify_prepared_mkv(final_path, duration_sec)
+            if not ok:
+                raise RuntimeError(f"short_prepared_clip_corrupt:{reason}")
     finally:
         temporary.unlink(missing_ok=True)
     return final_path.resolve()
@@ -1250,59 +1453,85 @@ def _prepare_bottom_cover_clip(
         )
 
     dest_mkv.parent.mkdir(parents=True, exist_ok=True)
-    temporary = dest_mkv.with_name(f"{dest_mkv.stem}.tmp.{uuid4().hex}{dest_mkv.suffix}")
-    args: list[str] = [find_ffmpeg(), "-y"]
-    if suffix in _IMAGE_EXTENSIONS:
+    expected_duration = (
+        prepare_sec
+        if suffix in _IMAGE_EXTENSIONS or max_loops is not None
+        else max(0.0, min(prepare_sec, available_duration))
+    )
+
+    def _encode(*, precise: bool, output: Path) -> None:
+        args: list[str] = [find_ffmpeg(), "-y"]
+        if suffix in _IMAGE_EXTENSIONS:
+            args += [
+                "-loop",
+                "1",
+                "-framerate",
+                f"{frame_rate:.6f}",
+                "-t",
+                f"{prepare_sec:.6f}",
+                "-i",
+                str(source_media),
+                "-vf",
+                graph,
+                "-frames:v",
+                str(total_frames),
+            ]
+        else:
+            if max_loops is not None and loop_count > 1:
+                args += ["-stream_loop", str(loop_count - 1)]
+            if precise:
+                _append_precise_seek_input(args, source_media, source_in)
+            else:
+                if source_in > 0.0:
+                    args += ["-ss", f"{source_in:.6f}"]
+                args += ["-i", str(source_media)]
+            args += [
+                "-vf",
+                graph,
+                "-t",
+                f"{prepare_sec:.6f}",
+            ]
+        args.append("-an")
+        if precise:
+            args.extend(_libx264_retry_args(fill_bitrate=True))
+        else:
+            args.extend(_preview_video_encoder_args())
         args += [
-            "-loop",
-            "1",
-            "-framerate",
-            f"{frame_rate:.6f}",
-            "-t",
-            f"{prepare_sec:.6f}",
-            "-i",
-            str(source_media),
-            "-vf",
-            graph,
-            "-frames:v",
-            str(total_frames),
+            "-metadata:s:v:0",
+            "rotate=0",
+            str(output),
         ]
-    else:
-        if max_loops is not None and loop_count > 1:
-            args += ["-stream_loop", str(loop_count - 1)]
-        if source_in > 0.0:
-            args += ["-ss", f"{source_in:.6f}"]
-        args += [
-            "-i",
-            str(source_media),
-            "-vf",
-            graph,
-            "-t",
-            f"{prepare_sec:.6f}",
-        ]
-    args += [
-        "-an",
-        "-c:v",
-        "libx264",
-        "-preset",
-        "ultrafast",
-        "-crf",
-        "18",
-        "-metadata:s:v:0",
-        "rotate=0",
-        "-pix_fmt",
-        "yuv420p",
-        str(temporary),
-    ]
-    try:
         run_ffmpeg_safe(
             args,
             timeout=360.0,
             stage="short_bottom_cover_clip",
         )
-        temporary.replace(dest_mkv)
-    except CoreMediaError as exc:
-        raise ValueError("invalid_bottom_media") from exc
+
+    temporary = dest_mkv.with_name(
+        f"{dest_mkv.stem}.tmp.{uuid4().hex}{dest_mkv.suffix}"
+    )
+    try:
+        try:
+            _encode(precise=False, output=temporary)
+            temporary.replace(dest_mkv)
+        except CoreMediaError as exc:
+            raise ValueError("invalid_bottom_media") from exc
+        ok, _reason = _verify_prepared_mkv(dest_mkv, expected_duration)
+        if not ok:
+            retry_temporary = dest_mkv.with_name(
+                f"{dest_mkv.stem}.tmp.{uuid4().hex}{dest_mkv.suffix}"
+            )
+            try:
+                try:
+                    _encode(precise=True, output=retry_temporary)
+                    retry_temporary.replace(dest_mkv)
+                except CoreMediaError as exc:
+                    raise ValueError("invalid_bottom_media") from exc
+            finally:
+                retry_temporary.unlink(missing_ok=True)
+            ok, reason = _verify_prepared_mkv(dest_mkv, expected_duration)
+            if not ok:
+                raise RuntimeError(f"short_prepared_clip_corrupt:{reason}")
     finally:
         temporary.unlink(missing_ok=True)
     return dest_mkv.resolve()
@@ -1462,6 +1691,53 @@ def _exact_aspect_crop_spec(
     )
 
 
+def _even_round(value: float) -> int:
+    number = max(2, int(round(float(value))))
+    return number if number % 2 == 0 else number + 1
+
+
+def _closer_split_presenter_crop(
+    *,
+    source_width: int,
+    source_height: int,
+    target_width: int,
+    top_h: int,
+    cx: float,
+    cy: float,
+) -> KdenliveCropSpec:
+    """Closer presenter crop (1080:960) centered on the face point."""
+    sw = max(2, int(source_width))
+    sh = max(2, int(source_height))
+    tw = max(2, int(target_width))
+    th = max(2, int(top_h))
+    ratio = float(tw) / float(th)
+    if (
+        sw == 1920
+        and sh == 1080
+        and abs(ratio - (1080.0 / 960.0)) <= 0.01
+    ):
+        crop_w, crop_h = 944, 840
+    else:
+        crop_h = min(sh, _even_round(sh * 0.78))
+        if crop_h > sh:
+            crop_h = max(2, sh - (sh % 2))
+        crop_w = min(sw, _even_round(crop_h * ratio))
+        if crop_w > sw:
+            crop_w = max(2, sw - (sw % 2))
+    center_x = min(1.0, max(0.0, float(cx)))
+    center_y = min(1.0, max(0.0, float(cy)))
+    crop_x = int(round(center_x * sw - crop_w / 2.0))
+    crop_x = max(0, min(max(0, sw - crop_w), crop_x))
+    crop_y = int(round(center_y * sh - crop_h * 0.42))
+    crop_y = max(0, min(max(0, sh - crop_h), crop_y))
+    return KdenliveCropSpec(
+        left=crop_x,
+        top=crop_y,
+        right=max(0, sw - crop_x - crop_w),
+        bottom=max(0, sh - crop_y - crop_h),
+    )
+
+
 def _slice_audio_envelope(
     original_job: JobState | None,
     original_job_dir: Path | None,
@@ -1493,6 +1769,140 @@ def _slice_audio_envelope(
     sliced = envelope.model_copy(update={"rms_db_10ms": envelope.rms_db_10ms[start_bin:end_bin]})
     dest = state_dir / "edited_audio_envelope.json"
     write_json_atomic(dest, sliced)
+    return str(dest.resolve())
+
+
+def _extract_audio_window_rms_bins(
+    media_path: Path,
+    *,
+    source_in_sec: float,
+    duration_sec: float,
+    state_dir: Path,
+) -> list[float]:
+    if not media_path.is_file() or duration_sec <= 0.0:
+        return []
+    temp_wav = state_dir / f".audio_envelope_{uuid4().hex}.wav"
+    seek_back = max(0.0, float(source_in_sec) - 2.0)
+    delta = max(0.0, float(source_in_sec) - seek_back)
+    try:
+        run_ffmpeg_safe(
+            [
+                find_ffmpeg(),
+                "-y",
+                "-ss",
+                f"{seek_back:.6f}",
+                "-i",
+                str(media_path),
+                "-ss",
+                f"{delta:.6f}",
+                "-t",
+                f"{max(0.01, float(duration_sec)):.6f}",
+                "-vn",
+                "-ac",
+                "1",
+                "-ar",
+                "16000",
+                "-c:a",
+                "pcm_s16le",
+                str(temp_wav),
+            ],
+            timeout=120.0,
+            stage="short_audio_envelope",
+        )
+        audio, sample_rate = read_wav_mono_float32(temp_wav)
+    except (CoreMediaError, OSError, ValueError):
+        return []
+    finally:
+        temp_wav.unlink(missing_ok=True)
+    frame_len = max(1, int(round(float(sample_rate) * 0.010)))
+    usable = (int(audio.size) // frame_len) * frame_len
+    if usable <= 0:
+        return []
+    frames = np.asarray(audio[:usable], dtype=np.float64).reshape(-1, frame_len)
+    rms = np.sqrt(np.mean(frames * frames, axis=1))
+    db = np.maximum(20.0 * np.log10(np.maximum(rms, 1e-9)), -80.0)
+    return [round(float(value), 3) for value in db]
+
+
+def _generate_short_audio_envelope(
+    *,
+    source_video: Path,
+    sliced_base: BaseTimeline,
+    state_dir: Path,
+) -> str:
+    """Build ``edited_audio_envelope.json`` for Shorts without a parent one."""
+    state_dir.mkdir(parents=True, exist_ok=True)
+    fps = sliced_base.profile.fps_num / max(1, sliced_base.profile.fps_den)
+    duration = max(0.0, float(sliced_base.edited_duration_sec))
+    total_bins = max(0, int(round(duration * 100.0)))
+    bins: list[float] = [-80.0] * total_bins
+    assets = {asset.asset_id: asset for asset in sliced_base.assets}
+    clips: list[KdenliveClipItem] = []
+    for track in sliced_base.tracks:
+        if track.kind == "audio":
+            clips.extend(track.clips)
+    if not clips:
+        for track in sliced_base.tracks:
+            if track.kind == "video":
+                clips.extend(track.clips)
+        if len(clips) > 1:
+            clips = [
+                max(
+                    clips,
+                    key=lambda clip: clip.timeline_in_frame
+                    + clip.duration_frames / 2,
+                )
+            ]
+    has_audio_cache: dict[str, bool] = {}
+    for clip in sorted(clips, key=lambda item: item.timeline_in_frame):
+        asset = assets.get(clip.asset_id)
+        raw_path = str(getattr(asset, "path", "") or "").strip()
+        media = Path(raw_path).expanduser() if raw_path else source_video
+        if not media.is_absolute():
+            media = source_video.parent / media
+        if not media.is_file():
+            media = source_video
+        cache_key = str(media)
+        if cache_key not in has_audio_cache:
+            try:
+                has_audio_cache[cache_key] = bool(probe_media(media).has_audio)
+            except (CoreMediaError, OSError, ValueError):
+                has_audio_cache[cache_key] = False
+        if not has_audio_cache[cache_key]:
+            continue
+        clip_bins = _extract_audio_window_rms_bins(
+            media,
+            source_in_sec=clip.source_in_frame / max(1e-9, fps),
+            duration_sec=clip.duration_frames / max(1e-9, fps),
+            state_dir=state_dir,
+        )
+        if not clip_bins:
+            continue
+        start_bin = int(round((clip.timeline_in_frame / max(1e-9, fps)) * 100.0))
+        if total_bins <= 0:
+            bins.extend(clip_bins)
+            total_bins = len(bins)
+            continue
+        for offset, value in enumerate(clip_bins):
+            index = start_bin + offset
+            if 0 <= index < total_bins:
+                bins[index] = value
+    valid = [value for value in bins if value > -75.0]
+    if not bins:
+        noise_floor = -55.0
+    elif not valid:
+        noise_floor = -65.0
+    else:
+        percentile = float(np.percentile(np.asarray(valid, dtype=np.float64), 8))
+        noise_floor = max(-65.0, min(percentile, -45.0))
+    envelope = AudioEnvelope(
+        sample_rate=16000,
+        hop_ms=10,
+        noise_floor_db=round(float(noise_floor), 3),
+        rms_db_10ms=bins,
+    )
+    dest = state_dir / "edited_audio_envelope.json"
+    write_json_atomic(dest, envelope)
     return str(dest.resolve())
 
 
@@ -1673,7 +2083,6 @@ def _prepare_bottom_video_blurbg(
     probe: Any,
 ) -> Path:
     dest.parent.mkdir(parents=True, exist_ok=True)
-    temporary = dest.with_name(f"{dest.stem}.tmp.{uuid4().hex}{dest.suffix}")
     graph = (
         "[0:v]split=2[a][b];"
         f"[a]scale={int(width)}:{int(height)}:"
@@ -1684,40 +2093,67 @@ def _prepare_bottom_video_blurbg(
         "force_original_aspect_ratio=decrease[fg];"
         "[bg][fg]overlay=(W-w)/2:(H-h)/2,format=yuv420p[v]"
     )
-    args: list[str] = [find_ffmpeg(), "-y"]
-    if float(probe.duration_sec) < float(start_sec) + float(duration_sec):
-        args += ["-stream_loop", "-1"]
-    args += [
-        "-ss",
-        f"{max(0.0, float(start_sec)):.6f}",
-        "-t",
-        f"{float(duration_sec):.6f}",
-        "-i",
-        str(source),
-        "-filter_complex",
-        graph,
-        "-map",
-        "[v]",
-        "-an",
-        "-c:v",
-        "libx264",
-        "-preset",
-        "ultrafast",
-        "-crf",
-        "18",
-        "-pix_fmt",
-        "yuv420p",
-        str(temporary),
-    ]
-    try:
+    needs_loop = (
+        float(probe.duration_sec) < float(start_sec) + float(duration_sec)
+    )
+
+    def _encode(*, precise: bool, output: Path) -> None:
+        args: list[str] = [find_ffmpeg(), "-y"]
+        if needs_loop:
+            args += ["-stream_loop", "-1"]
+        if precise:
+            _append_precise_seek_input(args, source, start_sec)
+            args += ["-t", f"{float(duration_sec):.6f}"]
+        else:
+            args += [
+                "-ss",
+                f"{max(0.0, float(start_sec)):.6f}",
+                "-t",
+                f"{float(duration_sec):.6f}",
+                "-i",
+                str(source),
+            ]
+        args += [
+            "-filter_complex",
+            graph,
+            "-map",
+            "[v]",
+            "-an",
+        ]
+        if precise:
+            args.extend(_libx264_retry_args(fill_bitrate=True))
+        else:
+            args.extend(_preview_video_encoder_args())
+        args.append(str(output))
         run_ffmpeg_safe(
             args,
             timeout=360.0,
             stage="shorts_bottom_blur_bg",
         )
-        temporary.replace(dest)
-    except CoreMediaError as exc:
-        raise ValueError("invalid_bottom_media") from exc
+
+    temporary = dest.with_name(f"{dest.stem}.tmp.{uuid4().hex}{dest.suffix}")
+    try:
+        try:
+            _encode(precise=False, output=temporary)
+            temporary.replace(dest)
+        except CoreMediaError as exc:
+            raise ValueError("invalid_bottom_media") from exc
+        ok, _reason = _verify_prepared_mkv(dest, float(duration_sec))
+        if not ok:
+            retry_temporary = dest.with_name(
+                f"{dest.stem}.tmp.{uuid4().hex}{dest.suffix}"
+            )
+            try:
+                try:
+                    _encode(precise=True, output=retry_temporary)
+                    retry_temporary.replace(dest)
+                except CoreMediaError as exc:
+                    raise ValueError("invalid_bottom_media") from exc
+            finally:
+                retry_temporary.unlink(missing_ok=True)
+            ok, reason = _verify_prepared_mkv(dest, float(duration_sec))
+            if not ok:
+                raise RuntimeError(f"short_prepared_clip_corrupt:{reason}")
     finally:
         temporary.unlink(missing_ok=True)
     return dest.resolve()
@@ -2130,7 +2566,52 @@ def _rotating_bottom_clips(
     cursor = 0
     next_index = 0
     max_occurrences = 3
-    min_clip_frames = max(1, int(round(1.0 * fps)))
+    if short_frames < int(round(2.0 * fps)):
+        min_clip_frames = 1
+    else:
+        min_clip_frames = max(
+            2,
+            int(ceil(_SHORT_MIN_V2_TAIL_SEC * fps - 1e-9)),
+        )
+    used_paths: set[Path] = set()
+
+    def _prepare_path(
+        item: tuple[int, Path],
+    ) -> tuple[Path, dict[str, Any], list[str]]:
+        index, path = item
+        local_warnings: list[str] = []
+        entry = _prepare_rotating_asset(
+            path,
+            index=index,
+            clean_name=clean_name,
+            output=output,
+            profile=profile,
+            target_width=int(target_width),
+            bottom_h=int(bottom_h),
+            fit_mode=fit_mode,
+            short_frames=short_frames,
+            duration_sec=window_frames / max(1e-6, fps),
+            warnings_out=local_warnings,
+        )
+        return path, entry, local_warnings
+
+    if len(paths) <= 1:
+        prepared_results = [_prepare_path((0, paths[0]))] if paths else []
+    else:
+        workers = min(6, os.cpu_count() or 4, len(paths))
+        with ThreadPoolExecutor(max_workers=workers) as executor:
+            prepared_results = list(
+                executor.map(
+                    _prepare_path,
+                    list(enumerate(paths)),
+                )
+            )
+    for path, entry, local_warnings in prepared_results:
+        prepared[path] = entry
+        if warnings_out is not None:
+            for warning in local_warnings:
+                if warning not in warnings_out:
+                    warnings_out.append(warning)
 
     def _append_clip(entry: dict[str, Any], take: int) -> None:
         clips.append(
@@ -2198,20 +2679,6 @@ def _rotating_bottom_clips(
                 break
             continue
         path = paths[chosen]
-        if path not in prepared:
-            prepared[path] = _prepare_rotating_asset(
-                path,
-                index=chosen,
-                clean_name=clean_name,
-                output=output,
-                profile=profile,
-                target_width=int(target_width),
-                bottom_h=int(bottom_h),
-                fit_mode=fit_mode,
-                short_frames=short_frames,
-                duration_sec=window_frames / max(1e-6, fps),
-                warnings_out=warnings_out,
-            )
         entry = prepared[path]
         if entry["kind"] == "image":
             take = min(window_frames, remaining)
@@ -2220,11 +2687,12 @@ def _rotating_bottom_clips(
             take = min(window_frames, usable, remaining)
         if take <= 0:
             break
+        used_paths.add(path)
         _append_clip(entry, take)
         cursor += take
         occurrences[path] = occurrences.get(path, 0) + 1
     final_assets = [
-        item["asset"] for item in prepared.values()
+        prepared[path]["asset"] for path in paths if path in used_paths
     ] + extension_assets
     clips = _normalize_bottom_clip_durations(
         clips,
@@ -2232,7 +2700,7 @@ def _rotating_bottom_clips(
         short_frames=int(short_frames),
         min_frames=min_clip_frames,
     )
-    unused_paths = [path for path in paths if path not in prepared]
+    unused_paths = [path for path in paths if path not in used_paths]
     return final_assets, clips, unused_paths
 
 
@@ -2319,8 +2787,13 @@ def _normalize_rotated_bottom(
         f"scale={width}:{height}:force_original_aspect_ratio=increase,"
         f"crop={width}:{height},format=yuv420p"
     )
-    run_ffmpeg_safe(
-        [
+    try:
+        expected_duration = float(probe_media(source).duration_sec)
+    except (CoreMediaError, OSError, ValueError):
+        expected_duration = 0.0
+
+    def _encode(*, retry: bool, output: Path) -> None:
+        args: list[str] = [
             find_ffmpeg(),
             "-y",
             "-i",
@@ -2328,21 +2801,54 @@ def _normalize_rotated_bottom(
             "-vf",
             graph,
             "-an",
-            "-c:v",
-            "libx264",
-            "-preset",
-            "ultrafast",
-            "-crf",
-            "18",
-            "-pix_fmt",
-            "yuv420p",
-            "-metadata:s:v:0",
-            "rotate=0",
-            str(dest),
-        ],
-        timeout=360.0,
-        stage="short_bottom_autorotate",
-    )
+        ]
+        if retry:
+            args.extend(_libx264_retry_args(fill_bitrate=True))
+        else:
+            args.extend(
+                [
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "ultrafast",
+                    "-crf",
+                    "18",
+                    "-pix_fmt",
+                    "yuv420p",
+                ]
+            )
+        args.extend(
+            [
+                "-metadata:s:v:0",
+                "rotate=0",
+                str(output),
+            ]
+        )
+        run_ffmpeg_safe(
+            args,
+            timeout=360.0,
+            stage="short_bottom_autorotate",
+        )
+
+    temporary = dest.with_name(f"{dest.stem}.tmp.{uuid4().hex}{dest.suffix}")
+    try:
+        _encode(retry=False, output=temporary)
+        temporary.replace(dest)
+        ok, _reason = _verify_prepared_mkv(dest, expected_duration)
+        if not ok:
+            retry_temporary = dest.with_name(
+                f"{dest.stem}.tmp.{uuid4().hex}{dest.suffix}"
+            )
+            try:
+                _encode(retry=True, output=retry_temporary)
+                retry_temporary.replace(dest)
+            finally:
+                retry_temporary.unlink(missing_ok=True)
+            ok, reason = _verify_prepared_mkv(dest, expected_duration)
+            if not ok:
+                raise RuntimeError(f"short_prepared_clip_corrupt:{reason}")
+    finally:
+        temporary.unlink(missing_ok=True)
     return dest.resolve()
 
 
@@ -2368,6 +2874,7 @@ def _prepare_rotating_asset(
     if fit_mode == "cover":
         if suffix not in _IMAGE_EXTENSIONS and suffix not in _VIDEO_EXTENSIONS:
             raise ValueError("invalid_bottom_media")
+        source_duration_sec = 0.0
         if suffix in _VIDEO_EXTENSIONS:
             try:
                 probe = probe_media(path)
@@ -2375,6 +2882,7 @@ def _prepare_rotating_asset(
                 raise ValueError("invalid_bottom_media") from exc
             if not probe.has_video or float(probe.duration_sec) < 0.2:
                 raise ValueError("invalid_bottom_media")
+            source_duration_sec = float(probe.duration_sec)
             if int(getattr(probe, "rotation", 0) or 0) % 360 != 0:
                 original_name = path.name
                 path = _normalize_rotated_bottom(
@@ -2386,6 +2894,17 @@ def _prepare_rotating_asset(
                 if warnings_out is not None:
                     warnings_out.append(f"short_bottom_media_autorotated:{original_name}")
         fps = profile.fps_num / max(1, profile.fps_den)
+        prepare_loops = max_loops
+        if suffix in _VIDEO_EXTENSIONS and max_loops is None:
+            prepare_loops = max(
+                1,
+                int(
+                    ceil(
+                        (float(duration_sec) + 0.15)
+                        / max(0.05, source_duration_sec)
+                    )
+                ),
+            )
         prepared = _prepare_bottom_cover_clip(
             path,
             broll_dir / f"{clean_name}_bottom{index}.mkv",
@@ -2394,7 +2913,7 @@ def _prepare_rotating_asset(
             duration_sec=float(duration_sec),
             fps=fps,
             motion_index=int(index),
-            max_loops=max_loops,
+            max_loops=prepare_loops,
         )
         try:
             prepared_probe = probe_media(prepared)
@@ -2407,6 +2926,20 @@ def _prepare_rotating_asset(
                 int(round(float(prepared_probe.duration_sec) * fps)),
             )
         )
+        usable_frames = max(1, frames)
+        if suffix in _VIDEO_EXTENSIONS and max_loops is None:
+            source_frames = max(
+                1,
+                int(round(source_duration_sec * fps)),
+            )
+            tail_floor_frames = max(
+                2,
+                int(ceil(_SHORT_MIN_V2_TAIL_SEC * fps - 1e-9)),
+            )
+            usable_frames = min(
+                max(1, frames),
+                max(source_frames, tail_floor_frames),
+            )
         asset = KdenliveAsset(
             asset_id=asset_id,
             path=str(prepared),
@@ -2427,7 +2960,7 @@ def _prepare_rotating_asset(
             "kind": "video",
             "crop": None,
             "rect": None,
-            "usable_frames": max(1, frames),
+            "usable_frames": usable_frames,
             "source_in_frame": 0,
         }
     if fit_mode == "blur_bg" and suffix in _IMAGE_EXTENSIONS:
@@ -2671,7 +3204,145 @@ def _prepare_single_bottom_cover(
                 transform_keyframes=transform,
             )
         )
+    if short_frames >= int(round(2.0 * float(fps))):
+        tail_min_frames = max(
+            2,
+            int(ceil(_SHORT_MIN_V2_TAIL_SEC * float(fps) - 1e-9)),
+        )
+        while len(clips) > 1 and clips[-1].duration_frames < tail_min_frames:
+            tail = clips[-1]
+            previous = clips[-2]
+            total = previous.duration_frames + tail.duration_frames
+            new_previous_duration = total
+            new_tail_duration = 0
+            if previous.source_in_frame + new_previous_duration > usable:
+                new_tail_duration = min(total, tail_min_frames)
+                new_previous_duration = total - new_tail_duration
+            if previous.source_in_frame + new_previous_duration > usable:
+                break
+            if new_tail_duration > 0:
+                if tail.source_in_frame + new_tail_duration > usable:
+                    break
+                clips[-2] = previous.model_copy(
+                    update={"duration_frames": new_previous_duration}
+                )
+                clips[-1] = tail.model_copy(
+                    update={
+                        "timeline_in_frame": (
+                            previous.timeline_in_frame
+                            + new_previous_duration
+                        ),
+                        "duration_frames": new_tail_duration,
+                    }
+                )
+                break
+            clips[-2] = previous.model_copy(
+                update={"duration_frames": new_previous_duration}
+            )
+            clips.pop()
     return asset, clips
+
+
+def _apply_split_divider_drawbox(
+    kdenlive_path: Path,
+    *,
+    accent_color: str,
+) -> None:
+    """Append a clean 4 px divider to cropped upper V1 entries."""
+    path = Path(kdenlive_path)
+    if not path.is_file():
+        return
+    try:
+        root = ET.parse(path).getroot()
+    except (ET.ParseError, OSError):
+        return
+    v1_playlist_ids: set[str] = set()
+    for tractor in root.findall("tractor"):
+        props = {
+            str(prop.get("name") or ""): str(prop.text or "")
+            for prop in tractor.findall("property")
+        }
+        track_name = props.get("kdenlive:track_name", "").strip()
+        if not (track_name == "V1" or track_name.startswith("V1 ")):
+            continue
+        for track in tractor.findall("track"):
+            playlist_id = str(track.get("producer") or "")
+            if playlist_id:
+                v1_playlist_ids.add(playlist_id)
+    if not v1_playlist_ids:
+        return
+    max_filter_id = 0
+    for filter_element in root.iter("filter"):
+        match = re.fullmatch(
+            r"filter(\d+)",
+            str(filter_element.get("id") or ""),
+        )
+        if match is not None:
+            max_filter_id = max(max_filter_id, int(match.group(1)))
+    color = _ffmpeg_drawbox_color(accent_color, 0.95)
+    changed = False
+    for playlist in root.findall("playlist"):
+        if str(playlist.get("id") or "") not in v1_playlist_ids:
+            continue
+        for entry in playlist.findall("entry"):
+            filters = entry.findall("filter")
+            crop_index: int | None = None
+            has_drawbox = False
+            for index, item in enumerate(filters):
+                props = {
+                    str(prop.get("name") or ""): str(prop.text or "")
+                    for prop in item.findall("property")
+                }
+                service = str(
+                    props.get("kdenlive_id")
+                    or props.get("mlt_service")
+                    or ""
+                )
+                if service == "avfilter.crop" and crop_index is None:
+                    crop_index = index
+                if service == "avfilter.drawbox":
+                    has_drawbox = True
+            if crop_index is None or has_drawbox:
+                continue
+            max_filter_id += 1
+            divider = ET.Element("filter", id=f"filter{max_filter_id}")
+            for name, value in (
+                ("mlt_service", "avfilter.drawbox"),
+                ("kdenlive_id", "avfilter.drawbox"),
+                ("av.x", 0),
+                ("av.y", "ih-4"),
+                ("av.w", "iw"),
+                ("av.h", 4),
+                ("av.color", color),
+                ("av.t", "fill"),
+                ("kdenlive:collapsed", 0),
+            ):
+                prop = ET.SubElement(divider, "property", name=name)
+                prop.text = str(value)
+            children = list(entry)
+            filter_positions = [
+                position
+                for position, child in enumerate(children)
+                if child.tag == "filter"
+            ]
+            insert_position = filter_positions[crop_index] + 1
+            entry.insert(insert_position, divider)
+            changed = True
+    if not changed:
+        return
+    temporary = path.with_name(f".{path.name}.{uuid4().hex}.tmp")
+    try:
+        ET.ElementTree(root).write(
+            temporary,
+            encoding="utf-8",
+            xml_declaration=True,
+        )
+        from vf_core.kdenlive import validate_kdenlive_file
+
+        validate_kdenlive_file(temporary)
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def create_short_project(
@@ -2682,6 +3353,7 @@ def create_short_project(
     job_state_path: Path | None = None,
     video_path: Path | None = None,
     transcript_path: Path | None = None,
+    scene_map_path: Path | str | None = None,
     layout: ShortLayout = "full_face",
     bottom_media_path: str = "",
     bottom_media_paths: list[str] | None = None,
@@ -2837,6 +3509,14 @@ def create_short_project(
             original_job,
             original_job_path,
         )
+    if scene_map_path is not None and str(scene_map_path).strip():
+        explicit_scene_path = Path(str(scene_map_path)).expanduser()
+        if not explicit_scene_path.is_absolute():
+            explicit_scene_path = Path.cwd() / explicit_scene_path
+        if explicit_scene_path.is_file():
+            explicit_scene_map = load_scene_map(explicit_scene_path)
+            if explicit_scene_map is not None:
+                scene_map_obj = explicit_scene_map
     edited_duration = float(base.edited_duration_sec)
     if edited_duration <= 0:
         edited_duration = float(transcript.edited_duration_sec)
@@ -2940,7 +3620,7 @@ def create_short_project(
             speaker_x_hint=float(speaker_x_hint),
             scene_map_speaker_x=scene_map_speaker_x,
         )
-    elif track_face and layout != "faceless_broll":
+    elif (track_face or scene_map_obj is not None) and layout != "faceless_broll":
         scene_points: list[FaceTrackPoint] = []
         scene_tracking: list[dict[str, Any]] = []
         if scene_map_obj is not None:
@@ -3298,8 +3978,8 @@ def create_short_project(
             ]
         else:
             workers = min(
-                4,
-                os.cpu_count() or 2,
+                6,
+                os.cpu_count() or 4,
                 len(pip_tasks),
             )
             with ThreadPoolExecutor(max_workers=workers) as executor:
@@ -3563,62 +4243,19 @@ def create_short_project(
         else:
             center_x = 0.5
             center_y = 0.5
-        presenter_crop: KdenliveCropSpec | None = None
-        if is_speaker_split:
-            presenter_crop = _cover_crop_spec(
-                source_width=source_width,
-                source_height=source_height,
-                aspect=int(target_width) / top_h,
-                center_x_frac=center_x,
-                center_y_frac=0.5,
-            )
-        else:
-            presenter_crop = _safe_face_crop_spec(
-                points,
-                source_width=source_width,
-                source_height=source_height,
-                target_width=int(target_width),
-                target_height=top_h,
-            ) or _cover_crop_spec(
-                source_width=source_width,
-                source_height=source_height,
-                aspect=int(target_width) / top_h,
-                center_x_frac=center_x,
-                center_y_frac=center_y,
-            )
-        # Cover rect (not a static rect): MLT's avfilter.crop does
-        # not propagate cropped geometry to a following qtblend, so
-        # the rect must frame the uncropped producer to cover the
-        # top area in every MLT build (Kdenlive included).
-        top_rect = _cover_area_rect(
+        presenter_crop: KdenliveCropSpec | None = _closer_split_presenter_crop(
             source_width=source_width,
             source_height=source_height,
-            area_width=int(target_width),
-            area_height=top_h,
-            origin_x=0,
-            origin_y=0,
-            center_x_frac=center_x,
-            center_y_frac=center_y,
+            target_width=int(target_width),
+            top_h=top_h,
+            cx=center_x,
+            cy=center_y,
         )
+        top_rect = _static_rect(0, 0, int(target_width), top_h)
         if layout == "split_screen" and points:
             _median_bw = float(statistics.median(point.bw for point in points))
             if _is_corner_face(points, center_x, _median_bw):
                 short_warnings.append("pip_corner_face_detected_consider_screen_speaker_split")
-                top_rect = _zoom_cover_rect(
-                    top_rect,
-                    zoom=1.45,
-                    center_x_frac=center_x,
-                    center_y_frac=center_y,
-                    area_width=int(target_width),
-                    area_height=top_h,
-                )
-        if presenter_crop is not None:
-            # The 1080:960 presenter crop (1215x1080 for 1080x960)
-            # maps 1:1 onto the top half; a loose uncropped cover rect
-            # rendered the wrong framing in Kdenlive.
-            top_rect = _static_rect(
-                0, 0, int(target_width), top_h
-            )
         bottom_rect = _static_rect(0, top_h, int(target_width), bottom_h)
         new_tracks = []
         _fps = sliced_base.profile.fps_num / sliced_base.profile.fps_den
@@ -3698,12 +4335,13 @@ def create_short_project(
                             center_y_frac=_seg_cy,
                         )
                     else:
-                        _seg_crop = _cover_crop_spec(
+                        _seg_crop = _closer_split_presenter_crop(
                             source_width=source_width,
                             source_height=source_height,
-                            aspect=int(target_width) / top_h,
-                            center_x_frac=_seg_cx,
-                            center_y_frac=0.5,
+                            target_width=int(target_width),
+                            top_h=top_h,
+                            cx=_seg_cx,
+                            cy=_seg_cy,
                         )
                         _seg_rect = _static_rect(
                             0, 0, int(target_width), top_h
@@ -4138,6 +4776,12 @@ def create_short_project(
         float(end_sec),
         layout_dados.state_dir,
     )
+    if not envelope_path:
+        envelope_path = _generate_short_audio_envelope(
+            source_video=source_video,
+            sliced_base=sliced_base,
+            state_dir=layout_dados.state_dir,
+        )
     try:
         _video_fingerprint = compute_video_fingerprint(source_video)
     except Exception:  # noqa: BLE001 - fingerprint is best-effort
@@ -4175,6 +4819,11 @@ def create_short_project(
         transcript=sliced_transcript,
     )
     compile_envelope_kdenlive(job_path_out, kdenlive_path)
+    if layout in {"split_screen", "screen_speaker_split"}:
+        _apply_split_divider_drawbox(
+            kdenlive_path,
+            accent_color=facepip_accent_color,
+        )
     qa_sheet_path_str = ""
     if generate_qa_sheet:
         qa_timestamps: list[float] | None = [

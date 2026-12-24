@@ -1092,14 +1092,33 @@ def _font_available(name: str, installed: Collection[str]) -> bool:
     )
 
 
+def resolve_installed_font_status(
+    preset: CaptionStylePreset,
+) -> tuple[str, str]:
+    """Return ``(resolved_font, status)``.
+
+    ``status`` is ``"primary"`` when the requested font is installed,
+    ``"declared_fallback"`` when a font declared in
+    ``preset.font_fallbacks`` was selected, and ``"missing"`` when no
+    font from ``[font_name, *font_fallbacks]`` is available.
+    """
+    installed = _installed_font_keys()
+    requested = str(preset.font_name or "")
+    if not requested:
+        return "", "missing"
+    if _font_available(requested, installed):
+        return requested, "primary"
+    for name in preset.font_fallbacks:
+        if _font_available(name, installed):
+            return name, "declared_fallback"
+    return requested, "missing"
+
+
 def resolve_installed_font(
     preset: CaptionStylePreset,
 ) -> str:
-    installed = _installed_font_keys()
-    for name in (preset.font_name, *preset.font_fallbacks):
-        if _font_available(name, installed):
-            return name
-    return preset.font_name
+    resolved, _status = resolve_installed_font_status(preset)
+    return resolved
 
 
 def preset_fonts_status() -> dict[str, bool]:

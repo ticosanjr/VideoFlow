@@ -874,7 +874,8 @@ def test_music_loop_ducking_absolute_envelope(tmp_path: Path) -> None:
 
     manifest = read_json_model(Path(result.manifest_path), StageManifest)
     music_assets = [asset for asset in manifest.assets if asset.kind == "music"]
-    assert len(music_assets) >= 7
+    assert len(music_assets) == 1
+    assert Path(music_assets[0].path).name.endswith("_tiled.wav")
     all_dbs = [
         float(frame["db"]) for asset in music_assets for frame in asset.meta["volume_keyframes"]
     ]
@@ -1098,20 +1099,17 @@ def test_apply_music_tracks_auto_balances_and_microfades(tmp_path: Path) -> None
         ),
         key=lambda asset: float(asset.start_sec),
     )
-    assert len(track0_assets) >= 2
-    assert len(track1_assets) >= 2
+    assert len(track0_assets) == 1
+    assert len(track1_assets) == 1
     assert track0_assets[0].start_sec == pytest.approx(0.0)
     assert track0_assets[0].meta["fade_in_frames"] == 30
-    for asset in track0_assets[:-1]:
-        assert int(asset.meta["fade_out_frames"]) <= 2
-    for asset in track0_assets[1:]:
-        assert int(asset.meta["fade_in_frames"]) <= 2
-    for asset in track1_assets[:-1]:
-        assert int(asset.meta["fade_out_frames"]) <= 2
-    for asset in track1_assets[1:]:
-        assert int(asset.meta["fade_in_frames"]) <= 2
+    assert int(track0_assets[0].meta["fade_out_frames"]) <= 11
+    assert int(track1_assets[0].meta["fade_in_frames"]) <= 11
     assert track1_assets[-1].end_sec == pytest.approx(6.0, abs=0.05)
     assert track1_assets[-1].meta["fade_out_frames"] == 45
+    for asset in [*track0_assets, *track1_assets]:
+        assert int(asset.meta["fade_in_frames"]) != 1
+        assert int(asset.meta["fade_out_frames"]) != 1
 
 
 def test_apply_playlist_tight_ducking_breathes(tmp_path: Path) -> None:
@@ -1558,6 +1556,255 @@ def test_cleanup_unused_audio_in_dados_layout(
     assert used.is_file()
     assert catalog.is_file()
     assert not unused.exists()
+
+
+def test_apply_sfx_round_robin_four_files_eight_cues(
+    tmp_path: Path,
+) -> None:
+    video = _make_video(tmp_path / "round_robin_base.mp4", seconds=25.0)
+    transcript = _transcript(video).model_copy(
+        update={"edited_duration_sec": 25.0}
+    )
+    transcript_path = tmp_path / "round_robin_transcript.json"
+    write_json_atomic(transcript_path, transcript)
+    output = tmp_path / "round_robin_out"
+    pool_dir = output / "audio_pool"
+    pool_dir.mkdir(parents=True)
+    files = [
+        _make_tone_wav(
+            pool_dir / f"whoosh_{index}.wav",
+            seconds=0.8,
+            freq=760 + index * 130,
+        )
+        for index in range(1, 5)
+    ]
+    placements = [
+        {
+            "asset_id": f"whoosh_{index}",
+            "local_path": str(files[0]),
+            "at_sec": 0.5 + index * 3.0,
+            "max_duration_sec": 0.5,
+            "category": "whoosh",
+        }
+        for index in range(8)
+    ]
+    result = apply_audio_project(
+        output_dir=output,
+        video_path=video,
+        transcript_path=transcript_path,
+        sfx=placements,
+        normalize_dialogue=False,
+        generate_review_html=False,
+    )
+    assert not any(
+        "audio_sfx_repeated_same_file" in warning
+        for warning in result.warnings
+    )
+    manifest = json.loads(Path(result.manifest_path).read_text(encoding="utf-8"))
+    replay_sfx = manifest["meta"]["replay_spec"]["sfx"]
+    selected_paths = [
+        str(Path(item["local_path"]).resolve()) for item in replay_sfx
+    ]
+    assert len(selected_paths) == 8
+    for file_path in files:
+        assert selected_paths.count(str(file_path.resolve())) == 2
+
+
+def test_sfx_repeated_warning_rule_ignores_small_library_long_video() -> None:
+    from vf_audio.models import SfxPlacement
+    from vf_audio.pipeline import _sfx_repeated_file_warnings
+
+    tone = Path("/tmp/vf_audio_unique_long_clip.wav")
+    three = [
+        (
+            SfxPlacement(
+                asset_id=f"s{index}",
+                local_path=str(tone),
+                at_sec=float(index * 5),
+                category="whoosh",
+            ),
+            tone,
+        )
+        for index in range(3)
+    ]
+    five = [
+        *three,
+        *[
+            (
+                SfxPlacement(
+                    asset_id=f"s{index}",
+                    local_path=str(tone),
+                    at_sec=float(index * 5),
+                    category="whoosh",
+                ),
+                tone,
+            )
+            for index in range(3, 5)
+        ],
+    ]
+    assert (
+        _sfx_repeated_file_warnings(
+            three,
+            catalog={},
+            output=Path("/tmp"),
+            bases=(),
+            edited_duration=400.0,
+        )
+        == []
+    )
+    warnings = _sfx_repeated_file_warnings(
+        five,
+        catalog={},
+        output=Path("/tmp"),
+        bases=(),
+        edited_duration=400.0,
+    )
+    assert any(
+        warning.startswith("audio_sfx_repeated_same_file:")
+        and warning.endswith(":5x")
+        for warning in warnings
+    )
+
+
+def test_dialogue_numpy_source_cache_and_single_pass_normalization(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import time
+
+    from vf_core.video_cache import compute_video_fingerprint
+
+    from vf_audio import dialogue as dialogue_module
+
+    sample_rate = 48000
+    seconds = 122.0
+    frames = int(round(seconds * sample_rate))
+    t = np.arange(frames, dtype=np.float32) / sample_rate
+    signal = (
+        0.15 * np.sin(2.0 * np.pi * 220.0 * t)
+        + 0.08 * np.sin(2.0 * np.pi * 440.0 * t)
+    ).astype(np.float32)
+    signal *= (0.5 + 0.5 * np.sin(2.0 * np.pi * 0.05 * t)).astype(
+        np.float32
+    )
+    pcm = np.clip(np.rint(signal * 32767.0), -32768.0, 32767.0).astype(
+        "<i2"
+    )
+    stereo = np.stack([pcm, pcm], axis=1).reshape(-1)
+    source = tmp_path / "long_numpy_dialogue.wav"
+    with wave.open(str(source), "wb") as writer:
+        writer.setnchannels(2)
+        writer.setsampwidth(2)
+        writer.setframerate(sample_rate)
+        writer.writeframes(stereo.tobytes())
+    total_edit_frames = int(round(seconds * 30.0))
+    clip_frames = total_edit_frames // 4
+
+    def _timeline(source_offset: int) -> BaseTimeline:
+        clips = [
+            KdenliveClipItem(
+                asset_id="source",
+                timeline_in_frame=index * clip_frames,
+                source_in_frame=index * clip_frames + source_offset,
+                duration_frames=(
+                    total_edit_frames - index * clip_frames
+                    if index == 3
+                    else clip_frames
+                ),
+                av_group_key=f"cut-{index}",
+            )
+            for index in range(4)
+        ]
+        return BaseTimeline(
+            source_video=str(source.resolve()),
+            edited_duration_sec=seconds,
+            profile=KdenliveProfile(
+                width=1280,
+                height=720,
+                fps_num=30,
+                fps_den=1,
+            ),
+            assets=[],
+            tracks=[
+                KdenliveTrackSpec(
+                    name="A1",
+                    kind="audio",
+                    clips=clips,
+                )
+            ],
+        )
+
+    def _forbid_2pass(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("normalize_loudness_2pass must not run")
+
+    monkeypatch.setattr(
+        dialogue_module,
+        "normalize_loudness_2pass",
+        _forbid_2pass,
+    )
+    commands: list[str] = []
+    stages: list[str] = []
+    original_run = dialogue_module.run_ffmpeg_safe
+
+    def counting_run(command, **kwargs):
+        commands.append(" ".join(str(part) for part in command))
+        stages.append(str(kwargs.get("stage") or ""))
+        return original_run(command, **kwargs)
+
+    monkeypatch.setattr(dialogue_module, "run_ffmpeg_safe", counting_run)
+    shared_cache = tmp_path / "shared_audio"
+    dest = tmp_path / "dialogue_numpy_norm.wav"
+    started = time.perf_counter()
+    built = dialogue_module.build_normalized_dialogue_wav(
+        _timeline(0),
+        dest,
+        target_lufs=-16.0,
+        true_peak_dbtp=-1.5,
+        voice_polish="clean",
+        shared_cache_dir=shared_cache,
+    )
+    elapsed = time.perf_counter() - started
+    assert elapsed < 15.0
+    with wave.open(str(dest), "rb") as reader:
+        assert reader.getnframes() == frames
+    assert stages.count("vf_audio_dialogue_source_extract") == 1
+    assert (
+        sum("alimiter=" in command for command in commands) == 1
+    )
+    assert all("loudnorm" not in command for command in commands)
+    lufs, true_peak = measure_loudness(dest)
+    assert abs(lufs - (-16.0)) <= 1.0
+    assert true_peak <= -1.0
+    assert built["measured_lufs"] is not None
+    assert abs(float(built["measured_lufs"]) - (-16.0)) <= 0.8
+    assert built["true_peak_dbtp"] is not None
+    assert float(built["true_peak_dbtp"]) <= -1.0
+    expected_source = (
+        shared_cache
+        / "source_audio"
+        / f"{compute_video_fingerprint(source)}_48k.wav"
+    )
+    assert expected_source.is_file()
+    source_files = list((shared_cache / "source_audio").glob("*_48k.wav"))
+    assert source_files == [expected_source]
+
+    commands.clear()
+    stages.clear()
+    dest_second = tmp_path / "dialogue_numpy_second.wav"
+    second = dialogue_module.build_normalized_dialogue_wav(
+        _timeline(12),
+        dest_second,
+        target_lufs=-16.0,
+        true_peak_dbtp=-1.5,
+        voice_polish="clean",
+        shared_cache_dir=shared_cache,
+    )
+    assert dest_second.is_file()
+    assert second["measured_lufs"] is not None
+    assert "vf_audio_dialogue_source_extract" not in stages
+    assert list((shared_cache / "source_audio").glob("*_48k.wav")) == [
+        expected_source
+    ]
 
 
 def test_apply_sfx_repeated_same_file_warns(tmp_path: Path) -> None:

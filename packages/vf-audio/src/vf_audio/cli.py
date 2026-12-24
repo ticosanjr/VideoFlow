@@ -239,6 +239,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     apply_parser.add_argument("--project-name", default="")
     apply_parser.add_argument("--vault-data-dir", default="")
+    apply_parser.add_argument("--shared-cache-dir", default="")
     apply_parser.add_argument("--music-tracks", default="")
     apply_parser.add_argument("--crossfade", type=float, default=2.0, dest="crossfade_sec")
     apply_parser.add_argument("--voice-polish", default=None, dest="voice_polish")
@@ -403,6 +404,7 @@ def main(argv: list[str] | None = None) -> int:
                 generate_review_html=args.generate_review_html,
                 project_name=args.project_name,
                 vault_data_dir=args.vault_data_dir or None,
+                shared_cache_dir=args.shared_cache_dir or None,
             )
         )
     if args.command == "replay":

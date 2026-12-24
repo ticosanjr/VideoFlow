@@ -99,6 +99,7 @@ class CaptionPlan(BaseModel):
     fps_num: int = Field(default=30, gt=0)
     fps_den: int = Field(default=1, gt=0)
     preset: str = "auto"
+    font_resolved: str = ""
     caption_size: CaptionSize = "media"
     caption_position: CaptionPosition = "bottom"
     sizes_used: list[str] = Field(default_factory=list)
@@ -128,6 +129,7 @@ class CaptionGenerateResult(BaseModel):
     job_state_path: str = ""
     caption_plan_path: str = ""
     preset_used: str = ""
+    font_resolved: str = ""
     chunk_count: int = Field(default=0, ge=0)
     dialogue_count: int = Field(default=0, ge=0)
     transcript_origin: str = ""

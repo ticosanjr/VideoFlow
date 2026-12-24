@@ -45,6 +45,7 @@ def main(argv: list[str] | None = None) -> int:
     create_parser.add_argument("--job-state", default="")
     create_parser.add_argument("--video", default="")
     create_parser.add_argument("--transcript", default="")
+    create_parser.add_argument("--scene-map-path", default="")
     create_parser.add_argument(
         "--layout",
         choices=(
@@ -135,6 +136,7 @@ def main(argv: list[str] | None = None) -> int:
                 job_state_path=args.job_state,
                 video_path=args.video,
                 transcript_path=args.transcript,
+                scene_map_path=args.scene_map_path,
                 layout=args.layout,
                 bottom_media_path=args.bottom_media,
                 bottom_media_paths=(

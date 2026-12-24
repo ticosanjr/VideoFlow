@@ -126,6 +126,114 @@ def sanitize_internal_stutter_flags(payload: Any) -> Any:
     return payload
 
 
+def _recomputed_internal_stutter_flag(
+    flags: Sequence[object],
+    text: str,
+    *,
+    kind: str = "speech",
+) -> list[str]:
+    cleaned = [str(flag) for flag in flags if isinstance(flag, str)]
+    if kind != "speech" or not internal_stutter_present(text):
+        return [flag for flag in cleaned if flag != "INTERNAL_STUTTER"]
+    if "INTERNAL_STUTTER" not in cleaned:
+        cleaned.append("INTERNAL_STUTTER")
+    return cleaned
+
+
+def recompute_clip_editorial_flags(clips: Sequence[Any]) -> list[Any]:
+    """Recompute ``INTERNAL_STUTTER`` on clips loaded from cached payloads.
+
+    ``AtomicClip`` instances are updated in place and returned; mapping
+    payloads are also mutated when they are dictionaries so callers that keep
+    the original list observe the sanitized flags.
+    """
+    result: list[Any] = []
+    for item in clips:
+        if isinstance(item, Mapping):
+            text = str(item.get("text") or "")
+            kind = str(item.get("kind") or "speech")
+            raw_flags = item.get("flags")
+            flags = list(raw_flags) if isinstance(raw_flags, list) else []
+            updated_flags = _recomputed_internal_stutter_flag(
+                flags,
+                text,
+                kind=kind,
+            )
+            if isinstance(item, dict):
+                item["flags"] = updated_flags
+                result.append(item)
+            else:
+                updated = dict(item)
+                updated["flags"] = updated_flags
+                result.append(updated)
+            continue
+        if isinstance(item, AtomicClip):
+            text = item.text.strip()
+            if not text and item.words:
+                text = " ".join(word.text for word in item.words).strip()
+            updated_flags = _recomputed_internal_stutter_flag(
+                item.flags,
+                text,
+                kind=item.kind,
+            )
+            if updated_flags != list(item.flags):
+                item.flags = updated_flags  # type: ignore[assignment]
+            result.append(item)
+            continue
+        result.append(item)
+    return result
+
+
+def recompute_graph_editorial_flags(graph: Any) -> Any:
+    """Recompute clip and word stutter flags on a cached ``WordGraph``."""
+    clips = list(getattr(graph, "clips", ()) or ())
+    words = list(getattr(graph, "words", ()) or ())
+    recompute_clip_editorial_flags(clips)
+    clip_by_id = {clip.clip_id: clip for clip in clips}
+    words_by_clip: dict[int, list[Any]] = {}
+    for word in words:
+        words_by_clip.setdefault(word.clip_id, []).append(word)
+    for clip_id, clip_words in words_by_clip.items():
+        clip = clip_by_id.get(clip_id)
+        if clip is not None and clip.kind != "speech":
+            continue
+        ordered = sorted(
+            clip_words,
+            key=lambda word: (
+                int(getattr(word, "index_in_clip", 0)),
+                int(getattr(word, "word_id", 0)),
+            ),
+        )
+        token_owners: list[tuple[str, Any]] = []
+        for word in ordered:
+            for token in _internal_stutter_tokens(str(word.text or "")):
+                token_owners.append((token, word))
+        stutter_words: set[int] = set()
+        for (left_token, left_word), (right_token, right_word) in zip(
+            token_owners,
+            token_owners[1:],
+            strict=False,
+        ):
+            if (
+                left_token != right_token
+                or left_token in _INTERNAL_STUTTER_STOPLIST
+            ):
+                continue
+            stutter_words.add(int(left_word.word_id))
+            stutter_words.add(int(right_word.word_id))
+        for word in ordered:
+            flags = [
+                flag
+                for flag in word.flags
+                if flag != "INTERNAL_STUTTER"
+            ]
+            if int(word.word_id) in stutter_words:
+                flags.append("INTERNAL_STUTTER")
+            if flags != list(word.flags):
+                word.flags = flags
+    return graph
+
+
 @dataclass(frozen=True)
 class MacroChunk:
     start_sample_16k: int

@@ -282,53 +282,52 @@ def build_ducking_keyframes(
             if up_end > end:
                 add(up_end, base_gain_db)
 
-    if ducking_mode == "tight_adaptive":
-        elevated = min(float(base_gain_db), float(duck_gain_db) + 4.5)
-        if clip_duration_sec <= 60.0:
-            for (_prev_start, prev_end), (next_start, _next_end) in zip(
-                speech_blocks,
-                speech_blocks[1:],
-                strict=False,
-            ):
-                gap = next_start - prev_end
-                if gap < 0.45 - 1e-9 or gap >= 0.90 - 1e-9:
-                    continue
-                margin = min(0.05, max(0.0, gap * 0.10))
-                window_start = prev_end + margin
-                window_end = next_start - margin
-                window = window_end - window_start
-                if window <= 0.08:
-                    continue
-                ramp = min(0.18, max(0.04, window * 0.25))
-                plateau = max(0.0, window - 2.0 * ramp)
-                add(window_start, duck_gain_db)
-                add(window_start + ramp, elevated)
-                if plateau > 0.01:
-                    add(window_start + ramp + plateau, elevated)
-                add(window_end, duck_gain_db)
-        boundaries = [edge for iv_start, iv_end in intervals for edge in (iv_start, iv_end)]
-        for breath in breath_points_sec:
-            rel = float(breath) - clip_timeline_start_sec
-            if not (0.0 <= rel < clip_duration_sec):
-                continue
-            if not any(iv_start <= rel < iv_end for iv_start, iv_end in intervals):
-                continue
-            # No breath envelope near a pause transition: the
-            # natural ramp already handles those edges smoothly.
-            if any(abs(rel - edge) <= 1.5 for edge in boundaries):
-                continue
-            # Symmetric smooth envelope: ramp in 0.35 s, plateau
-            # 0.40 s at the elevated level, ramp out 0.35 s.
-            add(rel - 0.35, duck_gain_db)
-            add(rel, elevated)
-            add(rel + 0.40, elevated)
-            add(rel + 0.75, duck_gain_db)
+    envelope_present = (
+        audio_envelope is not None and bool(audio_envelope.rms_db_10ms)
+    )
+    elevated = min(float(base_gain_db), float(duck_gain_db) + 4.5)
 
-    if clip_duration_sec <= 60.0:
-        distinct_dbs = {round(float(db), 2) for _moment, db in points}
-        if len(distinct_dbs) <= 1:
-            elevated = min(float(base_gain_db), float(duck_gain_db) + 4.5)
-            breathing_windows: list[tuple[float, float]] = []
+    def add_breathing(
+        window_start: float,
+        window_end: float,
+        *,
+        min_length: float,
+    ) -> None:
+        start = max(0.0, float(window_start))
+        end = min(clip_duration_sec, float(window_end))
+        if clip_timeline_start_sec <= 1e-9 and start < 1.0 - 1e-9:
+            # The opening 0..1 s already carries the placement fade-in;
+            # never add a synthetic breath bump under it.
+            start = 1.0
+        length = end - start
+        if length < min_length - 1e-9:
+            return
+        ramp = min(0.18, max(0.05, length * 0.25))
+        plateau = max(0.0, length - 2.0 * ramp)
+        add(start, duck_gain_db)
+        add(start + ramp, elevated)
+        if plateau > 0.01:
+            add(end - ramp, elevated)
+        add(end, duck_gain_db)
+
+    if ducking_mode == "tight_adaptive" and clip_duration_sec <= 60.0:
+        breathing_windows: list[tuple[float, float]] = []
+        if envelope_present:
+            assert audio_envelope is not None
+            envelope_runs = _envelope_low_energy_runs(
+                audio_envelope,
+                clip_start_sec=clip_timeline_start_sec,
+                clip_end_sec=clip_timeline_start_sec + clip_duration_sec,
+                min_duration_sec=0.25,
+            )
+            for start, end in envelope_runs:
+                length = end - start
+                if length >= 0.90 - 1e-9:
+                    continue
+                if length >= clip_duration_sec - 0.05:
+                    continue
+                breathing_windows.append((start, end))
+        else:
             for (_prev_start, prev_end), (next_start, _next_end) in zip(
                 speech_blocks,
                 speech_blocks[1:],
@@ -336,60 +335,51 @@ def build_ducking_keyframes(
             ):
                 gap_start = max(0.0, float(prev_end))
                 gap_end = min(clip_duration_sec, float(next_start))
-                if gap_end - gap_start >= 0.28 - 1e-9:
-                    breathing_windows.append((gap_start, gap_end))
-            if audio_envelope is not None and audio_envelope.rms_db_10ms:
-                envelope_runs = _envelope_low_energy_runs(
-                    audio_envelope,
-                    clip_start_sec=clip_timeline_start_sec,
-                    clip_end_sec=clip_timeline_start_sec
-                    + clip_duration_sec,
-                )
-                envelope_runs = [
-                    (start, end)
-                    for start, end in envelope_runs
-                    if start > 0.05 + 1e-9
-                    and end < clip_duration_sec - 0.50 + 1e-9
-                ]
-                if ducking_mode != "tight_adaptive":
-                    envelope_runs = [
-                        (start, end)
-                        for start, end in envelope_runs
-                        if end - start < 0.45 - 1e-9
-                    ]
-                breathing_windows.extend(envelope_runs)
-            merged_breaths: list[tuple[float, float]] = []
-            for start, end in sorted(breathing_windows):
-                if merged_breaths and start <= merged_breaths[-1][1] + 1e-9:
-                    merged_breaths[-1] = (
-                        merged_breaths[-1][0],
-                        max(merged_breaths[-1][1], end),
-                    )
-                else:
-                    merged_breaths.append((start, end))
-            for start, end in merged_breaths:
-                length = end - start
-                if length < 0.28 - 1e-9:
+                gap = gap_end - gap_start
+                if gap < 0.28 - 1e-9 or gap >= 0.90 - 1e-9:
                     continue
-                ramp = min(0.18, max(0.05, length * 0.25))
-                plateau = max(0.0, length - 2.0 * ramp)
-                add(start, duck_gain_db)
-                add(start + ramp, elevated)
-                if plateau > 0.01:
-                    add(end - ramp, elevated)
-                add(end, duck_gain_db)
+                margin = min(0.05, max(0.0, gap * 0.10))
+                window_start = gap_start + margin
+                window_end = gap_end - margin
+                if window_end - window_start >= 0.25 - 1e-9:
+                    breathing_windows.append((window_start, window_end))
             if speech_blocks:
-                first_start = float(speech_blocks[0][0])
                 last_end = float(speech_blocks[-1][1])
-                if first_start >= 0.25 - 1e-9:
-                    add(max(0.0, first_start - 0.60), base_gain_db)
-                    add(first_start, duck_gain_db)
-                if clip_duration_sec - last_end >= 0.25 - 1e-9:
-                    add(last_end, duck_gain_db)
-                    add(
-                        min(clip_duration_sec, last_end + 0.60),
-                        base_gain_db,
-                    )
+                tail = clip_duration_sec - last_end
+                if 0.25 - 1e-9 <= tail < 0.90 - 1e-9:
+                    breathing_windows.append((last_end, clip_duration_sec))
+        merged_breaths: list[tuple[float, float]] = []
+        for start, end in sorted(breathing_windows):
+            if merged_breaths and start <= merged_breaths[-1][1] + 1e-9:
+                merged_breaths[-1] = (
+                    merged_breaths[-1][0],
+                    max(merged_breaths[-1][1], end),
+                )
+            else:
+                merged_breaths.append((start, end))
+        for start, end in merged_breaths:
+            add_breathing(start, end, min_length=0.25)
+
+    if envelope_present:
+        assert audio_envelope is not None
+        hop_sec = max(1, int(audio_envelope.hop_ms)) / 1000.0
+        bins = audio_envelope.rms_db_10ms
+        speech_threshold = float(audio_envelope.noise_floor_db) + 6.0
+
+        def envelope_active_at(global_sec: float) -> bool:
+            if not bins:
+                return False
+            index = int(math.floor(max(0.0, float(global_sec)) / hop_sec))
+            index = min(max(0, index), len(bins) - 1)
+            return float(bins[index]) > speech_threshold
+
+        if envelope_active_at(clip_timeline_start_sec):
+            add(0.0, duck_gain_db)
+        end_global = clip_timeline_start_sec + clip_duration_sec
+        if envelope_active_at(
+            max(clip_timeline_start_sec, end_global - hop_sec)
+        ):
+            add(clip_duration_sec, duck_gain_db)
 
     keyframes: list[dict[str, object]] = []
     for moment, db in sorted(points, key=lambda item: item[0]):

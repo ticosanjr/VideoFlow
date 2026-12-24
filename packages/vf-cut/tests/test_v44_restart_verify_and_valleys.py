@@ -413,6 +413,89 @@ def test_verify_ignores_repetition_already_covered_by_discard_range() -> None:
     )
 
 
+def test_trim_boundary_concatenated_silences_cut_reduces_700ms_to_520ms() -> None:
+    from vf_cut import planner_build
+
+    fps_num = 30
+    frames = 36
+    duration_samples = models.seconds_to_samples(1.2)
+    first = models.CutSegment(
+        clip_id="clip-000",
+        source_in_frame=0,
+        source_out_frame=frames,
+        timeline_in_frame=0,
+        timeline_out_frame=frames,
+        audio_source_in_sample=0,
+        audio_source_out_sample=duration_samples,
+        audio_timeline_in_sample=0,
+        audio_timeline_out_sample=duration_samples,
+        fade_in_samples=0,
+        fade_out_samples=0,
+        first_word_start_sample=2400,
+        last_word_end_sample=models.seconds_to_samples(0.85),
+        applied_join_in="hard",
+    )
+    second = models.CutSegment(
+        clip_id="clip-001",
+        source_in_frame=frames,
+        source_out_frame=frames * 2,
+        timeline_in_frame=frames,
+        timeline_out_frame=frames * 2,
+        audio_source_in_sample=duration_samples,
+        audio_source_out_sample=duration_samples * 2,
+        audio_timeline_in_sample=duration_samples,
+        audio_timeline_out_sample=duration_samples * 2,
+        fade_in_samples=0,
+        fade_out_samples=0,
+        first_word_start_sample=duration_samples
+        + models.seconds_to_samples(0.35),
+        last_word_end_sample=duration_samples
+        + models.seconds_to_samples(1.10),
+        applied_join_in="hard",
+    )
+    rms = np.full(240, -20.0, dtype=np.float64)
+    rms[85:120] = -60.0
+    rms[120:155] = -60.0
+
+    trimmed = planner_build._trim_boundary_concatenated_silences_cut(
+        [first, second],
+        rms,
+        media=models.MediaInfo(
+            path="source.mp4",
+            duration_sec=2.4,
+            width=640,
+            height=360,
+            fps_num=fps_num,
+            fps_den=1,
+            sample_rate=models.SAMPLE_RATE,
+            channels=2,
+            total_frames=frames * 2,
+            has_audio=True,
+        ),
+    )
+
+    assert len(trimmed) == 2
+    assert trimmed[0].audio_source_out_sample < first.audio_source_out_sample
+    assert trimmed[1].audio_source_in_sample > second.audio_source_in_sample
+    assert trimmed[0].audio_source_out_sample >= first.last_word_end_sample
+    assert trimmed[1].audio_source_in_sample <= second.first_word_start_sample
+    threshold = (
+        planner_build.estimate_noise_floor_db(rms)
+        + planner_build.CUT_DEAD_SILENCE_MARGIN_DB
+    )
+    silent_mask = np.isfinite(rms) & (rms <= threshold)
+    remaining = planner_build._cut_segment_edge_silence_samples(
+        trimmed[0],
+        silent_mask,
+        leading=False,
+    ) + planner_build._cut_segment_edge_silence_samples(
+        trimmed[1],
+        silent_mask,
+        leading=True,
+    )
+    assert remaining <= int(round(0.520 * models.SAMPLE_RATE)) + 1
+
+
 def test_split_internal_dead_silences_cut_removes_long_silence() -> None:
     from vf_cut import planner_build
 

@@ -13,6 +13,7 @@ import hashlib
 import json
 import re
 import sys
+import unicodedata
 import xml.etree.ElementTree as ET
 from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
@@ -52,6 +53,30 @@ _REPORT_NAME = "RESULTADOS_AUDITORIA.md"
 _BOTTLENECK_SEC = 30.0
 _DRIFT_LIMIT_SEC = 1.0
 _GOLDEN_STRICT_SILENCE_MS = 600
+_AGGREGATE_TIMING_KEYS = frozenset(
+    {"total", "total_sec", "elapsed_sec", "wall_sec"}
+)
+_PROPAGATED_WARNING_DOCUMENTS = frozenset(
+    {
+        "run_summary.json",
+        "showcase_report.json",
+        "final_validation_report.json",
+    }
+)
+_WARNING_STAGE_PREFIXES: tuple[str, ...] = (
+    "decup",
+    "broll",
+    "mograph",
+    "motion",
+    "audio",
+    "captions",
+    "shorts",
+    "validation",
+    "finalize",
+    "pipeline",
+    "vault",
+    "plan",
+)
 
 _MCP_BY_PREFIX = {
     "vf-cut": "vf-cut",
@@ -188,6 +213,24 @@ def _is_completed_progress(payload: Mapping[str, Any]) -> bool:
     return percent is not None and percent >= 100.0
 
 
+_MLT_ROOT_ATTR_RE = re.compile(
+    r"""(<mlt\b[^>]*?)\s+root\s*=\s*(?:"[^"]*"|'[^']*')""",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def _kdenlive_canonical_digest(path: Path) -> str:
+    """Hash Kdenlive XML ignoring only the ``<mlt root=...>`` attribute."""
+    try:
+        text = path.read_text(encoding="utf-8-sig", errors="replace")
+    except OSError:
+        return ""
+    normalized = _MLT_ROOT_ATTR_RE.sub(r"\1", text, count=1)
+    return hashlib.sha256(
+        normalized.encode("utf-8", errors="replace")
+    ).hexdigest()
+
+
 def _dedupe_identical_artifacts(
     artifact_files: Sequence[tuple[Path, str]],
 ) -> list[tuple[Path, str]]:
@@ -216,11 +259,23 @@ def _dedupe_identical_artifacts(
                 _short_identity_from_text(relative)
                 or _short_canonical_identity(path)
             )
-        key = (
-            (kind, f"short:{short_slug}", "")
-            if is_kdenlive and short_slug
-            else (kind, digest, "")
-        )
+        canonical_digest = ""
+        if is_kdenlive and not short_slug:
+            canonical_digest = _kdenlive_canonical_digest(path)
+        if is_kdenlive and short_slug:
+            key: tuple[str, ...] = (
+                kind,
+                f"short:{short_slug}",
+                "",
+            )
+        elif is_kdenlive and canonical_digest:
+            key = (
+                kind,
+                "long_canonical",
+                canonical_digest,
+            )
+        else:
+            key = (kind, digest, "")
         relative_parts = [
             part.casefold() for part in Path(relative).parts[:-1]
         ]
@@ -342,6 +397,149 @@ def _project_root_for(cut_plan_path: Path, target: Path) -> Path:
             break
         current = current.parent
     return target
+
+
+def _normalize_warning_detail(value: Any) -> str:
+    """Normalize propagated stage-prefixed warnings.
+
+    ``audio_some_warning`` and ``audio:some_warning`` map to the same
+    canonical ``audio:some_warning`` string, matching the runtime
+    warning convention without altering non-stage warning messages.
+    """
+    cleaned = str(value or "").strip()
+    if not cleaned:
+        return ""
+    if cleaned.startswith("decup_convergence_warning:"):
+        return cleaned
+    if cleaned.startswith("pipeline:"):
+        remainder = cleaned[len("pipeline:") :].strip()
+        if ":" in remainder:
+            cleaned = remainder
+    first, separator, rest = cleaned.partition(":")
+    for stage in _WARNING_STAGE_PREFIXES:
+        prefix = f"{stage}_"
+        if first.startswith(prefix) and len(first) > len(prefix):
+            cleaned = (
+                f"{stage}:{first[len(prefix) :]}"
+                f"{separator}{rest}"
+            )
+            break
+    for _ in range(4):
+        head, separator, tail = cleaned.partition(":")
+        if not separator or not head or not tail:
+            break
+        if tail.startswith(f"{head}_"):
+            cleaned = f"{head}:{tail[len(head) + 1 :]}"
+            continue
+        if tail.startswith(f"{head}:"):
+            cleaned = f"{head}:{tail[len(head) + 1 :]}"
+            continue
+        break
+    return cleaned
+
+
+def _reference_relative_path(reference: str) -> str:
+    raw = str(reference or "").strip()
+    marker = ":warnings["
+    if marker in raw:
+        raw = raw.split(marker, 1)[0]
+    else:
+        raw = raw.split(":", 1)[0]
+    return raw.replace("\\", "/")
+
+
+def _engine_context_from_relative(relative: str) -> str:
+    lower = str(relative or "").replace("\\", "/").casefold()
+    parts = [part for part in lower.split("/") if part]
+    if (
+        "vf_decup" in lower
+        or "vf-decoup" in lower
+        or any(part.startswith("vf_decup") for part in parts)
+    ):
+        return "vf-decoup"
+    if "vf_cut" in lower or "vf-cut" in lower:
+        return "vf-cut"
+    return ""
+
+
+def _warning_source_rank(reference: str) -> int:
+    relative = _reference_relative_path(reference)
+    name = Path(relative).name.casefold()
+    if name == "run_summary.json":
+        return 0
+    if name == "showcase_report.json":
+        return 1
+    if name == "final_validation_report.json":
+        return 2
+    return 3
+
+
+def _is_propagated_warning_entry(item: Mapping[str, Any]) -> bool:
+    reference = str(item.get("reference") or "")
+    if ":warnings[" not in reference:
+        return False
+    relative = _reference_relative_path(reference)
+    return Path(relative).name.casefold() in _PROPAGATED_WARNING_DOCUMENTS
+
+
+def _consolidate_propagated_warnings(builder: _AuditBuilder) -> None:
+    """Keep one clean entry per root warning and engine/project.
+
+    Identical warnings propagated through ``run_summary.json``,
+    ``showcase_report.json`` and ``final_validation_report.json`` are
+    collapsed to a single entry with the primary reference, while the
+    same warning from distinct engines (``vf_cut`` and ``vf_decup``)
+    remains separate.
+    """
+    regular: list[dict[str, Any]] = []
+    groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for item in builder.problems_and_warnings:
+        if not _is_propagated_warning_entry(item):
+            regular.append(item)
+            continue
+        raw_detail = str(item.get("detail") or "")
+        normalized_detail = _normalize_warning_detail(raw_detail)
+        if normalized_detail and normalized_detail != raw_detail:
+            item = {**item, "detail": normalized_detail}
+        detail = str(item.get("detail") or "")
+        key = (
+            str(item.get("mcp") or "vf-orchestrator"),
+            detail.casefold(),
+        )
+        groups.setdefault(key, []).append(item)
+
+    def _choose_primary(candidates: Sequence[dict[str, Any]]) -> dict[str, Any]:
+        return min(
+            candidates,
+            key=lambda entry: (
+                _warning_source_rank(str(entry.get("reference") or "")),
+                len(str(entry.get("reference") or "")),
+                str(entry.get("reference") or ""),
+                str(entry.get("code") or ""),
+            ),
+        )
+
+    consolidated = list(regular)
+    for _key, entries in groups.items():
+        engine_groups: dict[str, list[dict[str, Any]]] = {}
+        top_level: list[dict[str, Any]] = []
+        for entry in entries:
+            relative = _reference_relative_path(
+                str(entry.get("reference") or "")
+            )
+            engine = _engine_context_from_relative(relative)
+            if engine:
+                engine_groups.setdefault(engine, []).append(entry)
+            else:
+                top_level.append(entry)
+        if engine_groups:
+            for engine in sorted(engine_groups):
+                consolidated.append(
+                    _choose_primary(engine_groups[engine])
+                )
+        elif top_level:
+            consolidated.append(_choose_primary(top_level))
+    builder.problems_and_warnings = consolidated
 
 
 class _AuditBuilder:
@@ -1453,6 +1651,9 @@ def _collect_timings_from_dict(
     builder: _AuditBuilder,
 ) -> None:
     for stage, raw_value in timings.items():
+        stage_key = str(stage or "").strip()
+        if stage_key.casefold() in _AGGREGATE_TIMING_KEYS:
+            continue
         elapsed = _numeric(raw_value)
         if elapsed is None and isinstance(raw_value, Mapping):
             elapsed = _numeric(
@@ -1495,6 +1696,8 @@ def _check_timings(
         stages = payload.get("stages")
         if isinstance(stages, Mapping):
             for stage, raw_info in stages.items():
+                if str(stage or "").strip().casefold() in _AGGREGATE_TIMING_KEYS:
+                    continue
                 elapsed = _numeric(raw_info)
                 field = "elapsed_sec"
                 if elapsed is None and isinstance(raw_info, Mapping):
@@ -1523,6 +1726,8 @@ def _check_timings(
                 if elapsed is None:
                     continue
                 stage = str(run.get("stage") or f"run_{index}")
+                if stage.strip().casefold() in _AGGREGATE_TIMING_KEYS:
+                    continue
                 ref = (
                     f"{relative}:runs[{index}].elapsed_sec="
                     f"{_fmt_value(elapsed)}"
@@ -2414,6 +2619,65 @@ _XML_FINDING_CODES = frozenset(
         "entry_exceeds_producer_out",
         "v2_broll_repeated_resource",
         "camera_fx_micro_gap",
+        "pip_fade_before_drawbox",
+        "suspicious_low_bitrate_asset",
+        "v2_broll_noop_qtblend",
+        "v2_broll_micro_flash_gap",
+        "v2_broll_desert_or_late_start",
+        "camera_fx_collapsed_styles",
+        "camera_fx_micro_sliver",
+        "music_loop_micro_fade_dip",
+        "chapter_dangling_or_late",
+    }
+)
+_XML_LOW_BITRATE_MIN_DURATION_SEC = 3.0
+_XML_LOW_BITRATE_MIN_BYTES_PER_SEC = 15_000.0
+_XML_V2_MICRO_FLASH_MIN_SEC = 0.05
+_XML_V2_MICRO_FLASH_MAX_SEC = 1.50
+_XML_V2_LONG_VIDEO_SEC = 120.0
+_XML_V2_DESERT_VIDEO_SEC = 180.0
+_XML_V2_LATE_START_SEC = 35.0
+_XML_V2_INTERNAL_BLANK_SEC = 50.0
+_XML_CAMERA_FX_MIN_LABELS = 6
+_XML_CAMERA_FX_SLIVER_SEC = 0.45
+_XML_MUSIC_MICRO_FADE_SEC = 0.05
+_XML_CHAPTER_LATE_MARGIN_SEC = 15.0
+_XML_PT_TRAILING_STOPWORDS = frozenset(
+    {
+        "a",
+        "o",
+        "as",
+        "os",
+        "e",
+        "ou",
+        "mas",
+        "que",
+        "de",
+        "do",
+        "da",
+        "dos",
+        "das",
+        "em",
+        "no",
+        "na",
+        "nos",
+        "nas",
+        "para",
+        "pra",
+        "por",
+        "com",
+        "sem",
+        "se",
+        "te",
+        "me",
+        "lhe",
+        "um",
+        "uma",
+        "uns",
+        "umas",
+        "ao",
+        "aos",
+        "segundo",
     }
 )
 
@@ -2899,6 +3163,218 @@ def _xml_v1_identity_qtblend_filters(
                         (entry_index, entry, filter_element)
                     )
     return results
+
+def _xml_raw_playlist_entries(
+    playlist: ET.Element | None,
+    fps: float,
+) -> list[dict[str, Any]]:
+    if playlist is None:
+        return []
+    entries: list[dict[str, Any]] = []
+    cursor = 0.0
+    for child in list(playlist):
+        if child.tag == "blank":
+            length = _xml_time_seconds(child.get("length"), fps)
+            if length and length > 0:
+                cursor += length
+            continue
+        if child.tag != "entry":
+            continue
+        in_raw = str(child.get("in") or "").strip()
+        out_raw = str(child.get("out") or "").strip()
+        in_sec = _xml_time_seconds(in_raw, fps)
+        out_sec = _xml_time_seconds(out_raw, fps)
+        if in_sec is not None and out_sec is not None and out_sec >= in_sec:
+            duration = out_sec - in_sec + 1.0 / max(1.0, fps)
+        else:
+            duration = (
+                _xml_time_seconds(
+                    _xml_prop_text(child, "length"),
+                    fps,
+                )
+                or 0.0
+            )
+        start = cursor
+        end = start + max(0.0, duration)
+        entries.append(
+            {
+                "element": child,
+                "timeline_start": start,
+                "timeline_end": end,
+                "duration": max(0.0, duration),
+                "in_raw": in_raw,
+                "out_raw": out_raw,
+            }
+        )
+        cursor = end
+    return entries
+
+
+def _xml_track_raw_entries(
+    track: Mapping[str, Any],
+    playlists: Mapping[str, ET.Element],
+    fps: float,
+) -> list[dict[str, Any]]:
+    tractor = track.get("element")
+    if not isinstance(tractor, ET.Element):
+        return []
+    entries: list[dict[str, Any]] = []
+    for track_element in tractor.findall("track"):
+        playlist = playlists.get(
+            str(track_element.get("producer") or "")
+        )
+        if playlist is not None:
+            entries.extend(_xml_raw_playlist_entries(playlist, fps))
+    entries.sort(key=lambda item: float(item["timeline_start"]))
+    return entries
+
+
+def _xml_guides(
+    root: ET.Element,
+    sequence: ET.Element | None,
+) -> list[Mapping[str, Any]]:
+    owner = sequence
+    guide_text = ""
+    if isinstance(owner, ET.Element):
+        guide_text = _xml_prop_text(
+            owner,
+            "kdenlive:sequenceproperties.guides",
+        )
+    if not guide_text:
+        for element in root.iter():
+            candidate = _xml_prop_text(
+                element,
+                "kdenlive:sequenceproperties.guides",
+            )
+            if candidate:
+                guide_text = candidate
+                break
+    if not guide_text:
+        return []
+    try:
+        guides = json.loads(guide_text)
+    except (ValueError, TypeError):
+        return []
+    if not isinstance(guides, list):
+        return []
+    return [item for item in guides if isinstance(item, Mapping)]
+
+
+def _xml_fold_token(token: str) -> str:
+    decomposed = unicodedata.normalize("NFKD", str(token or ""))
+    stripped = "".join(
+        character
+        for character in decomposed
+        if not unicodedata.combining(character)
+    )
+    return stripped.casefold().strip(" .,;:!?…")
+
+
+def _xml_is_v2_broll_track(track: Mapping[str, Any]) -> bool:
+    if track.get("kind") != "video":
+        return False
+    name = str(track.get("name") or "").casefold()
+    return bool(
+        re.match(r"^v2(?:\b|\s|$)", name)
+        or any(token in name for token in ("b-roll", "broll", "b_roll"))
+    )
+
+
+def _xml_is_v4_pip_track(track: Mapping[str, Any]) -> bool:
+    if track.get("kind") != "video":
+        return False
+    name = str(track.get("name") or "").casefold()
+    return "pip" in name and ("v4" in name or name.startswith("pip"))
+
+
+def _xml_is_a3_music_track(track: Mapping[str, Any]) -> bool:
+    if track.get("kind") != "audio":
+        return False
+    name = str(track.get("name") or "").casefold()
+    return bool(
+        re.match(r"^a3(?:\b|\s|$)", name)
+        or "música" in name
+        or "musica" in name
+        or "music" in name
+    )
+
+
+def _xml_filter_identity(filter_element: ET.Element) -> str:
+    return (
+        _xml_prop_text(filter_element, "kdenlive_id")
+        or _xml_prop_text(filter_element, "mlt_service")
+    ).casefold()
+
+
+def _xml_qtblend_rect_sequence(
+    entry_element: ET.Element,
+    *,
+    width: float,
+    height: float,
+) -> tuple[tuple[float, float, float, float], ...]:
+    if width <= 0 or height <= 0:
+        return ()
+    for filter_element in entry_element.findall("filter"):
+        if _xml_filter_identity(filter_element) != "qtblend":
+            continue
+        rect_text = _xml_prop_text(filter_element, "rect").strip()
+        if not rect_text:
+            continue
+        sequence: list[tuple[float, float, float, float]] = []
+        for segment in re.split(r"[;\n]+", rect_text):
+            segment = segment.strip()
+            if not segment:
+                continue
+            payload = (
+                segment.split("=", 1)[1] if "=" in segment else segment
+            )
+            numbers = re.findall(r"-?\d+(?:\.\d+)?", payload)
+            if len(numbers) < 4:
+                continue
+            try:
+                x, y, rect_w, rect_h = (
+                    float(value) for value in numbers[:4]
+                )
+            except ValueError:
+                continue
+            sequence.append(
+                (
+                    round(x / width, 5),
+                    round(y / height, 5),
+                    round(rect_w / width, 5),
+                    round(rect_h / height, 5),
+                )
+            )
+        if sequence:
+            return tuple(sequence)
+    return ()
+
+
+def _xml_audio_fade_span_seconds(
+    filter_element: ET.Element,
+    fps: float,
+) -> float | None:
+    level = _xml_prop_text(filter_element, "level").strip()
+    if level:
+        moments: list[float] = []
+        for segment in re.split(r"[;\n]+", level):
+            segment = segment.strip()
+            if not segment:
+                continue
+            raw_time = (
+                segment.split("=", 1)[0] if "=" in segment else segment
+            )
+            parsed = _xml_time_seconds(raw_time, fps)
+            if parsed is not None:
+                moments.append(parsed)
+        if len(moments) >= 2:
+            return max(moments) - min(moments)
+    in_sec = _xml_time_seconds(filter_element.get("in"), fps)
+    out_sec = _xml_time_seconds(filter_element.get("out"), fps)
+    if in_sec is not None and out_sec is not None and out_sec >= in_sec:
+        return out_sec - in_sec + 1.0 / max(1.0, fps)
+    return None
+
 
 def _kdenlive_finding(
     *,
@@ -3742,6 +4218,605 @@ def _audit_kdenlive_document(
                         guide=comment,
                     )
                 )
+    playlists = model.get("playlists") or {}
+    if not isinstance(playlists, Mapping):
+        playlists = {}
+    guides = _xml_guides(root, sequence)
+
+    # (1) V4 PiP: fade_from_black/fade_to_black before avfilter.drawbox.
+    for track in tracks:
+        if not _xml_is_v4_pip_track(track):
+            continue
+        track_id = str(track.get("id") or "")
+        track_name = str(track.get("name") or "")
+        for raw in _xml_track_raw_entries(track, playlists, fps):
+            filters = raw["element"].findall("filter")
+            fade_index: int | None = None
+            drawbox_index: int | None = None
+            fade_id = ""
+            drawbox_id = ""
+            for index, filter_element in enumerate(filters):
+                identity = _xml_filter_identity(filter_element)
+                if (
+                    identity in {"fade_from_black", "fade_to_black"}
+                    and fade_index is None
+                ):
+                    fade_index = index
+                    fade_id = str(filter_element.get("id") or identity)
+                if (
+                    identity == "avfilter.drawbox"
+                    and drawbox_index is None
+                ):
+                    drawbox_index = index
+                    drawbox_id = str(
+                        filter_element.get("id") or identity
+                    )
+            if (
+                fade_index is not None
+                and drawbox_index is not None
+                and fade_index < drawbox_index
+            ):
+                findings.append(
+                    _kdenlive_finding(
+                        code="pip_fade_before_drawbox",
+                        mcp="vf-core",
+                        detail=(
+                            f"{display_path}: V4 PiP ({track_id} "
+                            f"'{track_name}') aplica fade "
+                            f"({fade_id}) antes de avfilter.drawbox "
+                            f"({drawbox_id})"
+                        ),
+                        references=[
+                            (
+                                f"{display_path}:tractor={track_id}:"
+                                f"filter={fade_id}:before={drawbox_id}"
+                            ),
+                        ],
+                        recommendation=(
+                            "Reordenar os filtros do V4 PiP para "
+                            "avfilter.crop -> avfilter.drawbox -> "
+                            "fade_from_black/fade_to_black -> qtblend."
+                        ),
+                        priority="P0",
+                        severity="error",
+                        tractor=track_id,
+                    )
+                )
+
+    # (2) Video chains in main_bin with suspiciously low bitrate.
+    if isinstance(main_bin, ET.Element):
+        for entry in main_bin.findall("entry"):
+            producer_id = str(entry.get("producer") or "")
+            producer_element = producers.get(producer_id)
+            if (
+                producer_element is None
+                or producer_element.tag != "chain"
+            ):
+                continue
+            clip_type = _xml_prop_text(
+                producer_element,
+                "kdenlive:clip_type",
+            )
+            if clip_type not in {"", "0"}:
+                continue
+            video_index = _xml_prop_text(
+                producer_element,
+                "video_index",
+            )
+            if not video_index or video_index == "-1":
+                continue
+            duration_sec = _xml_time_seconds(
+                _xml_prop_text(
+                    producer_element,
+                    "kdenlive:duration",
+                ),
+                fps,
+            )
+            if duration_sec is None or duration_sec <= 0.0:
+                out_sec = _xml_time_seconds(
+                    producer_element.get("out"),
+                    fps,
+                )
+                if out_sec is not None:
+                    duration_sec = out_sec + 1.0 / max(1.0, fps)
+            if (
+                duration_sec is None
+                or duration_sec
+                < _XML_LOW_BITRATE_MIN_DURATION_SEC - 1e-9
+            ):
+                continue
+            size_raw = _xml_prop_text(
+                producer_element,
+                "kdenlive:file_size",
+            )
+            if not size_raw:
+                continue
+            try:
+                size_bytes = float(size_raw)
+            except ValueError:
+                continue
+            if size_bytes < 0.0:
+                continue
+            bytes_per_sec = size_bytes / duration_sec
+            if (
+                bytes_per_sec
+                >= _XML_LOW_BITRATE_MIN_BYTES_PER_SEC - 1e-9
+            ):
+                continue
+            resource = _xml_prop_text(producer_element, "resource")
+            findings.append(
+                _kdenlive_finding(
+                    code="suspicious_low_bitrate_asset",
+                    mcp="vf-shorts",
+                    detail=(
+                        f"{display_path}: chain de vídeo {producer_id} "
+                        f"({Path(resource).name or resource}) com "
+                        f"{size_bytes:.0f} bytes em {duration_sec:.2f}s "
+                        f"({bytes_per_sec:.0f} B/s < "
+                        f"{int(_XML_LOW_BITRATE_MIN_BYTES_PER_SEC)} B/s)"
+                    ),
+                    references=[
+                        (
+                            f"{display_path}:main_bin:chain={producer_id}:"
+                            f"file_size={int(size_bytes)}:"
+                            f"duration={duration_sec:.3f}s:"
+                            f"bytes_per_sec={bytes_per_sec:.0f}"
+                        ),
+                    ],
+                    recommendation=(
+                        "Re-preparar o clipe com seek preciso e validar "
+                        "duração/bitrate/frame antes de entrar na timeline."
+                    ),
+                    priority="P0",
+                    severity="error",
+                    tractor=producer_id,
+                )
+            )
+
+    # (3) V2 B-Roll identity qtblend no-op filters.
+    for track in tracks:
+        if not _xml_is_v2_broll_track(track):
+            continue
+        track_id = str(track.get("id") or "")
+        track_name = str(track.get("name") or "")
+        for raw in _xml_track_raw_entries(track, playlists, fps):
+            for filter_element in raw["element"].findall("filter"):
+                if not _xml_qtblend_filter_is_identity(
+                    filter_element,
+                    width=profile_width,
+                    height=profile_height,
+                ):
+                    continue
+                filter_id = str(
+                    filter_element.get("id") or "qtblend"
+                )
+                rect_text = _xml_prop_text(filter_element, "rect")
+                findings.append(
+                    _kdenlive_finding(
+                        code="v2_broll_noop_qtblend",
+                        mcp="vf-broll",
+                        detail=(
+                            f"{display_path}: qtblend identidade "
+                            f"(no-op) em V2 B-Roll ({track_id} "
+                            f"'{track_name}', filter {filter_id})"
+                        ),
+                        references=[
+                            (
+                                f"{display_path}:tractor={track_id}:"
+                                f"filter={filter_id}:rect={rect_text}"
+                            ),
+                        ],
+                        recommendation=(
+                            "Remover filtros qtblend identidade da V2 "
+                            "B-Roll para evitar no-op na timeline."
+                        ),
+                        priority="P1",
+                        tractor=track_id,
+                    )
+                )
+
+    # (4)/(5) V2 B-Roll rhythm: micro flash gaps and deserts/late start.
+    for track in tracks:
+        if not _xml_is_v2_broll_track(track):
+            continue
+        entries = list(track.get("entries") or [])
+        if not entries:
+            continue
+        track_id = str(track.get("id") or "")
+        track_name = str(track.get("name") or "")
+        if duration >= _XML_V2_LONG_VIDEO_SEC - 1e-9:
+            for previous, current in zip(
+                entries,
+                entries[1:],
+                strict=False,
+            ):
+                gap = (
+                    float(current["timeline_start"])
+                    - float(previous["timeline_end"])
+                )
+                if (
+                    _XML_V2_MICRO_FLASH_MIN_SEC - 1e-9
+                    <= gap
+                    <= _XML_V2_MICRO_FLASH_MAX_SEC + 1e-9
+                ):
+                    findings.append(
+                        _kdenlive_finding(
+                            code="v2_broll_micro_flash_gap",
+                            mcp="vf-broll",
+                            detail=(
+                                f"{display_path}: V2 B-Roll ({track_id} "
+                                f"'{track_name}') tem blank de "
+                                f"{gap:.3f}s entre clipes em vídeo longo "
+                                f"({duration:.1f}s)"
+                            ),
+                            references=[
+                                (
+                                    f"{display_path}:tractor={track_id}:"
+                                    f"gap={float(previous['timeline_end']):.3f}-"
+                                    f"{float(current['timeline_start']):.3f}s:"
+                                    f"duration={gap:.3f}s"
+                                ),
+                            ],
+                            recommendation=(
+                                "Manter gaps entre B-rolls >= 3.0 s ou "
+                                "preencher continuamente sem flash < 1.5 s."
+                            ),
+                            priority="P1",
+                            tractor=track_id,
+                        )
+                    )
+        if duration >= _XML_V2_DESERT_VIDEO_SEC - 1e-9:
+            first_start = float(entries[0]["timeline_start"])
+            if first_start > _XML_V2_LATE_START_SEC + 1e-9:
+                findings.append(
+                    _kdenlive_finding(
+                        code="v2_broll_desert_or_late_start",
+                        mcp="vf-broll",
+                        detail=(
+                            f"{display_path}: V2 B-Roll ({track_id} "
+                            f"'{track_name}') inicia tarde em "
+                            f"{first_start:.2f}s (> "
+                            f"{_XML_V2_LATE_START_SEC:.1f}s) em vídeo "
+                            f"de {duration:.1f}s"
+                        ),
+                        references=[
+                            (
+                                f"{display_path}:tractor={track_id}:"
+                                f"first_start={first_start:.3f}s"
+                            ),
+                        ],
+                        recommendation=(
+                            "Antecipar o 1º B-roll para <= 25 s e "
+                            "distribuir slots em grade estratificada."
+                        ),
+                        priority="P1",
+                        tractor=track_id,
+                    )
+                )
+            for previous, current in zip(
+                entries,
+                entries[1:],
+                strict=False,
+            ):
+                gap = (
+                    float(current["timeline_start"])
+                    - float(previous["timeline_end"])
+                )
+                if gap > _XML_V2_INTERNAL_BLANK_SEC + 1e-9:
+                    findings.append(
+                        _kdenlive_finding(
+                            code="v2_broll_desert_or_late_start",
+                            mcp="vf-broll",
+                            detail=(
+                                f"{display_path}: V2 B-Roll ({track_id} "
+                                f"'{track_name}') tem deserto interno de "
+                                f"{gap:.2f}s (> "
+                                f"{_XML_V2_INTERNAL_BLANK_SEC:.1f}s) em "
+                                f"vídeo de {duration:.1f}s"
+                            ),
+                            references=[
+                                (
+                                    f"{display_path}:tractor={track_id}:"
+                                    f"gap={float(previous['timeline_end']):.3f}-"
+                                    f"{float(current['timeline_start']):.3f}s:"
+                                    f"duration={gap:.3f}s"
+                                ),
+                            ],
+                            recommendation=(
+                                "Distribuir B-rolls ao longo de toda a "
+                                "timeline mantendo lacunas <= 35 s."
+                            ),
+                            priority="P1",
+                            tractor=track_id,
+                        )
+                    )
+
+    # (6) camera_fx collapsed styles (>= 6 labels, >= 50% same curve).
+    camera_guides: list[tuple[float, str]] = []
+    for guide in guides:
+        comment = str(guide.get("comment") or "").strip()
+        match = re.match(r"^camera_fx\s+(.+)$", comment, re.IGNORECASE)
+        if match is None:
+            continue
+        label = match.group(1).strip().casefold()
+        try:
+            pos_frames = float(guide.get("pos") or 0.0)
+        except (TypeError, ValueError):
+            pos_frames = 0.0
+        camera_guides.append((pos_frames / max(1.0, fps), label))
+    camera_labels = {label for _time, label in camera_guides}
+    if (
+        len(camera_labels) >= _XML_CAMERA_FX_MIN_LABELS
+        and v1 is not None
+    ):
+        v1_raw_entries = _xml_track_raw_entries(v1, playlists, fps)
+        style_sequences: dict[
+            str,
+            tuple[tuple[float, float, float, float], ...],
+        ] = {}
+        for guide_time, label in sorted(camera_guides):
+            if label in style_sequences or "pan" in label:
+                continue
+            matched: dict[str, Any] | None = None
+            for raw in v1_raw_entries:
+                if (
+                    float(raw["timeline_start"]) - 0.05
+                    <= guide_time
+                    < float(raw["timeline_end"]) + 0.05
+                ):
+                    matched = raw
+                    break
+            if matched is None and v1_raw_entries:
+                matched = min(
+                    v1_raw_entries,
+                    key=lambda item: abs(
+                        float(item["timeline_start"]) - guide_time
+                    ),
+                )
+            if matched is None:
+                continue
+            sequence = _xml_qtblend_rect_sequence(
+                matched["element"],
+                width=profile_width,
+                height=profile_height,
+            )
+            if sequence:
+                style_sequences[label] = sequence
+        non_pan_labels = [
+            label for label in camera_labels if "pan" not in label
+        ]
+        if len(non_pan_labels) >= 2 and style_sequences:
+            groups: dict[
+                tuple[tuple[float, float, float, float], ...],
+                list[str],
+            ] = {}
+            for label, sequence in style_sequences.items():
+                groups.setdefault(sequence, []).append(label)
+            largest = max(groups.values(), key=len)
+            if (
+                len(largest) / len(non_pan_labels)
+                >= 0.5 - 1e-9
+            ):
+                findings.append(
+                    _kdenlive_finding(
+                        code="camera_fx_collapsed_styles",
+                        mcp="vf-mograph",
+                        detail=(
+                            f"{display_path}: {len(largest)} de "
+                            f"{len(non_pan_labels)} estilos camera_fx "
+                            f"não-pan compartilham a mesma sequência de "
+                            f"retângulos ({', '.join(sorted(largest))})"
+                        ),
+                        references=[
+                            (
+                                f"{display_path}:camera_fx_styles="
+                                f"{','.join(sorted(camera_labels))}"
+                            ),
+                            (
+                                f"{display_path}:collapsed_styles="
+                                f"{','.join(sorted(largest))}"
+                            ),
+                        ],
+                        recommendation=(
+                            "Gerar curvas distintas por estilo de "
+                            "camera_fx (sem colapsar em uma única curva)."
+                        ),
+                        priority="P1",
+                        tractor=str(v1.get("id") or "v1"),
+                    )
+                )
+
+    # (7) V1 micro slivers carrying camera_fx.
+    if v1 is not None:
+        v1_id = str(v1.get("id") or "")
+        camera_guide_times = [time for time, _label in camera_guides]
+        for raw in _xml_track_raw_entries(v1, playlists, fps):
+            duration_sec = float(raw["duration"])
+            if duration_sec >= _XML_CAMERA_FX_SLIVER_SEC - 1e-9:
+                continue
+            entry_element = raw["element"]
+            has_camera_fx = False
+            for filter_element in entry_element.findall("filter"):
+                if _xml_filter_identity(filter_element) != "qtblend":
+                    continue
+                rect_text = _xml_prop_text(filter_element, "rect")
+                segments = [
+                    segment
+                    for segment in re.split(r"[;\n]+", rect_text)
+                    if segment.strip()
+                ]
+                if not _xml_qtblend_filter_is_identity(
+                    filter_element,
+                    width=profile_width,
+                    height=profile_height,
+                ):
+                    has_camera_fx = True
+                    break
+                if len(segments) >= 2:
+                    has_camera_fx = True
+                    break
+            if not has_camera_fx and any(
+                abs(float(raw["timeline_start"]) - guide_time) <= 0.05
+                for guide_time in camera_guide_times
+            ):
+                has_camera_fx = any(
+                    _xml_filter_identity(filter_element) == "qtblend"
+                    for filter_element in entry_element.findall("filter")
+                )
+            if not has_camera_fx:
+                continue
+            findings.append(
+                _kdenlive_finding(
+                    code="camera_fx_micro_sliver",
+                    mcp="vf-mograph",
+                    detail=(
+                        f"{display_path}: clipe V1 ({v1_id}) com "
+                        f"{duration_sec:.3f}s (< "
+                        f"{_XML_CAMERA_FX_SLIVER_SEC:.2f}s) carregando "
+                        f"filtro camera_fx em "
+                        f"{float(raw['timeline_start']):.3f}-"
+                        f"{float(raw['timeline_end']):.3f}s"
+                    ),
+                    references=[
+                        (
+                            f"{display_path}:tractor={v1_id}:"
+                            f"time={float(raw['timeline_start']):.3f}-"
+                            f"{float(raw['timeline_end']):.3f}s:"
+                            f"duration={duration_sec:.3f}s"
+                        ),
+                    ],
+                    recommendation=(
+                        "Absorver ou estender o sliver V1 para >= 0.45 s "
+                        "antes de aplicar camera_fx."
+                    ),
+                    priority="P1",
+                    tractor=v1_id,
+                )
+            )
+
+    # (8) A3 Música internal loop micro-fades <= 50 ms.
+    for track in tracks:
+        if not _xml_is_a3_music_track(track):
+            continue
+        track_id = str(track.get("id") or "")
+        track_name = str(track.get("name") or "")
+        for raw in _xml_track_raw_entries(track, playlists, fps):
+            for filter_element in raw["element"].findall("filter"):
+                identity = _xml_filter_identity(filter_element)
+                if identity not in {"fadein", "fadeout"}:
+                    continue
+                span = _xml_audio_fade_span_seconds(
+                    filter_element,
+                    fps,
+                )
+                if (
+                    span is None
+                    or span > _XML_MUSIC_MICRO_FADE_SEC + 1e-9
+                ):
+                    continue
+                filter_id = str(
+                    filter_element.get("id") or identity
+                )
+                findings.append(
+                    _kdenlive_finding(
+                        code="music_loop_micro_fade_dip",
+                        mcp="vf-audio",
+                        detail=(
+                            f"{display_path}: A3 Música ({track_id} "
+                            f"'{track_name}') contém {identity} "
+                            f"({filter_id}) com {span:.3f}s <= "
+                            f"{_XML_MUSIC_MICRO_FADE_SEC:.2f}s"
+                        ),
+                        references=[
+                            (
+                                f"{display_path}:tractor={track_id}:"
+                                f"filter={filter_id}:span={span:.3f}s"
+                            ),
+                        ],
+                        recommendation=(
+                            "Pré-renderizar loops musicais contínuos com "
+                            "crossfade real (1.5 s) e remover micro-fades "
+                            "<= 0.05 s do A3 Música."
+                        ),
+                        priority="P1",
+                        tractor=track_id,
+                    )
+                )
+
+    # (9) Chapter guides ending in PT stopword or too close to the end.
+    for index, guide in enumerate(guides):
+        try:
+            guide_type = int(guide.get("type"))
+        except (TypeError, ValueError):
+            continue
+        if guide_type != 0:
+            continue
+        comment = str(guide.get("comment") or "").strip()
+        match = _XML_CHAPTER_STAMP_RE.match(comment)
+        if match is None:
+            continue
+        stamp = comment[: match.end()].strip()
+        title = _XML_CHAPTER_STAMP_RE.sub("", comment).strip()
+        if not title or title.casefold() in {"início", "inicio"}:
+            continue
+        words = _XML_WORD_RE.findall(title)
+        last_fold = _xml_fold_token(words[-1]) if words else ""
+        dangling = last_fold in _XML_PT_TRAILING_STOPWORDS
+        chapter_time = _xml_time_seconds(stamp, fps)
+        if chapter_time is None:
+            try:
+                chapter_time = float(guide.get("pos") or 0.0) / max(
+                    1.0,
+                    fps,
+                )
+            except (TypeError, ValueError):
+                chapter_time = None
+        late = bool(
+            chapter_time is not None
+            and chapter_time > 0.0
+            and duration > 0.0
+            and duration - chapter_time
+            < _XML_CHAPTER_LATE_MARGIN_SEC - 1e-9
+        )
+        if not dangling and not late:
+            continue
+        reasons: list[str] = []
+        if dangling:
+            reasons.append(f"termina em stopword '{last_fold}'")
+        if late and chapter_time is not None:
+            reasons.append(
+                f"a {duration - chapter_time:.1f}s do fim "
+                f"(< {_XML_CHAPTER_LATE_MARGIN_SEC:.1f}s)"
+            )
+        owner_id = (
+            str(sequence.get("id") or sequence_id)
+            if isinstance(sequence, ET.Element)
+            else sequence_id
+        )
+        findings.append(
+            _kdenlive_finding(
+                code="chapter_dangling_or_late",
+                mcp="vf-orchestrator",
+                detail=(
+                    f"{display_path}: capítulo '{comment}' "
+                    f"{'; '.join(reasons)}"
+                ),
+                references=[
+                    (
+                        f"{display_path}:tractor={owner_id}:"
+                        f"guide[{index}]={comment}"
+                    ),
+                ],
+                recommendation=(
+                    "Regenerar capítulos sem stopword final e com "
+                    ">= 20 s de margem antes do fim do vídeo."
+                ),
+                priority="P1",
+                tractor=owner_id,
+                guide=comment,
+            )
+        )
+
     _ = fps
     return findings
 
@@ -4424,6 +5499,7 @@ def audit_results(
     _check_vault_artifacts(builder, vault_enums)
     _check_decup_comparisons(builder, decup_comparisons)
     _check_timings(builder, run_metrics, showcase_reports, run_summaries)
+    _consolidate_propagated_warnings(builder)
 
     for item in builder.blocking_errors:
         builder.add_improvement(

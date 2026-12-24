@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import json
+import math
 import sys
 import wave
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 import pytest
 from PIL import Image, ImageDraw
 from vf_core.contracts import (
     AssetEntry,
+    AudioEnvelope,
     EditedSentence,
     EditedTranscript,
     EditedWord,
@@ -159,6 +162,10 @@ def test_standalone_vertical_scales_proportionally_without_destructive_zoom(
     assert result.safe_area == safe_area_for("portrait_9_16").model_dump(mode="json")
     job = read_json_model(Path(result.job_state_path), JobState)
     assert job.aspect_preset == "portrait_9_16"
+    assert job.audio_envelope_path
+    assert Path(job.audio_envelope_path).name == "edited_audio_envelope.json"
+    envelope = read_json_model(Path(job.audio_envelope_path), AudioEnvelope)
+    assert envelope.rms_db_10ms
     base = read_json_model(Path(result.base_timeline_path), BaseTimeline)
     assert (base.profile.width, base.profile.height) == (1080, 1920)
     assert base.aspect_preset == "portrait_9_16"
@@ -1068,7 +1075,7 @@ def test_split_screen_rect_uses_cropped_presenter_geometry(
     assert crop is not None
     crop_width = 1920 - int(crop["left"]) - int(crop["right"])
     crop_height = 1080 - int(crop["top"]) - int(crop["bottom"])
-    assert (crop_width, crop_height) == (1215, 1080)
+    assert (crop_width, crop_height) == (944, 840)
     rect = clip["transform_keyframes"][0]
     assert (
         rect["x"],
@@ -1079,6 +1086,26 @@ def test_split_screen_rect_uses_cropped_presenter_geometry(
     raw = Path(result.kdenlive_path).read_text(encoding="utf-8")
     assert "-314 0 1707 960" not in raw
     assert "=0 0 1080 960" in raw
+    root = ET.parse(result.kdenlive_path).getroot()
+    divider_filters = [
+        {
+            str(prop.get("name") or ""): str(prop.text or "")
+            for prop in item.findall("property")
+        }
+        for item in root.findall(".//playlist/entry/filter")
+        if any(
+            prop.get("name") == "mlt_service"
+            and prop.text == "avfilter.drawbox"
+            for prop in item.findall("property")
+        )
+    ]
+    assert divider_filters
+    assert divider_filters[0]["av.x"] == "0"
+    assert divider_filters[0]["av.y"] == "ih-4"
+    assert divider_filters[0]["av.w"] == "iw"
+    assert divider_filters[0]["av.h"] == "4"
+    assert divider_filters[0]["av.color"] == "#38BDF8@0.95"
+    assert divider_filters[0]["av.t"] == "fill"
 
 
 def test_screen_speaker_split_limits_zoom_and_validates_without_v2_warning(
@@ -1118,11 +1145,10 @@ def test_screen_speaker_split_limits_zoom_and_validates_without_v2_warning(
     assert crop is not None
     crop_width = 1920 - int(crop["left"]) - int(crop["right"])
     crop_height = 1080 - int(crop["top"]) - int(crop["bottom"])
-    assert (crop_width, crop_height) == (1215, 1080)
-    assert int(crop["left"]) == 705
+    assert (crop_width, crop_height) == (944, 840)
+    assert int(crop["left"]) == 976
     assert int(crop["right"]) == 0
-    assert int(crop["top"]) == 0
-    assert int(crop["bottom"]) == 0
+    assert int(crop["top"]) + int(crop["bottom"]) == 240
     rect = v1["clips"][0]["transform_keyframes"][0]
     assert (
         rect["x"],
@@ -1146,6 +1172,7 @@ def test_screen_speaker_split_limits_zoom_and_validates_without_v2_warning(
     raw = Path(result.kdenlive_path).read_text(encoding="utf-8")
     assert "4320" not in raw
     assert "avfilter.crop" in raw
+    assert "avfilter.drawbox" in raw
     assert "=0 0 1080 960" in raw
     assert "-648 -207 2376 1336" not in raw
     report = validate_final_project(
@@ -1307,6 +1334,14 @@ def test_scene_map_state_file_propagates_to_derived_and_short_01(
     assert entry["frames_decoded"] > 0
     assert entry["mean_luma"] > 0.0
     assert Path(result.kdenlive_path).is_file()
+    short_job = read_json_model(Path(result.job_state_path), JobState)
+    shorts_manifest = read_json_model(
+        Path(short_job.manifests["shorts"]),
+        StageManifest,
+    )
+    assert shorts_manifest.meta["tracking_mode"] != "center"
+    manifest_segments = shorts_manifest.meta["segment_tracking"]
+    assert manifest_segments[0]["frames_decoded"] >= 1
 
 
 def test_three_shorts_with_exclude_windows_are_disjoint_on_180s(
@@ -1834,3 +1869,139 @@ def test_broll_with_face_pip_uses_closer_centered_crop_and_drawbox_border(
         == "#F59E0B"
     )
     assert pipeline_module._resolve_facepip_accent_color(None) == "#38BDF8"
+
+
+def test_verify_prepared_mkv_rejects_low_bitrate_mkv(
+    tmp_path: Path,
+) -> None:
+    import vf_shorts.pipeline as pipeline_module
+
+    bad = tmp_path / "corrupt_79kb.mkv"
+    run_ffmpeg_safe(
+        [
+            find_ffmpeg(),
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=blue:s=320x180:d=10:r=30",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-crf",
+            "40",
+            "-pix_fmt",
+            "yuv420p",
+            str(bad),
+        ],
+        timeout=120.0,
+        stage="shorts_corrupt_fixture",
+    )
+    assert bad.stat().st_size / 10.0 < 20_000.0
+    ok, reason = pipeline_module._verify_prepared_mkv(bad, 10.0)
+    assert ok is False
+    assert "low_bitrate" in reason
+
+
+def test_prepare_screen_split_clip_retries_with_precise_seek_and_fails_closed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import vf_shorts.pipeline as pipeline_module
+
+    source = _make_video(
+        tmp_path / "retry_source.mp4",
+        size="640x360",
+        seconds=4.0,
+        color="blue",
+        audio=False,
+    )
+    calls: list[list[str]] = []
+    original_run = pipeline_module.run_ffmpeg_safe
+
+    def spy_run(args, **kwargs):
+        calls.append([str(item) for item in args])
+        return original_run(args, **kwargs)
+
+    monkeypatch.setattr(pipeline_module, "run_ffmpeg_safe", spy_run)
+    dest = tmp_path / "prepared.mkv"
+    result = pipeline_module._prepare_screen_split_clip(
+        source,
+        dest,
+        source_in_sec=1.0,
+        duration_sec=2.5,
+        crop_rect=(320, 300, 100, 30),
+        target_width=324,
+        bottom_h=288,
+        fps=30.0,
+    )
+    assert result == dest.resolve()
+    assert len(calls) == 2
+    first, second = calls
+    assert first.count("-ss") == 1
+    assert second.count("-ss") == 2
+    input_index = second.index("-i")
+    assert second[input_index - 2 : input_index] == ["-ss", "0.000000"]
+    assert second[input_index + 2 : input_index + 4] == ["-ss", "1.000000"]
+    assert "libx264" in second
+    assert second[second.index("-preset") + 1] == "fast"
+    assert second[second.index("-crf") + 1] == "20"
+    ok, reason = pipeline_module._verify_prepared_mkv(result, 2.5)
+    assert ok is True, reason
+
+
+def test_split_screen_v2_392s_has_no_tail_stub_below_180s(
+    tmp_path: Path,
+) -> None:
+    video = _make_video(
+        tmp_path / "tail_base.mp4",
+        size="640x360",
+        seconds=39.2,
+        audio=False,
+    )
+    transcript = _vertical_transcript(
+        video,
+        width=640,
+        height=360,
+        duration=39.2,
+    )
+    brolls = [
+        _make_video(
+            tmp_path / f"tail_broll_{index}.mp4",
+            size="640x360",
+            seconds=4.0,
+            color=color,
+            audio=False,
+        )
+        for index, color in enumerate(("green", "red", "yellow"))
+    ]
+    result = create_short_project(
+        output_dir=tmp_path / "out_tail_392",
+        start_sec=0.0,
+        end_sec=39.2,
+        video_path=video,
+        transcript_path=transcript,
+        layout="split_screen",
+        bottom_media_paths=[str(path) for path in brolls],
+        track_face=False,
+        short_name="short_tail_392",
+        target_width=720,
+        target_height=1280,
+    )
+    payload = json.loads(
+        Path(result.base_timeline_path).read_text(encoding="utf-8")
+    )
+    v2 = next(
+        track for track in payload["tracks"] if track["name"] == "V2"
+    )
+    clips = v2["clips"]
+    assert clips
+    min_frames = int(math.ceil(1.80 * 30.0 - 1e-9))
+    assert int(clips[-1]["duration_frames"]) >= min_frames
+    cursor = 0
+    for clip in clips:
+        assert int(clip["timeline_in_frame"]) == cursor
+        cursor += int(clip["duration_frames"])
+    assert cursor == int(round(39.2 * 30.0))
+    assert validate_kdenlive_file(Path(result.kdenlive_path))["ok"] is True

@@ -236,7 +236,10 @@ def test_generate_warns_when_primary_font_falls_back(
         caption_mode="full",
         preset="editorial_gold",
     )
-    assert "caption_font_fallback_used:Segoe UI->Arial" in result.warnings
+    assert not any(
+        warning.startswith("caption_font_fallback_used:")
+        for warning in result.warnings
+    )
 
     monkeypatch.setattr(
         presets_module,
@@ -252,6 +255,22 @@ def test_generate_warns_when_primary_font_falls_back(
     assert not any(
         warning.startswith("caption_font_fallback_used:")
         for warning in no_fallback.warnings
+    )
+
+    monkeypatch.setattr(
+        presets_module,
+        "_installed_font_keys",
+        lambda: set(),
+    )
+    missing = generate_captions_project(
+        output_dir=tmp_path / "missing-font-out",
+        job_state_path=job_path,
+        caption_mode="full",
+        preset="editorial_gold",
+    )
+    assert any(
+        warning.startswith("caption_font_fallback_used:")
+        for warning in missing.warnings
     )
 
 

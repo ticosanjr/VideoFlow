@@ -244,6 +244,12 @@ def main(argv: list[str] | None = None) -> int:
         dest="defer_compile",
         help="prepara mídia e grava manifests/broll.json sem compilar .kdenlive",
     )
+    apply_parser.add_argument("--shared-cache-dir", default="")
+    apply_parser.add_argument(
+        "--forbid-any-source-reuse",
+        action="store_true",
+        dest="forbid_any_source_reuse",
+    )
 
     locate_parser = subparsers.add_parser("locate-phrase")
     locate_parser.add_argument("job_state")
@@ -450,6 +456,12 @@ def main(argv: list[str] | None = None) -> int:
                     defer_compile=bool(
                         getattr(args, "defer_compile", False)
                     ),
+                    shared_cache_dir=(
+                        args.shared_cache_dir or None
+                    ),
+                    forbid_any_source_reuse=bool(
+                        getattr(args, "forbid_any_source_reuse", False)
+                    ),
                 )
             except Exception as exc:  # noqa: BLE001 - structured CLI failure
                 code = str(
@@ -477,6 +489,10 @@ def main(argv: list[str] | None = None) -> int:
                 default_fit_mode=args.default_fit_mode,
                 avoid_screen_recording=args.avoid_screen_recording,
                 full_cover=args.full_cover,
+                shared_cache_dir=args.shared_cache_dir,
+                forbid_any_source_reuse=bool(
+                    getattr(args, "forbid_any_source_reuse", False)
+                ),
             )
         )
     if args.command == "render":

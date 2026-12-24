@@ -63,8 +63,6 @@ from .dialogue import build_normalized_dialogue_wav, measure_dialogue_gain_db
 from .ducking import (
     analyze_sfx_envelope,
     build_ducking_keyframes,
-    build_looped_music_segments,
-    build_multi_track_music_segments,
     build_speech_intervals,
 )
 from .models import (
@@ -99,6 +97,13 @@ def _frames(seconds: float, profile: KdenliveProfile) -> int:
 
 def _asset_frames(duration_sec: float, profile: KdenliveProfile) -> int:
     return max(1, _frames(duration_sec, profile))
+
+
+def _clean_music_fade_seconds(value: float) -> float:
+    seconds = max(0.0, float(value))
+    # Micro-fades on music loop seams caused audible 33 ms stutters;
+    # zero them so no <= 50 ms fade filter reaches A3 Música.
+    return 0.0 if seconds <= 0.05 + 1e-9 else seconds
 
 
 def _unique_id(raw: str, used: set[str]) -> str:
@@ -471,6 +476,98 @@ def _tile_short_music_wav(
             tiled = np.rint(
                 np.clip(out, -32768.0, 32767.0)
             ).astype("<i2")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    temporary = dest.with_name(
+        f"{dest.stem}.tmp.{uuid4().hex}.wav"
+    )
+    try:
+        with wave.open(str(temporary), "wb") as writer:
+            writer.setnchannels(channels)
+            writer.setsampwidth(2)
+            writer.setframerate(frame_rate)
+            writer.writeframes(np.asarray(tiled, dtype="<i2").tobytes())
+        os.replace(temporary, dest)
+    finally:
+        temporary.unlink(missing_ok=True)
+    return dest
+
+
+def _render_continuous_music_wav(
+    prepared_wav: Path,
+    dest_wav: Path,
+    *,
+    duration_sec: float,
+    crossfade_sec: float = 1.5,
+) -> Path:
+    """Render a continuous PCM16 music block with overlap-add crossfades.
+
+    Internal loop seams are mixed in the WAV itself (no per-loop MLT
+    clip/fade filters), so long sections play as one uninterrupted
+    asset. The output covers at least ``duration_sec`` (plus a small
+    frame margin) and is written atomically.
+    """
+    source = Path(prepared_wav)
+    dest = Path(dest_wav)
+    if not source.is_file():
+        raise FileNotFoundError("audio_asset_missing")
+    with wave.open(str(source), "rb") as reader:
+        channels = int(reader.getnchannels())
+        sample_width = int(reader.getsampwidth())
+        frame_rate = int(reader.getframerate())
+        frame_count = int(reader.getnframes())
+        raw = reader.readframes(frame_count)
+    if channels <= 0 or frame_rate <= 0 or frame_count <= 0:
+        raise ValueError("invalid_audio_asset")
+    if sample_width != 2:
+        raise ValueError("tiled_music_requires_pcm16")
+    expected = frame_count * channels
+    pcm = np.frombuffer(raw, dtype="<i2")
+    if pcm.size < expected:
+        raise ValueError("invalid_audio_asset")
+    pcm = pcm[:expected].reshape(frame_count, channels)
+    target_frames = max(
+        1,
+        int(math.ceil((max(0.05, float(duration_sec)) + 0.02) * frame_rate)),
+    )
+    fade_sec = max(0.0, float(crossfade_sec))
+    crossfade_frames = int(round(fade_sec * frame_rate))
+    if frame_count > 1 and crossfade_frames > frame_count - 1:
+        crossfade_frames = max(0, frame_count - 1)
+    if frame_count <= 1:
+        crossfade_frames = 0
+    base = pcm.astype(np.float32)
+    if target_frames <= frame_count or crossfade_frames <= 0:
+        repeats = max(1, int(math.ceil(target_frames / float(frame_count))))
+        tiled_full = np.tile(base, (repeats, 1))
+    else:
+        stride = frame_count - crossfade_frames
+        missing = target_frames - frame_count
+        repeats = 1 + int(math.ceil(missing / float(stride)))
+        total_frames = frame_count + (repeats - 1) * stride
+        positions = np.linspace(
+            0.0,
+            1.0,
+            crossfade_frames,
+            endpoint=False,
+            dtype=np.float32,
+        )
+        fade_in = positions[:, None]
+        fade_out = (1.0 - positions)[:, None]
+        tiled_full = np.empty((total_frames, channels), dtype=np.float32)
+        tiled_full[:frame_count] = base
+        for index in range(1, repeats):
+            start = index * stride
+            overlap = tiled_full[start : start + crossfade_frames]
+            tiled_full[start : start + crossfade_frames] = (
+                overlap * fade_out
+                + base[:crossfade_frames] * fade_in
+            )
+            tiled_full[
+                start + crossfade_frames : start + frame_count
+            ] = base[crossfade_frames:]
+    tiled = np.rint(
+        np.clip(tiled_full[:target_frames], -32768.0, 32767.0)
+    ).astype("<i2")
     dest.parent.mkdir(parents=True, exist_ok=True)
     temporary = dest.with_name(
         f"{dest.stem}.tmp.{uuid4().hex}.wav"
@@ -1077,6 +1174,91 @@ def _rotate_sfx_placements(
     return result
 
 
+def _sfx_repeated_file_warnings(
+    resolved_sfx: Sequence[tuple[SfxPlacement, Path]],
+    *,
+    catalog: Mapping[str, Mapping[str, Any]],
+    output: Path,
+    bases: Sequence[Path],
+    edited_duration: float,
+) -> list[str]:
+    """Warn only on biased or excessive same-file SFX reuse.
+
+    A file used at least 3x warns while another same-category file
+    has lower usage (round-robin imbalance). Long videos (>5 min) only
+    warn at >=5x so a small curated library is not flagged as a false
+    positive. Short videos keep the legacy single-file warning.
+    """
+    counts: dict[str, int] = {}
+    labels: dict[str, str] = {}
+    categories: dict[str, str] = {}
+    category_files: dict[str, set[str]] = {}
+    for placement, local in resolved_sfx:
+        key = os.path.normcase(str(local.resolve()))
+        counts[key] = counts.get(key, 0) + 1
+        labels.setdefault(key, Path(local).name)
+        category = _infer_sfx_category(
+            placement_category=placement.category,
+            display_text=" ".join(
+                [
+                    Path(local).stem,
+                    placement.title,
+                    placement.reason,
+                ]
+            ),
+        ) or "whoosh"
+        categories.setdefault(key, category)
+        category_files.setdefault(category, set()).add(key)
+    if not counts:
+        return []
+    try:
+        alternatives = _sfx_alternatives_by_category(
+            catalog=catalog,
+            output=output,
+            bases=bases,
+        )
+    except OSError:
+        alternatives = {}
+    for category, entries in alternatives.items():
+        if category not in category_files:
+            continue
+        for entry in entries:
+            raw = str(
+                entry.get("_resolved_local") or entry.get("local_path") or ""
+            ).strip()
+            if not raw:
+                continue
+            try:
+                key = os.path.normcase(str(Path(raw).resolve()))
+            except OSError:
+                continue
+            category_files.setdefault(category, set()).add(key)
+    warnings: list[str] = []
+    duration = max(0.0, float(edited_duration))
+    for key, count in counts.items():
+        if count < 3:
+            continue
+        category = categories.get(key, "whoosh")
+        others = {
+            candidate
+            for candidate in category_files.get(category, {key})
+            if candidate != key
+        }
+        other_lower = any(
+            counts.get(candidate, 0) < count for candidate in others
+        )
+        should_warn = bool(
+            other_lower
+            or (duration > 300.0 and count >= 5)
+            or (not others and duration <= 300.0)
+        )
+        if should_warn:
+            warnings.append(
+                f"audio_sfx_repeated_same_file:{labels.get(key, Path(key).name)}:{count}x"
+            )
+    return warnings
+
+
 def compute_sfx_aligned_start(
     visual_start_sec: float,
     visual_peak_frame_ms: int,
@@ -1275,12 +1457,6 @@ def apply_audio_project(
         audio_envelope=audio_envelope,
     )
     breath_points_sec: list[float] = []
-    if ducking_mode == "tight_adaptive":
-        breath_points_sec = [0.0, max(0.0, edited_duration - 0.8)]
-        grid = 90.0
-        while grid < edited_duration:
-            breath_points_sec.append(grid)
-            grid += 90.0
     _layout2_audio = int(getattr(job, "layout_version", 1) or 1) >= 2
     _layout_audio = ensure_project_layout(output) if _layout2_audio else None
     assets_dir = (
@@ -1322,21 +1498,21 @@ def apply_audio_project(
     warnings: list[str] = []
     if not target_reached:
         warnings.append("dialogue_lufs_target_not_reached")
-    _sfx_file_counts: dict[str, int] = {}
-    _sfx_file_labels: dict[str, str] = {}
-    for _placement, _local in resolved_sfx:
-        _key = os.path.normcase(str(_local.resolve()))
-        _sfx_file_counts[_key] = _sfx_file_counts.get(_key, 0) + 1
-        _sfx_file_labels.setdefault(_key, Path(_local).name)
-    for _key, _count in _sfx_file_counts.items():
-        if _count >= 3:
-            warnings.append(f"audio_sfx_repeated_same_file:{_sfx_file_labels[_key]}:{_count}x")
+    warnings.extend(
+        _sfx_repeated_file_warnings(
+            resolved_sfx,
+            catalog=catalog,
+            output=output,
+            bases=catalog_bases,
+            edited_duration=edited_duration,
+        )
+    )
 
     entries: list[AssetEntry] = []
     review_items: list[ReviewItem] = []
     used_ids: set[str] = set()
 
-    playlist_spans: dict[int, list[tuple[int, float, float, float, float]]] = {}
+    music_block_spans: dict[int, tuple[float, float]] = {}
     _multi_track_playlist = bool(
         len(resolved_music) >= 2
         and (
@@ -1345,28 +1521,21 @@ def apply_audio_project(
         )
     )
     if _multi_track_playlist:
-        _durations = [
-            float(probe_media(local).duration_sec) for _placement, local in resolved_music
-        ]
         _total_start = min(float(pl.start_sec) for pl, _loc in resolved_music)
         _total_end = max(
             float(pl.end_sec) if pl.end_sec != 0.0 else edited_duration
             for pl, _loc in resolved_music
         )
         _total_end = min(_total_end, edited_duration)
-        _playlist_segments = build_multi_track_music_segments(
-            _durations,
-            _total_start,
-            _total_end,
-            loop_fade_sec=0.05,
-            crossfade_sec=0.35,
-            fade_in_sec=float(resolved_music[0][0].fade_in_sec),
-            fade_out_sec=float(resolved_music[-1][0].fade_out_sec),
-            fps_num=profile.fps_num,
-            fps_den=profile.fps_den,
-        )
-        for _seg in _playlist_segments:
-            playlist_spans.setdefault(_seg[0], []).append(_seg)
+        _track_span = max(0.0, _total_end - _total_start) / len(resolved_music)
+        for _idx in range(len(resolved_music)):
+            _span_start = _total_start + _idx * _track_span
+            _span_end = (
+                _total_end
+                if _idx == len(resolved_music) - 1
+                else _span_start + _track_span
+            )
+            music_block_spans[_idx] = (_span_start, _span_end)
     _music_started = time.perf_counter()
     music_uids = [
         _unique_id(placement.asset_id, used_ids)
@@ -1386,39 +1555,8 @@ def apply_audio_project(
             dialogue_target_lufs,
             shared_cache_dir=shared_cache_dir,
         )
-        start_sec = float(placement.start_sec)
-        end_sec = (
-            float(placement.end_sec)
-            if placement.end_sec != 0.0
-            else edited_duration
-        )
-        end_sec = min(end_sec, edited_duration)
-        music_path = prepared
-        music_probe = probe
-        if (
-            music_index not in playlist_spans
-            and placement.loop
-            and float(probe.duration_sec) < 30.0
-            and end_sec - start_sec >= 60.0
-        ):
-            tiled_path = _tile_short_music_wav(
-                prepared,
-                assets_dir / f"{Path(prepared).stem}_tiled.wav",
-                min_tile_sec=60.0,
-                crossfade_sec=0.15,
-            )
-            with wave.open(str(tiled_path), "rb") as reader:
-                tiled_duration_sec = reader.getnframes() / float(
-                    reader.getframerate()
-                )
-            music_path = tiled_path
-            music_probe = probe.model_copy(
-                update={
-                    "path": str(tiled_path),
-                    "duration_sec": tiled_duration_sec,
-                }
-            )
-        return music_index, music_path, music_probe
+        music_index = int(music_index)
+        return music_index, prepared, probe
 
     music_jobs = [
         (music_index, placement, local, music_uids[music_index])
@@ -1464,99 +1602,131 @@ def apply_audio_project(
     for music_index, (placement, _local) in enumerate(resolved_music):
         uid = music_uids[music_index]
         music_path, music_probe = music_prepared[music_index]
-        start_sec = float(placement.start_sec)
-        end_sec = float(placement.end_sec) if placement.end_sec != 0.0 else edited_duration
-        end_sec = min(end_sec, edited_duration)
-        _in_playlist = music_index in playlist_spans
-        if _in_playlist:
-            raw_segments = playlist_spans[music_index]
-            segments = [(seg[1], seg[2], seg[3], seg[4]) for seg in raw_segments]
+        if music_index in music_block_spans:
+            start_sec, end_sec = music_block_spans[music_index]
         else:
-            segments = build_looped_music_segments(
-                start_sec,
+            start_sec = float(placement.start_sec)
+            end_sec = (
+                float(placement.end_sec)
+                if placement.end_sec != 0.0
+                else edited_duration
+            )
+            end_sec = min(end_sec, edited_duration)
+        block_duration = max(0.0, end_sec - start_sec)
+        if placement.loop and block_duration > 0.0:
+            if float(music_probe.duration_sec) < block_duration - 1e-6:
+                continuous_path = _render_continuous_music_wav(
+                    music_path,
+                    assets_dir / f"{uid}_tiled.wav",
+                    duration_sec=block_duration,
+                    crossfade_sec=1.5,
+                )
+                with wave.open(str(continuous_path), "rb") as reader:
+                    rendered_duration = reader.getnframes() / float(
+                        reader.getframerate()
+                    )
+                music_path = continuous_path
+                music_probe = music_probe.model_copy(
+                    update={
+                        "path": str(continuous_path),
+                        "duration_sec": rendered_duration,
+                    }
+                )
+        elif not placement.loop and block_duration > 0.0:
+            end_sec = min(
                 end_sec,
-                float(music_probe.duration_sec),
-                loop=placement.loop,
-                loop_fade_sec=0.05,
-                fps_num=profile.fps_num,
-                fps_den=profile.fps_den,
+                start_sec + float(music_probe.duration_sec),
             )
-        for index, segment in enumerate(segments):
-            seg_start, seg_end, seg_fade_in, seg_fade_out = segment
-            if _in_playlist:
-                fade_in_sec = seg_fade_in
-                fade_out_sec = seg_fade_out
-            else:
-                fade_in_sec = (
-                    placement.fade_in_sec if index == 0 else seg_fade_in
-                )
-                fade_out_sec = (
-                    placement.fade_out_sec
-                    if index == len(segments) - 1
-                    else seg_fade_out
-                )
-            effective_base_gain = max(
-                -48.0,
-                min(
-                    0.0,
-                    float(placement.base_gain_db)
-                    + float(getattr(placement, "gain_jitter_db", 0.0)),
-                ),
+            block_duration = max(0.0, end_sec - start_sec)
+        if block_duration <= 0.0:
+            continue
+        if _multi_track_playlist:
+            switch_fade = min(
+                0.35,
+                max(0.0, float(crossfade_sec)) / 2.0,
             )
-            keyframes = build_ducking_keyframes(
-                seg_start,
-                seg_end - seg_start,
-                speech_intervals,
-                fps_num=profile.fps_num,
-                fps_den=profile.fps_den,
-                base_gain_db=effective_base_gain,
-                duck_gain_db=float(placement.duck_gain_db),
-                ducking_mode=ducking_mode,
-                breath_points_sec=breath_points_sec,
-                audio_envelope=audio_envelope,
+            if switch_fade <= 0.0 and float(crossfade_sec) > 0.0:
+                switch_fade = 0.35
+            fade_in_sec = (
+                placement.fade_in_sec
+                if music_index == 0
+                else switch_fade
             )
-            music_timing = AssetTimingMeta(
-                duration_ms=int(round((seg_end - seg_start) * 1000.0)),
-                peak_frame_ms=0,
-                aspect=_aspect_preset_for_profile(profile),
-                has_alpha=False,
-                content_hash="",
+            fade_out_sec = (
+                placement.fade_out_sec
+                if music_index == len(resolved_music) - 1
+                else switch_fade
             )
-            entries.append(
-                AssetEntry(
-                    asset_id=_segment_id(uid, index, len(segments)),
-                    stage="audio",
-                    kind="music",
-                    path=str(music_path),
-                    start_sec=seg_start,
-                    end_sec=seg_end,
-                    duration_sec=seg_end - seg_start,
-                    provider=placement.provider,
-                    creator=placement.creator,
-                    license=placement.license,
-                    license_version=placement.license_version,
-                    source_url=_clean_source_url(placement.source_url),
-                    approved=placement.approved,
-                    meta={
-                        "source_in_frame": 0,
-                        "asset_duration_frames": _asset_frames(
-                            float(music_probe.duration_sec),
-                            profile,
-                        ),
-                        "sample_rate": music_probe.sample_rate,
-                        "channels": music_probe.channels,
-                        "fade_in_frames": _frames(fade_in_sec, profile),
-                        "fade_out_frames": _frames(
-                            fade_out_sec,
-                            profile,
-                        ),
-                        "volume_keyframes": keyframes,
-                        "timing": music_timing.model_dump(mode="json"),
-                        "peak_frame_ms": 0,
-                    },
-                )
+        else:
+            fade_in_sec = placement.fade_in_sec
+            fade_out_sec = placement.fade_out_sec
+        fade_in_sec = _clean_music_fade_seconds(fade_in_sec)
+        fade_out_sec = _clean_music_fade_seconds(fade_out_sec)
+        effective_base_gain = max(
+            -48.0,
+            min(
+                0.0,
+                float(placement.base_gain_db)
+                + float(getattr(placement, "gain_jitter_db", 0.0)),
+            ),
+        )
+        keyframes = build_ducking_keyframes(
+            start_sec,
+            block_duration,
+            speech_intervals,
+            fps_num=profile.fps_num,
+            fps_den=profile.fps_den,
+            base_gain_db=effective_base_gain,
+            duck_gain_db=float(placement.duck_gain_db),
+            ducking_mode=ducking_mode,
+            breath_points_sec=breath_points_sec,
+            audio_envelope=audio_envelope,
+        )
+        music_timing = AssetTimingMeta(
+            duration_ms=int(round(block_duration * 1000.0)),
+            peak_frame_ms=0,
+            aspect=_aspect_preset_for_profile(profile),
+            has_alpha=False,
+            content_hash="",
+        )
+        entries.append(
+            AssetEntry(
+                asset_id=_segment_id(uid, 0, 1),
+                stage="audio",
+                kind="music",
+                path=str(music_path),
+                start_sec=start_sec,
+                end_sec=end_sec,
+                duration_sec=block_duration,
+                provider=placement.provider,
+                creator=placement.creator,
+                license=placement.license,
+                license_version=placement.license_version,
+                source_url=_clean_source_url(placement.source_url),
+                approved=placement.approved,
+                meta={
+                    "source_in_frame": 0,
+                    "asset_duration_frames": _asset_frames(
+                        float(music_probe.duration_sec),
+                        profile,
+                    ),
+                    "sample_rate": music_probe.sample_rate,
+                    "channels": music_probe.channels,
+                    "fade_in_frames": _frames(fade_in_sec, profile),
+                    "fade_out_frames": _frames(
+                        fade_out_sec,
+                        profile,
+                    ),
+                    "volume_keyframes": keyframes,
+                    "timing": music_timing.model_dump(mode="json"),
+                    "peak_frame_ms": 0,
+                },
             )
-        if not any(start < end_sec and end > start_sec for start, end in speech_intervals):
+        )
+        if not any(
+            start < end_sec and end > start_sec
+            for start, end in speech_intervals
+        ):
             warnings.append("music_ducking_no_speech_intervals")
         review_items.append(
             ReviewItem(

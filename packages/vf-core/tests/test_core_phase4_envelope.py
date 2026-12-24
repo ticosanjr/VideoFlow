@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import wave
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -1160,9 +1161,7 @@ def test_crop_corners_propagation_and_z_hint_order(
     services = [props.get("mlt_service") for props in _filter_props(early_entry)]
     assert "avfilter.crop" in services
     assert "frei0r.c0rners" in services
-    assert "qtblend" in services
-    assert services.index("avfilter.crop") < services.index("qtblend")
-    assert services.index("frei0r.c0rners") < services.index("qtblend")
+    assert "qtblend" not in services
     for props in _filter_props(early_entry):
         assert "internal_added" not in props
 
@@ -3540,3 +3539,153 @@ def test_envelope_safe_area_guide_follows_profile_orientation(
         "safe_area landscape_16_9" not in comment
         for comment in safe_comments
     )
+
+
+def test_apply_v1_camera_fx_never_creates_sliver_under_045s() -> None:
+    profile = _profile()
+    min_frames = int(math.ceil(0.45 * 30.0))
+
+    def _clip(start: int, duration: int, source: int) -> KdenliveClipItem:
+        return KdenliveClipItem(
+            asset_id="source",
+            timeline_in_frame=start,
+            source_in_frame=source,
+            duration_frames=duration,
+            av_group_key="cut",
+        )
+
+    keyframes = [
+        {
+            "frame_offset": 0,
+            "x": 0,
+            "y": 0,
+            "width": profile.width,
+            "height": profile.height,
+            "opacity": 1.0,
+            "rotation": 0.0,
+        },
+        {
+            "frame_offset": 30,
+            "x": -64,
+            "y": -36,
+            "width": 1408,
+            "height": 792,
+            "opacity": 1.0,
+            "rotation": 0.0,
+        },
+    ]
+    near_start = _apply_v1_camera_fx(
+        KdenliveTrackSpec(
+            name="V1",
+            kind="video",
+            clips=[_clip(0, 60, 0), _clip(60, 60, 60)],
+        ),
+        [
+            {
+                "start_sec": 0.217,
+                "end_sec": 2.5,
+                "effect": "zoom_in",
+                "keyframes": keyframes,
+            }
+        ],
+        profile,
+    )
+    assert sum(clip.duration_frames for clip in near_start.clips) == 120
+    assert all(
+        clip.duration_frames >= min_frames for clip in near_start.clips
+    )
+
+    spill = _apply_v1_camera_fx(
+        KdenliveTrackSpec(
+            name="V1",
+            kind="video",
+            clips=[_clip(0, 90, 0), _clip(90, 60, 90)],
+        ),
+        [
+            {
+                "start_sec": 0.0,
+                "end_sec": 3.1,
+                "effect": "zoom_in",
+                "keyframes": keyframes,
+            }
+        ],
+        profile,
+    )
+    assert [clip.duration_frames for clip in spill.clips] == [90, 60]
+    assert spill.clips[0].transform_keyframes
+    assert not spill.clips[1].transform_keyframes
+
+    tiny_original = [_clip(0, 10, 0)]
+    short_clip = _apply_v1_camera_fx(
+        KdenliveTrackSpec(
+            name="V1",
+            kind="video",
+            clips=tiny_original,
+        ),
+        [
+            {
+                "start_sec": 0.0,
+                "end_sec": 0.3,
+                "effect": "zoom_in",
+                "keyframes": keyframes,
+            }
+        ],
+        profile,
+    )
+    assert [clip.duration_frames for clip in short_clip.clips] == [10]
+    assert not short_clip.clips[0].transform_keyframes
+
+
+def test_v2_broll_drops_identity_qtblend(
+    tmp_path: Path,
+) -> None:
+    timeline, base_path = _base_timeline(tmp_path)
+    source = Path(timeline.source_video)
+    broll_file = tmp_path / "identity_broll.mp4"
+    broll_file.write_bytes(b"identity broll")
+    broll = _manifest(
+        stage="broll",
+        base_video=str(source),
+        assets=[
+            AssetEntry(
+                asset_id="identity_broll",
+                stage="broll",
+                kind="video",
+                path=str(broll_file),
+                start_sec=0.0,
+                end_sec=1.0,
+                duration_sec=1.0,
+                z_hint=10,
+                meta={
+                    "transform_keyframes": [
+                        {
+                            "frame_offset": 0,
+                            "x": 0,
+                            "y": 0,
+                            "width": 1280,
+                            "height": 720,
+                            "opacity": 1.0,
+                            "rotation": 0.0,
+                        }
+                    ]
+                },
+            )
+        ],
+    )
+    manifest_path = _write_manifest(tmp_path, "broll_identity.json", broll)
+    _job, job_path = _job_state(
+        tmp_path,
+        base_timeline_path=base_path,
+        source_video=source,
+        manifests={"broll": str(manifest_path)},
+    )
+    output = tmp_path / "identity_broll.kdenlive"
+    compile_envelope_kdenlive(job_path, output)
+    assert validate_kdenlive_file(output)["ok"] is True
+    root = ET.parse(output).getroot()
+    _playlist, entry = _entry_for_resource(root, "identity_broll.mp4")
+    assert not [
+        props
+        for props in _filter_props(entry)
+        if props.get("mlt_service") == "qtblend"
+    ]

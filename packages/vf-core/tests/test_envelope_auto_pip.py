@@ -632,11 +632,13 @@ def test_v4_pip_closer_crop_centered_drawbox_order_and_validation(
             if "fade_from_black" in services
             else "fade_to_black"
         )
-        assert services.index(fade_service) < services.index("avfilter.crop")
         assert services.index("avfilter.crop") < services.index(
             "avfilter.drawbox"
         )
-        assert services.index("avfilter.drawbox") < services.index("qtblend")
+        assert services.index("avfilter.drawbox") < services.index(
+            fade_service
+        )
+        assert services.index(fade_service) < services.index("qtblend")
         crop_filter = next(
             props for props in filters
             if props.get("mlt_service") == "avfilter.crop"
@@ -654,6 +656,91 @@ def test_v4_pip_closer_crop_centered_drawbox_order_and_validation(
         color = str(drawbox_filter.get("av.color") or "")
         assert re.fullmatch(r"#[0-9A-Fa-f]{6}@0\.95", color)
         assert color == "#F59E0B@0.95"
+
+
+def test_v4_pip_baked_facepip_skips_duplicate_drawbox(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "source_baked.mp4"
+    source.write_bytes(b"source")
+    base, base_path = _base_timeline(tmp_path, source=source)
+    facepip = tmp_path / "short_derived_9x16_facepip_1.mkv"
+    facepip.write_bytes(b"baked facepip")
+    baked = tmp_path / "semantic_baked_pip.mp4"
+    baked.write_bytes(b"baked flag pip")
+    broll = AssetEntry(
+        asset_id="face_pip",
+        stage="broll",
+        kind="video",
+        path=str(facepip),
+        start_sec=1.0,
+        end_sec=3.0,
+        duration_sec=2.0,
+        z_hint=35,
+        approved=True,
+        meta={"role": "face_pip"},
+    )
+    baked_flag = AssetEntry(
+        asset_id="baked_flag_pip",
+        stage="broll",
+        kind="video",
+        path=str(baked),
+        start_sec=0.0,
+        end_sec=1.0,
+        duration_sec=1.0,
+        z_hint=35,
+        approved=True,
+        meta={"role": "face_pip", "baked_border": True},
+    )
+    manifest = StageManifest(
+        stage="broll",
+        base_video=str(source),
+        assets=[broll, baked_flag],
+        created_at_utc="2026-12-19T00:00:00Z",
+    )
+    manifest_path = tmp_path / "manifests" / "broll_baked.json"
+    write_json_atomic(manifest_path, manifest)
+    job = JobState(
+        job_id="baked-pip",
+        project_dir=str(tmp_path),
+        source_video=str(source),
+        base_video=str(source),
+        base_timeline_path=str(base_path),
+        completed_stages=["cut"],
+        manifests={"broll": str(manifest_path)},
+    )
+    job_path = tmp_path / "job_baked.json"
+    write_json_atomic(job_path, job)
+    output = tmp_path / "baked_pip.kdenlive"
+    compile_envelope_kdenlive(job_path, output)
+    assert validate_kdenlive_file(output)["ok"] is True
+    root = ET.parse(output).getroot()
+    pip_playlist_ids = {
+        str(track.get("producer") or "")
+        for tractor in root.findall("tractor")
+        if any(
+            prop.get("name") == "kdenlive:track_name"
+            and prop.text == "V4 PiP"
+            for prop in tractor.findall("property")
+        )
+        for track in tractor.findall("track")
+    }
+    pip_entries = [
+        entry
+        for playlist in root.findall("playlist")
+        if str(playlist.get("id") or "") in pip_playlist_ids
+        for entry in playlist.findall("entry")
+    ]
+    assert len(pip_entries) >= 2
+    for entry in pip_entries:
+        services = [
+            prop.text
+            for item in entry.findall("filter")
+            for prop in item.findall("property")
+            if prop.get("name") in {"kdenlive_id", "mlt_service"}
+            and prop.text
+        ]
+        assert "avfilter.drawbox" not in services
 
 
 def test_v4_pip_crop_geometry_720p_clamps_and_legacy_scene_map() -> None:

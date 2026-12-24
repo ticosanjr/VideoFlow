@@ -2027,3 +2027,78 @@ def test_protocol_needs_review_materializes_cache_and_resumes_hit(
     assert (work_two / "rms_10ms.npy").is_file()
     assert (work_two / "aligned_words.json").is_file()
     assert (work_two / "asr_shared" / "asr_fixture.json").is_file()
+
+
+def test_opening_block_protected_from_automatic_drop_without_retake(
+    tmp_path: Path,
+) -> None:
+    info = _fake_media(tmp_path, total_frames=2400)
+    opening = _word_clip(
+        1,
+        "abertura importante do video completo",
+        1.8,
+        5.5,
+    )
+    other = _word_clip(
+        2,
+        "outro assunto totalmente diferente aqui",
+        18.0,
+        21.0,
+    )
+    rms = np.full(8000, -20.0, dtype=np.float64)
+
+    def _apply(clips: list[models.AtomicClip], action: dict[str, object]):
+        build = planner_build._build_clip_plan(
+            media=info,
+            clips=clips,
+            rms_db_10ms=rms,
+        )
+        build.plan = build.plan.model_copy(
+            update={
+                "residual_repetitions": [
+                    models.ResidualRepetition(
+                        kind="aborted_clip",
+                        sentence_ids=[1],
+                        snippet="abertura",
+                        similarity=1.0,
+                        suggested_action=action,
+                    )
+                ]
+            }
+        )
+        return planner_build._auto_apply_safe_actions(
+            build,
+            build_kwargs={
+                "media": info,
+                "clips": clips,
+                "rms_db_10ms": rms,
+            },
+            base_drop=[],
+            base_trims=[],
+        )
+
+    blocked = _apply([opening, other], {"drop_clip_ids": [1]})
+    assert 1 not in blocked.plan.dropped_clip_ids
+    assert blocked.plan.auto_applied_actions == []
+    blocked_action = (
+        blocked.plan.residual_repetitions[0].suggested_action or {}
+    )
+    assert blocked_action.get("safe") is False
+    assert blocked_action.get("reason") == "opening_content_protected"
+
+    retake = _word_clip(
+        2,
+        "abertura importante do video completo",
+        10.0,
+        13.7,
+    )
+    allowed = _apply(
+        [opening, retake],
+        {
+            "drop_clip_ids": [1],
+            "keep_last_take": True,
+            "keep_last_take_clip_id": 2,
+        },
+    )
+    assert 1 in allowed.plan.dropped_clip_ids
+    assert 2 not in allowed.plan.dropped_clip_ids

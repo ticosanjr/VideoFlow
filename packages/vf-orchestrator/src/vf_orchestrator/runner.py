@@ -17,6 +17,7 @@ import subprocess
 import sys
 import threading
 import time
+import xml.etree.ElementTree as ET
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
@@ -411,14 +412,40 @@ def _dedupe_strings(values: Any) -> list[str]:
     return output
 
 
+_WARNING_STAGE_PREFIXES = (
+    "broll",
+    "decup",
+    "mograph",
+    "motion",
+    "audio",
+    "captions",
+    "shorts",
+    "plan",
+    "finalize",
+    "pipeline",
+    "vault",
+)
+
+
 def _normalize_prefixed_warning(text: str) -> str:
     cleaned = str(text or "").strip()
     if not cleaned:
         return ""
+    if cleaned.startswith("decup_convergence_warning:"):
+        return cleaned
     if cleaned.startswith("pipeline:"):
         remainder = cleaned[len("pipeline:") :].strip()
         if ":" in remainder:
             cleaned = remainder
+    first, separator, rest = cleaned.partition(":")
+    for stage in _WARNING_STAGE_PREFIXES:
+        prefix = f"{stage}_"
+        if first.startswith(prefix) and len(first) > len(prefix):
+            cleaned = (
+                f"{stage}:{first[len(prefix):]}"
+                f"{separator}{rest}"
+            )
+            break
     for _ in range(4):
         head, separator, tail = cleaned.partition(":")
         if not separator or not head or not tail:
@@ -445,6 +472,154 @@ def _dedupe_prefixed_warnings(values: Any) -> list[str]:
             seen.add(normalized)
             output.append(normalized)
     return output
+
+
+def _sha256_file_cached(path: Path, cache: dict[str, str]) -> str:
+    key = os.path.normcase(str(path))
+    cached = cache.get(key)
+    if cached is not None:
+        return cached
+    digest = ""
+    try:
+        hasher = hashlib.sha256()
+        with path.open("rb") as handle:
+            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                hasher.update(chunk)
+        digest = hasher.hexdigest()
+    except OSError:
+        digest = ""
+    cache[key] = digest
+    return digest
+
+
+def _broll_candidate_kind(
+    candidate: Mapping[str, Any],
+    default_kind: str = "any",
+) -> str:
+    raw = str(candidate.get("kind") or "").strip().lower()
+    if raw in {"video", "image"}:
+        return raw
+    if default_kind in {"video", "image"}:
+        return default_kind
+    return "video"
+
+
+class _BrollCandidateSelection:
+    """Project-wide B-roll uniqueness registry with an unused pool."""
+
+    def __init__(self) -> None:
+        self.used_candidate_ids: set[str] = set()
+        self.used_source_keys: set[str] = set()
+        self.hash_cache: dict[str, str] = {}
+        self._pool: list[tuple[dict[str, Any], str]] = []
+
+    def _identity(
+        self,
+        candidate: Mapping[str, Any],
+    ) -> tuple[str, set[str]]:
+        candidate_id = str(candidate.get("candidate_id") or "").strip()
+        source_keys: set[str] = set()
+        if candidate_id:
+            source_keys.add(f"id:{candidate_id}")
+        asset_id = candidate.get("asset_id")
+        if (
+            isinstance(asset_id, (int, float))
+            and not isinstance(asset_id, bool)
+            and int(asset_id) > 0
+        ):
+            source_keys.add(f"asset:{int(asset_id)}")
+        local_path_raw = str(candidate.get("local_path") or "").strip()
+        if local_path_raw:
+            local_path = Path(local_path_raw).expanduser()
+            try:
+                resolved = local_path.resolve()
+            except OSError:
+                resolved = local_path
+            source_keys.add(f"path:{os.path.normcase(str(resolved))}")
+            explicit_hash = str(
+                candidate.get("file_hash")
+                or candidate.get("content_hash")
+                or candidate.get("sha256")
+                or ""
+            ).strip()
+            if not explicit_hash and resolved.is_file():
+                explicit_hash = _sha256_file_cached(
+                    resolved,
+                    self.hash_cache,
+                )
+            if explicit_hash:
+                source_keys.add(f"hash:{explicit_hash}")
+        source_url = _valid_source_url(candidate.get("source_url"))
+        if source_url:
+            source_keys.add(f"url:{source_url}")
+        return candidate_id, source_keys
+
+    def _is_unused(
+        self,
+        candidate: Mapping[str, Any],
+        expected_kind: str,
+    ) -> bool:
+        kind = _broll_candidate_kind(candidate, expected_kind)
+        if expected_kind in {"video", "image"} and kind != expected_kind:
+            return False
+        candidate_id, source_keys = self._identity(candidate)
+        if candidate_id and candidate_id in self.used_candidate_ids:
+            return False
+        return not bool(source_keys & self.used_source_keys)
+
+    def remember(
+        self,
+        candidates: Sequence[Mapping[str, Any]],
+        *,
+        default_kind: str = "any",
+    ) -> None:
+        for raw in candidates:
+            if not isinstance(raw, Mapping):
+                continue
+            candidate = dict(raw)
+            if not (
+                str(candidate.get("local_path") or "")
+                or str(candidate.get("candidate_id") or "")
+            ):
+                continue
+            kind = _broll_candidate_kind(candidate, default_kind)
+            self._pool.append((candidate, kind))
+
+    def _consume(self, candidate: Mapping[str, Any]) -> dict[str, Any]:
+        selected = dict(candidate)
+        candidate_id, source_keys = self._identity(selected)
+        if candidate_id:
+            self.used_candidate_ids.add(candidate_id)
+        self.used_source_keys.update(source_keys)
+        return selected
+
+    def choose(
+        self,
+        candidates: Sequence[Mapping[str, Any]],
+        *,
+        expected_kind: str = "any",
+    ) -> dict[str, Any] | None:
+        for raw in candidates:
+            if not isinstance(raw, Mapping):
+                continue
+            if not self._is_unused(raw, expected_kind):
+                continue
+            return self._consume(raw)
+        for candidate, _kind in self._pool:
+            if not self._is_unused(candidate, expected_kind):
+                continue
+            return self._consume(candidate)
+        return None
+
+    def choose_from_pool(
+        self,
+        *,
+        expected_kind: str = "any",
+    ) -> dict[str, Any] | None:
+        return self.choose((), expected_kind=expected_kind)
+
+    def excluded_candidate_ids(self) -> list[str]:
+        return sorted(self.used_candidate_ids)
 
 
 def _normalize_validation_payload(
@@ -1175,14 +1350,17 @@ class StudioRunner:
     def _vault_env_for(
         self,
         vault_data_dir: str | Path | None,
-    ) -> dict[str, str] | None:
+    ) -> dict[str, str]:
+        env: dict[str, str] = {
+            "VF_PROBE_CACHE_DIR": self._probe_cache_dir(),
+        }
         raw = str(vault_data_dir or "").strip()
-        if not raw:
-            return None
-        path = Path(raw).expanduser()
-        if not path.is_absolute():
-            path = self.workspace_root / path
-        return {"VF_VAULT_DATA_DIR": str(path.resolve())}
+        if raw:
+            path = Path(raw).expanduser()
+            if not path.is_absolute():
+                path = self.workspace_root / path
+            env["VF_VAULT_DATA_DIR"] = str(path.resolve())
+        return env
 
     # ------------------------------------------------------------------
     # Public API
@@ -1905,6 +2083,14 @@ class StudioRunner:
     @staticmethod
     def _broll_shared_cache_dir() -> str:
         return str(resolve_shared_media_pool("broll"))
+
+    @staticmethod
+    def _audio_shared_cache_dir() -> str:
+        return str(resolve_shared_media_pool("audio"))
+
+    @staticmethod
+    def _probe_cache_dir() -> str:
+        return str(resolve_shared_media_pool("audio") / "probe_cache")
 
     def doctor(self, *, data_dir: str = "") -> dict[str, Any]:
         base = base_media_health()
@@ -4527,6 +4713,7 @@ class StudioRunner:
             )
             return
         placements: list[dict[str, Any]] = []
+        shared_cache_dir = self._broll_shared_cache_dir()
         if spec.broll_items:
             placements.extend(
                 self._prepare_broll_slot_metadata(
@@ -4572,30 +4759,26 @@ class StudioRunner:
                 if spec.allow_external_fallback
                 else "vault_only"
             )
-            shared_cache_dir = self._broll_shared_cache_dir()
-            for slot_index, raw_slot in enumerate(slots[:cap]):
-                if not isinstance(raw_slot, Mapping):
-                    continue
-                slot = dict(raw_slot)
-                queries = slot.get("suggested_queries")
-                query = (
-                    str(queries[0])
-                    if isinstance(queries, list) and queries
-                    else str(slot.get("anchor_word") or "b-roll")
-                )
-                kind = str(slot.get("recommended_kind") or "video")
-                if kind not in {"video", "image", "any"}:
-                    kind = "video"
+            selection = _BrollCandidateSelection()
+
+            def _search_auto_slot(
+                slot: Mapping[str, Any],
+                slot_index: int,
+                query_text: str,
+                kind_value: str,
+                *,
+                exclude_ids: Sequence[str] = (),
+            ) -> list[Mapping[str, Any]]:
                 search_cmd = self._worker_command(
                     "vf-broll",
                     "vf-broll",
                     "search",
                     "--query",
-                    query,
+                    query_text,
                     "--output-dir",
                     str(output_dir),
                     "--kind",
-                    kind,
+                    kind_value,
                     "--orientation",
                     orientation,
                     "--limit",
@@ -4609,12 +4792,20 @@ class StudioRunner:
                     "--context-text",
                     str(slot.get("spoken_context") or ""),
                 )
+                for excluded_id in list(dict.fromkeys(exclude_ids))[:32]:
+                    search_cmd.extend(
+                        ["--exclude-candidate-id", excluded_id]
+                    )
                 if pool_dir:
                     search_cmd.extend(["--local-media-dir", pool_dir])
                 if profile.local_broll_dir:
-                    search_cmd.extend(["--approved-dir", profile.local_broll_dir])
+                    search_cmd.extend(
+                        ["--approved-dir", profile.local_broll_dir]
+                    )
                 if spec.vault_data_dir:
-                    search_cmd.extend(["--vault-data-dir", spec.vault_data_dir])
+                    search_cmd.extend(
+                        ["--vault-data-dir", spec.vault_data_dir]
+                    )
                 search_cmd.append(
                     "--allow-external-fallback"
                     if spec.allow_external_fallback
@@ -4626,30 +4817,99 @@ class StudioRunner:
                     report.warnings.append(
                         f"broll_search_failed:{slot_index}:{exc.code}"
                     )
-                    continue
+                    return []
                 if search_payload.get("ok") is False:
-                    code = str(search_payload.get("error_code") or "broll_search_failed")
-                    report.warnings.append(f"broll_search_failed:{slot_index}:{code}")
-                    continue
+                    code = str(
+                        search_payload.get("error_code")
+                        or "broll_search_failed"
+                    )
+                    report.warnings.append(
+                        f"broll_search_failed:{slot_index}:{code}"
+                    )
+                    return []
                 report.warnings.extend(_payload_warnings(search_payload))
                 candidates = search_payload.get("candidates")
-                if not isinstance(candidates, list) or not candidates:
-                    report.warnings.append(f"broll_slot_unfilled:{slot_index}")
-                    continue
-                candidate = next(
-                    (
-                        item
-                        for item in candidates
-                        if isinstance(item, Mapping)
-                        and (
-                            str(item.get("local_path") or "")
-                            or str(item.get("candidate_id") or "")
-                        )
+                if not isinstance(candidates, list):
+                    return []
+                valid = [
+                    candidate
+                    for candidate in candidates
+                    if isinstance(candidate, Mapping)
+                    and (
+                        str(candidate.get("local_path") or "")
+                        or str(candidate.get("candidate_id") or "")
+                    )
+                ]
+                selection.remember(
+                    valid,
+                    default_kind=(
+                        kind_value
+                        if kind_value in {"video", "image"}
+                        else "any"
                     ),
-                    None,
+                )
+                return valid
+
+            for slot_index, raw_slot in enumerate(slots[:cap]):
+                if not isinstance(raw_slot, Mapping):
+                    continue
+                slot = dict(raw_slot)
+                queries = slot.get("suggested_queries")
+                query = (
+                    str(queries[0])
+                    if isinstance(queries, list) and queries
+                    else str(slot.get("anchor_word") or "b-roll")
+                )
+                kind = str(slot.get("recommended_kind") or "video")
+                if kind not in {"video", "image", "any"}:
+                    kind = "video"
+                candidates = _search_auto_slot(
+                    slot,
+                    slot_index,
+                    query,
+                    kind,
+                )
+                if not candidates:
+                    report.warnings.append(
+                        f"broll_slot_unfilled:{slot_index}"
+                    )
+                    continue
+                candidate = selection.choose(
+                    candidates,
+                    expected_kind=kind,
                 )
                 if candidate is None:
-                    report.warnings.append(f"broll_slot_unfilled:{slot_index}")
+                    candidate = selection.choose_from_pool(
+                        expected_kind=kind
+                    )
+                if candidate is None:
+                    for attempt in range(2):
+                        alternative_query = (
+                            query
+                            if attempt == 0
+                            else f"{query} alternate view".strip()
+                        )
+                        supplemental = _search_auto_slot(
+                            slot,
+                            slot_index,
+                            alternative_query,
+                            kind,
+                            exclude_ids=selection.excluded_candidate_ids(),
+                        )
+                        candidate = selection.choose(
+                            supplemental,
+                            expected_kind=kind,
+                        )
+                        if candidate is None:
+                            candidate = selection.choose_from_pool(
+                                expected_kind=kind
+                            )
+                        if candidate is not None:
+                            break
+                if candidate is None:
+                    report.warnings.append(
+                        f"broll_slot_unfilled:{slot_index}"
+                    )
                     continue
                 placement = self._build_broll_placement(
                     slot=slot,
@@ -4675,6 +4935,9 @@ class StudioRunner:
                 "--video",
                 str(self._abs_input_path(job.source_video)),
                 "--review",
+                "--shared-cache-dir",
+                shared_cache_dir,
+                "--forbid-any-source-reuse",
             )
             if profile.hide_v1 or profile.broll_coverage_mode == "full_cover":
                 apply_cmd.append("--full-cover")
@@ -4785,6 +5048,7 @@ class StudioRunner:
         pool_dir = self._broll_pool_dir(spec, inputs)
         orientation = self._plan_orientation(plan.aspect_preset)
         placements: list[dict[str, Any]] = []
+        selection = _BrollCandidateSelection()
         for raw_item in planned_items:
             item = dict(raw_item)
             slot_label = str(item.get("slot_id") or "")
@@ -4798,6 +5062,7 @@ class StudioRunner:
                 report=report,
                 pool_dir=pool_dir,
                 orientation=orientation,
+                selection=selection,
             )
             if candidate is None:
                 report.warnings.append(f"broll_slot_unfilled:{slot_label}")
@@ -4825,6 +5090,9 @@ class StudioRunner:
                 "--video",
                 str(self._abs_input_path(job.source_video)),
                 "--review",
+                "--shared-cache-dir",
+                self._broll_shared_cache_dir(),
+                "--forbid-any-source-reuse",
             )
             if profile.hide_v1 or profile.broll_coverage_mode == "full_cover":
                 apply_cmd.append("--full-cover")
@@ -5063,8 +5331,10 @@ class StudioRunner:
         report: StudioRunReport,
         pool_dir: str,
         orientation: str,
+        selection: _BrollCandidateSelection | None = None,
     ) -> dict[str, Any] | None:
         _ = job
+        state = selection or _BrollCandidateSelection()
         slot_label = str(item.get("slot_id") or "")
         query = str(item.get("query") or "").strip() or "b-roll"
         tags = [
@@ -5075,86 +5345,156 @@ class StudioRunner:
         vault_id = int(item.get("vault_asset_id") or 0)
         allow_fallback = bool(spec.allow_external_fallback)
         source_mode = "vault_first" if allow_fallback else "vault_only"
-        command = self._worker_command(
-            "vf-broll",
-            "vf-broll",
-            "search",
-            "--query",
-            query,
-            "--output-dir",
-            str(output_dir),
-            "--kind",
-            "any",
-            "--orientation",
-            orientation,
-            "--limit",
-            str(max(1, int(spec.broll_limit))),
-            "--source-mode",
-            source_mode,
-            "--shared-cache-dir",
-            self._broll_shared_cache_dir(),
-            "--job-state",
-            str(job_path),
-        )
-        if vault_id > 0:
-            command.extend(["--asset-id", str(vault_id)])
-        for tag in tags:
-            command.extend(["--required-tag", tag])
-        if pool_dir:
-            command.extend(["--local-media-dir", pool_dir])
-        if profile.local_broll_dir:
-            command.extend(["--approved-dir", profile.local_broll_dir])
-        if spec.vault_data_dir:
-            command.extend(["--vault-data-dir", spec.vault_data_dir])
-        command.append(
-            "--allow-external-fallback"
-            if allow_fallback
-            else "--no-external-fallback"
-        )
-        try:
-            payload = self._invoke(command)
-        except _cli_bridge.WorkerBridgeError as exc:
-            report.warnings.append(
-                f"broll_search_failed:{slot_label}:{exc.code}"
+        requested_kind = str(item.get("kind") or "any").strip().lower()
+        if requested_kind not in {"video", "image"}:
+            requested_kind = "any"
+        search_kind = requested_kind if requested_kind in {"video", "image"} else "any"
+        search_limit = max(1, int(spec.broll_limit))
+
+        def _run_search(
+            query_text: str,
+            *,
+            exclude_ids: Sequence[str] = (),
+        ) -> list[Mapping[str, Any]]:
+            command = self._worker_command(
+                "vf-broll",
+                "vf-broll",
+                "search",
+                "--query",
+                query_text,
+                "--output-dir",
+                str(output_dir),
+                "--kind",
+                search_kind,
+                "--orientation",
+                orientation,
+                "--limit",
+                str(search_limit),
+                "--source-mode",
+                source_mode,
+                "--shared-cache-dir",
+                self._broll_shared_cache_dir(),
+                "--job-state",
+                str(job_path),
             )
-            return None
-        if payload.get("ok") is False:
-            code = str(payload.get("error_code") or "broll_search_failed")
-            report.warnings.append(
-                f"broll_search_failed:{slot_label}:{code}"
+            if vault_id > 0:
+                command.extend(["--asset-id", str(vault_id)])
+            for tag in tags:
+                command.extend(["--required-tag", tag])
+            for excluded_id in list(dict.fromkeys(exclude_ids))[:32]:
+                command.extend(["--exclude-candidate-id", excluded_id])
+            if pool_dir:
+                command.extend(["--local-media-dir", pool_dir])
+            if profile.local_broll_dir:
+                command.extend(["--approved-dir", profile.local_broll_dir])
+            if spec.vault_data_dir:
+                command.extend(["--vault-data-dir", spec.vault_data_dir])
+            command.append(
+                "--allow-external-fallback"
+                if allow_fallback
+                else "--no-external-fallback"
             )
-            return None
-        report.warnings.extend(_payload_warnings(payload))
-        candidates = payload.get("candidates")
-        if not isinstance(candidates, list) or not candidates:
-            return None
-        valid = [
-            candidate
-            for candidate in candidates
-            if isinstance(candidate, Mapping)
-            and (
-                str(candidate.get("local_path") or "")
-                or str(candidate.get("candidate_id") or "")
+            try:
+                payload = self._invoke(command)
+            except _cli_bridge.WorkerBridgeError as exc:
+                report.warnings.append(
+                    f"broll_search_failed:{slot_label}:{exc.code}"
+                )
+                return []
+            if payload.get("ok") is False:
+                code = str(payload.get("error_code") or "broll_search_failed")
+                report.warnings.append(
+                    f"broll_search_failed:{slot_label}:{code}"
+                )
+                return []
+            report.warnings.extend(_payload_warnings(payload))
+            candidates = payload.get("candidates")
+            if not isinstance(candidates, list):
+                return []
+            valid = [
+                candidate
+                for candidate in candidates
+                if isinstance(candidate, Mapping)
+                and (
+                    str(candidate.get("local_path") or "")
+                    or str(candidate.get("candidate_id") or "")
+                )
+            ]
+            state.remember(
+                valid,
+                default_kind=(
+                    requested_kind
+                    if requested_kind in {"video", "image"}
+                    else "any"
+                ),
             )
-        ]
-        if not valid:
+            return valid
+
+        valid_candidates = _run_search(query)
+        if not valid_candidates:
             return None
         if vault_id > 0:
             matches = [
                 candidate
-                for candidate in valid
+                for candidate in valid_candidates
                 if self._candidate_asset_id(candidate) == vault_id
             ]
             if matches:
-                return dict(matches[0])
+                return state.choose(
+                    matches,
+                    expected_kind=requested_kind,
+                )
             mismatched = [
                 candidate
-                for candidate in valid
+                for candidate in valid_candidates
                 if self._candidate_asset_id(candidate) not in {0, vault_id}
             ]
             if mismatched:
                 return None
-        return dict(valid[0])
+            selected = state.choose(
+                valid_candidates,
+                expected_kind=requested_kind,
+            )
+            return selected
+        selected = state.choose(
+            valid_candidates,
+            expected_kind=requested_kind,
+        )
+        if selected is not None:
+            return selected
+        selected = state.choose_from_pool(expected_kind=requested_kind)
+        if selected is not None:
+            return selected
+        for attempt in range(2):
+            exclude_ids = state.excluded_candidate_ids()
+            alternative_query = (
+                query
+                if attempt == 0
+                else f"{query} alternate view".strip()
+            )
+            supplementary = _run_search(
+                alternative_query,
+                exclude_ids=exclude_ids,
+            )
+            state.remember(
+                supplementary,
+                default_kind=(
+                    requested_kind
+                    if requested_kind in {"video", "image"}
+                    else "any"
+                ),
+            )
+            selected = state.choose(
+                supplementary,
+                expected_kind=requested_kind,
+            )
+            if selected is None:
+                selected = state.choose_from_pool(
+                    expected_kind=requested_kind
+                )
+            if selected is not None:
+                return selected
+        return None
 
     @staticmethod
     def _build_planned_broll_placement(
@@ -5975,6 +6315,8 @@ class StudioRunner:
                     "2",
                     "--source-mode",
                     "vault_first" if audio_fallback else "vault_only",
+                    "--shared-cache-dir",
+                    self._audio_shared_cache_dir(),
                 )
                 if local_dir:
                     search_cmd.extend(["--local-audio-dir", local_dir])
@@ -6054,6 +6396,8 @@ class StudioRunner:
             profile.voice_polish,
             "--ducking-mode",
             profile.ducking_mode,
+            "--shared-cache-dir",
+            self._audio_shared_cache_dir(),
             "--review",
         )
         if music_items:
@@ -6210,6 +6554,8 @@ class StudioRunner:
             profile.voice_polish,
             "--ducking-mode",
             profile.ducking_mode,
+            "--shared-cache-dir",
+            self._audio_shared_cache_dir(),
             "--review",
         )
         music_path: Path | None = None
@@ -6304,6 +6650,8 @@ class StudioRunner:
             "2",
             "--source-mode",
             effective_source_mode,
+            "--shared-cache-dir",
+            self._audio_shared_cache_dir(),
         )
         if vault_id > 0:
             command.extend(["--asset-id", str(vault_id)])
@@ -7465,14 +7813,93 @@ class StudioRunner:
                 f"finalize_compile_fallback_existing:{type(exc).__name__}"
             )
         report.final_kdenlive_path = str(final_path.resolve())
-        validation = validate_final_project(
-            final_path,
-            job_path,
-            output_dir=output_dir,
-            require_zero_mp4=True,
-            write_reports=True,
-            strict_editorial=False,
-        )
+        parsed_root: ET.Element | None = None
+        kdenlive_report: dict[str, Any] | None = None
+        try:
+            parsed_root = ET.parse(final_path).getroot()
+            kdenlive_report = validate_kdenlive_file(
+                final_path,
+                parsed_root=parsed_root,
+            )
+        except (ET.ParseError, OSError, ValueError):
+            parsed_root = None
+            kdenlive_report = None
+
+        def _run_qa_contact_sheet() -> dict[str, Any]:
+            qa_kwargs: dict[str, Any] = {
+                "job_state_path": job_path,
+                "timeout_sec": float(spec.qa_timeout_sec),
+            }
+            try:
+                qa_params = inspect.signature(
+                    generate_qa_contact_sheet
+                ).parameters
+            except (TypeError, ValueError):
+                qa_params = {}
+            qa_accepts_kwargs = not qa_params or any(
+                parameter.kind == inspect.Parameter.VAR_KEYWORD
+                for parameter in qa_params.values()
+            )
+            if kdenlive_report is not None and (
+                qa_accepts_kwargs
+                or "prevalidated_kdenlive_report" in qa_params
+            ):
+                qa_kwargs["prevalidated_kdenlive_report"] = kdenlive_report
+            if parsed_root is not None and (
+                qa_accepts_kwargs or "parsed_project_root" in qa_params
+            ):
+                qa_kwargs["parsed_project_root"] = parsed_root
+            try:
+                return generate_qa_contact_sheet(
+                    final_path,
+                    output_dir,
+                    **qa_kwargs,
+                )
+            except Exception as exc:  # noqa: BLE001 - QA sheet is best-effort
+                qa_code = str(
+                    getattr(exc, "code", "") or type(exc).__name__
+                )
+                return {
+                    "ok": False,
+                    "error_code": qa_code,
+                    "message": str(exc),
+                }
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            qa_future = executor.submit(_run_qa_contact_sheet)
+            validate_kwargs: dict[str, Any] = {
+                "output_dir": output_dir,
+                "require_zero_mp4": True,
+                "write_reports": True,
+                "strict_editorial": False,
+            }
+            try:
+                validate_params = inspect.signature(
+                    validate_final_project
+                ).parameters
+            except (TypeError, ValueError):
+                validate_params = {}
+            validate_accepts_kwargs = not validate_params or any(
+                parameter.kind == inspect.Parameter.VAR_KEYWORD
+                for parameter in validate_params.values()
+            )
+            if parsed_root is not None and (
+                validate_accepts_kwargs or "parsed_root" in validate_params
+            ):
+                validate_kwargs["parsed_root"] = parsed_root
+            if kdenlive_report is not None and (
+                validate_accepts_kwargs
+                or "precomputed_kdenlive_report" in validate_params
+            ):
+                validate_kwargs["precomputed_kdenlive_report"] = (
+                    kdenlive_report
+                )
+            validation = validate_final_project(
+                final_path,
+                job_path,
+                **validate_kwargs,
+            )
+            qa_result = qa_future.result()
         validation, validation_changed = _normalize_validation_payload(
             validation
         )
@@ -7514,6 +7941,15 @@ class StudioRunner:
                     },
                 )
             report.warnings.append("final_validation_failed")
+        report.artifacts["qa_sheet"] = qa_result
+        if qa_result.get("ok") is True:
+            report.qa_sheet_path = str(qa_result.get("qa_sheet_path") or "")
+        else:
+            qa_code = str(qa_result.get("error_code") or "unknown")
+            if qa_code == "melt_not_found":
+                report.warnings.append("qa_sheet_skipped_melt_missing")
+            else:
+                report.warnings.append(f"qa_sheet_failed:{qa_code}")
         dashboard = build_project_dashboard_html(
             output_dir,
             job_state_path=job_path,
@@ -7526,31 +7962,6 @@ class StudioRunner:
         report.youtube_upload_path = str(Path(youtube).resolve())
         report.artifacts["dashboard"] = report.dashboard_path
         report.artifacts["youtube_upload"] = report.youtube_upload_path
-        try:
-            qa_result = generate_qa_contact_sheet(
-                final_path,
-                output_dir,
-                job_state_path=job_path,
-                timeout_sec=float(spec.qa_timeout_sec),
-            )
-        except Exception as exc:  # noqa: BLE001 - QA sheet is best-effort
-            qa_code = str(
-                getattr(exc, "code", "") or type(exc).__name__
-            )
-            qa_result = {
-                "ok": False,
-                "error_code": qa_code,
-                "message": str(exc),
-            }
-        report.artifacts["qa_sheet"] = qa_result
-        if qa_result.get("ok") is True:
-            report.qa_sheet_path = str(qa_result.get("qa_sheet_path") or "")
-        else:
-            qa_code = str(qa_result.get("error_code") or "unknown")
-            if qa_code == "melt_not_found":
-                report.warnings.append("qa_sheet_skipped_melt_missing")
-            else:
-                report.warnings.append(f"qa_sheet_failed:{qa_code}")
         if spec.render_melt:
             output_mp4 = output_dir / f"{stem}_final.mp4"
             try:
@@ -7872,6 +8283,9 @@ class StudioRunner:
         payload: dict[str, Any] | None = None
         caught: BaseException | None = None
         try:
+            env_extra = self._vault_env_extra
+            if env_extra is None:
+                env_extra = self._vault_env_for(None)
             payload = _call_runner(
                 self.worker_runner,
                 command,
@@ -7879,7 +8293,7 @@ class StudioRunner:
                 timeout_sec=(
                     timeout_sec if timeout_sec is not None else self.timeout_sec
                 ),
-                env_extra=self._vault_env_extra,
+                env_extra=env_extra,
             )
         except BaseException as exc:
             caught = exc

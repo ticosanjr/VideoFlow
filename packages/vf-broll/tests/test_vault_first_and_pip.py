@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+import numpy as np
 import pytest
 from PIL import Image
 from vf_core.contracts import (
@@ -38,7 +39,13 @@ from vf_broll.providers import search_broll
 
 def _png(path: Path, width: int = 1920, height: int = 1080) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
-    Image.new("RGB", (width, height), (30, 120, 200)).save(path, format="PNG")
+    yy, xx = np.mgrid[0:height, 0:width]
+    pattern = (((xx // 16 + yy // 16) % 2) * 36 - 18).astype(np.int16)
+    base = np.asarray((30, 120, 200), dtype=np.int16)
+    array = np.clip(base[None, None, :] + pattern[:, :, None], 0, 255).astype(
+        np.uint8
+    )
+    Image.fromarray(array, mode="RGB").save(path, format="PNG")
     return path
 
 

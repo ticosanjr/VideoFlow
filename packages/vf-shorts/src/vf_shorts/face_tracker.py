@@ -21,6 +21,7 @@ from PIL import Image
 from vf_core.ffmpeg import (
     CoreMediaError,
     MediaProbe,
+    decode_video_frame_rgb,
     find_ffmpeg,
     probe_media,
     run_ffmpeg_safe,
@@ -172,12 +173,15 @@ def _largest_rect(faces: Any) -> tuple[int, int, int, int] | None:
 def _detect_largest(cascade: Any, gray: Any) -> tuple[int, int, int, int] | None:
     if cascade is None:
         return None
-    faces = cascade.detectMultiScale(
-        gray,
-        scaleFactor=1.1,
-        minNeighbors=4,
-        minSize=(40, 40),
-    )
+    try:
+        faces = cascade.detectMultiScale(
+            gray,
+            scaleFactor=1.1,
+            minNeighbors=4,
+            minSize=(40, 40),
+        )
+    except Exception:  # noqa: BLE001 - OpenCV/cascade errors fall back
+        return None
     return _largest_rect(faces)
 
 
@@ -199,13 +203,16 @@ def _detect_largest_two_scales(
     if width <= 0 or height <= 0:
         return None
     scale = 1.5
-    upscaled = cv2.resize(
-        gray,
-        None,
-        fx=scale,
-        fy=scale,
-        interpolation=cv2.INTER_CUBIC,
-    )
+    try:
+        upscaled = cv2.resize(
+            gray,
+            None,
+            fx=scale,
+            fy=scale,
+            interpolation=cv2.INTER_CUBIC,
+        )
+    except Exception:  # noqa: BLE001 - resize failure falls back
+        return None
     rect = _detect_largest(cascade, upscaled)
     if rect is None:
         return None
@@ -215,6 +222,103 @@ def _detect_largest_two_scales(
         int(round(rect_y / scale)),
         max(1, int(round(rect_w / scale))),
         max(1, int(round(rect_h / scale))),
+    )
+
+
+def _numpy_saliency_detection(
+    image: Any,
+) -> tuple[float, float, float, float, str] | None:
+    """Pure-NumPy skin/edge saliency for one BGR frame.
+
+    Returns ``(cx, cy, bw, bh, kind)`` where ``kind`` is ``"skin"`` when
+    the YCbCr skin map dominates or ``"gradient"`` for edge saliency.
+    """
+    try:
+        array = np.asarray(image, dtype=np.float32)
+    except (TypeError, ValueError):
+        return None
+    if array.ndim != 3 or array.shape[2] < 3:
+        return None
+    height, width = array.shape[:2]
+    if width <= 0 or height <= 0:
+        return None
+    blue = array[:, :, 0]
+    green = array[:, :, 1]
+    red = array[:, :, 2]
+    cb = 128.0 - 0.168736 * red - 0.331264 * green + 0.5 * blue
+    cr = 128.0 + 0.5 * red - 0.418688 * green - 0.081312 * blue
+    skin = (
+        (cb >= 77.0)
+        & (cb <= 127.0)
+        & (cr >= 133.0)
+        & (cr <= 173.0)
+        & (red > 60.0)
+        & (green > 30.0)
+        & (blue > 15.0)
+    )
+    skin_fraction = float(skin.mean()) if skin.size else 0.0
+    gray = 0.299 * red + 0.587 * green + 0.114 * blue
+    grad_x = np.abs(np.diff(gray, axis=1, prepend=gray[:, :1]))
+    grad_y = np.abs(np.diff(gray, axis=0, prepend=gray[:1, :]))
+    gradient = grad_x + grad_y
+    grad_peak = float(gradient.max())
+    if not np.isfinite(grad_peak):
+        grad_peak = 0.0
+    if grad_peak < 6.0 and skin_fraction < 0.004:
+        return None
+    row_start = max(0, min(height - 1, int(round(height * 0.10))))
+    row_end = max(row_start + 1, min(height, int(round(height * 0.65)) + 1))
+    band = np.zeros((height, width), dtype=np.float32)
+    band[row_start:row_end, :] = 1.0
+    edge_weight = (
+        np.clip(gradient / max(grad_peak, 1.0), 0.0, 1.0)
+        if grad_peak > 0.0
+        else gradient
+    )
+    skin_weights = band * skin.astype(np.float32)
+    weights = band * (
+        skin_weights * 3.0 + edge_weight
+    )
+    total = float(weights.sum())
+    if not np.isfinite(total) or total <= 0.0:
+        return None
+    skin_total = float(skin_weights.sum())
+    kind = "skin" if skin_total > 0.0 and skin_total >= total * 0.25 else "gradient"
+    if kind == "skin":
+        weights = skin_weights
+        total = skin_total
+    col_weights = weights.sum(axis=0)
+    row_weights = weights.sum(axis=1)
+    cx_px = float(
+        (col_weights * np.arange(width, dtype=np.float64)).sum() / total
+    )
+    cy_px = float(
+        (row_weights * np.arange(height, dtype=np.float64)).sum() / total
+    )
+    active_cols = np.nonzero(
+        col_weights > max(float(col_weights.max()) * 0.12, 1e-6)
+    )[0]
+    active_rows = np.nonzero(
+        row_weights > max(float(row_weights.max()) * 0.12, 1e-6)
+    )[0]
+    bw = (
+        float(active_cols[-1] - active_cols[0] + 1) / float(width)
+        if active_cols.size
+        else 0.25
+    )
+    bh = (
+        float(active_rows[-1] - active_rows[0] + 1) / float(height)
+        if active_rows.size
+        else 0.30
+    )
+    cx = min(0.90, max(0.10, cx_px / float(width)))
+    cy = min(1.0, max(0.0, cy_px / float(height)))
+    return (
+        round(cx, 6),
+        round(cy, 6),
+        round(min(0.8, max(0.08, bw)), 6),
+        round(min(0.8, max(0.08, bh)), 6),
+        kind,
     )
 
 
@@ -766,6 +870,78 @@ def _read_frames_cv2(
     return frames
 
 
+def _read_frames_ffmpeg_rgb(
+    source: Path,
+    source_start_sec: float,
+    source_end_sec: float,
+    *,
+    expected_frames: int,
+    probe: MediaProbe | None = None,
+    deadline: float | None = None,
+) -> tuple[list[tuple[int, Any]], str]:
+    """Decode up to 4 uniform RGB frames via ``decode_video_frame_rgb``."""
+    frames: list[tuple[int, Any]] = []
+    try:
+        probed = probe if probe is not None else probe_media(source)
+        media_duration = max(0.0, float(probed.duration_sec or 0.0))
+    except (CoreMediaError, OSError, ValueError):
+        media_duration = 0.0
+    requested_start = max(0.0, float(source_start_sec))
+    requested_end = max(requested_start, float(source_end_sec))
+    if media_duration > 0.0:
+        safe_start = min(requested_start, max(0.0, media_duration - 0.15))
+        safe_end = min(requested_end, media_duration)
+    else:
+        safe_start = requested_start
+        safe_end = requested_end
+    if safe_end <= safe_start:
+        safe_end = safe_start + 0.05
+        if media_duration > 0.0:
+            safe_end = min(media_duration, safe_end)
+            if safe_end <= safe_start:
+                safe_start = max(0.0, media_duration - 0.15)
+                safe_end = max(safe_start + 0.01, media_duration)
+    upper = max(safe_start, safe_end - 0.10)
+    count = max(1, min(4, max(1, int(expected_frames or 1))))
+    if count <= 1 or upper <= safe_start:
+        timestamps = [(safe_start + upper) / 2.0]
+    else:
+        timestamps = [
+            safe_start + (upper - safe_start) * index / (count - 1)
+            for index in range(count)
+        ]
+    last_error = ""
+    for timestamp in timestamps:
+        if deadline is not None and time.monotonic() > deadline:
+            last_error = "face_tracking_timeout"
+            break
+        try:
+            rgb = decode_video_frame_rgb(
+                source,
+                float(timestamp),
+                width=FALLBACK_FRAME_WIDTH,
+                height=FALLBACK_FRAME_HEIGHT,
+            )
+        except Exception as exc:  # noqa: BLE001 - report decode failure
+            last_error = f"{type(exc).__name__}: {exc}"
+            continue
+        if rgb is None:
+            last_error = last_error or "ffmpeg_rgb_decode_none"
+            continue
+        try:
+            bgr = np.asarray(rgb, dtype=np.uint8)[:, :, ::-1].copy()
+        except (TypeError, ValueError):
+            last_error = "ffmpeg_rgb_invalid_array"
+            continue
+        if bgr.ndim != 3 or bgr.shape[0] <= 0 or bgr.shape[1] <= 0:
+            last_error = "ffmpeg_rgb_empty_frame"
+            continue
+        frames.append((len(frames), bgr))
+    if not frames and not last_error:
+        last_error = "ffmpeg_rgb_no_frames"
+    return frames, last_error
+
+
 def _segment_reason(method: str, stats: dict[str, Any]) -> str:
     if int(stats.get("frames_decoded") or 0) <= 0:
         return "no_frames_decoded"
@@ -846,6 +1022,8 @@ def _fallback_segment_tracking(
                 "manual_hint": manual_hint_for_tracking(TRACKING_CENTERED),
                 "cx_median": None,
                 "points": 0,
+                "decode_backend": "",
+                "decode_error": reason,
             }
         )
         edited_cursor = edited_start + seg_duration
@@ -891,6 +1069,8 @@ def _manual_segment_tracking(
                 "manual_hint": "",
                 "points": len(seg_points),
                 "cx_median": hint,
+                "decode_backend": "",
+                "decode_error": "",
             }
         )
         edited_cursor = edited_start + seg_duration
@@ -936,6 +1116,8 @@ def _track_points_in_range(
         "scene_map_hits": 0,
         "profile_hint_hits": 0,
         "variance": 0.0,
+        "decode_backend": "",
+        "decode_error": "",
     }
     range_duration = max(
         0.0,
@@ -972,28 +1154,42 @@ def _track_points_in_range(
             if cv2 is not None
             else None
         )
-        # Frames are decoded straight into RAM via VideoCapture; the
-        # temporary directory only hosts the progress heartbeat when
-        # no progress_dir was given (no frame PNGs are written).
-        frames = _read_frames_cv2(
-            source,
-            source_start_sec,
-            source_end_sec,
-            sample_fps,
-            deadline=deadline,
-            probe=probe,
-        )
+        decode_errors: list[str] = []
+        frames: list[tuple[int, Any]] = []
+        decode_backend = ""
+        if cv2 is not None:
+            try:
+                frames = _read_frames_cv2(
+                    source,
+                    source_start_sec,
+                    source_end_sec,
+                    sample_fps,
+                    deadline=deadline,
+                    probe=probe,
+                )
+            except Exception as exc:  # noqa: BLE001 - fallback takes over
+                frames = []
+                decode_errors.append(f"opencv:{type(exc).__name__}: {exc}")
+            if frames:
+                decode_backend = "opencv"
+            else:
+                decode_errors.append("opencv:no_frames_decoded")
         if not frames:
             stats["fallback_used"] = True
-            frames = _extract_frames_fallback(
+            frames, fallback_error = _read_frames_ffmpeg_rgb(
                 source,
-                ffmpeg,
-                source_start_sec=source_start_sec,
-                source_end_sec=source_end_sec,
-                sample_fps=sample_fps,
+                source_start_sec,
+                source_end_sec,
                 expected_frames=expected_frames,
                 probe=probe,
+                deadline=deadline,
             )
+            if frames:
+                decode_backend = "ffmpeg_rgb"
+            elif fallback_error:
+                decode_errors.append(f"ffmpeg_rgb:{fallback_error}")
+        stats["decode_backend"] = decode_backend
+        stats["decode_error"] = "; ".join(decode_errors)
         previous_gray: Any = None
         luma_total = 0.0
         for index, image in frames:
@@ -1115,16 +1311,28 @@ def _track_points_in_range(
                     counts[TRACKING_MOTION] += 1
                     stats["motion_hits"] += 1
             if point is None:
-                skin_center = _detect_skin_region(image)
-                if skin_center is not None:
+                saliency = _numpy_saliency_detection(image)
+                if saliency is not None:
+                    sal_cx, sal_cy, sal_bw, sal_bh, sal_kind = saliency
                     point = FaceTrackPoint(
                         time_sec=edited_start_sec + index / sample_fps,
-                        cx=skin_center[0],
-                        cy=skin_center[1],
+                        cx=sal_cx,
+                        cy=sal_cy,
+                        bw=sal_bw,
+                        bh=sal_bh,
+                        in_corner=_is_corner_position(
+                            sal_cx,
+                            sal_cy,
+                            sal_bw,
+                        ),
                         detected=True,
                     )
-                    counts[TRACKING_SKIN] += 1
-                    stats["skin_hits"] += 1
+                    if sal_kind == "skin":
+                        counts[TRACKING_SKIN] += 1
+                        stats["skin_hits"] += 1
+                    else:
+                        counts[TRACKING_MOTION] += 1
+                        stats["motion_hits"] += 1
             if (
                 point is None
                 and variance >= SALIENCY_VARIANCE_THRESHOLD
@@ -1503,6 +1711,10 @@ def track_speaker_from_segments_detailed(
                     else None
                 ),
                 "points": len(seg_points),
+                "decode_backend": str(
+                    seg_stats.get("decode_backend") or ""
+                ),
+                "decode_error": str(seg_stats.get("decode_error") or ""),
             }
         )
     # Fallback segments inherit the Short-wide robust face median

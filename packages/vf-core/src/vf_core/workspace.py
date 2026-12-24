@@ -949,6 +949,98 @@ _CHAPTER_BAD_START_WORDS = frozenset(
         "pronto",
         "ta",
         "ne",
+        "so",
+    }
+)
+
+_PT_TRAILING_STOPWORDS = {
+    "a",
+    "o",
+    "as",
+    "os",
+    "e",
+    "ou",
+    "mas",
+    "que",
+    "de",
+    "do",
+    "da",
+    "dos",
+    "das",
+    "em",
+    "no",
+    "na",
+    "nos",
+    "nas",
+    "para",
+    "pra",
+    "por",
+    "com",
+    "sem",
+    "se",
+    "te",
+    "me",
+    "lhe",
+    "um",
+    "uma",
+    "uns",
+    "umas",
+    "ao",
+    "aos",
+    "à",
+    "às",
+    "segundo",
+}
+_PT_TRAILING_STOPWORDS_FOLDED = frozenset(
+    {
+        "a",
+        "o",
+        "as",
+        "os",
+        "e",
+        "ou",
+        "mas",
+        "que",
+        "de",
+        "do",
+        "da",
+        "dos",
+        "das",
+        "em",
+        "no",
+        "na",
+        "nos",
+        "nas",
+        "para",
+        "pra",
+        "por",
+        "com",
+        "sem",
+        "se",
+        "te",
+        "me",
+        "lhe",
+        "um",
+        "uma",
+        "uns",
+        "umas",
+        "ao",
+        "aos",
+        "segundo",
+    }
+)
+_CHAPTER_FRAGMENT_INTERJECTIONS = frozenset(
+    {
+        "tudo",
+        "bem",
+        "ok",
+        "okay",
+        "certo",
+        "beleza",
+        "olha",
+        "veja",
+        "oi",
+        "ola",
     }
 )
 
@@ -967,45 +1059,74 @@ def _fold_chapter_token(token: str) -> str:
     return stripped.casefold().strip(_CHAPTER_TRAILING_PUNCTUATION)
 
 
+def _strip_trailing_stopwords(
+    text: str,
+    *,
+    min_words: int = 3,
+) -> str:
+    normalized = " ".join(str(text or "").split()).strip(
+        _CHAPTER_TRAILING_PUNCTUATION
+    )
+    while normalized:
+        normalized = normalized.rstrip(_CHAPTER_TRAILING_PUNCTUATION).strip()
+        words = _chapter_words(normalized)
+        if not words:
+            return ""
+        last = words[-1]
+        if _fold_chapter_token(last) not in _PT_TRAILING_STOPWORDS_FOLDED:
+            break
+        match = re.search(rf"{re.escape(last)}\s*$", normalized)
+        if match is None:
+            break
+        cut = normalized[: match.start()].rstrip(
+            _CHAPTER_TRAILING_PUNCTUATION
+        ).strip()
+        if not cut or cut == normalized:
+            return ""
+        normalized = cut
+    if len(_chapter_words(normalized)) < min_words:
+        return ""
+    return normalized.strip(_CHAPTER_TRAILING_PUNCTUATION).strip()
+
+
+def _chapter_is_fragmentary(text: str) -> bool:
+    normalized = " ".join(str(text or "").split()).strip()
+    words = _chapter_words(normalized)
+    if not words:
+        return True
+    first = _fold_chapter_token(words[0])
+    if first in {
+        "e",
+        "mas",
+        "que",
+        "ou",
+        "so",
+        "entao",
+    }:
+        return True
+    if first in _CHAPTER_FRAGMENT_INTERJECTIONS and len(words) <= 4:
+        return True
+    return False
+
+
 def _chapter_title(text: str) -> str:
     """Chapter title cut at a word boundary (<= 60 chars).
 
-    Never ends mid-word or on a dangling connector/preposition.
+    Never ends mid-word or on a dangling connector/preposition/stopword.
     """
     normalized = " ".join(str(text or "").split()).rstrip(
         _CHAPTER_TRAILING_PUNCTUATION
     )
     if len(normalized) <= 60:
-        return normalized or "Capítulo"
-    cut = normalized[:60]
-    boundary = cut.rfind(" ")
-    if boundary > 0:
-        cut = cut[:boundary]
-    cut = cut.rstrip(_CHAPTER_TRAILING_PUNCTUATION)
-    dangling = {
-        "de",
-        "da",
-        "do",
-        "e",
-        "em",
-        "para",
-        "com",
-        "que",
-        "a",
-        "o",
-        "os",
-        "as",
-        "um",
-        "uma",
-        "no",
-        "na",
-    }
-    while cut:
-        last = cut.rsplit(" ", 1)[-1].casefold().strip(",;:.")
-        if last not in dangling or " " not in cut:
-            break
-        cut = cut.rsplit(" ", 1)[0].rstrip(_CHAPTER_TRAILING_PUNCTUATION)
-    return cut.rstrip(_CHAPTER_TRAILING_PUNCTUATION) or "Capítulo"
+        cut = normalized
+    else:
+        cut = normalized[:60]
+        boundary = cut.rfind(" ")
+        if boundary > 0:
+            cut = cut[:boundary]
+        cut = cut.rstrip(_CHAPTER_TRAILING_PUNCTUATION)
+    trimmed = _strip_trailing_stopwords(cut, min_words=1)
+    return trimmed or "Capítulo"
 
 
 _CHAPTER_CTA_PHRASES = (
@@ -1061,11 +1182,16 @@ def _is_clean_chapter_candidate(
         return False
     if not allow_lowercase and _chapter_starts_lowercase(normalized):
         return False
+    if _chapter_is_fragmentary(normalized):
+        return False
     words = _chapter_words(normalized)
-    if len(words) < 4:
+    if len(words) < 3:
         return False
     first = _fold_chapter_token(words[0])
-    return first not in _CHAPTER_BAD_START_WORDS
+    if first in _CHAPTER_BAD_START_WORDS:
+        return False
+    trimmed = _strip_trailing_stopwords(normalized, min_words=3)
+    return bool(trimmed)
 
 
 def _clean_chapter_title(
@@ -1082,9 +1208,13 @@ def _clean_chapter_title(
     if not title or title.casefold() == "capítulo":
         return ""
     title = _capitalize_chapter_text(
-        title.rstrip(_CHAPTER_TRAILING_PUNCTUATION)
+        _strip_trailing_stopwords(title, min_words=3)
     )
-    if len(_chapter_words(title)) < 4:
+    if not title or title.casefold() == "capítulo":
+        return ""
+    if _chapter_is_fragmentary(title):
+        return ""
+    if len(_chapter_words(title)) < 3:
         return ""
     return title
 
@@ -1094,7 +1224,7 @@ def _select_clean_chapter_sentence(
     *,
     target_start: float,
     after_sec: float,
-    window_sec: float = 25.0,
+    window_sec: float = 35.0,
     allow_lowercase: bool = False,
 ) -> tuple[float, str] | None:
     best: tuple[float, float, str] | None = None
@@ -1137,9 +1267,10 @@ def _fallback_chapter_title(
         words = _chapter_words(normalized)
         if len(words) < 3:
             return ""
-    title = _chapter_title(
-        _capitalize_chapter_text(
-            normalized.rstrip(_CHAPTER_TRAILING_PUNCTUATION)
+    title = _capitalize_chapter_text(
+        _strip_trailing_stopwords(
+            _chapter_title(normalized),
+            min_words=3,
         )
     )
     if not title or title.casefold() == "capítulo":
@@ -1171,8 +1302,10 @@ def _select_fallback_chapter_sentence(
         if len(words) < 3:
             continue
         is_cta = _chapter_is_cta(text)
+        is_fragment = _chapter_is_fragmentary(text)
         candidates.append(
             (
+                not is_fragment,
                 not is_cta,
                 len(words),
                 -distance,
@@ -1182,7 +1315,9 @@ def _select_fallback_chapter_sentence(
         )
     if not candidates:
         return None
-    _non_cta, _word_count, _neg_distance, start, title = max(candidates)
+    _non_fragment, _non_cta, _word_count, _neg_distance, start, title = max(
+        candidates
+    )
     return start, title
 
 
@@ -1364,18 +1499,24 @@ def extract_chapters_from_job(
     chapters: list[tuple[str, str]] = [("00:00", "Início")]
     last_chapter_at = 0.0
     spacing = max(60.0, duration / 8.0)
-    for start, _text in sentences:
+    max_chapter_at = max(0.0, duration - 20.0)
+    eligible_sentences = [
+        (start, text)
+        for start, text in sentences
+        if start <= max_chapter_at + 1e-9
+    ]
+    for start, _text in eligible_sentences:
         if start - last_chapter_at < spacing or start <= 0:
             continue
         selected = _select_clean_chapter_sentence(
-            sentences,
+            eligible_sentences,
             target_start=start,
             after_sec=last_chapter_at,
             allow_lowercase=allow_lowercase,
         )
         if selected is None:
             selected = _select_fallback_chapter_sentence(
-                sentences,
+                eligible_sentences,
                 target_start=start,
                 after_sec=last_chapter_at,
                 window_sec=45.0,
@@ -1385,6 +1526,8 @@ def extract_chapters_from_job(
         else:
             chosen_start = start
             title = f"Parte {len(chapters)} — Continuação"
+        if chosen_start > max_chapter_at + 1e-9:
+            continue
         chapters.append((_chapter_stamp(chosen_start), title))
         last_chapter_at = chosen_start
     return chapters

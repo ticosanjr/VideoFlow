@@ -269,6 +269,266 @@ def _micro_drift_keyframes(
     return _dedupe_sorted(points)
 
 
+def _scaled_peak(target_scale: float, peak: float) -> float:
+    """Scale a default 1.14-based target by the requested intensity."""
+    base_span = PUNCH_IN_INTENSITY - 1.0
+    if base_span <= 0.0:
+        return 1.0
+    factor = (float(target_scale) - 1.0) / base_span
+    return max(1.0, 1.0 + (float(peak) - 1.0) * factor)
+
+
+def _curve_keyframes(
+    *,
+    duration: int,
+    width: int,
+    height: int,
+    peak: float,
+    samples: Sequence[tuple[int, float, float, float, float]],
+) -> list[dict[str, Any]]:
+    if duration <= 1:
+        return [_identity_keyframe(0, width=width, height=height)]
+    if duration == 2:
+        return [
+            _identity_keyframe(0, width=width, height=height),
+            _identity_keyframe(1, width=width, height=height),
+        ]
+    last = duration - 1
+    points: dict[int, dict[str, Any]] = {
+        0: _identity_keyframe(0, width=width, height=height),
+        last: _identity_keyframe(last, width=width, height=height),
+    }
+    for offset, target_scale, x_shift, y_shift, rotation in samples:
+        if offset <= 0 or offset >= last:
+            continue
+        scale = _scaled_peak(target_scale, peak)
+        points[int(offset)] = _rect_keyframe(
+            int(offset),
+            width=width,
+            height=height,
+            scale=scale,
+            x_shift=float(x_shift),
+            y_shift=float(y_shift),
+            rotation=float(rotation),
+        )
+    return _dedupe_sorted(list(points.values()))
+
+
+def _drift_pan_keyframes(
+    *,
+    duration: int,
+    width: int,
+    height: int,
+    fps: int,
+    peak: float,
+) -> list[dict[str, Any]]:
+    last = duration - 1
+    if last <= 0:
+        return [_identity_keyframe(0, width=width, height=height)]
+    if duration == 2:
+        return [
+            _identity_keyframe(0, width=width, height=height),
+            _identity_keyframe(1, width=width, height=height),
+        ]
+    ramp = _ramp_frames(duration, fps, max_sec=0.30)
+    offsets = {0, ramp, last - ramp, last}
+    for step in range(1, 6):
+        candidate = int(round(last * step / 6.0))
+        if ramp < candidate < last - ramp:
+            offsets.add(candidate)
+    scale = _scaled_peak(1.06, peak)
+    rect_w = max(2, int(round(width * scale)))
+    rect_h = max(2, int(round(height * scale)))
+    slack_x = max(0.0, float(rect_w - width))
+    slack_y = max(0.0, float(rect_h - height))
+    points: list[dict[str, Any]] = []
+    for offset in sorted(offsets):
+        if offset <= 0 or offset >= last:
+            points.append(
+                _identity_keyframe(offset, width=width, height=height)
+            )
+            continue
+        envelope = _edge_envelope(offset, last=last, ramp=ramp)
+        progress = float(offset) / float(last)
+        x_shift = (-slack_x / 2.0 + slack_x * progress) * envelope
+        y_shift = (-slack_y / 2.0 + slack_y * progress) * envelope
+        points.append(
+            _rect_keyframe(
+                offset,
+                width=width,
+                height=height,
+                scale=1.0 + (scale - 1.0) * envelope,
+                x_shift=x_shift,
+                y_shift=y_shift,
+            )
+        )
+    return _dedupe_sorted(points)
+
+
+def _style_keyframes(
+    effect: CameraFxKind,
+    *,
+    duration: int,
+    width: int,
+    height: int,
+    fps: int,
+    peak: float,
+) -> list[dict[str, Any]]:
+    if duration <= 1:
+        return [_identity_keyframe(0, width=width, height=height)]
+    last = duration - 1
+    samples: list[tuple[int, float, float, float, float]] = []
+
+    def add(
+        offset: int,
+        target_scale: float,
+        *,
+        x_shift: float = 0.0,
+        y_shift: float = 0.0,
+        rotation: float = 0.0,
+    ) -> None:
+        if 0 < int(offset) < last:
+            samples.append(
+                (
+                    int(offset),
+                    float(target_scale),
+                    float(x_shift),
+                    float(y_shift),
+                    float(rotation),
+                )
+            )
+
+    def add_fraction(
+        fraction: float,
+        target_scale: float,
+        *,
+        x_shift: float = 0.0,
+        y_shift: float = 0.0,
+        rotation: float = 0.0,
+    ) -> None:
+        add(
+            int(round(float(fraction) * last)),
+            target_scale,
+            x_shift=x_shift,
+            y_shift=y_shift,
+            rotation=rotation,
+        )
+
+    def frames(seconds: float) -> int:
+        return max(1, int(round(max(0.0, float(seconds)) * fps)))
+
+    if effect == "zoom_in":
+        for fraction in (0.10, 0.20, 0.30, 0.40, 0.50, 0.60, 0.70, 0.80, 0.85):
+            progress = fraction / 0.85
+            add_fraction(fraction, 1.0 + 0.14 * progress)
+        add_fraction(0.925, 1.0 + 0.14 * 0.45)
+    elif effect == "zoom_out":
+        attack = min(last - 1, frames(0.18))
+        add(attack, 1.14)
+        span = max(1, last - attack)
+        for progress in (0.15, 0.30, 0.45, 0.60, 0.75, 0.88):
+            offset = attack + int(round(span * progress))
+            add(offset, 1.14 - 0.14 * progress)
+    elif effect == "punch_in":
+        attack = min(last - 1, frames(0.12))
+        exit_start = max(attack, last - min(last - 1, frames(0.15)))
+        add(attack, 1.14)
+        add(exit_start, 1.14)
+        if exit_start < last - 1:
+            add(
+                (exit_start + last) // 2,
+                1.14 - 0.07,
+            )
+    elif effect == "punch_out":
+        attack = min(last - 1, frames(0.12))
+        step = max(attack + 1, min(last - 1, int(round(last * 0.50))))
+        exit_start = max(step, last - min(last - 1, frames(0.15)))
+        add(attack, 1.14)
+        add(step, 1.08)
+        add(exit_start, 1.08)
+        if exit_start < last - 1:
+            add((exit_start + last) // 2, 1.04)
+    elif effect == "drop_in":
+        attack = min(last - 1, frames(0.15))
+        settle = min(
+            last - 1,
+            attack + max(1, frames(0.12)),
+        )
+        exit_start = max(
+            settle,
+            last - min(last - 1, frames(0.25)),
+        )
+        add(attack, 1.14, y_shift=24.0)
+        add(settle, 1.10)
+        add(exit_start, 1.10)
+        if exit_start < last - 1:
+            add((exit_start + last) // 2, 1.05)
+    elif effect == "drop_out":
+        entrance = min(last - 1, frames(0.20))
+        add(entrance, 1.14, y_shift=-18.0)
+        span = max(1, last - entrance)
+        for progress in (0.25, 0.50, 0.75):
+            offset = entrance + int(round(span * progress))
+            add(
+                offset,
+                1.14 - 0.14 * progress,
+                y_shift=-18.0 * (1.0 - progress),
+            )
+    elif effect == "drop_in_slow_zoom_out":
+        impact = min(last - 1, frames(0.15))
+        add(impact, 1.14)
+        span = max(1, last - impact)
+        for progress in (0.20, 0.40, 0.60, 0.80):
+            offset = impact + int(round(span * progress))
+            add(offset, 1.14 - 0.14 * progress)
+    elif effect == "slow_zoom_in_drop_out":
+        ramp_end = max(1, min(last - 1, int(round(last * 0.85))))
+        for fraction in (0.10, 0.20, 0.30, 0.40, 0.50, 0.60, 0.70, 0.80):
+            offset = int(round(fraction * last))
+            add(offset, 1.0 + 0.14 * (fraction / 0.85))
+        add(ramp_end, 1.14)
+        if ramp_end < last - 1:
+            add((ramp_end + last) // 2, 1.07)
+    elif effect == "snap_zoom_in":
+        attack = min(last - 1, frames(0.20))
+        overshoot = min(last - 1, attack + max(1, frames(0.06)))
+        exit_start = max(
+            overshoot,
+            last - min(last - 1, frames(0.15)),
+        )
+        add(attack, 1.14)
+        add(overshoot, 1.10)
+        add(exit_start, 1.10)
+        if exit_start < last - 1:
+            add((exit_start + last) // 2, 1.05)
+    elif effect == "snap_zoom_out":
+        attack = min(last - 1, frames(0.10))
+        recuo = min(last - 1, attack + max(1, frames(0.25)))
+        add(attack, 1.18)
+        add(recuo, 1.04)
+        if recuo < last - 1:
+            add((recuo + last) // 2, 1.02)
+    elif effect == "jump_punch_in":
+        attack = min(last - 1, frames(0.08))
+        exit_start = max(
+            attack,
+            last - min(last - 1, frames(0.12)),
+        )
+        add(attack, 1.15)
+        add(exit_start, 1.15)
+        if exit_start < last - 1:
+            add((exit_start + last) // 2, 1.075)
+    else:
+        raise ValueError("unknown_camera_fx_effect")
+    return _curve_keyframes(
+        duration=duration,
+        width=width,
+        height=height,
+        peak=peak,
+        samples=samples,
+    )
+
+
 def build_camera_fx_keyframes(
     effect: CameraFxKind,
     *,
@@ -290,53 +550,21 @@ def build_camera_fx_keyframes(
         min(int(duration_frames), _max_camera_fx_frames(fps_value)),
     )
     peak = max(1.0, float(intensity))
-    if effect in {"zoom_in", "zoom_out"}:
-        return _pulse_keyframes(
-            peak,
-            duration=duration,
-            width=width,
-            height=height,
-            fps=fps_value,
-        )
-    if effect in {"drop_in", "drop_out"}:
-        return _pulse_keyframes(
-            peak,
-            duration=duration,
-            width=width,
-            height=height,
-            fps=fps_value,
-        )
-    if effect in {"drop_in_slow_zoom_out", "slow_zoom_in_drop_out"}:
-        return _pulse_keyframes(
-            peak,
-            duration=duration,
-            width=width,
-            height=height,
-            fps=fps_value,
-        )
-    if effect == "punch_in":
-        return _pulse_keyframes(
-            peak,
-            duration=duration,
-            width=width,
-            height=height,
-            fps=fps_value,
-        )
-    if effect == "punch_out":
-        return _pulse_keyframes(
-            peak,
-            duration=duration,
-            width=width,
-            height=height,
-            fps=fps_value,
-        )
-    if effect in {"drift_pan", "pan_left", "pan_right"}:
+    if effect in {"pan_left", "pan_right"}:
         return _pan_keyframes(
             effect,
             duration=duration,
             width=width,
             height=height,
             fps=fps_value,
+        )
+    if effect == "drift_pan":
+        return _drift_pan_keyframes(
+            duration=duration,
+            width=width,
+            height=height,
+            fps=fps_value,
+            peak=peak,
         )
     if effect == "micro_drift":
         return _micro_drift_keyframes(
@@ -345,34 +573,14 @@ def build_camera_fx_keyframes(
             height=height,
             fps=fps_value,
         )
-    if effect == "jump_punch_in":
-        return _pulse_keyframes(
-            1.15,
-            duration=duration,
-            width=width,
-            height=height,
-            fps=fps_value,
-            max_ramp_sec=0.25,
-        )
-    if effect == "snap_zoom_in":
-        return _pulse_keyframes(
-            1.14,
-            duration=duration,
-            width=width,
-            height=height,
-            fps=fps_value,
-            max_ramp_sec=0.20,
-        )
-    if effect == "snap_zoom_out":
-        return _pulse_keyframes(
-            1.18,
-            duration=duration,
-            width=width,
-            height=height,
-            fps=fps_value,
-            max_ramp_sec=0.25,
-        )
-    raise ValueError("unknown_camera_fx_effect")
+    return _style_keyframes(
+        effect,
+        duration=duration,
+        width=width,
+        height=height,
+        fps=fps_value,
+        peak=peak,
+    )
 
 _fold = fold_text
 

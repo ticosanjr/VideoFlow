@@ -100,7 +100,14 @@ def _make_red_square_png(path: Path) -> Path:
 
 
 def _make_small_png(path: Path, color: tuple[int, int, int]) -> Path:
-    Image.new("RGB", (800, 600), color).save(path, format="PNG")
+    width, height = 800, 600
+    yy, xx = np.mgrid[0:height, 0:width]
+    pattern = (((xx // 16 + yy // 16) % 2) * 36 - 18).astype(np.int16)
+    base = np.asarray(color, dtype=np.int16)
+    array = np.clip(base[None, None, :] + pattern[:, :, None], 0, 255).astype(
+        np.uint8
+    )
+    Image.fromarray(array, mode="RGB").save(path, format="PNG")
     return path
 
 
@@ -645,7 +652,7 @@ def test_broll_cumulative_kdenlive_and_melt(
     image_asset, video_asset = manifest.assets
     assert image_asset.kind == "image"
     assert image_asset.approved is True
-    assert len(image_asset.meta["transform_keyframes"]) == 2
+    assert len(image_asset.meta["transform_keyframes"]) >= 2
     assert (image_asset.meta["width"], image_asset.meta["height"]) == (
         1536,
         864,
@@ -3456,6 +3463,109 @@ def test_apply_broll_shared_cache_dir_reused_between_projects(
     ).stat().st_ino
 
 
+def test_apply_broll_shared_cache_dir_reuses_mkv_and_png(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vf_broll import pipeline as broll_pipeline
+
+    shared_cache = tmp_path / "explicit_shared_media_cache"
+    monkeypatch.delenv("VF_STUDIO_CACHE_DIR", raising=False)
+    monkeypatch.delenv("VF_STUDIO_DISABLE_SHARED_CACHE", raising=False)
+    base = _make_video(
+        tmp_path / "shared_both_base.mp4",
+        seconds=6.5,
+        color="blue",
+    )
+    clip = _make_video(
+        tmp_path / "shared_both_clip.mp4",
+        seconds=2.0,
+        color="red",
+    )
+    image = _make_small_png(
+        tmp_path / "shared_both_image.png",
+        (120, 80, 200),
+    )
+    job_path = _job_fixture(tmp_path, base, duration_sec=6.0)
+    placements = [
+        BrollPlacement(
+            asset_id="shared_video_clip",
+            local_path=str(clip),
+            kind="video",
+            start_sec=0.5,
+            end_sec=2.0,
+            motion="static",
+            fit_mode="cover",
+        ),
+        BrollPlacement(
+            asset_id="shared_image_clip",
+            local_path=str(image),
+            kind="image",
+            start_sec=2.1,
+            end_sec=3.4,
+            motion="static",
+            fit_mode="cover",
+        ),
+    ]
+    prepare_calls: list[str] = []
+    original_run = broll_pipeline.run_ffmpeg_safe
+
+    def counting_run(argv, **kwargs):
+        stage = str(kwargs.get("stage") or "")
+        if stage == "broll_prepare_video_clip":
+            prepare_calls.append(stage)
+        return original_run(argv, **kwargs)
+
+    monkeypatch.setattr(broll_pipeline, "run_ffmpeg_safe", counting_run)
+    first = apply_broll_project(
+        output_dir=tmp_path / "shared_both_out_1",
+        job_state_path=job_path,
+        placements=placements,
+        shared_cache_dir=shared_cache,
+    )
+    assert first.kdenlive_path
+    assert prepare_calls == ["broll_prepare_video_clip"]
+    cache_dir = shared_cache / "prepared_broll"
+    assert len(list(cache_dir.glob("*.mkv"))) == 1
+    assert len(list(cache_dir.glob("*.png"))) == 1
+
+    original_image_open = broll_pipeline.Image.open
+
+    def forbidden_image_open(*args, **kwargs):
+        raise AssertionError("PIL must not run on cached prepared PNG")
+
+    monkeypatch.setattr(broll_pipeline.Image, "open", forbidden_image_open)
+    second = apply_broll_project(
+        output_dir=tmp_path / "shared_both_out_2",
+        job_state_path=job_path,
+        placements=placements,
+        shared_cache_dir=shared_cache,
+    )
+    assert second.kdenlive_path
+    assert prepare_calls == ["broll_prepare_video_clip"]
+    monkeypatch.setattr(broll_pipeline.Image, "open", original_image_open)
+    first_manifest = read_json_model(
+        Path(first.manifest_path),
+        StageManifest,
+    )
+    second_manifest = read_json_model(
+        Path(second.manifest_path),
+        StageManifest,
+    )
+    for kind in ("video", "image"):
+        first_asset = next(
+            asset for asset in first_manifest.assets if asset.kind == kind
+        )
+        second_asset = next(
+            asset for asset in second_manifest.assets if asset.kind == kind
+        )
+        assert Path(first_asset.path).is_file()
+        assert Path(second_asset.path).is_file()
+        assert Path(first_asset.path).stat().st_ino == Path(
+            second_asset.path
+        ).stat().st_ino
+
+
 def test_apply_deduplicates_prepared_images_and_qimage_producer(
     tmp_path: Path,
 ) -> None:
@@ -3717,3 +3827,170 @@ def test_search_broll_batch_dedicated_kind_paginates_for_pool(
     assert len({item.candidate_id for item in items}) == len(items)
     assert "1" in seen_pages
     assert "2" in seen_pages
+
+
+def test_sparse_slots_580s_grid_first_min_and_max_gaps() -> None:
+    sentences: list[EditedSentence] = []
+    words_cycle = (
+        "cidade carro praia montanha",
+        "floresta cachorro bicicleta barco",
+        "comida cafe mesa janela",
+        "computador dados grafico tela",
+    )
+    for index, start in enumerate(range(5, 576, 12)):
+        text = words_cycle[index % len(words_cycle)]
+        tokens = text.split()
+        step = 3.0 / len(tokens)
+        sentences.append(
+            EditedSentence(
+                id=index,
+                edited_start_sec=float(start),
+                edited_end_sec=float(start) + 3.0,
+                source_start_sec=float(start),
+                source_end_sec=float(start) + 3.0,
+                text=text,
+                words=[
+                    EditedWord(
+                        word=token,
+                        edited_start_sec=float(start) + i * step,
+                        edited_end_sec=float(start) + (i + 1) * step,
+                        source_start_sec=float(start) + i * step,
+                        source_end_sec=float(start) + (i + 1) * step,
+                    )
+                    for i, token in enumerate(tokens)
+                ],
+            )
+        )
+    transcript = EditedTranscript(
+        source_video="/tmp/source580.mp4",
+        width=WIDTH,
+        height=HEIGHT,
+        fps_num=FPS,
+        fps_den=1,
+        edited_duration_sec=580.0,
+        sentences=sentences,
+    )
+    slots = suggest_broll_slots(transcript, max_slots=0)
+    assert len(slots) >= 2
+    assert 12.0 - 1e-9 <= slots[0].start_sec <= 25.0 + 1e-9
+    gaps = [
+        following.start_sec - previous.end_sec
+        for previous, following in zip(slots, slots[1:], strict=False)
+    ]
+    assert min(gaps) >= 3.0 - 1e-9
+    assert max(gaps) <= 35.0 + 1e-9
+
+
+def test_images_never_static_and_slide_in_drifts_after_entering(
+    tmp_path: Path,
+) -> None:
+    video = _make_video(tmp_path / "motion_base.mp4", seconds=6.5, color="blue")
+    job_path = _job_fixture(tmp_path, video, duration_sec=6.0)
+    image = _make_small_png(tmp_path / "motion_photo.png", (120, 60, 180))
+    motions = [
+        "static",
+        "slide_in_right",
+        "slide_in_bottom",
+        "zoom_in",
+    ]
+    placements = [
+        BrollPlacement(
+            asset_id=f"img_motion_{index}",
+            local_path=str(image),
+            kind="image",
+            start_sec=0.4 + index * 1.3,
+            end_sec=1.5 + index * 1.3,
+            motion=motion,  # type: ignore[arg-type]
+            fit_mode="cover",
+        )
+        for index, motion in enumerate(motions)
+    ]
+    result = apply_broll_project(
+        output_dir=tmp_path / "motion_out",
+        job_state_path=job_path,
+        placements=placements,
+        allow_duplicates=True,
+    )
+    manifest = read_json_model(Path(result.manifest_path), StageManifest)
+    image_assets = [asset for asset in manifest.assets if asset.kind == "image"]
+    assert len(image_assets) == len(motions)
+    frame_enter = int(round(0.30 * FPS))
+    for asset in image_assets:
+        meta = asset.meta or {}
+        motion = str(meta.get("motion") or "")
+        assert motion != "static"
+        keyframes = list(meta.get("transform_keyframes") or [])
+        assert len(keyframes) >= 2
+        all_rects = {
+            (
+                int(item["x"]),
+                int(item["y"]),
+                int(item["width"]),
+                int(item["height"]),
+            )
+            for item in keyframes
+        }
+        assert len(all_rects) >= 2
+        if motion.startswith("slide_in"):
+            post_enter = {
+                (
+                    int(item["x"]),
+                    int(item["y"]),
+                    int(item["width"]),
+                    int(item["height"]),
+                )
+                for item in keyframes
+                if int(item.get("frame_offset") or 0) >= frame_enter
+            }
+            assert len(post_enter) >= 2
+
+
+def test_flat_png_rejected_and_next_candidate_promoted(
+    tmp_path: Path,
+) -> None:
+    video = _make_video(tmp_path / "quality_base.mp4", seconds=6.5, color="blue")
+    job_path = _job_fixture(tmp_path, video, duration_sec=6.0)
+    flat = tmp_path / "flat.png"
+    Image.new("RGB", (800, 600), (128, 128, 128)).save(flat, format="PNG")
+    bad = BrollPlacement(
+        asset_id="img_quality",
+        candidate_id="flat-candidate",
+        local_path=str(flat),
+        kind="image",
+        start_sec=0.5,
+        end_sec=2.5,
+        motion="zoom_in",
+        fit_mode="cover",
+    )
+    with pytest.raises(ValueError, match="broll_image_placeholder_rejected"):
+        apply_broll_project(
+            output_dir=tmp_path / "quality_reject",
+            job_state_path=job_path,
+            placements=[bad],
+        )
+    good = _make_small_png(tmp_path / "good_photo.png", (40, 160, 90))
+    promoted = bad.model_copy(
+        update={
+            "alternatives": [
+                {
+                    "candidate_id": "good-candidate",
+                    "local_path": str(good),
+                    "title": "Good photo",
+                    "provider": "local",
+                }
+            ]
+        }
+    )
+    result = apply_broll_project(
+        output_dir=tmp_path / "quality_promote",
+        job_state_path=job_path,
+        placements=[promoted],
+    )
+    assert any(
+        warning.startswith("broll_image_placeholder_rejected:")
+        for warning in result.warnings
+    )
+    manifest = read_json_model(Path(result.manifest_path), StageManifest)
+    image_assets = [asset for asset in manifest.assets if asset.kind == "image"]
+    assert len(image_assets) == 1
+    assert Path(image_assets[0].path).is_file()

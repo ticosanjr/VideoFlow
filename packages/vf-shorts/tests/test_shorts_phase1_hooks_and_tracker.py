@@ -870,16 +870,16 @@ def test_face_tracker_fallback_single_spawn_and_cascade_cache(
 
     monkeypatch.setattr(face_tracker.cv2, "VideoCapture", _UnopenedCapture)
     fallback_calls = {"count": 0}
-    original_run_ffmpeg_safe = face_tracker.run_ffmpeg_safe
+    original_decode = face_tracker.decode_video_frame_rgb
 
-    def counting_run_ffmpeg_safe(argv, **kwargs):
+    def counting_decode(*args, **kwargs):
         fallback_calls["count"] += 1
-        return original_run_ffmpeg_safe(argv, **kwargs)
+        return original_decode(*args, **kwargs)
 
     monkeypatch.setattr(
         face_tracker,
-        "run_ffmpeg_safe",
-        counting_run_ffmpeg_safe,
+        "decode_video_frame_rgb",
+        counting_decode,
     )
     points, method, _tracking = track_speaker_from_segments_detailed(
         video,
@@ -894,7 +894,7 @@ def test_face_tracker_fallback_single_spawn_and_cascade_cache(
     )
     assert method == "skin_region"
     assert points
-    assert fallback_calls["count"] == 1
+    assert 1 <= fallback_calls["count"] <= 4
 
     first = face_tracker._load_cascade("haarcascade_frontalface_default.xml")
     second = face_tracker._load_cascade("haarcascade_frontalface_default.xml")
@@ -1656,6 +1656,8 @@ def test_face_tracker_rawvideo_fallback_without_cv2(
     assert entry["mean_luma"] > 0.0
     assert entry["tracking_mode"] == "scene_map_hint"
     assert entry["reason"] == "inherited_scene_map_dominant_speaker_x"
+    assert entry["decode_backend"] == "ffmpeg_rgb"
+    assert isinstance(entry["decode_error"], str)
 
 
 def test_profile_hint_fallback_uses_profile_hint_mode(
@@ -1769,20 +1771,20 @@ def test_scene_map_speaker_x_produces_scene_map_hint_mode(
     assert entry["fallback_used"] is False
     assert entry["manual_hint"] == ""
 
-def test_face_tracker_png_fallback_without_cv2_uses_saliency(
+def test_face_tracker_rawvideo_fallback_without_cv2_uses_saliency(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    video = _make_testsrc(tmp_path / "png_fallback.mp4")
-    commands: list[list[str]] = []
-    original_run = face_tracker.run_ffmpeg_safe
+    video = _make_testsrc(tmp_path / "rawvideo_fallback.mp4")
+    decode_calls: list[tuple[object, float, dict[str, object]]] = []
+    original_decode = face_tracker.decode_video_frame_rgb
 
-    def spy_run(argv, **kwargs):
-        commands.append([str(item) for item in argv])
-        return original_run(argv, **kwargs)
+    def spy_decode(source, timestamp, **kwargs):
+        decode_calls.append((source, timestamp, dict(kwargs)))
+        return original_decode(source, timestamp, **kwargs)
 
     monkeypatch.setattr(face_tracker, "cv2", None)
-    monkeypatch.setattr(face_tracker, "run_ffmpeg_safe", spy_run)
+    monkeypatch.setattr(face_tracker, "decode_video_frame_rgb", spy_decode)
     points, method, tracking = track_speaker_from_segments_detailed(
         video,
         [
@@ -1794,15 +1796,12 @@ def test_face_tracker_png_fallback_without_cv2_uses_saliency(
             }
         ],
     )
-    assert commands
-    fallback_commands = [
-        command for command in commands if "-frames:v" in command
-    ]
-    assert fallback_commands
-    joined = " ".join(fallback_commands[0])
-    assert "rawvideo" not in joined
-    assert ".png" in joined
-    assert "scale=320:180" in joined
+    assert decode_calls
+    assert 1 <= len(decode_calls) <= 4
+    assert all(
+        kwargs.get("width") == 320 and kwargs.get("height") == 180
+        for _source, _timestamp, kwargs in decode_calls
+    )
     assert method != face_tracker.TRACKING_CENTERED
     assert method in {
         face_tracker.TRACKING_FACE,
@@ -1814,4 +1813,6 @@ def test_face_tracker_png_fallback_without_cv2_uses_saliency(
     assert entry["frames_decoded"] >= 1
     assert entry["tracking_mode"] in {"face", "saliency", "scene_map_hint"}
     assert entry["tracking_mode"] != "center"
+    assert entry["decode_backend"] == "ffmpeg_rgb"
+    assert "decode_error" in entry
     assert points

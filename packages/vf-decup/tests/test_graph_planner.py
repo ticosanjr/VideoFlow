@@ -1823,6 +1823,181 @@ def test_split_internal_dead_silences_clears_2180ms_and_keeps_breath() -> None:
     assert kept[0].audio_source_out_sample == breath_segment.audio_source_out_sample
 
 
+def test_plan_probes_unchecked_long_silent_gaps_on_non_dry_run(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _media_info, _graph, work = _single_word_graph(
+        tmp_path,
+        [
+            ("alfa", 0, 48000),
+            ("beta", 40 * models.SAMPLE_RATE, 41 * models.SAMPLE_RATE),
+        ],
+        total_frames=1800,
+        separate_clips=True,
+    )
+    calls: list[tuple[str, float, float]] = []
+
+    def probe(
+        video_path: str,
+        start_sec: float,
+        end_sec: float,
+    ) -> tuple[float | None, str]:
+        calls.append((video_path, start_sec, end_sec))
+        return 6.0, "active_visual_broll"
+
+    monkeypatch.setattr(planner, "probe_gap_visual_activity", probe)
+    plan = planner.build_cut_plan(
+        work,
+        aggressiveness="balanced",
+        inspect_long_gaps=False,
+        auto_drop_hallucinations=False,
+        dry_run=False,
+    )
+    assert plan.long_silent_gaps
+    assert calls
+    assert all(
+        gap.visual_kind == "active_visual_broll"
+        and gap.visual_kind != "unchecked"
+        for gap in plan.long_silent_gaps
+    )
+
+
+def test_trim_boundary_concatenated_silences_reduces_700ms_to_520ms() -> None:
+    first = _cut_segment_for_split(
+        duration_sec=1.2,
+        first_word_sec=0.05,
+        last_word_sec=0.85,
+    )
+    second_base = _cut_segment_for_split(
+        duration_sec=1.2,
+        first_word_sec=0.35,
+        last_word_sec=1.10,
+    )
+    second = second_base.model_copy(
+        update={
+            "source_in_frame": 36,
+            "source_out_frame": 72,
+            "timeline_in_frame": 36,
+            "timeline_out_frame": 72,
+            "audio_source_in_sample": 57600,
+            "audio_source_out_sample": 115200,
+            "audio_timeline_in_sample": 57600,
+            "audio_timeline_out_sample": 115200,
+            "first_word_start_sample": 57600 + 16800,
+            "last_word_end_sample": 57600 + 52800,
+        }
+    )
+    rms = np.full(240, -20.0, dtype=np.float64)
+    rms[85:120] = -60.0
+    rms[120:155] = -60.0
+    trimmed = planner._trim_boundary_concatenated_silences(
+        [first, second],
+        rms,
+    )
+    assert len(trimmed) == 2
+    assert trimmed[0].audio_source_out_sample < first.audio_source_out_sample
+    assert trimmed[1].audio_source_in_sample > second.audio_source_in_sample
+    assert trimmed[0].audio_source_out_sample >= first.last_word_end_sample
+    assert trimmed[1].audio_source_in_sample <= second.first_word_start_sample
+    threshold = (
+        graph_module.estimate_noise_floor_db(rms)
+        + planner.DEAD_SILENCE_ACOUSTIC_MARGIN_DB
+    )
+    silent_mask = np.isfinite(rms) & (rms <= threshold)
+    remaining = planner._segment_edge_silence_samples(
+        trimmed[0],
+        silent_mask,
+        leading=False,
+    ) + planner._segment_edge_silence_samples(
+        trimmed[1],
+        silent_mask,
+        leading=True,
+    )
+    assert remaining <= int(round(0.520 * models.SAMPLE_RATE)) + 1
+
+
+def test_balanced_retake_requires_85pct_coverage_and_90pct_duration() -> None:
+    candidate_tokens = [
+        "alfa",
+        "beta",
+        "gama",
+        "delta",
+        "epsilon",
+        "zeta",
+        "eta",
+        "theta",
+        "iota",
+        "kappa",
+    ]
+    keeper_tokens = candidate_tokens[:8]
+
+    def _nodes(
+        clip_id: int,
+        tokens: list[str],
+        start: int,
+        *,
+        word_len: int = 4800,
+    ) -> list[models.WordNode]:
+        result: list[models.WordNode] = []
+        for index, token in enumerate(tokens):
+            word_start = start + index * word_len
+            result.append(
+                _node(
+                    len(result) + clip_id * 100,
+                    token,
+                    word_start,
+                    word_start + word_len,
+                    clip_id=clip_id,
+                    index_in_clip=index,
+                )
+            )
+        return result
+
+    candidate = _nodes(1, candidate_tokens, 24000)
+    keeper = _nodes(2, keeper_tokens, 120000)
+    clips = [
+        _clip(1, candidate, retake_group=1),
+        _clip(2, keeper, retake_group=1),
+    ]
+    word_nodes = [
+        word.model_copy(update={"word_id": index})
+        for index, word in enumerate([*candidate, *keeper])
+    ]
+    assert (
+        planner._auto_drop_retakes(
+            word_nodes,
+            clips,
+            set(),
+            aggressiveness="balanced",
+        )
+        == 0
+    )
+    assert all(not word.dropped for word in word_nodes)
+
+    short_keeper = _nodes(4, candidate_tokens, 120000, word_len=2400)
+    clips_short = [
+        _clip(3, _nodes(3, candidate_tokens, 24000), retake_group=2),
+        _clip(4, short_keeper, retake_group=2),
+    ]
+    short_nodes = [
+        word.model_copy(update={"word_id": index})
+        for index, word in enumerate(
+            [*_nodes(3, candidate_tokens, 24000), *short_keeper]
+        )
+    ]
+    assert (
+        planner._auto_drop_retakes(
+            short_nodes,
+            clips_short,
+            set(),
+            aggressiveness="balanced",
+        )
+        == 0
+    )
+    assert all(not word.dropped for word in short_nodes)
+
+
 def test_balanced_retake_drop_preserves_unique_content_words() -> None:
     shared = [
         f"compartilhada{index}" + "x" * 90
