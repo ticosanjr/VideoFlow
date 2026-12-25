@@ -10,8 +10,10 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import http.client
 import json
 import os
+import shutil
 import subprocess
 import sys
 import urllib.request
@@ -26,6 +28,8 @@ MATTE_URL = (
     "v0.0.0/u2net_human_seg.onnx"
 )
 _APPROVED_KINDS = ("sfx", "music", "broll")
+_MAX_MATTE_BYTES = 512 * 1024 * 1024
+_STREAM_CHUNK_BYTES = 65_536
 
 
 def matte_cache_path() -> Path:
@@ -48,7 +52,38 @@ def _default_http_get(url: str, dest: Path) -> None:
         url, headers={"User-Agent": "vf-studio-fetch-assets"}
     )
     with urllib.request.urlopen(request, timeout=300) as response:
-        dest.write_bytes(response.read())
+        final_url = str(response.geturl() or "").lower()
+        if not final_url.startswith(("http://", "https://")):
+            raise ValueError("matte_invalid_redirect")
+        length_raw = response.headers.get("Content-Length")
+        if length_raw is not None:
+            try:
+                length = int(length_raw)
+            except (TypeError, ValueError):
+                length = 0
+            if length > _MAX_MATTE_BYTES:
+                raise ValueError("matte_download_too_large")
+        total = 0
+        with dest.open("wb") as handle:
+            while True:
+                chunk = response.read(_STREAM_CHUNK_BYTES)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > _MAX_MATTE_BYTES:
+                    raise ValueError("matte_download_too_large")
+                handle.write(chunk)
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        while True:
+            chunk = handle.read(_STREAM_CHUNK_BYTES)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def init_approved(root: Path | None = None) -> dict[str, Any]:
@@ -83,6 +118,13 @@ def fetch_matte(
 ) -> dict[str, Any]:
     """Download the matte weights explicitly (atomic, validated)."""
     dest = matte_cache_path()
+    if not str(url).lower().startswith(("http://", "https://")):
+        return {
+            "ok": False,
+            "status": "download_invalid",
+            "error_code": "matte_invalid_url",
+            "path": str(dest),
+        }
     expected_sha = os.environ.get(
         "VF_U2NET_SHA256", ""
     ).strip().lower()
@@ -110,9 +152,7 @@ def fetch_matte(
                 "size_bytes": size,
             }
         if expected_sha:
-            digest = hashlib.sha256(
-                temporary.read_bytes()
-            ).hexdigest()
+            digest = _sha256_file(temporary)
             if digest != expected_sha:
                 return {
                     "ok": False,
@@ -122,12 +162,19 @@ def fetch_matte(
                     "size_bytes": size,
                 }
         os.replace(temporary, dest)
-    except OSError as exc:
+    except (OSError, http.client.HTTPException, ValueError) as exc:
+        message = str(exc)
+        if "matte_invalid_redirect" in message:
+            error_code = "matte_invalid_redirect"
+        elif "matte_download_too_large" in message:
+            error_code = "matte_download_too_large"
+        else:
+            error_code = "matte_download_failed"
         return {
             "ok": False,
             "status": "download_failed",
-            "error_code": "matte_download_failed",
-            "error": str(exc),
+            "error_code": error_code,
+            "error": message,
             "path": str(dest),
         }
     finally:
@@ -146,28 +193,39 @@ def assets_status(root: Path | None = None) -> dict[str, Any]:
     counts: dict[str, int] = {}
     for kind in _APPROVED_KINDS:
         folder = base / kind
+        count = 0
         if folder.is_dir():
-            counts[kind] = sum(
-                1
-                for path in folder.rglob("*")
-                if path.is_file()
-                and not path.name.startswith(".")
-                and path.suffix.casefold() != ".txt"
-                and path.stat().st_size > 0
-            )
-        else:
-            counts[kind] = 0
+            for path in folder.rglob("*"):
+                if (
+                    not path.is_file()
+                    or path.name.startswith(".")
+                    or path.suffix.casefold() == ".txt"
+                ):
+                    continue
+                try:
+                    size = path.stat().st_size
+                except OSError:
+                    continue
+                if size > 0:
+                    count += 1
+        counts[kind] = count
     matte = matte_cache_path()
+    matte_cached = matte.is_file()
+    matte_size = 0
+    if matte_cached:
+        try:
+            matte_size = matte.stat().st_size
+        except OSError:
+            matte_cached = False
+            matte_size = 0
     return {
         "ok": True,
         "approved_root": str(base),
         "approved_counts": counts,
         "matte": {
             "path": str(matte),
-            "cached": matte.is_file(),
-            "size_bytes": (
-                matte.stat().st_size if matte.is_file() else 0
-            ),
+            "cached": matte_cached,
+            "size_bytes": matte_size,
         },
     }
 
@@ -176,18 +234,18 @@ def _default_open_dir(path: Path) -> None:
     """Open a folder in the OS file manager (best-effort)."""
     if sys.platform == "win32":
         os.startfile(path)  # noqa: S606 - opt-in local folder open
-    elif sys.platform == "darwin":
-        subprocess.Popen(
-            ["open", str(path)],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-    else:
-        subprocess.Popen(
-            ["xdg-open", str(path)],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
+        return
+    opener_name = "open" if sys.platform == "darwin" else "xdg-open"
+    opener = shutil.which(opener_name)
+    if not opener:
+        return
+    subprocess.Popen(
+        [opener, str(path)],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
 
 
 def main(
@@ -246,14 +304,17 @@ def main(
         init_payload = init_approved(root)
         payload = assets_status(root)
         payload["init"] = init_payload
-    print(json.dumps(payload, ensure_ascii=False, indent=2))
-    if should_open and payload.get("ok"):
-        target = (
-            Path(root).expanduser()
-            if root is not None
-            else _approved_root()
-        )
-        (open_dir_fn or _default_open_dir)(target)
+    try:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        if should_open and payload.get("ok"):
+            target = (
+                Path(root).expanduser()
+                if root is not None
+                else _approved_root()
+            )
+            (open_dir_fn or _default_open_dir)(target)
+    except BrokenPipeError:
+        return 0
     return 0 if payload.get("ok") else 1
 
 

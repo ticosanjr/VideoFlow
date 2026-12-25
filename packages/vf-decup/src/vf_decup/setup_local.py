@@ -269,6 +269,13 @@ def run(
         raise SetupError(str(exc)) from exc
 
 def main(argv: list[str] | None = None) -> int:
+    try:
+        return _main(argv)
+    except BrokenPipeError:
+        return 0
+
+
+def _main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="vf_decup-setup-local")
     parser.add_argument("target_dir", nargs="?", help="local OpenCode project directory")
     parser.add_argument(

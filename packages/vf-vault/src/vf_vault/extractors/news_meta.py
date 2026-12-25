@@ -19,6 +19,7 @@ from vf_vault.http_utils import (
     RETRY_STATUS_CODES,
     build_http_client,
     request_with_retry,
+    retry_delay_for,
 )
 
 _MAX_HTML_BYTES = 2 * 1024 * 1024
@@ -238,22 +239,6 @@ def _read_limited_stream(response: httpx.Response) -> bytes:
     return bytes(data)
 
 
-def _retry_after_delay(
-    response: httpx.Response,
-    fallback: float,
-    max_retry_after: float = 5.0,
-) -> float:
-    raw = response.headers.get("retry-after")
-    if raw is not None:
-        try:
-            value = float(raw)
-        except ValueError:
-            return float(fallback)
-        if math.isfinite(value) and value > 0:
-            return min(value, float(max_retry_after))
-    return float(fallback)
-
-
 def _fetch_news_html(
     http_client: httpx.Client,
     url: str,
@@ -280,7 +265,7 @@ def _fetch_news_html(
                     response.status_code in RETRY_STATUS_CODES
                     and attempt < len(delays)
                 ):
-                    retry_delay = _retry_after_delay(response, delays[attempt])
+                    retry_delay = retry_delay_for(response, delays[attempt])
                 else:
                     response.raise_for_status()
                     if _is_binary_content_type(

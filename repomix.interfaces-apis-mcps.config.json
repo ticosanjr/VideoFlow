@@ -4,7 +4,7 @@
     "maxFileSize": 1048576
   },
   "output": {
-    "filePath": "releases/repomix-videoflow-v1.0.18-interfaces-apis-mcps.md",
+    "filePath": "releases/repomix-videoflow-v1.0.19-interfaces-apis-mcps.md",
     "style": "markdown",
     "compress": false,
     "headerText": "# VideoFlow Studio — repomix Interfaces, APIs e MCPs (comunicação e uso; sem Legado/)",

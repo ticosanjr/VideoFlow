@@ -255,13 +255,14 @@ def detect_block_reason(
 ) -> str | None:
     """Detecta telas de bloqueio/Cloudflare sem falso positivo em artigos longos."""
     title_folded = str(title).casefold()
-    body_folded = str(body_text).casefold()
-    body_length = len(str(body_text).strip())
-    title_has_marker = any(marker in title_folded for marker in _BLOCK_MARKERS)
-    body_has_marker = any(marker in body_folded for marker in _BLOCK_MARKERS)
-    markers_present = title_has_marker or (body_has_marker and body_length < 4000)
-    if markers_present:
+    if any(marker in title_folded for marker in _BLOCK_MARKERS):
         return "cloudflare_or_bot_challenge"
+    stripped_body = str(body_text).strip()
+    body_length = len(stripped_body)
+    if body_length < 4000:
+        body_folded = stripped_body.casefold()
+        if any(marker in body_folded for marker in _BLOCK_MARKERS):
+            return "cloudflare_or_bot_challenge"
     if status_code in _BLOCKED_STATUS_CODES and body_length < 2500:
         return f"http_{status_code}_blocked"
     return None

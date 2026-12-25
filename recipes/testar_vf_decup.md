@@ -2,7 +2,7 @@
 {
   "schema_version": 1,
   "slug": "testar_vf_decup",
-  "name": "Testar vf-decupp",
+  "name": "Testar vf-decup",
   "video_kind": "tutorial",
   "aspect_preset": "landscape_16_9",
   "decup_profile": "balanced",
@@ -23,20 +23,20 @@
 }
 -->
 
-# /testar-vf-decup — teste completo do motor `vf-decupp`
+# /testar-vf-decup — teste completo do motor `vf-decup`
 
-Execute um teste ponta a ponta da decupagem com o motor `vf-decupp`
+Execute um teste ponta a ponta da decupagem com o motor `vf-decup`
 nesta pasta e mostre um relatório PASS/FAIL claro ao final.
 
 1. **Mídia**: procure vídeo/áudio na pasta atual (`*.mp4`, `*.mkv`,
    `*.mov`, `*.webm`, `*.wav`, `*.mp3`, `*.m4a`). Se não houver, gere
    um MP4 sintético curto (4 s, `testsrc2` + `sine`) dentro de
    `.vf_decup_test/` e informe o caminho usado.
-2. **Saúde**: rode `vf-decupp health --json` (ou a tool MCP
+2. **Saúde**: rode `vf-decup health --json` (ou a tool MCP
    equivalente) e confirme o estado do motor, VAD e aligner. Se o
    aligner MMS não estiver instalado, registre `aligner_unavailable`
    explicitamente e não mascare a falha.
-3. **Decupagem**: execute o fluxo com `vf-decupp` e perfil `balanced`
+3. **Decupagem**: execute o fluxo com `vf-decup` e perfil `balanced`
    via `vf-studio`/MCP/CLI, usando o vídeo encontrado e uma pasta de
    saída própria em `.vf_decup_test/output`. Não execute `melt`.
 4. **Artefatos**: confirme o `.kdenlive` final e os JSONs em

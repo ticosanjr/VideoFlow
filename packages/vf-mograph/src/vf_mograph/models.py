@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 from typing import Any, Literal, get_args
 
 from pydantic import (
@@ -122,122 +123,170 @@ def _finite_number(value: Any) -> bool:
         return False
 
 
+def _validate_kpi_counter(params: dict[str, Any]) -> None:
+    value_to = _require_param(params, "value_to", "kpi_counter")
+    if not _finite_number(value_to):
+        raise ValueError("invalid_template_param:kpi_counter:value_to")
+    value_from = params.get("value_from")
+    if value_from is not None and not _finite_number(value_from):
+        raise ValueError("invalid_template_param:kpi_counter:value_from")
+
+
+def _validate_bar_chart(params: dict[str, Any]) -> None:
+    bars = _require_param(params, "bars", "bar_chart")
+    if not isinstance(bars, list) or not bars:
+        raise ValueError("invalid_template_param:bar_chart:bars")
+    for bar in bars:
+        if (
+            not isinstance(bar, dict)
+            or "label" not in bar
+            or "value" not in bar
+        ):
+            raise ValueError("invalid_template_param:bar_chart:bars")
+        if not _finite_number(bar.get("value")):
+            raise ValueError("invalid_template_param:bar_chart:bars")
+
+
+def _validate_lower_third(params: dict[str, Any]) -> None:
+    _require_param(params, "name", "lower_third")
+
+
+def _validate_news_card(params: dict[str, Any]) -> None:
+    _require_param(params, "headline", "news_card")
+
+
+def _validate_kinetic_title(params: dict[str, Any]) -> None:
+    _require_param(params, "title", "kinetic_title")
+
+
+def _validate_callout_box(params: dict[str, Any]) -> None:
+    _require_param(params, "text", "callout_box")
+
+
+def _validate_line_chart(params: dict[str, Any]) -> None:
+    _require_param(params, "title", "line_chart")
+    points = params.get("points")
+    if not isinstance(points, list) or len(points) < 2:
+        raise ValueError("line_chart_requires_two_points")
+    for point in points:
+        if not isinstance(point, dict) or "value" not in point:
+            raise ValueError("invalid_template_param:line_chart:points")
+        if not _finite_number(point.get("value")):
+            raise ValueError("invalid_template_param:line_chart:points")
+
+
+def _validate_donut_chart(params: dict[str, Any]) -> None:
+    _require_param(params, "title", "donut_chart")
+    slices = params.get("slices")
+    if not isinstance(slices, list) or len(slices) < 2:
+        raise ValueError("invalid_template_param:donut_chart:slices")
+    total = 0.0
+    for item in slices:
+        if not isinstance(item, dict):
+            raise ValueError("donut_chart_positive_values_required")
+        raw_value = item.get("value")
+        if not _finite_number(raw_value) or float(raw_value) < 0:
+            raise ValueError("donut_chart_positive_values_required")
+        total += float(raw_value)
+    if total <= 0:
+        raise ValueError("donut_chart_positive_values_required")
+
+
+def _validate_comparison_table(params: dict[str, Any]) -> None:
+    _require_param(params, "title", "comparison_table")
+    _require_param(params, "left_header", "comparison_table")
+    _require_param(params, "right_header", "comparison_table")
+    rows = _require_param(params, "rows", "comparison_table")
+    if not isinstance(rows, list) or any(
+        not isinstance(row, dict) for row in rows
+    ):
+        raise ValueError("invalid_template_param:comparison_table:rows")
+
+
+def _validate_timeline_steps(params: dict[str, Any]) -> None:
+    _require_param(params, "heading", "timeline_steps")
+    steps = params.get("steps")
+    if not isinstance(steps, list) or not (2 <= len(steps) <= 5):
+        raise ValueError("invalid_template_param:timeline_steps:steps")
+
+
+def _validate_quote_card(params: dict[str, Any]) -> None:
+    _require_param(params, "quote", "quote_card")
+    _require_param(params, "author", "quote_card")
+
+
+def _validate_bullet_checklist(params: dict[str, Any]) -> None:
+    _require_param(params, "title", "bullet_checklist")
+    items = _require_param(params, "items", "bullet_checklist")
+    if not isinstance(items, list) or not items:
+        raise ValueError("invalid_template_param:bullet_checklist:items")
+
+
+def _validate_code_block(params: dict[str, Any]) -> None:
+    lines = params.get("lines")
+    code = params.get("code")
+    has_lines = (
+        isinstance(lines, list)
+        and bool(lines)
+        and all(isinstance(line, str) for line in lines)
+    )
+    has_code = isinstance(code, str) and bool(code.strip())
+    if not (has_lines or has_code):
+        raise ValueError("invalid_template_param:code_block:lines")
+
+
+def _validate_terminal_command(params: dict[str, Any]) -> None:
+    _require_param(params, "command", "terminal_command")
+
+
+def _validate_architecture_flow(params: dict[str, Any]) -> None:
+    nodes = params.get("nodes")
+    if (
+        not isinstance(nodes, list)
+        or not (2 <= len(nodes) <= 5)
+        or any(
+            not isinstance(node, dict) or "label" not in node
+            for node in nodes
+        )
+    ):
+        raise ValueError("invalid_template_param:architecture_flow:nodes")
+
+
+def _validate_prompt_card(params: dict[str, Any]) -> None:
+    if not (
+        str(params.get("prompt") or "").strip()
+        or str(params.get("text") or "").strip()
+    ):
+        raise ValueError("missing_template_param:prompt_card:prompt")
+
+
+_TEMPLATE_VALIDATORS: dict[str, Callable[[dict[str, Any]], None]] = {
+    "kpi_counter": _validate_kpi_counter,
+    "bar_chart": _validate_bar_chart,
+    "lower_third": _validate_lower_third,
+    "news_card": _validate_news_card,
+    "kinetic_title": _validate_kinetic_title,
+    "callout_box": _validate_callout_box,
+    "line_chart": _validate_line_chart,
+    "donut_chart": _validate_donut_chart,
+    "comparison_table": _validate_comparison_table,
+    "timeline_steps": _validate_timeline_steps,
+    "quote_card": _validate_quote_card,
+    "bullet_checklist": _validate_bullet_checklist,
+    "code_block": _validate_code_block,
+    "terminal_command": _validate_terminal_command,
+    "architecture_flow": _validate_architecture_flow,
+    "prompt_card": _validate_prompt_card,
+}
+
+
 def _validate_template_params(
     template: str,
     params: dict[str, Any],
 ) -> None:
-    if template == "kpi_counter":
-        value_to = _require_param(params, "value_to", template)
-        if not _finite_number(value_to):
-            raise ValueError("invalid_template_param:kpi_counter:value_to")
-        value_from = params.get("value_from")
-        if value_from is not None and not _finite_number(value_from):
-            raise ValueError("invalid_template_param:kpi_counter:value_from")
-    elif template == "bar_chart":
-        bars = _require_param(params, "bars", template)
-        if not isinstance(bars, list) or not bars:
-            raise ValueError("invalid_template_param:bar_chart:bars")
-        for bar in bars:
-            if not isinstance(bar, dict) or "label" not in bar or (
-                "value" not in bar
-            ):
-                raise ValueError("invalid_template_param:bar_chart:bars")
-            value = bar.get("value")
-            if not _finite_number(value):
-                raise ValueError("invalid_template_param:bar_chart:bars")
-    elif template == "lower_third":
-        _require_param(params, "name", template)
-    elif template == "news_card":
-        _require_param(params, "headline", template)
-    elif template == "kinetic_title":
-        _require_param(params, "title", template)
-    elif template == "callout_box":
-        _require_param(params, "text", template)
-    elif template == "line_chart":
-        _require_param(params, "title", template)
-        points = params.get("points")
-        if not isinstance(points, list) or len(points) < 2:
-            raise ValueError("line_chart_requires_two_points")
-        for point in points:
-            if not isinstance(point, dict) or "value" not in point:
-                raise ValueError("invalid_template_param:line_chart:points")
-            if not _finite_number(point.get("value")):
-                raise ValueError("invalid_template_param:line_chart:points")
-    elif template == "donut_chart":
-        _require_param(params, "title", template)
-        slices = params.get("slices")
-        if not isinstance(slices, list) or len(slices) < 2:
-            raise ValueError("invalid_template_param:donut_chart:slices")
-        total = 0.0
-        for item in slices:
-            if not isinstance(item, dict):
-                raise ValueError("donut_chart_positive_values_required")
-            raw_value = item.get("value")
-            if not _finite_number(raw_value) or float(raw_value) < 0:
-                raise ValueError("donut_chart_positive_values_required")
-            total += float(raw_value)
-        if total <= 0:
-            raise ValueError("donut_chart_positive_values_required")
-    elif template == "comparison_table":
-        _require_param(params, "title", template)
-        _require_param(params, "left_header", template)
-        _require_param(params, "right_header", template)
-        rows = _require_param(params, "rows", template)
-        if not isinstance(rows, list) or any(
-            not isinstance(row, dict) for row in rows
-        ):
-            raise ValueError(
-                "invalid_template_param:comparison_table:rows"
-            )
-    elif template == "timeline_steps":
-        _require_param(params, "heading", template)
-        steps = params.get("steps")
-        if not isinstance(steps, list) or not (2 <= len(steps) <= 5):
-            raise ValueError(
-                "invalid_template_param:timeline_steps:steps"
-            )
-    elif template == "quote_card":
-        _require_param(params, "quote", template)
-        _require_param(params, "author", template)
-    elif template == "bullet_checklist":
-        _require_param(params, "title", template)
-        items = _require_param(params, "items", template)
-        if not isinstance(items, list) or not items:
-            raise ValueError(
-                "invalid_template_param:bullet_checklist:items"
-            )
-    elif template == "code_block":
-        lines = params.get("lines")
-        code = params.get("code")
-        has_lines = (
-            isinstance(lines, list)
-            and bool(lines)
-            and all(isinstance(line, str) for line in lines)
-        )
-        has_code = isinstance(code, str) and bool(code.strip())
-        if not (has_lines or has_code):
-            raise ValueError("invalid_template_param:code_block:lines")
-    elif template == "terminal_command":
-        _require_param(params, "command", template)
-    elif template == "architecture_flow":
-        nodes = params.get("nodes")
-        if (
-            not isinstance(nodes, list)
-            or not (2 <= len(nodes) <= 5)
-            or any(
-                not isinstance(node, dict) or "label" not in node
-                for node in nodes
-            )
-        ):
-            raise ValueError(
-                "invalid_template_param:architecture_flow:nodes"
-            )
-    elif template == "prompt_card":
-        if not (
-            str(params.get("prompt") or "").strip()
-            or str(params.get("text") or "").strip()
-        ):
-            raise ValueError("missing_template_param:prompt_card:prompt")
+    validator = _TEMPLATE_VALIDATORS.get(template)
+    if validator is not None:
+        validator(params)
 
 
 class MotionGraphicSpec(BaseModel):
@@ -310,7 +359,10 @@ class TextBehindSpec(BaseModel):
     end_sec: float = Field(gt=0.0)
     text: str = Field(min_length=1)
     subtitle: str = ""
-    accent_color: str = "#FFD60A"
+    accent_color: str = Field(
+        default="#FFD60A",
+        pattern=r"^#[0-9A-Fa-f]{6}$",
+    )
 
     @model_validator(mode="after")
     def _check_bounds(self) -> TextBehindSpec:
@@ -374,7 +426,10 @@ class MotionPlacement(BaseModel):
     corners: KdenliveCornersSpec | None = None
     text: str = ""
     subtitle: str = ""
-    accent_color: str = "#FFD60A"
+    accent_color: str = Field(
+        default="#FFD60A",
+        pattern=r"^#[0-9A-Fa-f]{6}$",
+    )
     source_start_sec: float = Field(default=0.0, ge=0.0)
     url: str = ""
     scroll_speed_px_s: float = Field(default=120.0, ge=0.0)

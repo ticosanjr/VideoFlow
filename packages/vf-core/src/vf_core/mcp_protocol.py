@@ -6,6 +6,7 @@ import atexit
 import collections
 import json
 import logging
+import math
 import os
 import queue
 import shutil
@@ -18,7 +19,7 @@ import warnings
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, TextIO
+from typing import Any, NoReturn, TextIO
 
 MCP_HANDSHAKE_TIMEOUT_SEC = 10.0
 MCP_LIST_TIMEOUT_SEC = 10.0
@@ -27,6 +28,53 @@ MCP_HEAVY_TIMEOUT_SEC = 600.0
 MCP_CLOSE_TIMEOUT_SEC = 3.0
 _PROTOCOL_VERSION = "2024-11-05"
 _STDERR_TAIL_LIMIT = 2048
+_MAX_JSONRPC_LINE_BYTES = 16 * 1024 * 1024
+_OVERSIZED_FRAME_SENTINEL = object()
+
+
+def _validate_timeout_sec(value: Any, name: str) -> float:
+    if isinstance(value, bool):
+        raise ValueError(f"invalid_mcp_timeout:{name}")
+    try:
+        converted = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"invalid_mcp_timeout:{name}") from exc
+    if not math.isfinite(converted) or converted <= 0.0:
+        raise ValueError(f"invalid_mcp_timeout:{name}")
+    return converted
+
+
+def _kill_process_tree(
+    process: subprocess.Popen[bytes],
+    *,
+    force: bool,
+) -> None:
+    try:
+        if sys.platform == "win32":
+            subprocess.run(
+                ["taskkill", "/PID", str(process.pid), "/T", "/F"],
+                check=False,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=10,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        else:
+            signal_value = signal.SIGKILL if force else signal.SIGTERM
+            os.killpg(os.getpgid(process.pid), signal_value)
+    except (
+        ProcessLookupError,
+        PermissionError,
+        OSError,
+        subprocess.SubprocessError,
+    ):
+        if not force:
+            return
+        try:
+            process.kill()
+        except OSError:
+            pass
 
 
 class McpProtocolError(RuntimeError):
@@ -243,13 +291,16 @@ def configure_mcp_stdio_guard_if_server(
 
 
 def _close_protocol_fd() -> None:
-    buffer = _GUARD_STATE.get("protocol_buffer")
-    if buffer is None:
-        return
-    try:
-        buffer.close()
-    except (OSError, ValueError):
-        pass
+    with _GUARD_LOCK:
+        buffer = _GUARD_STATE.get("protocol_buffer")
+        if buffer is None:
+            return
+        try:
+            buffer.close()
+        except (OSError, ValueError):
+            pass
+        finally:
+            _GUARD_STATE["protocol_buffer"] = None
 
 
 atexit.register(_close_protocol_fd)
@@ -792,6 +843,15 @@ def decode_mcp_tool_result(result: Any) -> Any:
     return _decode_tool_result(result)
 
 
+class _BoundedDeque(collections.deque):
+    """Bounded deque that keeps list-compatible equality for legacy callers."""
+
+    def __eq__(self, other: object) -> Any:
+        if isinstance(other, list):
+            return list(self) == other
+        return collections.deque.__eq__(self, other)
+
+
 class McpClientSession:
     """Persistent stdio JSON-RPC MCP session with explicit timeouts."""
 
@@ -808,22 +868,29 @@ class McpClientSession:
         self.command = [str(part) for part in command]
         self.cwd = Path(cwd).expanduser() if cwd is not None else None
         self.env = dict(env or {})
-        self.handshake_timeout_sec = float(handshake_timeout_sec)
+        self.handshake_timeout_sec = _validate_timeout_sec(
+            handshake_timeout_sec,
+            "handshake_timeout_sec",
+        )
         self.process: subprocess.Popen[bytes] | None = None
         self.server_info: dict[str, Any] = {}
         self.server_capabilities: dict[str, Any] = {}
         self.protocol_version = ""
         self.tools: list[dict[str, Any]] = []
-        self.spurious_stdout: list[str] = []
-        self.stderr_tail = collections.deque(
-            maxlen=_STDERR_TAIL_LIMIT
+        self.spurious_stdout: collections.deque[str] = _BoundedDeque(
+            maxlen=100
         )
-        self._stdout_queue: queue.Queue[bytes | None] = queue.Queue()
+        self._stderr_lock = threading.Lock()
+        self._stderr_buf = bytearray()
+        self._stdout_queue: queue.Queue[Any] = queue.Queue()
         self._threads: list[threading.Thread] = []
         self._next_id = 0
         self._lock = threading.Lock()
+        self._lifecycle_lock = threading.RLock()
         self._closed = False
-        self._latency_records: list[dict[str, Any]] = []
+        self._latency_records: collections.deque[dict[str, Any]] = (
+            collections.deque(maxlen=2000)
+        )
         self._stdout_bytes = 0
         self.last_returncode: int | None = None
 
@@ -835,8 +902,13 @@ class McpClientSession:
     def is_running(self) -> bool:
         return self.process is not None and self.process.poll() is None
 
+    @property
+    def stderr_tail(self) -> bytes:
+        with self._stderr_lock:
+            return bytes(self._stderr_buf)
+
     def _stderr_text(self) -> str:
-        return bytes(self.stderr_tail).decode("utf-8", errors="replace")
+        return self.stderr_tail.decode("utf-8", errors="replace")
 
     def stderr_text(self) -> str:
         """Return the bounded stderr tail captured from this server process."""
@@ -846,16 +918,22 @@ class McpClientSession:
         process = self.process
         if process is None or process.stdout is None:
             return
+        oversized = False
         try:
             while True:
-                line = process.stdout.readline()
+                line = process.stdout.readline(_MAX_JSONRPC_LINE_BYTES + 1)
                 if not line:
+                    break
+                if len(line) > _MAX_JSONRPC_LINE_BYTES:
+                    oversized = True
+                    self._stdout_queue.put(_OVERSIZED_FRAME_SENTINEL)
                     break
                 self._stdout_queue.put(line)
         except (OSError, ValueError):
             pass
         finally:
-            self._stdout_queue.put(None)
+            if not oversized:
+                self._stdout_queue.put(None)
 
     def _reader_stderr(self) -> None:
         process = self.process
@@ -866,104 +944,113 @@ class McpClientSession:
                 chunk = process.stderr.read(4096)
                 if not chunk:
                     break
-                self.stderr_tail.extend(chunk)
+                with self._stderr_lock:
+                    if len(chunk) >= _STDERR_TAIL_LIMIT:
+                        self._stderr_buf[:] = chunk[-_STDERR_TAIL_LIMIT:]
+                    else:
+                        self._stderr_buf.extend(chunk)
+                        if len(self._stderr_buf) > _STDERR_TAIL_LIMIT:
+                            del self._stderr_buf[:-_STDERR_TAIL_LIMIT]
         except (OSError, ValueError):
             pass
 
     def start(self, *, timeout_sec: float | None = None) -> McpClientSession:
-        if self.is_running:
-            return self
-        env = dict(os.environ)
-        env["PYTHONUNBUFFERED"] = "1"
-        env["PYTHONIOENCODING"] = "utf-8"
-        env.update({str(key): str(value) for key, value in self.env.items()})
-        popen_kwargs: dict[str, Any] = {
-            "cwd": str(self.cwd) if self.cwd is not None else None,
-            "env": env,
-            "stdin": subprocess.PIPE,
-            "stdout": subprocess.PIPE,
-            "stderr": subprocess.PIPE,
-            "bufsize": 0,
-        }
-        if sys.platform == "win32":
-            popen_kwargs["creationflags"] = getattr(
-                subprocess,
-                "CREATE_NO_WINDOW",
-                0,
-            ) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        if timeout_sec is not None:
+            timeout = _validate_timeout_sec(timeout_sec, "timeout_sec")
         else:
-            popen_kwargs["start_new_session"] = True
-        try:
-            self.process = subprocess.Popen(self.command, **popen_kwargs)
-        except OSError as exc:
-            raise McpProtocolError(
-                f"mcp_launch_failed: server={self.name}: {exc}",
-                code="mcp_launch_failed",
-                details={"server": self.name, "command": self.command},
-            ) from exc
-        self._closed = False
-        self._stdout_queue = queue.Queue()
-        self.stderr_tail = collections.deque(maxlen=_STDERR_TAIL_LIMIT)
-        self._threads = [
-            threading.Thread(
-                target=self._reader_stdout,
-                name=f"mcp-stdout-{self.name}",
-                daemon=True,
-            ),
-            threading.Thread(
-                target=self._reader_stderr,
-                name=f"mcp-stderr-{self.name}",
-                daemon=True,
-            ),
-        ]
-        for thread in self._threads:
-            thread.start()
-        timeout = timeout_sec if timeout_sec is not None else self.handshake_timeout_sec
-        try:
-            init_result = self._request(
-                "initialize",
-                {
-                    "protocolVersion": _PROTOCOL_VERSION,
-                    "capabilities": {},
-                    "clientInfo": {
-                        "name": "vf-core-mcp-client",
-                        "version": "1.20.0",
-                    },
-                },
-                timeout_sec=timeout,
-                stage="handshake",
+            timeout = _validate_timeout_sec(
+                self.handshake_timeout_sec,
+                "handshake_timeout_sec",
             )
-        except BaseException:
-            self.last_returncode = self._terminate_process()
-            for stream in (self.process.stdout, self.process.stderr):
-                try:
-                    if stream is not None:
-                        stream.close()
-                except (OSError, ValueError):
-                    pass
-            self.process = None
-            raise
-        self.protocol_version = str(
-            init_result.get("protocolVersion") or _PROTOCOL_VERSION
-        )
-        self.server_info = (
-            dict(init_result.get("serverInfo") or {})
-            if isinstance(init_result.get("serverInfo"), Mapping)
-            else {}
-        )
-        self.server_capabilities = (
-            dict(init_result.get("capabilities") or {})
-            if isinstance(init_result.get("capabilities"), Mapping)
-            else {}
-        )
-        self._send(
-            {
-                "jsonrpc": "2.0",
-                "method": "notifications/initialized",
-                "params": {},
+        with self._lifecycle_lock:
+            if self.is_running:
+                return self
+            env = dict(os.environ)
+            env["PYTHONUNBUFFERED"] = "1"
+            env["PYTHONIOENCODING"] = "utf-8"
+            env.update({str(key): str(value) for key, value in self.env.items()})
+            popen_kwargs: dict[str, Any] = {
+                "cwd": str(self.cwd) if self.cwd is not None else None,
+                "env": env,
+                "stdin": subprocess.PIPE,
+                "stdout": subprocess.PIPE,
+                "stderr": subprocess.PIPE,
+                "bufsize": 0,
             }
-        )
-        return self
+            if sys.platform == "win32":
+                popen_kwargs["creationflags"] = getattr(
+                    subprocess,
+                    "CREATE_NO_WINDOW",
+                    0,
+                ) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            else:
+                popen_kwargs["start_new_session"] = True
+            try:
+                self.process = subprocess.Popen(self.command, **popen_kwargs)
+            except OSError as exc:
+                raise McpProtocolError(
+                    f"mcp_launch_failed: server={self.name}: {exc}",
+                    code="mcp_launch_failed",
+                    details={"server": self.name, "command": self.command},
+                ) from exc
+            self._closed = False
+            self._stdout_queue = queue.Queue()
+            with self._stderr_lock:
+                self._stderr_buf.clear()
+            self._threads = [
+                threading.Thread(
+                    target=self._reader_stdout,
+                    name=f"mcp-stdout-{self.name}",
+                    daemon=True,
+                ),
+                threading.Thread(
+                    target=self._reader_stderr,
+                    name=f"mcp-stderr-{self.name}",
+                    daemon=True,
+                ),
+            ]
+            for thread in self._threads:
+                thread.start()
+            try:
+                init_result = self._request(
+                    "initialize",
+                    {
+                        "protocolVersion": _PROTOCOL_VERSION,
+                        "capabilities": {},
+                        "clientInfo": {
+                            "name": "vf-core-mcp-client",
+                            "version": "1.20.0",
+                        },
+                    },
+                    timeout_sec=timeout,
+                    stage="handshake",
+                )
+            except BaseException:
+                if self.process is not None:
+                    self.last_returncode = self._terminate_process()
+                self._cleanup_process_resources(self.process, list(self._threads))
+                raise
+            self.protocol_version = str(
+                init_result.get("protocolVersion") or _PROTOCOL_VERSION
+            )
+            self.server_info = (
+                dict(init_result.get("serverInfo") or {})
+                if isinstance(init_result.get("serverInfo"), Mapping)
+                else {}
+            )
+            self.server_capabilities = (
+                dict(init_result.get("capabilities") or {})
+                if isinstance(init_result.get("capabilities"), Mapping)
+                else {}
+            )
+            self._send(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "notifications/initialized",
+                    "params": {},
+                }
+            )
+            return self
 
     def _send(self, payload: Mapping[str, Any]) -> None:
         if self.process is None or self.process.stdin is None:
@@ -997,42 +1084,11 @@ class McpClientSession:
         if process is None:
             return None
         if process.poll() is None:
-            try:
-                if sys.platform == "win32":
-                    subprocess.run(
-                        ["taskkill", "/PID", str(process.pid), "/T", "/F"],
-                        check=False,
-                        stdin=subprocess.DEVNULL,
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                        timeout=10,
-                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                    )
-                else:
-                    os.killpg(os.getpgid(process.pid), signal.SIGTERM)
-            except (ProcessLookupError, PermissionError, OSError, subprocess.SubprocessError):
-                pass
+            _kill_process_tree(process, force=False)
             try:
                 process.wait(timeout=1.0)
             except subprocess.TimeoutExpired:
-                try:
-                    if sys.platform == "win32":
-                        subprocess.run(
-                            ["taskkill", "/PID", str(process.pid), "/T", "/F"],
-                            check=False,
-                            stdin=subprocess.DEVNULL,
-                            stdout=subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL,
-                            timeout=10,
-                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                        )
-                    else:
-                        os.killpg(os.getpgid(process.pid), signal.SIGKILL)
-                except (ProcessLookupError, PermissionError, OSError, subprocess.SubprocessError):
-                    try:
-                        process.kill()
-                    except OSError:
-                        pass
+                _kill_process_tree(process, force=True)
                 try:
                     process.wait(timeout=2.0)
                 except subprocess.TimeoutExpired:
@@ -1041,6 +1097,154 @@ class McpClientSession:
             return process.wait(timeout=0.5)
         except subprocess.TimeoutExpired:
             return process.poll()
+
+    def _cleanup_process_resources(
+        self,
+        process: subprocess.Popen[bytes] | None,
+        threads: Sequence[threading.Thread],
+    ) -> None:
+        if process is not None:
+            for stream in (process.stdin, process.stdout, process.stderr):
+                if stream is None:
+                    continue
+                try:
+                    stream.close()
+                except (OSError, ValueError):
+                    pass
+        for thread in threads:
+            if thread is threading.current_thread():
+                continue
+            try:
+                thread.join(timeout=0.5)
+            except RuntimeError:
+                pass
+        self.process = None
+
+    def _terminate_and_cleanup(self) -> None:
+        self.last_returncode = self._terminate_process()
+        self._cleanup_process_resources(self.process, list(self._threads))
+
+    def _raise_request_timeout(
+        self,
+        method: str,
+        tool_name: str,
+        timeout_sec: float,
+        stage: str,
+        *,
+        suppress_context: bool = False,
+    ) -> NoReturn:
+        self._terminate_and_cleanup()
+        error = McpTimeoutError(
+            self.name,
+            tool_name or str(method),
+            timeout_sec=timeout_sec,
+            stage=stage or "request",
+        )
+        if suppress_context:
+            raise error from None
+        raise error
+
+    def _handle_server_request(self, message: Mapping[str, Any]) -> None:
+        server_request_id = message.get("id")
+        server_method = str(message.get("method") or "")
+        if server_method == "roots/list":
+            self._send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": server_request_id,
+                    "result": {"roots": []},
+                }
+            )
+            return
+        if server_method == "ping":
+            self._send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": server_request_id,
+                    "result": {},
+                }
+            )
+            return
+        self._send(
+            {
+                "jsonrpc": "2.0",
+                "id": server_request_id,
+                "error": {
+                    "code": -32601,
+                    "message": f"Method not found: {server_method}",
+                },
+            }
+        )
+
+    def _decode_stdout_frame(self, raw_line: Any) -> dict[str, Any] | None:
+        if raw_line is _OVERSIZED_FRAME_SENTINEL:
+            self._terminate_and_cleanup()
+            raise McpProtocolError(
+                f"mcp_frame_too_large: server={self.name}: "
+                f"max_bytes={_MAX_JSONRPC_LINE_BYTES}",
+                code="mcp_frame_too_large",
+                details={
+                    "server": self.name,
+                    "max_bytes": _MAX_JSONRPC_LINE_BYTES,
+                },
+            )
+        if raw_line is None:
+            returncode = (
+                self.process.poll() if self.process is not None else None
+            )
+            raise McpProtocolError(
+                f"mcp_stdout_eof: server={self.name}: "
+                f"{self._stderr_text()[-500:]}",
+                code="mcp_stdout_eof",
+                details={
+                    "server": self.name,
+                    "returncode": returncode,
+                    "stderr_tail": self._stderr_text()[-500:],
+                },
+            )
+        self._stdout_bytes += len(raw_line)
+        line = raw_line.decode("utf-8", errors="replace").strip()
+        if not line:
+            return None
+        try:
+            message = json.loads(line)
+        except json.JSONDecodeError as exc:
+            self.spurious_stdout.append(line[:300])
+            raise McpProtocolError(
+                f"mcp_non_json_stdout: server={self.name}: {line[:300]}",
+                code="mcp_non_json_stdout",
+                details={
+                    "server": self.name,
+                    "line": line[:500],
+                    "stderr_tail": self._stderr_text()[-500:],
+                },
+            ) from exc
+        if not isinstance(message, dict) or message.get("jsonrpc") != "2.0":
+            self.spurious_stdout.append(line[:300])
+            raise McpProtocolError(
+                f"mcp_invalid_jsonrpc: server={self.name}: {line[:300]}",
+                code="mcp_invalid_jsonrpc",
+                details={"server": self.name, "line": line[:500]},
+            )
+        return message
+
+    def _raise_jsonrpc_error(
+        self,
+        message: Mapping[str, Any],
+        method: str,
+    ) -> NoReturn:
+        error_obj = message.get("error")
+        error_map = error_obj if isinstance(error_obj, Mapping) else {}
+        code = str(error_map.get("code") or "mcp_jsonrpc_error")
+        raise McpProtocolError(
+            str(error_map.get("message") or code),
+            code=code,
+            details={
+                "server": self.name,
+                "method": str(method),
+                "data": error_map.get("data"),
+            },
+        )
 
     def _request(
         self,
@@ -1051,6 +1255,7 @@ class McpClientSession:
         stage: str = "",
         tool_name: str = "",
     ) -> dict[str, Any]:
+        validated_timeout = _validate_timeout_sec(timeout_sec, "timeout_sec")
         with self._lock:
             self._next_id += 1
             request_id = self._next_id
@@ -1062,134 +1267,57 @@ class McpClientSession:
                     "params": dict(params or {}),
                 }
             )
-            deadline = time.monotonic() + max(0.001, float(timeout_sec))
+            deadline = time.monotonic() + max(0.001, validated_timeout)
             while True:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    self._terminate_process()
-                    raise McpTimeoutError(
-                        self.name,
-                        tool_name or str(method),
-                        timeout_sec=float(timeout_sec),
-                        stage=stage or "request",
+                    self._raise_request_timeout(
+                        method,
+                        tool_name,
+                        validated_timeout,
+                        stage,
                     )
                 try:
                     raw_line = self._stdout_queue.get(timeout=remaining)
                 except queue.Empty:
-                    self._terminate_process()
-                    raise McpTimeoutError(
-                        self.name,
-                        tool_name or str(method),
-                        timeout_sec=float(timeout_sec),
-                        stage=stage or "request",
-                    ) from None
-                if raw_line is None:
-                    returncode = self.process.poll() if self.process is not None else None
-                    raise McpProtocolError(
-                        f"mcp_stdout_eof: server={self.name}: {self._stderr_text()[-500:]}",
-                        code="mcp_stdout_eof",
-                        details={
-                            "server": self.name,
-                            "returncode": returncode,
-                            "stderr_tail": self._stderr_text()[-500:],
-                        },
+                    self._raise_request_timeout(
+                        method,
+                        tool_name,
+                        validated_timeout,
+                        stage,
+                        suppress_context=True,
                     )
-                self._stdout_bytes += len(raw_line)
-                line = raw_line.decode("utf-8", errors="replace").strip()
-                if not line:
+                message = self._decode_stdout_frame(raw_line)
+                if message is None:
                     continue
-                try:
-                    message = json.loads(line)
-                except json.JSONDecodeError as exc:
-                    self.spurious_stdout.append(line[:300])
-                    raise McpProtocolError(
-                        f"mcp_non_json_stdout: server={self.name}: {line[:300]}",
-                        code="mcp_non_json_stdout",
-                        details={
-                            "server": self.name,
-                            "line": line[:500],
-                            "stderr_tail": self._stderr_text()[-500:],
-                        },
-                    ) from exc
-                if not isinstance(message, dict) or message.get("jsonrpc") != "2.0":
-                    self.spurious_stdout.append(line[:300])
-                    raise McpProtocolError(
-                        f"mcp_invalid_jsonrpc: server={self.name}: {line[:300]}",
-                        code="mcp_invalid_jsonrpc",
-                        details={"server": self.name, "line": line[:500]},
-                    )
                 if "id" not in message:
-                    # Server notification (progress/log): ignore safely.
                     continue
                 if "method" in message:
-                    # Minimal server-to-client request handling.
-                    server_request_id = message.get("id")
-                    server_method = str(message.get("method") or "")
-                    if server_method == "roots/list":
-                        self._send(
-                            {
-                                "jsonrpc": "2.0",
-                                "id": server_request_id,
-                                "result": {"roots": []},
-                            }
-                        )
-                    elif server_method == "ping":
-                        self._send(
-                            {
-                                "jsonrpc": "2.0",
-                                "id": server_request_id,
-                                "result": {},
-                            }
-                        )
-                    else:
-                        self._send(
-                            {
-                                "jsonrpc": "2.0",
-                                "id": server_request_id,
-                                "error": {
-                                    "code": -32601,
-                                    "message": f"Method not found: {server_method}",
-                                },
-                            }
-                        )
+                    self._handle_server_request(message)
                     continue
                 if message.get("id") != request_id:
                     continue
                 if "error" in message and message.get("error") is not None:
-                    error_obj = message.get("error")
-                    error_map = (
-                        error_obj if isinstance(error_obj, Mapping) else {}
-                    )
-                    code = str(
-                        error_map.get("code")
-                        or "mcp_jsonrpc_error"
-                    )
-                    raise McpProtocolError(
-                        str(error_map.get("message") or code),
-                        code=code,
-                        details={
-                            "server": self.name,
-                            "method": str(method),
-                            "data": error_map.get("data"),
-                        },
-                    )
+                    self._raise_jsonrpc_error(message, method)
                 result = message.get("result")
                 if not isinstance(result, Mapping):
                     raise McpProtocolError(
-                        f"mcp_invalid_result: server={self.name}: method={method}",
+                        f"mcp_invalid_result: server={self.name}: "
+                        f"method={method}",
                         code="mcp_invalid_result",
                         details={"server": self.name, "method": str(method)},
                     )
                 return dict(result)
 
     def list_tools(self, timeout_sec: float = MCP_LIST_TIMEOUT_SEC) -> list[dict[str, Any]]:
+        validated_timeout = _validate_timeout_sec(timeout_sec, "timeout_sec")
         if not self.is_running:
             self.start()
         started = time.perf_counter()
         result = self._request(
             "tools/list",
             {},
-            timeout_sec=timeout_sec,
+            timeout_sec=validated_timeout,
             stage="tools_list",
         )
         elapsed = time.perf_counter() - started
@@ -1213,7 +1341,10 @@ class McpClientSession:
         timeout_sec: float | None = None,
     ) -> float:
         if timeout_sec is not None:
-            return max(0.001, float(timeout_sec))
+            return max(
+                0.001,
+                _validate_timeout_sec(timeout_sec, "timeout_sec"),
+            )
         heavy_markers = (
             "analyze",
             "plan",
@@ -1234,9 +1365,11 @@ class McpClientSession:
             override = os.environ.get("VF_MCP_HEAVY_TIMEOUT_SEC", "").strip()
             if override:
                 try:
-                    return max(0.001, float(override))
+                    override_sec = float(override)
                 except ValueError:
-                    pass
+                    override_sec = 0.0
+                if math.isfinite(override_sec) and override_sec > 0.0:
+                    return max(0.001, override_sec)
             return MCP_HEAVY_TIMEOUT_SEC
         return MCP_LIGHT_TIMEOUT_SEC
 
@@ -1247,9 +1380,9 @@ class McpClientSession:
         *,
         timeout_sec: float | None = None,
     ) -> dict[str, Any]:
+        effective_timeout = self.tool_timeout_sec(tool_name, timeout_sec)
         if not self.is_running:
             self.start()
-        effective_timeout = self.tool_timeout_sec(tool_name, timeout_sec)
         started = time.perf_counter()
         try:
             result = self._request(
@@ -1330,30 +1463,26 @@ class McpClientSession:
         return _compute_latency_stats(values)
 
     def close(self, timeout_sec: float = MCP_CLOSE_TIMEOUT_SEC) -> int | None:
-        self._closed = True
-        process = self.process
-        if process is None:
-            return None
-        try:
-            if process.stdin is not None:
-                process.stdin.close()
-        except (OSError, ValueError):
-            pass
-        try:
-            returncode = process.wait(timeout=max(0.1, float(timeout_sec)))
-        except subprocess.TimeoutExpired:
-            returncode = self._terminate_process()
-        self.last_returncode = returncode
-        for stream in (process.stdout, process.stderr):
+        validated_timeout = _validate_timeout_sec(timeout_sec, "timeout_sec")
+        with self._lifecycle_lock:
+            self._closed = True
+            process = self.process
+            if process is None:
+                return None
             try:
-                if stream is not None:
-                    stream.close()
+                if process.stdin is not None:
+                    process.stdin.close()
             except (OSError, ValueError):
                 pass
-        for thread in self._threads:
-            thread.join(timeout=0.5)
-        self.process = None
-        return returncode
+            try:
+                returncode = process.wait(
+                    timeout=max(0.1, validated_timeout)
+                )
+            except subprocess.TimeoutExpired:
+                returncode = self._terminate_process()
+            self.last_returncode = returncode
+            self._cleanup_process_resources(process, list(self._threads))
+            return returncode
 
     def __enter__(self) -> McpClientSession:
         return self.start()
@@ -1423,32 +1552,38 @@ class McpSessionManager:
         cwd: Path | str | None = None,
         env: Mapping[str, str] | None = None,
     ) -> McpClientSession:
-        with self._lock:
-            existing = self._sessions.get(server)
-            if existing is not None and (
-                existing.is_running
-                or (existing.process is None and not existing._closed)
-            ):
-                return existing
-            if existing is not None:
-                existing.close()
-            spec = self.specs.get(server)
-            if spec is None:
-                raise KeyError(f"unknown_mcp_server:{server}")
-            merged_env = dict(self.env)
-            if spec.env:
-                merged_env.update(dict(spec.env))
-            if env:
-                merged_env.update(dict(env))
-            chosen_cwd = cwd if cwd is not None else (spec.cwd or None)
-            session = McpClientSession(
-                spec.name,
-                spec.command,
-                cwd=chosen_cwd,
-                env=merged_env,
-            )
-            self._sessions[server] = session
-            return session
+        stale: McpClientSession | None = None
+        try:
+            with self._lock:
+                existing = self._sessions.get(server)
+                if existing is not None and (
+                    existing.is_running
+                    or (existing.process is None and not existing._closed)
+                ):
+                    return existing
+                if existing is not None:
+                    self._sessions.pop(server, None)
+                    stale = existing
+                spec = self.specs.get(server)
+                if spec is None:
+                    raise KeyError(f"unknown_mcp_server:{server}")
+                merged_env = dict(self.env)
+                if spec.env:
+                    merged_env.update(dict(spec.env))
+                if env:
+                    merged_env.update(dict(env))
+                chosen_cwd = cwd if cwd is not None else (spec.cwd or None)
+                session = McpClientSession(
+                    spec.name,
+                    spec.command,
+                    cwd=chosen_cwd,
+                    env=merged_env,
+                )
+                self._sessions[server] = session
+                return session
+        finally:
+            if stale is not None:
+                stale.close()
 
     def start(self, server: str, **kwargs: Any) -> McpClientSession:
         return self.session(server, **kwargs).start()
@@ -1492,13 +1627,13 @@ class McpSessionManager:
         per_server: dict[str, Any] = {}
         all_values: list[float] = []
         for name, session in sorted(self._sessions.items()):
-            stats = session.latency_stats()
-            per_server[name] = stats
-            all_values.extend(
+            values = [
                 float(item["elapsed_sec"])
                 for item in session._latency_records
                 if item.get("tool") != "__tools_list__"
-            )
+            ]
+            per_server[name] = _compute_latency_stats(values)
+            all_values.extend(values)
         return {
             "servers": per_server,
             "overall": _compute_latency_stats(all_values),
