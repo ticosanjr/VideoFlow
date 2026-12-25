@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 import tempfile
 import unicodedata
@@ -270,6 +271,27 @@ def _match_tokens(text: str) -> list[str]:
     return _TOKEN_RE.findall(folded)
 
 
+def _folded_word_key(word: EditedWord) -> str:
+    return " ".join(_match_tokens(word.word))
+
+
+def _multi_folded_key(text: str) -> str:
+    return " ".join(_match_tokens(_normalize_decimal_spaces(str(text))))
+
+
+def _build_multi_replacement_index(
+    replacements: Sequence[tuple[tuple[str, ...], str]],
+) -> dict[str, list[tuple[tuple[str, ...], str]]]:
+    index: dict[str, list[tuple[tuple[str, ...], str]]] = {}
+    for key_tokens, value in replacements:
+        if len(key_tokens) < 2:
+            continue
+        index.setdefault(key_tokens[0], []).append((key_tokens, value))
+    for bucket in index.values():
+        bucket.sort(key=lambda item: len(item[0]), reverse=True)
+    return index
+
+
 def _load_transcript_source(
     source: EditedTranscript | Path | str | JobState,
     *,
@@ -297,9 +319,7 @@ def _load_transcript_source(
             return None
         return read_json_model(target, EditedTranscript)
     path = Path(source).expanduser()
-    import json as _json
-
-    raw = _json.loads(path.read_text(encoding="utf-8-sig"))
+    raw = json.loads(path.read_text(encoding="utf-8-sig"))
     if isinstance(raw, dict) and ("job_id" in raw or "edited_transcript_path" in raw):
         job = JobState.model_validate(raw)
         return _load_transcript_source(job, which=which)
@@ -338,6 +358,7 @@ def locate_phrase(
             global_index += 1
     if not stream:
         return []
+    stream_tokens = [item[0] for item in stream]
     width = len(query_tokens)
 
     def _build(start_pos: int, score: float) -> PhraseMatch:
@@ -365,13 +386,14 @@ def locate_phrase(
         )
 
     joined_query = " ".join(query_tokens)
+    matcher = SequenceMatcher(None, "", joined_query)
     scored: list[tuple[int, PhraseMatch]] = []
-    for start_pos in range(0, len(stream) - width + 1):
-        window = [item[0] for item in stream[start_pos : start_pos + width]]
+    for start_pos in range(0, len(stream_tokens) - width + 1):
+        window = stream_tokens[start_pos : start_pos + width]
         if window == query_tokens:
             scored.append((start_pos, _build(start_pos, 1.0)))
             continue
-        matcher = SequenceMatcher(None, joined_query, " ".join(window))
+        matcher.set_seq1(" ".join(window))
         if (
             matcher.real_quick_ratio() >= min_score
             and matcher.quick_ratio() >= min_score
@@ -505,12 +527,11 @@ def _clean_word_texts(
 
 def _apply_glossary_terms(
     words: list[EditedWord],
-    canonical_terms: list[list[str]],
+    canonical_specs: Sequence[tuple[list[str], list[str]]],
 ) -> list[EditedWord]:
     """Rewrite folded matches to canonical glossary spellings."""
-    folded_words = [" ".join(_match_tokens(word.word)) for word in words]
-    for canonical in canonical_terms:
-        folded_term = _match_tokens(" ".join(canonical))
+    folded_words = [_folded_word_key(word) for word in words]
+    for canonical, folded_term in canonical_specs:
         width = len(folded_term)
         if not width:
             continue
@@ -528,11 +549,10 @@ def _apply_glossary_terms(
                 matched = True
                 break
         if matched:
-            folded_words = [" ".join(_match_tokens(word.word)) for word in words]
+            folded_words = [_folded_word_key(word) for word in words]
             continue
         if width == 1 and len(canonical) == 1:
             _apply_fuzzy_glossary_token(words, folded_words, folded_term[0], canonical[0])
-            folded_words = [" ".join(_match_tokens(word.word)) for word in words]
     return words
 
 
@@ -550,7 +570,12 @@ def _apply_fuzzy_glossary_token(
     for index, folded in enumerate(folded_words):
         if not folded or " " in folded:
             continue
-        ratio = SequenceMatcher(None, term_folded, folded).ratio()
+        matcher = SequenceMatcher(None, term_folded, folded)
+        if matcher.real_quick_ratio() < 0.82:
+            continue
+        if matcher.quick_ratio() < 0.82:
+            continue
+        ratio = matcher.ratio()
         if ratio > best_ratio:
             second_ratio = best_ratio
             best_ratio = ratio
@@ -559,41 +584,59 @@ def _apply_fuzzy_glossary_token(
             second_ratio = ratio
     if best_index is not None and best_ratio >= 0.82 and best_ratio > second_ratio:
         words[best_index].word = canonical
+        folded_words[best_index] = _folded_word_key(words[best_index])
 
 
 def _apply_multi_word_replacements(
     words: list[EditedWord],
-    replacements: list[tuple[tuple[str, ...], str]],
+    replacements: (
+        Sequence[tuple[tuple[str, ...], str]]
+        | dict[str, list[tuple[tuple[str, ...], str]]]
+    ),
 ) -> list[EditedWord]:
     """Apply multi-word replacements to word spans preserving timestamps."""
+    if isinstance(replacements, dict):
+        index = replacements
+    else:
+        index = _build_multi_replacement_index(replacements)
+    if not index:
+        return words
     result = words
-    for key_tokens, value in replacements:
-        width = len(key_tokens)
-        if width < 2:
+    folded = [_multi_folded_key(word.word) for word in result]
+    position = 0
+    while position < len(result):
+        bucket = index.get(folded[position])
+        if not bucket:
+            position += 1
             continue
-        index = 0
-        while index <= len(result) - width:
-            folded_span = tuple(
-                " ".join(_match_tokens(_normalize_decimal_spaces(str(result[index + offset].word))))
-                for offset in range(width)
-            )
-            if folded_span != key_tokens:
-                index += 1
+        matched = False
+        for key_tokens, value in bucket:
+            width = len(key_tokens)
+            if width < 2 or position + width > len(result):
+                continue
+            if tuple(folded[position : position + width]) != key_tokens:
                 continue
             replacement = str(value).strip()
             pieces = replacement.split()
             if len(pieces) == width:
                 for offset, piece in enumerate(pieces):
-                    result[index + offset].word = piece
-                index += width
-                continue
-            first = result[index]
-            last = result[index + width - 1]
-            first.word = replacement
-            first.edited_end_sec = last.edited_end_sec
-            first.source_end_sec = last.source_end_sec
-            del result[index + 1 : index + width]
-            index += 1
+                    result[position + offset].word = piece
+                    folded[position + offset] = _multi_folded_key(piece)
+                position += width
+            else:
+                first = result[position]
+                last = result[position + width - 1]
+                first.word = replacement
+                first.edited_end_sec = last.edited_end_sec
+                first.source_end_sec = last.source_end_sec
+                del result[position + 1 : position + width]
+                del folded[position + 1 : position + width]
+                folded[position] = _multi_folded_key(first.word)
+                position += 1
+            matched = True
+            break
+        if not matched:
+            position += 1
     return result
 
 
@@ -652,6 +695,10 @@ def sanitize_transcript_text(
         parts = str(term).split()
         if parts:
             canonical_terms.append(parts)
+    canonical_specs = [
+        (canonical, _match_tokens(" ".join(canonical)))
+        for canonical in canonical_terms
+    ]
     folded_replacements: dict[str, str] = {}
     for key, value in (replacements or {}).items():
         tokens = _match_tokens(str(key))
@@ -660,30 +707,38 @@ def sanitize_transcript_text(
     single_replacements = {
         key: value for key, value in folded_replacements.items() if " " not in key
     }
-    multi_replacements = sorted(
-        ((tuple(key.split()), value) for key, value in folded_replacements.items() if " " in key),
-        key=lambda item: len(item[0]),
-        reverse=True,
-    )
+    replacement_pairs = [
+        (tuple(key.split()), value)
+        for key, value in folded_replacements.items()
+    ]
     all_replacements = sorted(
-        ((tuple(key.split()), value) for key, value in folded_replacements.items()),
+        replacement_pairs,
         key=lambda item: len(item[0]),
         reverse=True,
     )
+    multi_replacements = [
+        item for item in all_replacements if len(item[0]) > 1
+    ]
+    replacement_index = _build_multi_replacement_index(multi_replacements)
     for sentence in result.sentences:
         if sentence.words:
             sentence.words = _clean_word_texts(sentence.words, single_replacements)
-            sentence.words = _apply_multi_word_replacements(sentence.words, multi_replacements)
-            if canonical_terms:
-                sentence.words = _apply_glossary_terms(sentence.words, canonical_terms)
+            sentence.words = _apply_multi_word_replacements(
+                sentence.words,
+                replacement_index,
+            )
+            if canonical_specs:
+                sentence.words = _apply_glossary_terms(
+                    sentence.words,
+                    canonical_specs,
+                )
             sentence.text = " ".join(word.word for word in sentence.words)
         else:
             text = " ".join(str(sentence.text or "").split())
             text = re.sub(r" +([,.;:!?%])", r"\1", text)
             text = _glue_broken_hyphens_text(text)
             text = _replace_folded_phrases(text, all_replacements)
-            for canonical in canonical_terms:
-                folded_term = _match_tokens(" ".join(canonical))
+            for canonical, folded_term in canonical_specs:
                 if folded_term:
                     text = _replace_folded_phrase(text, folded_term, canonical)
             sentence.text = text

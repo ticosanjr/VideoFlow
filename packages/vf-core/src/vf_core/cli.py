@@ -5,12 +5,15 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import json
+import math
 import os
 import shutil
 import sys
 import tempfile
+from collections.abc import Callable
 from dataclasses import asdict
 from pathlib import Path
+from typing import Any, Literal
 
 from . import __version__
 from .browser import find_windows_browser
@@ -121,6 +124,30 @@ def _error_code(exc: Exception) -> str:
     return "error"
 
 
+def _emit_json(payload: dict[str, object], *, stream: Any = None) -> None:
+    print(
+        json.dumps(payload, ensure_ascii=False, indent=2),
+        file=sys.stdout if stream is None else stream,
+    )
+
+
+def _emit_error(
+    exc: Exception,
+    *,
+    extra: dict[str, object] | None = None,
+    stream: Any = None,
+) -> int:
+    payload: dict[str, object] = {
+        "ok": False,
+        "error_code": _error_code(exc),
+        "error": str(exc),
+    }
+    if extra:
+        payload.update(extra)
+    _emit_json(payload, stream=stream)
+    return 1
+
+
 def _check_transcript(args: argparse.Namespace) -> int:
     video = Path(args.video)
     transcript_path = Path(args.transcript) if args.transcript else None
@@ -144,14 +171,8 @@ def _check_transcript(args: argparse.Namespace) -> int:
             "edited_duration_sec": transcript.edited_duration_sec,
         }
     except Exception as exc:
-        payload = {
-            "ok": False,
-            "error_code": _error_code(exc),
-            "error": str(exc),
-        }
-        print(json.dumps(payload, ensure_ascii=False, indent=2))
-        return 1
-    print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return _emit_error(exc)
+    _emit_json(payload)
     return 0
 
 
@@ -164,15 +185,9 @@ def _render_kdenlive(args: argparse.Namespace) -> int:
             use_nvenc=not args.cpu,
         )
     except Exception as exc:
-        payload = {
-            "ok": False,
-            "error_code": _error_code(exc),
-            "error": str(exc),
-        }
-        print(json.dumps(payload, ensure_ascii=False, indent=2))
-        return 1
+        return _emit_error(exc)
     payload = {"ok": True, **result.model_dump()}
-    print(json.dumps(payload, ensure_ascii=False, indent=2))
+    _emit_json(payload)
     return 0
 
 
@@ -190,14 +205,8 @@ def _qa_sheet(args: argparse.Namespace) -> int:
             job_state_path=(Path(args.job_state) if args.job_state else None),
         )
     except Exception as exc:
-        payload = {
-            "ok": False,
-            "error_code": _error_code(exc),
-            "error": str(exc),
-        }
-        print(json.dumps(payload, ensure_ascii=False, indent=2))
-        return 1
-    print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return _emit_error(exc)
+    _emit_json(payload)
     return 0 if payload.get("ok") is True else 1
 
 
@@ -210,30 +219,18 @@ def _validate_project(args: argparse.Namespace) -> int:
             require_zero_mp4=not args.allow_mp4,
         )
     except Exception as exc:
-        payload = {
-            "ok": False,
-            "error_code": _error_code(exc),
-            "error": str(exc),
-        }
-        print(json.dumps(payload, ensure_ascii=False, indent=2))
-        return 1
+        return _emit_error(exc)
     if getattr(args, "summary", False) and isinstance(payload, dict):
         summary = build_validation_summary(payload)
         print(json.dumps(summary, ensure_ascii=False))
         return 0 if payload.get("ok") is True else 1
-    print(json.dumps(payload, ensure_ascii=False, indent=2))
+    _emit_json(payload)
     return 0 if payload.get("ok") is True else 1
 
 
 def _themes(args: argparse.Namespace) -> int:
     themes = [theme.model_dump(mode="json") for theme in list_brand_themes()]
-    print(
-        json.dumps(
-            {"ok": True, "themes": themes, "count": len(themes)},
-            ensure_ascii=False,
-            indent=2,
-        )
-    )
+    _emit_json({"ok": True, "themes": themes, "count": len(themes)})
     return 0
 
 
@@ -245,14 +242,8 @@ def _dashboard(args: argparse.Namespace) -> int:
         )
         payload = {"ok": True, "dashboard_path": str(path.resolve())}
     except Exception as exc:  # noqa: BLE001 - CLI reports, never raises
-        payload = {
-            "ok": False,
-            "error_code": _error_code(exc),
-            "error": str(exc),
-        }
-        print(json.dumps(payload, ensure_ascii=False, indent=2))
-        return 1
-    print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return _emit_error(exc)
+    _emit_json(payload)
     return 0
 
 
@@ -264,15 +255,8 @@ def _export_portable(args: argparse.Namespace) -> int:
             hardlink=bool(getattr(args, "hardlink", False)),
         )
     except Exception as exc:  # noqa: BLE001 - CLI reports, never raises
-        payload = {
-            "ok": False,
-            "error_code": _error_code(exc),
-            "error": str(exc),
-            "message": str(exc),
-        }
-        print(json.dumps(payload, ensure_ascii=False, indent=2))
-        return 1
-    print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return _emit_error(exc, extra={"message": str(exc)})
+    _emit_json(payload)
     return 0 if payload.get("ok") is True else 1
 
 
@@ -280,14 +264,8 @@ def _clean_cache(args: argparse.Namespace) -> int:
     try:
         payload = clean_project_cache(Path(args.output_dir), dry_run=bool(args.dry_run))
     except Exception as exc:  # noqa: BLE001 - CLI reports, never raises
-        payload = {
-            "ok": False,
-            "error_code": _error_code(exc),
-            "error": str(exc),
-        }
-        print(json.dumps(payload, ensure_ascii=False, indent=2))
-        return 1
-    print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return _emit_error(exc)
+    _emit_json(payload)
     return 0
 
 
@@ -297,31 +275,23 @@ def _cache_status(args: argparse.Namespace) -> int:
         cache_dir = resolve_video_cache_dir(video)
         fingerprint = compute_video_fingerprint(video)
     except FileNotFoundError as exc:
-        print(
-            json.dumps(
-                {
-                    "ok": False,
-                    "error_code": "video_not_found",
-                    "error": str(exc),
-                },
-                ensure_ascii=False,
-                indent=2,
-            )
+        _emit_json(
+            {
+                "ok": False,
+                "error_code": "video_not_found",
+                "error": str(exc),
+            }
         )
         return 1
     index = read_video_cache_index(cache_dir)
     bases = index.get("bases") if isinstance(index, dict) else []
-    print(
-        json.dumps(
-            {
-                "ok": True,
-                "video_fingerprint": fingerprint,
-                "cache_dir": str(cache_dir),
-                "bases": bases if isinstance(bases, list) else [],
-            },
-            ensure_ascii=False,
-            indent=2,
-        )
+    _emit_json(
+        {
+            "ok": True,
+            "video_fingerprint": fingerprint,
+            "cache_dir": str(cache_dir),
+            "bases": bases if isinstance(bases, list) else [],
+        }
     )
     return 0
 
@@ -343,7 +313,7 @@ def _clone_base_job(args: argparse.Namespace) -> int:
             "reason": "video_not_found",
             "error": str(exc),
         }
-    print(json.dumps(payload, ensure_ascii=False, indent=2))
+    _emit_json(payload)
     return 0 if payload.get("ok") else 1
 
 
@@ -391,14 +361,8 @@ def _cache_prune(args: argparse.Namespace) -> int:
                 pool_result["remaining_bytes"]
             )
     except Exception as exc:  # noqa: BLE001 - CLI reports, never raises
-        payload = {
-            "ok": False,
-            "error_code": _error_code(exc),
-            "error": str(exc),
-        }
-        print(json.dumps(payload, ensure_ascii=False, indent=2))
-        return 1
-    print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return _emit_error(exc)
+    _emit_json(payload)
     return 0 if payload.get("ok") else 1
 
 
@@ -410,32 +374,20 @@ def _organize_output(args: argparse.Namespace) -> int:
             force=bool(getattr(args, "force", False)),
         )
     except ValueError as exc:
-        payload = {
-            "ok": False,
-            "error_code": _error_code(exc),
-            "error": str(exc),
-        }
-        print(json.dumps(payload, ensure_ascii=False, indent=2))
-        return 1
-    print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return _emit_error(exc)
+    _emit_json(payload)
     return 0 if payload.get("ok") else 1
 
 
 def _refresh_downstream(args: argparse.Namespace) -> int:
     payload = refresh_downstream_stages(Path(args.job_state))
-    print(json.dumps(payload, ensure_ascii=False, indent=2))
+    _emit_json(payload)
     return 0 if payload.get("ok") else 1
 
 
 def _profiles(args: argparse.Namespace) -> int:
     profiles = [profile.model_dump(mode="json") for profile in list_channel_profiles()]
-    print(
-        json.dumps(
-            {"ok": True, "profiles": profiles, "count": len(profiles)},
-            ensure_ascii=False,
-            indent=2,
-        )
-    )
+    _emit_json({"ok": True, "profiles": profiles, "count": len(profiles)})
     return 0
 
 
@@ -454,48 +406,32 @@ def _locate_phrase(args: argparse.Namespace) -> int:
             "matches": [m.model_dump(mode="json") for m in matches],
         }
     except Exception as exc:  # noqa: BLE001 - CLI reports, never raises
-        payload = {
-            "ok": False,
-            "error_code": _error_code(exc),
-            "error": str(exc),
-        }
-        print(json.dumps(payload, ensure_ascii=False, indent=2))
-        return 1
-    print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return _emit_error(exc)
+    _emit_json(payload)
     return 0
 
 
 def _script(args: argparse.Namespace) -> int:
-    import sys as _sys
-
     from .transcript import _load_transcript_source, render_compact_script
 
-    which = str(getattr(args, "which", "edited") or "edited")
+    which: Literal["edited", "source"] = (
+        "source" if getattr(args, "which", "edited") == "source" else "edited"
+    )
     try:
         transcript = _load_transcript_source(
             Path(args.source),
-            which=which,  # type: ignore[arg-type]
+            which=which,
         )
     except Exception as exc:  # noqa: BLE001 - CLI reports, never raises
-        payload = {
-            "ok": False,
-            "error_code": _error_code(exc),
-            "error": str(exc),
-        }
-        print(
-            json.dumps(payload, ensure_ascii=False, indent=2),
-            file=_sys.stderr,
-        )
-        return 1
+        return _emit_error(exc, stream=sys.stderr)
     if transcript is None:
-        payload = {
-            "ok": False,
-            "error_code": "transcript_not_found",
-            "error": "source_transcript_path missing",
-        }
-        print(
-            json.dumps(payload, ensure_ascii=False, indent=2),
-            file=_sys.stderr,
+        _emit_json(
+            {
+                "ok": False,
+                "error_code": "transcript_not_found",
+                "error": "source_transcript_path missing",
+            },
+            stream=sys.stderr,
         )
         return 1
     print(
@@ -507,6 +443,37 @@ def _script(args: argparse.Namespace) -> int:
     return 0
 
 
+def _resolve_scene_map_raw(
+    raw: str,
+    project_root: Path,
+    job_path: Path,
+) -> Path:
+    candidate = Path(raw).expanduser()
+    if candidate.is_absolute():
+        return candidate.resolve()
+    for base in (project_root, job_path.parent):
+        if (base / candidate).exists():
+            return (base / candidate).resolve()
+    return (project_root / candidate).resolve()
+
+
+def _resolve_scene_map_output(
+    job: JobState,
+    job_path: Path,
+    project_root: Path,
+    requested_output: str | None,
+) -> Path:
+    if requested_output:
+        output = Path(requested_output).expanduser()
+    elif job.layout_version >= 2 or (project_root / "_dados").is_dir():
+        output = project_root / "_dados" / "state" / "scene_map.json"
+    elif job.scene_map_path:
+        output = _resolve_scene_map_raw(job.scene_map_path, project_root, job_path)
+    else:
+        output = job_path.parent / "scene_map.json"
+    return output.resolve()
+
+
 def _scene_map(args: argparse.Namespace) -> int:
     try:
         from .envelope import _load_base_timeline
@@ -514,47 +481,41 @@ def _scene_map(args: argparse.Namespace) -> int:
         job_path = Path(args.job_state).expanduser().resolve()
         job = read_json_model(job_path, JobState)
         project_root = resolve_project_root(job_path)
-
-        def _resolve_raw(raw: str) -> Path:
-            candidate = Path(raw).expanduser()
-            if candidate.is_absolute():
-                return candidate.resolve()
-            for base in (project_root, job_path.parent):
-                if (base / candidate).exists():
-                    return (base / candidate).resolve()
-            return (project_root / candidate).resolve()
-
         if job.base_timeline_path and not Path(job.base_timeline_path).is_absolute():
             job = job.model_copy(
-                update={"base_timeline_path": str(_resolve_raw(job.base_timeline_path))}
+                update={
+                    "base_timeline_path": str(
+                        _resolve_scene_map_raw(
+                            job.base_timeline_path,
+                            project_root,
+                            job_path,
+                        )
+                    )
+                }
             )
         base = _load_base_timeline(job, job_path)
         video_for_cache: Path | None = None
         raw_video = job.source_video or base.source_video
         if raw_video:
-            resolved_video = _resolve_raw(str(raw_video))
+            resolved_video = _resolve_scene_map_raw(
+                str(raw_video),
+                project_root,
+                job_path,
+            )
             if resolved_video.is_file():
                 video_for_cache = resolved_video
-        if args.output:
-            output = Path(args.output).expanduser()
-        elif job.layout_version >= 2 or (project_root / "_dados").is_dir():
-            output = project_root / "_dados" / "state" / "scene_map.json"
-        elif job.scene_map_path:
-            output = _resolve_raw(job.scene_map_path)
-        else:
-            output = job_path.parent / "scene_map.json"
-        output = output.resolve()
+        output = _resolve_scene_map_output(job, job_path, project_root, args.output)
         cache_map: Path | None = None
         if video_for_cache is not None:
-            cache_map = resolve_video_cache_dir(video_for_cache) / "base_export" / "scene_map.json"
+            cache_map = (
+                resolve_video_cache_dir(video_for_cache)
+                / "base_export"
+                / "scene_map.json"
+            )
         force = bool(getattr(args, "force", False))
         reused = False
         scene_map = None
-        if (
-            not force
-            and cache_map is not None
-            and cache_map.is_file()
-        ):
+        if not force and cache_map is not None and cache_map.is_file():
             if cache_map.resolve() != output:
                 output.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(cache_map, output)
@@ -583,30 +544,16 @@ def _scene_map(args: argparse.Namespace) -> int:
                 1 for seg in scene_map.segments if seg.is_screen_recording
             ),
         }
-    except CoreMediaError as exc:
-        payload = {
-            "ok": False,
-            "error_code": exc.code,
-            "error": str(exc),
-        }
-        print(json.dumps(payload, ensure_ascii=False, indent=2))
-        return 1
     except Exception as exc:  # noqa: BLE001 - CLI reports, never raises
-        payload = {
-            "ok": False,
-            "error_code": _error_code(exc),
-            "error": str(exc),
-        }
-        print(json.dumps(payload, ensure_ascii=False, indent=2))
-        return 1
-    print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return _emit_error(exc)
+    _emit_json(payload)
     return 0
 
 
 def _melt_path(args: argparse.Namespace) -> int:
     melt = find_melt()
     payload = {"ok": bool(melt), "melt_path": str(melt or "")}
-    print(json.dumps(payload, ensure_ascii=False, indent=2))
+    _emit_json(payload)
     return 0 if melt else 1
 
 
@@ -619,14 +566,8 @@ def _extract_thumbnails(args: argparse.Namespace) -> int:
             count=int(args.count),
         )
     except Exception as exc:  # noqa: BLE001 - CLI reports, never raises
-        payload = {
-            "ok": False,
-            "error_code": _error_code(exc),
-            "error": str(exc),
-        }
-        print(json.dumps(payload, ensure_ascii=False, indent=2))
-        return 1
-    print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return _emit_error(exc)
+    _emit_json(payload)
     return 0 if payload.get("ok") is True else 1
 
 
@@ -638,19 +579,47 @@ def _youtube_pack(args: argparse.Namespace) -> int:
         )
         payload = {"ok": True, "youtube_upload_path": str(path.resolve())}
     except Exception as exc:  # noqa: BLE001 - CLI reports, never raises
-        payload = {
-            "ok": False,
-            "error_code": _error_code(exc),
-            "error": str(exc),
-        }
-        print(json.dumps(payload, ensure_ascii=False, indent=2))
-        return 1
-    print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return _emit_error(exc)
+    _emit_json(payload)
     return 0
 
 
-def _main_inner(argv: list[str] | None = None) -> int:
-    configure_clean_cli()
+def _validate_numeric_args(args: argparse.Namespace) -> str | None:
+    command = args.command
+    if command == "cache-prune":
+        for flag, attr in (
+            ("--max-age-days", "max_age_days"),
+            ("--max-total-gb", "max_total_gb"),
+        ):
+            value = float(getattr(args, attr))
+            if not math.isfinite(value) or value < 0.0:
+                return f"{flag} must be finite and >= 0"
+    elif command == "qa-sheet":
+        if int(args.max_frames) < 1:
+            return "--max-frames must be >= 1"
+        timeout = float(args.timeout)
+        if not math.isfinite(timeout) or timeout < 0.0:
+            return "--timeout must be finite and >= 0"
+    elif command == "extract-thumbnails":
+        if int(args.count) < 1:
+            return "--count must be >= 1"
+    elif command == "locate-phrase":
+        if int(args.max_matches) < 1:
+            return "--max-matches must be >= 1"
+        if args.near_sec is not None:
+            near_sec = float(args.near_sec)
+            if not math.isfinite(near_sec) or near_sec < 0.0:
+                return "--near-sec must be finite and >= 0"
+    return None
+
+
+def _health_command(args: argparse.Namespace) -> int:
+    payload = _health(Path(args.work_dir) if args.work_dir else None)
+    _emit_json(payload)
+    return 0 if payload["ok"] else 1
+
+
+def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="vf-core")
     subparsers = parser.add_subparsers(dest="command", required=True)
 
@@ -760,53 +729,49 @@ def _main_inner(argv: list[str] | None = None) -> int:
     qa_parser.add_argument("--max-frames", type=int, default=8)
     qa_parser.add_argument("--timeout", type=float, default=0.0)
     qa_parser.add_argument("--job-state", default=None)
+    return parser
 
-    args = parser.parse_args(argv)
-    if args.command == "health":
-        payload = _health(Path(args.work_dir) if args.work_dir else None)
-        print(json.dumps(payload, ensure_ascii=False, indent=2))
-        return 0 if payload["ok"] else 1
-    if args.command == "check-transcript":
-        return _check_transcript(args)
-    if args.command == "render-kdenlive":
-        return _render_kdenlive(args)
-    if args.command == "validate-project":
-        return _validate_project(args)
-    if args.command == "themes":
-        return _themes(args)
-    if args.command == "profiles":
-        return _profiles(args)
-    if args.command == "youtube-pack":
-        return _youtube_pack(args)
-    if args.command == "dashboard":
-        return _dashboard(args)
-    if args.command == "export-portable":
-        return _export_portable(args)
-    if args.command == "clean-cache":
-        return _clean_cache(args)
-    if args.command == "cache-status":
-        return _cache_status(args)
-    if args.command == "clone-base-job":
-        return _clone_base_job(args)
-    if args.command == "cache-prune":
-        return _cache_prune(args)
-    if args.command == "organize-output":
-        return _organize_output(args)
-    if args.command == "refresh-downstream":
-        return _refresh_downstream(args)
-    if args.command == "melt-path":
-        return _melt_path(args)
-    if args.command == "qa-sheet":
-        return _qa_sheet(args)
-    if args.command == "extract-thumbnails":
-        return _extract_thumbnails(args)
-    if args.command == "locate-phrase":
-        return _locate_phrase(args)
-    if args.command == "script":
-        return _script(args)
-    if args.command == "scene-map":
-        return _scene_map(args)
-    return 2
+_COMMAND_HANDLERS: dict[str, Callable[[argparse.Namespace], int]] = {
+    "health": _health_command,
+    "check-transcript": _check_transcript,
+    "render-kdenlive": _render_kdenlive,
+    "validate-project": _validate_project,
+    "themes": _themes,
+    "profiles": _profiles,
+    "youtube-pack": _youtube_pack,
+    "dashboard": _dashboard,
+    "export-portable": _export_portable,
+    "clean-cache": _clean_cache,
+    "cache-status": _cache_status,
+    "clone-base-job": _clone_base_job,
+    "cache-prune": _cache_prune,
+    "organize-output": _organize_output,
+    "refresh-downstream": _refresh_downstream,
+    "melt-path": _melt_path,
+    "qa-sheet": _qa_sheet,
+    "extract-thumbnails": _extract_thumbnails,
+    "locate-phrase": _locate_phrase,
+    "script": _script,
+    "scene-map": _scene_map,
+}
+
+def _main_inner(argv: list[str] | None = None) -> int:
+    configure_clean_cli()
+    args = _build_parser().parse_args(argv)
+    validation_error = _validate_numeric_args(args)
+    if validation_error is not None:
+        _emit_json(
+            {
+                "ok": False,
+                "error_code": "validation_error",
+                "error": validation_error,
+            }
+        )
+        return 1
+    handler = _COMMAND_HANDLERS.get(args.command)
+    if handler is None:
+        return 2
+    return handler(args)
 
 
 def main(argv: list[str] | None = None) -> int:

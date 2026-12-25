@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Literal
@@ -10,9 +11,24 @@ from vf_core.workspace import write_text_atomic
 
 from . import __version__
 from .models import CaptionChunk, CaptionWordTiming
-from .presets import apply_safe_area, resolve_installed_font
+from .presets import (
+    _sanitize_ass_field,
+    apply_safe_area,
+    resolve_installed_font,
+)
 
 HighlightMode = Literal["active_word", "karaoke_fill"]
+
+
+def _validate_highlight_mode(highlight_mode: str) -> None:
+    if highlight_mode not in ("active_word", "karaoke_fill"):
+        raise ValueError("invalid_highlight_mode")
+
+
+def _validate_bridge_gap(bridge_gap_sec: float) -> None:
+    value = float(bridge_gap_sec)
+    if not math.isfinite(value) or value < 0.0:
+        raise ValueError("invalid_bridge_gap")
 
 
 def escape_ass_text(text: str) -> str:
@@ -22,6 +38,8 @@ def escape_ass_text(text: str) -> str:
 
 
 def format_ass_time(seconds: float) -> str:
+    if not math.isfinite(float(seconds)):
+        raise ValueError("invalid_timestamp")
     total_cs = int(round(max(0.0, seconds) * 100.0))
     hours, remainder = divmod(total_cs, 360_000)
     minutes, remainder = divmod(remainder, 6_000)
@@ -30,6 +48,8 @@ def format_ass_time(seconds: float) -> str:
 
 
 def format_srt_time(seconds: float) -> str:
+    if not math.isfinite(float(seconds)):
+        raise ValueError("invalid_timestamp")
     total_ms = int(round(max(0.0, seconds) * 1000.0))
     hours, remainder = divmod(total_ms, 3_600_000)
     minutes, remainder = divmod(remainder, 60_000)
@@ -98,6 +118,7 @@ def _active_word_events(
     block (silence > bridge gap before it) — never on continuous
     transitions, which pulse opacity and made captions blink.
     """
+    _validate_bridge_gap(bridge_gap_sec)
     bridge_gap_cs = max(0, int(round(float(bridge_gap_sec) * 100)))
     events_cs: list[list] = []
     ranges: list[tuple[int, int]] = []
@@ -171,6 +192,7 @@ def _karaoke_events(
     *,
     bridge_gap_sec: float = 0.40,
 ) -> list[tuple[float, float, str, str]]:
+    _validate_bridge_gap(bridge_gap_sec)
     bridge_gap_cs = max(0, int(round(float(bridge_gap_sec) * 100)))
     events_cs: list[list] = []
     ranges: list[tuple[int, int]] = []
@@ -211,6 +233,7 @@ def dialogue_count(
     chunks: Sequence[CaptionChunk],
     highlight_mode: HighlightMode = "active_word",
 ) -> int:
+    _validate_highlight_mode(highlight_mode)
     if not chunks:
         return 0
     if highlight_mode == "karaoke_fill":
@@ -233,9 +256,16 @@ def _style_line(
         primary = preset.primary_ass_color
         secondary = preset.primary_ass_color
     bold = "-1" if preset.bold else "0"
-    font_name = resolve_installed_font(preset)
+    font_name = _sanitize_ass_field(
+        resolve_installed_font(preset),
+        fallback="Arial",
+    )
+    safe_style_name = _sanitize_ass_field(
+        style_name or preset.name,
+        fallback="Default",
+    )
     return (
-        f"Style: {style_name or preset.name},{font_name},"
+        f"Style: {safe_style_name},{font_name},"
         f"{preset.font_size},"
         f"{primary},{secondary},{preset.outline_ass_color},"
         f"{preset.back_ass_color},"
@@ -253,6 +283,8 @@ def render_ass(
     *,
     bridge_gap_sec: float = 0.40,
 ) -> str:
+    _validate_highlight_mode(highlight_mode)
+    _validate_bridge_gap(bridge_gap_sec)
     if not chunks:
         raise ValueError("empty_ass_events")
     if highlight_mode == "karaoke_fill":
@@ -339,10 +371,6 @@ def render_srt(chunks: Sequence[CaptionChunk]) -> str:
     return "\n".join(blocks)
 
 
-def _atomic_write(path: Path, text: str) -> None:
-    write_text_atomic(Path(path), text)
-
-
 def write_captions_files(
     chunks: Sequence[CaptionChunk],
     ass_path: Path,
@@ -351,12 +379,13 @@ def write_captions_files(
     highlight_mode: HighlightMode = "active_word",
     animate: bool = True,
 ) -> tuple[Path, Path]:
+    _validate_highlight_mode(highlight_mode)
     if not chunks:
         raise ValueError("empty_ass_events")
     ass_text = render_ass(chunks, highlight_mode, animate=animate)
     srt_text = render_srt(chunks)
-    _atomic_write(Path(ass_path), ass_text)
-    _atomic_write(Path(srt_path), srt_text)
+    write_text_atomic(Path(ass_path), ass_text)
+    write_text_atomic(Path(srt_path), srt_text)
     validate_ass_file(Path(ass_path))
     return Path(ass_path), Path(srt_path)
 

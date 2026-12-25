@@ -36,6 +36,23 @@ def _stderr_tail(text: str, limit: int = 4000) -> str:
     return cleaned[-limit:] if len(cleaned) > limit else cleaned
 
 
+def _require_finite(value: float, name: str) -> float:
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError(f"{name} deve ser finito")
+    return number
+
+
+def _require_positive_timeout(timeout: int) -> int:
+    try:
+        timeout_sec = int(timeout)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError("timeout deve ser > 0") from exc
+    if timeout_sec <= 0:
+        raise ValueError("timeout deve ser > 0")
+    return timeout_sec
+
+
 class DiscoveredVideo(BaseModel):
     """Vídeo encontrado via ``ytsearch`` (descoberta, ainda não baixado)."""
 
@@ -131,7 +148,36 @@ def _resolve_downloaded_file(
     raise VideoExtractionError(error_message)
 
 
-_build_ytdlp_auth_args = build_ytdlp_auth_args
+def _run_ytdlp(
+    cmd: list[str],
+    *,
+    timeout: int,
+    error_context: str,
+) -> subprocess.CompletedProcess[str]:
+    """Executa yt-dlp com ambiente UTF-8 e converte falhas em VideoExtractionError."""
+    try:
+        return subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+            timeout=timeout,
+            env={
+                **os.environ,
+                "PYTHONIOENCODING": "utf-8",
+                "PYTHONUTF8": "1",
+            },
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise VideoExtractionError(
+            f"{error_context} excedeu o timeout de {timeout}s: {exc}"
+        ) from exc
+    except OSError as exc:
+        raise VideoExtractionError(
+            f"falha ao executar {error_context}: {exc}"
+        ) from exc
 
 
 def download_video_section(
@@ -144,26 +190,29 @@ def download_video_section(
     cookies_from_browser: str | None = None,
     js_runtime: str | None = None,
     remote_components: str | None = "ejs:github",
+    timeout: int = 600,
 ) -> Path:
     """Baixa (trecho de) um vídeo com ``sys.executable -m yt_dlp``."""
     target_url = str(url).strip()
     if not target_url:
         raise ValueError("url não pode ser vazia")
+    timeout_sec = _require_positive_timeout(timeout)
     if max_height <= 0:
         raise ValueError("max_height deve ser > 0")
     if (start_sec is None) != (end_sec is None):
         raise ValueError(
             "start_sec e end_sec devem ser informados juntos para recorte"
         )
-    if (
-        start_sec is not None
-        and end_sec is not None
-        and (start_sec < 0 or not start_sec < end_sec)
-    ):
-        raise ValueError(
-            f"intervalo inválido: start_sec={start_sec} end_sec={end_sec} "
-            "(esperado 0 <= start_sec < end_sec)"
-        )
+    start_value: float | None = None
+    end_value: float | None = None
+    if start_sec is not None and end_sec is not None:
+        start_value = _require_finite(start_sec, "start_sec")
+        end_value = _require_finite(end_sec, "end_sec")
+        if start_value < 0 or not start_value < end_value:
+            raise ValueError(
+                f"intervalo inválido: start_sec={start_value} end_sec={end_value} "
+                "(esperado 0 <= start_sec < end_sec)"
+            )
     cookies_path = Path(cookies_file) if cookies_file else None
     if cookies_path is not None and not cookies_path.exists():
         raise FileNotFoundError(
@@ -195,29 +244,14 @@ def download_video_section(
         "after_move:filepath",
     ]
     cmd += auth_args
-    if start_sec is not None and end_sec is not None:
+    if start_value is not None and end_value is not None:
         cmd += [
             "--download-sections",
             f"*{start_sec}-{end_sec}",
             "--force-keyframes-at-cuts",
         ]
-    cmd.append(target_url)
-    try:
-        result = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            check=False,
-            env={
-                **os.environ,
-                "PYTHONIOENCODING": "utf-8",
-                "PYTHONUTF8": "1",
-            },
-        )
-    except OSError as exc:
-        raise VideoExtractionError(f"falha ao executar yt-dlp: {exc}") from exc
+    cmd += ["--", target_url]
+    result = _run_ytdlp(cmd, timeout=timeout_sec, error_context="yt-dlp")
     if result.returncode != 0:
         raise VideoExtractionError(
             f"yt-dlp falhou (exit {result.returncode}): "
@@ -245,17 +279,26 @@ def download_audio_section(
     target_url = str(url).strip()
     if not target_url:
         raise ValueError("url não pode ser vazia")
+    timeout_sec = _require_positive_timeout(timeout)
     if (start_sec is None) != (end_sec is None):
         raise ValueError("start_sec e end_sec devem ser informados juntos")
-    if start_sec is not None and end_sec is not None and (
-        start_sec < 0 or not start_sec < end_sec
-    ):
-        raise ValueError("esperado 0 <= start_sec < end_sec")
+    start_value: float | None = None
+    end_value: float | None = None
+    if start_sec is not None and end_sec is not None:
+        start_value = _require_finite(start_sec, "start_sec")
+        end_value = _require_finite(end_sec, "end_sec")
+        if start_value < 0 or not start_value < end_value:
+            raise ValueError("esperado 0 <= start_sec < end_sec")
+    cookies_path = Path(cookies_file) if cookies_file else None
+    auth_args = build_ytdlp_auth_args(
+        cookies_path, cookies_from_browser, js_runtime, remote_components
+    )
+    if cookies_path is not None and not cookies_path.exists():
+        raise FileNotFoundError(
+            f"arquivo de cookies yt-dlp não encontrado: {cookies_path}"
+        )
     destination_dir = Path(output_dir)
     destination_dir.mkdir(parents=True, exist_ok=True)
-    auth_args = build_ytdlp_auth_args(
-        cookies_file, cookies_from_browser, js_runtime, remote_components
-    )
     cmd: list[str] = [
         sys.executable,
         "-m",
@@ -265,7 +308,7 @@ def download_audio_section(
         "wav",
         *auth_args,
     ]
-    if start_sec is not None and end_sec is not None:
+    if start_value is not None and end_value is not None:
         cmd += [
             "--download-sections",
             f"*{start_sec}-{end_sec}",
@@ -276,25 +319,10 @@ def download_audio_section(
         str(destination_dir / "%(id)s.%(ext)s"),
         "--print",
         "after_move:filepath",
+        "--",
         target_url,
     ]
-    try:
-        result = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            check=False,
-            timeout=int(timeout),
-            env={
-                **os.environ,
-                "PYTHONIOENCODING": "utf-8",
-                "PYTHONUTF8": "1",
-            },
-        )
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        raise VideoExtractionError(f"falha ao executar yt-dlp: {exc}") from exc
+    result = _run_ytdlp(cmd, timeout=timeout_sec, error_context="yt-dlp")
     if result.returncode != 0:
         raise VideoExtractionError(
             f"yt-dlp falhou (exit {result.returncode}): {_stderr_tail(result.stderr)}"
@@ -369,14 +397,24 @@ def search_youtube_urls(
         raise ValueError("query de descoberta não pode ser vazia")
     if not (1 <= int(max_results) <= 25):
         raise ValueError("max_results deve estar entre 1 e 25")
-    if min_duration_sec is not None and min_duration_sec < 0:
+    min_duration = (
+        _require_finite(min_duration_sec, "min_duration_sec")
+        if min_duration_sec is not None
+        else None
+    )
+    max_duration = (
+        _require_finite(max_duration_sec, "max_duration_sec")
+        if max_duration_sec is not None
+        else None
+    )
+    if min_duration is not None and min_duration < 0:
         raise ValueError("min_duration_sec deve ser >= 0")
-    if max_duration_sec is not None and max_duration_sec < 0:
+    if max_duration is not None and max_duration < 0:
         raise ValueError("max_duration_sec deve ser >= 0")
     if (
-        min_duration_sec is not None
-        and max_duration_sec is not None
-        and min_duration_sec > max_duration_sec
+        min_duration is not None
+        and max_duration is not None
+        and min_duration > max_duration
     ):
         raise ValueError("min_duration_sec deve ser <= max_duration_sec")
     auth_args = build_ytdlp_auth_args(cookies_file, None, js_runtime)
@@ -389,20 +427,11 @@ def search_youtube_urls(
         *auth_args,
         f"ytsearch{int(max_results)}:{clean_query}",
     ]
-    try:
-        result = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            check=False,
-            timeout=120,
-        )
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        raise VideoExtractionError(
-            f"falha ao executar yt-dlp para descoberta: {exc}"
-        ) from exc
+    result = _run_ytdlp(
+        cmd,
+        timeout=120,
+        error_context="yt-dlp para descoberta",
+    )
     if result.returncode != 0:
         raise VideoExtractionError(
             f"yt-dlp falhou na descoberta (exit {result.returncode}): "
@@ -425,9 +454,9 @@ def search_youtube_urls(
             )
         video = _discovered_from_entry(parsed)
         if video.duration_sec is not None:
-            if min_duration_sec is not None and video.duration_sec < min_duration_sec:
+            if min_duration is not None and video.duration_sec < min_duration:
                 continue
-            if max_duration_sec is not None and video.duration_sec > max_duration_sec:
+            if max_duration is not None and video.duration_sec > max_duration:
                 continue
         discovered.append(video)
     return discovered
@@ -536,15 +565,20 @@ def slice_video_into_brolls(
     """Fatia um vídeo em B-rolls normalizados 1920x1080/30 sem áudio."""
     source = Path(input_video)
     destination_dir = Path(output_dir)
+    min_sec_value = _require_finite(min_sec, "min_sec")
+    max_sec_value = _require_finite(max_sec, "max_sec")
+    min_luma_value = _require_finite(min_luma, "min_luma")
+    max_luma_value = _require_finite(max_luma, "max_luma")
+    min_sharpness_value = _require_finite(min_sharpness, "min_sharpness")
     if not source.exists():
         raise FileNotFoundError(f"vídeo de entrada não encontrado: {source}")
-    if min_sec <= 0:
+    if min_sec_value <= 0:
         raise ValueError("min_sec deve ser > 0")
-    if max_sec < min_sec:
+    if max_sec_value < min_sec_value:
         raise ValueError("max_sec deve ser >= min_sec")
     if max_clips <= 0:
         raise ValueError("max_clips deve ser > 0")
-    if min_luma > max_luma:
+    if min_luma_value > max_luma_value:
         raise ValueError("min_luma deve ser <= max_luma")
     if int(max_dhash_distance) < 0:
         raise ValueError("max_dhash_distance deve ser >= 0")
@@ -552,7 +586,11 @@ def slice_video_into_brolls(
     info = probe_media(source)
     scenes = _detect_scene_intervals(source)
     intervals = _build_intervals(
-        info.duration_sec, scenes, float(min_sec), float(max_sec), int(max_clips)
+        info.duration_sec,
+        scenes,
+        min_sec_value,
+        max_sec_value,
+        int(max_clips),
     )
     results: list[Path] = []
     accepted_hashes: list[int] = []
@@ -577,9 +615,9 @@ def slice_video_into_brolls(
                 )
                 quality = evaluate_frame_quality(
                     thumb_path,
-                    min_luma=float(min_luma),
-                    max_luma=float(max_luma),
-                    min_sharpness=float(min_sharpness),
+                    min_luma=min_luma_value,
+                    max_luma=max_luma_value,
+                    min_sharpness=min_sharpness_value,
                 )
                 duplicate = is_visual_duplicate(
                     quality.dhash, accepted_hashes, int(max_dhash_distance)

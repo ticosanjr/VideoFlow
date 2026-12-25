@@ -7,13 +7,13 @@ import hashlib
 import importlib.util
 import inspect
 import json
-import os
+import math
+import threading
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-from uuid import uuid4
 
 import numpy as np
 from vf_core.ctc_utils import (
@@ -21,6 +21,7 @@ from vf_core.ctc_utils import (
     release_cuda_cache,
     viterbi_align_tokens,
 )
+from vf_core.workspace import write_text_atomic
 
 from .models import ANALYSIS_SAMPLE_RATE, SAMPLE_RATE, WordNode
 from .phonetics import normalize_word_for_mms
@@ -33,9 +34,6 @@ ALIGN_PAD_SEC = 0.25
 ALIGNER_SAMPLE_RATE = ANALYSIS_SAMPLE_RATE
 MAX_ALIGN_DRIFT_SEC = 1.5
 ANCHOR_DRIFT_MAX_SEC = MAX_ALIGN_DRIFT_SEC
-MMS_TOKEN_CHARS = frozenset(
-    "abcdefghijklmnopqrstuvwxyz'*"
-)
 
 
 @dataclass
@@ -47,6 +45,7 @@ class _Bundle:
 
 
 _BUNDLE_CACHE: dict[str, _Bundle] = {}
+_BUNDLE_CACHE_LOCK = threading.Lock()
 
 
 def aligner_status() -> dict[str, object]:
@@ -93,7 +92,8 @@ def _empty_cuda_cache() -> None:
 
 def unload_aligner_models() -> None:
     """Drop cached aligner bundles and release CUDA memory when available."""
-    _BUNDLE_CACHE.clear()
+    with _BUNDLE_CACHE_LOCK:
+        _BUNDLE_CACHE.clear()
     gc.collect()
     _empty_cuda_cache()
 
@@ -239,7 +239,8 @@ def _load_bundle(
     if bundle_loader is not None:
         return _extract_bundle(_call_loader(bundle_loader, device))
     target = _resolve_device(device)
-    cached = _BUNDLE_CACHE.get(target)
+    with _BUNDLE_CACHE_LOCK:
+        cached = _BUNDLE_CACHE.get(target)
     if cached is not None:
         return cached
     status = aligner_status()
@@ -269,7 +270,8 @@ def _load_bundle(
         aligner=aligner,
         labels=labels,
     )
-    _BUNDLE_CACHE[target] = bundle
+    with _BUNDLE_CACHE_LOCK:
+        _BUNDLE_CACHE[target] = bundle
     return bundle
 
 
@@ -580,17 +582,34 @@ def _attribute(obj: object, name: str, default: object = None) -> object:
     return getattr(obj, name, default)
 
 
+def _safe_int(value: object, default: int = 0) -> int:
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        return default
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
+def _safe_probability(value: object) -> float | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        return None
+    try:
+        probability = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(probability):
+        return None
+    return max(0.0, min(1.0, probability))
+
+
 def _anchor_bounds(word: object, total_samples: int) -> tuple[int, int]:
     raw_start = _attribute(word, "start_sample", 0)
     raw_end = _attribute(word, "end_sample", raw_start)
-    try:
-        start = int(raw_start)  # type: ignore[arg-type]
-    except (TypeError, ValueError):
-        start = 0
-    try:
-        end = int(raw_end)  # type: ignore[arg-type]
-    except (TypeError, ValueError):
-        end = start
+    start = _safe_int(raw_start, 0)
+    end = _safe_int(raw_end, start)
     start = max(0, min(start, max(0, total_samples - 1))) if total_samples > 0 else max(0, start)
     end = max(0, min(end, total_samples)) if total_samples > 0 else max(start + 1, end)
     if end <= start:
@@ -609,22 +628,9 @@ def _word_to_node(
     align_source: str,
 ) -> WordNode:
     raw_probability = _attribute(word, "probability", None)
-    probability: float | None = None
-    if raw_probability is not None:
-        try:
-            probability = float(raw_probability)  # type: ignore[arg-type]
-        except (TypeError, ValueError):
-            probability = None
-        if probability is not None:
-            if not np.isfinite(probability):
-                probability = None
-            else:
-                probability = max(0.0, min(1.0, probability))
+    probability = _safe_probability(raw_probability)
     clip_id = _attribute(word, "clip_id", 0)
-    try:
-        clip_id_int = max(0, int(clip_id))  # type: ignore[arg-type]
-    except (TypeError, ValueError):
-        clip_id_int = 0
+    clip_id_int = max(0, _safe_int(clip_id, 0))
     start = max(0, int(start_sample))
     end = max(start + 1, int(end_sample))
     return WordNode(
@@ -694,18 +700,22 @@ def _cache_signature(
     audio: np.ndarray,
     language: str,
 ) -> str:
+    total_samples = int(round(audio.size * SAMPLE_RATE / ALIGNER_SAMPLE_RATE))
+    signature_words: list[list[object]] = []
+    for word in words:
+        anchor_start, anchor_end = _anchor_bounds(word, total_samples)
+        signature_words.append(
+            [
+                str(_attribute(word, "text", "") or ""),
+                anchor_start,
+                anchor_end,
+                _safe_probability(_attribute(word, "probability", None)),
+            ]
+        )
     payload = {
         "language": language,
         "audio_size": int(audio.size),
-        "words": [
-            [
-                str(_attribute(word, "text", "") or ""),
-                int(_attribute(word, "start_sample", 0) or 0),
-                int(_attribute(word, "end_sample", 0) or 0),
-                _attribute(word, "probability", None),
-            ]
-            for word in words
-        ],
+        "words": signature_words,
     }
     encoded = json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
@@ -734,16 +744,16 @@ def _read_cache(path: Path, signature: str) -> list[WordNode] | None:
 
 
 def _write_json_atomic(path: Path, payload: object) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(f".{path.name}.{uuid4().hex}.tmp")
-    try:
-        temporary.write_text(
-            json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
-            encoding="utf-8",
+    write_text_atomic(
+        path,
+        json.dumps(
+            payload,
+            ensure_ascii=False,
+            indent=2,
+            sort_keys=True,
         )
-        os.replace(temporary, path)
-    finally:
-        temporary.unlink(missing_ok=True)
+        + "\n",
+    )
 
 
 def _write_cache(path: Path, signature: str, words: Sequence[WordNode]) -> None:
@@ -879,6 +889,126 @@ def _align_window(
             _empty_cuda_cache()
 
 
+def _align_all_windows(
+    words: Sequence[object],
+    norm_tokens: Sequence[str],
+    audio_16k: np.ndarray,
+    windows: Sequence[tuple[list[int], int, int]],
+    *,
+    bundle: _Bundle,
+    vocab: dict[str, int] | None,
+    tokenize_fn: Callable[..., Any] | None,
+    blank_hint: int | None,
+    target_device: str,
+    total_samples: int,
+) -> tuple[dict[int, WordNode], str | None]:
+    aligned_by_index: dict[int, WordNode] = {}
+    last_error: str | None = None
+    active_device = target_device
+    for indices, slice_start, slice_end in windows:
+        window_aligned, error = _align_window(
+            words,
+            indices,
+            norm_tokens,
+            audio_16k=audio_16k,
+            slice_start=slice_start,
+            slice_end=slice_end,
+            bundle=bundle,
+            vocab=vocab,
+            tokenize_fn=tokenize_fn,
+            blank_hint=blank_hint,
+            device=active_device,
+            total_samples=total_samples,
+        )
+        if (
+            error is not None
+            and active_device.lower().startswith("cuda")
+            and _is_cuda_oom(error)
+        ):
+            release_cuda_cache()
+            active_device = "cpu"
+            move_to_cpu = getattr(bundle.model, "to", None)
+            if callable(move_to_cpu):
+                moved_model = move_to_cpu("cpu")
+                if moved_model is not None:
+                    bundle.model = moved_model
+            window_aligned, error = _align_window(
+                words,
+                indices,
+                norm_tokens,
+                audio_16k=audio_16k,
+                slice_start=slice_start,
+                slice_end=slice_end,
+                bundle=bundle,
+                vocab=vocab,
+                tokenize_fn=tokenize_fn,
+                blank_hint=blank_hint,
+                device="cpu",
+                total_samples=total_samples,
+            )
+        if error is not None:
+            last_error = error
+        aligned_by_index.update(window_aligned)
+    release_cuda_cache()
+    return aligned_by_index, last_error
+
+
+def _build_aligned_or_fallback_nodes(
+    word_list: Sequence[object],
+    norm_tokens: Sequence[str],
+    aligned_by_index: dict[int, WordNode],
+    total_samples: int,
+) -> list[WordNode]:
+    raw_nodes: list[WordNode] = []
+    for index, word in enumerate(word_list):
+        aligned_node = aligned_by_index.get(index)
+        if aligned_node is not None:
+            raw_nodes.append(aligned_node)
+            continue
+        anchor_start, anchor_end = _anchor_bounds(word, total_samples)
+        raw_nodes.append(
+            _word_to_node(
+                word,
+                index,
+                norm_text=norm_tokens[index],
+                start_sample=anchor_start,
+                end_sample=anchor_end,
+                align_score=0.0,
+                align_source="whisper_fallback",
+            )
+        )
+    return raw_nodes
+
+
+def _enforce_monotonic_nodes(raw_nodes: Sequence[WordNode]) -> list[WordNode]:
+    monotonic_nodes: list[WordNode] = []
+    previous_end = 0
+    for node in raw_nodes:
+        start = max(previous_end, int(node.phonetic_start_sample))
+        end = max(start + 1, int(node.phonetic_end_sample))
+        if (
+            start == node.phonetic_start_sample
+            and end == node.phonetic_end_sample
+            and node.acoustic_start_sample == start
+            and node.acoustic_end_sample == end
+        ):
+            monotonic_nodes.append(node)
+            previous_end = end
+            continue
+        monotonic_nodes.append(
+            node.model_copy(
+                update={
+                    "phonetic_start_sample": start,
+                    "phonetic_end_sample": end,
+                    "acoustic_start_sample": start,
+                    "acoustic_end_sample": end,
+                }
+            )
+        )
+        previous_end = end
+    return monotonic_nodes
+
+
 def align_words_global(
     words: Sequence[object],
     audio_16k: np.ndarray,
@@ -895,6 +1025,7 @@ def align_words_global(
     audio = np.asarray(audio_16k, dtype=np.float32)
     if audio.ndim != 1:
         raise ValueError("audio_16k must be one-dimensional")
+    audio = np.nan_to_num(audio, nan=0.0, posinf=0.0, neginf=0.0)
     total_samples = int(round(audio.size * SAMPLE_RATE / ALIGNER_SAMPLE_RATE))
     signature = _cache_signature(word_list, audio, language)
     work = Path(work_dir) if work_dir is not None else None
@@ -921,99 +1052,25 @@ def align_words_global(
         for word in word_list
     ]
     windows = _group_windows(word_list, int(audio.size), total_samples)
-    aligned_by_index: dict[int, WordNode] = {}
-    last_error: str | None = None
-    active_device = target_device
-    for indices, slice_start, slice_end in windows:
-        window_aligned, error = _align_window(
-            word_list,
-            indices,
-            norm_tokens,
-            audio_16k=audio,
-            slice_start=slice_start,
-            slice_end=slice_end,
-            bundle=bundle,
-            vocab=vocab,
-            tokenize_fn=tokenize_fn,
-            blank_hint=blank_hint,
-            device=active_device,
-            total_samples=total_samples,
-        )
-        if (
-            error is not None
-            and active_device.lower().startswith("cuda")
-            and _is_cuda_oom(error)
-        ):
-            release_cuda_cache()
-            active_device = "cpu"
-            move_to_cpu = getattr(bundle.model, "to", None)
-            if callable(move_to_cpu):
-                moved_model = move_to_cpu("cpu")
-                if moved_model is not None:
-                    bundle.model = moved_model
-            window_aligned, error = _align_window(
-                word_list,
-                indices,
-                norm_tokens,
-                audio_16k=audio,
-                slice_start=slice_start,
-                slice_end=slice_end,
-                bundle=bundle,
-                vocab=vocab,
-                tokenize_fn=tokenize_fn,
-                blank_hint=blank_hint,
-                device="cpu",
-                total_samples=total_samples,
-            )
-        if error is not None:
-            last_error = error
-        aligned_by_index.update(window_aligned)
-    release_cuda_cache()
-
-    raw_nodes: list[WordNode] = []
-    for index, word in enumerate(word_list):
-        aligned_node = aligned_by_index.get(index)
-        if aligned_node is not None:
-            raw_nodes.append(aligned_node)
-            continue
-        anchor_start, anchor_end = _anchor_bounds(word, total_samples)
-        raw_nodes.append(
-            _word_to_node(
-                word,
-                index,
-                norm_text=norm_tokens[index],
-                start_sample=anchor_start,
-                end_sample=anchor_end,
-                align_score=0.0,
-                align_source="whisper_fallback",
-            )
-        )
-
-    monotonic_nodes: list[WordNode] = []
-    previous_end = 0
-    for node in raw_nodes:
-        start = max(previous_end, int(node.phonetic_start_sample))
-        end = max(start + 1, int(node.phonetic_end_sample))
-        if (
-            start == node.phonetic_start_sample
-            and end == node.phonetic_end_sample
-            and node.acoustic_start_sample == start
-            and node.acoustic_end_sample == end
-        ):
-            monotonic_nodes.append(node)
-            previous_end = end
-            continue
-        monotonic_nodes.append(
-            node.model_copy(
-                update={
-                    "phonetic_start_sample": start,
-                    "phonetic_end_sample": end,
-                    "acoustic_start_sample": start,
-                    "acoustic_end_sample": end,
-                }
-            )
-        )
-        previous_end = end
+    aligned_by_index, last_error = _align_all_windows(
+        word_list,
+        norm_tokens,
+        audio,
+        windows,
+        bundle=bundle,
+        vocab=vocab,
+        tokenize_fn=tokenize_fn,
+        blank_hint=blank_hint,
+        target_device=target_device,
+        total_samples=total_samples,
+    )
+    raw_nodes = _build_aligned_or_fallback_nodes(
+        word_list,
+        norm_tokens,
+        aligned_by_index,
+        total_samples,
+    )
+    monotonic_nodes = _enforce_monotonic_nodes(raw_nodes)
 
     if work is not None:
         _write_cache(work / "mms_aligned_words.json", signature, monotonic_nodes)

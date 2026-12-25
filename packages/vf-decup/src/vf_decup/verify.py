@@ -5,21 +5,24 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import threading
 import time
-import unicodedata
+from bisect import bisect_left
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
 import numpy as np
+from vf_core.ctc_utils import fold_text_for_ctc
 from vf_core.workspace import write_text_atomic
 
-from . import asr
+from . import asr, models
 from .acoustic import (
     BIN_SAMPLES_16K,
     compute_rms_and_hf_10ms,
     estimate_hf_noise_floor_db,
     estimate_noise_floor_db,
+    find_true_runs,
 )
 from .models import (
     SAMPLE_RATE,
@@ -31,14 +34,12 @@ from .models import (
 detect_cuda_available = asr.detect_cuda_available
 _MODEL_KEEP_LOADED = False
 _VERIFY_KEPT_MODEL_CACHE: dict[tuple[object, ...], Any] = {}
+_VERIFY_MODEL_LOCK = threading.Lock()
 
 VERIFY_SAMPLE_RATE = 16000
-SCALE_48K = SAMPLE_RATE // VERIFY_SAMPLE_RATE
 SEAM_WINDOW_HALF_SEC = 1.5
-SEAM_WINDOW_SEC = 3.0
 FULL_VERIFY_CHUNK_SEC = 25.0
 DEAD_RMS_MARGIN_DB = 6.0
-DEAD_HF_MARGIN_DB = 9.0
 DEAD_SILENCE_MIN_SEC = 0.70
 SEAM_RISKY_TOLERANCE_SEC = 0.35
 WINDOW_MERGE_TOLERANCE_SEC = 0.25
@@ -57,12 +58,7 @@ def adaptive_dead_silence_threshold_db(noise_floor_db: float) -> float:
 
 
 def _fold(text: str) -> str:
-    normalized = unicodedata.normalize("NFKD", str(text).casefold())
-    return "".join(
-        character
-        for character in normalized
-        if not unicodedata.combining(character)
-    )
+    return fold_text_for_ctc(str(text))
 
 
 def _tokens(text: str) -> list[str]:
@@ -193,8 +189,14 @@ def detect_dead_silences(
 ) -> list[dict[str, object]]:
     """Scan 100% of edited audio for continuous dead silences in both bands."""
     _ = hf_floor_db
+    if max_allowed_silence_ms <= 0:
+        raise ValueError("max_allowed_silence_ms must be positive")
     audio = np.asarray(edited_audio_16k, dtype=np.float32)
-    if audio.ndim != 1 or audio.size < BIN_SAMPLES_16K:
+    if audio.ndim != 1:
+        raise ValueError("audio_16k must be one-dimensional")
+    if not bool(np.isfinite(audio).all()):
+        audio = np.nan_to_num(audio, nan=0.0, posinf=0.0, neginf=0.0)
+    if audio.size < BIN_SAMPLES_16K:
         return []
     rms, hf_rms = compute_rms_and_hf_10ms(audio)
     size = min(rms.size, hf_rms.size)
@@ -205,31 +207,16 @@ def detect_dead_silences(
     silent = rms <= threshold_db
     min_bins = max(1, int(round(max_allowed_silence_ms / 10.0)))
     dead: list[dict[str, object]] = []
-    start: int | None = None
-    for index, value in enumerate(silent):
-        if value and start is None:
-            start = index
-        elif not value and start is not None:
-            if index - start >= min_bins:
-                start_sec = start * 0.01
-                duration_sec = (index - start) * 0.01
-                dead.append(
-                    {
-                        "edit_sec": round(start_sec, 3),
-                        "start_sec": round(start_sec, 3),
-                        "end_sec": round(index * 0.01, 3),
-                        "duration_sec": round(duration_sec, 3),
-                    }
-                )
-            start = None
-    if start is not None and size - start >= min_bins:
+    for start, end in find_true_runs(silent):
+        if end - start < min_bins:
+            continue
         start_sec = start * 0.01
-        duration_sec = (size - start) * 0.01
+        duration_sec = (end - start) * 0.01
         dead.append(
             {
                 "edit_sec": round(start_sec, 3),
                 "start_sec": round(start_sec, 3),
-                "end_sec": round(size * 0.01, 3),
+                "end_sec": round(end * 0.01, 3),
                 "duration_sec": round(duration_sec, 3),
             }
         )
@@ -397,6 +384,31 @@ def map_dead_silences_to_source(
     return mapped
 
 
+def _interval_lookup(
+    intervals: Sequence[tuple[int, int]],
+) -> tuple[list[int], list[int]]:
+    ordered = sorted((int(start), int(end)) for start, end in intervals)
+    starts = [start for start, _end in ordered]
+    prefix_max_end: list[int] = []
+    running_max: int | None = None
+    for _start, end in ordered:
+        running_max = end if running_max is None else max(running_max, end)
+        prefix_max_end.append(running_max)
+    return starts, prefix_max_end
+
+
+def _intervals_overlap(
+    lookup: tuple[list[int], list[int]],
+    low: int,
+    high: int,
+) -> bool:
+    starts, prefix_max_end = lookup
+    limit = bisect_left(starts, high)
+    if limit <= 0:
+        return False
+    return prefix_max_end[limit - 1] > low
+
+
 def _risky_seams(
     plan: CutPlan,
     graph: WordGraph,
@@ -429,21 +441,73 @@ def _risky_seams(
         )
         or word.word_id in dropped_word_ids
     ]
+    trim_lookup = _interval_lookup(
+        [
+            (word.acoustic_start_sample, word.acoustic_end_sample)
+            for word in trim_words
+        ]
+    )
+    retake_dropped_clip_ids = {
+        word.clip_id
+        for word in graph.words
+        if word.word_id in retake_words and word.dropped
+    }
+    dropped_retake_clips = [
+        clip
+        for clip in graph.clips
+        if clip.clip_id in retake_clip_ids
+        and (
+            clip.clip_id in dropped_clip_ids
+            or clip.clip_id in retake_dropped_clip_ids
+        )
+    ]
+    dropped_retake_clip_lookup = _interval_lookup(
+        [(clip.start_sample, clip.end_sample) for clip in dropped_retake_clips]
+    )
+    dropped_retake_word_lookup = _interval_lookup(
+        [
+            (word.acoustic_start_sample, word.acoustic_end_sample)
+            for word in graph.words
+            if word.word_id in retake_words and word.dropped
+        ]
+    )
+    risky_by_clip = {item.clip_id for item in plan.risky_cuts}
+    risky_edit_secs = sorted(item.edit_sec for item in plan.risky_cuts)
+    risky_edit_count = len(risky_edit_secs)
+
+    def _risk_near(seam_sec: float) -> bool:
+        index = bisect_left(risky_edit_secs, seam_sec)
+        if (
+            index < risky_edit_count
+            and abs(risky_edit_secs[index] - seam_sec)
+            <= SEAM_RISKY_TOLERANCE_SEC
+        ):
+            return True
+        if (
+            index > 0
+            and abs(risky_edit_secs[index - 1] - seam_sec)
+            <= SEAM_RISKY_TOLERANCE_SEC
+        ):
+            return True
+        return False
+
     for index, seam in enumerate(seams):
         seam_sec = float(seam["seam_edit_sec"])
-        left = segments_by_clip.get(str(seam["left_clip_id"]))
-        right = segments_by_clip.get(str(seam["right_clip_id"]))
+        left_clip_id = seam["left_clip_id"]
+        right_clip_id = seam["right_clip_id"]
+        left = segments_by_clip.get(str(left_clip_id))
+        right = segments_by_clip.get(str(right_clip_id))
         risky = False
         if left is not None and right is not None:
             if left.force_fade_out or right.force_fade_in:
                 risky = True
-        for item in plan.risky_cuts:
+        if not risky and plan.risky_cuts:
             if (
-                abs(item.edit_sec - seam_sec) <= SEAM_RISKY_TOLERANCE_SEC
-                or item.clip_id in {seam["left_clip_id"], seam["right_clip_id"]}
+                left_clip_id in risky_by_clip
+                or right_clip_id in risky_by_clip
+                or _risk_near(seam_sec)
             ):
                 risky = True
-                break
         if not risky and plan.applied_trims and not trim_words:
             risky = True
         if not risky and left is not None and right is not None:
@@ -451,42 +515,26 @@ def _risky_seams(
             gap_end = right.audio_source_in_sample
             low = min(gap_start, gap_end) - 4800
             high = max(gap_start, gap_end) + 4800
-            if any(
-                word.acoustic_end_sample > low
-                and word.acoustic_start_sample < high
-                for word in trim_words
-            ):
+            if _intervals_overlap(trim_lookup, low, high):
                 risky = True
             if not risky:
-                for clip in graph.clips:
-                    if clip.clip_id not in retake_clip_ids:
-                        continue
-                    clip_dropped = clip.clip_id in dropped_clip_ids or any(
-                        word.clip_id == clip.clip_id
-                        and word.word_id in retake_words
-                        and word.dropped
-                        for word in graph.words
-                    )
-                    if not clip_dropped:
-                        continue
-                    if (
-                        clip.end_sample > min(gap_start, gap_end) - 48000
-                        and clip.start_sample < max(gap_start, gap_end) + 48000
-                    ):
-                        risky = True
-                        break
+                clip_low = min(gap_start, gap_end) - 48000
+                clip_high = max(gap_start, gap_end) + 48000
+                if _intervals_overlap(
+                    dropped_retake_clip_lookup,
+                    clip_low,
+                    clip_high,
+                ):
+                    risky = True
             if not risky:
                 low_gap = min(gap_start, gap_end) - 48000
                 high_gap = max(gap_start, gap_end) + 48000
-                for word in graph.words:
-                    if word.word_id not in retake_words or not word.dropped:
-                        continue
-                    if (
-                        word.acoustic_end_sample > low_gap
-                        and word.acoustic_start_sample < high_gap
-                    ):
-                        risky = True
-                        break
+                if _intervals_overlap(
+                    dropped_retake_word_lookup,
+                    low_gap,
+                    high_gap,
+                ):
+                    risky = True
         if risky:
             risky_indices.add(index)
     return risky_indices
@@ -558,11 +606,10 @@ def _transcribe_windows(
         compute_type,
         id(model_factory) if model_factory is not None else None,
     )
-    model = (
-        _VERIFY_KEPT_MODEL_CACHE.get(model_key)
-        if keep_model_loaded
-        else None
-    )
+    model = None
+    if keep_model_loaded:
+        with _VERIFY_MODEL_LOCK:
+            model = _VERIFY_KEPT_MODEL_CACHE.get(model_key)
     if model is None:
         model = asr._transcription_model(
             model_size,
@@ -571,7 +618,8 @@ def _transcribe_windows(
             model_factory=model_factory,
         )
         if keep_model_loaded:
-            _VERIFY_KEPT_MODEL_CACHE[model_key] = model
+            with _VERIFY_MODEL_LOCK:
+                _VERIFY_KEPT_MODEL_CACHE[model_key] = model
     heard: list[dict[str, object]] = []
     texts: list[str] = []
     for start, end in windows:
@@ -592,17 +640,43 @@ def _transcribe_windows(
             text = str(_value(segment, "text", "") or "").strip()
             if text:
                 texts.append(text)
-            seg_start = float(_value(segment, "start", 0.0) or 0.0)
+            seg_start_raw = _value(segment, "start", 0.0) or 0.0
+            try:
+                seg_start = float(seg_start_raw)
+            except (TypeError, ValueError):
+                seg_start = 0.0
+            if not np.isfinite(seg_start):
+                seg_start = 0.0
             for raw_word in _value(segment, "words", None) or []:
                 word = str(_value(raw_word, "word", "") or "").strip()
                 if not word:
                     continue
-                word_start = float(
-                    _value(raw_word, "start", seg_start) or seg_start
-                )
-                word_end = float(
-                    _value(raw_word, "end", word_start) or word_start
-                )
+                raw_word_start = _value(raw_word, "start", seg_start)
+                if not raw_word_start:
+                    word_start = seg_start
+                else:
+                    try:
+                        parsed_word_start = float(raw_word_start)
+                    except (TypeError, ValueError):
+                        parsed_word_start = seg_start
+                    word_start = (
+                        parsed_word_start
+                        if np.isfinite(parsed_word_start)
+                        else seg_start
+                    )
+                raw_word_end = _value(raw_word, "end", word_start)
+                if not raw_word_end:
+                    word_end = word_start
+                else:
+                    try:
+                        parsed_word_end = float(raw_word_end)
+                    except (TypeError, ValueError):
+                        parsed_word_end = word_start
+                    word_end = (
+                        parsed_word_end
+                        if np.isfinite(parsed_word_end)
+                        else word_start
+                    )
                 heard.append(
                     {
                         "word": word,
@@ -795,7 +869,7 @@ def models_frame_to_sample(
 ) -> int:
     if fps_num <= 0 or fps_den <= 0:
         return 0
-    return int(round(int(frame) * SAMPLE_RATE * fps_den / fps_num))
+    return models.frame_to_sample(int(frame), fps_num, fps_den, SAMPLE_RATE)
 
 
 def _active_clip_ids_between(
@@ -843,53 +917,51 @@ def _edit_sec_to_source_sec(plan: CutPlan, edit_sec: float) -> float:
     return target
 
 
-def _heard_repetitions(
+def _heard_item(
+    items: list[dict[str, object]],
+    edit_ranges: Sequence[tuple[float, float, str]],
+    confirmed_values: Sequence[object],
+    kind: str,
+    phrase: str,
+    edit_sec: float,
+    start_sec: float,
+    end_sec: float,
+    *,
+    autocorrection: bool = False,
+) -> dict[str, object]:
+    clip_ids = _active_clip_ids_between(edit_ranges, start_sec, end_sec)
+    start_rounded = round(float(start_sec), 3)
+    end_rounded = round(max(float(end_sec), float(start_sec)), 3)
+    item: dict[str, object] = {
+        "kind": kind,
+        "words": phrase,
+        "snippet": phrase,
+        "edit_sec": round(edit_sec, 3),
+        "start_sec": start_rounded,
+        "end_sec": end_rounded,
+        "clip_ids": clip_ids,
+        "window_id": f"{start_rounded:.3f}..{end_rounded:.3f}",
+        "window_key": f"{start_rounded:.3f}..{end_rounded:.3f}",
+        "autocorrection": autocorrection,
+        "suggested_action": {"inspect_edit_sec": round(edit_sec, 3)},
+    }
+    item["item_id"] = len(items) + 1
+    item["status"] = (
+        "confirmed"
+        if item_matches_confirmation(item, confirmed_values)
+        else "pending"
+    )
+    return item
+
+
+def _append_consecutive_heard_repetitions(
+    items: list[dict[str, object]],
     heard: Sequence[dict[str, object]],
+    flat_tokens: Sequence[str],
     plan: CutPlan,
-) -> list[dict[str, object]]:
-    items: list[dict[str, object]] = []
-    tokens = [_tokens(str(item.get("word", ""))) for item in heard]
-    flat_tokens = [token[0] if token else "" for token in tokens]
-    confirmed_values = list(plan.confirm_verify_clip_ids)
-    edit_ranges = _segment_edit_ranges(plan)
-
-    def _base_item(
-        kind: str,
-        phrase: str,
-        edit_sec: float,
-        start_sec: float,
-        end_sec: float,
-        *,
-        autocorrection: bool = False,
-    ) -> dict[str, object]:
-        clip_ids = _active_clip_ids_between(
-            edit_ranges, start_sec, end_sec
-        )
-        start_rounded = round(float(start_sec), 3)
-        end_rounded = round(max(float(end_sec), float(start_sec)), 3)
-        item: dict[str, object] = {
-            "kind": kind,
-            "words": phrase,
-            "snippet": phrase,
-            "edit_sec": round(edit_sec, 3),
-            "start_sec": start_rounded,
-            "end_sec": end_rounded,
-            "clip_ids": clip_ids,
-            "window_id": f"{start_rounded:.3f}..{end_rounded:.3f}",
-            "window_key": f"{start_rounded:.3f}..{end_rounded:.3f}",
-            "autocorrection": autocorrection,
-            "suggested_action": {
-                "inspect_edit_sec": round(edit_sec, 3)
-            },
-        }
-        item["item_id"] = len(items) + 1
-        item["status"] = (
-            "confirmed"
-            if item_matches_confirmation(item, confirmed_values)
-            else "pending"
-        )
-        return item
-
+    edit_ranges: Sequence[tuple[float, float, str]],
+    confirmed_values: Sequence[object],
+) -> None:
     for index in range(1, len(heard)):
         token = flat_tokens[index]
         if not token or token != flat_tokens[index - 1]:
@@ -903,7 +975,10 @@ def _heard_repetitions(
         )
         end_sec = float(heard[index].get("end_sec", edit_sec) or edit_sec)
         phrase = f"{heard[index - 1]['word']} {heard[index]['word']}"
-        item = _base_item(
+        item = _heard_item(
+            items,
+            edit_ranges,
+            confirmed_values,
             "consecutive_word",
             phrase,
             edit_sec,
@@ -924,59 +999,99 @@ def _heard_repetitions(
             source_end_sec,
         ]
         item["repeated_token"] = token
-        item["gap_sec"] = round(
-            max(0.0, edit_sec - previous_end), 3
-        )
+        item["gap_sec"] = round(max(0.0, edit_sec - previous_end), 3)
         items.append(item)
+
+
+def _append_ngram_heard_repetitions(
+    items: list[dict[str, object]],
+    heard: Sequence[dict[str, object]],
+    flat_tokens: Sequence[str],
+    plan: CutPlan,
+    edit_ranges: Sequence[tuple[float, float, str]],
+    confirmed_values: Sequence[object],
+    ngram_size: int,
+) -> None:
+    for position in range(0, len(flat_tokens) - 2 * ngram_size + 1):
+        left = flat_tokens[position : position + ngram_size]
+        right = flat_tokens[
+            position + ngram_size : position + 2 * ngram_size
+        ]
+        if any(not token for token in [*left, *right]):
+            continue
+        if left != right:
+            continue
+        if not any(token not in _STUTTER_STOPWORDS for token in left):
+            continue
+        right_start = float(
+            heard[position + ngram_size].get("start_sec", 0.0) or 0.0
+        )
+        right_end = float(
+            heard[position + 2 * ngram_size - 1].get(
+                "end_sec", right_start
+            )
+            or right_start
+        )
+        left_start = float(
+            heard[position].get("start_sec", right_start)
+            or right_start
+        )
+        phrase = " ".join(
+            str(heard[index].get("word", ""))
+            for index in range(
+                position + ngram_size,
+                position + 2 * ngram_size,
+            )
+        )
+        content = [
+            token for token in left if token not in _STUTTER_STOPWORDS
+        ]
+        autocorrection = bool(
+            len(content) >= 2
+            and content[0][:5] == content[-1][:5]
+        )
+        items.append(
+            _heard_item(
+                items,
+                edit_ranges,
+                confirmed_values,
+                "ngram_repeat",
+                phrase,
+                right_start,
+                left_start,
+                max(right_end, right_start),
+                autocorrection=autocorrection,
+            )
+        )
+
+
+def _heard_repetitions(
+    heard: Sequence[dict[str, object]],
+    plan: CutPlan,
+) -> list[dict[str, object]]:
+    items: list[dict[str, object]] = []
+    tokens = [_tokens(str(item.get("word", ""))) for item in heard]
+    flat_tokens = [token[0] if token else "" for token in tokens]
+    confirmed_values = list(plan.confirm_verify_clip_ids)
+    edit_ranges = _segment_edit_ranges(plan)
+    _append_consecutive_heard_repetitions(
+        items,
+        heard,
+        flat_tokens,
+        plan,
+        edit_ranges,
+        confirmed_values,
+    )
     for ngram_size in (2, 3):
-        for position in range(0, len(flat_tokens) - 2 * ngram_size + 1):
-            left = flat_tokens[position : position + ngram_size]
-            right = flat_tokens[
-                position + ngram_size : position + 2 * ngram_size
-            ]
-            if any(not token for token in [*left, *right]):
-                continue
-            if left != right:
-                continue
-            if not any(token not in _STUTTER_STOPWORDS for token in left):
-                continue
-            right_start = float(
-                heard[position + ngram_size].get("start_sec", 0.0) or 0.0
-            )
-            right_end = float(
-                heard[position + 2 * ngram_size - 1].get(
-                    "end_sec", right_start
-                )
-                or right_start
-            )
-            left_start = float(
-                heard[position].get("start_sec", right_start)
-                or right_start
-            )
-            phrase = " ".join(
-                str(heard[index].get("word", ""))
-                for index in range(
-                    position + ngram_size,
-                    position + 2 * ngram_size,
-                )
-            )
-            content = [
-                token for token in left if token not in _STUTTER_STOPWORDS
-            ]
-            autocorrection = bool(
-                len(content) >= 2
-                and content[0][:5] == content[-1][:5]
-            )
-            items.append(
-                _base_item(
-                    "ngram_repeat",
-                    phrase,
-                    right_start,
-                    left_start,
-                    max(right_end, right_start),
-                    autocorrection=autocorrection,
-                )
-            )
+        _append_ngram_heard_repetitions(
+            items,
+            heard,
+            flat_tokens,
+            plan,
+            edit_ranges,
+            confirmed_values,
+            ngram_size,
+        )
     return items
 
 
@@ -1009,9 +1124,10 @@ def _continuous_script(texts: Sequence[str]) -> str:
 def set_model_keep_loaded(value: bool) -> None:
     """Toggle cross-call Whisper cache retention for convergence loops."""
     global _MODEL_KEEP_LOADED
-    _MODEL_KEEP_LOADED = bool(value)
-    if not _MODEL_KEEP_LOADED:
-        _VERIFY_KEPT_MODEL_CACHE.clear()
+    with _VERIFY_MODEL_LOCK:
+        _MODEL_KEEP_LOADED = bool(value)
+        if not _MODEL_KEEP_LOADED:
+            _VERIFY_KEPT_MODEL_CACHE.clear()
 
 
 def run_read_only_verify(
@@ -1036,9 +1152,10 @@ def run_read_only_verify(
     if audio.ndim != 1:
         raise ValueError("audio_16k must be one-dimensional")
     signature = compute_plan_signature(plan)
-    keep_loaded = bool(keep_model_loaded or _MODEL_KEEP_LOADED)
-    if not keep_loaded:
-        _VERIFY_KEPT_MODEL_CACHE.clear()
+    with _VERIFY_MODEL_LOCK:
+        keep_loaded = bool(keep_model_loaded or _MODEL_KEEP_LOADED)
+        if not keep_loaded:
+            _VERIFY_KEPT_MODEL_CACHE.clear()
 
     if not force_verify:
         cached = _cache_summary(work, signature)

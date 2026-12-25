@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
+import re
 import shutil
 from collections.abc import Mapping
 from pathlib import Path
@@ -15,6 +17,8 @@ from vf_core.ffmpeg import probe_webm_has_alpha
 
 CACHE_SCHEMA_VERSION = "1"
 CACHE_DIR_ENV = "VF_MOGRAPH_CACHE_DIR"
+_SAFE_KEY_RE = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
+_SAFE_SUFFIX_RE = re.compile(r"^\.[A-Za-z0-9]{1,16}$")
 
 
 def canonical_json(value: Any) -> str:
@@ -51,23 +55,30 @@ def compute_cache_key(
     extra: Mapping[str, Any] | None = None,
 ) -> str:
     """SHA-256 of the canonical render configuration."""
+    try:
+        fps_value = int(fps)
+        duration_value = float(duration_sec)
+    except (OverflowError, TypeError, ValueError) as exc:
+        raise ValueError("invalid_cache_params") from exc
+    if (
+        fps_value <= 0
+        or not math.isfinite(duration_value)
+        or duration_value <= 0.0
+    ):
+        raise ValueError("invalid_cache_params")
     payload = {
         "template": str(template),
         "version": str(version),
         "params": dict(params or {}),
         "style": _style_json(style),
         "aspect_preset": str(aspect_preset),
-        "fps": int(fps),
-        "duration_sec": float(duration_sec),
+        "fps": fps_value,
+        "duration_sec": duration_value,
         "alpha": bool(alpha),
     }
     if extra:
         payload.update(extra)
     return hashlib.sha256(canonical_json(payload).encode("utf-8")).hexdigest()
-
-
-cache_key = compute_cache_key
-build_cache_key = compute_cache_key
 
 
 def default_cache_dir() -> Path:
@@ -84,6 +95,17 @@ def cache_file_path(
     *,
     suffix: str = ".webm",
 ) -> Path:
+    if (
+        not isinstance(key, str)
+        or not key
+        or ".." in key
+        or "/" in key
+        or "\\" in key
+        or not _SAFE_KEY_RE.match(key)
+    ):
+        raise ValueError("invalid_cache_key")
+    if not isinstance(suffix, str) or not _SAFE_SUFFIX_RE.match(suffix):
+        raise ValueError("invalid_cache_suffix")
     return Path(cache_dir).expanduser() / f"{key}{suffix}"
 
 
@@ -191,9 +213,7 @@ __all__ = [
     "CACHE_DIR_ENV",
     "CACHE_SCHEMA_VERSION",
     "RenderCache",
-    "build_cache_key",
     "cache_file_path",
-    "cache_key",
     "cache_lookup",
     "cache_store",
     "canonical_json",

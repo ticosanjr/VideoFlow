@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import math
 import os
 import subprocess
+import sys
 import unicodedata
 import wave
 from pathlib import Path
@@ -13,7 +15,8 @@ from typing import cast
 from uuid import uuid4
 
 import numpy as np
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
+from vf_core import ffmpeg as core_ffmpeg
 
 from vf_vault.media.ffmpeg import (
     MediaProcessingError,
@@ -70,6 +73,8 @@ _VOCAL_TITLE_TERMS: tuple[str, ...] = (
 
 class AudioInfo(BaseModel):
     """Metadados de áudio obtidos via ffprobe/medição loudnorm."""
+
+    model_config = ConfigDict(allow_inf_nan=False)
 
     duration_sec: float
     sample_rate: int
@@ -336,6 +341,194 @@ def _segment_filters(
     return filters
 
 
+def _validate_sfx_params(
+    target_lufs: float,
+    true_peak_db: float,
+    sample_rate: int,
+    max_duration_sec: float,
+    burst_trim_sec: float | None,
+) -> None:
+    target_lufs_value = float(target_lufs)
+    true_peak_value = float(true_peak_db)
+    max_duration_value = float(max_duration_sec)
+    if not math.isfinite(target_lufs_value) or not (-36.0 <= target_lufs_value <= -6.0):
+        raise ValueError("target_lufs deve estar entre -36.0 e -6.0")
+    if not math.isfinite(true_peak_value) or not (-6.0 <= true_peak_value <= 0.0):
+        raise ValueError("true_peak_db deve estar entre -6.0 e 0.0")
+    if int(sample_rate) <= 0:
+        raise ValueError("sample_rate deve ser > 0")
+    if not math.isfinite(max_duration_value) or max_duration_value <= 0:
+        raise ValueError("max_duration_sec deve ser > 0")
+    if burst_trim_sec is not None:
+        burst_value = float(burst_trim_sec)
+        if not math.isfinite(burst_value) or burst_value <= 0:
+            raise ValueError("burst_trim_sec deve ser > 0 quando informado")
+
+
+def _decode_raw_sfx(
+    source: Path,
+    raw_wav: Path,
+    *,
+    sample_rate: int,
+    max_duration_sec: float,
+) -> None:
+    ffmpeg = require_binary("ffmpeg")
+    decode_cmd = [
+        ffmpeg,
+        "-hide_banner",
+        "-y",
+        "-i",
+        str(source),
+        "-t",
+        f"{float(max_duration_sec):g}",
+        "-ac",
+        "2",
+        "-ar",
+        str(int(sample_rate)),
+        "-c:a",
+        "pcm_s16le",
+        str(raw_wav),
+    ]
+    run_ffmpeg(decode_cmd, cleanup=raw_wav)
+
+
+def _compute_sfx_trim_window(
+    raw_wav: Path,
+    *,
+    trim_silence: bool,
+    burst_trim_sec: float | None,
+) -> tuple[float, float, bool]:
+    leading, raw_peak_offset = analyze_sfx_envelope(raw_wav)
+    raw_duration = float(probe_audio(raw_wav).duration_sec)
+    envelope_trim = max(0.0, leading - 0.015)
+    peak_abs = envelope_trim + float(raw_peak_offset)
+    start_sec = envelope_trim if (trim_silence and leading > 0.02) else 0.0
+    effective_duration = max(0.0, raw_duration - start_sec)
+    segment_start = start_sec
+    segment_duration = effective_duration
+    burst_applied = False
+    if burst_trim_sec is not None and effective_duration > float(burst_trim_sec):
+        segment_start = max(0.0, peak_abs - 0.35)
+        segment_duration = min(
+            float(burst_trim_sec),
+            max(0.0, raw_duration - segment_start),
+        )
+        burst_applied = True
+    return segment_start, segment_duration, burst_applied
+
+
+def _final_cmd(
+    ffmpeg: str,
+    raw_wav: Path,
+    final_tmp: Path,
+    *,
+    sample_rate: int,
+    filters: list[str],
+) -> list[str]:
+    return [
+        ffmpeg,
+        "-hide_banner",
+        "-y",
+        "-i",
+        str(raw_wav),
+        "-af",
+        ",".join(filters),
+        "-ac",
+        "2",
+        "-ar",
+        str(int(sample_rate)),
+        "-c:a",
+        "pcm_s16le",
+        str(final_tmp),
+    ]
+
+
+def _normalize_short_sfx(
+    raw_wav: Path,
+    final_tmp: Path,
+    *,
+    ffmpeg: str,
+    sample_rate: int,
+    target_lufs: float,
+    true_peak_db: float,
+    segment_filters: list[str],
+) -> tuple[float | None, float | None]:
+    seg_filter_str = ",".join(segment_filters)
+    input_i, input_tp = _measure_loudnorm(raw_wav, extra_filters=seg_filter_str)
+    if (
+        input_i is None
+        or input_tp is None
+        or not math.isfinite(float(input_i))
+        or not math.isfinite(float(input_tp))
+    ):
+        gain_db = 0.0
+    else:
+        gain_db = max(
+            -18.0,
+            min(
+                18.0,
+                float(target_lufs) - float(input_i),
+                float(true_peak_db) - float(input_tp),
+            ),
+        )
+    true_peak_linear = 10.0 ** (float(true_peak_db) / 20.0)
+    filters = [
+        *segment_filters,
+        f"volume={gain_db:.2f}dB",
+        f"alimiter=limit={true_peak_linear:.4f}:attack=1:release=20",
+    ]
+    final_cmd = _final_cmd(
+        ffmpeg,
+        raw_wav,
+        final_tmp,
+        sample_rate=sample_rate,
+        filters=filters,
+    )
+    run_ffmpeg(final_cmd, cleanup=final_tmp)
+    if input_i is None or input_tp is None:
+        return None, None
+    lufs = round(float(input_i) + float(gain_db), 2)
+    final_samples, _final_rate = _load_mono_samples(final_tmp)
+    if final_samples.size:
+        peak_sample = float(np.max(np.abs(final_samples)))
+        peak = (
+            round(20.0 * math.log10(peak_sample), 2)
+            if peak_sample > 0
+            else None
+        )
+    else:
+        peak = round(
+            min(float(true_peak_db), float(input_tp) + float(gain_db)), 2
+        )
+    return lufs, peak
+
+
+def _normalize_long_sfx(
+    raw_wav: Path,
+    final_tmp: Path,
+    *,
+    ffmpeg: str,
+    sample_rate: int,
+    target_lufs: float,
+    true_peak_db: float,
+    segment_filters: list[str],
+) -> tuple[float | None, float | None]:
+    filters = [
+        *segment_filters,
+        f"loudnorm=I={float(target_lufs):g}:TP={float(true_peak_db):g}"
+        ":LRA=11:print_format=json",
+    ]
+    final_cmd = _final_cmd(
+        ffmpeg,
+        raw_wav,
+        final_tmp,
+        sample_rate=sample_rate,
+        filters=filters,
+    )
+    result = run_ffmpeg(final_cmd, cleanup=final_tmp)
+    return _parse_loudnorm_metrics(result.stderr)
+
+
 def normalize_sfx(
     input_path: Path,
     output_path: Path,
@@ -354,148 +547,36 @@ def normalize_sfx(
     """
     source = Path(input_path)
     destination = Path(output_path)
+    _validate_sfx_params(target_lufs, true_peak_db, sample_rate, max_duration_sec, burst_trim_sec)
     if not source.exists():
         raise FileNotFoundError(f"áudio de entrada não encontrado: {source}")
-    if not (-36.0 <= float(target_lufs) <= -6.0):
-        raise ValueError("target_lufs deve estar entre -36.0 e -6.0")
-    if not (-6.0 <= float(true_peak_db) <= 0.0):
-        raise ValueError("true_peak_db deve estar entre -6.0 e 0.0")
-    if int(sample_rate) <= 0:
-        raise ValueError("sample_rate deve ser > 0")
-    if float(max_duration_sec) <= 0:
-        raise ValueError("max_duration_sec deve ser > 0")
-    if burst_trim_sec is not None and float(burst_trim_sec) <= 0:
-        raise ValueError("burst_trim_sec deve ser > 0 quando informado")
     destination.parent.mkdir(parents=True, exist_ok=True)
     suffix = uuid4().hex
     raw_wav = destination.parent / f".{destination.stem}.raw-{suffix}.wav"
     final_tmp = destination.parent / f".{destination.stem}.final-{suffix}.wav"
     try:
         ffmpeg = require_binary("ffmpeg")
-        decode_cmd = [
-            ffmpeg,
-            "-hide_banner",
-            "-y",
-            "-i",
-            str(source),
-            "-t",
-            f"{float(max_duration_sec):g}",
-            "-ac",
-            "2",
-            "-ar",
-            str(int(sample_rate)),
-            "-c:a",
-            "pcm_s16le",
-            str(raw_wav),
-        ]
-        run_ffmpeg(decode_cmd, cleanup=raw_wav)
-        leading, raw_peak_offset = analyze_sfx_envelope(raw_wav)
-        raw_duration = float(probe_audio(raw_wav).duration_sec)
-        envelope_trim = max(0.0, leading - 0.015)
-        peak_abs = envelope_trim + float(raw_peak_offset)
-        start_sec = envelope_trim if (trim_silence and leading > 0.02) else 0.0
-        effective_duration = max(0.0, raw_duration - start_sec)
-        segment_start = start_sec
-        segment_duration = effective_duration
-        burst_applied = False
-        if burst_trim_sec is not None and effective_duration > float(burst_trim_sec):
-            segment_start = max(0.0, peak_abs - 0.35)
-            segment_duration = min(
-                float(burst_trim_sec),
-                max(0.0, raw_duration - segment_start),
-            )
-            burst_applied = True
+        _decode_raw_sfx(source, raw_wav, sample_rate=sample_rate, max_duration_sec=max_duration_sec)
+        segment_start, segment_duration, burst_applied = _compute_sfx_trim_window(
+            raw_wav, trim_silence=trim_silence, burst_trim_sec=burst_trim_sec
+        )
         if segment_duration <= 0:
             raise MediaProcessingError(
                 f"áudio sem conteúdo útil após trim/envelope: {source}"
             )
-        segment_filters = _segment_filters(
-            segment_start, segment_duration, burst=burst_applied
-        )
-        lufs: float | None = None
-        peak: float | None = None
+        segment_filters = _segment_filters(segment_start, segment_duration, burst=burst_applied)
         if segment_duration < 2.5:
-            seg_filter_str = ",".join(segment_filters)
-            input_i, input_tp = _measure_loudnorm(raw_wav, extra_filters=seg_filter_str)
-            if (
-                input_i is None
-                or input_tp is None
-                or not math.isfinite(float(input_i))
-                or not math.isfinite(float(input_tp))
-            ):
-                gain_db = 0.0
-            else:
-                gain_db = max(
-                    -18.0,
-                    min(
-                        18.0,
-                        float(target_lufs) - float(input_i),
-                        float(true_peak_db) - float(input_tp),
-                    ),
-                )
-            true_peak_linear = 10.0 ** (float(true_peak_db) / 20.0)
-            filters = [
-                *segment_filters,
-                f"volume={gain_db:.2f}dB",
-                f"alimiter=limit={true_peak_linear:.4f}:attack=1:release=20",
-            ]
-            final_cmd = [
-                ffmpeg,
-                "-hide_banner",
-                "-y",
-                "-i",
-                str(raw_wav),
-                "-af",
-                ",".join(filters),
-                "-ac",
-                "2",
-                "-ar",
-                str(int(sample_rate)),
-                "-c:a",
-                "pcm_s16le",
-                str(final_tmp),
-            ]
-            run_ffmpeg(final_cmd, cleanup=final_tmp)
-            if input_i is None or input_tp is None:
-                lufs, peak = None, None
-            else:
-                lufs = round(float(input_i) + float(gain_db), 2)
-                final_samples, _final_rate = _load_mono_samples(final_tmp)
-                if final_samples.size:
-                    peak_sample = float(np.max(np.abs(final_samples)))
-                    peak = (
-                        round(20.0 * math.log10(peak_sample), 2)
-                        if peak_sample > 0
-                        else None
-                    )
-                else:
-                    peak = round(
-                        min(float(true_peak_db), float(input_tp) + float(gain_db)), 2
-                    )
+            lufs, peak = _normalize_short_sfx(
+                raw_wav, final_tmp, ffmpeg=ffmpeg, sample_rate=sample_rate,
+                target_lufs=target_lufs, true_peak_db=true_peak_db,
+                segment_filters=segment_filters,
+            )
         else:
-            filters = [
-                *segment_filters,
-                f"loudnorm=I={float(target_lufs):g}:TP={float(true_peak_db):g}"
-                ":LRA=11:print_format=json",
-            ]
-            final_cmd = [
-                ffmpeg,
-                "-hide_banner",
-                "-y",
-                "-i",
-                str(raw_wav),
-                "-af",
-                ",".join(filters),
-                "-ac",
-                "2",
-                "-ar",
-                str(int(sample_rate)),
-                "-c:a",
-                "pcm_s16le",
-                str(final_tmp),
-            ]
-            result = run_ffmpeg(final_cmd, cleanup=final_tmp)
-            lufs, peak = _parse_loudnorm_metrics(result.stderr)
+            lufs, peak = _normalize_long_sfx(
+                raw_wav, final_tmp, ffmpeg=ffmpeg, sample_rate=sample_rate,
+                target_lufs=target_lufs, true_peak_db=true_peak_db,
+                segment_filters=segment_filters,
+            )
         _, final_peak_offset = analyze_sfx_envelope(final_tmp)
         info = probe_audio(final_tmp)
         if float(info.duration_sec) < 0.05:
@@ -527,16 +608,19 @@ def normalize_music(
     """Normaliza música para FLAC estéreo 48kHz em passada única de loudnorm."""
     source = Path(input_path)
     destination = Path(output_path)
-    if not source.exists():
-        raise FileNotFoundError(f"áudio de entrada não encontrado: {source}")
-    if not (-36.0 <= float(target_lufs) <= -12.0):
+    target_lufs_value = float(target_lufs)
+    true_peak_value = float(true_peak_db)
+    max_duration_value = float(max_duration_sec)
+    if not math.isfinite(target_lufs_value) or not (-36.0 <= target_lufs_value <= -12.0):
         raise ValueError("target_lufs de música deve estar entre -36.0 e -12.0")
-    if not (-6.0 <= float(true_peak_db) <= 0.0):
+    if not math.isfinite(true_peak_value) or not (-6.0 <= true_peak_value <= 0.0):
         raise ValueError("true_peak_db de música deve estar entre -6.0 e 0.0")
     if int(sample_rate) <= 0:
         raise ValueError("sample_rate deve ser > 0")
-    if float(max_duration_sec) <= 0:
+    if not math.isfinite(max_duration_value) or max_duration_value <= 0:
         raise ValueError("max_duration_sec deve ser > 0")
+    if not source.exists():
+        raise FileNotFoundError(f"áudio de entrada não encontrado: {source}")
     ffmpeg = require_binary("ffmpeg")
     destination.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = (
@@ -581,17 +665,51 @@ def normalize_music(
         remove_partial(tmp_path)
 
 
+def _autocorrelate_onset(centered: np.ndarray) -> np.ndarray:
+    """Autocorrelação linear O(N log N) via FFT zero-padded."""
+    values = np.asarray(centered, dtype=np.float64).reshape(-1)
+    n = values.size
+    if n == 0:
+        return np.empty(0, dtype=np.float64)
+    n_fft = 1 << (2 * n - 1).bit_length()
+    spec = np.fft.rfft(values, n=n_fft)
+    power = spec.real * spec.real + spec.imag * spec.imag
+    corr = np.fft.irfft(power, n=n_fft)[:n]
+    return corr
+
+
 def estimate_bpm(
     audio_path: Path, min_bpm: float = 60.0, max_bpm: float = 180.0
 ) -> float | None:
     """Estima BPM por autocorrelação do envelope de energia (janelas de 20ms)."""
     source = Path(audio_path)
+    min_bpm_value = float(min_bpm)
+    max_bpm_value = float(max_bpm)
+    if not (
+        math.isfinite(min_bpm_value)
+        and math.isfinite(max_bpm_value)
+        and 0 < min_bpm_value <= max_bpm_value
+    ):
+        raise ValueError("intervalo de BPM inválido: esperado 0 < min_bpm <= max_bpm")
     if not source.exists():
         raise FileNotFoundError(f"arquivo de áudio não encontrado: {source}")
-    if float(min_bpm) <= 0 or float(max_bpm) <= 0 or float(min_bpm) > float(max_bpm):
-        raise ValueError("intervalo de BPM inválido: esperado 0 < min_bpm <= max_bpm")
     ffmpeg = require_binary("ffmpeg")
     sample_rate = 8000
+    popen_kwargs: dict[str, object] = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+    }
+    if sys.platform == "win32":
+        popen_kwargs["creationflags"] = (
+            getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        )
+    else:
+        popen_kwargs["start_new_session"] = True
+    proc: subprocess.Popen[bytes] | None = None
+    stdout = b""
+    stderr = b""
     try:
         proc = subprocess.Popen(
             [
@@ -610,12 +728,36 @@ def estimate_bpm(
                 "f32le",
                 "-",
             ],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            **popen_kwargs,
         )
         stdout, stderr = proc.communicate(timeout=120)
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        raise MediaProcessingError(f"falha ao decodificar áudio para BPM: {exc}") from exc
+    except subprocess.TimeoutExpired as exc:
+        if proc is not None:
+            core_ffmpeg.kill_process_tree(proc)
+            with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+                proc.wait(timeout=5)
+            proc = None
+        raise MediaProcessingError(
+            f"falha ao decodificar áudio para BPM: {exc}"
+        ) from exc
+    except OSError as exc:
+        if proc is not None:
+            core_ffmpeg.kill_process_tree(proc)
+            with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+                proc.wait(timeout=5)
+            proc = None
+        raise MediaProcessingError(
+            f"falha ao decodificar áudio para BPM: {exc}"
+        ) from exc
+    finally:
+        if proc is not None and proc.poll() is None:
+            core_ffmpeg.kill_process_tree(proc)
+            with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+                proc.wait(timeout=5)
+    if proc is None:
+        raise MediaProcessingError(
+            "falha ao decodificar áudio para BPM: processo não iniciado"
+        )
     if proc.returncode != 0:
         detail = stderr.decode("utf-8", errors="replace").strip()[-2000:]
         raise MediaProcessingError(
@@ -636,7 +778,7 @@ def estimate_bpm(
     if onset.size == 0 or float(np.max(onset)) <= 0.0:
         return None
     centered = onset - float(np.mean(onset))
-    corr = np.correlate(centered, centered, mode="full")[onset.size - 1 :]
+    corr = _autocorrelate_onset(centered)
     if corr.size == 0 or float(corr[0]) <= 0.0:
         return None
     corr = corr / float(corr[0])

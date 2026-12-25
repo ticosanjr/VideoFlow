@@ -40,6 +40,63 @@ def _read_items(raw: str) -> list[dict[str, Any]]:
     return payload
 
 
+def _add_common_search_args(
+    parser: argparse.ArgumentParser,
+    *,
+    default_limit: int,
+) -> None:
+    parser.add_argument(
+        "--kind",
+        choices=("any", "video", "image"),
+        default="any",
+    )
+    parser.add_argument(
+        "--orientation",
+        choices=("landscape", "portrait", "any"),
+        default="landscape",
+    )
+    parser.add_argument("--limit", type=int, default=default_limit)
+    parser.add_argument("--local-media-dir", default="")
+    parser.add_argument("--providers", default="")
+    parser.add_argument("--allow-ai-generated", action="store_true")
+    parser.add_argument("--no-cache", action="store_true")
+    parser.add_argument("--shared-cache-dir", default="")
+    parser.add_argument(
+        "--source-mode",
+        choices=(
+            "vault_first",
+            "vault_only",
+            "online_only",
+            "auto",
+            "approved_only",
+        ),
+        default="vault_first",
+    )
+    parser.add_argument("--approved-dir", default="")
+    parser.add_argument("--job-state", default="")
+    parser.add_argument("--context-text", default="")
+    parser.add_argument("--exclude-candidate-id", action="append", default=[])
+    parser.add_argument(
+        "--allow-external-fallback",
+        dest="allow_external_fallback",
+        action="store_true",
+        default=None,
+    )
+    parser.add_argument(
+        "--no-external-fallback",
+        dest="allow_external_fallback",
+        action="store_false",
+    )
+    parser.add_argument("--min-score", type=float, default=0.22)
+    parser.add_argument("--required-tag", action="append", default=[])
+    parser.add_argument("--prefer-tag", action="append", default=[])
+    parser.add_argument("--asset-id", action="append", type=int, default=[])
+    parser.add_argument("--recent-used-id", action="append", type=int, default=[])
+    parser.add_argument("--cooldown-window", type=int, default=3)
+    parser.add_argument("--vault-data-dir", default="")
+    parser.add_argument("--use-vault-broll", action="store_true")
+
+
 def main(argv: list[str] | None = None) -> int:
     load_workspace_env()
     parser = argparse.ArgumentParser(prog="vf-broll")
@@ -86,116 +143,30 @@ def main(argv: list[str] | None = None) -> int:
         default=True,
         dest="avoid_screen_recording",
     )
-    slots_parser.add_argument("--coverage-mode", default="")
+    slots_parser.add_argument(
+        "--coverage-mode",
+        choices=(
+            "off",
+            "sparse",
+            "dense",
+            "full_cover",
+            "full",
+            "full_coverage",
+            "fullcover",
+        ),
+        default="",
+    )
     slots_parser.add_argument("--slots-per-45s", type=int, default=0)
 
     search_parser = subparsers.add_parser("search")
     search_parser.add_argument("--query", required=True)
     search_parser.add_argument("--output-dir", required=True)
-    search_parser.add_argument(
-        "--kind",
-        choices=("any", "video", "image"),
-        default="any",
-    )
-    search_parser.add_argument(
-        "--orientation",
-        choices=("landscape", "portrait", "any"),
-        default="landscape",
-    )
-    search_parser.add_argument("--limit", type=int, default=5)
-    search_parser.add_argument("--local-media-dir", default="")
-    search_parser.add_argument("--providers", default="")
-    search_parser.add_argument("--allow-ai-generated", action="store_true")
-    search_parser.add_argument("--no-cache", action="store_true")
-    search_parser.add_argument("--shared-cache-dir", default="")
-    search_parser.add_argument(
-        "--source-mode",
-        choices=(
-            "vault_first",
-            "vault_only",
-            "online_only",
-            "auto",
-            "approved_only",
-        ),
-        default="vault_first",
-    )
-    search_parser.add_argument("--approved-dir", default="")
-    search_parser.add_argument("--job-state", default="")
-    search_parser.add_argument("--context-text", default="")
-    search_parser.add_argument("--exclude-candidate-id", action="append", default=[])
-    search_parser.add_argument(
-        "--allow-external-fallback",
-        dest="allow_external_fallback",
-        action="store_true",
-        default=None,
-    )
-    search_parser.add_argument(
-        "--no-external-fallback",
-        dest="allow_external_fallback",
-        action="store_false",
-    )
-    search_parser.add_argument("--min-score", type=float, default=0.22)
-    search_parser.add_argument("--required-tag", action="append", default=[])
-    search_parser.add_argument("--prefer-tag", action="append", default=[])
-    search_parser.add_argument("--asset-id", action="append", type=int, default=[])
-    search_parser.add_argument("--recent-used-id", action="append", type=int, default=[])
-    search_parser.add_argument("--cooldown-window", type=int, default=3)
-    search_parser.add_argument("--vault-data-dir", default="")
-    search_parser.add_argument("--use-vault-broll", action="store_true")
+    _add_common_search_args(search_parser, default_limit=5)
 
     batch_parser = subparsers.add_parser("search-batch")
     batch_parser.add_argument("--queries-file", required=True)
     batch_parser.add_argument("--output-dir", required=True)
-    batch_parser.add_argument(
-        "--kind",
-        choices=("any", "video", "image"),
-        default="any",
-    )
-    batch_parser.add_argument(
-        "--orientation",
-        choices=("landscape", "portrait", "any"),
-        default="landscape",
-    )
-    batch_parser.add_argument("--limit", type=int, default=2)
-    batch_parser.add_argument("--local-media-dir", default="")
-    batch_parser.add_argument("--providers", default="")
-    batch_parser.add_argument("--allow-ai-generated", action="store_true")
-    batch_parser.add_argument("--no-cache", action="store_true")
-    batch_parser.add_argument("--shared-cache-dir", default="")
-    batch_parser.add_argument(
-        "--source-mode",
-        choices=(
-            "vault_first",
-            "vault_only",
-            "online_only",
-            "auto",
-            "approved_only",
-        ),
-        default="vault_first",
-    )
-    batch_parser.add_argument("--approved-dir", default="")
-    batch_parser.add_argument("--job-state", default="")
-    batch_parser.add_argument("--context-text", default="")
-    batch_parser.add_argument("--exclude-candidate-id", action="append", default=[])
-    batch_parser.add_argument(
-        "--allow-external-fallback",
-        dest="allow_external_fallback",
-        action="store_true",
-        default=None,
-    )
-    batch_parser.add_argument(
-        "--no-external-fallback",
-        dest="allow_external_fallback",
-        action="store_false",
-    )
-    batch_parser.add_argument("--min-score", type=float, default=0.22)
-    batch_parser.add_argument("--required-tag", action="append", default=[])
-    batch_parser.add_argument("--prefer-tag", action="append", default=[])
-    batch_parser.add_argument("--asset-id", action="append", type=int, default=[])
-    batch_parser.add_argument("--recent-used-id", action="append", type=int, default=[])
-    batch_parser.add_argument("--cooldown-window", type=int, default=3)
-    batch_parser.add_argument("--vault-data-dir", default="")
-    batch_parser.add_argument("--use-vault-broll", action="store_true")
+    _add_common_search_args(batch_parser, default_limit=2)
 
     apply_parser = subparsers.add_parser("apply")
     apply_parser.add_argument("--output-dir", required=True)
@@ -391,6 +362,7 @@ def main(argv: list[str] | None = None) -> int:
                     "ok": False,
                     "error_code": "validation_error",
                     "message": f"invalid queries file: {exc}",
+                    "fix_hint": "Use um arquivo JSON com uma lista de queries.",
                 }
             )
         if not isinstance(queries, list):
@@ -399,6 +371,7 @@ def main(argv: list[str] | None = None) -> int:
                     "ok": False,
                     "error_code": "validation_error",
                     "message": "queries file must be a JSON list",
+                    "fix_hint": "Use um arquivo JSON com uma lista de queries.",
                 }
             )
         return _print(

@@ -19,7 +19,7 @@ CaptionMode = Literal["full", "first_30s", "smart", "ranges"]
 
 
 class SmartCaptionMoment(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     start_sec: float = Field(ge=0.0)
     end_sec: float = Field(gt=0.0)
@@ -39,7 +39,7 @@ class SmartCaptionMoment(BaseModel):
 
 
 class CaptionRange(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     start_sec: float = Field(ge=0.0)
     end_sec: float = Field(gt=0.0)
@@ -55,7 +55,7 @@ class CaptionRange(BaseModel):
 
 
 class CaptionWordTiming(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     text: str = Field(
         validation_alias=AliasChoices("text", "word"),
@@ -72,7 +72,7 @@ class CaptionWordTiming(BaseModel):
 
 
 class CaptionChunk(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     words: list[CaptionWordTiming] = Field(min_length=1)
     start_sec: float = Field(ge=0.0)
@@ -90,7 +90,7 @@ class CaptionChunk(BaseModel):
 
 
 class CaptionPlan(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     schema_version: Literal[1] = 1
     source_video: str = ""
@@ -120,7 +120,7 @@ class CaptionPlan(BaseModel):
 
 
 class CaptionGenerateResult(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     kdenlive_path: str = ""
     ass_path: str = ""

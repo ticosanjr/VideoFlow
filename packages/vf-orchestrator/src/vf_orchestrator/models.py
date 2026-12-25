@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from vf_core.contracts import (
     AspectPreset,
@@ -61,6 +62,48 @@ _STAGE_ALIASES = {
     "final": "finalize",
     "render": "finalize",
 }
+_NARRATOR_PIP_FACE_BOX_KEYS = frozenset(
+    {
+        "cx",
+        "cy",
+        "bw",
+        "bh",
+        "x",
+        "y",
+        "w",
+        "h",
+        "left",
+        "top",
+        "width",
+        "height",
+    }
+)
+
+
+def _validate_narrator_pip_face_box(value: object) -> None:
+    if value is None:
+        return
+    if isinstance(value, list):
+        if len(value) != 4:
+            raise ValueError("invalid_narrator_pip_face_box")
+        values: list[object] = list(value)
+    elif isinstance(value, dict):
+        if not value or any(
+            key not in _NARRATOR_PIP_FACE_BOX_KEYS for key in value
+        ):
+            raise ValueError("invalid_narrator_pip_face_box")
+        values = list(value.values())
+    else:
+        raise ValueError("invalid_narrator_pip_face_box")
+    for item in values:
+        if isinstance(item, bool) or not isinstance(item, (int, float)):
+            raise ValueError("invalid_narrator_pip_face_box")
+        try:
+            parsed = float(item)
+        except (OverflowError, TypeError, ValueError) as exc:
+            raise ValueError("invalid_narrator_pip_face_box") from exc
+        if not math.isfinite(parsed) or not 0.0 <= parsed <= 1.0:
+            raise ValueError("invalid_narrator_pip_face_box")
 
 
 class StudioRunSpec(BaseModel):
@@ -79,7 +122,7 @@ class StudioRunSpec(BaseModel):
       (``decup_profile="aggressive"`` unless explicitly overridden).
     """
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     mode: StudioMode = "single"
     decup_engine: StudioDecupEngine = "vf_cut"
@@ -98,6 +141,7 @@ class StudioRunSpec(BaseModel):
     workspace_root: str = ""
     aspect_preset: AspectPreset = "landscape_16_9"
     auto_approve_clean: bool = False
+    ingest_external_to_vault: bool = False
     use_cache: bool = True
     vault_data_dir: str = ""
     allow_external_fallback: bool = True
@@ -121,7 +165,9 @@ class StudioRunSpec(BaseModel):
 
     # Multi-source narrator PiP (enabled explicitly or via narrator_pip=True).
     narrator_pip: bool = False
-    narrator_pip_corner: str = "bottom_right"
+    narrator_pip_corner: Literal[
+        "top_left", "top_right", "bottom_left", "bottom_right"
+    ] = "bottom_right"
     narrator_pip_source: str = ""
     narrator_pip_face_box: list[float] | dict[str, float] | None = None
     narrator_pip_start_sec: float = Field(default=0.0, ge=0.0)
@@ -278,6 +324,22 @@ class StudioRunSpec(BaseModel):
                 return "bottom_right"
         return value
 
+    @field_validator("narrator_pip_face_box", mode="before")
+    @classmethod
+    def _validate_pip_face_box_field(cls, value: object) -> object:
+        _validate_narrator_pip_face_box(value)
+        return value
+
+    @model_validator(mode="after")
+    def _validate_narrator_pip(self) -> StudioRunSpec:
+        if (
+            self.narrator_pip_end_sec is not None
+            and self.narrator_pip_end_sec <= self.narrator_pip_start_sec
+        ):
+            raise ValueError("invalid_narrator_pip_bounds")
+        _validate_narrator_pip_face_box(self.narrator_pip_face_box)
+        return self
+
     def ordered_stages(self) -> list[StageName]:
         """Return requested stages in the fixed pipeline order."""
         selected = set(self.stages)
@@ -301,7 +363,7 @@ class StudioRunSpec(BaseModel):
 class StudioRunReport(BaseModel):
     """Structured outcome of one orchestrator invocation."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     ok: bool = False
     mode: StudioMode | str = ""
@@ -393,7 +455,7 @@ BatchRunReport = StudioRunReport
 class RunSummary(BaseModel):
     """Strict compact summary written as ``run_summary.json``."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     schema_version: Literal[1] = 1
     ok: bool = True

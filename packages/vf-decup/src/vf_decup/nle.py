@@ -3,14 +3,14 @@
 from __future__ import annotations
 
 import json
-import os
-import uuid
+import math
 import xml.etree.ElementTree as ET
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
+from vf_core.contracts import write_json_atomic
 from vf_core.envelope import BaseTimeline
 from vf_core.kdenlive import (
     KdenliveAsset,
@@ -92,6 +92,11 @@ def _kdenlive_audio_clips(plan: CutPlan) -> list[KdenliveClipItem]:
         else:
             timeline_in = max(0, timeline_in)
         duration = max(1, timeline_out - timeline_in)
+        total_frames = int(plan.media.total_frames)
+        if total_frames > 0:
+            limit = max(1, total_frames)
+            if source_in + duration > limit:
+                source_in = min(source_in, max(0, limit - duration))
         previous_end = timeline_in + duration
         fade_in_raw = (
             max(1, _samples_to_frames(segment.fade_in_samples, plan))
@@ -197,19 +202,7 @@ def build_base_timeline(plan: CutPlan) -> BaseTimeline:
 
 
 def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> Path:
-    target = Path(path)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    temporary = target.with_name(f".{target.name}.{uuid.uuid4().hex}.tmp")
-    try:
-        temporary.write_text(
-            json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
-            newline="\n",
-        )
-        os.replace(temporary, target)
-    finally:
-        temporary.unlink(missing_ok=True)
-    return target
+    return write_json_atomic(Path(path), dict(payload))
 
 
 def _aligned_word_item(word: Any) -> dict[str, object] | None:
@@ -406,6 +399,13 @@ def _mlt_timecode_ms(value: str) -> float:
     hours = int(parts[0])
     minutes = int(parts[1])
     seconds = float(parts[2])
+    if (
+        hours < 0
+        or minutes < 0
+        or seconds < 0.0
+        or not math.isfinite(seconds)
+    ):
+        raise ValueError(f"invalid MLT timecode: {value!r}")
     return ((hours * 60 + minutes) * 60 + seconds) * 1000.0
 
 
@@ -442,16 +442,18 @@ def _validate_kdenlive(
     root: ET.Element,
     expect_audio_offset: bool | None,
 ) -> tuple[int, int, int, bool]:
-    try:
-        report = validate_kdenlive_file(file_path)
-    except ValueError as exc:
-        raise NleError(str(exc)) from exc
     profile = root.find("profile")
     try:
         fps_num = int(profile.get("frame_rate_num", "25"))
         fps_den = int(profile.get("frame_rate_den", "1"))
     except (AttributeError, ValueError) as exc:
         raise NleError("Kdenlive profile has invalid frame rate") from exc
+    if fps_num <= 0 or fps_den <= 0:
+        raise NleError("Kdenlive profile has invalid frame rate")
+    try:
+        report = validate_kdenlive_file(file_path)
+    except ValueError as exc:
+        raise NleError(str(exc)) from exc
     tolerance_ms = (
         0.0
         if expect_audio_offset is True
@@ -459,17 +461,20 @@ def _validate_kdenlive(
     )
     audio_entries = _kdenlive_track_entries(root, audio=True)
     video_entries = _kdenlive_track_entries(root, audio=False)
-    detected = any(
-        abs(_mlt_timecode_ms(audio.get("in", ""))
-            - _mlt_timecode_ms(video.get("in", ""))) > tolerance_ms + 1e-6
-        or abs(_mlt_timecode_ms(audio.get("out", ""))
-               - _mlt_timecode_ms(video.get("out", ""))) > tolerance_ms + 1e-6
-        for audio, video in zip(
-            audio_entries,
-            video_entries,
-            strict=False,
+    try:
+        detected = any(
+            abs(_mlt_timecode_ms(audio.get("in", ""))
+                - _mlt_timecode_ms(video.get("in", ""))) > tolerance_ms + 1e-6
+            or abs(_mlt_timecode_ms(audio.get("out", ""))
+                   - _mlt_timecode_ms(video.get("out", ""))) > tolerance_ms + 1e-6
+            for audio, video in zip(
+                audio_entries,
+                video_entries,
+                strict=False,
+            )
         )
-    )
+    except (TypeError, ValueError, AttributeError, OverflowError) as exc:
+        raise NleError(str(exc)) from exc
     return (
         int(report["video_clips"]),
         int(report["audio_clips"]),

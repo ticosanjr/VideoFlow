@@ -12,7 +12,7 @@ from typing import Literal
 
 import numpy as np
 from PIL import Image, ImageFilter, ImageOps, UnidentifiedImageError
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from .compat import write_bytes_atomic
 
@@ -131,6 +131,8 @@ def _validate_hex_color(value: object, field_name: str) -> str:
 class WallpaperConfig(BaseModel):
     """Configuração de wallpaper (preset, cor, gradiente, imagem ou alpha)."""
 
+    model_config = ConfigDict(allow_inf_nan=False)
+
     mode: WallpaperMode = "preset"
     preset: WallpaperPreset = "studio_dark"
     color_a: str = "#0b1220"
@@ -186,15 +188,38 @@ def resolve_wallpaper_css(wallpaper: WallpaperConfig) -> str:
     return str(WALLPAPER_PRESETS["studio_dark"]["preview_css"])
 
 
-def file_to_data_uri(path: Path) -> str:
+def _resolve_contained_wallpaper(
+    wallpapers_dir: Path,
+    image_name: str,
+) -> Path:
+    base = Path(wallpapers_dir).expanduser().resolve()
+    target = (base / image_name).resolve()
+    if not target.is_relative_to(base):
+        raise ValueError(
+            "image_name escapa do diretório de wallpapers: "
+            f"{image_name!r}"
+        )
+    return target
+
+
+def file_to_data_uri(
+    path: Path,
+    *,
+    max_bytes: int = 20 * 1024 * 1024,
+) -> str:
     """Lê uma imagem local e retorna ``data:<mime>;base64,...``."""
     source = Path(path)
     if not source.exists():
         raise FileNotFoundError(f"imagem não encontrada: {source}")
+    if source.stat().st_size > int(max_bytes):
+        raise ValueError(f"imagem excede o limite de {max_bytes} bytes")
     mime, _encoding = mimetypes.guess_type(str(source))
     if mime is None or not mime.startswith("image/"):
         mime = "image/png"
-    encoded = base64.b64encode(source.read_bytes()).decode("ascii")
+    data = source.read_bytes()
+    if len(data) > int(max_bytes):
+        raise ValueError(f"imagem excede o limite de {max_bytes} bytes")
+    encoded = base64.b64encode(data).decode("ascii")
     return f"data:{mime};base64,{encoded}"
 
 
@@ -213,7 +238,10 @@ def resolve_wallpaper_for_render(
             raise FileNotFoundError(
                 "wallpaper em modo image exige wallpapers_dir para resolver image_name"
             )
-        image_path = Path(wallpapers_dir) / wallpaper.image_name
+        image_path = _resolve_contained_wallpaper(
+            wallpapers_dir,
+            wallpaper.image_name,
+        )
         if not image_path.exists():
             raise FileNotFoundError(
                 f"imagem de wallpaper não encontrada: {image_path}"
@@ -233,28 +261,34 @@ def _render_linear_gradient(
 ) -> Image.Image:
     rgb_a = np.array(_hex_to_rgb(color_a), dtype=np.float32)
     rgb_b = np.array(_hex_to_rgb(color_b), dtype=np.float32)
-    xs = np.linspace(0.0, 1.0, width, dtype=np.float32)
-    ys = np.linspace(0.0, 1.0, height, dtype=np.float32)
-    grid_x, grid_y = np.meshgrid(xs, ys)
     theta = math.radians(float(angle_deg))
     dx = math.sin(theta)
     dy = -math.cos(theta)
-    projection = grid_x * dx + grid_y * dy
-    span = float(projection.max() - projection.min())
-    t = (
-        np.zeros_like(projection)
-        if span <= 1e-6
-        else (projection - projection.min()) / span
-    )
-    blended = rgb_a[None, None, :] * (1.0 - t[:, :, None]) + rgb_b[
-        None, None, :
-    ] * t[:, :, None]
-    array = np.clip(blended, 0.0, 255.0).astype(np.uint8)
-    return Image.fromarray(array, mode="RGB")
+    px = np.linspace(0.0, 1.0, width, dtype=np.float32) * np.float32(dx)
+    py = np.linspace(0.0, 1.0, height, dtype=np.float32) * np.float32(dy)
+    p_min = float(px.min()) + float(py.min())
+    p_max = float(px.max()) + float(py.max())
+    span = p_max - p_min
+    if span <= 1e-6:
+        return Image.new("RGB", (width, height), _hex_to_rgb(color_a))
+    px = (px - px.min()) / span
+    py = (py - py.min()) / span
+    t = py[:, None] + px[None, :]
+    out = np.empty((height, width, 3), dtype=np.uint8)
+    buf = np.empty((height, width), dtype=np.float32)
+    for channel in (0, 1, 2):
+        np.multiply(t, rgb_b[channel] - rgb_a[channel], out=buf)
+        np.add(buf, rgb_a[channel], out=buf)
+        np.clip(buf, 0.0, 255.0, out=buf)
+        out[..., channel] = buf
+    return Image.fromarray(out, mode="RGB")
 
 
 def _load_image_wallpaper(
-    wallpaper: WallpaperConfig, wallpapers_dir: Path | None
+    wallpaper: WallpaperConfig,
+    wallpapers_dir: Path | None,
+    *,
+    max_bytes: int = 20 * 1024 * 1024,
 ) -> Image.Image:
     if wallpaper.image_data_uri and wallpaper.image_data_uri.startswith("data:"):
         _header, comma, payload = wallpaper.image_data_uri.partition(",")
@@ -264,6 +298,8 @@ def _load_image_wallpaper(
             decoded = base64.b64decode(payload, validate=True)
         except Exception as exc:
             raise ValueError(f"image_data_uri inválida: {exc}") from exc
+        if len(decoded) > int(max_bytes):
+            raise ValueError(f"imagem excede o limite de {max_bytes} bytes")
         try:
             with Image.open(io.BytesIO(decoded)) as source_image:
                 source_image.load()
@@ -274,9 +310,14 @@ def _load_image_wallpaper(
         raise FileNotFoundError(
             "wallpaper em modo image exige image_name em wallpapers_dir"
         )
-    image_path = Path(wallpapers_dir) / wallpaper.image_name
+    image_path = _resolve_contained_wallpaper(
+        wallpapers_dir,
+        wallpaper.image_name,
+    )
     if not image_path.exists():
         raise FileNotFoundError(f"imagem de wallpaper não encontrada: {image_path}")
+    if image_path.stat().st_size > int(max_bytes):
+        raise ValueError(f"imagem excede o limite de {max_bytes} bytes")
     with Image.open(image_path) as source_image:
         source_image.load()
         return source_image.convert("RGB").copy()
@@ -400,7 +441,7 @@ def list_saved_wallpapers(wallpapers_dir: Path) -> list[Path]:
 def delete_wallpaper_image(wallpapers_dir: Path, name: str) -> bool:
     """Remove um wallpaper salvo; retorna ``False`` se não existir."""
     safe_name = _sanitized_filename(name)
-    target = Path(wallpapers_dir) / safe_name
+    target = _resolve_contained_wallpaper(wallpapers_dir, safe_name)
     if not target.exists() or not target.is_file():
         return False
     target.unlink()

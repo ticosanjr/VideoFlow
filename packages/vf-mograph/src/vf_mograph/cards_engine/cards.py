@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import threading
 import types
 from collections.abc import Callable, Mapping
@@ -9,7 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, Union, get_args, get_origin
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from .compat import (
     KenBurnsMotion,
@@ -68,6 +69,8 @@ _TEMPLATES_DIR = Path(__file__).parent / "templates"
 class StatCardPayload(BaseModel):
     """Payload do card de número/KPI."""
 
+    model_config = ConfigDict(allow_inf_nan=False)
+
     label: str
     value: float
     prefix: str = ""
@@ -86,6 +89,8 @@ class StatCardPayload(BaseModel):
 class ComparisonItem(BaseModel):
     """Uma linha do card de comparação."""
 
+    model_config = ConfigDict(allow_inf_nan=False)
+
     label: str
     left_value: str
     right_value: str
@@ -94,6 +99,8 @@ class ComparisonItem(BaseModel):
 
 class ComparisonCardPayload(BaseModel):
     """Payload do card de comparação/Versus."""
+
+    model_config = ConfigDict(allow_inf_nan=False)
 
     title: str
     left_title: str
@@ -109,6 +116,8 @@ class ComparisonCardPayload(BaseModel):
 class ChartBarItem(BaseModel):
     """Uma barra do card de gráfico."""
 
+    model_config = ConfigDict(allow_inf_nan=False)
+
     label: str
     value: float = Field(ge=0.0)
     display_value: str = ""
@@ -118,6 +127,8 @@ class ChartBarItem(BaseModel):
 
 class ChartCardPayload(BaseModel):
     """Payload do card de gráfico de barras."""
+
+    model_config = ConfigDict(allow_inf_nan=False)
 
     title: str
     items: list[ChartBarItem] = Field(min_length=2, max_length=10)
@@ -131,6 +142,8 @@ class ChartCardPayload(BaseModel):
 
 class CodeCardPayload(BaseModel):
     """Payload do card de código/terminal."""
+
+    model_config = ConfigDict(allow_inf_nan=False)
 
     code: str
     title: str = "terminal"
@@ -146,6 +159,8 @@ class CodeCardPayload(BaseModel):
 class ListTimelineItem(BaseModel):
     """Um item do card de lista/timeline."""
 
+    model_config = ConfigDict(allow_inf_nan=False)
+
     title: str
     detail: str = ""
     marker: str = ""
@@ -154,6 +169,8 @@ class ListTimelineItem(BaseModel):
 
 class ListTimelineCardPayload(BaseModel):
     """Payload do card de lista/checklist/timeline."""
+
+    model_config = ConfigDict(allow_inf_nan=False)
 
     title: str
     items: list[ListTimelineItem] = Field(min_length=1, max_length=8)
@@ -167,6 +184,8 @@ class ListTimelineCardPayload(BaseModel):
 
 class SocialCommentCardPayload(BaseModel):
     """Payload do card de comentário/post social."""
+
+    model_config = ConfigDict(allow_inf_nan=False)
 
     platform: Literal[
         "youtube", "reddit", "linkedin", "github", "callout", "definition"
@@ -187,6 +206,8 @@ class SocialCommentCardPayload(BaseModel):
 class NewsBriefCardPayload(BaseModel):
     """Payload do card de notícia resumida (dados base, sem corpo da matéria)."""
 
+    model_config = ConfigDict(allow_inf_nan=False)
+
     source_name: str
     headline: str
     category: str = ""
@@ -203,6 +224,8 @@ class NewsBriefCardPayload(BaseModel):
 class LowerThirdCardPayload(BaseModel):
     """Payload de tarja inferior animada (ideal em alpha)."""
 
+    model_config = ConfigDict(allow_inf_nan=False)
+
     title: str
     subtitle: str = ""
     kicker: str = ""
@@ -216,6 +239,8 @@ class LowerThirdCardPayload(BaseModel):
 class ChapterTitleCardPayload(BaseModel):
     """Payload de tela de abertura de capítulo."""
 
+    model_config = ConfigDict(allow_inf_nan=False)
+
     chapter_number: str = "01"
     title: str
     subtitle: str = ""
@@ -227,6 +252,8 @@ class ChapterTitleCardPayload(BaseModel):
 class MetricGridItem(BaseModel):
     """Um item da grade de métricas/specs."""
 
+    model_config = ConfigDict(allow_inf_nan=False)
+
     label: str
     value: str
     detail: str = ""
@@ -235,6 +262,8 @@ class MetricGridItem(BaseModel):
 
 class MetricGridCardPayload(BaseModel):
     """Payload de grade 2–6 métricas/specs com revelação em cascata."""
+
+    model_config = ConfigDict(allow_inf_nan=False)
 
     title: str
     items: list[MetricGridItem] = Field(min_length=2, max_length=6)
@@ -662,21 +691,12 @@ def _card_payload_alpha(validated: BaseModel) -> bool:
     return bool(getattr(validated, "alpha", False) or style_alpha)
 
 
-def render_card(
-    kind: CardKind,
-    payload: BaseModel | Mapping[str, object],
-    output_path: Path,
-    options: RenderOptions | None = None,
+def _resolve_card_render_options(
+    options: RenderOptions | None,
     *,
-    style_preset: str | None = None,
-    aspect_preset: AspectPreset = "landscape_16_9",
-    cancel_event: threading.Event | None = None,
-    wallpapers_dir: Path | None = None,
-) -> Any:
-    """Renderiza um card (13 tipos) para vídeo via registro unificado."""
-    info = _info_for_kind(kind)
-    validated = _validate_payload(info, payload, style_preset)
-    validated, transparent = _apply_card_wallpaper(validated, wallpapers_dir)
+    aspect_preset: AspectPreset,
+    transparent: bool,
+) -> tuple[RenderOptions, bool]:
     width, height = resolve_aspect_dimensions(aspect_preset)
     if options is None:
         resolved_options = RenderOptions(
@@ -695,7 +715,32 @@ def render_card(
                 update={"alpha": True}
             )
     effective_alpha = bool(resolved_options.alpha or transparent)
-    encode_options = resolved_options.model_copy(update={"alpha": effective_alpha})
+    encode_options = resolved_options.model_copy(
+        update={"alpha": effective_alpha}
+    )
+    return encode_options, effective_alpha
+
+
+def render_card(
+    kind: CardKind,
+    payload: BaseModel | Mapping[str, object],
+    output_path: Path,
+    options: RenderOptions | None = None,
+    *,
+    style_preset: str | None = None,
+    aspect_preset: AspectPreset = "landscape_16_9",
+    cancel_event: threading.Event | None = None,
+    wallpapers_dir: Path | None = None,
+) -> Any:
+    """Renderiza um card (13 tipos) para vídeo via registro unificado."""
+    info = _info_for_kind(kind)
+    validated = _validate_payload(info, payload, style_preset)
+    validated, transparent = _apply_card_wallpaper(validated, wallpapers_dir)
+    encode_options, effective_alpha = _resolve_card_render_options(
+        options,
+        aspect_preset=aspect_preset,
+        transparent=transparent,
+    )
     legacy_renderer = _LEGACY_RENDERERS.get(kind)
     if legacy_renderer is not None:
         validated_any: Any = validated
@@ -723,6 +768,12 @@ def preview_card_png(
     wallpapers_dir: Path | None = None,
 ) -> Path:
     """Gera PNG de preview de um card em ``sample_t`` (barato)."""
+    try:
+        parsed_sample_t = float(sample_t)
+    except (OverflowError, TypeError, ValueError) as exc:
+        raise ValueError("invalid_sample_t") from exc
+    if not math.isfinite(parsed_sample_t):
+        raise ValueError("invalid_sample_t")
     info = _info_for_kind(kind)
     validated = _validate_payload(info, payload, style_preset)
     validated, transparent = _apply_card_wallpaper(validated, wallpapers_dir)
@@ -740,7 +791,7 @@ def preview_card_png(
         Path(output_png),
         width=width,
         height=height,
-        sample_t=sample_t,
+        sample_t=parsed_sample_t,
         alpha=effective_alpha,
     )
 

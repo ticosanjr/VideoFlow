@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import math
 import re
+from bisect import bisect_right
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -46,10 +48,25 @@ def _normalise_ranges(
 def _chosen_range(
     midpoint: float,
     ranges: list[CaptionRange],
+    range_starts: Sequence[float] | None = None,
 ) -> CaptionRange | None:
-    for item in ranges:
-        if item.start_sec <= midpoint <= item.end_sec:
-            return item
+    if range_starts is None:
+        for item in ranges:
+            if item.start_sec <= midpoint <= item.end_sec:
+                return item
+        return None
+    index = bisect_right(range_starts, midpoint) - 1
+    if index < 0:
+        return None
+    chosen = ranges[index]
+    if chosen.start_sec <= midpoint <= chosen.end_sec:
+        if (
+            index > 0
+            and chosen.start_sec == midpoint
+            and ranges[index - 1].end_sec >= midpoint
+        ):
+            return ranges[index - 1]
+        return chosen
     return None
 
 
@@ -207,6 +224,74 @@ def _correction_token(token: str) -> str:
     return token.casefold().strip(".,;:!?()[]{}\"'…")
 
 
+def _compile_text_corrections(
+    corrections: Mapping[str, str] | None,
+) -> dict[str, list[tuple[list[str], str]]]:
+    compiled: dict[str, list[tuple[list[str], str]]] = {}
+    if not corrections:
+        return compiled
+    for source, replacement in corrections.items():
+        source_tokens = [
+            normalized
+            for normalized in (
+                _correction_token(token) for token in source.split()
+            )
+            if normalized
+        ]
+        if source_tokens:
+            compiled.setdefault(source_tokens[0], []).append(
+                (source_tokens, replacement.strip())
+            )
+    for patterns in compiled.values():
+        patterns.sort(key=lambda item: -len(item[0]))
+    return compiled
+
+
+def _apply_compiled_text_corrections(
+    words: list[tuple[str, float, float]],
+    word_keys: list[str],
+    compiled: Mapping[str, Sequence[tuple[list[str], str]]],
+) -> list[tuple[str, float, float]]:
+    if not compiled:
+        return words
+    corrected: list[tuple[str, float, float]] = []
+    index = 0
+    while index < len(words):
+        matched = False
+        patterns = compiled.get(word_keys[index])
+        if patterns:
+            for source_tokens, replacement in patterns:
+                width = len(source_tokens)
+                if index + width > len(words):
+                    continue
+                if word_keys[index : index + width] != source_tokens:
+                    continue
+                span_start = words[index][1]
+                span_end = words[index + width - 1][2]
+                if replacement:
+                    replacement_words = replacement.split()
+                    share = (span_end - span_start) / len(
+                        replacement_words
+                    )
+                    for position, word_text in enumerate(
+                        replacement_words
+                    ):
+                        corrected.append(
+                            (
+                                word_text,
+                                span_start + position * share,
+                                span_start + (position + 1) * share,
+                            )
+                        )
+                index += width
+                matched = True
+                break
+        if not matched:
+            corrected.append(words[index])
+            index += 1
+    return corrected
+
+
 def _apply_text_corrections(
     words: list[tuple[str, float, float]],
     corrections: Mapping[str, str] | None,
@@ -219,49 +304,17 @@ def _apply_text_corrections(
     """
     if not corrections:
         return words
-    patterns: list[tuple[list[str], str]] = []
-    for source, replacement in corrections.items():
-        source_tokens = [
-            normalized
-            for normalized in (_correction_token(token) for token in source.split())
-            if normalized
-        ]
-        if source_tokens:
-            patterns.append((source_tokens, replacement.strip()))
-    if not patterns:
+    compiled = _compile_text_corrections(corrections)
+    if not compiled:
         return words
-    patterns.sort(key=lambda item: -len(item[0]))
-    corrected: list[tuple[str, float, float]] = []
-    index = 0
-    while index < len(words):
-        matched = False
-        for source_tokens, replacement in patterns:
-            width = len(source_tokens)
-            window = words[index : index + width]
-            if len(window) < width:
-                continue
-            if [_correction_token(text) for text, _start, _end in window] != source_tokens:
-                continue
-            span_start = window[0][1]
-            span_end = window[-1][2]
-            if replacement:
-                replacement_words = replacement.split()
-                share = (span_end - span_start) / len(replacement_words)
-                for position, word_text in enumerate(replacement_words):
-                    corrected.append(
-                        (
-                            word_text,
-                            span_start + position * share,
-                            span_start + (position + 1) * share,
-                        )
-                    )
-            index += width
-            matched = True
-            break
-        if not matched:
-            corrected.append(words[index])
-            index += 1
-    return corrected
+    word_keys = [
+        _correction_token(text) for text, _start, _end in words
+    ]
+    return _apply_compiled_text_corrections(
+        words,
+        word_keys,
+        compiled,
+    )
 
 
 def _selected_words(
@@ -293,10 +346,20 @@ def _selected_words(
             CaptionPosition,
         ]
     ] = []
-    for index, sentence in enumerate(transcript.sentences):
+    ordered_sentences = sorted(
+        transcript.sentences,
+        key=lambda sentence: sentence.edited_start_sec,
+    )
+    range_starts = [item.start_sec for item in ranges]
+    compiled_corrections = _compile_text_corrections(text_corrections)
+    style_cache: dict[
+        tuple[str, CaptionSize, CaptionPosition],
+        CaptionStylePreset,
+    ] = {}
+    for index, sentence in enumerate(ordered_sentences):
         next_sentence_start = (
-            transcript.sentences[index + 1].edited_start_sec
-            if index + 1 < len(transcript.sentences)
+            ordered_sentences[index + 1].edited_start_sec
+            if index + 1 < len(ordered_sentences)
             else None
         )
         repaired = _repair_sentence_words(
@@ -308,34 +371,54 @@ def _selected_words(
             max_last_word_extension_sec=max_sentence_tail_expand_sec,
             alignment_applied=alignment_applied,
         )
-        repaired = _apply_text_corrections(repaired, text_corrections)
+        if compiled_corrections:
+            word_keys = [
+                _correction_token(text) for text, _start, _end in repaired
+            ]
+            repaired = _apply_compiled_text_corrections(
+                repaired,
+                word_keys,
+                compiled_corrections,
+            )
         for text, start, end in repaired:
             midpoint = (start + end) / 2.0
-            chosen = _chosen_range(midpoint, ranges)
+            chosen = _chosen_range(midpoint, ranges, range_starts)
             if chosen is None:
                 continue
-            style = resolve_preset(
-                chosen.preset or preset,
-                width,
-                height,
-            )
+            preset_key = chosen.preset or preset
             effective_size: CaptionSize = chosen.caption_size or caption_size or "pequena"
             effective_position: CaptionPosition = (
                 chosen.caption_position or caption_position or "bottom"
             )
-            sized = apply_size_and_position(
-                style,
-                size=effective_size,
-                position=effective_position,
+            style_key = (
+                preset_key,
+                effective_size,
+                effective_position,
             )
-            overridden = _apply_overrides(
-                sized,
-                max_words_per_line=max_words_per_line,
-                max_lines=max_lines,
-                uppercase=uppercase,
-            )
-            if theme is not None:
-                overridden = apply_theme_to_preset(overridden, theme)
+            overridden = style_cache.get(style_key)
+            if overridden is None:
+                style = resolve_preset(
+                    preset_key,
+                    width,
+                    height,
+                )
+                sized = apply_size_and_position(
+                    style,
+                    size=effective_size,
+                    position=effective_position,
+                )
+                overridden = _apply_overrides(
+                    sized,
+                    max_words_per_line=max_words_per_line,
+                    max_lines=max_lines,
+                    uppercase=uppercase,
+                )
+                if theme is not None:
+                    overridden = apply_theme_to_preset(
+                        overridden,
+                        theme,
+                    )
+                style_cache[style_key] = overridden
             selected.append(
                 (
                     text,
@@ -555,6 +638,19 @@ def build_caption_chunks(
     caption_position: CaptionPosition | None = None,
 ) -> list[CaptionChunk]:
     """Filter transcript words by ranges and group them into caption chunks."""
+    if (
+        not math.isfinite(float(tail_linger_sec))
+        or tail_linger_sec < 0.0
+        or not math.isfinite(float(min_last_word_sec))
+        or min_last_word_sec < 0.0
+        or not math.isfinite(float(max_sentence_tail_expand_sec))
+        or max_sentence_tail_expand_sec < 0.0
+        or not math.isfinite(float(max_words_per_line))
+        or max_words_per_line < 0
+        or not math.isfinite(float(max_lines))
+        or max_lines < 0
+    ):
+        raise ValueError("invalid_chunker_params")
     project_width = width or transcript.width
     project_height = height or transcript.height
     explicit_ranges = bool(ranges)

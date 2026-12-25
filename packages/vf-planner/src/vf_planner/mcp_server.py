@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from vf_core.env import configure_clean_cli, load_workspace_env
 from vf_core.mcp_protocol import (
     configure_mcp_stdio_guard,
     configure_mcp_stdio_guard_if_server,
@@ -12,31 +13,27 @@ configure_mcp_stdio_guard_if_server(("vf-planner-mcp",), module_name=__name__)
 
 import argparse
 import json
-import os
 import sys
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from fastmcp import FastMCP
-
-from vf_core.env import configure_clean_cli, load_workspace_env
 from vf_core.mcp_protocol import install_mcp_error_middleware
+
+configure_clean_cli()
+
+from fastmcp import FastMCP
 
 from . import __version__
 from .context_builder import (
     PlannerBrief,
     PlannerError,
+    build_health_payload,
     build_planner_brief,
-    load_job_state,
     load_recipe,
-    load_transcript,
+    resolve_transcript_and_job,
 )
-from .llm_client import LlmClientError, llm_env_configured
 from .planner import generate_edit_plan, validate_plan_payload
-
-configure_clean_cli()
-load_workspace_env()
 
 mcp = FastMCP("vf-planner", version=__version__, strict_input_validation=True)
 install_mcp_error_middleware(mcp)
@@ -53,22 +50,7 @@ def _error_payload(exc: BaseException) -> dict[str, Any]:
 
 
 def health_payload() -> dict[str, Any]:
-    load_workspace_env()
-    return {
-        "ok": True,
-        "name": "vf-planner",
-        "version": __version__,
-        "llm_configured": llm_env_configured(),
-        "llm_env": {
-            "base_url_set": bool(
-                str(os.environ.get("VF_LLM_BASE_URL", "")).strip()
-            ),
-            "model_set": bool(str(os.environ.get("VF_LLM_MODEL", "")).strip()),
-            "api_key_set": bool(
-                str(os.environ.get("VF_LLM_API_KEY", "")).strip()
-            ),
-        },
-    }
+    return build_health_payload(include_capabilities=False)
 
 
 def _resolve_recipe(recipe: Any, recipe_path: str) -> Any:
@@ -85,23 +67,15 @@ def _resolve_transcript_and_job(
     job_state: Any,
     job_state_path: str,
 ) -> tuple[Any, Any]:
-    job_obj = None
-    if job_state is not None:
-        job_obj = load_job_state(job_state)
-    elif str(job_state_path).strip():
-        job_obj = load_job_state(job_state_path)
-    if transcript is not None:
-        transcript_obj = load_transcript(transcript)
-    elif str(transcript_path).strip():
-        transcript_obj = load_transcript(transcript_path)
-    elif job_obj is not None and job_obj.edited_transcript_path:
-        transcript_obj = load_transcript(job_obj.edited_transcript_path)
-    else:
-        raise PlannerError(
-            "missing_transcript",
-            "informe transcript/transcript_path ou JobState com transcript",
-        )
-    return transcript_obj, job_obj
+    return resolve_transcript_and_job(
+        transcript,
+        transcript_path=transcript_path,
+        job_state=job_state,
+        job_state_path=job_state_path,
+        missing_message=(
+            "informe transcript/transcript_path ou JobState com transcript"
+        ),
+    )
 
 
 def planner_health() -> dict[str, Any]:
@@ -125,6 +99,12 @@ def planner_build_brief(
     """Build deterministic PlannerBrief from transcript + RecipeSpec + Vault."""
     load_workspace_env()
     try:
+        parsed_max_candidates = int(max_candidates_per_window)
+        if parsed_max_candidates < 1:
+            raise PlannerError(
+                "invalid_max_candidates",
+                "max_candidates_per_window deve ser >= 1",
+            )
         recipe_obj = _resolve_recipe(recipe, recipe_path)
         transcript_obj, job_obj = _resolve_transcript_and_job(
             transcript,
@@ -140,7 +120,7 @@ def planner_build_brief(
             vault_data_dir=vault_data_dir,
             worker_runner=worker_runner,
             workspace_root=workspace_root or None,
-            max_candidates_per_window=int(max_candidates_per_window),
+            max_candidates_per_window=parsed_max_candidates,
         )
         return {"ok": True, "brief": brief.model_dump(mode="json")}
     except Exception as exc:  # noqa: BLE001 - MCP error boundary
@@ -171,6 +151,18 @@ def planner_generate_edit_plan(
     """Generate (or repair) an EditPlan and return it as JSON."""
     load_workspace_env()
     try:
+        parsed_max_retries = int(max_retries)
+        if parsed_max_retries < 0:
+            raise PlannerError(
+                "invalid_max_retries",
+                "max_retries deve ser >= 0",
+            )
+        parsed_max_candidates = int(max_candidates_per_window)
+        if parsed_max_candidates < 1:
+            raise PlannerError(
+                "invalid_max_candidates",
+                "max_candidates_per_window deve ser >= 1",
+            )
         recipe_obj = None
         if recipe is not None or str(recipe_path).strip():
             recipe_obj = _resolve_recipe(recipe, recipe_path)
@@ -198,8 +190,8 @@ def planner_generate_edit_plan(
             output_dir=output_dir or None,
             output_path=output_path or None,
             edit_plan_path=edit_plan_path or None,
-            max_retries=int(max_retries),
-            max_candidates_per_window=int(max_candidates_per_window),
+            max_retries=parsed_max_retries,
+            max_candidates_per_window=parsed_max_candidates,
         )
         if isinstance(result, PlannerBrief):
             return {
@@ -272,7 +264,8 @@ for _tool_fn in (
     planner_validate_edit_plan,
 ):
     mcp.tool(_tool_fn)
-    _tool_fn.fn = _tool_fn  # type: ignore[attr-defined]
+    _fn_attr = "fn"
+    setattr(_tool_fn, _fn_attr, _tool_fn)
 
 
 def run_self_check() -> dict[str, Any]:
@@ -306,7 +299,6 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 
 __all__ = [
-    "LlmClientError",
     "health_payload",
     "mcp",
     "planner_build_brief",

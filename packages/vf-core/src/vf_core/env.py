@@ -6,6 +6,7 @@ import json
 import os
 import re
 import sys
+import threading
 import warnings
 from pathlib import Path
 from typing import Any
@@ -13,6 +14,7 @@ from typing import Any
 from .workspace import write_text_atomic
 
 _KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_ENV_WRITE_LOCK = threading.Lock()
 
 _THIRD_PARTY_WARNING_MODULE = r"^(?!vf_).*"
 
@@ -72,6 +74,8 @@ def load_json_arg(raw: str) -> Any:
                 f"invalid_json_encoding: {path}: {decode_error}"
             ) from decode_error
         text = decoded
+    if not text.strip():
+        raise ValueError(f"invalid_json ({source_label}): empty_json")
     try:
         return json.loads(text)
     except json.JSONDecodeError as exc:
@@ -110,7 +114,7 @@ def _candidate_dirs(search_from: Path | None) -> list[Path]:
 
 def _parse_env_file(path: Path) -> dict[str, str]:
     values: dict[str, str] = {}
-    for raw_line in path.read_text(encoding="utf-8").splitlines():
+    for raw_line in path.read_text(encoding="utf-8-sig").splitlines():
         line = raw_line.strip()
         if not line or line.startswith("#"):
             continue
@@ -165,22 +169,27 @@ def upsert_env_key(env_path: Path, key: str, value: str) -> Path:
     if "\n" in text_value or "\r" in text_value:
         raise ValueError("invalid_env_value")
     target = Path(env_path).expanduser()
-    target.parent.mkdir(parents=True, exist_ok=True)
-    lines = target.read_text(encoding="utf-8").splitlines() if target.is_file() else []
     key_line_re = re.compile(r"^\s*(?:export\s+)?" + re.escape(name) + r"\s*=")
-    replaced = False
-    output_lines: list[str] = []
-    for line in lines:
-        if key_line_re.match(line):
-            if not replaced:
-                output_lines.append(f"{name}={text_value}")
-                replaced = True
-            continue
-        output_lines.append(line)
-    if not replaced:
-        output_lines.append(f"{name}={text_value}")
-    content = "\n".join(output_lines) + "\n"
-    return write_text_atomic(target, content)
+    with _ENV_WRITE_LOCK:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        lines = (
+            target.read_text(encoding="utf-8-sig").splitlines()
+            if target.is_file()
+            else []
+        )
+        replaced = False
+        output_lines: list[str] = []
+        for line in lines:
+            if key_line_re.match(line):
+                if not replaced:
+                    output_lines.append(f"{name}={text_value}")
+                    replaced = True
+                continue
+            output_lines.append(line)
+        if not replaced:
+            output_lines.append(f"{name}={text_value}")
+        content = "\n".join(output_lines) + "\n"
+        return write_text_atomic(target, content)
 
 
 def user_env_path() -> Path:

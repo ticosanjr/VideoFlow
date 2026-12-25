@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 import hashlib
 import html
 import json
@@ -12,7 +13,8 @@ import threading
 import time
 import unicodedata
 from collections.abc import Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import quote
@@ -43,7 +45,33 @@ USER_AGENT = "VFStudio/2.0 (https://github.com/ticosanjr/vf-studio; contact@bern
 _DEFAULT_MAX_VIDEO_BYTES = 25 * 1024 * 1024
 MAX_VIDEO_BYTES = _DEFAULT_MAX_VIDEO_BYTES
 MAX_DOWNLOAD_BYTES = _DEFAULT_MAX_VIDEO_BYTES
+MAX_IMAGE_DOWNLOAD_BYTES = 25 * 1024 * 1024
+MAX_SEARCH_LIMIT = 100
+MAX_BATCH_WORKERS = 16
+_DOWNLOAD_CHUNK_BYTES = 65536
 MAX_VIDEO_DURATION_SEC = 180.0
+_SECRET_ENV_VARS = (
+    "PIXABAY_API_KEY",
+    "PEXELS_API_KEY",
+    "UNSPLASH_ACCESS_KEY",
+    "COVERR_API_KEY",
+)
+_SECRET_QUERY_PARAM_RE = re.compile(
+    r"(?i)([?&](?:api_key|apikey|access_token|client_id|token|key)=)"
+    r"([^&#\s\"'<>]+)"
+)
+_CATALOG_LOCK = threading.Lock()
+_DEFAULT_THREAD_POOL_EXECUTOR = ThreadPoolExecutor
+
+
+def _thread_pool_executor_class() -> type[Any]:
+    module_cls = ThreadPoolExecutor
+    if module_cls is not _DEFAULT_THREAD_POOL_EXECUTOR:
+        return module_cls
+    std_cls = concurrent.futures.ThreadPoolExecutor
+    if std_cls is not _DEFAULT_THREAD_POOL_EXECUTOR:
+        return std_cls
+    return module_cls
 
 
 def _max_video_bytes_limit() -> int:
@@ -52,10 +80,23 @@ def _max_video_bytes_limit() -> int:
     return int(MAX_VIDEO_BYTES)
 
 
+def _clamp_external_limit(limit: int) -> int:
+    return max(0, min(int(limit), MAX_SEARCH_LIMIT))
+
+
+def _sanitize_error_text(text: str) -> str:
+    cleaned = _SECRET_QUERY_PARAM_RE.sub(r"\1***", str(text or ""))
+    for env_name in _SECRET_ENV_VARS:
+        secret = os.environ.get(env_name, "")
+        if secret:
+            cleaned = cleaned.replace(secret, "***")
+    return cleaned
+
+
 def _search_page_size(limit: int) -> int:
-    requested = max(1, int(limit))
+    requested = max(1, min(int(limit), MAX_SEARCH_LIMIT))
     if requested >= 6:
-        return max(12, requested * 2)
+        return min(MAX_SEARCH_LIMIT, max(12, requested * 2))
     return requested
 
 
@@ -925,6 +966,7 @@ def _pexels_candidates(
     key = os.environ.get("PEXELS_API_KEY", "")
     if not key:
         return []
+    limit = _clamp_external_limit(limit)
     headers = {"Authorization": key}
     params: dict[str, Any] = {
         "query": query,
@@ -1073,7 +1115,8 @@ def _pixabay_candidates(
     key = os.environ.get("PIXABAY_API_KEY", "")
     if not key:
         return []
-    per_page = min(_search_page_size(limit), 200)
+    limit = _clamp_external_limit(limit)
+    per_page = min(_search_page_size(limit), MAX_SEARCH_LIMIT)
     if kind == "video":
         payload = _get_json(
             client,
@@ -1171,6 +1214,7 @@ def _openverse_candidates(
     *,
     page: int = 1,
 ) -> list[BrollCandidate]:
+    limit = _clamp_external_limit(limit)
     payload = _get_json(
         client,
         "https://api.openverse.org/v1/images/",
@@ -1217,6 +1261,7 @@ def _wikimedia_candidates(
     kind: Literal["video", "image"],
     limit: int,
 ) -> list[BrollCandidate]:
+    limit = _clamp_external_limit(limit)
     filetype = "video" if kind == "video" else "bitmap"
     params = {
         "action": "query",
@@ -1320,6 +1365,7 @@ def _archive_video_candidates(
     *,
     page: int = 1,
 ) -> list[BrollCandidate]:
+    limit = _clamp_external_limit(limit)
     payload = _get_json(
         client,
         "https://archive.org/advancedsearch.php",
@@ -1395,6 +1441,7 @@ def _nasa_video_candidates(
     *,
     page: int = 1,
 ) -> list[BrollCandidate]:
+    limit = _clamp_external_limit(limit)
     payload = _get_json(
         client,
         "https://images-api.nasa.gov/search",
@@ -1454,6 +1501,33 @@ def _nasa_video_candidates(
     return candidates
 
 
+def _local_candidate_paths(
+    root: Path,
+    extensions: set[str],
+) -> list[Path]:
+    try:
+        entries = sorted(root.iterdir())
+    except OSError:
+        return []
+    paths: list[Path] = []
+    for path in entries:
+        try:
+            if not path.is_file():
+                continue
+        except OSError:
+            continue
+        if path.suffix.lower() in extensions:
+            paths.append(path)
+    return paths
+
+
+def _local_path_matches_query(path: Path, query_tokens: set[str]) -> bool:
+    if not query_tokens:
+        return False
+    path_tokens = set(_fold_tokens(f"{path.parent.name} {path.stem}"))
+    return bool(query_tokens & path_tokens)
+
+
 def _local_candidates(
     query: str,
     kind: Literal["video", "image"],
@@ -1462,18 +1536,25 @@ def _local_candidates(
     local_media_dir: Path | str | None,
     warnings_out: list[str] | None = None,
 ) -> list[BrollCandidate]:
-    if not local_media_dir:
+    if limit <= 0 or not local_media_dir:
         return []
     root = Path(local_media_dir).expanduser()
     if not root.is_dir():
         return []
     extensions = VIDEO_EXTENSIONS if kind == "video" else IMAGE_EXTENSIONS
+    paths = _local_candidate_paths(root, extensions)
+    query_tokens = set(_fold_tokens(query))
+    matching: list[Path] = []
+    remaining: list[Path] = []
+    for path in paths:
+        if _local_path_matches_query(path, query_tokens):
+            matching.append(path)
+        else:
+            remaining.append(path)
     candidates: list[BrollCandidate] = []
-    for path in sorted(root.iterdir()):
+    for path in [*matching, *remaining]:
         if len(candidates) >= limit:
             break
-        if not path.is_file() or path.suffix.lower() not in extensions:
-            continue
         rotation = 0
         try:
             if kind == "video":
@@ -1632,6 +1713,38 @@ def _candidate_filename(candidate: BrollCandidate) -> str:
     return f"{stem}{_video_suffix(candidate.download_url)}"
 
 
+def _validate_download_url(url: str) -> str:
+    if (
+        not isinstance(url, str)
+        or not url.startswith(("http://", "https://"))
+        or any(
+            character.isspace()
+            or ord(character) < 32
+            or ord(character) == 127
+            for character in url
+        )
+    ):
+        raise ValueError("invalid_download_url")
+    return url
+
+
+def _invalid_media_content_type(value: object) -> bool:
+    content_type = str(value or "").strip().casefold()
+    return (
+        content_type.startswith("text/")
+        or content_type.startswith("application/json")
+    )
+
+
+def _encode_request_download_url(url: str) -> str:
+    """Percent-encode whitespace/control chars in provider-supplied URLs."""
+    return re.sub(
+        r"[\x00-\x20\x7f]",
+        lambda match: f"%{ord(match.group(0)):02X}",
+        url,
+    )
+
+
 def _download_with_limit(
     client: httpx.Client,
     url: str,
@@ -1639,34 +1752,66 @@ def _download_with_limit(
     *,
     is_video: bool,
 ) -> int:
+    download_url = _validate_download_url(url)
     max_video_bytes = _max_video_bytes_limit()
+    max_image_bytes = int(MAX_IMAGE_DOWNLOAD_BYTES)
+    limit_bytes = max_video_bytes if is_video else max_image_bytes
+    too_large_error = (
+        "broll_video_too_large" if is_video else "broll_image_too_large"
+    )
     request_timeout = min(10.0, float(HTTP_TIMEOUT_SEC))
-    if is_video:
-        try:
-            head = client.head(url, timeout=request_timeout)
-        except httpx.HTTPError:
-            head = None
-        if head is not None and head.status_code < 400:
-            length_header = head.headers.get("content-length")
+    try:
+        if is_video:
+            try:
+                head = client.head(download_url, timeout=request_timeout)
+            except httpx.HTTPError:
+                head = None
+            if head is not None and head.status_code < 400:
+                if _invalid_media_content_type(
+                    head.headers.get("content-type")
+                ):
+                    raise ValueError("invalid_media_content_type")
+                length_header = head.headers.get("content-length")
+                if length_header is not None:
+                    try:
+                        declared = int(length_header)
+                    except ValueError:
+                        declared = 0
+                    if declared > limit_bytes:
+                        raise ValueError(too_large_error)
+        total = 0
+        with client.stream(
+            "GET",
+            download_url,
+            timeout=request_timeout,
+        ) as response:
+            response.raise_for_status()
+            if _invalid_media_content_type(
+                response.headers.get("content-type")
+            ):
+                raise ValueError("invalid_media_content_type")
+            length_header = response.headers.get("content-length")
             if length_header is not None:
                 try:
                     declared = int(length_header)
                 except ValueError:
                     declared = 0
-                if declared > max_video_bytes:
-                    raise ValueError("broll_video_too_large")
-    total = 0
-    with client.stream("GET", url, timeout=request_timeout) as response:
-        response.raise_for_status()
-        with dest_tmp.open("wb") as handle:
-            for chunk in response.iter_bytes():
-                if not chunk:
-                    continue
-                total += len(chunk)
-                if is_video and total > max_video_bytes:
-                    raise ValueError("broll_video_too_large")
-                handle.write(chunk)
-    return total
+                if declared > limit_bytes:
+                    raise ValueError(too_large_error)
+            with dest_tmp.open("wb") as handle:
+                for chunk in response.iter_bytes(
+                    chunk_size=_DOWNLOAD_CHUNK_BYTES
+                ):
+                    if not chunk:
+                        continue
+                    total += len(chunk)
+                    if total > limit_bytes:
+                        raise ValueError(too_large_error)
+                    handle.write(chunk)
+        return total
+    except BaseException:
+        dest_tmp.unlink(missing_ok=True)
+        raise
 
 
 def _shared_downloads_dir(
@@ -1727,7 +1872,12 @@ def _validated_candidate(
         if not local.is_file():
             raise FileNotFoundError("broll_asset_missing")
         if candidate.kind == "image":
-            width, height = _validate_image_file(local, min_long_side)
+            if candidate.width > 0 and candidate.height > 0:
+                width, height = candidate.width, candidate.height
+                if max(width, height) < min_long_side:
+                    raise ValueError("asset_below_min_resolution")
+            else:
+                width, height = _validate_image_file(local, min_long_side)
             duration = candidate.duration_sec
         else:
             width, height, duration = _validate_video_file(
@@ -1752,12 +1902,43 @@ def _validated_candidate(
     temporary = destination.with_name(f"{destination.name}.tmp.{uuid4().hex}")
     try:
         cached = _cached_download_file(downloads_dir, destination.name)
+        same_file = False
+        if cached is not None:
+            try:
+                same_file = cached.resolve() == destination.resolve()
+            except OSError:
+                same_file = False
+        if same_file:
+            if candidate.kind == "image":
+                width, height = _validate_image_file(
+                    destination,
+                    min_long_side,
+                )
+                duration = candidate.duration_sec
+            else:
+                width, height, duration = _validate_video_file(
+                    destination,
+                    min_long_side,
+                    orientation,
+                )
+                if duration > MAX_VIDEO_DURATION_SEC:
+                    raise ValueError("broll_video_too_long")
+            if not _orientation_matches(width, height, orientation):
+                raise ValueError("asset_orientation_mismatch")
+            return candidate.model_copy(
+                update={
+                    "local_path": str(destination.resolve()),
+                    "width": width,
+                    "height": height,
+                    "duration_sec": duration,
+                }
+            )
         if cached is not None:
             shutil.copyfile(cached, temporary)
         else:
             _download_with_limit(
                 client,
-                candidate.download_url,
+                _encode_request_download_url(candidate.download_url),
                 temporary,
                 is_video=candidate.kind == "video",
             )
@@ -1775,7 +1956,7 @@ def _validated_candidate(
                         converted,
                         format="PNG",
                     )
-                converted.replace(destination)
+                os.replace(converted, destination)
             finally:
                 converted.unlink(missing_ok=True)
             duration = candidate.duration_sec
@@ -1789,7 +1970,7 @@ def _validated_candidate(
                 raise ValueError("broll_video_too_long")
             if not _orientation_matches(width, height, orientation):
                 raise ValueError("asset_orientation_mismatch")
-            temporary.replace(destination)
+            os.replace(temporary, destination)
         validated = candidate.model_copy(
             update={
                 "local_path": str(destination.resolve()),
@@ -1844,6 +2025,7 @@ def _unsplash_candidates(
     key = os.environ.get("UNSPLASH_ACCESS_KEY", "")
     if not key:
         return []
+    limit = _clamp_external_limit(limit)
     params: dict[str, Any] = {
         "query": query,
         "per_page": _search_page_size(limit),
@@ -1911,6 +2093,7 @@ def _coverr_candidates(
     key = os.environ.get("COVERR_API_KEY", "")
     if not key:
         return [], 0
+    limit = _clamp_external_limit(limit)
     payload = _get_json(
         client,
         "https://coverr.co/api/videos",
@@ -2292,18 +2475,22 @@ def _vault_candidate_from_item(
     height = int(item.get("height") or 0)
     duration = max(0.0, float(item.get("duration_ms") or 0) / 1000.0)
     if local.is_file():
-        try:
-            if media_type == "video":
+        if media_type == "video":
+            try:
                 probe = probe_media(local)
-                if probe.has_video:
-                    width, height = _display_dims(probe)
-                    duration = float(probe.duration_sec or duration)
-            else:
+            except CoreMediaError:
+                return None
+            if not probe.has_video:
+                return None
+            width, height = _display_dims(probe)
+            duration = float(probe.duration_sec or duration)
+        else:
+            try:
                 with Image.open(local) as image:
                     image.load()
                     width, height = image.size
-        except (CoreMediaError, OSError, UnidentifiedImageError):
-            pass
+            except (OSError, UnidentifiedImageError):
+                return None
     if width > 0 and height > 0 and not _orientation_matches(width, height, orientation):
         return None
     score_raw = item.get("score")
@@ -2637,7 +2824,7 @@ def _prefetch_broll_vault_adapter(
     return _PrefetchedVaultAdapter(shared_adapter, payloads)
 
 
-def _persist_catalog(
+def _persist_catalog_locked(
     output_dir: Path,
     candidates: Sequence[BrollCandidate],
     extra_queries: dict[str, list[str]] | None = None,
@@ -2709,9 +2896,18 @@ def _persist_catalog(
             json.dumps(catalog, ensure_ascii=False, indent=2) + "\n",
             encoding="utf-8",
         )
-        temporary.replace(catalog_path)
+        os.replace(temporary, catalog_path)
     finally:
         temporary.unlink(missing_ok=True)
+
+
+def _persist_catalog(
+    output_dir: Path,
+    candidates: Sequence[BrollCandidate],
+    extra_queries: dict[str, list[str]] | None = None,
+) -> None:
+    with _CATALOG_LOCK:
+        _persist_catalog_locked(output_dir, candidates, extra_queries)
 
 
 _AI_GENERATED_MARKERS = (
@@ -2935,7 +3131,7 @@ def _search_broll_explicit_vault_ids(
         raise ValueError(f"vault_asset_id_not_found:{missing_ids[0]}")
     if vault_unavailable_code:
         warnings.append(
-            f"vault_unavailable: {vault_unavailable_code}"
+            f"vault_unavailable: {_sanitize_error_text(vault_unavailable_code)}"
         )
     requested_set = set(requested_ids)
     results = [
@@ -3009,7 +3205,9 @@ def search_broll(
         raise ValueError("invalid_kind")
     if orientation not in {"landscape", "portrait", "any"}:
         raise ValueError("invalid_orientation")
-    if limit <= 0:
+    if limit < 0:
+        raise ValueError("invalid_limit")
+    if limit == 0:
         return [], []
     kinds: list[Literal["video", "image"]] = ["video", "image"] if kind == "any" else [kind]
     output = Path(output_dir)
@@ -3116,7 +3314,10 @@ def search_broll(
                 raise ValueError(str(exc)) from exc
             vault_candidates = []
             vault_unavailable_code = str(exc.code or "vault_unavailable")
-            warnings.append(f"vault_unavailable: {vault_unavailable_code}")
+            warnings.append(
+                "vault_unavailable: "
+                f"{_sanitize_error_text(vault_unavailable_code)}"
+            )
         best_score = max(
             (item.relevance_score for item in vault_candidates),
             default=0.0,
@@ -3314,11 +3515,7 @@ def search_broll(
                 effective_query if provider == "local" else provider_query
             )
             try:
-                page_limit = (
-                    fetch_limit
-                    if provider == "local"
-                    else fetch_limit
-                )
+                page_limit = remaining if provider == "local" else fetch_limit
                 candidates, filtered_ai = _fetch_provider_page(
                     client,
                     provider,
@@ -3364,7 +3561,10 @@ def search_broll(
                 TypeError,
                 ValueError,
             ) as exc:
-                warnings.append(f"{provider}: {type(exc).__name__}: {exc}")
+                warnings.append(
+                    f"{provider}: {type(exc).__name__}: "
+                    f"{_sanitize_error_text(str(exc))}"
+                )
                 if rate_limit_state is not None and _is_rate_limit_error(exc):
                     if rate_limit_state.record_rate_limit(provider):
                         warnings.append(f"{provider}_rate_limited_circuit_open")
@@ -3526,7 +3726,8 @@ def search_broll(
                         )
                     else:
                         candidate_warnings.append(
-                            f"{_provider}: {type(exc).__name__}: {exc}"
+                            f"{_provider}: {type(exc).__name__}: "
+                            f"{_sanitize_error_text(str(exc))}"
                         )
                     return candidate, claim_key, None, candidate_warnings
                 if (
@@ -3599,7 +3800,7 @@ def search_broll(
                         _validate_claimed_candidate(claimed_batch[0])
                     ]
                 else:
-                    with ThreadPoolExecutor(
+                    with _thread_pool_executor_class()(
                         max_workers=min(6, len(claimed_batch))
                     ) as executor:
                         batch_results = list(
@@ -3649,8 +3850,6 @@ def search_broll(
                             warnings.append(
                                 "unsplash: download_location_ping_failed"
                             )
-
-    from contextlib import nullcontext
 
     def append_local_pool_fallback(
         client: httpx.Client,
@@ -3906,6 +4105,7 @@ def search_broll_batch(
     exclude_candidate_ids: Sequence[str] | None = None,
     media_kind: SearchKind | None = None,
     min_pool: int = 0,
+    max_workers: int = 6,
 ) -> tuple[list[dict[str, Any]], list[str]]:
     """Run N searches sharing one HTTP client and one catalog write.
 
@@ -3915,9 +4115,8 @@ def search_broll_batch(
     persisted exactly once at the end. Output order and count match
     the input list exactly, duplicates included.
     """
-    from concurrent.futures import ThreadPoolExecutor, as_completed
-    from contextlib import nullcontext
-
+    if limit < 0:
+        raise ValueError("invalid_limit")
     output = Path(output_dir)
     parsed: list[dict[str, Any]] = []
     default_kind = media_kind or kind
@@ -3926,6 +4125,8 @@ def search_broll_batch(
             requested_limit = int(entry.get("limit") or limit)
             if int(min_pool or 0) > requested_limit:
                 requested_limit = int(min_pool)
+            if requested_limit < 0:
+                raise ValueError("invalid_limit")
             parsed.append(
                 {
                     "query": str(entry.get("query") or ""),
@@ -4035,7 +4236,7 @@ def search_broll_batch(
             )
             return candidates_result, warnings_result, local_stats
         except ValueError as exc:
-            return [], [str(exc)], local_stats
+            return [], [_sanitize_error_text(str(exc))], local_stats
 
     results_by_key: dict[
         tuple[str, str, str, int, int],
@@ -4048,6 +4249,10 @@ def search_broll_batch(
     breaker = _RateLimitBreaker()
     used_ids: set[str] = set()
     used_lock = threading.Lock()
+    workers = max(
+        1,
+        min(int(max_workers), MAX_BATCH_WORKERS, len(unique)),
+    )
     client_ctx = nullcontext(client) if client is not None else _build_client(transport)
     with client_ctx as shared_client:
         if len(unique) <= 1:
@@ -4056,7 +4261,7 @@ def search_broll_batch(
                 results_by_key[key] = (items, item_warnings)
                 stats_by_key[key] = item_stats
         else:
-            with ThreadPoolExecutor(max_workers=min(6, len(unique))) as executor:
+            with _thread_pool_executor_class()(max_workers=workers) as executor:
                 futures = {
                     executor.submit(run_one, item): key
                     for key, item in unique.items()

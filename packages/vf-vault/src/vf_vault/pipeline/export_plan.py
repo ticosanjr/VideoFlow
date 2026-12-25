@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -21,7 +22,10 @@ _DRAFT_KIND = "kdenlive_plan_draft"
 
 
 def _seconds(value: object) -> float:
-    return round(float(value or 0.0), 6)
+    number = float(value or 0.0)
+    if not math.isfinite(number):
+        raise ValueError("valor de tempo não finito no plano")
+    return round(number, 6)
 
 
 def _unique_strings(values: object) -> list[str]:
@@ -341,7 +345,7 @@ def build_match_plan_draft(
     for entry in body["music"]:
         end_times.append(float(entry["end_sec"]))
     edited_duration_sec = max(end_times, default=0.0)
-    return {
+    draft = {
         "schema_version": 1,
         "kind": _DRAFT_KIND,
         "source_kind": source_kind,
@@ -355,6 +359,8 @@ def build_match_plan_draft(
         "music": body["music"],
         "gaps": body["gaps"],
     }
+    json.dumps(draft, ensure_ascii=False, allow_nan=False)
+    return draft
 
 
 def export_match_plan_json(
@@ -397,7 +403,7 @@ def export_match_plan_json(
     destination = Path(output_path)
     write_text_atomic(
         destination,
-        json.dumps(draft, ensure_ascii=False, indent=2) + "\n",
+        json.dumps(draft, ensure_ascii=False, indent=2, allow_nan=False) + "\n",
     )
     return destination
 

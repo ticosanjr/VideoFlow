@@ -11,8 +11,11 @@ import tempfile
 import threading
 import time
 import wave
-from collections.abc import Callable, Sequence
+from bisect import bisect_left, bisect_right
+from collections import OrderedDict
+from collections.abc import Callable, Mapping, Sequence
 from difflib import SequenceMatcher
+from operator import itemgetter
 from pathlib import Path
 from typing import Any, Literal
 from uuid import uuid4
@@ -31,9 +34,6 @@ from vf_core.ctc_utils import (
 )
 from vf_core.ctc_utils import (
     normalize_word_for_ctc as _normalize_word_for_ctc,
-)
-from vf_core.ctc_utils import (
-    number_to_pt as _number_to_pt,  # noqa: F401 - compatibility alias
 )
 from vf_core.ctc_utils import release_cuda_cache
 from vf_core.ctc_utils import (
@@ -79,7 +79,7 @@ def aligner_status() -> dict[str, Any]:
 
             cuda = bool(torch.cuda.is_available())
             torch_version = str(getattr(torch, "__version__", ""))
-        except Exception:
+        except (ImportError, OSError, RuntimeError):
             torch_ok = False
             cuda = False
     ok = torch_ok and transformers_ok
@@ -427,7 +427,12 @@ def _extract_window(
     start_sec: float,
     end_sec: float,
     output: Path,
+    *,
+    timeout_sec: float = 120.0,
 ) -> None:
+    timeout_value = float(timeout_sec)
+    if not math.isfinite(timeout_value) or timeout_value <= 0.0:
+        raise ValueError("invalid_align_timeout")
     ffmpeg = find_ffmpeg()
     run_ffmpeg_safe(
         [
@@ -448,7 +453,7 @@ def _extract_window(
             "pcm_s16le",
             str(output),
         ],
-        timeout=120.0,
+        timeout=timeout_value,
         stage="captions_aligner_wav",
     )
 
@@ -555,17 +560,23 @@ def _load_cache(path: Path) -> dict[str, Any]:
     return payload if isinstance(payload, dict) else {}
 
 
+_CACHE_FILE_LOCK = threading.Lock()
+
+
 def _write_cache(path: Path, payload: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(f".{path.name}.{uuid4().hex}.tmp")
-    try:
-        temporary.write_text(
-            json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
-        )
-        temporary.replace(path)
-    finally:
-        temporary.unlink(missing_ok=True)
+    with _CACHE_FILE_LOCK:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        existing = _load_cache(path)
+        merged = {**existing, **payload}
+        temporary = path.with_name(f".{path.name}.{uuid4().hex}.tmp")
+        try:
+            temporary.write_text(
+                json.dumps(merged, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+            )
+            temporary.replace(path)
+        finally:
+            temporary.unlink(missing_ok=True)
 
 
 def _default_cache_dir() -> Path:
@@ -651,14 +662,72 @@ def _load_cut_aligned_words(
     return pool, None
 
 
+_POOL_INDEX_CACHE_MAX = 4
+_POOL_INDEX_CACHE: OrderedDict[
+    int,
+    tuple[Sequence[tuple[str, float, float]], list[float], list[str]],
+] = OrderedDict()
+_POOL_INDEX_CACHE_LOCK = threading.Lock()
+
+
+def _pool_index_for(
+    pool: Sequence[tuple[str, float, float]],
+) -> tuple[list[float], list[str]]:
+    pool_id = id(pool)
+    with _POOL_INDEX_CACHE_LOCK:
+        cached = _POOL_INDEX_CACHE.get(pool_id)
+        if cached is not None and cached[0] is pool:
+            _POOL_INDEX_CACHE.move_to_end(pool_id)
+            return cached[1], cached[2]
+    starts = list(map(itemgetter(1), pool))
+    keys = list(map(itemgetter(0), pool))
+    with _POOL_INDEX_CACHE_LOCK:
+        _POOL_INDEX_CACHE[pool_id] = (pool, starts, keys)
+        _POOL_INDEX_CACHE.move_to_end(pool_id)
+        while len(_POOL_INDEX_CACHE) > _POOL_INDEX_CACHE_MAX:
+            _POOL_INDEX_CACHE.popitem(last=False)
+    return starts, keys
+
+
+def _matching_run_starts(
+    pool_keys: list[str],
+    keys: list[str],
+) -> list[int]:
+    count = len(keys)
+    if count == 0 or len(pool_keys) < count:
+        return []
+    first = keys[0]
+    limit = len(pool_keys) - count
+    starts: list[int] = []
+    search = 0
+    while search <= limit:
+        try:
+            start = pool_keys.index(first, search, limit + 1)
+        except ValueError:
+            break
+        if pool_keys[start : start + count] == keys:
+            starts.append(start)
+        search = start + 1
+    return starts
+
+
 def _cut_reuse_spans(
     sentence: EditedSentence,
     pool: Sequence[tuple[str, float, float]],
     used: set[int],
     window_start: float,
     index_cache: dict[int, dict[tuple[str, ...], list[int]]] | None = None,
+    *,
+    pool_starts: Sequence[float] | None = None,
+    pool_keys: Sequence[str] | None = None,
 ) -> list[tuple[float, float]] | None:
     """Spans (relative to ``window_start``) when every word matches."""
+    if pool_starts is None or pool_keys is None:
+        cached_starts, cached_keys = _pool_index_for(pool)
+        if pool_starts is None:
+            pool_starts = cached_starts
+        if pool_keys is None:
+            pool_keys = cached_keys
     spans: list[tuple[float, float]] = []
     chosen: list[int] = []
     taken: set[int] = set()
@@ -666,9 +735,18 @@ def _cut_reuse_spans(
         key = _cut_word_key(word.word)
         best_index: int | None = None
         best_cost = CUT_MATCH_TOLERANCE_SEC * 2 + 1.0
-        for pool_index, (pool_key, start, end) in enumerate(pool):
+        low = bisect_left(
+            pool_starts,
+            word.source_start_sec - CUT_MATCH_TOLERANCE_SEC,
+        )
+        high = bisect_right(
+            pool_starts,
+            word.source_start_sec + CUT_MATCH_TOLERANCE_SEC,
+        )
+        for pool_index in range(low, high):
             if pool_index in used or pool_index in taken:
                 continue
+            pool_key, start, end = pool[pool_index]
             if pool_key != key:
                 continue
             start_diff = abs(start - word.source_start_sec)
@@ -680,7 +758,15 @@ def _cut_reuse_spans(
                 best_cost = cost
                 best_index = pool_index
         if best_index is None:
-            return _textual_reuse_spans(sentence, pool, used, window_start, index_cache)
+            return _textual_reuse_spans(
+                sentence,
+                pool,
+                used,
+                window_start,
+                index_cache,
+                pool_starts=pool_starts,
+                pool_keys=pool_keys,
+            )
         taken.add(best_index)
         chosen.append(best_index)
         _key, start, end = pool[best_index]
@@ -695,6 +781,9 @@ def _textual_reuse_spans(
     used: set[int],
     window_start: float,
     index_cache: dict[int, dict[tuple[str, ...], list[int]]] | None = None,
+    *,
+    pool_starts: Sequence[float] | None = None,
+    pool_keys: Sequence[str] | None = None,
 ) -> list[tuple[float, float]] | None:
     """Sentence-level reuse by normalized token sequence.
 
@@ -710,12 +799,22 @@ def _textual_reuse_spans(
     count = len(keys)
     if count == 0 or len(pool) < count:
         return None
-    pool_keys = [entry[0] for entry in pool]
+    if pool_keys is None or pool_starts is None:
+        cached_starts, cached_keys = _pool_index_for(pool)
+        if pool_keys is None:
+            pool_keys = cached_keys
+        if pool_starts is None:
+            pool_starts = cached_starts
+    if not isinstance(pool_keys, list):
+        pool_keys = list(pool_keys)
+    if not isinstance(pool_starts, list):
+        pool_starts = list(pool_starts)
 
     def is_free(start: int) -> bool:
         return all(start + offset not in used for offset in range(count))
 
     by_window: dict[tuple[str, ...], list[int]] | None = None
+    run_matches: list[int] | None = None
     if index_cache is not None:
         by_window = index_cache.get(count)
         if by_window is None:
@@ -726,11 +825,8 @@ def _textual_reuse_spans(
             index_cache[count] = by_window
         exact_runs = [start for start in by_window.get(tuple(keys), []) if is_free(start)]
     else:
-        exact_runs = [
-            start
-            for start in range(len(pool) - count + 1)
-            if pool_keys[start : start + count] == keys and is_free(start)
-        ]
+        run_matches = _matching_run_starts(pool_keys, keys)
+        exact_runs = [start for start in run_matches if is_free(start)]
     chosen: int | None = None
     if exact_runs:
         chosen = min(
@@ -741,15 +837,26 @@ def _textual_reuse_spans(
         if by_window is not None:
             occurrences = len(by_window.get(tuple(keys), ()))
         else:
-            occurrences = sum(
-                1
-                for start in range(len(pool) - count + 1)
-                if pool_keys[start : start + count] == keys
-            )
+            occurrences = len(run_matches) if run_matches is not None else 0
         unique_long = count >= 4 and occurrences == 1
         best_ratio = 0.0
         best_distance = 0.0
-        for start in range(len(pool) - count + 1):
+        if unique_long:
+            start_lo = 0
+            start_hi = len(pool) - count + 1
+        else:
+            start_lo = bisect_left(
+                pool_starts,
+                sentence.source_start_sec - 15.0,
+            )
+            start_hi = min(
+                len(pool) - count + 1,
+                bisect_right(
+                    pool_starts,
+                    sentence.source_start_sec + 15.0,
+                ),
+            )
+        for start in range(start_lo, start_hi):
             if not is_free(start):
                 continue
             distance = abs(pool[start][1] - sentence.source_start_sec)
@@ -779,6 +886,43 @@ def _textual_reuse_spans(
     return spans
 
 
+def _audio_rms_db_10ms(
+    audio_16k: Any,
+    sample_rate: int,
+) -> tuple[np.ndarray, float] | None:
+    try:
+        audio = np.asarray(audio_16k, dtype=np.float64).reshape(-1)
+    except (TypeError, ValueError):
+        return None
+    if audio.size == 0 or sample_rate <= 0:
+        return None
+    bin_len = max(1, int(round(sample_rate * 0.010)))
+    usable = (audio.size // bin_len) * bin_len
+    if usable <= 0:
+        return None
+    frames = audio[:usable].reshape(-1, bin_len)
+    rms = np.sqrt(np.mean(frames * frames, axis=1))
+    db = np.maximum(20.0 * np.log10(np.maximum(rms, 1e-9)), -120.0)
+    return db, bin_len / float(sample_rate)
+
+
+def _trailing_silence_active_end(
+    db: np.ndarray,
+    first_bin: int,
+    end_bin: int,
+    threshold_db: float,
+    min_tail_bins: int,
+) -> int | None:
+    tail_bins = 0
+    cursor = end_bin - 1
+    while cursor >= first_bin and db[cursor] <= threshold_db:
+        tail_bins += 1
+        cursor -= 1
+    if tail_bins < min_tail_bins or cursor < first_bin:
+        return None
+    return cursor + 1
+
+
 def _clamp_words_to_speech_end(
     words: Sequence[EditedWord],
     audio_16k: Any,
@@ -800,22 +944,12 @@ def _clamp_words_to_speech_end(
     result = list(words)
     if not result:
         return result
-    try:
-        audio = np.asarray(audio_16k, dtype=np.float64).reshape(-1)
-    except (TypeError, ValueError):
+    analyzed = _audio_rms_db_10ms(audio_16k, sample_rate)
+    if analyzed is None:
         return result
-    if audio.size == 0 or sample_rate <= 0:
-        return result
-    bin_len = max(1, int(round(sample_rate * 0.010)))
-    usable = (audio.size // bin_len) * bin_len
-    if usable <= 0:
-        return result
-    frames = audio[:usable].reshape(-1, bin_len)
-    rms = np.sqrt(np.mean(frames * frames, axis=1))
-    db = np.maximum(20.0 * np.log10(np.maximum(rms, 1e-9)), -120.0)
+    db, bin_sec = analyzed
     floor_db = float(np.percentile(db, 10))
     threshold_db = floor_db + 8.0
-    bin_sec = bin_len / float(sample_rate)
     targets = {len(result) - 1}
     for index, word in enumerate(result):
         if word.source_end_sec - word.source_start_sec > 0.9:
@@ -830,17 +964,16 @@ def _clamp_words_to_speech_end(
         end_bin = min(len(db), int(math.ceil(end_rel / bin_sec)))
         if end_bin - first_bin < 1:
             continue
-        tail_bins = 0
-        cursor = end_bin - 1
-        while cursor >= first_bin and db[cursor] <= threshold_db:
-            tail_bins += 1
-            cursor -= 1
-        if tail_bins < 12:
+        active_end_bin = _trailing_silence_active_end(
+            db,
+            first_bin,
+            end_bin,
+            threshold_db,
+            min_tail_bins=12,
+        )
+        if active_end_bin is None:
             continue
-        last_active = cursor
-        if last_active < first_bin:
-            continue
-        active_end_rel = (last_active + 1) * bin_sec
+        active_end_rel = active_end_bin * bin_sec
         new_end_rel = min(
             active_end_rel + release_sec,
             active_end_rel + 0.15,
@@ -891,20 +1024,10 @@ def clamp_chunks_to_edited_audio(
             return result, 0
         bin_sec = 0.010
     else:
-        try:
-            audio = np.asarray(audio_16k, dtype=np.float64).reshape(-1)
-        except (TypeError, ValueError):
+        analyzed = _audio_rms_db_10ms(audio_16k, sample_rate)
+        if analyzed is None:
             return result, 0
-        if audio.size == 0 or sample_rate <= 0:
-            return result, 0
-        bin_len = max(1, int(round(sample_rate * 0.010)))
-        usable = (audio.size // bin_len) * bin_len
-        if usable <= 0:
-            return result, 0
-        frames = audio[:usable].reshape(-1, bin_len)
-        rms = np.sqrt(np.mean(frames * frames, axis=1))
-        db = np.maximum(20.0 * np.log10(np.maximum(rms, 1e-9)), -120.0)
-        bin_sec = bin_len / float(sample_rate)
+        db, bin_sec = analyzed
     floor_db = float(np.percentile(db, 10))
     threshold_db = floor_db + 8.0
     linger = min(float(tail_linger_sec), 0.14)
@@ -924,14 +1047,16 @@ def clamp_chunks_to_edited_audio(
             end_bin = min(len(db), int(math.ceil(word.end_sec / bin_sec)))
             if end_bin - first_bin < 1:
                 continue
-            tail_bins = 0
-            cursor = end_bin - 1
-            while cursor >= first_bin and db[cursor] <= threshold_db:
-                tail_bins += 1
-                cursor -= 1
-            if tail_bins < 10 or cursor < first_bin:
+            active_end_bin = _trailing_silence_active_end(
+                db,
+                first_bin,
+                end_bin,
+                threshold_db,
+                min_tail_bins=10,
+            )
+            if active_end_bin is None:
                 continue
-            last_active_end = (cursor + 1) * bin_sec
+            last_active_end = active_end_bin * bin_sec
             release = linger if is_last else 0.10
             new_end = min(
                 word.end_sec,
@@ -966,111 +1091,64 @@ def _cache_entry_spans(entry: Any) -> list[tuple[float, float]] | None:
         return None
 
 
-def align_transcript_ranges(
+def _collect_cut_reuse_spans(
     transcript: EditedTranscript,
-    source_video: Path,
-    ranges: Sequence[tuple[float, float]],
     *,
-    mode: AlignMode = "off",
-    device: str = "auto",
-    model_loader: Callable[..., Any] | None = None,
-    cache_dir: Path | None = None,
-    cut_aligned_words_path: Path | None = None,
-    work_dir: Path | None = None,
-    timeout_sec: float | None = None,
-) -> tuple[EditedTranscript, dict[str, Any]]:
-    """Optionally align selected sentences against the source video with CTC.
-
-    A custom ``model_loader`` must return an object exposing
-    ``align_words(audio, sample_rate, words)`` returning spans in seconds
-    relative to the extracted audio window. When
-    ``cut_aligned_words_path`` points at a vf-cut
-    ``aligned_words.json``, sentences whose words all match cached
-    48 kHz timings (normalized text, ±0.5 s) are reused directly and
-    skip the CTC forward pass; ``reused_cut_alignments`` counts them.
-    """
-    if mode == "off":
-        return transcript, {
-            "applied": False,
-            "aligned_sentences": 0,
-            "reused_cut_alignments": 0,
-            "reuse_reason": "off",
-            "reason": "off",
-        }
-    windows = list(ranges) or [(0.0, transcript.edited_duration_sec)]
-    source_sig = _source_cache_signature(source_video, transcript)
-    sentences = [sentence.model_copy(deep=True) for sentence in transcript.sentences]
-    pool, pool_status = _load_cut_aligned_words(cut_aligned_words_path)
-    pool_reuse_reason = pool_status or (
-        "no_overlapping_sentences_in_cut_cache" if pool else "cut_aligned_words_not_found"
-    )
+    windows: Sequence[tuple[float, float]],
+    pool: Sequence[tuple[str, float, float]],
+    pool_starts: Sequence[float] | None = None,
+    pool_keys: Sequence[str] | None = None,
+    pool_index_cache: dict[int, dict[tuple[str, ...], list[int]]] | None = None,
+) -> tuple[
+    list[int],
+    set[int],
+    dict[int, list[tuple[float, float]]],
+]:
     reused_spans: dict[int, list[tuple[float, float]]] = {}
-    pool_index_cache: dict[int, dict[tuple[str, ...], list[int]]] = {}
     used_pool: set[int] = set()
     intersecting: list[int] = []
     embedded_ctc: set[int] = set()
+    active_cache = pool_index_cache if pool_index_cache is not None else {}
     for index, sentence in enumerate(transcript.sentences):
         if not sentence.words or not _sentence_intersects(sentence, windows):
             continue
         intersecting.append(index)
-        if all(getattr(word, "timing_source", "whisper") == "ctc" for word in sentence.words):
+        if all(
+            getattr(word, "timing_source", "whisper") == "ctc"
+            for word in sentence.words
+        ):
             embedded_ctc.add(index)
             continue
         window_start = max(
             0.0,
             sentence.source_start_sec - ALIGNER_PAD_SEC,
         )
-        spans = _cut_reuse_spans(sentence, pool, used_pool, window_start, pool_index_cache)
+        spans = _cut_reuse_spans(
+            sentence,
+            pool,
+            used_pool,
+            window_start,
+            active_cache,
+            pool_starts=pool_starts,
+            pool_keys=pool_keys,
+        )
         if spans is not None:
             reused_spans[index] = spans
+    return intersecting, embedded_ctc, reused_spans
 
-    def _apply_reused() -> EditedTranscript:
-        for reused_index, spans in reused_spans.items():
-            original = transcript.sentences[reused_index]
-            reused_window_start = max(
-                0.0,
-                original.source_start_sec - ALIGNER_PAD_SEC,
-            )
-            sentences[reused_index] = _aligned_sentence(
-                original,
-                spans,
-                window_start=reused_window_start,
-                window_duration=(
-                    original.source_end_sec
-                    + ALIGNER_PAD_SEC
-                    - reused_window_start
-                ),
-                edited_duration_sec=transcript.edited_duration_sec,
-            )
-        return transcript.model_copy(update={"sentences": sentences})
 
-    if intersecting and embedded_ctc == set(intersecting):
-        return transcript.model_copy(update={"sentences": sentences}), {
-            "applied": True,
-            "aligned_sentences": len(intersecting),
-            "reused_cut_alignments": len(intersecting),
-            "reuse_reason": "ok",
-            "reason": "reused_cut_alignments",
-            "device_used": "embedded_ctc",
-        }
-    total_reused = len(reused_spans) + len(embedded_ctc)
-    if pool and reused_spans and total_reused < len(intersecting):
-        pool_reuse_reason = "cut_cache_only_covers_trimmed_clips"
-    if pool and intersecting and total_reused == len(intersecting):
-        return _apply_reused(), {
-            "applied": True,
-            "aligned_sentences": len(intersecting),
-            "reused_cut_alignments": total_reused,
-            "reuse_reason": "ok",
-            "reason": "reused_cut_alignments",
-            "device_used": "cut_cache",
-        }
-
-    resolved_cache_dir = (
-        Path(cache_dir) if cache_dir is not None else _default_cache_dir()
-    )
-    cache_path = resolved_cache_dir / CACHE_FILENAME
-    cache = _load_cache(cache_path)
+def _collect_disk_cache_spans(
+    transcript: EditedTranscript,
+    *,
+    intersecting: Sequence[int],
+    embedded_ctc: set[int],
+    reused_spans: Mapping[int, Sequence[tuple[float, float]]],
+    cache: Mapping[str, Any],
+    source_sig: str,
+) -> tuple[
+    dict[int, list[tuple[float, float]]],
+    list[int],
+]:
     cached_spans: dict[int, list[tuple[float, float]]] = {}
     forward_indexes: list[int] = []
     for index in intersecting:
@@ -1083,82 +1161,115 @@ def align_transcript_ranges(
             cached_spans[index] = spans
         else:
             forward_indexes.append(index)
+    return cached_spans, forward_indexes
 
-    def _apply_non_forward() -> EditedTranscript:
-        updated = _apply_reused()
-        for cached_index, spans in cached_spans.items():
-            original = transcript.sentences[cached_index]
-            cached_window_start = max(
-                0.0,
-                original.source_start_sec - ALIGNER_PAD_SEC,
-            )
-            sentences[cached_index] = _aligned_sentence(
-                original,
-                spans,
-                window_start=cached_window_start,
-                window_duration=(
-                    original.source_end_sec
-                    + ALIGNER_PAD_SEC
-                    - cached_window_start
-                ),
-                edited_duration_sec=transcript.edited_duration_sec,
-            )
-        return updated.model_copy(update={"sentences": sentences})
 
-    def _clamp_sentence(
-        sentence: EditedSentence,
-        audio: Any,
-        sample_rate: int,
-        window_start: float,
-    ) -> EditedSentence:
-        clamped = _clamp_words_to_speech_end(
-            sentence.words,
-            audio,
-            sample_rate,
-            window_start_sec=window_start,
+def _apply_spans_to_sentences(
+    transcript: EditedTranscript,
+    sentences: list[EditedSentence],
+    spans_by_index: Mapping[int, Sequence[tuple[float, float]]],
+) -> EditedTranscript:
+    for index, spans in spans_by_index.items():
+        original = transcript.sentences[index]
+        window_start = max(
+            0.0,
+            original.source_start_sec - ALIGNER_PAD_SEC,
         )
-        if not clamped or clamped == sentence.words:
-            return sentence
-        return sentence.model_copy(
-            update={
-                "words": clamped,
-                "edited_end_sec": clamped[-1].edited_end_sec,
-                "source_end_sec": clamped[-1].source_end_sec,
-            }
+        sentences[index] = _aligned_sentence(
+            original,
+            spans,
+            window_start=window_start,
+            window_duration=(
+                original.source_end_sec
+                + ALIGNER_PAD_SEC
+                - window_start
+            ),
+            edited_duration_sec=transcript.edited_duration_sec,
         )
+    return transcript.model_copy(update={"sentences": sentences})
 
-    if not forward_indexes:
-        if cached_spans:
-            return _apply_non_forward(), {
-                "applied": True,
-                "aligned_sentences": len(intersecting),
-                "reused_cut_alignments": total_reused,
-                "reuse_reason": pool_reuse_reason,
-                "reason": "ok",
-                "device_used": "cache",
-            }
-        return transcript, {
-            "applied": False,
-            "aligned_sentences": 0,
-            "reused_cut_alignments": 0,
-            "reuse_reason": pool_reuse_reason,
-            "reason": "no_aligned_sentences",
+
+def _applied_alignment_result(
+    transcript: EditedTranscript,
+    sentences: list[EditedSentence],
+    spans_by_index: Mapping[int, Sequence[tuple[float, float]]],
+    *,
+    aligned_sentences: int,
+    reused_cut_alignments: int,
+    reuse_reason: str,
+    reason: str,
+    device_used: str,
+) -> tuple[EditedTranscript, dict[str, Any]]:
+    updated = _apply_spans_to_sentences(
+        transcript,
+        sentences,
+        spans_by_index,
+    )
+    return updated, {
+        "applied": True,
+        "aligned_sentences": aligned_sentences,
+        "reused_cut_alignments": reused_cut_alignments,
+        "reuse_reason": reuse_reason,
+        "reason": reason,
+        "device_used": device_used,
+    }
+
+
+def _clamp_aligned_sentence(
+    sentence: EditedSentence,
+    audio: Any,
+    sample_rate: int,
+    window_start: float,
+) -> EditedSentence:
+    clamped = _clamp_words_to_speech_end(
+        sentence.words,
+        audio,
+        sample_rate,
+        window_start_sec=window_start,
+    )
+    if not clamped or clamped == sentence.words:
+        return sentence
+    return sentence.model_copy(
+        update={
+            "words": clamped,
+            "edited_end_sec": clamped[-1].edited_end_sec,
+            "source_end_sec": clamped[-1].source_end_sec,
         }
+    )
 
-    source = Path(source_video).expanduser()
+
+def _forward_alignment_fallback(
+    transcript: EditedTranscript,
+    sentences: list[EditedSentence],
+    *,
+    mode: AlignMode,
+    source: Path,
+    reused_spans: Mapping[int, Sequence[tuple[float, float]]],
+    embedded_ctc: set[int],
+    cached_spans: Mapping[int, Sequence[tuple[float, float]]],
+    total_reused: int,
+    pool_reuse_reason: str,
+    intersecting_count: int,
+) -> tuple[EditedTranscript, dict[str, Any]] | None:
+    combined_spans = {**reused_spans, **cached_spans}
+    has_non_forward = bool(reused_spans or embedded_ctc or cached_spans)
     if not source.is_file():
         if mode == "ctc":
             raise FileNotFoundError("video_not_found")
-        if reused_spans or embedded_ctc or cached_spans:
-            aligned_non_forward = len(reused_spans) + len(embedded_ctc) + len(cached_spans)
-            return _apply_non_forward(), {
-                "applied": True,
-                "aligned_sentences": aligned_non_forward,
-                "reused_cut_alignments": total_reused,
-                "reuse_reason": pool_reuse_reason,
-                "reason": "reused_cut_alignments",
-                "device_used": "cut_cache" if total_reused else "cache",
-            }
+        if has_non_forward:
+            aligned_non_forward = (
+                len(reused_spans) + len(embedded_ctc) + len(cached_spans)
+            )
+            return _applied_alignment_result(
+                transcript,
+                sentences,
+                combined_spans,
+                aligned_sentences=aligned_non_forward,
+                reused_cut_alignments=total_reused,
+                reuse_reason=pool_reuse_reason,
+                reason="reused_cut_alignments",
+                device_used="cut_cache" if total_reused else "cache",
+            )
         return transcript, {
             "applied": False,
             "aligned_sentences": 0,
@@ -1166,17 +1277,194 @@ def align_transcript_ranges(
             "reuse_reason": pool_reuse_reason,
             "reason": "video_not_found",
         }
+    return None
+
+
+def _prepare_forward_inputs(
+    transcript: EditedTranscript,
+    sentences: list[EditedSentence],
+    *,
+    cache_dir: Path | None,
+    pool: Sequence[tuple[str, float, float]],
+    pool_reuse_reason: str,
+    intersecting: Sequence[int],
+    embedded_ctc: set[int],
+    reused_spans: Mapping[int, Sequence[tuple[float, float]]],
+    source_sig: str,
+) -> tuple[
+    tuple[EditedTranscript, dict[str, Any]] | None,
+    Path,
+    Path,
+    dict[str, Any],
+    dict[int, list[tuple[float, float]]],
+    list[int],
+    int,
+    str,
+]:
+    resolved_cache_dir = (
+        Path(cache_dir) if cache_dir is not None else _default_cache_dir()
+    )
+    cache_path = resolved_cache_dir / CACHE_FILENAME
+    if intersecting and embedded_ctc == set(intersecting):
+        return (
+            _applied_alignment_result(
+                transcript,
+                sentences,
+                {},
+                aligned_sentences=len(intersecting),
+                reused_cut_alignments=len(intersecting),
+                reuse_reason="ok",
+                reason="reused_cut_alignments",
+                device_used="embedded_ctc",
+            ),
+            resolved_cache_dir,
+            cache_path,
+            {},
+            {},
+            [],
+            len(intersecting),
+            pool_reuse_reason,
+        )
+    total_reused = len(reused_spans) + len(embedded_ctc)
+    if pool and reused_spans and total_reused < len(intersecting):
+        pool_reuse_reason = "cut_cache_only_covers_trimmed_clips"
+    if pool and intersecting and total_reused == len(intersecting):
+        return (
+            _applied_alignment_result(
+                transcript,
+                sentences,
+                reused_spans,
+                aligned_sentences=len(intersecting),
+                reused_cut_alignments=total_reused,
+                reuse_reason="ok",
+                reason="reused_cut_alignments",
+                device_used="cut_cache",
+            ),
+            resolved_cache_dir,
+            cache_path,
+            {},
+            {},
+            [],
+            total_reused,
+            pool_reuse_reason,
+        )
+    cache = _load_cache(cache_path)
+    cached_spans, forward_indexes = _collect_disk_cache_spans(
+        transcript,
+        intersecting=intersecting,
+        embedded_ctc=embedded_ctc,
+        reused_spans=reused_spans,
+        cache=cache,
+        source_sig=source_sig,
+    )
+    if not forward_indexes:
+        if cached_spans:
+            return (
+                _applied_alignment_result(
+                    transcript,
+                    sentences,
+                    {**reused_spans, **cached_spans},
+                    aligned_sentences=len(intersecting),
+                    reused_cut_alignments=total_reused,
+                    reuse_reason=pool_reuse_reason,
+                    reason="ok",
+                    device_used="cache",
+                ),
+                resolved_cache_dir,
+                cache_path,
+                cache,
+                cached_spans,
+                [],
+                total_reused,
+                pool_reuse_reason,
+            )
+        return (
+            (
+                transcript,
+                {
+                    "applied": False,
+                    "aligned_sentences": 0,
+                    "reused_cut_alignments": 0,
+                    "reuse_reason": pool_reuse_reason,
+                    "reason": "no_aligned_sentences",
+                },
+            ),
+            resolved_cache_dir,
+            cache_path,
+            cache,
+            cached_spans,
+            [],
+            total_reused,
+            pool_reuse_reason,
+        )
+    return (
+        None,
+        resolved_cache_dir,
+        cache_path,
+        cache,
+        cached_spans,
+        forward_indexes,
+        total_reused,
+        pool_reuse_reason,
+    )
+
+
+def _run_forward_alignment(
+    transcript: EditedTranscript,
+    source_video: Path,
+    *,
+    mode: AlignMode,
+    device: str,
+    model_loader: Callable[..., Any] | None,
+    resolved_cache_dir: Path,
+    cache_path: Path,
+    cache: dict[str, Any],
+    source_sig: str,
+    windows: Sequence[tuple[float, float]],
+    intersecting: Sequence[int],
+    embedded_ctc: set[int],
+    reused_spans: Mapping[int, Sequence[tuple[float, float]]],
+    cached_spans: Mapping[int, Sequence[tuple[float, float]]],
+    forward_indexes: Sequence[int],
+    sentences: list[EditedSentence],
+    total_reused: int,
+    pool_reuse_reason: str,
+    timeout_sec: float | None,
+    work_dir: Path | None,
+) -> tuple[EditedTranscript, dict[str, Any]]:
+    source = Path(source_video).expanduser()
+    fallback = _forward_alignment_fallback(
+        transcript,
+        sentences,
+        mode=mode,
+        source=source,
+        reused_spans=reused_spans,
+        embedded_ctc=embedded_ctc,
+        cached_spans=cached_spans,
+        total_reused=total_reused,
+        pool_reuse_reason=pool_reuse_reason,
+        intersecting_count=len(intersecting),
+    )
+    if fallback is not None:
+        return fallback
+    combined_spans = {**reused_spans, **cached_spans}
     if model_loader is None and not _dependencies_available():
-        if mode == "auto" and (reused_spans or embedded_ctc or cached_spans):
-            aligned_non_forward = len(reused_spans) + len(embedded_ctc) + len(cached_spans)
-            return _apply_non_forward(), {
-                "applied": True,
-                "aligned_sentences": aligned_non_forward,
-                "reused_cut_alignments": total_reused,
-                "reuse_reason": pool_reuse_reason,
-                "reason": "reused_cut_alignments",
-                "device_used": "cut_cache" if total_reused else "cache",
-            }
+        if mode == "auto" and (
+            reused_spans or embedded_ctc or cached_spans
+        ):
+            aligned_non_forward = (
+                len(reused_spans) + len(embedded_ctc) + len(cached_spans)
+            )
+            return _applied_alignment_result(
+                transcript,
+                sentences,
+                combined_spans,
+                aligned_sentences=aligned_non_forward,
+                reused_cut_alignments=total_reused,
+                reuse_reason=pool_reuse_reason,
+                reason="reused_cut_alignments",
+                device_used="cut_cache" if total_reused else "cache",
+            )
         if mode == "ctc":
             raise RuntimeError("aligner_unavailable")
         return transcript, {
@@ -1199,7 +1487,9 @@ def align_transcript_ranges(
     progress_dir = Path(work_dir) if work_dir is not None else resolved_cache_dir
     task_progress = TaskProgress(progress_dir, "ctc_align", len(intersecting))
     align_deadline = time.monotonic() + (
-        float(timeout_sec) if timeout_sec is not None else compute_task_timeout(len(intersecting))
+        float(timeout_sec)
+        if timeout_sec is not None
+        else compute_task_timeout(len(intersecting))
     )
     processed = 0
     aligned = 0
@@ -1208,7 +1498,10 @@ def align_transcript_ranges(
     forward_windows: dict[int, tuple[float, float]] = {}
     for index in forward_indexes:
         sentence = transcript.sentences[index]
-        window_start = max(0.0, sentence.source_start_sec - ALIGNER_PAD_SEC)
+        window_start = max(
+            0.0,
+            sentence.source_start_sec - ALIGNER_PAD_SEC,
+        )
         window_end = sentence.source_end_sec + ALIGNER_PAD_SEC
         if window_end - window_start > 0:
             forward_windows[index] = (window_start, window_end)
@@ -1216,8 +1509,12 @@ def align_transcript_ranges(
     shared_span_start = 0.0
     try:
         if forward_windows:
-            span_start = min(window[0] for window in forward_windows.values())
-            span_end = max(window[1] for window in forward_windows.values())
+            span_start = min(
+                window[0] for window in forward_windows.values()
+            )
+            span_end = max(
+                window[1] for window in forward_windows.values()
+            )
             if len(forward_windows) >= 2:
                 shared_span_start = span_start
                 extract_start = span_start
@@ -1226,11 +1523,35 @@ def align_transcript_ranges(
                 lone_index = next(iter(forward_windows))
                 extract_start, extract_end = forward_windows[lone_index]
                 shared_span_start = extract_start
-            with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as handle:
+            with tempfile.NamedTemporaryFile(
+                suffix=".wav",
+                delete=False,
+            ) as handle:
                 shared_wav = Path(handle.name)
-            _extract_window(source, extract_start, extract_end, shared_wav)
+            remaining_timeout = align_deadline - time.monotonic()
+            if remaining_timeout <= 0:
+                raise TimeoutError("ctc_align_timeout")
+            extract_timeout = min(
+                max(1.0, remaining_timeout),
+                max(
+                    120.0,
+                    float(timeout_sec)
+                    if timeout_sec is not None
+                    else 120.0,
+                ),
+            )
+            _extract_window(
+                source,
+                extract_start,
+                extract_end,
+                shared_wav,
+                timeout_sec=extract_timeout,
+            )
         for index, sentence in enumerate(transcript.sentences):
-            if not sentence.words or not _sentence_intersects(sentence, windows):
+            if not sentence.words or not _sentence_intersects(
+                sentence,
+                windows,
+            ):
                 continue
             if time.monotonic() > align_deadline:
                 raise TimeoutError("ctc_align_timeout")
@@ -1301,7 +1622,7 @@ def align_transcript_ranges(
                 window_duration=duration,
                 edited_duration_sec=transcript.edited_duration_sec,
             )
-            sentences[index] = _clamp_sentence(
+            sentences[index] = _clamp_aligned_sentence(
                 sentences[index],
                 audio,
                 sample_rate,
@@ -1333,8 +1654,115 @@ def align_transcript_ranges(
         "aligned_sentences": aligned,
         "reused_cut_alignments": reused_applied,
         "reuse_reason": (
-            "ok" if reused_applied == len(intersecting) and reused_applied else pool_reuse_reason
+            "ok"
+            if reused_applied == len(intersecting) and reused_applied
+            else pool_reuse_reason
         ),
         "reason": "ok",
         "device_used": device_used,
     }
+
+
+def _validate_alignment_request(
+    mode: AlignMode,
+    timeout_sec: float | None,
+) -> None:
+    if mode not in ("off", "auto", "ctc"):
+        raise ValueError("invalid_align_mode")
+    if timeout_sec is not None:
+        timeout_value = float(timeout_sec)
+        if not math.isfinite(timeout_value) or timeout_value <= 0.0:
+            raise ValueError("invalid_align_timeout")
+
+
+def _off_alignment_result(
+    transcript: EditedTranscript,
+) -> tuple[EditedTranscript, dict[str, Any]]:
+    return transcript, {
+        "applied": False,
+        "aligned_sentences": 0,
+        "reused_cut_alignments": 0,
+        "reuse_reason": "off",
+        "reason": "off",
+    }
+
+
+def align_transcript_ranges(
+    transcript: EditedTranscript,
+    source_video: Path,
+    ranges: Sequence[tuple[float, float]],
+    *,
+    mode: AlignMode = "off",
+    device: str = "auto",
+    model_loader: Callable[..., Any] | None = None,
+    cache_dir: Path | None = None,
+    cut_aligned_words_path: Path | None = None,
+    work_dir: Path | None = None,
+    timeout_sec: float | None = None,
+) -> tuple[EditedTranscript, dict[str, Any]]:
+    """Optionally align selected sentences against the source video with CTC.
+
+    A custom ``model_loader`` must return an object exposing
+    ``align_words(audio, sample_rate, words)`` returning spans in seconds
+    relative to the extracted audio window. When
+    ``cut_aligned_words_path`` points at a vf-cut
+    ``aligned_words.json``, sentences whose words all match cached
+    48 kHz timings (normalized text, ±0.5 s) are reused directly and
+    skip the CTC forward pass; ``reused_cut_alignments`` counts them.
+    """
+    _validate_alignment_request(mode, timeout_sec)
+    if mode == "off":
+        return _off_alignment_result(transcript)
+    windows = list(ranges) or [(0.0, transcript.edited_duration_sec)]
+    source_sig = _source_cache_signature(source_video, transcript)
+    sentences = [
+        sentence.model_copy(deep=True) for sentence in transcript.sentences
+    ]
+    pool, pool_status = _load_cut_aligned_words(cut_aligned_words_path)
+    pool_starts = [entry[1] for entry in pool]
+    pool_keys = [entry[0] for entry in pool]
+    pool_reuse_reason = pool_status or (
+        "no_overlapping_sentences_in_cut_cache"
+        if pool
+        else "cut_aligned_words_not_found"
+    )
+    intersecting, embedded_ctc, reused_spans = _collect_cut_reuse_spans(
+        transcript,
+        windows=windows,
+        pool=pool,
+        pool_starts=pool_starts,
+        pool_keys=pool_keys,
+    )
+    (
+        early_result,
+        resolved_cache_dir,
+        cache_path,
+        cache,
+        cached_spans,
+        forward_indexes,
+        total_reused,
+        pool_reuse_reason,
+    ) = _prepare_forward_inputs(
+        transcript,
+        sentences,
+        cache_dir=cache_dir,
+        pool=pool,
+        pool_reuse_reason=pool_reuse_reason,
+        intersecting=intersecting,
+        embedded_ctc=embedded_ctc,
+        reused_spans=reused_spans,
+        source_sig=source_sig,
+    )
+    if early_result is not None:
+        return early_result
+    return _run_forward_alignment(
+        transcript, source_video, mode=mode, device=device,
+        model_loader=model_loader, resolved_cache_dir=resolved_cache_dir,
+        cache_path=cache_path, cache=cache, source_sig=source_sig,
+        windows=windows, intersecting=intersecting,
+        embedded_ctc=embedded_ctc, reused_spans=reused_spans,
+        cached_spans=cached_spans, forward_indexes=forward_indexes,
+        sentences=sentences, total_reused=total_reused,
+        pool_reuse_reason=pool_reuse_reason,
+        timeout_sec=timeout_sec, work_dir=work_dir,
+    )

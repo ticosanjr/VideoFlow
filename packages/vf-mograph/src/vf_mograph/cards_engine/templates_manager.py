@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import base64
+import math
 import re
 import tempfile
 import threading
 from collections.abc import Mapping
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import cast
 
 from pydantic import BaseModel
+from vf_core.workspace import write_text_atomic
 
 from .compat import HtmlTemplateRecord, MediaInfo
 from .renderer import (
@@ -37,6 +40,7 @@ _HTML_SLOT_RE = re.compile(
     r"""data-slot\s*=\s*["']([a-zA-Z0-9_-]+)["']"""
     r"""|\{\{\s*([a-zA-Z0-9_-]+)\s*\}\}"""
 )
+_SAFE_SLUG_RE = re.compile(r"^[A-Za-z0-9_-]{1,120}$")
 
 LOREM_IPSUM_SAMPLE: dict[str, object] = {
     "title": "Lorem Ipsum Dolor",
@@ -209,8 +213,6 @@ def inspect_any_template_schema(
     slug_or_kind: str, repo: object | None = None
 ) -> dict[str, object]:
     """Resolve schema de um card (kind) ou de um template HTML (slug)."""
-    from datetime import UTC, datetime
-
     from .cards import CARD_REGISTRY, get_card_schema
 
     DbTemplateRecord = HtmlTemplateRecord
@@ -234,9 +236,13 @@ def inspect_any_template_schema(
                     if str(item.slug) == clean:
                         record = item
                         break
-    if record is None:
-        package_path = _TEMPLATES_DIR / f"{clean}.html"
-        if package_path.exists():
+    if record is None and _SAFE_SLUG_RE.match(clean):
+        templates_root = _TEMPLATES_DIR.resolve()
+        package_path = (_TEMPLATES_DIR / f"{clean}.html").resolve()
+        if (
+            package_path.is_relative_to(templates_root)
+            and package_path.is_file()
+        ):
             now = datetime.now(UTC)
             record = DbTemplateRecord(
                 id=-1,
@@ -408,10 +414,10 @@ def prepare_animatable_html(raw_html: str, output_html: Path) -> Path:
     text = str(raw_html or "")
     if "__initTemplate" in text and "__renderFrame" in text:
         resolved = _COMMON_SCRIPT_RE.sub(f'src="{_COMMON_JS_URI}"', text)
-        output.write_text(resolved, encoding="utf-8")
+        write_text_atomic(output, resolved, encoding="utf-8")
         return output
     harness = _free_html_harness(text)
-    output.write_text(harness, encoding="utf-8")
+    write_text_atomic(output, harness, encoding="utf-8")
     return output
 
 
@@ -427,6 +433,12 @@ def preview_managed_template_lorem(
     ken_burns: bool = False,
 ) -> Path:
     """Gera preview PNG usando dados "Lorem Ipsum" (ou ``sample_data``)."""
+    try:
+        parsed_sample_t = float(sample_t)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("invalid_sample_t") from exc
+    if not math.isfinite(parsed_sample_t):
+        raise ValueError("invalid_sample_t")
     raw_html = Path(template_record.file_path).read_text(encoding="utf-8-sig")
     if sample_data:
         base_payload: Mapping[str, object] = sample_data
@@ -451,10 +463,41 @@ def preview_managed_template_lorem(
             destination,
             width=width,
             height=height,
-            sample_t=float(sample_t),
+            sample_t=parsed_sample_t,
             alpha=alpha,
         )
     return destination
+
+
+def _resolve_managed_render_options(
+    options: RenderOptions | None,
+    *,
+    aspect_preset: AspectPreset,
+    transparent: bool,
+    style_alpha: bool,
+) -> tuple[RenderOptions, bool]:
+    width, height = resolve_aspect_dimensions(aspect_preset)
+    if options is None:
+        resolved_options = RenderOptions(
+            width=width,
+            height=height,
+            alpha=bool(transparent or style_alpha),
+        )
+    else:
+        resolved_options = options
+        if aspect_preset != "landscape_16_9":
+            resolved_options = resolved_options.model_copy(
+                update={"width": width, "height": height}
+            )
+        if transparent or style_alpha:
+            resolved_options = resolved_options.model_copy(
+                update={"alpha": True}
+            )
+    effective_alpha = bool(resolved_options.alpha or transparent or style_alpha)
+    encode_options = resolved_options.model_copy(
+        update={"alpha": effective_alpha}
+    )
+    return encode_options, effective_alpha
 
 
 def render_managed_template(
@@ -480,26 +523,11 @@ def render_managed_template(
     data, transparent, style_alpha = _build_template_payload(
         base_payload, style, wallpapers_dir, ken_burns=ken_burns
     )
-    width, height = resolve_aspect_dimensions(aspect_preset)
-    if options is None:
-        resolved_options = RenderOptions(
-            width=width,
-            height=height,
-            alpha=bool(transparent or style_alpha),
-        )
-    else:
-        resolved_options = options
-        if aspect_preset != "landscape_16_9":
-            resolved_options = resolved_options.model_copy(
-                update={"width": width, "height": height}
-            )
-        if transparent or style_alpha:
-            resolved_options = resolved_options.model_copy(
-                update={"alpha": True}
-            )
-    effective_alpha = bool(resolved_options.alpha or transparent or style_alpha)
-    encode_options = resolved_options.model_copy(
-        update={"alpha": effective_alpha}
+    encode_options, effective_alpha = _resolve_managed_render_options(
+        options,
+        aspect_preset=aspect_preset,
+        transparent=transparent,
+        style_alpha=style_alpha,
     )
     data["alpha"] = bool(data.get("alpha", False) or effective_alpha)
     destination = Path(output_video)

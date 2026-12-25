@@ -58,7 +58,7 @@ _PROFILE_IDS = {
 class KdenliveProfile(BaseModel):
     """Project profile with automatically reduced display aspect."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     width: int = Field(gt=0)
     height: int = Field(gt=0)
@@ -95,7 +95,7 @@ class KdenliveProfile(BaseModel):
 
 
 class KdenliveAsset(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     asset_id: str = Field(min_length=1)
     path: str = Field(min_length=1)
@@ -114,7 +114,7 @@ class KdenliveAsset(BaseModel):
 
 
 class KdenliveTransformKeyframe(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     frame_offset: int = Field(ge=0)
     x: int
@@ -126,14 +126,14 @@ class KdenliveTransformKeyframe(BaseModel):
 
 
 class KdenliveVolumeKeyframe(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     frame_offset: int = Field(ge=0)
     db: float
 
 
 class KdenliveCropSpec(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     left: int = Field(default=0, ge=0)
     right: int = Field(default=0, ge=0)
@@ -142,7 +142,7 @@ class KdenliveCropSpec(BaseModel):
 
 
 class KdenliveCornersSpec(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     tl_x: float = Field(ge=0.0, le=1.0)
     tl_y: float = Field(ge=0.0, le=1.0)
@@ -156,7 +156,7 @@ class KdenliveCornersSpec(BaseModel):
 
 
 class KdenliveClipItem(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     asset_id: str = Field(min_length=1)
     timeline_in_frame: int = Field(ge=0)
@@ -175,7 +175,7 @@ class KdenliveClipItem(BaseModel):
 
 
 class KdenliveTrackSpec(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     name: str = Field(min_length=1)
     kind: Literal["audio", "video"]
@@ -186,7 +186,7 @@ class KdenliveTrackSpec(BaseModel):
 
 
 class KdenliveProjectSpec(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     profile: KdenliveProfile
     assets: list[KdenliveAsset]
@@ -725,8 +725,10 @@ def _effective_video_fade_frames(
     requested = (
         clip.video_fade_in_frames if fade_in else clip.video_fade_out_frames
     )
-    if requested < 2 or clip.duration_frames < 3:
+    if requested <= 0 or clip.duration_frames < 3:
         return 0
+    if requested >= clip.duration_frames:
+        return clip.duration_frames
     if clip.duration_frames <= 2 * requested:
         return 0
     effective = min(requested, clip.duration_frames - 1)
@@ -741,19 +743,19 @@ def _append_video_fade(
     filter_id: int,
     fade_in: bool,
 ) -> None:
-    duration = _effective_video_fade_frames(clip, fade_in=fade_in)
-    if duration < 2:
+    effective = _effective_video_fade_frames(clip, fade_in=fade_in)
+    if effective < 2:
         return
     source_in = clip.source_in_frame
     source_out = source_in + clip.duration_frames - 1
     if fade_in:
         start = source_in
-        end = min(source_out, source_in + duration - 1)
+        end = min(source_out, source_in + effective - 1)
         kdenlive_id = "fade_from_black"
         alpha_start = 0
         alpha_end = 1
     else:
-        start = max(source_in, source_out - duration + 1)
+        start = max(source_in, source_out - effective + 1)
         end = source_out
         kdenlive_id = "fade_to_black"
         alpha_start = 1
@@ -761,7 +763,7 @@ def _append_video_fade(
     if end <= start:
         return
     end_tc = frames_to_mlt_timecode(
-        max(0, end - start),
+        max(0, effective - 1),
         profile.fps_num,
         profile.fps_den,
     )
@@ -832,7 +834,10 @@ def enforce_ducking_keyframe_spacing(
     by_frame: dict[int, float] = {}
     for raw_frame, raw_db in points:
         frame = max(0, min(last_frame, int(raw_frame)))
-        by_frame[frame] = float(raw_db)
+        db = float(raw_db)
+        existing = by_frame.get(frame)
+        if existing is None or db < existing:
+            by_frame[frame] = db
     result: list[list[float]] = [
         [int(frame), float(by_frame[frame])]
         for frame in sorted(by_frame)
@@ -896,6 +901,13 @@ def enforce_ducking_keyframe_spacing(
     return [(int(frame), float(db)) for frame, db in cleaned]
 
 
+def _adjusted_volume_db(
+    keyframe: KdenliveVolumeKeyframe,
+    clip: KdenliveClipItem,
+) -> float:
+    return max(-60.0, min(24.0, keyframe.db + clip.gain_db))
+
+
 def _clamped_volume_keyframes(
     clip: KdenliveClipItem,
     profile: KdenliveProfile,
@@ -907,7 +919,12 @@ def _clamped_volume_keyframes(
     by_offset: dict[int, KdenliveVolumeKeyframe] = {}
     for keyframe in clip.volume_keyframes:
         offset = max(0, min(last_frame, int(keyframe.frame_offset)))
-        by_offset[offset] = keyframe.model_copy(update={"frame_offset": offset})
+        candidate = keyframe.model_copy(update={"frame_offset": offset})
+        existing = by_offset.get(offset)
+        if existing is None or _adjusted_volume_db(candidate, clip) < _adjusted_volume_db(
+            existing, clip
+        ):
+            by_offset[offset] = candidate
     ordered = [by_offset[offset] for offset in sorted(by_offset)]
     if not ordered:
         return []
@@ -942,11 +959,11 @@ def _append_transform_filter(
     keyframes = _clamped_transform_keyframes(clip)
     if not keyframes:
         return
-    source_in, _source_out = _source_range(clip, profile)
+    source_in, source_out = _source_range(clip, profile)
     rect_values: list[str] = []
     rotation_values: list[str] = []
     for keyframe in keyframes:
-        frame = source_in + keyframe.frame_offset
+        frame = min(source_out, max(source_in, source_in + keyframe.frame_offset))
         timecode = frames_to_mlt_timecode(
             frame,
             profile.fps_num,
@@ -1083,15 +1100,17 @@ def _append_crop_filter(
     crop = clip.crop
     src_w = asset.width if asset is not None and asset.width > 0 else profile.width
     src_h = asset.height if asset is not None and asset.height > 0 else profile.height
-    crop_w = max(2, src_w - crop.left - crop.right)
-    crop_h = max(2, src_h - crop.top - crop.bottom)
+    crop_w = max(2, min(src_w, src_w - crop.left - crop.right))
+    crop_h = max(2, min(src_h, src_h - crop.top - crop.bottom))
+    crop_x = min(max(0, crop.left), max(0, src_w - crop_w))
+    crop_y = min(max(0, crop.top), max(0, src_h - crop_h))
     crop_filter = ET.SubElement(entry, "filter", id=f"filter{filter_id}")
     _property(crop_filter, "mlt_service", "avfilter.crop")
     _property(crop_filter, "kdenlive_id", "avfilter.crop")
     _property(crop_filter, "av.w", crop_w)
     _property(crop_filter, "av.h", crop_h)
-    _property(crop_filter, "av.x", crop.left)
-    _property(crop_filter, "av.y", crop.top)
+    _property(crop_filter, "av.x", crop_x)
+    _property(crop_filter, "av.y", crop_y)
     _property(crop_filter, "kdenlive:collapsed", "0")
 
 
@@ -1158,12 +1177,13 @@ def _append_volume_filter(
     if keyframes:
         level_parts: list[str] = []
         for keyframe in keyframes:
-            adjusted_db = max(
-                -60.0,
-                min(24.0, keyframe.db + clip.gain_db),
+            adjusted_db = _adjusted_volume_db(keyframe, clip)
+            frame = min(
+                source_out,
+                max(source_in, source_in + keyframe.frame_offset),
             )
             timecode = frames_to_mlt_timecode(
-                source_in + keyframe.frame_offset,
+                frame,
                 profile.fps_num,
                 profile.fps_den,
             )

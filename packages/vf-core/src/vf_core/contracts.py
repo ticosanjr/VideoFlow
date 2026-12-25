@@ -41,7 +41,7 @@ def validate_source_url(value: str) -> str:
 
 
 class EditedWord(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     word: str
     edited_start_sec: float = Field(ge=0.0)
@@ -62,7 +62,7 @@ class EditedWord(BaseModel):
 
 
 class EditedSentence(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     id: int = Field(ge=0)
     clip_id: str = ""
@@ -83,7 +83,7 @@ class EditedSentence(BaseModel):
 
 
 class EditedTranscript(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     schema_version: Literal[1] = 1
     origin: Literal["vf_cut", "vf_decup", "fallback_asr"] = "vf_cut"
@@ -101,7 +101,7 @@ class EditedTranscript(BaseModel):
 class MediaInputSpec(BaseModel):
     """A single media input that composes a project timeline."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     path: str = Field(min_length=1)
     role: MediaInputRole = "a_roll"
@@ -122,7 +122,7 @@ ProjectInputSpec = MediaInputSpec
 class SafeAreaSpec(BaseModel):
     """Protected UI margins for a given aspect preset."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     aspect: AspectPreset
     width: int = Field(gt=0)
@@ -172,7 +172,7 @@ def safe_area_for(aspect: AspectPreset) -> SafeAreaSpec:
 class AssetTimingMeta(BaseModel):
     """Timing metadata shared between visual assets and SFX alignment."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     duration_ms: int = Field(ge=0)
     peak_frame_ms: int = Field(default=0, ge=0)
@@ -184,7 +184,7 @@ class AssetTimingMeta(BaseModel):
 class VaultEnumCatalog(BaseModel):
     """Closed enum catalog exposed by vf-vault to LLM callers."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     schema_version: Literal[1] = 1
     tags_by_type: dict[str, list[str]]
@@ -194,7 +194,7 @@ class VaultEnumCatalog(BaseModel):
 
 
 class AssetEntry(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     asset_id: str = Field(pattern=r"^[a-zA-Z0-9_-]{1,64}$")
     stage: Literal["captions", "broll", "motion", "audio", "shorts"]
@@ -223,7 +223,7 @@ class AssetEntry(BaseModel):
 
 
 class StageManifest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     schema_version: Literal[1] = 1
     stage: Literal["captions", "broll", "motion", "audio", "shorts"]
@@ -236,7 +236,7 @@ class StageManifest(BaseModel):
 
 
 class JobState(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     schema_version: Literal[1] = 1
     job_id: str = Field(min_length=1)
@@ -269,7 +269,7 @@ class JobState(BaseModel):
 class AudioEnvelope(BaseModel):
     """Edited-timeline RMS envelope shared via the JobState bus."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     schema_version: Literal[1] = 1
     sample_rate: int = 16000
@@ -326,7 +326,7 @@ def load_audio_envelope(
 
 
 class ReviewItem(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     asset_id: str = Field(pattern=r"^[a-zA-Z0-9_-]{1,64}$")
     kind: Literal["video", "image", "audio", "card"]
@@ -351,6 +351,8 @@ class ReviewItem(BaseModel):
 
     @model_validator(mode="after")
     def _check_source_url(self) -> ReviewItem:
+        if self.end_sec <= self.start_sec:
+            raise ValueError("end_sec must be > start_sec")
         validate_source_url(self.source_url)
         return self
 
@@ -358,7 +360,7 @@ class ReviewItem(BaseModel):
 class KdenliveGuide(BaseModel):
     """Native Kdenlive timeline guide marker."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     pos: int = Field(ge=0)
     comment: str = Field(min_length=1)

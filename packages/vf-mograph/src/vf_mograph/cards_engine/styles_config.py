@@ -6,7 +6,7 @@ import math
 import re
 from typing import Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from .wallpapers import WallpaperConfig
 
@@ -156,6 +156,8 @@ _ACCENT_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
 
 class CardStyleConfig(BaseModel):
     """Customização visual completa de um card (tema, fundo, efeitos)."""
+
+    model_config = ConfigDict(allow_inf_nan=False)
 
     theme: CardTheme = "dark"
     accent_color: str = "#1d9bf0"

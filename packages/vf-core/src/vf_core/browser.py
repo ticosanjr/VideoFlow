@@ -11,16 +11,11 @@ from pathlib import Path
 def find_windows_browser() -> Path | None:
     candidates: list[Path] = []
     if sys.platform == "win32":
-        roots = [
-            Path(os.environ.get("PROGRAMFILES", "C:/Program Files")),
-            Path(
-                os.environ.get(
-                    "PROGRAMFILES(X86)",
-                    "C:/Program Files (x86)",
-                )
-            ),
-            Path(os.environ.get("LOCALAPPDATA", "")),
-        ]
+        roots: list[Path] = []
+        for env_name in ("PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"):
+            root_value = os.environ.get(env_name, "").strip()
+            if root_value:
+                roots.append(Path(root_value))
         relative = (
             "Microsoft/Edge/Application/msedge.exe",
             "Google/Chrome/Application/chrome.exe",

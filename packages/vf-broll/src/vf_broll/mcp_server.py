@@ -12,6 +12,7 @@ configure_mcp_stdio_guard_if_server(("vf-broll-mcp",), module_name=__name__)
 
 import argparse
 import json
+import math
 import sys
 from pathlib import Path
 from typing import Any, Literal
@@ -36,9 +37,11 @@ from vf_core.mcp_common import (
 )
 from vf_core.mcp_protocol import install_mcp_error_middleware
 from vf_core.scene_map import load_scene_map
+from vf_core.timeline_occupancy import load_timeline_occupancy
 from vf_core.transcript import locate_phrase, resolve_transcript
 
 from . import __version__
+from .models import FitMode
 from .pipeline import (
     apply_broll_project,
     apply_broll_review_overrides,
@@ -87,6 +90,14 @@ _FIX_HINTS = {
     ),
     "invalid_orientation": "Use landscape, portrait ou any.",
     "invalid_kind": "Use any, video ou image.",
+    "invalid_coverage_mode": (
+        "Use coverage_mode='off', 'sparse', 'dense' ou 'full_cover'."
+    ),
+    "invalid_slot_duration_bounds": (
+        "Use 0 <= min_slot_duration_sec <= max_slot_duration_sec e "
+        "max_slot_duration_sec > 0."
+    ),
+    "invalid_limit": "Use limit >= 0.",
     "transcript_not_found": (
         "Rode cut_plan (2b) ou forneça edited_transcript.json/transcript_path."
     ),
@@ -147,11 +158,29 @@ def run_self_check() -> dict[str, Any]:
     return _health_payload()
 
 
-def _load_transcript(
+def _warn_optional_load_failure(
+    warning: str,
+    path: Path,
+    exc: Exception,
+) -> None:
+    print(
+        json.dumps(
+            {
+                "warning": warning,
+                "path": str(path),
+                "error": f"{type(exc).__name__}: {exc}",
+            },
+            ensure_ascii=False,
+        ),
+        file=sys.stderr,
+    )
+
+
+def _load_transcript_and_job(
     job_state_path: str,
     video_path: str,
     transcript_path: str,
-) -> EditedTranscript:
+) -> tuple[EditedTranscript, JobState | None, Path | None]:
     if not job_state_path and not video_path:
         raise ValueError("missing_broll_input")
     if job_state_path:
@@ -174,16 +203,47 @@ def _load_transcript(
         if not path.is_file():
             raise FileNotFoundError("transcript_not_found")
         try:
-            return read_json_model(path, EditedTranscript)
+            transcript = read_json_model(path, EditedTranscript)
         except ValueError as exc:
             raise ValueError("invalid_transcript_schema") from exc
+        return transcript, job, job_path
     video = Path(video_path).expanduser().resolve()
     transcript, _ = resolve_transcript(
         video,
         transcript_path=(Path(transcript_path) if transcript_path else None),
         work_dir=video.parent,
     )
+    return transcript, None, None
+
+
+def _load_transcript(
+    job_state_path: str,
+    video_path: str,
+    transcript_path: str,
+) -> EditedTranscript:
+    transcript, _job, _job_path = _load_transcript_and_job(
+        job_state_path,
+        video_path,
+        transcript_path,
+    )
     return transcript
+
+
+def _validate_search_bounds(
+    *,
+    min_score: float,
+    cooldown_window: int,
+    limit: int,
+) -> None:
+    if (
+        not math.isfinite(float(min_score))
+        or not (0.0 <= float(min_score) <= 1.0)
+    ):
+        raise ValueError("validation_error")
+    if int(cooldown_window) < 0:
+        raise ValueError("validation_error")
+    if int(limit) < 0:
+        raise ValueError("validation_error")
 
 
 @tool_guard
@@ -217,12 +277,14 @@ def broll_suggest_slots_impl(
     slots_per_45s: int = 0,
 ) -> dict[str, Any]:
     """Suggest B-roll slots from the edited transcript."""
-    transcript = _load_transcript(
+    transcript, job, job_path = _load_transcript_and_job(
         job_state_path,
         video_path,
         transcript_path,
     )
-    profile = resolve_job_profile(job_state_path or None)
+    profile = resolve_job_profile(
+        job if job is not None else (job_state_path or None)
+    )
     effective_min = (
         min_slot_duration_sec
         if min_slot_duration_sec is not None
@@ -235,22 +297,18 @@ def broll_suggest_slots_impl(
     )
     scene_map = None
     occupancy = None
-    job: JobState | None = None
-    if job_state_path:
-        try:
-            job = read_json_model(Path(job_state_path).expanduser(), JobState)
-        except Exception:  # noqa: BLE001 - transcript load already raised
-            job = None
     if job is not None:
         scene_map = load_scene_map(job)
-        try:
-            from vf_core.timeline_occupancy import (
-                load_timeline_occupancy,
-            )
-
-            occupancy = load_timeline_occupancy(Path(job_state_path).expanduser())
-        except Exception:  # noqa: BLE001 - occupancy is best-effort
-            occupancy = None
+        if job_path is not None:
+            try:
+                occupancy = load_timeline_occupancy(job_path)
+            except (OSError, ValueError) as exc:
+                _warn_optional_load_failure(
+                    "timeline_occupancy_load_failed",
+                    job_path,
+                    exc,
+                )
+                occupancy = None
     _slot_warnings: list[str] = []
     slots = suggest_broll_slots(
         transcript,
@@ -337,6 +395,12 @@ def broll_locate_phrase_impl(
     max_matches: int = 5,
 ) -> dict[str, Any]:
     """Locate a word/phrase in the job transcript exactly."""
+    if int(max_matches) < 1:
+        raise ValueError("validation_error")
+    if near_sec is not None and (
+        not math.isfinite(float(near_sec)) or float(near_sec) < 0.0
+    ):
+        raise ValueError("validation_error")
     transcript = load_job_transcript(job_state_path)
     if transcript is None:
         raise FileNotFoundError("transcript_not_found")
@@ -407,6 +471,11 @@ def broll_search_impl(
     use_vault_broll: bool = False,
 ) -> dict[str, Any]:
     """Search Vault-first (or online) and download valid media."""
+    _validate_search_bounds(
+        min_score=min_score,
+        cooldown_window=cooldown_window,
+        limit=limit,
+    )
     load_workspace_env()
     effective_approved = approved_dir
     if not effective_approved and job_state_path:
@@ -558,6 +627,11 @@ def broll_search_batch_impl(
     "limit": int, "orientation": str}``; circuit-breaker 429 por
     provedor e warnings do lote deduplicados (máx. 25).
     """
+    _validate_search_bounds(
+        min_score=min_score,
+        cooldown_window=cooldown_window,
+        limit=limit,
+    )
     load_workspace_env()
     effective_approved = approved_dir
     if not effective_approved and job_state_path:
@@ -706,7 +780,7 @@ def broll_apply_impl(
     project_name: str = "",
     overrides_path: str = "",
     background_image_path: str = "",
-    default_fit_mode: str = "auto",
+    default_fit_mode: FitMode = "auto",
     avoid_screen_recording: bool = True,
     full_cover: bool = False,
     pip_mode: Literal["auto", "none", "always"] = "auto",
@@ -718,6 +792,8 @@ def broll_apply_impl(
     defer_compile: bool = False,
 ) -> dict[str, Any]:
     """Apply approved B-roll placements to a cumulative Kdenlive project."""
+    if default_fit_mode not in {"auto", "cover", "blur_bg", "custom_bg"}:
+        raise ValueError("validation_error")
     result = apply_broll_project(
         output_dir=Path(output_dir),
         placements=items,
@@ -753,7 +829,7 @@ def broll_apply(
     project_name: str = "",
     overrides_path: str = "",
     background_image_path: str = "",
-    default_fit_mode: str = "auto",
+    default_fit_mode: FitMode = "auto",
     avoid_screen_recording: bool = True,
     full_cover: bool = False,
     pip_mode: Literal["auto", "none", "always"] = "auto",

@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import statistics
+import threading
 import time
 import xml.etree.ElementTree as ET
 from collections.abc import Sequence
@@ -110,6 +112,8 @@ from .models import (
 _IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp"}
 _VIDEO_EXTENSIONS = {".mp4", ".mkv", ".webm", ".mov", ".m4v"}
 _TRACKING_CACHE_LIMIT = 64
+_TRACKING_CACHE_LOCK = threading.Lock()
+_SAFE_SHORT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _TRACKING_WINDOW_CACHE: dict[
     tuple[object, ...],
     tuple[list[FaceTrackPoint], str, list[dict[str, Any]]],
@@ -177,15 +181,16 @@ def _track_segments_cached(
         native_portrait=native_portrait,
         decode_only=decode_only,
     )
-    if key is not None and key in _TRACKING_WINDOW_CACHE:
-        cached_points, cached_method, cached_tracking = (
-            _TRACKING_WINDOW_CACHE[key]
-        )
-        return (
-            [point.model_copy() for point in cached_points],
-            cached_method,
-            [dict(entry) for entry in cached_tracking],
-        )
+    if key is not None:
+        with _TRACKING_CACHE_LOCK:
+            cached = _TRACKING_WINDOW_CACHE.get(key)
+        if cached is not None:
+            cached_points, cached_method, cached_tracking = cached
+            return (
+                [point.model_copy() for point in cached_points],
+                cached_method,
+                [dict(entry) for entry in cached_tracking],
+            )
     try:
         source_probe = probe_media(video_path)
     except (CoreMediaError, OSError, ValueError):
@@ -203,15 +208,16 @@ def _track_segments_cached(
         )
     )
     if key is not None:
-        _TRACKING_WINDOW_CACHE[key] = (
-            [point.model_copy() for point in points],
-            method,
-            [dict(entry) for entry in segment_tracking],
-        )
-        while len(_TRACKING_WINDOW_CACHE) > _TRACKING_CACHE_LIMIT:
-            _TRACKING_WINDOW_CACHE.pop(
-                next(iter(_TRACKING_WINDOW_CACHE))
+        with _TRACKING_CACHE_LOCK:
+            _TRACKING_WINDOW_CACHE[key] = (
+                [point.model_copy() for point in points],
+                method,
+                [dict(entry) for entry in segment_tracking],
             )
+            while len(_TRACKING_WINDOW_CACHE) > _TRACKING_CACHE_LIMIT:
+                _TRACKING_WINDOW_CACHE.pop(
+                    next(iter(_TRACKING_WINDOW_CACHE))
+                )
     return points, method, segment_tracking
 
 
@@ -422,6 +428,8 @@ def _select_auto_short_window(
 
 
 def _format_ass_time(seconds: float) -> str:
+    if not math.isfinite(seconds):
+        raise ValueError("invalid_timestamp")
     total_cs = max(0, int(round(float(seconds) * 100.0)))
     hours, remainder = divmod(total_cs, 360_000)
     minutes, remainder = divmod(remainder, 6_000)
@@ -1091,8 +1099,14 @@ def slice_base_timeline(
     target_height: int = 1920,
 ) -> BaseTimeline:
     """Slice every track to [start, end), reindexed from frame 0."""
-    if end_sec <= start_sec:
+    if (
+        not (math.isfinite(start_sec) and math.isfinite(end_sec))
+        or start_sec < 0.0
+        or end_sec <= start_sec
+    ):
         raise ValueError("invalid_short_bounds")
+    if int(target_width) <= 0 or int(target_height) <= 0:
+        raise ValueError("invalid_target_size")
     profile = base.profile
     start_frame = _frame_at(start_sec, profile)
     end_frame = _frame_at(end_sec, profile)
@@ -1162,8 +1176,14 @@ def slice_edited_transcript(
     target_height: int = 1920,
 ) -> EditedTranscript:
     """Shift edited times by -start, preserving source times."""
-    if end_sec <= start_sec:
+    if (
+        not (math.isfinite(start_sec) and math.isfinite(end_sec))
+        or start_sec < 0.0
+        or end_sec <= start_sec
+    ):
         raise ValueError("invalid_short_bounds")
+    if int(target_width) <= 0 or int(target_height) <= 0:
+        raise ValueError("invalid_target_size")
     fps_num = transcript.fps_num
     fps_den = transcript.fps_den
     start_frame = int(round(start_sec * fps_num / fps_den))
@@ -1552,8 +1572,24 @@ def _closer_facepip_crop(
     sh = max(2, int(source_height))
     tw = max(2, int(target_width))
     th = max(2, int(target_height))
-    center_x = min(1.0, max(0.0, float(cx)))
-    center_y = min(1.0, max(0.0, float(cy)))
+    raw_cx = float(cx)
+    raw_cy = float(cy)
+    raw_bw = float(bw)
+    raw_bh = float(bh)
+    raw_zoom = float(zoom_factor)
+    raw_headroom = float(headroom_frac)
+    center_x = (
+        min(1.0, max(0.0, raw_cx))
+        if math.isfinite(raw_cx)
+        else 0.5
+    )
+    center_y = (
+        min(1.0, max(0.0, raw_cy))
+        if math.isfinite(raw_cy)
+        else 0.5
+    )
+    safe_bw = raw_bw if math.isfinite(raw_bw) else 0.0
+    safe_bh = raw_bh if math.isfinite(raw_bh) else 0.0
     _base_w, base_h, _base_x, _base_y = compute_safe_face_crop(
         sw,
         sh,
@@ -1561,16 +1597,19 @@ def _closer_facepip_crop(
         th,
         cx=center_x,
         cy=center_y,
-        bw=float(bw),
-        bh=float(bh),
+        bw=safe_bw,
+        bh=safe_bh,
     )
-    zoom_factor_value = max(1.01, float(zoom_factor))
+    zoom_factor_value = max(
+        1.01,
+        raw_zoom if math.isfinite(raw_zoom) else _FACE_PIP_ZOOM_FACTOR,
+    )
     desired_h = max(2.0, float(base_h) / zoom_factor_value)
     anchor = face_anchor_from_box(
         center_x,
         center_y,
-        float(bw),
-        float(bh),
+        safe_bw,
+        safe_bh,
     )
     _x0, _y0, _cover_w, cover_h = compute_cover_crop_box(
         sw,
@@ -1592,12 +1631,20 @@ def _closer_facepip_crop(
         zoom=zoom,
     )
     face_h = (
-        float(bh) * sh
-        if float(bh) > 0
-        else (0.25 * sh if float(bw) <= 0 else float(bw) * sw)
+        safe_bh * sh
+        if safe_bh > 0
+        else (0.25 * sh if safe_bw <= 0 else safe_bw * sw)
     )
     face_top = center_y * sh - face_h / 2.0
-    headroom = max(0.0, min(0.5, float(headroom_frac)))
+    headroom = max(
+        0.0,
+        min(
+            0.5,
+            raw_headroom
+            if math.isfinite(raw_headroom)
+            else _FACE_PIP_HEADROOM_FRAC,
+        ),
+    )
     desired_y = face_top - headroom * float(crop_h)
     eye_ratio = (center_y * sh - desired_y) / max(1.0, float(crop_h))
     eye_ratio = min(1.0, max(0.0, eye_ratio))
@@ -1636,26 +1683,34 @@ def _compute_screen_only_crop(
     sh = max(2, int(source_height))
     tw = max(1, int(target_width))
     bh_px = max(1, int(bottom_h))
+    raw_cx = float(cx)
+    raw_cy = float(cy)
+    raw_bw = float(bw)
+    raw_bh = float(bh)
+    safe_cx = raw_cx if math.isfinite(raw_cx) else 0.5
+    safe_cy = raw_cy if math.isfinite(raw_cy) else 0.5
+    safe_bw = raw_bw if math.isfinite(raw_bw) else 0.0
+    safe_bh = raw_bh if math.isfinite(raw_bh) else 0.0
     divisor = gcd(tw, bh_px)
     ratio_w = tw // divisor
     ratio_h = bh_px // divisor
     step_w = ratio_w * 2
     step_h = ratio_h * 2
     max_w = max(2, int(sw * 0.56))
-    margin_x = 0.22 if float(bw) <= 0 else max(float(bw) * 1.85, 0.18)
-    face_bh = float(bh) if float(bh) > 0 else 0.16
-    centered = 0.45 < float(cx) < 0.55
+    margin_x = 0.22 if safe_bw <= 0 else max(safe_bw * 1.85, 0.18)
+    face_bh = safe_bh if safe_bh > 0 else 0.16
+    centered = 0.45 < safe_cx < 0.55
     left_floor = 0
-    if float(cx) >= 0.55:
+    if safe_cx >= 0.55:
         avail_w = max(
             int(sw * 0.42),
-            int((float(cx) - margin_x) * sw),
+            int((safe_cx - margin_x) * sw),
         )
         crop_x = 0
-    elif float(cx) <= 0.45:
+    elif safe_cx <= 0.45:
         left_floor = min(
             int(sw * 0.58),
-            int((float(cx) + margin_x) * sw),
+            int((safe_cx + margin_x) * sw),
         )
         avail_w = max(int(sw * 0.42), sw - left_floor)
         crop_x = -1
@@ -1680,8 +1735,8 @@ def _compute_screen_only_crop(
         crop_x = max(left_floor, sw - crop_w)
     crop_x = max(0, min(crop_x, max(0, sw - crop_w)))
     if centered:
-        face_top_px = int(round(max(0.0, float(cy) - face_bh / 2.0) * sh))
-        face_bottom_px = int(round(min(1.0, float(cy) + face_bh / 2.0) * sh))
+        face_top_px = int(round(max(0.0, safe_cy - face_bh / 2.0) * sh))
+        face_bottom_px = int(round(min(1.0, safe_cy + face_bh / 2.0) * sh))
         if sh - face_bottom_px >= crop_h:
             crop_y = face_bottom_px
         elif face_top_px >= crop_h:
@@ -1731,6 +1786,8 @@ def _verify_prepared_mkv(
     expected_duration_sec: float,
 ) -> tuple[bool, str]:
     """Validate a prepared clip for duration, density and non-flat frames."""
+    if not math.isfinite(expected_duration_sec):
+        return False, "invalid_expected_duration"
     target = Path(path)
     if not target.is_file():
         return False, "missing_file"
@@ -4037,16 +4094,44 @@ def create_short_project(
     """Create a 9:16 Short envelope project without generating MP4."""
     _create_started = time.perf_counter()
     configure_clean_cli()
+    if (
+        not short_name
+        or "/" in short_name
+        or "\\" in short_name
+        or ".." in short_name
+        or Path(short_name).name != short_name
+        or not _SAFE_SHORT_NAME_RE.fullmatch(short_name)
+    ):
+        raise ValueError("invalid_short_name")
     if job_state_path is None and video_path is None:
         raise ValueError("missing_short_input")
     if (start_sec is None) != (end_sec is None):
         raise ValueError("invalid_short_bounds")
-    if start_sec is not None and end_sec is not None and (
-        float(end_sec) <= float(start_sec) or float(start_sec) < 0
-    ):
-        raise ValueError("invalid_short_bounds")
+    if start_sec is not None and end_sec is not None:
+        start_bound = float(start_sec)
+        end_bound = float(end_sec)
+        if (
+            not math.isfinite(start_bound)
+            or not math.isfinite(end_bound)
+            or end_bound <= start_bound
+            or start_bound < 0.0
+        ):
+            raise ValueError("invalid_short_bounds")
+    if not math.isfinite(split_ratio):
+        raise ValueError("invalid_split_ratio")
     if layout == "split_screen" and not (0.15 <= split_ratio <= 0.85):
         raise ValueError("invalid_split_ratio")
+    if (
+        not math.isfinite(bottom_media_start_sec)
+        or bottom_media_start_sec < 0.0
+    ):
+        raise ValueError("invalid_bottom_media_start")
+    if not math.isfinite(qa_timeout_sec) or qa_timeout_sec < 0.0:
+        raise ValueError("invalid_qa_timeout")
+    if max_loop_repeats is not None and (
+        not math.isfinite(max_loop_repeats) or max_loop_repeats <= 0.0
+    ):
+        raise ValueError("invalid_max_loop_repeats")
     if bottom_fit_mode not in {"cover", "blur_bg"}:
         raise ValueError("invalid_bottom_fit_mode")
     if speaker_x_hint is not None and not (0.0 <= float(speaker_x_hint) <= 1.0):

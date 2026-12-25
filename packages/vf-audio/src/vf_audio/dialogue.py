@@ -34,6 +34,7 @@ from vf_core.workspace import write_text_atomic
 
 _DIALOGUE_MICROFADE_SEC = 0.006
 _STITCH_MICROFADE_SEC = 0.005
+_STITCH_CHUNK_FRAMES = 65536
 _DIALOGUE_MICROFADE_VERSION = "lin5"
 _PCM48K_SAMPLE_RATE = 48000
 _PCM48K_CHANNELS = 2
@@ -639,56 +640,46 @@ def _extract_source_pcm48k(
         temporary.unlink(missing_ok=True)
 
 
-def _apply_linear_fades_inplace(
-    output: np.ndarray,
+def _write_silence_frames(writer: wave.Wave_write, frames: int) -> None:
+    remaining = max(0, int(frames))
+    while remaining > 0:
+        count = min(_STITCH_CHUNK_FRAMES, remaining)
+        block = np.zeros((count, _PCM48K_CHANNELS), dtype="<i2")
+        writer.writeframes(block.tobytes())
+        remaining -= count
+
+
+def _apply_linear_fades_to_chunk(
+    chunk: np.ndarray,
     *,
-    dest_start: int,
+    offset: int,
     clip_samples: int,
     available: int,
-) -> None:
-    if available <= 0 or clip_samples <= 0:
-        return
-    fade_samples = min(
-        int(round(_STITCH_MICROFADE_SEC * _PCM48K_SAMPLE_RATE)),
-        int(round(clip_samples * 0.25)),
-    )
-    if fade_samples <= 1:
-        return
+    fade_samples: int,
+) -> np.ndarray:
+    if fade_samples <= 1 or chunk.shape[0] == 0:
+        return chunk
     denominator = float(fade_samples - 1)
+    positions = np.arange(offset, offset + chunk.shape[0], dtype=np.float64)
+    ramp = np.ones(chunk.shape[0], dtype=np.float64)
     count_in = min(fade_samples, available)
-    if count_in > 0:
-        ramp = np.arange(count_in, dtype=np.float64) / denominator
-        region = output[
-            dest_start : dest_start + count_in
-        ].astype(np.float64)
-        region *= ramp[:, None]
-        output[dest_start : dest_start + count_in] = np.clip(
-            np.rint(region),
-            -32768.0,
-            32767.0,
-        ).astype("<i2")
+    fade_in = positions < count_in
+    if fade_in.any():
+        ramp[fade_in] = positions[fade_in] / denominator
     tail_start_pos = max(0, clip_samples - fade_samples)
     end_pos = min(clip_samples, available)
-    if end_pos > tail_start_pos:
-        positions = np.arange(
-            tail_start_pos,
-            end_pos,
-            dtype=np.float64,
-        )
-        ramp = np.clip(
-            (float(clip_samples - 1) - positions) / denominator,
+    fade_out = (positions >= tail_start_pos) & (positions < end_pos)
+    if fade_out.any():
+        ramp[fade_out] = np.clip(
+            (float(clip_samples - 1) - positions[fade_out]) / denominator,
             0.0,
             1.0,
         )
-        dest_from = dest_start + tail_start_pos
-        dest_to = dest_start + end_pos
-        region = output[dest_from:dest_to].astype(np.float64)
-        region *= ramp[:, None]
-        output[dest_from:dest_to] = np.clip(
-            np.rint(region),
-            -32768.0,
-            32767.0,
-        ).astype("<i2")
+    if not fade_in.any() and not fade_out.any():
+        return chunk
+    region = chunk.astype(np.float64)
+    region *= ramp[:, None]
+    return np.clip(np.rint(region), -32768.0, 32767.0).astype("<i2")
 
 
 def _stitch_clips_wav(
@@ -699,26 +690,7 @@ def _stitch_clips_wav(
     fps_num: int,
     fps_den: int,
 ) -> int:
-    """Cut/concatenate timeline clips in RAM from cached 48 kHz PCM16."""
-    with wave.open(str(source_wav), "rb") as reader:
-        source_frames = int(reader.getnframes())
-        if (
-            reader.getnchannels() != _PCM48K_CHANNELS
-            or reader.getsampwidth() != 2
-            or reader.getframerate() != _PCM48K_SAMPLE_RATE
-        ):
-            raise ValueError("invalid_dialogue_source_audio")
-        raw = reader.readframes(source_frames)
-    source_flat = np.frombuffer(raw, dtype="<i2")
-    expected_values = source_frames * _PCM48K_CHANNELS
-    if source_flat.size < expected_values:
-        padded = np.zeros(expected_values, dtype="<i2")
-        padded[: source_flat.size] = source_flat
-        source_flat = padded
-    elif source_flat.size > expected_values:
-        source_flat = source_flat[:expected_values]
-    source_samples = source_flat.reshape(-1, _PCM48K_CHANNELS)
-
+    """Cut/concatenate timeline clips streaming cached 48 kHz PCM16 chunks."""
     expected_frames = max(
         clip.timeline_in_frame + clip.duration_frames for clip in clips
     )
@@ -733,74 +705,111 @@ def _stitch_clips_wav(
             )
         ),
     )
-    output = np.zeros(
-        (expected_samples, _PCM48K_CHANNELS),
-        dtype="<i2",
-    )
-    cursor = 0
-    for clip in clips:
-        timeline_start = int(
-            round(
-                clip.timeline_in_frame
-                * _PCM48K_SAMPLE_RATE
-                * fps_den
-                / fps_num
-            )
-        )
-        timeline_end = int(
-            round(
-                (clip.timeline_in_frame + clip.duration_frames)
-                * _PCM48K_SAMPLE_RATE
-                * fps_den
-                / fps_num
-            )
-        )
-        if timeline_start > cursor:
-            cursor = timeline_start
-        clip_samples = max(0, timeline_end - timeline_start)
-        if timeline_start < cursor:
-            trim = cursor - timeline_start
-            clip_samples = max(0, clip_samples - trim)
-            source_trim = trim
-        else:
-            source_trim = 0
-        source_start = (
-            int(
-                round(
-                    clip.source_in_frame
-                    * _PCM48K_SAMPLE_RATE
-                    * fps_den
-                    / fps_num
+    with wave.open(str(source_wav), "rb") as reader:
+        source_frames = int(reader.getnframes())
+        if (
+            reader.getnchannels() != _PCM48K_CHANNELS
+            or reader.getsampwidth() != 2
+            or reader.getframerate() != _PCM48K_SAMPLE_RATE
+        ):
+            raise ValueError("invalid_dialogue_source_audio")
+        with wave.open(str(dest_wav), "wb") as writer:
+            writer.setnchannels(_PCM48K_CHANNELS)
+            writer.setsampwidth(2)
+            writer.setframerate(_PCM48K_SAMPLE_RATE)
+            cursor = 0
+            written_frames = 0
+            for clip in clips:
+                timeline_start = int(
+                    round(
+                        clip.timeline_in_frame
+                        * _PCM48K_SAMPLE_RATE
+                        * fps_den
+                        / fps_num
+                    )
                 )
-            )
-            + source_trim
-        )
-        if cursor >= expected_samples or clip_samples <= 0:
-            cursor += clip_samples
-            continue
-        safe_start = max(0, min(int(source_start), source_frames))
-        dest_start = cursor
-        available = min(
-            clip_samples,
-            max(0, source_frames - safe_start),
-            max(0, expected_samples - dest_start),
-        )
-        if available > 0:
-            output[
-                dest_start : dest_start + available
-            ] = source_samples[safe_start : safe_start + available]
-            _apply_linear_fades_inplace(
-                output,
-                dest_start=dest_start,
-                clip_samples=clip_samples,
-                available=available,
-            )
-        cursor = dest_start + clip_samples
-    with wave.open(str(dest_wav), "wb") as writer:
-        writer.setnchannels(_PCM48K_CHANNELS)
-        writer.setsampwidth(2)
-        writer.setframerate(_PCM48K_SAMPLE_RATE)
-        writer.writeframes(output.tobytes())
+                timeline_end = int(
+                    round(
+                        (clip.timeline_in_frame + clip.duration_frames)
+                        * _PCM48K_SAMPLE_RATE
+                        * fps_den
+                        / fps_num
+                    )
+                )
+                if timeline_start > cursor:
+                    cursor = timeline_start
+                clip_samples = max(0, timeline_end - timeline_start)
+                if timeline_start < cursor:
+                    trim = cursor - timeline_start
+                    clip_samples = max(0, clip_samples - trim)
+                    source_trim = trim
+                else:
+                    source_trim = 0
+                source_start = (
+                    int(
+                        round(
+                            clip.source_in_frame
+                            * _PCM48K_SAMPLE_RATE
+                            * fps_den
+                            / fps_num
+                        )
+                    )
+                    + source_trim
+                )
+                if cursor >= expected_samples or clip_samples <= 0:
+                    cursor += clip_samples
+                    continue
+                safe_start = max(0, min(int(source_start), source_frames))
+                dest_start = cursor
+                available = min(
+                    clip_samples,
+                    max(0, source_frames - safe_start),
+                    max(0, expected_samples - dest_start),
+                )
+                if dest_start > written_frames:
+                    gap = min(dest_start, expected_samples) - written_frames
+                    if gap > 0:
+                        _write_silence_frames(writer, gap)
+                    written_frames = dest_start
+                if available > 0:
+                    fade_samples = min(
+                        int(
+                            round(
+                                _STITCH_MICROFADE_SEC
+                                * _PCM48K_SAMPLE_RATE
+                            )
+                        ),
+                        int(round(clip_samples * 0.25)),
+                    )
+                    reader.setpos(safe_start)
+                    remaining = available
+                    offset = 0
+                    while remaining > 0:
+                        count = min(_STITCH_CHUNK_FRAMES, remaining)
+                        raw = reader.readframes(count)
+                        values = np.frombuffer(raw, dtype="<i2")
+                        expected_values = count * _PCM48K_CHANNELS
+                        if values.size < expected_values:
+                            padded = np.zeros(expected_values, dtype="<i2")
+                            padded[: values.size] = values
+                            values = padded
+                        elif values.size > expected_values:
+                            values = values[:expected_values]
+                        chunk = values.reshape(-1, _PCM48K_CHANNELS)
+                        chunk = _apply_linear_fades_to_chunk(
+                            chunk,
+                            offset=offset,
+                            clip_samples=clip_samples,
+                            available=available,
+                            fade_samples=fade_samples,
+                        )
+                        writer.writeframes(chunk.tobytes())
+                        offset += count
+                        remaining -= count
+                    written_frames = dest_start + available
+                cursor = dest_start + clip_samples
+            if written_frames < expected_samples:
+                _write_silence_frames(writer, expected_samples - written_frames)
     return expected_samples
 
 

@@ -172,11 +172,6 @@ def _unique_id(raw: str, used: set[str]) -> str:
     return candidate
 
 
-def _even_dimension(value: float) -> int:
-    rounded = int(round(value))
-    return max(2, rounded - (rounded % 2))
-
-
 def _aspect_preset_for_profile(profile: KdenliveProfile) -> AspectPreset:
     if profile.height > profile.width:
         return "portrait_9_16"
@@ -865,22 +860,6 @@ def _image_size(path: Path) -> tuple[int, int]:
         with _IMAGE_SIZE_CACHE_LOCK:
             _IMAGE_SIZE_CACHE[cache_key] = dimensions
     return dimensions
-
-
-def _video_frames(
-    total_frames: int,
-    duration_sec: float,
-    fps_num: int,
-    fps_den: int,
-) -> int:
-    if total_frames > 0:
-        return total_frames
-    if fps_num <= 0 or fps_den <= 0:
-        return 1
-    return max(
-        1,
-        int(round(duration_sec * fps_num / fps_den)),
-    )
 
 
 def _save_png_atomic(image: Image.Image, dest: Path) -> Path:
@@ -2769,20 +2748,6 @@ def _asset_descriptors_from_source_slices(
                 )
             )
     return descriptors
-
-
-def _interleave_pool_by_kind(
-    descriptors: Sequence[dict[str, Any]],
-) -> list[dict[str, Any]]:
-    """Balanced non-rigid ordering across video/image descriptors."""
-    ordered = select_broll_pool_sequence(
-        descriptors,
-        len(descriptors),
-        seed=len(descriptors),
-    )
-    if ordered:
-        return ordered
-    return list(descriptors)
 
 
 def _broll_cooldown_violation(

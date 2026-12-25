@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 import threading
 import time
@@ -20,10 +21,21 @@ def compute_task_timeout(
     max_sec: float = 300.0,
 ) -> float:
     """Deadline scaled by work size: ``min(max, base + units * per_unit)``."""
-    return min(
-        float(max_sec),
-        float(base_sec) + max(0.0, float(work_units)) * float(per_unit_sec),
-    )
+    try:
+        units = float(work_units)
+        base = float(base_sec)
+        per_unit = float(per_unit_sec)
+        maximum = float(max_sec)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("invalid_timeout_params") from exc
+    if (
+        not all(math.isfinite(value) for value in (units, base, per_unit, maximum))
+        or maximum <= 0.0
+        or base < 0.0
+        or per_unit < 0.0
+    ):
+        raise ValueError("invalid_timeout_params")
+    return min(maximum, base + max(0.0, units) * per_unit)
 
 
 class TaskProgress:

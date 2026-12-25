@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import math
 import re
+import time
 from collections.abc import Iterator
 from html.parser import HTMLParser
 from typing import Any
@@ -12,12 +14,24 @@ from urllib.parse import urljoin, urlparse
 import httpx
 from pydantic import BaseModel, Field
 
-from vf_vault.http_utils import build_http_client, request_with_retry
+from vf_vault.http_utils import (
+    RETRY_DELAYS,
+    RETRY_STATUS_CODES,
+    build_http_client,
+    request_with_retry,
+)
 
 _MAX_HTML_BYTES = 2 * 1024 * 1024
 _MAX_HEADLINE_CHARS = 180
 _MAX_SUMMARY_CHARS = 260
 _MAX_KEY_POINT_CHARS = 140
+_BINARY_CONTENT_TYPES = frozenset(
+    {
+        "application/octet-stream",
+        "application/pdf",
+        "application/zip",
+    }
+)
 
 
 class NewsMetadata(BaseModel):
@@ -193,24 +207,110 @@ def _extract_key_points(summary: str) -> list[str]:
     return points
 
 
+def _is_binary_content_type(content_type: str) -> bool:
+    mime = content_type.split(";")[0].strip().lower()
+    if not mime:
+        return False
+    return mime.startswith(("video/", "audio/", "image/")) or mime in (
+        _BINARY_CONTENT_TYPES
+    )
+
+
+def _decode_html(raw: bytes, encoding: str | None) -> str:
+    selected = encoding or "utf-8"
+    try:
+        return raw.decode(selected, errors="replace")
+    except LookupError:
+        return raw.decode("utf-8", errors="replace")
+
+
+def _read_limited_stream(response: httpx.Response) -> bytes:
+    data = bytearray()
+    for chunk in response.iter_bytes():
+        if not chunk:
+            continue
+        remaining = _MAX_HTML_BYTES - len(data)
+        if remaining <= 0:
+            break
+        data.extend(chunk[:remaining])
+        if len(data) >= _MAX_HTML_BYTES:
+            break
+    return bytes(data)
+
+
+def _retry_after_delay(
+    response: httpx.Response,
+    fallback: float,
+    max_retry_after: float = 5.0,
+) -> float:
+    raw = response.headers.get("retry-after")
+    if raw is not None:
+        try:
+            value = float(raw)
+        except ValueError:
+            return float(fallback)
+        if math.isfinite(value) and value > 0:
+            return min(value, float(max_retry_after))
+    return float(fallback)
+
+
+def _fetch_news_html(
+    http_client: httpx.Client,
+    url: str,
+    timeout: float,
+) -> tuple[str, str]:
+    stream_method = getattr(http_client, "stream", None)
+    if not callable(stream_method):
+        response = request_with_retry(http_client, url, timeout=timeout)
+        response.raise_for_status()
+        if _is_binary_content_type(response.headers.get("content-type", "")):
+            raise ValueError("content_type_nao_html")
+        raw = bytes(response.content or b"")[:_MAX_HTML_BYTES]
+        final_url = str(getattr(response, "url", "") or url)
+        encoding = getattr(response, "encoding", None) or getattr(
+            response, "charset_encoding", None
+        )
+        return _decode_html(raw, encoding), final_url
+    delays = RETRY_DELAYS
+    for attempt in range(len(delays) + 1):
+        retry_delay: float | None = None
+        try:
+            with stream_method("GET", url, timeout=timeout) as response:
+                if (
+                    response.status_code in RETRY_STATUS_CODES
+                    and attempt < len(delays)
+                ):
+                    retry_delay = _retry_after_delay(response, delays[attempt])
+                else:
+                    response.raise_for_status()
+                    if _is_binary_content_type(
+                        response.headers.get("content-type", "")
+                    ):
+                        raise ValueError("content_type_nao_html")
+                    raw = _read_limited_stream(response)
+                    final_url = str(getattr(response, "url", "") or url)
+                    encoding = getattr(response, "encoding", None) or getattr(
+                        response, "charset_encoding", None
+                    )
+                    return _decode_html(raw, encoding), final_url
+        except httpx.TimeoutException:
+            if attempt >= len(delays):
+                raise
+            time.sleep(delays[attempt])
+            continue
+        if retry_delay is not None:
+            time.sleep(retry_delay)
+            continue
+    raise RuntimeError("stream de notícia sem resposta")  # pragma: no cover
+
+
 def _extract_metadata(
     http_client: httpx.Client,
     url: str,
     timeout: float,
 ) -> NewsMetadata:
-    response = request_with_retry(http_client, url, timeout=timeout)
-    response.raise_for_status()
-    raw = bytes(response.content or b"")[:_MAX_HTML_BYTES]
-    encoding = response.encoding or "utf-8"
-    try:
-        html = raw.decode(encoding, errors="replace")
-    except LookupError:
-        html = raw.decode("utf-8", errors="replace")
-    return _parse_news_html(
-        html,
-        url=url,
-        final_url=str(getattr(response, "url", "") or url),
-    )
+    html, final_url = _fetch_news_html(http_client, url, timeout)
+    return _parse_news_html(html, url=url, final_url=final_url)
 
 
 def _parse_news_html(html: str, *, url: str, final_url: str) -> NewsMetadata:
@@ -292,14 +392,20 @@ def extract_news_metadata_from_url(
     client: httpx.Client | None = None,
 ) -> NewsMetadata:
     """Extrai metadados base de uma notícia via GET limitado a 2 MB de HTML."""
+    try:
+        timeout_value = float(timeout)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("timeout deve ser finito e > 0") from exc
+    if not math.isfinite(timeout_value) or timeout_value <= 0.0:
+        raise ValueError("timeout deve ser finito e > 0")
     cleaned_url = str(url).strip()
     parsed = urlparse(cleaned_url)
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
         raise ValueError(f"URL de notícia inválida (use http/https): {url!r}")
     if client is not None:
-        return _extract_metadata(client, cleaned_url, timeout)
-    with build_http_client(timeout=timeout) as owned_client:
-        return _extract_metadata(owned_client, cleaned_url, timeout)
+        return _extract_metadata(client, cleaned_url, timeout_value)
+    with build_http_client(timeout=timeout_value) as owned_client:
+        return _extract_metadata(owned_client, cleaned_url, timeout_value)
 
 
 __all__ = ["NewsMetadata", "extract_news_metadata_from_url"]

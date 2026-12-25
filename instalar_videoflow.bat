@@ -51,7 +51,7 @@ goto :parse_args
 
 :args_done
 echo ============================================
-echo  VideoFlow 1.0.13 - instalador otimizado
+echo  VideoFlow 1.0.14 - instalador otimizado
 echo ============================================
 echo [1/7] Verificando uv, ffmpeg e ffprobe...
 where uv >nul 2>nul

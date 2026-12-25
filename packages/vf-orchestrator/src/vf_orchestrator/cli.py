@@ -19,6 +19,7 @@ from . import __version__
 from .models import StudioRunReport, StudioRunSpec
 from .runner import (
     StudioRunner,
+    _normalize_validation_payload,
     compare_decup,
     refresh_run_summary,
     run_doctor,
@@ -285,6 +286,43 @@ def _add_common_options(parser: argparse.ArgumentParser) -> None:
     )
 
 
+def _add_input_role_options(
+    parser: argparse.ArgumentParser,
+    *,
+    modes: tuple[str, ...],
+) -> None:
+    parser.add_argument("inputs", nargs="*", help="vídeos de entrada")
+    parser.add_argument("--input", dest="input_args", action="append", default=[])
+    parser.add_argument(
+        "--mode",
+        choices=modes,
+        default=None,
+    )
+    parser.add_argument(
+        "--a-roll",
+        dest="a_roll_inputs",
+        action="append",
+        default=[],
+    )
+    parser.add_argument(
+        "--b-roll-source",
+        dest="b_roll_source_inputs",
+        action="append",
+        default=[],
+    )
+    parser.add_argument(
+        "--audio-narrator",
+        dest="audio_narrator_inputs",
+        action="append",
+        default=[],
+    )
+    parser.add_argument(
+        "--screen",
+        dest="screen_inputs",
+        action="append",
+        default=[],
+    )
+
 def _collect_role_inputs(args: argparse.Namespace) -> list[Any]:
     raw_entries: list[tuple[str, str]] = []
     for item in getattr(args, "inputs", []) or []:
@@ -332,6 +370,9 @@ def _spec_from_args(args: argparse.Namespace, *, mode: str | None = None) -> Stu
         "render_melt": bool(legacy_render_melt and render_mode == "none"),
         "aspect_preset": getattr(args, "aspect_preset", "landscape_16_9"),
         "auto_approve_clean": bool(getattr(args, "auto_approve_clean", False)),
+        "ingest_external_to_vault": bool(
+            getattr(args, "ingest_external_to_vault", False)
+        ),
         "use_cache": bool(getattr(args, "use_cache", True)),
         "vault_data_dir": getattr(args, "vault_data_dir", ""),
         "max_broll_slots": int(getattr(args, "max_broll_slots", 0)),
@@ -387,11 +428,6 @@ def _spec_from_args(args: argparse.Namespace, *, mode: str | None = None) -> Stu
         edit_plan_path=str(edit_plan_path or ""),
     )
     spec = StudioRunSpec.model_validate(payload)
-    object.__setattr__(
-        spec,
-        "ingest_external_to_vault",
-        bool(getattr(args, "ingest_external_to_vault", False)),
-    )
     return spec
 
 
@@ -401,42 +437,15 @@ def build_parser() -> argparse.ArgumentParser:
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     run_parser = subparsers.add_parser("run", help="executa o pipeline em um ou mais inputs")
-    run_parser.add_argument("inputs", nargs="*", help="vídeos de entrada")
-    run_parser.add_argument("--input", dest="input_args", action="append", default=[])
-    run_parser.add_argument(
-        "--mode",
-        choices=(
+    _add_input_role_options(
+        run_parser,
+        modes=(
             "single",
             "batch_independent",
             "multi_source",
             "short_from_long",
             "short_standalone",
         ),
-        default=None,
-    )
-    run_parser.add_argument(
-        "--a-roll",
-        dest="a_roll_inputs",
-        action="append",
-        default=[],
-    )
-    run_parser.add_argument(
-        "--b-roll-source",
-        dest="b_roll_source_inputs",
-        action="append",
-        default=[],
-    )
-    run_parser.add_argument(
-        "--audio-narrator",
-        dest="audio_narrator_inputs",
-        action="append",
-        default=[],
-    )
-    run_parser.add_argument(
-        "--screen",
-        dest="screen_inputs",
-        action="append",
-        default=[],
     )
     _add_common_options(run_parser)
 
@@ -448,36 +457,9 @@ def build_parser() -> argparse.ArgumentParser:
         "plan-only",
         help="executa decupagem + estágio plan (edit_plan.json) sem mídia",
     )
-    plan_parser.add_argument("inputs", nargs="*", help="vídeos de entrada")
-    plan_parser.add_argument("--input", dest="input_args", action="append", default=[])
-    plan_parser.add_argument(
-        "--mode",
-        choices=("single", "batch_independent", "multi_source"),
-        default=None,
-    )
-    plan_parser.add_argument(
-        "--a-roll",
-        dest="a_roll_inputs",
-        action="append",
-        default=[],
-    )
-    plan_parser.add_argument(
-        "--b-roll-source",
-        dest="b_roll_source_inputs",
-        action="append",
-        default=[],
-    )
-    plan_parser.add_argument(
-        "--audio-narrator",
-        dest="audio_narrator_inputs",
-        action="append",
-        default=[],
-    )
-    plan_parser.add_argument(
-        "--screen",
-        dest="screen_inputs",
-        action="append",
-        default=[],
+    _add_input_role_options(
+        plan_parser,
+        modes=("single", "batch_independent", "multi_source"),
     )
     _add_common_options(plan_parser)
 
@@ -635,12 +617,13 @@ def _render_single_report(report: StudioRunReport, mode: str) -> None:
         write_reports=True,
         strict_editorial=False,
     )
-    report.validation = validation
+    normalized_validation, _changed = _normalize_validation_payload(validation)
+    report.validation = normalized_validation
     report.artifacts["final_validation_report"] = str(
-        validation.get("report_path") or ""
+        normalized_validation.get("report_path") or ""
     )
-    if validation.get("ok") is not True:
-        errors = validation.get("errors")
+    if normalized_validation.get("ok") is not True:
+        errors = normalized_validation.get("errors")
         error_list = list(errors) if isinstance(errors, list) else []
         message = "; ".join(str(item) for item in error_list) or (
             "final project validation failed"
@@ -653,7 +636,7 @@ def _render_single_report(report: StudioRunReport, mode: str) -> None:
                 "message": message,
                 "details": {
                     "errors": error_list,
-                    "warnings": validation.get("warnings") or [],
+                    "warnings": normalized_validation.get("warnings") or [],
                 },
             },
         )
@@ -727,143 +710,177 @@ def _apply_render_mode(
     return report
 
 
+def _cmd_run(args: argparse.Namespace) -> int:
+    mode = _resolve_run_mode(args)
+    spec = _spec_from_args(args, mode=mode)
+    if not spec.inputs and not (
+        spec.mode == "short_from_long" and spec.source_job_state
+    ):
+        _print(
+            {
+                "ok": False,
+                "error_code": "missing_inputs",
+                "message": "informe ao menos um vídeo de entrada",
+            }
+        )
+        return 2
+    report = run_studio(
+        spec,
+        output_dir=args.output_dir,
+        workspace_root=args.workspace_root,
+        resume=bool(getattr(args, "resume", False)),
+        quiet=bool(getattr(args, "quiet", False)),
+    )
+    report = _apply_render_mode(report, str(args.render_mode))
+    refresh_run_summary(report)
+    _print(_report_payload(report))
+    return 0 if report.ok else 1
+
+
+def _cmd_plan_only(args: argparse.Namespace) -> int:
+    mode = _resolve_run_mode(args)
+    spec = _spec_from_args(args, mode=mode)
+    spec = spec.model_copy(update={"stages": ["decup", "plan"]})
+    if not spec.inputs:
+        _print(
+            {
+                "ok": False,
+                "error_code": "missing_inputs",
+                "message": "informe ao menos um vídeo de entrada",
+            }
+        )
+        return 2
+    report = run_plan_only(
+        spec,
+        output_dir=args.output_dir,
+        workspace_root=args.workspace_root,
+        resume=bool(getattr(args, "resume", False)),
+        quiet=bool(getattr(args, "quiet", False)),
+    )
+    refresh_run_summary(report)
+    _print(_report_payload(report))
+    return 0 if report.ok else 1
+
+
+def _cmd_batch(args: argparse.Namespace) -> int:
+    spec = _spec_from_args(args, mode="batch_independent")
+    if not spec.inputs:
+        _print(
+            {
+                "ok": False,
+                "error_code": "missing_inputs",
+                "message": "informe ao menos um vídeo no lote",
+            }
+        )
+        return 2
+    report = run_studio(
+        spec,
+        output_dir=args.output_dir,
+        workspace_root=args.workspace_root,
+        resume=bool(getattr(args, "resume", False)),
+        quiet=bool(getattr(args, "quiet", False)),
+    )
+    report = _apply_render_mode(report, str(args.render_mode))
+    refresh_run_summary(report)
+    _print(_report_payload(report))
+    return 0 if report.ok else 1
+
+
+def _cmd_compare_decup(args: argparse.Namespace) -> int:
+    payload = compare_decup(
+        args.video,
+        args.output_dir,
+        decup_profile=args.decup_profile,
+        channel_profile=args.channel_profile,
+        aspect_preset=args.aspect_preset,
+        auto_approve_clean=bool(args.auto_approve_clean),
+        workspace_root=args.workspace_root,
+        golden_json=args.golden_json or None,
+    )
+    _print(payload)
+    return 0 if payload.get("ok") is True else 1
+
+
+def _cmd_health(args: argparse.Namespace) -> int:
+    studio = StudioRunner(workspace_root=args.workspace_root)
+    payload = studio.health(
+        include_workers=not bool(args.offline),
+        data_dir=args.data_dir,
+    )
+    _print(payload)
+    return 0 if payload.get("ok") is True else 1
+
+
+def _cmd_catalog_enum(args: argparse.Namespace) -> int:
+    studio = StudioRunner(workspace_root=args.workspace_root)
+    payload = studio.catalog_enum(data_dir=args.data_dir)
+    _print(payload)
+    return 0
+
+
+def _cmd_doctor(args: argparse.Namespace) -> int:
+    payload = run_doctor(
+        workspace_root=args.workspace_root,
+        data_dir=args.data_dir,
+    )
+    _print(payload)
+    return 0 if payload.get("ok") is True else 1
+
+
+def _cmd_resultados(args: argparse.Namespace) -> int:
+    payload = audit_results(
+        args.target_dir,
+        write_markdown=bool(args.write_markdown),
+    )
+    output_format = str(args.format).lower()
+    if not payload.get("ok"):
+        _print(payload)
+        return (
+            2
+            if payload.get("error_code") == "target_dir_not_found"
+            else 1
+        )
+    if output_format in {"markdown", "md"}:
+        print(payload.get("markdown") or "")
+    elif output_format == "both":
+        print(payload.get("markdown") or "")
+        print()
+        _print(payload)
+    else:
+        _print(payload)
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     configure_clean_cli()
     load_workspace_env()
     parser = build_parser()
     args = parser.parse_args(argv)
+    handlers = {
+        "run": _cmd_run,
+        "plan-only": _cmd_plan_only,
+        "batch": _cmd_batch,
+        "compare-decup": _cmd_compare_decup,
+        "health": _cmd_health,
+        "catalog-enum": _cmd_catalog_enum,
+        "doctor": _cmd_doctor,
+        "resultados": _cmd_resultados,
+    }
     try:
-        if args.command == "run":
-            mode = _resolve_run_mode(args)
-            spec = _spec_from_args(args, mode=mode)
-            if not spec.inputs and not (
-                spec.mode == "short_from_long" and spec.source_job_state
-            ):
-                _print(
-                    {
-                        "ok": False,
-                        "error_code": "missing_inputs",
-                        "message": "informe ao menos um vídeo de entrada",
-                    }
-                )
-                return 2
-            report = run_studio(
-                spec,
-                output_dir=args.output_dir,
-                workspace_root=args.workspace_root,
-                resume=bool(getattr(args, "resume", False)),
-                quiet=bool(getattr(args, "quiet", False)),
-            )
-            report = _apply_render_mode(report, str(args.render_mode))
-            refresh_run_summary(report)
-            _print(_report_payload(report))
-            return 0 if report.ok else 1
-        if args.command == "plan-only":
-            mode = _resolve_run_mode(args)
-            spec = _spec_from_args(args, mode=mode)
-            spec = spec.model_copy(update={"stages": ["decup", "plan"]})
-            if not spec.inputs:
-                _print(
-                    {
-                        "ok": False,
-                        "error_code": "missing_inputs",
-                        "message": "informe ao menos um vídeo de entrada",
-                    }
-                )
-                return 2
-            report = run_plan_only(
-                spec,
-                output_dir=args.output_dir,
-                workspace_root=args.workspace_root,
-                resume=bool(getattr(args, "resume", False)),
-                quiet=bool(getattr(args, "quiet", False)),
-            )
-            refresh_run_summary(report)
-            _print(_report_payload(report))
-            return 0 if report.ok else 1
-        if args.command == "batch":
-            spec = _spec_from_args(args, mode="batch_independent")
-            if not spec.inputs:
-                _print(
-                    {
-                        "ok": False,
-                        "error_code": "missing_inputs",
-                        "message": "informe ao menos um vídeo no lote",
-                    }
-                )
-                return 2
-            report = run_studio(
-                spec,
-                output_dir=args.output_dir,
-                workspace_root=args.workspace_root,
-                resume=bool(getattr(args, "resume", False)),
-                quiet=bool(getattr(args, "quiet", False)),
-            )
-            report = _apply_render_mode(report, str(args.render_mode))
-            refresh_run_summary(report)
-            _print(_report_payload(report))
-            return 0 if report.ok else 1
-        if args.command == "compare-decup":
-            payload = compare_decup(
-                args.video,
-                args.output_dir,
-                decup_profile=args.decup_profile,
-                channel_profile=args.channel_profile,
-                aspect_preset=args.aspect_preset,
-                workspace_root=args.workspace_root,
-                golden_json=args.golden_json or None,
-            )
-            _print(payload)
-            return 0 if payload.get("ok") is True else 1
-        if args.command == "health":
-            studio = StudioRunner(workspace_root=args.workspace_root)
-            payload = studio.health(
-                include_workers=not bool(args.offline),
-                data_dir=args.data_dir,
-            )
-            _print(payload)
-            return 0 if payload.get("ok") is True else 1
-        if args.command == "catalog-enum":
-            studio = StudioRunner(workspace_root=args.workspace_root)
-            payload = studio.catalog_enum(data_dir=args.data_dir)
-            _print(payload)
-            return 0
-        if args.command == "doctor":
-            payload = run_doctor(
-                workspace_root=args.workspace_root,
-                data_dir=args.data_dir,
-            )
-            _print(payload)
-            return 0 if payload.get("ok") is True else 1
-        if args.command == "resultados":
-            payload = audit_results(
-                args.target_dir,
-                write_markdown=bool(args.write_markdown),
-            )
-            output_format = str(args.format).lower()
-            if not payload.get("ok"):
-                _print(payload)
-                return (
-                    2
-                    if payload.get("error_code") == "target_dir_not_found"
-                    else 1
-                )
-            if output_format in {"markdown", "md"}:
-                print(payload.get("markdown") or "")
-            elif output_format == "both":
-                print(payload.get("markdown") or "")
-                print()
-                _print(payload)
-            else:
-                _print(payload)
-            return 0
+        handler = handlers.get(str(args.command))
+        if handler is None:
+            parser.print_help()
+            return 2
+        return handler(args)
+    except BrokenPipeError:
+        return 0
     except (WorkerBridgeError, ValueError, OSError) as exc:
         code = getattr(exc, "code", "") or type(exc).__name__
-        _print({"ok": False, "error_code": code, "message": str(exc)})
+        try:
+            _print({"ok": False, "error_code": code, "message": str(exc)})
+        except BrokenPipeError:
+            return 0
         return 1
-    parser.print_help()
-    return 2
-
 
 if __name__ == "__main__":
     raise SystemExit(main())

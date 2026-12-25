@@ -5,10 +5,12 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 from collections.abc import Iterable, Sequence
 from functools import cache
@@ -18,7 +20,8 @@ from typing import Literal, cast
 from uuid import uuid4
 
 from PIL import Image, ImageOps
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
+from vf_core import ffmpeg as core_ffmpeg
 
 VideoEncoder = Literal["auto", "h264_nvenc", "libx264"]
 ResolvedEncoder = Literal["h264_nvenc", "libx264"]
@@ -146,6 +149,8 @@ class MediaProcessingError(RuntimeError):
 
 class MediaInfo(BaseModel):
     """Metadados de mídia obtidos via ffprobe."""
+
+    model_config = ConfigDict(allow_inf_nan=False)
 
     duration_sec: float
     width: int
@@ -465,6 +470,42 @@ def _video_transition_filters(
     return filters
 
 
+def _build_normalize_filter_args(
+    filter_mode: FitMode,
+    *,
+    width: int,
+    height: int,
+    fps: int,
+    effect_suffix: str,
+) -> list[str]:
+    if filter_mode == "blur_bg":
+        filter_complex = (
+            f"[0:v]fps={fps},split=2[a][b];"
+            f"[a]scale={width}:{height}:force_original_aspect_ratio=increase,"
+            f"crop={width}:{height},gblur=sigma=20,eq=brightness=-0.3[bg];"
+            f"[b]scale={width}:{height}:force_original_aspect_ratio=decrease[fg];"
+            f"[bg][fg]overlay=(W-w)/2:(H-h)/2,format=yuv420p"
+            + (f",{effect_suffix}" if effect_suffix else "")
+            + "[v]"
+        )
+        return ["-filter_complex", filter_complex, "-map", "[v]"]
+    if filter_mode == "cover":
+        video_filter = (
+            f"fps={fps},"
+            f"scale={width}:{height}:force_original_aspect_ratio=increase,"
+            f"crop={width}:{height}"
+        )
+    else:  # pad (legado)
+        video_filter = (
+            f"fps={fps},"
+            f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
+            f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:black"
+        )
+    if effect_suffix:
+        video_filter = f"{video_filter},{effect_suffix}"
+    return ["-vf", video_filter]
+
+
 def normalize_video(
     input_path: Path,
     output_path: Path,
@@ -487,22 +528,23 @@ def normalize_video(
     """
     source = Path(input_path)
     destination = Path(output_path)
-    if not source.exists():
-        raise FileNotFoundError(f"vídeo de entrada não encontrado: {source}")
     if width <= 0 or height <= 0 or fps <= 0:
         raise ValueError("width, height e fps devem ser > 0")
     if fit_mode not in _FIT_MODES:
         raise ValueError(f"fit_mode inválido: {fit_mode!r}")
-    if start_sec is not None and float(start_sec) < 0:
-        raise ValueError("start_sec deve ser >= 0.0 quando informado")
-    if duration_sec is not None and float(duration_sec) <= 0:
-        raise ValueError("duration_sec deve ser > 0.0 quando informado")
+    if start_sec is not None:
+        start_value = float(start_sec)
+        if not math.isfinite(start_value) or start_value < 0:
+            raise ValueError("start_sec deve ser >= 0.0 quando informado")
+    if duration_sec is not None:
+        duration_value = float(duration_sec)
+        if not math.isfinite(duration_value) or duration_value <= 0:
+            raise ValueError("duration_sec deve ser > 0.0 quando informado")
+    if not source.exists():
+        raise FileNotFoundError(f"vídeo de entrada não encontrado: {source}")
     look_filters = _video_look_filters(look_effect)
     effective_duration = duration_sec
-    if (
-        transition_effect in ("fade_out", "fade_in_out")
-        and effective_duration is None
-    ):
+    if transition_effect in ("fade_out", "fade_in_out") and effective_duration is None:
         effective_duration = float(probe_media(source).duration_sec)
     transition_filters = _video_transition_filters(
         transition_effect, effective_duration
@@ -514,59 +556,27 @@ def normalize_video(
         src_ratio = src_info.width / max(1, src_info.height)
         target_ratio = width / height
         resolved_fit = (
-            "blur_bg"
-            if abs(src_ratio - target_ratio) / target_ratio > 0.15
-            else "cover"
+            "blur_bg" if abs(src_ratio - target_ratio) / target_ratio > 0.15 else "cover"
         )
+    filter_args = _build_normalize_filter_args(
+        resolved_fit, width=width, height=height, fps=fps,
+        effect_suffix=effect_suffix,
+    )
     ffmpeg = require_binary("ffmpeg")
     resolved = resolve_h264_encoder(encoder)
     destination.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = _tmp_output_path(destination)
     try:
-        tail = [
-            *_h264_encode_args(resolved),
-            "-pix_fmt",
-            "yuv420p",
-            "-movflags",
-            "+faststart",
-            str(tmp_path),
-        ]
-        if resolved_fit == "blur_bg":
-            filter_complex = (
-                f"[0:v]fps={fps},split=2[a][b];"
-                f"[a]scale={width}:{height}:force_original_aspect_ratio=increase,"
-                f"crop={width}:{height},gblur=sigma=20,eq=brightness=-0.3[bg];"
-                f"[b]scale={width}:{height}:force_original_aspect_ratio=decrease[fg];"
-                f"[bg][fg]overlay=(W-w)/2:(H-h)/2,format=yuv420p"
-                + (f",{effect_suffix}" if effect_suffix else "")
-                + "[v]"
-            )
-            filter_args = ["-filter_complex", filter_complex, "-map", "[v]"]
-        elif resolved_fit == "cover":
-            video_filter = (
-                f"fps={fps},"
-                f"scale={width}:{height}:force_original_aspect_ratio=increase,"
-                f"crop={width}:{height}"
-            )
-            if effect_suffix:
-                video_filter = f"{video_filter},{effect_suffix}"
-            filter_args = ["-vf", video_filter]
-        else:  # pad (legado)
-            video_filter = (
-                f"fps={fps},"
-                f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
-                f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:black"
-            )
-            if effect_suffix:
-                video_filter = f"{video_filter},{effect_suffix}"
-            filter_args = ["-vf", video_filter]
         cmd = [ffmpeg, "-hide_banner", "-y"]
         if start_sec is not None:
             cmd += ["-ss", f"{float(start_sec):.6f}"]
         cmd += ["-i", str(source)]
         if duration_sec is not None:
             cmd += ["-t", f"{float(duration_sec):.6f}"]
-        cmd += ["-an", *filter_args, *tail]
+        cmd += [
+            "-an", *filter_args, *_h264_encode_args(resolved),
+            "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(tmp_path),
+        ]
         run_ffmpeg(cmd, cleanup=tmp_path)
         os.replace(tmp_path, destination)
     finally:
@@ -580,10 +590,12 @@ def extract_middle_frame(
     """Extrai 1 frame PNG em ``duration/2`` (fallback 0.0 se < 0.2s)."""
     source = Path(video_path)
     destination = Path(output_png)
+    if duration_sec is not None:
+        duration_value = float(duration_sec)
+        if not math.isfinite(duration_value) or duration_value < 0:
+            raise ValueError("duration_sec não pode ser negativo")
     if not source.exists():
         raise FileNotFoundError(f"vídeo não encontrado: {source}")
-    if duration_sec is not None and float(duration_sec) < 0:
-        raise ValueError("duration_sec não pode ser negativo")
     if duration_sec is not None and float(duration_sec) > 0:
         effective_duration = float(duration_sec)
     else:
@@ -622,16 +634,16 @@ def extract_frames_from_video(
     """Extrai ``count`` frames PNG em timestamps uniformes (ou explícitos)."""
     source = Path(video_path)
     destination_dir = Path(output_dir)
-    if not source.exists():
-        raise FileNotFoundError(f"vídeo não encontrado: {source}")
     if isinstance(count, bool) or not (1 <= int(count) <= 20):
         raise ValueError("count deve estar entre 1 e 20")
     points: list[float]
     if timestamps is not None:
         points = [float(value) for value in timestamps]
-        if any(value < 0.0 for value in points):
+        if any(not math.isfinite(value) or value < 0.0 for value in points):
             raise ValueError("timestamps deve ser >= 0.0")
-    else:
+    if not source.exists():
+        raise FileNotFoundError(f"vídeo não encontrado: {source}")
+    if timestamps is None:
         info = probe_media(source)
         duration = float(info.duration_sec)
         fps = float(info.fps) if float(info.fps) > 0.0 else 30.0
@@ -747,6 +759,38 @@ def _ken_burns_zoompan(
     raise ValueError(f"motion de Ken Burns inválido: {motion!r}")
 
 
+def _prepare_oriented_image(
+    source: Path,
+    destination: Path,
+) -> tuple[Path, int, int, Path | None]:
+    temp_input: Path | None = None
+    try:
+        with Image.open(source) as image:
+            image.load()
+            orientation = 1
+            try:
+                orientation = int(image.getexif().get(274, 1) or 1)
+            except Exception:
+                orientation = 1
+            oriented = ImageOps.exif_transpose(image)
+            image_width = int(oriented.size[0])
+            image_height = int(oriented.size[1])
+            if orientation != 1:
+                temp_input = (
+                    destination.parent
+                    / f".{destination.stem}.input.{uuid4().hex}.png"
+                )
+                oriented.save(temp_input, format="PNG")
+    except Exception as exc:
+        if temp_input is not None:
+            remove_partial(temp_input)
+        raise ValueError(
+            f"imagem inválida ou ilegível: {source}: {exc}"
+        ) from exc
+    ffmpeg_input = temp_input if temp_input is not None else source
+    return ffmpeg_input, image_width, image_height, temp_input
+
+
 def image_to_ken_burns(
     image_path: Path,
     output_path: Path,
@@ -762,45 +806,30 @@ def image_to_ken_burns(
     """Converte imagem estática em clipe Ken Burns 1920x1080 sem áudio."""
     source = Path(image_path)
     destination = Path(output_path)
-    if not source.exists():
-        raise FileNotFoundError(f"imagem não encontrada: {source}")
-    if duration_sec <= 0 or fps <= 0:
+    duration_value = float(duration_sec)
+    zoom_end_value = float(zoom_end)
+    if not math.isfinite(duration_value) or duration_value <= 0 or fps <= 0:
         raise ValueError("duration_sec e fps devem ser > 0")
-    if zoom_end < 1.0:
+    if not math.isfinite(zoom_end_value) or zoom_end_value < 1.0:
         raise ValueError("zoom_end deve ser >= 1.0")
     if motion not in _KEN_BURNS_MOTIONS:
         raise ValueError(f"motion de Ken Burns inválido: {motion!r}")
+    if not source.exists():
+        raise FileNotFoundError(f"imagem não encontrada: {source}")
     effect_filters = [
         *_video_look_filters(look_effect),
         *_video_transition_filters(transition_effect, float(duration_sec)),
     ]
     destination.parent.mkdir(parents=True, exist_ok=True)
-    temp_input: Path | None = None
     tmp_output = _tmp_output_path(destination)
-    ffmpeg_input = source
+    temp_input: Path | None = None
     try:
-        try:
-            with Image.open(source) as image:
-                image.load()
-                orientation = 1
-                try:
-                    orientation = int(image.getexif().get(274, 1) or 1)
-                except Exception:
-                    orientation = 1
-                oriented = ImageOps.exif_transpose(image)
-                image_width = int(oriented.size[0])
-                image_height = int(oriented.size[1])
-                if orientation != 1:
-                    temp_input = (
-                        destination.parent
-                        / f".{destination.stem}.input.{uuid4().hex}.png"
-                    )
-                    oriented.save(temp_input, format="PNG")
-                    ffmpeg_input = temp_input
-        except Exception as exc:
-            raise ValueError(
-                f"imagem inválida ou ilegível: {source}: {exc}"
-            ) from exc
+        (
+            ffmpeg_input,
+            image_width,
+            image_height,
+            temp_input,
+        ) = _prepare_oriented_image(source, destination)
         if image_width < min_width:
             raise ValueError(
                 f"imagem com largura {image_width}px abaixo do mínimo "
@@ -1032,15 +1061,23 @@ def compose_video_over_wallpaper(
         remove_partial(tmp_path)
 
 
-def _close_and_wait(proc: subprocess.Popen[bytes]) -> None:
+def _abort_process(proc: subprocess.Popen[bytes]) -> None:
+    if proc.stdin is not None:
+        with contextlib.suppress(BrokenPipeError, OSError):
+            proc.stdin.close()
+    core_ffmpeg.kill_process_tree(proc)
+    with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+        proc.wait(timeout=5)
+
+
+def _finish_process(proc: subprocess.Popen[bytes], timeout: float = 600) -> None:
     if proc.stdin is not None:
         with contextlib.suppress(BrokenPipeError, OSError):
             proc.stdin.close()
     try:
-        proc.wait(timeout=15)
+        proc.wait(timeout=timeout)
     except subprocess.TimeoutExpired:
-        proc.kill()
-        proc.wait(timeout=15)
+        _abort_process(proc)
 
 
 def _read_stderr_tail(handle: BufferedIOBase) -> str:
@@ -1120,13 +1157,20 @@ def encode_png_stream(
     with tempfile.TemporaryFile() as stderr_file:
         proc: subprocess.Popen[bytes] | None = None
         frame_count = 0
-        try:
-            proc = subprocess.Popen(
-                cmd,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.DEVNULL,
-                stderr=stderr_file,
+        popen_kwargs: dict[str, object] = {
+            "stdin": subprocess.PIPE,
+            "stdout": subprocess.DEVNULL,
+            "stderr": stderr_file,
+        }
+        if sys.platform == "win32":
+            popen_kwargs["creationflags"] = (
+                getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
             )
+        else:
+            popen_kwargs["start_new_session"] = True
+        try:
+            proc = subprocess.Popen(cmd, **popen_kwargs)
             assert proc.stdin is not None
             try:
                 for frame in frames:
@@ -1135,21 +1179,21 @@ def encode_png_stream(
                     frame_count += 1
                     proc.stdin.write(bytes(frame))
             except ValueError:
-                _close_and_wait(proc)
+                _abort_process(proc)
                 remove_partial(tmp_path)
                 raise
             except (BrokenPipeError, OSError) as exc:
-                _close_and_wait(proc)
+                _abort_process(proc)
                 remove_partial(tmp_path)
                 raise MediaProcessingError(
                     f"falha ao enviar frames para ffmpeg: "
                     f"{_read_stderr_tail(stderr_file)}"
                 ) from exc
             except BaseException:
-                _close_and_wait(proc)
+                _abort_process(proc)
                 remove_partial(tmp_path)
                 raise
-            _close_and_wait(proc)
+            _finish_process(proc)
             if frame_count == 0:
                 remove_partial(tmp_path)
                 raise ValueError("encode_png_stream recebeu 0 frames")
@@ -1161,7 +1205,7 @@ def encode_png_stream(
                 )
         except (OSError, subprocess.TimeoutExpired) as exc:
             if proc is not None:
-                _close_and_wait(proc)
+                _abort_process(proc)
             remove_partial(tmp_path)
             raise MediaProcessingError(
                 f"falha ao executar ffmpeg: {exc}"

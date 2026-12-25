@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import math
 import os
 import subprocess
 import sys
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
+
+from .ffmpeg import kill_process_tree
 
 _STDERR_TAIL_LIMIT = 2000
 _FORCE_UV_VALUES = frozenset({"1", "true", "yes", "on"})
@@ -110,6 +113,24 @@ def _worker_error_payload(stdout: str) -> dict[str, Any] | None:
     return payload
 
 
+def _timeout_stderr(exc: subprocess.TimeoutExpired) -> str:
+    raw_stderr = exc.stderr
+    if isinstance(raw_stderr, bytes):
+        return raw_stderr.decode("utf-8", errors="replace")
+    return raw_stderr or ""
+
+
+def _drain_process_output(
+    process: subprocess.Popen[str],
+    timeout: float = 1.0,
+) -> tuple[str, str]:
+    try:
+        stdout, stderr = process.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return "", ""
+    return stdout or "", stderr or ""
+
+
 def run_worker_json(
     command: Sequence[str],
     *,
@@ -120,83 +141,104 @@ def run_worker_json(
     """Run a CLI worker without a shell and parse its strict JSON object output."""
     if not command:
         raise WorkerBridgeError(code="empty_command")
+    if not math.isfinite(timeout_sec) or timeout_sec <= 0.0:
+        raise WorkerBridgeError(code="invalid_timeout")
 
     env = dict(os.environ)
     env["PYTHONUTF8"] = "1"
     if env_extra:
         env.update(env_extra)
 
-    try:
-        completed = subprocess.run(
-            list(command),
-            cwd=cwd,
-            env=env,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout_sec,
-            check=False,
-        )
-    except subprocess.TimeoutExpired as exc:
-        raw_stderr = exc.stderr
-        stderr = (
-            raw_stderr.decode("utf-8", errors="replace")
-            if isinstance(raw_stderr, bytes)
-            else (raw_stderr or "")
-        )
-        raise WorkerBridgeError(
-            code="worker_timeout",
-            returncode=None,
-            stderr_tail=_stderr_tail(stderr),
-        ) from exc
-    except OSError as exc:
-        raise WorkerBridgeError(
-            code="worker_launch_failed",
-            returncode=None,
-            stderr_tail=str(exc),
-        ) from exc
+    popen_kwargs: dict[str, Any] = {
+        "cwd": cwd,
+        "env": env,
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+    }
+    if sys.platform == "win32":
+        popen_kwargs["creationflags"] = getattr(
+            subprocess, "CREATE_NO_WINDOW", 0
+        ) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    else:
+        popen_kwargs["start_new_session"] = True
 
-    stderr_tail = _stderr_tail(completed.stderr or "")
-    stdout_tail = _stderr_tail(completed.stdout or "")
-    if completed.returncode != 0:
-        error_payload = _worker_error_payload(completed.stdout or "")
-        if error_payload is not None:
-            raw_code = str(error_payload.get("error_code") or "").strip()
-            code = raw_code or "worker_failed"
-            raw_error = error_payload.get("error")
-            if raw_error is None:
-                raw_error = error_payload.get("message")
-            worker_error = str(raw_error).strip() if raw_error is not None else ""
+    process: subprocess.Popen[str] | None = None
+    try:
+        try:
+            process = subprocess.Popen(list(command), **popen_kwargs)
+        except OSError as exc:
             raise WorkerBridgeError(
-                code=code,
-                returncode=completed.returncode,
+                code="worker_launch_failed",
+                returncode=None,
+                stderr_tail=str(exc),
+            ) from exc
+        timed_out: subprocess.TimeoutExpired | None = None
+        stdout = ""
+        stderr = ""
+        try:
+            stdout, stderr = process.communicate(timeout=timeout_sec)
+        except subprocess.TimeoutExpired as exc:
+            timed_out = exc
+            kill_process_tree(process)
+        finally:
+            if timed_out is not None:
+                stdout, stderr = _drain_process_output(process)
+        if timed_out is not None:
+            raise WorkerBridgeError(
+                code="worker_timeout",
+                returncode=None,
+                stderr_tail=_stderr_tail(stderr or _timeout_stderr(timed_out)),
+            ) from timed_out
+        returncode = process.returncode
+        stderr_tail = _stderr_tail(stderr or "")
+        stdout_tail = _stderr_tail(stdout or "")
+        if returncode != 0:
+            error_payload = _worker_error_payload(stdout or "")
+            if error_payload is not None:
+                raw_code = str(error_payload.get("error_code") or "").strip()
+                code = raw_code or "worker_failed"
+                raw_error = error_payload.get("error")
+                if raw_error is None:
+                    raw_error = error_payload.get("message")
+                worker_error = str(raw_error).strip() if raw_error is not None else ""
+                raise WorkerBridgeError(
+                    code=code,
+                    returncode=returncode,
+                    stderr_tail=stderr_tail,
+                    worker_error_code=code,
+                    worker_error=worker_error,
+                    fix_hint=str(error_payload.get("fix_hint") or ""),
+                    stdout_tail=stdout_tail,
+                )
+            raise WorkerBridgeError(
+                code="worker_failed",
+                returncode=returncode,
                 stderr_tail=stderr_tail,
-                worker_error_code=code,
-                worker_error=worker_error,
-                fix_hint=str(error_payload.get("fix_hint") or ""),
                 stdout_tail=stdout_tail,
             )
-        raise WorkerBridgeError(
-            code="worker_failed",
-            returncode=completed.returncode,
-            stderr_tail=stderr_tail,
-            stdout_tail=stdout_tail,
-        )
 
-    try:
-        payload = json.loads(completed.stdout or "")
-    except (json.JSONDecodeError, TypeError) as exc:
-        raise WorkerBridgeError(
-            code="invalid_worker_json",
-            returncode=completed.returncode,
-            stderr_tail=stderr_tail,
-        ) from exc
+        try:
+            payload = json.loads(stdout or "")
+        except (json.JSONDecodeError, TypeError) as exc:
+            raise WorkerBridgeError(
+                code="invalid_worker_json",
+                returncode=returncode,
+                stderr_tail=stderr_tail,
+            ) from exc
 
-    if not isinstance(payload, dict):
-        raise WorkerBridgeError(
-            code="invalid_worker_json",
-            returncode=completed.returncode,
-            stderr_tail=stderr_tail,
-        )
-    return payload
+        if not isinstance(payload, dict):
+            raise WorkerBridgeError(
+                code="invalid_worker_json",
+                returncode=returncode,
+                stderr_tail=stderr_tail,
+            )
+        return payload
+    finally:
+        if process is not None:
+            for stream in (process.stdout, process.stderr):
+                if stream is not None:
+                    stream.close()

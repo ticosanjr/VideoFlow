@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import os
 import wave
 from pathlib import Path
+from uuid import uuid4
 
 import numpy as np
 from pydantic import BaseModel
@@ -167,17 +169,24 @@ def synthesize_sfx(
     spec = _preset_spec(str(preset))
     destination = Path(output_wav)
     destination.parent.mkdir(parents=True, exist_ok=True)
-    mono = _synthesize_signal(spec, int(sample_rate), int(seed))
-    peak = float(np.max(np.abs(mono))) if mono.size else 0.0
-    if peak > 0:
-        mono = mono * (_PEAK_LINEAR / peak)
-    scaled = np.clip(mono * 32767.0, -32768, 32767)
-    stereo = np.column_stack([scaled, scaled]).astype(np.int16)
-    with wave.open(str(destination), "wb") as wav_file:
-        wav_file.setnchannels(2)
-        wav_file.setsampwidth(2)
-        wav_file.setframerate(int(sample_rate))
-        wav_file.writeframes(stereo.tobytes())
+    tmp_path = destination.with_name(
+        f".{destination.stem}.{uuid4().hex}.tmp{destination.suffix}"
+    )
+    try:
+        mono = _synthesize_signal(spec, int(sample_rate), int(seed))
+        peak = float(np.max(np.abs(mono))) if mono.size else 0.0
+        if peak > 0:
+            mono = mono * (_PEAK_LINEAR / peak)
+        scaled = np.clip(mono * 32767.0, -32768, 32767)
+        stereo = np.column_stack([scaled, scaled]).astype(np.int16)
+        with wave.open(str(tmp_path), "wb") as wav_file:
+            wav_file.setnchannels(2)
+            wav_file.setsampwidth(2)
+            wav_file.setframerate(int(sample_rate))
+            wav_file.writeframes(stereo.tobytes())
+        os.replace(tmp_path, destination)
+    finally:
+        tmp_path.unlink(missing_ok=True)
     return destination
 
 

@@ -93,6 +93,16 @@ def normalize_loudness_2pass(
     sample_rate: int = 48000,
     pre_filter: str = "",
 ) -> dict[str, float]:
+    try:
+        normalized_sample_rate = int(sample_rate)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("invalid_loudness_params") from exc
+    if (
+        not math.isfinite(target_lufs)
+        or not math.isfinite(true_peak_dbtp)
+        or normalized_sample_rate <= 0
+    ):
+        raise ValueError("invalid_loudness_params")
     source = Path(source_path)
     output = Path(output_path)
     if not source.is_file():
@@ -140,10 +150,10 @@ def normalize_loudness_2pass(
                 f"measured_LRA={first['input_lra']}:"
                 f"measured_thresh={first['input_thresh']}:"
                 f"offset={first['target_offset']}:linear=true,"
-                f"aresample={sample_rate}"
+                f"aresample={normalized_sample_rate}"
             )
         else:
-            graph = f"{_pre_filter_prefix(pre_filter)}aresample={sample_rate}"
+            graph = f"{_pre_filter_prefix(pre_filter)}aresample={normalized_sample_rate}"
         run_ffmpeg_safe(
             [
                 ffmpeg,
@@ -155,7 +165,7 @@ def normalize_loudness_2pass(
                 "-c:a",
                 "pcm_s24le",
                 "-ar",
-                str(sample_rate),
+                str(normalized_sample_rate),
                 str(temporary),
             ],
             timeout=180.0,
@@ -179,7 +189,7 @@ def normalize_loudness_2pass(
                     correction_filter += (
                         f",alimiter=limit={true_peak_dbtp:.3f}dB:level=false"
                     )
-                correction_filter += f",aresample={sample_rate}"
+                correction_filter += f",aresample={normalized_sample_rate}"
                 run_ffmpeg_safe(
                     [
                         ffmpeg,
@@ -191,7 +201,7 @@ def normalize_loudness_2pass(
                         "-c:a",
                         "pcm_s24le",
                         "-ar",
-                        str(sample_rate),
+                        str(normalized_sample_rate),
                         str(corrected),
                     ],
                     timeout=180.0,
@@ -223,6 +233,12 @@ def read_wav_mono_float32(
         if nframes == 0 or channels <= 0:
             return np.empty(0, dtype=np.float32), frame_rate
         raw = handle.readframes(nframes)
+    frame_bytes = sample_width * channels
+    if frame_bytes > 0:
+        usable = len(raw) - (len(raw) % frame_bytes)
+        raw = raw[:usable]
+    if not raw:
+        return np.empty(0, dtype=np.float32), frame_rate
     if sample_width == 2:
         values = np.frombuffer(raw, dtype="<i2").astype(np.float32)
         values /= 32768.0

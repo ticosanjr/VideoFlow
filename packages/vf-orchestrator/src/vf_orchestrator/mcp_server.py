@@ -18,10 +18,11 @@ configure_mcp_stdio_guard_if_server(("vf-studio-mcp",), module_name=__name__)
 import argparse
 import json
 import sys
-from typing import Any
+from typing import Any, cast
 
 from fastmcp import FastMCP
 
+from vf_core.contracts import DecupProfile
 from vf_core.env import configure_clean_cli
 from vf_core.mcp_protocol import install_mcp_error_middleware
 from vf_core.results_audit import audit_results
@@ -41,6 +42,38 @@ def _error_payload(exc: BaseException) -> dict[str, Any]:
         "error_code": code,
         "message": str(exc),
     }
+
+
+class _InvalidModeError(ValueError):
+    code = "invalid_mode"
+
+
+def _run_error_report(mode: str, exc: BaseException) -> dict[str, Any]:
+    report = StudioRunReport(
+        ok=False,
+        mode=mode,
+        errors=[
+            {
+                "stage": "setup",
+                "code": str(getattr(exc, "code", "") or type(exc).__name__),
+                "message": str(exc),
+            }
+        ],
+    )
+    return report.model_dump(mode="json")
+
+
+_SAFE_MODES = frozenset(
+    {
+        "single",
+        "batch",
+        "batch_independent",
+        "multi_source",
+        "short_from_long",
+        "short_standalone",
+    }
+)
+_SAFE_DECUP_PROFILES = frozenset({"conservative", "balanced", "aggressive"})
 
 
 def _build_spec(
@@ -153,57 +186,53 @@ def studio_run_impl(
     workspace_root: str = "",
 ) -> dict[str, Any]:
     """Run the unified pipeline and return a ``StudioRunReport`` JSON dict."""
-    try:
-        spec = _build_spec(
-            mode=mode,
-            inputs=inputs,
-            output_dir=output_dir,
-            decup_engine=decup_engine,
-            decup_profile=decup_profile,
-            channel_profile=channel_profile,
-            recipe_slug=recipe_slug,
-            edit_plan_path=edit_plan_path,
-            planner_mode=planner_mode,
-            reuse_plan=reuse_plan,
-            stages=stages,
-            render_melt=render_melt,
-            aspect_preset=aspect_preset,
-            narrator_pip=narrator_pip,
-            narrator_pip_corner=narrator_pip_corner,
-            narrator_pip_source=narrator_pip_source,
-            auto_graphic=auto_graphic,
-            motion_template=motion_template,
-            max_broll_slots=max_broll_slots,
-            max_motion_fx=max_motion_fx,
-            max_sfx=max_sfx,
-            short_count=short_count,
-            shorts_captions=shorts_captions,
-            use_cache=use_cache,
-            vault_data_dir=vault_data_dir,
-            allow_external_fallback=allow_external_fallback,
-            audio_allow_external_fallback=audio_allow_external_fallback,
-            ab_primary=ab_primary,
-            source_job_state=source_job_state,
-            auto_approve_clean=auto_approve_clean,
-            strict_validation=strict_validation,
-            workspace_root=workspace_root,
+    normalized_mode = str(mode or "").strip().lower().replace("-", "_")
+    if normalized_mode not in _SAFE_MODES:
+        return _run_error_report(
+            str(mode),
+            _InvalidModeError(f"modo inválido: {mode!r}"),
         )
+    params: dict[str, Any] = {
+        "mode": normalized_mode,
+        "inputs": inputs,
+        "output_dir": output_dir,
+        "decup_engine": decup_engine,
+        "decup_profile": decup_profile,
+        "channel_profile": channel_profile,
+        "recipe_slug": recipe_slug,
+        "edit_plan_path": edit_plan_path,
+        "planner_mode": planner_mode,
+        "reuse_plan": reuse_plan,
+        "stages": stages,
+        "render_melt": render_melt,
+        "aspect_preset": aspect_preset,
+        "narrator_pip": narrator_pip,
+        "narrator_pip_corner": narrator_pip_corner,
+        "narrator_pip_source": narrator_pip_source,
+        "auto_graphic": auto_graphic,
+        "motion_template": motion_template,
+        "max_broll_slots": max_broll_slots,
+        "max_motion_fx": max_motion_fx,
+        "max_sfx": max_sfx,
+        "short_count": short_count,
+        "shorts_captions": shorts_captions,
+        "use_cache": use_cache,
+        "vault_data_dir": vault_data_dir,
+        "allow_external_fallback": allow_external_fallback,
+        "audio_allow_external_fallback": audio_allow_external_fallback,
+        "ab_primary": ab_primary,
+        "source_job_state": source_job_state,
+        "auto_approve_clean": auto_approve_clean,
+        "strict_validation": strict_validation,
+        "workspace_root": workspace_root,
+    }
+    try:
+        spec = _build_spec(**params)
         studio = StudioRunner(workspace_root=workspace_root or None)
         report = studio.run(spec, output_dir=output_dir or None)
         return report.model_dump(mode="json")
     except Exception as exc:  # noqa: BLE001 - MCP facade error boundary
-        report = StudioRunReport(
-            ok=False,
-            mode=mode,
-            errors=[
-                {
-                    "stage": "setup",
-                    "code": str(getattr(exc, "code", "") or type(exc).__name__),
-                    "message": str(exc),
-                }
-            ],
-        )
-        return report.model_dump(mode="json")
+        return _run_error_report(str(mode), exc)
 
 
 @mcp.tool
@@ -242,40 +271,7 @@ def studio_run(
     workspace_root: str = "",
 ) -> dict[str, Any]:
     """Run single, batch_independent or multi_source orchestration."""
-    return studio_run_impl(
-        mode=mode,
-        inputs=inputs,
-        output_dir=output_dir,
-        decup_engine=decup_engine,
-        decup_profile=decup_profile,
-        channel_profile=channel_profile,
-        recipe_slug=recipe_slug,
-        edit_plan_path=edit_plan_path,
-        planner_mode=planner_mode,
-        reuse_plan=reuse_plan,
-        stages=stages,
-        render_melt=render_melt,
-        aspect_preset=aspect_preset,
-        narrator_pip=narrator_pip,
-        narrator_pip_corner=narrator_pip_corner,
-        narrator_pip_source=narrator_pip_source,
-        auto_graphic=auto_graphic,
-        motion_template=motion_template,
-        max_broll_slots=max_broll_slots,
-        max_motion_fx=max_motion_fx,
-        max_sfx=max_sfx,
-        short_count=short_count,
-        shorts_captions=shorts_captions,
-        use_cache=use_cache,
-        vault_data_dir=vault_data_dir,
-        allow_external_fallback=allow_external_fallback,
-        audio_allow_external_fallback=audio_allow_external_fallback,
-        ab_primary=ab_primary,
-        source_job_state=source_job_state,
-        auto_approve_clean=auto_approve_clean,
-        strict_validation=strict_validation,
-        workspace_root=workspace_root,
-    )
+    return studio_run_impl(**locals())
 
 
 def studio_batch_impl(
@@ -350,12 +346,23 @@ def studio_compare_decup_impl(
     workspace_root: str = "",
 ) -> dict[str, Any]:
     """Compare vf-cut and vf-decup on the same video."""
+    normalized_profile = str(decup_profile or "").strip().lower()
+    if normalized_profile not in _SAFE_DECUP_PROFILES:
+        return {
+            "ok": False,
+            "error_code": "invalid_decup_profile",
+            "message": (
+                "decup_profile inválido: "
+                f"{decup_profile!r} "
+                "(use conservative, balanced ou aggressive)"
+            ),
+        }
     try:
         studio = StudioRunner(workspace_root=workspace_root or None)
         return studio.compare_decup(
             video_path,
             output_dir,
-            decup_profile=decup_profile,  # type: ignore[arg-type]
+            decup_profile=cast(DecupProfile, normalized_profile),
             channel_profile=channel_profile,
         )
     except Exception as exc:  # noqa: BLE001 - MCP error boundary
@@ -424,8 +431,11 @@ def studio_catalog_enum(
 
 def studio_capabilities_impl(workspace_root: str = "") -> dict[str, Any]:
     """Describe modes, stages, engines and individual MCP compatibility."""
-    studio = StudioRunner(workspace_root=workspace_root or None)
-    return studio.capabilities()
+    try:
+        studio = StudioRunner(workspace_root=workspace_root or None)
+        return studio.capabilities()
+    except Exception as exc:  # noqa: BLE001 - MCP error boundary
+        return _error_payload(exc)
 
 
 @mcp.tool

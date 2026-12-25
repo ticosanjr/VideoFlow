@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import Any, Literal, get_args
 
 from pydantic import (
@@ -112,16 +113,26 @@ def _require_param(params: dict[str, Any], key: str, template: str) -> Any:
     return value
 
 
+def _finite_number(value: Any) -> bool:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(float(value))
+    except (OverflowError, TypeError, ValueError):
+        return False
+
+
 def _validate_template_params(
     template: str,
     params: dict[str, Any],
 ) -> None:
     if template == "kpi_counter":
         value_to = _require_param(params, "value_to", template)
-        if isinstance(value_to, bool) or not isinstance(
-            value_to, (int, float)
-        ):
+        if not _finite_number(value_to):
             raise ValueError("invalid_template_param:kpi_counter:value_to")
+        value_from = params.get("value_from")
+        if value_from is not None and not _finite_number(value_from):
+            raise ValueError("invalid_template_param:kpi_counter:value_from")
     elif template == "bar_chart":
         bars = _require_param(params, "bars", template)
         if not isinstance(bars, list) or not bars:
@@ -132,9 +143,7 @@ def _validate_template_params(
             ):
                 raise ValueError("invalid_template_param:bar_chart:bars")
             value = bar.get("value")
-            if isinstance(value, bool) or not isinstance(
-                value, (int, float)
-            ):
+            if not _finite_number(value):
                 raise ValueError("invalid_template_param:bar_chart:bars")
     elif template == "lower_third":
         _require_param(params, "name", template)
@@ -149,6 +158,11 @@ def _validate_template_params(
         points = params.get("points")
         if not isinstance(points, list) or len(points) < 2:
             raise ValueError("line_chart_requires_two_points")
+        for point in points:
+            if not isinstance(point, dict) or "value" not in point:
+                raise ValueError("invalid_template_param:line_chart:points")
+            if not _finite_number(point.get("value")):
+                raise ValueError("invalid_template_param:line_chart:points")
     elif template == "donut_chart":
         _require_param(params, "title", template)
         slices = params.get("slices")
@@ -156,11 +170,12 @@ def _validate_template_params(
             raise ValueError("invalid_template_param:donut_chart:slices")
         total = 0.0
         for item in slices:
-            if isinstance(item, dict):
-                try:
-                    total += float(item.get("value") or 0.0)
-                except (TypeError, ValueError):
-                    continue
+            if not isinstance(item, dict):
+                raise ValueError("donut_chart_positive_values_required")
+            raw_value = item.get("value")
+            if not _finite_number(raw_value) or float(raw_value) < 0:
+                raise ValueError("donut_chart_positive_values_required")
+            total += float(raw_value)
         if total <= 0:
             raise ValueError("donut_chart_positive_values_required")
     elif template == "comparison_table":
@@ -168,7 +183,9 @@ def _validate_template_params(
         _require_param(params, "left_header", template)
         _require_param(params, "right_header", template)
         rows = _require_param(params, "rows", template)
-        if not isinstance(rows, list):
+        if not isinstance(rows, list) or any(
+            not isinstance(row, dict) for row in rows
+        ):
             raise ValueError(
                 "invalid_template_param:comparison_table:rows"
             )
@@ -224,7 +241,7 @@ def _validate_template_params(
 
 
 class MotionGraphicSpec(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     dock: MotionDockKind = "auto"
     template: MotionTemplateKind
@@ -270,7 +287,7 @@ class MotionGraphicSpec(BaseModel):
 
 
 class WebScrollSpec(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     url: str = Field(min_length=1)
     width: int = Field(default=1280, gt=0)
@@ -287,7 +304,7 @@ class WebScrollSpec(BaseModel):
 
 
 class TextBehindSpec(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     start_sec: float = Field(ge=0.0)
     end_sec: float = Field(gt=0.0)
@@ -305,7 +322,7 @@ class TextBehindSpec(BaseModel):
 
 
 class Perspective25DSpec(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     preset: PerspectivePreset = "tilt_left"
     corners: KdenliveCornersSpec | None = None
@@ -319,7 +336,7 @@ class Perspective25DSpec(BaseModel):
 
 
 class CameraFxSuggestion(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     start_sec: float = Field(ge=0.0)
     end_sec: float = Field(gt=0.0)
@@ -338,7 +355,7 @@ class CameraFxSuggestion(BaseModel):
 
 
 class MotionPlacement(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     asset_id: str = Field(
         default="", pattern=r"^[a-zA-Z0-9_-]{0,64}$"
@@ -457,7 +474,7 @@ class MotionPlacement(BaseModel):
 class MotionRenderManifest(BaseModel):
     """Manifest entry recorded for rendered motion assets."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     path: str = ""
     template: str = ""
@@ -471,7 +488,7 @@ class MotionRenderManifest(BaseModel):
 
 
 class MotionApplyResult(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     output_dir: str = ""
     kdenlive_path: str = ""

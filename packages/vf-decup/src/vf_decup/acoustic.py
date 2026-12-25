@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 from dataclasses import dataclass
 
@@ -42,9 +43,23 @@ def compute_rms_and_hf_10ms(
     high_hz: float = 7500.0,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Compute broadband and fricative-band 10 ms envelopes in one pass."""
+    try:
+        low_value = float(low_hz)
+        high_value = float(high_hz)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("invalid_band_limits") from exc
+    if (
+        not math.isfinite(low_value)
+        or not math.isfinite(high_value)
+        or low_value < 0.0
+        or high_value < 0.0
+    ):
+        raise ValueError("invalid_band_limits")
     audio = np.asarray(audio_16k, dtype=np.float64)
     if audio.ndim != 1:
         raise ValueError("audio_16k must be a 1-D array")
+    if not bool(np.isfinite(audio).all()):
+        audio = np.nan_to_num(audio, nan=0.0, posinf=0.0, neginf=0.0)
     if audio.size < BIN_SAMPLES_16K:
         empty = np.empty(0, dtype=np.float64)
         return empty, empty.copy()
@@ -53,10 +68,10 @@ def compute_rms_and_hf_10ms(
     frames = audio[:usable].reshape(-1, BIN_SAMPLES_16K)
     window = np.hanning(BIN_SAMPLES_16K)
     bin_hz = ANALYSIS_RATE / BIN_SAMPLES_16K
-    low_bin = max(0, int(np.ceil(low_hz / bin_hz)))
+    low_bin = max(0, int(np.ceil(low_value / bin_hz)))
     high_bin = min(
         BIN_SAMPLES_16K // 2,
-        int(np.floor(high_hz / bin_hz)),
+        int(np.floor(high_value / bin_hz)),
     )
     denominator = BIN_SAMPLES_16K * float(np.sum(window * window))
 
@@ -126,6 +141,17 @@ def _fallback_valley(start_sec: float, end_sec: float) -> ValleyMidpoint:
     )
 
 
+def find_true_runs(mask: np.ndarray) -> list[tuple[int, int]]:
+    mask_bool = np.asarray(mask, dtype=bool).reshape(-1)
+    if mask_bool.size == 0:
+        return []
+    padded = np.concatenate(([False], mask_bool, [False]))
+    diff = np.diff(padded.view(np.int8))
+    starts = np.flatnonzero(diff == 1)
+    ends = np.flatnonzero(diff == -1)
+    return list(zip(starts.tolist(), ends.tolist(), strict=True))
+
+
 def find_valley_midpoint(
     rms_db_10ms: np.ndarray,
     start_sec: float,
@@ -152,16 +178,10 @@ def find_valley_midpoint(
 
     min_db = float(np.min(window))
     low = window <= min_db + 2.0
-    runs: list[tuple[int, int]] = []
-    run_start: int | None = None
-    for index, is_low in enumerate(low):
-        if is_low and run_start is None:
-            run_start = index
-        elif not is_low and run_start is not None:
-            runs.append((run_start, index - 1))
-            run_start = None
-    if run_start is not None:
-        runs.append((run_start, len(low) - 1))
+    runs = [
+        (run_start, run_end - 1)
+        for run_start, run_end in find_true_runs(low)
+    ]
     if not runs:
         return _fallback_valley(start_sec, end_sec)
 
@@ -256,14 +276,25 @@ def expand_word_acoustic_bounds(
         raise ValueError("rms_db_10ms must be a 1-D array")
     if hf_rms.ndim != 1:
         raise ValueError("hf_rms_db_10ms must be a 1-D array")
+    if isinstance(media_samples, bool) or int(media_samples) < 0:
+        raise ValueError("media_samples must be >= 0")
     vad: np.ndarray | None = None
     if vad_probs_10ms is not None:
         vad = np.asarray(vad_probs_10ms, dtype=np.float64)
         if vad.ndim != 1:
             raise ValueError("vad_probs_10ms must be a 1-D array")
-
-    rms_threshold = float(noise_floor_db) + RMS_ACTIVE_MARGIN_DB
-    hf_threshold = float(hf_noise_floor_db) + HF_ACTIVE_MARGIN_DB
+    try:
+        floor_value = float(noise_floor_db)
+    except (TypeError, ValueError):
+        floor_value = float("nan")
+    try:
+        hf_floor_value = float(hf_noise_floor_db)
+    except (TypeError, ValueError):
+        hf_floor_value = float("nan")
+    floor_db = floor_value if math.isfinite(floor_value) else -65.0
+    hf_floor_db = hf_floor_value if math.isfinite(hf_floor_value) else -75.0
+    rms_threshold = floor_db + RMS_ACTIVE_MARGIN_DB
+    hf_threshold = hf_floor_db + HF_ACTIVE_MARGIN_DB
 
     left_limit_bins = max(0, int(max_expand_left_ms) // 10)
     right_limit_bins = max(0, int(max_expand_right_ms) // 10)
@@ -363,6 +394,26 @@ def _rms_activity(rms_db_10ms: np.ndarray) -> np.ndarray:
     return np.isfinite(values) & (values > floor)
 
 
+def _positive_threshold(value: float, name: str) -> float:
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} must be positive") from exc
+    if not math.isfinite(parsed) or parsed <= 0.0:
+        raise ValueError(f"{name} must be positive")
+    return parsed
+
+
+def _finite_nonnegative(value: float, name: str) -> float:
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} must be finite and >= 0") from exc
+    if not math.isfinite(parsed) or parsed < 0.0:
+        raise ValueError(f"{name} must be finite and >= 0")
+    return parsed
+
+
 def clamp_stretched_word_bounds(
     words: Sequence[WordNode],
     rms_db_10ms: np.ndarray,
@@ -377,6 +428,14 @@ def clamp_stretched_word_bounds(
     O piso de fala é ``percentile(rms, 10) + 8 dB``. Áudio completamente
     silencioso (ou uniforme) retorna as palavras inalteradas.
     """
+    tail_threshold = _positive_threshold(
+        tail_silence_threshold_ms,
+        "tail_silence_threshold_ms",
+    )
+    release_margin = _finite_nonnegative(
+        release_margin_sec,
+        "release_margin_sec",
+    )
     items = list(words)
     if not items:
         return items
@@ -384,9 +443,9 @@ def clamp_stretched_word_bounds(
     if active.size == 0 or not bool(np.any(active)):
         return items
     threshold_bins = max(
-        1, int(np.ceil(tail_silence_threshold_ms / 10.0))
+        1, int(np.ceil(tail_threshold / 10.0))
     )
-    release_samples = int(round(release_margin_sec * SAMPLE_RATE))
+    release_samples = int(round(release_margin * SAMPLE_RATE))
     min_samples = max(1, int(round(min_word_ms * SAMPLE_RATE / 1000.0)))
     result: list[WordNode] = []
     for word in items:
@@ -439,6 +498,15 @@ def trim_dead_tail_bounds(
     fade_ms: int = DEAD_TAIL_FADE_MS,
 ) -> tuple[int, int, int]:
     """Aparar cauda morta >= threshold; retorna ``(start, end, fade)``."""
+    dead_threshold = _positive_threshold(
+        dead_tail_threshold_ms,
+        "dead_tail_threshold_ms",
+    )
+    release_margin = _finite_nonnegative(
+        release_margin_sec,
+        "release_margin_sec",
+    )
+    fade_value = _finite_nonnegative(fade_ms, "fade_ms")
     start = max(0, int(start_sample))
     end = int(end_sample)
     if end <= start:
@@ -455,10 +523,10 @@ def trim_dead_tail_bounds(
         return start, end, 0
     last_active = first_bin + int(active_indices[-1])
     trailing_bins = (end_bin - 1) - last_active
-    if trailing_bins * 10 < dead_tail_threshold_ms:
+    if trailing_bins * 10 < dead_threshold:
         return start, end, 0
     new_end = (last_active + 1) * BIN_SAMPLES_48K + int(
-        round(release_margin_sec * SAMPLE_RATE)
+        round(release_margin * SAMPLE_RATE)
     )
     new_end = max(start + 1, min(end, new_end))
     if media_samples is not None:
@@ -466,7 +534,7 @@ def trim_dead_tail_bounds(
     if new_end >= end:
         return start, end, 0
     fade_samples = min(
-        int(round(fade_ms * SAMPLE_RATE / 1000.0)),
+        int(round(fade_value * SAMPLE_RATE / 1000.0)),
         max(0, new_end - start),
     )
     return start, new_end, fade_samples

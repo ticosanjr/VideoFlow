@@ -21,8 +21,32 @@ from vf_core.themes import BrandTheme, hex_to_ass_color
 ASS_COLOR_PATTERN = r"^&H[0-9A-Fa-f]{8}$"
 
 
+def _sanitize_ass_field(value: str, fallback: str = "Arial") -> str:
+    cleaned = (
+        str(value or "")
+        .replace(",", " ")
+        .replace("\r", " ")
+        .replace("\n", " ")
+        .strip()
+    )
+    if cleaned:
+        return cleaned
+    fallback_cleaned = (
+        str(fallback or "")
+        .replace(",", " ")
+        .replace("\r", " ")
+        .replace("\n", " ")
+        .strip()
+    )
+    return fallback_cleaned or "Arial"
+
+
 class CaptionStylePreset(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
+    model_config = ConfigDict(
+        extra="forbid",
+        frozen=True,
+        allow_inf_nan=False,
+    )
 
     name: str = Field(min_length=1)
     orientation: Literal["16:9", "9:16"]
@@ -1158,11 +1182,19 @@ def apply_theme_to_preset(
     theme: BrandTheme,
 ) -> CaptionStylePreset:
     """Recolor the active word and prefer the theme caption font."""
-    fallbacks = [theme.caption_font] + [
-        font for font in preset.font_fallbacks if font != theme.caption_font
+    safe_preset_font = _sanitize_ass_field(preset.font_name)
+    theme_font = _sanitize_ass_field(
+        theme.caption_font,
+        fallback=safe_preset_font,
+    )
+    fallbacks = [theme_font] + [
+        _sanitize_ass_field(font, fallback=safe_preset_font)
+        for font in preset.font_fallbacks
+        if _sanitize_ass_field(font, fallback=safe_preset_font) != theme_font
     ]
     return preset.model_copy(
         update={
+            "font_name": safe_preset_font,
             "active_ass_color": hex_to_ass_color(theme.caption_active_hex),
             "font_fallbacks": tuple(fallbacks),
         }
@@ -1228,10 +1260,12 @@ _FONT_ALIASES = {
 def _font_roots() -> list[Path]:
     home = Path.home()
     if sys.platform == "win32":
-        return [
-            Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts",
-            Path(os.environ.get("LOCALAPPDATA", "")) / "Microsoft/Windows/Fonts",
-        ]
+        windows_dir = os.environ.get("WINDIR", "").strip() or "C:/Windows"
+        roots = [Path(windows_dir) / "Fonts"]
+        local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
+        if local_app_data:
+            roots.append(Path(local_app_data) / "Microsoft/Windows/Fonts")
+        return roots
     if sys.platform == "darwin":
         return [
             Path("/System/Library/Fonts"),
@@ -1250,12 +1284,23 @@ def _font_roots() -> list[Path]:
 def _installed_font_keys() -> frozenset[str]:
     keys: set[str] = set()
     for root in _font_roots():
-        if not root.is_dir():
-            continue
-        for path in root.rglob("*"):
-            if path.suffix.lower() not in {".ttf", ".ttc", ".otf"}:
+        try:
+            if not root.is_dir():
                 continue
-            keys.add(path.stem.casefold().replace(" ", "").replace("-", ""))
+        except OSError:
+            continue
+        try:
+            for path in root.rglob("*"):
+                try:
+                    if path.suffix.lower() not in {".ttf", ".ttc", ".otf"}:
+                        continue
+                    keys.add(
+                        path.stem.casefold().replace(" ", "").replace("-", "")
+                    )
+                except OSError:
+                    continue
+        except (OSError, PermissionError):
+            continue
     return frozenset(keys)
 
 

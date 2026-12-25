@@ -23,7 +23,7 @@ ShortSourceMode = Literal["from_long_job", "standalone_vertical"]
 
 
 class ShortHookCandidate(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     start_sec: float = Field(ge=0.0)
     end_sec: float = Field(gt=0.0)
@@ -45,7 +45,7 @@ class ShortHookCandidate(BaseModel):
 
 
 class FaceTrackPoint(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     time_sec: float = Field(ge=0.0)
     cx: float = Field(ge=0.0, le=1.0)
@@ -57,7 +57,7 @@ class FaceTrackPoint(BaseModel):
 
 
 class ShortCreateResult(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     short_name: str = ""
     output_dir: str = ""
@@ -88,3 +88,9 @@ class ShortCreateResult(BaseModel):
     pip_segments_count: int = Field(default=0, ge=0)
     layout_notes: list[str] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _check_bounds(self) -> ShortCreateResult:
+        if self.end_sec > 0.0 and self.end_sec < self.start_sec:
+            raise ValueError("short_result_invalid_bounds")
+        return self

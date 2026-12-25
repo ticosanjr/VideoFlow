@@ -25,6 +25,13 @@ def _print(payload: dict[str, Any]) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    try:
+        return _main(argv)
+    except BrokenPipeError:
+        return 0
+
+
+def _main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="vf-shorts")
     subparsers = parser.add_subparsers(dest="command", required=True)
 

@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import math
+import os
 import wave
 from pathlib import Path
+from uuid import uuid4
 
 import numpy as np
 from pydantic import BaseModel
@@ -176,36 +179,43 @@ def synthesize_music(
         raise ValueError("sample_rate deve ser > 0")
     spec = _preset_spec(str(preset))
     duration = float(spec.duration_sec if duration_sec is None else duration_sec)
-    if duration <= 0:
-        raise ValueError("duration_sec deve ser > 0")
+    if not math.isfinite(duration) or duration <= 0.0:
+        raise ValueError("duration_sec deve ser finito e > 0")
     destination = Path(output_wav)
     destination.parent.mkdir(parents=True, exist_ok=True)
-    mono = _synthesize_mono(spec, duration, int(sample_rate), int(seed))
+    tmp_path = destination.with_name(
+        f".{destination.stem}.{uuid4().hex}.tmp{destination.suffix}"
+    )
+    try:
+        mono = _synthesize_mono(spec, duration, int(sample_rate), int(seed))
 
-    # Fade de 50ms nas bordas para loop limpo.
-    fade_frames = min(int(0.05 * int(sample_rate)), mono.size // 2)
-    if fade_frames > 0:
-        ramp = np.linspace(0.0, 1.0, fade_frames)
-        mono[:fade_frames] *= ramp
-        mono[-fade_frames:] *= ramp[::-1]
+        # Fade de 50ms nas bordas para loop limpo.
+        fade_frames = min(int(0.05 * int(sample_rate)), mono.size // 2)
+        if fade_frames > 0:
+            ramp = np.linspace(0.0, 1.0, fade_frames)
+            mono[:fade_frames] *= ramp
+            mono[-fade_frames:] *= ramp[::-1]
 
-    peak = float(np.max(np.abs(mono))) if mono.size else 0.0
-    if peak > 0:
-        mono = mono * (_PEAK_LINEAR / peak)
+        peak = float(np.max(np.abs(mono))) if mono.size else 0.0
+        if peak > 0:
+            mono = mono * (_PEAK_LINEAR / peak)
 
-    if spec.preset in ("calm-ambient", "dark-tension"):
-        delay = int(0.008 * int(sample_rate))
-        right = np.roll(mono, delay)
-    else:
-        right = mono
-    scaled_left = np.clip(mono * 32767.0, -32768, 32767)
-    scaled_right = np.clip(right * 32767.0, -32768, 32767)
-    stereo = np.column_stack([scaled_left, scaled_right]).astype(np.int16)
-    with wave.open(str(destination), "wb") as wav_file:
-        wav_file.setnchannels(2)
-        wav_file.setsampwidth(2)
-        wav_file.setframerate(int(sample_rate))
-        wav_file.writeframes(stereo.tobytes())
+        if spec.preset in ("calm-ambient", "dark-tension"):
+            delay = int(0.008 * int(sample_rate))
+            right = np.roll(mono, delay)
+        else:
+            right = mono
+        scaled_left = np.clip(mono * 32767.0, -32768, 32767)
+        scaled_right = np.clip(right * 32767.0, -32768, 32767)
+        stereo = np.column_stack([scaled_left, scaled_right]).astype(np.int16)
+        with wave.open(str(tmp_path), "wb") as wav_file:
+            wav_file.setnchannels(2)
+            wav_file.setsampwidth(2)
+            wav_file.setframerate(int(sample_rate))
+            wav_file.writeframes(stereo.tobytes())
+        os.replace(tmp_path, destination)
+    finally:
+        tmp_path.unlink(missing_ok=True)
     return destination
 
 

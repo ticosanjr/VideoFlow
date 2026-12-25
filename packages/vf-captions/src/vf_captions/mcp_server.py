@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from fastmcp import FastMCP
+from pydantic import ValidationError
 from vf_core import __version__ as vf_core_version
 from vf_core.contracts import (
     EditedTranscript,
@@ -28,7 +29,6 @@ from vf_core.env import configure_clean_cli
 from vf_core.mcp_common import (
     base_media_health,
     build_tool_guard,
-    load_job_transcript,
 )
 from vf_core.mcp_protocol import install_mcp_error_middleware
 from vf_core.profiles import load_channel_profile
@@ -60,6 +60,20 @@ _FIX_HINTS = {
     "overlapping_caption_ranges": ("Envie ranges sem sobreposição, ordenados por start_sec."),
     "missing_caption_ranges": ("Informe ranges=[...] ou use caption_mode full/first_30s/smart."),
     "invalid_first_seconds": "Use first_seconds > 0.",
+    "invalid_caption_size": "Use caption_size pequena, media ou grande.",
+    "invalid_caption_position": "Use caption_position bottom, lower_third ou center.",
+    "invalid_highlight_mode": "Use highlight_mode active_word ou karaoke_fill.",
+    "invalid_align_mode": "Use align_words off, auto ou ctc.",
+    "invalid_smart_params": ("Revise os parâmetros numéricos do seletor smart."),
+    "invalid_chunker_params": (
+        "Revise tail_linger/min_last_word/expansão e limites de linha."
+    ),
+    "invalid_replay_spec": (
+        "Regere as legendas; replay_spec contém chave ou tipo inválido."
+    ),
+    "captions_replay_spec_missing": (
+        "Gere as legendas uma vez para gravar o replay_spec em manifests/captions.json."
+    ),
     "aligner_unavailable": ("Instale vf-captions[align] ou use align_words off/auto."),
     "empty_ass_events": ("Ajuste os ranges/preset: nenhuma palavra caiu nas faixas."),
     "transcript_not_found": (
@@ -103,40 +117,47 @@ def _read_transcript(path: Path) -> EditedTranscript:
         raise ValueError("invalid_transcript_schema") from exc
 
 
-def _suggest_transcript(
+def _load_transcript_and_job(
     job_state_path: str,
     video_path: str,
     transcript_path: str,
-) -> EditedTranscript:
+) -> tuple[EditedTranscript, JobState | None, Path | None]:
     if not job_state_path and not video_path:
         raise ValueError("missing_caption_input")
     if job_state_path:
-        if not transcript_path:
-            loaded = load_job_transcript(job_state_path)
-            if loaded is not None:
-                return loaded
         job_path = Path(job_state_path).expanduser()
-        job = read_json_model(job_path, JobState)
-        raw = transcript_path or job.edited_transcript_path
+        job: JobState | None = None
+        try:
+            job = read_json_model(job_path, JobState)
+        except (OSError, ValueError, ValidationError):
+            if not transcript_path:
+                raise
+        raw = transcript_path or (
+            job.edited_transcript_path if job is not None else ""
+        )
         if not raw:
             raise FileNotFoundError("transcript_not_found")
         path = Path(raw).expanduser()
         if not path.is_absolute():
             candidate = job_path.parent / path
-            if not candidate.is_file() and str(job.project_dir).strip():
+            if (
+                not candidate.is_file()
+                and job is not None
+                and str(job.project_dir).strip()
+            ):
                 fallback = Path(job.project_dir).expanduser() / path
                 if fallback.is_file():
                     candidate = fallback
             path = candidate
-        return _read_transcript(path)
+        return _read_transcript(path), job, job_path
     video = Path(video_path).expanduser().resolve()
     if transcript_path:
-        return _read_transcript(Path(transcript_path).expanduser())
+        return _read_transcript(Path(transcript_path).expanduser()), None, None
     transcript, _ = resolve_transcript(
         video,
         work_dir=video.parent,
     )
-    return transcript
+    return transcript, None, None
 
 
 @tool_guard
@@ -369,38 +390,41 @@ def captions_suggest_smart_impl(
     style_rotation: list[str] | None = None,
 ) -> dict[str, Any]:
     """Suggest smart caption moments without writing project files."""
-    transcript = _suggest_transcript(
+    transcript, job, job_path = _load_transcript_and_job(
         job_state_path,
         video_path,
         transcript_path,
     )
     suggest_kwargs: dict[str, Any] = {}
-    if job_state_path:
-        _job_path = Path(job_state_path).expanduser()
-        try:
-            _job = read_json_model(_job_path, JobState)
-        except Exception:  # noqa: BLE001 - windows are best-effort
-            _job = None
-        if _job is not None:
-            _profile = None
-            _profile_name = str(getattr(_job, "channel_profile", "") or "")
-            if _profile_name:
-                try:
-                    _profile = load_channel_profile(
-                        _profile_name,
-                        search_from=_job_path.resolve().parent,
-                    )
-                except Exception:  # noqa: BLE001 - unknown profile: defaults
-                    _profile = None
-            if _profile is not None:
-                suggest_kwargs["captions_per_minute"] = _profile.smart_captions_per_min
-            suggest_kwargs["blocked_windows"] = _occupancy_windows(
-                _job, _job_path, ("V3", "V4"), "motion"
+    if job is not None and job_path is not None:
+        profile = None
+        profile_name = str(getattr(job, "channel_profile", "") or "")
+        if profile_name:
+            try:
+                profile = load_channel_profile(
+                    profile_name,
+                    search_from=job_path.resolve().parent,
+                )
+            except (OSError, ValueError, ValidationError):
+                profile = None
+        if profile is not None:
+            suggest_kwargs["captions_per_minute"] = (
+                profile.smart_captions_per_min
             )
-            _allow_over = bool(getattr(_profile, "captions_allow_over_broll", False))
-            suggest_kwargs["soft_windows"] = (
-                [] if _allow_over else _occupancy_windows(_job, _job_path, ("V2",), "broll")
-            )
+        suggest_kwargs["blocked_windows"] = _occupancy_windows(
+            job,
+            job_path,
+            ("V3", "V4"),
+            "motion",
+        )
+        allow_over = bool(
+            getattr(profile, "captions_allow_over_broll", False)
+        )
+        suggest_kwargs["soft_windows"] = (
+            []
+            if allow_over
+            else _occupancy_windows(job, job_path, ("V2",), "broll")
+        )
     moments = select_smart_caption_ranges(
         transcript,
         hook_window_sec=hook_window_sec,

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import math
 import re
+from bisect import bisect_left, bisect_right
 from collections.abc import Callable, Sequence
 
 from vf_core.contracts import EditedSentence, EditedTranscript
@@ -62,6 +64,9 @@ _CTA_PATTERNS = (
     "compartilha",
     "comenta aqui",
     "clica no link",
+)
+_FOLDED_CTA_PATTERNS = tuple(
+    fold_text(pattern).casefold() for pattern in _CTA_PATTERNS
 )
 _CTA_PENALTY = 2.5
 _SCREEN_OPEN_FACE_BONUS = 0.35
@@ -173,10 +178,102 @@ def _score_window(
         score += 1.0
         signals.append("tech_or_entity")
     folded_text = fold_text(text).casefold()
-    if any(fold_text(pattern).casefold() in folded_text for pattern in _CTA_PATTERNS):
+    if any(pattern in folded_text for pattern in _FOLDED_CTA_PATTERNS):
         score -= _CTA_PENALTY
         signals.append("cta_penalty")
     return score, signals, screen
+
+
+_IndexedSegment = tuple[float, float, bool, bool, bool, int]
+
+
+class _SceneIndex:
+    def __init__(self, scene_map: SceneMap) -> None:
+        indexed: list[_IndexedSegment] = [
+            (
+                float(segment.start_sec),
+                float(segment.end_sec),
+                bool(segment.has_face),
+                bool(segment.in_corner),
+                bool(segment.is_screen_recording),
+                index,
+            )
+            for index, segment in enumerate(scene_map.segments)
+        ]
+        self._is_sorted = all(
+            indexed[index][0] <= indexed[index + 1][0]
+            for index in range(len(indexed) - 1)
+        )
+        self._segments = sorted(indexed, key=lambda item: item[0])
+        self._starts = [item[0] for item in self._segments]
+        prefix_max_end: list[float] = []
+        max_end = float("-inf")
+        for _start, end, _face, _pip, _screen, _index in self._segments:
+            if end > max_end:
+                max_end = end
+            prefix_max_end.append(max_end)
+        self._prefix_max_end = prefix_max_end
+
+    def _overlap_bounds(self, start_sec: float, end_sec: float) -> tuple[int, int]:
+        if not self._segments or end_sec <= start_sec:
+            return 0, 0
+        right = bisect_left(self._starts, end_sec)
+        left = bisect_right(self._prefix_max_end, start_sec)
+        if left >= right:
+            return 0, 0
+        return left, right
+
+    def scene_ratios(
+        self,
+        start_sec: float,
+        end_sec: float,
+    ) -> tuple[float, float, float]:
+        total = max(0.0, end_sec - start_sec)
+        if total <= 0:
+            return 0.0, 0.0, 0.0
+        if not (math.isfinite(start_sec) and math.isfinite(end_sec)):
+            return 0.0, 0.0, 0.0
+        left, right = self._overlap_bounds(start_sec, end_sec)
+        if left >= right:
+            return 0.0, 0.0, 0.0
+        face = pip = screen = 0.0
+        if self._is_sorted:
+            ordered = self._segments
+            indices = range(left, right)
+        else:
+            ordered = sorted(
+                self._segments[left:right],
+                key=lambda item: item[5],
+            )
+            indices = range(len(ordered))
+        for index in indices:
+            seg_start, seg_end, has_face, in_corner, is_screen, _orig = ordered[index]
+            overlap = min(end_sec, seg_end) - max(start_sec, seg_start)
+            if overlap <= 0:
+                continue
+            if has_face:
+                face += overlap
+            if in_corner:
+                pip += overlap
+            if is_screen:
+                screen += overlap
+        return (
+            min(1.0, max(0.0, round(face / total, 6))),
+            min(1.0, max(0.0, round(pip / total, 6))),
+            min(1.0, max(0.0, round(screen / total, 6))),
+        )
+
+    def opens_with_face(self, start_sec: float, end_sec: float) -> bool:
+        if not (math.isfinite(start_sec) and math.isfinite(end_sec)):
+            return False
+        left, right = self._overlap_bounds(start_sec, end_sec)
+        for index in range(left, right):
+            seg_start, seg_end, has_face, _in_corner, _is_screen, _orig = (
+                self._segments[index]
+            )
+            if has_face and min(end_sec, seg_end) > max(start_sec, seg_start):
+                return True
+        return False
 
 
 def _scene_ratios(
@@ -185,28 +282,7 @@ def _scene_ratios(
     end_sec: float,
 ) -> tuple[float, float, float]:
     """Overlap-weighted (face, PiP-corner, screen) ratios."""
-    total = max(0.0, end_sec - start_sec)
-    if total <= 0:
-        return 0.0, 0.0, 0.0
-    face = pip = screen = 0.0
-    for segment in scene_map.segments:
-        overlap = max(
-            0.0,
-            min(end_sec, float(segment.end_sec)) - max(start_sec, float(segment.start_sec)),
-        )
-        if overlap <= 0:
-            continue
-        if segment.has_face:
-            face += overlap
-        if segment.in_corner:
-            pip += overlap
-        if segment.is_screen_recording:
-            screen += overlap
-    return (
-        min(1.0, max(0.0, round(face / total, 6))),
-        min(1.0, max(0.0, round(pip / total, 6))),
-        min(1.0, max(0.0, round(screen / total, 6))),
-    )
+    return _SceneIndex(scene_map).scene_ratios(start_sec, end_sec)
 
 
 def _candidate(
@@ -215,13 +291,17 @@ def _candidate(
     end_sec: float,
     text: str,
     scene_map: SceneMap | None = None,
+    scene_index: _SceneIndex | None = None,
 ) -> ShortHookCandidate:
     score, signals, screen = _score_window(text, start_sec=start_sec)
     layout: ShortLayout = "screen_speaker_split" if screen else "full_face"
     ratios: tuple[float, float, float] | None = None
     framing_warning = ""
-    if scene_map is not None:
-        ratios = _scene_ratios(scene_map, start_sec, end_sec)
+    index = scene_index
+    if index is None and scene_map is not None:
+        index = _SceneIndex(scene_map)
+    if index is not None:
+        ratios = index.scene_ratios(start_sec, end_sec)
         _face_ratio, pip_ratio, screen_ratio = ratios
         if pip_ratio > 0.0:
             score -= 1.0 + 3.0 * pip_ratio
@@ -231,12 +311,7 @@ def _candidate(
             layout = "screen_speaker_split"
         if layout == "screen_speaker_split":
             open_end = min(end_sec, start_sec + _SCREEN_OPEN_WINDOW_SEC)
-            opens_with_face = any(
-                segment.has_face
-                and min(open_end, float(segment.end_sec)) > max(start_sec, float(segment.start_sec))
-                for segment in scene_map.segments
-            )
-            if opens_with_face:
+            if index.opens_with_face(start_sec, open_end):
                 score += _SCREEN_OPEN_FACE_BONUS
                 signals.append("screen_open_face_bonus")
     return ShortHookCandidate(
@@ -263,7 +338,12 @@ def _normalize_exclude_windows(
             start, end = float(raw[0]), float(raw[1])
         except (TypeError, ValueError, IndexError):
             continue
-        if start >= 0.0 and end > start:
+        if (
+            math.isfinite(start)
+            and math.isfinite(end)
+            and start >= 0.0
+            and end > start
+        ):
             normalized.append((start, end))
     return sorted(normalized)
 
@@ -281,6 +361,23 @@ def _exclude_overlap_ratio(
         )
         total += overlap
     return total / duration
+
+
+def _windows_violate_separation(
+    a_start: float,
+    a_end: float,
+    b_start: float,
+    b_end: float,
+    separation: float,
+) -> bool:
+    if a_start < b_end and a_end > b_start:
+        return True
+    if separation > 0:
+        if a_start >= b_end and a_start - b_end < separation:
+            return True
+        if b_start >= a_end and b_start - a_end < separation:
+            return True
+    return False
 
 
 def _select_hooks_with_exclusions(
@@ -302,27 +399,16 @@ def _select_hooks_with_exclusions(
             break
         if not fits(candidate, selected, selection_sep):
             continue
-        blocked_ok = True
-        for win_start, win_end in blocked:
-            if (
-                candidate.start_sec < win_end
-                and candidate.end_sec > win_start
-            ):
-                blocked_ok = False
-                break
-            if (
-                candidate.end_sec <= win_start
-                and win_start - candidate.end_sec < selection_sep
-            ):
-                blocked_ok = False
-                break
-            if (
-                win_end <= candidate.start_sec
-                and candidate.start_sec - win_end < selection_sep
-            ):
-                blocked_ok = False
-                break
-        if not blocked_ok:
+        if any(
+            _windows_violate_separation(
+                candidate.start_sec,
+                candidate.end_sec,
+                win_start,
+                win_end,
+                selection_sep,
+            )
+            for win_start, win_end in blocked
+        ):
             continue
         selected.append(candidate)
         blocked.append((candidate.start_sec, candidate.end_sec))
@@ -339,8 +425,13 @@ def _select_hooks_with_exclusions(
             if not fits(candidate, selected, 0.0):
                 continue
             if any(
-                candidate.start_sec < win_end
-                and candidate.end_sec > win_start
+                _windows_violate_separation(
+                    candidate.start_sec,
+                    candidate.end_sec,
+                    win_start,
+                    win_end,
+                    0.0,
+                )
                 for win_start, win_end in blocked
             ):
                 continue
@@ -379,6 +470,108 @@ def _select_hooks_with_exclusions(
     return sorted(selected, key=lambda item: item.start_sec)
 
 
+def _fits(
+    candidate: ShortHookCandidate,
+    chosen_list: list[ShortHookCandidate],
+    separation: float,
+) -> bool:
+    return not any(
+        _windows_violate_separation(
+            candidate.start_sec,
+            candidate.end_sec,
+            chosen.start_sec,
+            chosen.end_sec,
+            separation,
+        )
+        for chosen in chosen_list
+    )
+
+
+def _collect_hook_candidates(
+    sentences: Sequence[EditedSentence],
+    *,
+    duration: float,
+    effective_min: float,
+    max_duration_sec: float,
+    scene_map: SceneMap | None,
+) -> list[ShortHookCandidate]:
+    sent_texts = [_sentence_text(sentence) for sentence in sentences]
+    sent_dangling = [_ends_with_dangling_token(text) for text in sent_texts]
+    sent_prep_frag = [_is_prepositional_fragment(text) for text in sent_texts]
+    sent_starts_cont = [_starts_with_continuation(text) for text in sent_texts]
+    sent_has_tokens = [bool(text.split()) for text in sent_texts]
+    scene_index = _SceneIndex(scene_map) if scene_map is not None else None
+    if duration < effective_min:
+        if duration < 8.0:
+            return []
+        kept = list(sentences)
+        kept_texts = list(sent_texts)
+        while len(kept) > 1 and (
+            _ends_with_dangling_token(" ".join(kept_texts))
+            or _is_prepositional_fragment(kept_texts[-1])
+        ):
+            kept.pop()
+            kept_texts.pop()
+        while len(kept) > 1 and _starts_with_continuation(kept_texts[0]):
+            kept.pop(0)
+            kept_texts.pop(0)
+        if not kept:
+            return []
+        if float(kept[-1].edited_end_sec) <= 0.0:
+            return []
+        text = " ".join(kept_texts)
+        return [
+            _candidate(
+                start_sec=0.0,
+                end_sec=float(kept[-1].edited_end_sec),
+                text=text,
+                scene_map=scene_map,
+                scene_index=scene_index,
+            )
+        ]
+    candidates: list[ShortHookCandidate] = []
+    seen: set[tuple[float, float]] = set()
+    for start_index, _first in enumerate(sentences):
+        if sent_starts_cont[start_index]:
+            continue
+        group_texts: list[str] = []
+        group_start = float(sentences[start_index].edited_start_sec)
+        for end_index in range(start_index, len(sentences)):
+            sentence = sentences[end_index]
+            if group_texts:
+                candidate_duration = (
+                    sentence.edited_end_sec - sentences[start_index].edited_start_sec
+                )
+                if candidate_duration > max_duration_sec:
+                    break
+            group_texts.append(sent_texts[end_index])
+            end_sec = float(sentence.edited_end_sec)
+            if end_sec - group_start < effective_min:
+                continue
+            text = " ".join(group_texts)
+            if sent_has_tokens[end_index]:
+                if sent_dangling[end_index]:
+                    continue
+            elif _ends_with_dangling_token(text):
+                continue
+            if sent_prep_frag[end_index]:
+                continue
+            key = (group_start, end_sec)
+            if key in seen:
+                continue
+            seen.add(key)
+            candidates.append(
+                _candidate(
+                    start_sec=group_start,
+                    end_sec=end_sec,
+                    text=text,
+                    scene_map=scene_map,
+                    scene_index=scene_index,
+                )
+            )
+    return candidates
+
+
 def suggest_short_hooks(
     transcript: EditedTranscript,
     *,
@@ -390,10 +583,17 @@ def suggest_short_hooks(
     exclude_windows: Sequence[tuple[float, float]] = (),
 ) -> list[ShortHookCandidate]:
     """Suggest non-overlapping viral hook windows of whole sentences."""
+    if (
+        not math.isfinite(min_duration_sec)
+        or not math.isfinite(max_duration_sec)
+        or min_duration_sec <= 0
+        or max_duration_sec < min_duration_sec
+    ):
+        raise ValueError("invalid_hook_duration_bounds")
+    if not math.isfinite(min_separation_sec) or min_separation_sec < 0.0:
+        raise ValueError("invalid_hook_separation")
     if max_hooks <= 0:
         return []
-    if min_duration_sec <= 0 or max_duration_sec < min_duration_sec:
-        raise ValueError("invalid_hook_duration_bounds")
     duration = float(transcript.edited_duration_sec)
     effective_min = float(min_duration_sec)
     if duration < 90.0 and max_hooks >= 3 and duration >= 8.0:
@@ -406,87 +606,17 @@ def suggest_short_hooks(
         transcript.sentences,
         key=lambda item: item.edited_start_sec,
     )
-    if duration < effective_min:
-        if duration < 8.0:
-            return []
-        kept = list(sentences)
-        while len(kept) > 1 and (
-            _ends_with_dangling_token(" ".join(_sentence_text(item) for item in kept))
-            or _is_prepositional_fragment(_sentence_text(kept[-1]))
-        ):
-            kept.pop()
-        while len(kept) > 1 and _starts_with_continuation(_sentence_text(kept[0])):
-            kept.pop(0)
-        if not kept:
-            return []
-        text = " ".join(_sentence_text(item) for item in kept)
-        return [
-            _candidate(
-                start_sec=0.0,
-                end_sec=float(kept[-1].edited_end_sec),
-                text=text,
-                scene_map=scene_map,
-            )
-        ]
-    candidates: list[ShortHookCandidate] = []
-    seen: set[tuple[float, float]] = set()
-    for start_index, _first in enumerate(sentences):
-        group: list[EditedSentence] = []
-        for sentence in sentences[start_index:]:
-            if group:
-                candidate_duration = sentence.edited_end_sec - group[0].edited_start_sec
-                if candidate_duration > max_duration_sec:
-                    break
-            group.append(sentence)
-            start_sec = float(group[0].edited_start_sec)
-            end_sec = float(group[-1].edited_end_sec)
-            if end_sec - start_sec < effective_min:
-                continue
-            text = " ".join(_sentence_text(item) for item in group)
-            if _ends_with_dangling_token(text):
-                continue
-            if _is_prepositional_fragment(_sentence_text(group[-1])):
-                continue
-            if _starts_with_continuation(_sentence_text(group[0])):
-                continue
-            key = (start_sec, end_sec)
-            if key in seen:
-                continue
-            seen.add(key)
-            candidates.append(
-                _candidate(
-                    start_sec=start_sec,
-                    end_sec=end_sec,
-                    text=text,
-                    scene_map=scene_map,
-                )
-            )
+    candidates = _collect_hook_candidates(
+        sentences,
+        duration=duration,
+        effective_min=effective_min,
+        max_duration_sec=max_duration_sec,
+        scene_map=scene_map,
+    )
     ranked = sorted(
         candidates,
         key=lambda item: (-item.score, item.start_sec),
     )
-
-    def _fits(
-        candidate: ShortHookCandidate,
-        chosen_list: list[ShortHookCandidate],
-        separation: float,
-    ) -> bool:
-        for chosen in chosen_list:
-            if candidate.start_sec < chosen.end_sec and candidate.end_sec > chosen.start_sec:
-                return False
-            if separation > 0:
-                if (
-                    candidate.start_sec >= chosen.end_sec
-                    and candidate.start_sec - chosen.end_sec < separation
-                ):
-                    return False
-                if (
-                    chosen.start_sec >= candidate.end_sec
-                    and chosen.start_sec - candidate.end_sec < separation
-                ):
-                    return False
-        return True
-
     # Separation is only enforced on long videos; short ones cannot
     # spare the timeline. Fall back to plain non-overlap only when
     # spaced candidates cannot fill ``max_hooks``.

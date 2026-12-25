@@ -7,6 +7,7 @@ feeds to ``vf-broll``, ``vf-mograph``, ``vf-audio`` and ``vf-captions``.
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 from vf_core.edit_plan import (
@@ -136,6 +137,13 @@ def resolve_mograph_template(template: str) -> tuple[str, str]:
     return "", ""
 
 
+def _finite_float(value: Any, field_name: str) -> float:
+    parsed = float(value)
+    if not math.isfinite(parsed):
+        raise ValueError(f"non_finite_plan_value:{field_name}")
+    return parsed
+
+
 def _slug_id(raw: str, fallback: str) -> str:
     cleaned = "".join(
         character if character.isalnum() or character in "-_" else "_"
@@ -213,8 +221,8 @@ def _broll_item(intent: BrollIntent, index: int) -> dict[str, Any]:
         "asset_id": _slug_id(intent.slot_id, f"broll_{index:02d}"),
         "source": intent.source,
         "kind": _normalize_broll_kind(intent.kind),
-        "start_sec": float(intent.start_sec),
-        "end_sec": float(intent.end_sec),
+        "start_sec": _finite_float(intent.start_sec, "start_sec"),
+        "end_sec": _finite_float(intent.end_sec, "end_sec"),
         "vault_asset_id": vault_id,
         "required_tags": [str(tag) for tag in intent.required_tags],
         "query": str(intent.query or ""),
@@ -291,10 +299,11 @@ def recipe_full_broll_coverage(
     if recipe is not None and recipe.broll_enabled:
         target = getattr(recipe, "broll_coverage_target", (0.0, 0.0))
         try:
-            if float(target[0]) >= 0.99:
-                return True
+            low = float(target[0])
         except (TypeError, ValueError, IndexError):
-            pass
+            low = math.nan
+        if math.isfinite(low) and low >= 0.99:
+            return True
     if profile is not None and str(profile.broll_coverage_mode) == "full_cover":
         return True
     return False
@@ -369,8 +378,8 @@ def _mograph_item(intent: MoGraphIntent, index: int) -> dict[str, Any]:
         "template": template,
         "canonical_template": canonical,
         "params": dict(intent.params or {}),
-        "start_sec": float(intent.start_sec),
-        "end_sec": float(intent.end_sec),
+        "start_sec": _finite_float(intent.start_sec, "start_sec"),
+        "end_sec": _finite_float(intent.end_sec, "end_sec"),
         "dock": _normalize_dock(intent.dock),
         "alpha": bool(intent.alpha),
         "sync_sfx_tag": str(intent.sync_sfx_tag or ""),
@@ -383,10 +392,10 @@ def _camera_fx_item(intent: CameraFxIntent, index: int) -> dict[str, Any]:
         "slot_id": intent.slot_id,
         "asset_id": _slug_id(intent.slot_id, f"camera_{index:02d}"),
         "kind": "camera_fx",
-        "start_sec": float(intent.start_sec),
-        "end_sec": float(intent.end_sec),
+        "start_sec": _finite_float(intent.start_sec, "start_sec"),
+        "end_sec": _finite_float(intent.end_sec, "end_sec"),
         "effect": str(intent.effect or "").strip(),
-        "intensity": float(intent.intensity),
+        "intensity": _finite_float(intent.intensity, "intensity"),
         "reason": str(intent.reason or ""),
     }
 
@@ -484,11 +493,11 @@ def _music_item(intent: MusicIntent, index: int) -> dict[str, Any]:
     return {
         "slot_id": intent.slot_id,
         "asset_id": _slug_id(intent.slot_id, f"music_{index:02d}"),
-        "start_sec": float(intent.start_sec),
-        "end_sec": float(intent.end_sec),
+        "start_sec": _finite_float(intent.start_sec, "start_sec"),
+        "end_sec": _finite_float(intent.end_sec, "end_sec"),
         "loop": bool(intent.loop),
-        "base_gain_db": float(intent.base_gain_db),
-        "duck_gain_db": float(intent.duck_gain_db),
+        "base_gain_db": _finite_float(intent.base_gain_db, "base_gain_db"),
+        "duck_gain_db": _finite_float(intent.duck_gain_db, "duck_gain_db"),
         "vault_asset_id": vault_id,
         "required_tags": tags,
         "candidate_id": _candidate_id_for(vault_id),
@@ -510,13 +519,13 @@ def _sfx_item(intent: SfxIntent, index: int) -> dict[str, Any]:
     return {
         "slot_id": intent.slot_id,
         "asset_id": _slug_id(intent.slot_id, f"sfx_{index:02d}"),
-        "at_sec": float(intent.at_sec),
+        "at_sec": _finite_float(intent.at_sec, "at_sec"),
         "vault_asset_id": vault_id,
         "required_tags": tags,
         "linked_slot_id": linked,
         "linked_asset_id": linked_asset_id,
         "event_asset_id": linked_asset_id,
-        "gain_db": float(intent.gain_db),
+        "gain_db": _finite_float(intent.gain_db, "gain_db"),
         "reason": str(intent.reason or ""),
         "category": _sfx_category(intent),
         "candidate_id": _candidate_id_for(vault_id),

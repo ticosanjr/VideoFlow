@@ -5,7 +5,9 @@ from __future__ import annotations
 import hashlib
 import math
 import re
+from bisect import bisect_left, bisect_right
 from collections.abc import Mapping, Sequence
+from functools import lru_cache
 from typing import Any
 
 from vf_core.contracts import (
@@ -164,41 +166,33 @@ _STOPWORDS = {
 
 _VISUAL_TERMS = {
     "academia",
-    "água",
     "agua",
     "animal",
-    "árvore",
     "arvore",
-    "avião",
     "aviao",
     "barco",
     "bicicleta",
-    "café",
     "cafe",
     "carro",
     "casa",
     "cachorro",
     "celular",
-    "céu",
     "ceu",
     "chuva",
     "cidade",
     "comida",
     "computador",
     "corrida",
-    "criança",
     "crianca",
     "dados",
     "dia",
     "dinheiro",
-    "escritório",
     "escritorio",
     "esporte",
     "estrada",
     "floresta",
     "fogo",
     "gato",
-    "gráfico",
     "grafico",
     "janela",
     "livro",
@@ -209,7 +203,6 @@ _VISUAL_TERMS = {
     "mercado",
     "mesa",
     "montanha",
-    "música",
     "musica",
     "neve",
     "noite",
@@ -218,7 +211,6 @@ _VISUAL_TERMS = {
     "pessoa",
     "pessoas",
     "praia",
-    "prédio",
     "predio",
     "show",
     "tela",
@@ -258,7 +250,7 @@ def _score(
     if _UPPER_ENTITY_RE.search(text):
         score += 1.0
         signals.append("entity")
-    visual = [term for term in terms if term in _VISUAL_TERMS]
+    visual = [term for term in terms if _fold(term) in _VISUAL_FOLDED]
     if visual:
         score += 1.5 * min(len(visual), 2)
         signals.append("visual_term")
@@ -271,7 +263,12 @@ def _score(
     return score, terms, signals
 
 
-_fold = fold_text
+@lru_cache(maxsize=8192)
+def _fold_cached(text: str) -> str:
+    return fold_text(text)
+
+
+_fold = _fold_cached
 
 
 _STOPWORDS_FOLDED = {_fold(term) for term in _STOPWORDS} | {
@@ -346,6 +343,108 @@ _STOPWORDS_FOLDED = {_fold(term) for term in _STOPWORDS} | {
 _VISUAL_FOLDED = {_fold(term) for term in _VISUAL_TERMS}
 
 
+class _TranscriptIndex:
+    """Per-call sentence interval index with score memoization."""
+
+    def __init__(self, transcript: EditedTranscript) -> None:
+        self.transcript = transcript
+        indexed = sorted(
+            enumerate(transcript.sentences),
+            key=lambda item: (
+                float(item[1].edited_start_sec),
+                float(item[1].edited_end_sec),
+                item[0],
+            ),
+        )
+        self._positions = [position for position, _sentence in indexed]
+        self.sentences_by_start: list[EditedSentence] = [
+            sentence for _position, sentence in indexed
+        ]
+        self.starts: list[float] = [
+            float(sentence.edited_start_sec)
+            for sentence in self.sentences_by_start
+        ]
+        prefix_max_end: list[float] = []
+        current_max = -math.inf
+        for sentence in self.sentences_by_start:
+            current_max = max(
+                current_max,
+                float(sentence.edited_end_sec),
+            )
+            prefix_max_end.append(current_max)
+        self.prefix_max_end = prefix_max_end
+        self._position_by_identity = {
+            id(sentence): position
+            for position, sentence in enumerate(transcript.sentences)
+        }
+        self.score_cache: dict[int, tuple[float, list[str], list[str]]] = {}
+
+    def score(
+        self,
+        sentence: EditedSentence,
+    ) -> tuple[float, list[str], list[str]]:
+        position = self._position_by_identity.get(id(sentence))
+        if position is None:
+            return _score(sentence)
+        cached = self.score_cache.get(position)
+        if cached is None:
+            cached = _score(sentence)
+            self.score_cache[position] = cached
+        return cached
+
+    def sentences_intersecting(
+        self,
+        start: float,
+        end: float,
+    ) -> list[EditedSentence]:
+        low = bisect_right(self.prefix_max_end, start)
+        high = bisect_left(self.starts, end)
+        if high <= low:
+            return []
+        matched: list[tuple[int, EditedSentence]] = []
+        for index in range(low, high):
+            sentence = self.sentences_by_start[index]
+            if float(sentence.edited_end_sec) > start:
+                matched.append((self._positions[index], sentence))
+        if len(matched) > 1:
+            matched.sort(key=lambda item: item[0])
+        return [sentence for _position, sentence in matched]
+
+    def intersecting(self, start: float, end: float) -> list[EditedSentence]:
+        return self.sentences_intersecting(start, end)
+
+    def sentence_at(self, at_sec: float) -> EditedSentence | None:
+        low = bisect_right(self.prefix_max_end, at_sec)
+        high = bisect_right(self.starts, at_sec)
+        if high <= low:
+            return None
+        best_position: int | None = None
+        best_sentence: EditedSentence | None = None
+        for index in range(low, high):
+            sentence = self.sentences_by_start[index]
+            if float(sentence.edited_end_sec) <= at_sec:
+                continue
+            position = self._positions[index]
+            if best_position is None or position < best_position:
+                best_position = position
+                best_sentence = sentence
+        return best_sentence
+
+    def containing(self, at_sec: float) -> list[EditedSentence]:
+        low = bisect_right(self.prefix_max_end, at_sec)
+        high = bisect_right(self.starts, at_sec)
+        if high <= low:
+            return []
+        matched: list[tuple[int, EditedSentence]] = []
+        for index in range(low, high):
+            sentence = self.sentences_by_start[index]
+            if float(sentence.edited_end_sec) > at_sec:
+                matched.append((self._positions[index], sentence))
+        if len(matched) > 1:
+            matched.sort(key=lambda item: item[0])
+        return [sentence for _position, sentence in matched]
+
+
 def _clean_token(word: str) -> str:
     return word.strip(".,;:!?\"'()[]{}")
 
@@ -353,6 +452,7 @@ def _clean_token(word: str) -> str:
 _TECH_ACRONYMS = {"ia", "ai", "api", "gpu", "llm", "sql", "svg", "cli"}
 
 
+@lru_cache(maxsize=4096)
 def _is_valid_anchor_word(word: str) -> bool:
     """True for alphabetic anchors (len >= 3) or known tech acronyms.
 
@@ -392,8 +492,6 @@ def _pick_anchor_word(
         if not _is_valid_anchor_word(cleaned):
             continue
         folded = _fold(cleaned)
-        if word.word.casefold() in _STOPWORDS:
-            continue
         if folded in _STOPWORDS_FOLDED:
             continue
         visual = 1 if folded in _VISUAL_FOLDED else 0
@@ -413,11 +511,11 @@ def _covered_text(
     transcript: EditedTranscript,
     start: float,
     end: float,
+    index: _TranscriptIndex | None = None,
 ) -> str:
+    active = index if index is not None else _TranscriptIndex(transcript)
     words: list[str] = []
-    for sentence in transcript.sentences:
-        if sentence.edited_end_sec <= start or sentence.edited_start_sec >= end:
-            continue
+    for sentence in active.intersecting(start, end):
         for word in sentence.words:
             if word.edited_start_sec < end and word.edited_end_sec > start:
                 words.append(word.word)
@@ -429,8 +527,16 @@ def _anchor_fields(
     sentence: EditedSentence,
     start: float,
     end: float,
+    index: _TranscriptIndex | None = None,
 ) -> tuple[str, float, str]:
-    covered = _covered_text(transcript, start, end)
+    active = index if index is not None else _TranscriptIndex(transcript)
+    overlapping = active.intersecting(start, end)
+    covered_words: list[str] = []
+    for item in overlapping:
+        for word in item.words:
+            if word.edited_start_sec < end and word.edited_end_sec > start:
+                covered_words.append(word.word)
+    covered = " ".join(covered_words)
     anchor = _pick_anchor_word(sentence, window=(start, end))
     if anchor is not None:
         return (
@@ -441,12 +547,7 @@ def _anchor_fields(
     # No content word inside the window: fall back to the first
     # valid token of the covered text itself (never a word from
     # outside [start, end]).
-    for sentence_item in transcript.sentences:
-        if (
-            sentence_item.edited_end_sec <= start
-            or sentence_item.edited_start_sec >= end
-        ):
-            continue
+    for sentence_item in overlapping:
         for word in sentence_item.words:
             if not (word.edited_start_sec < end and word.edited_end_sec > start):
                 continue
@@ -468,14 +569,12 @@ _PT_EN_TERMS: dict[str, str] = {
     "barco": "boat",
     "bicicleta": "bicycle",
     "cafe": "coffee",
-    "café": "coffee",
     "carro": "car",
     "carros": "cars",
     "casa": "house",
     "cachorro": "dog",
     "celular": "smartphone",
     "ceu": "sky",
-    "céu": "sky",
     "chuva": "rain",
     "cidade": "city",
     "codigo": "code",
@@ -483,23 +582,19 @@ _PT_EN_TERMS: dict[str, str] = {
     "computador": "computer",
     "corrida": "running",
     "crianca": "child",
-    "criança": "child",
     "dados": "data",
     "dia": "person working desk morning laptop",
     "manha": "person working desk morning laptop",
-    "manhã": "person working desk morning laptop",
     "dinheiro": "money",
     "drone": "drone",
     "equipe": "team",
     "escritorio": "office",
-    "escritório": "office",
     "esporte": "sport",
     "estrada": "road",
     "floresta": "forest",
     "fogo": "fire",
     "gato": "cat",
     "grafico": "chart",
-    "gráfico": "chart",
     "inteligencia": "intelligence",
     "internet": "data center server room technology",
     "janela": "window",
@@ -512,7 +607,6 @@ _PT_EN_TERMS: dict[str, str] = {
     "mesa": "desk",
     "montanha": "mountain",
     "musica": "music",
-    "música": "music",
     "neve": "snow",
     "notebook": "laptop",
     "noite": "night",
@@ -522,10 +616,8 @@ _PT_EN_TERMS: dict[str, str] = {
     "pessoas": "people",
     "praia": "beach",
     "predio": "building",
-    "prédio": "building",
     "programacao": "programming",
     "robo": "robot",
-    "robô": "robot",
     "satelite": "satellite",
     "servidor": "server",
     "servidores": "servers",
@@ -881,6 +973,7 @@ def _is_allowed_untranslated_token(folded: str) -> bool:
     return folded.isascii() and folded in _EN_VISUAL_WHITELIST
 
 
+@lru_cache(maxsize=4096)
 def _query_is_clean_english(query: str) -> bool:
     tokens = _TOKEN_RE.findall(_fold(query))
     if not tokens:
@@ -896,6 +989,7 @@ def _query_is_clean_english(query: str) -> bool:
     return True
 
 
+@lru_cache(maxsize=4096)
 def _scene_for_folded(folded_text: str) -> str | None:
     """Concrete 2-4 word EN scene for folded text, by keyword."""
     padded = f" {_fold(folded_text)} "
@@ -1220,6 +1314,92 @@ def _minimum_slot_floor(duration: float) -> float:
     return min(2.0, max(0.0, float(duration)))
 
 
+def _resolve_anchor_window(
+    transcript: EditedTranscript,
+    sentence: EditedSentence | None,
+    anchor: EditedWord | None,
+    *,
+    allow_start: float,
+    half_end: float,
+    start_hint: float,
+    slot_duration_sec: float,
+    pre_roll_sec: float,
+    variable_pacing: bool,
+    min_slot_duration_sec: float,
+    max_slot_duration_sec: float,
+    empty_anchor_sec: float | None = None,
+    adjust_min_duration: bool = True,
+    require_two_second_floor: bool = True,
+    index: _TranscriptIndex | None = None,
+) -> tuple[float, float, str, float, str] | None:
+    """Resolve start/end/anchor fields shared by slot placement strategies."""
+    sentence_floor = (
+        float(sentence.edited_start_sec) if sentence is not None else allow_start
+    )
+    lower_bound = max(allow_start, sentence_floor)
+    anchor_word = ""
+    anchor_sec_value: float | None = None
+    if anchor is not None:
+        anchor_word = anchor.word
+        anchor_sec_value = min(
+            max(float(anchor.edited_start_sec), allow_start),
+            half_end,
+        )
+        start = max(
+            lower_bound,
+            round(anchor_sec_value - pre_roll_sec, 3),
+        )
+    else:
+        start = start_hint
+    effective = _effective_slot_duration(
+        start,
+        anchor,
+        slot_duration_sec=slot_duration_sec,
+        variable_pacing=variable_pacing,
+        min_slot_duration_sec=min_slot_duration_sec,
+        max_slot_duration_sec=max_slot_duration_sec,
+    )
+    end = min(half_end, start + effective)
+    if adjust_min_duration:
+        min_dur = _slot_min_duration(
+            transcript,
+            min_slot_duration_sec=min_slot_duration_sec,
+            half_end=half_end,
+            allow_start=allow_start,
+        )
+        if end - start < min_dur:
+            earliest = lower_bound
+            if anchor_sec_value is not None:
+                earliest = max(earliest, anchor_sec_value - MAX_ANCHOR_LEAD_SEC)
+            start = max(earliest, float(half_end) - min_dur)
+            end = min(float(half_end), max(end, start + min_dur))
+    if end <= start:
+        return None
+    if (
+        require_two_second_floor
+        and float(transcript.edited_duration_sec) >= 2.0
+        and end - start < 2.0 - 1e-9
+    ):
+        return None
+    if anchor_word and anchor_sec_value is not None:
+        covered = _covered_text(transcript, start, end, index=index)
+    elif sentence is not None:
+        anchor_word, anchor_sec_value, covered = _anchor_fields(
+            transcript, sentence, start, end, index=index
+        )
+    else:
+        anchor_word = ""
+        if empty_anchor_sec is not None:
+            anchor_sec_value = empty_anchor_sec
+        else:
+            anchor_sec_value = (start + end) / 2.0
+        covered = ""
+    final_anchor_sec = (
+        float(anchor_sec_value) if anchor_sec_value is not None else start
+    )
+    return start, end, anchor_word, final_anchor_sec, covered
+
+
 def _best_slot_in_half(
     transcript: EditedTranscript,
     *,
@@ -1235,16 +1415,14 @@ def _best_slot_in_half(
     max_slot_duration_sec: float = 5.5,
     avoid_sentence_start: float | None = None,
     window_index: int = 0,
+    index: _TranscriptIndex | None = None,
 ) -> BrollSlotSuggestion | None:
+    active = index if index is not None else _TranscriptIndex(transcript)
     allow_start = max(half_start, min(skip_initial_sec, half_end))
     best: tuple[float, EditedSentence, list[str], list[str]] | None = None
     fallback: tuple[float, EditedSentence, list[str], list[str]] | None = None
-    for sentence in transcript.sentences:
-        if sentence.edited_end_sec <= allow_start:
-            continue
-        if sentence.edited_start_sec >= half_end:
-            continue
-        score, terms, signals = _score(sentence)
+    for sentence in active.intersecting(allow_start, half_end):
+        score, terms, signals = active.score(sentence)
         candidate_key = (score, -sentence.edited_start_sec)
         entry = (score, sentence, terms, signals)
         is_avoided = (
@@ -1267,56 +1445,24 @@ def _best_slot_in_half(
         return None
     score, sentence, terms, signals = best
     anchor = _pick_anchor_word(sentence, window=(allow_start, half_end))
-    sentence_floor = float(sentence.edited_start_sec)
-    lower_bound = max(allow_start, sentence_floor)
-    anchor_word = ""
-    anchor_sec_value: float | None = None
-    if anchor is not None:
-        anchor_word = anchor.word
-        anchor_sec_value = min(
-            max(float(anchor.edited_start_sec), allow_start),
-            half_end,
-        )
-        start = max(
-            lower_bound,
-            round(anchor_sec_value - pre_roll_sec, 3),
-        )
-    else:
-        start = _clamp_start(
-            max(sentence_floor, lower_bound),
-            half_start=lower_bound,
-            half_end=half_end,
-            slot_duration_sec=slot_duration_sec,
-        )
-    effective = _effective_slot_duration(
-        start,
+    lower_bound = max(allow_start, float(sentence.edited_start_sec))
+    resolved = _resolve_anchor_window(
+        transcript,
+        sentence,
         anchor,
+        allow_start=allow_start,
+        half_end=half_end,
+        start_hint=lower_bound,
         slot_duration_sec=slot_duration_sec,
+        pre_roll_sec=pre_roll_sec,
         variable_pacing=variable_pacing,
         min_slot_duration_sec=min_slot_duration_sec,
         max_slot_duration_sec=max_slot_duration_sec,
+        index=active,
     )
-    end = min(half_end, start + effective)
-    min_dur = _slot_min_duration(
-        transcript,
-        min_slot_duration_sec=min_slot_duration_sec,
-        half_end=half_end,
-        allow_start=allow_start,
-    )
-    if end - start < min_dur:
-        earliest = lower_bound
-        if anchor_sec_value is not None:
-            earliest = max(earliest, anchor_sec_value - MAX_ANCHOR_LEAD_SEC)
-        start = max(earliest, float(half_end) - min_dur)
-        end = min(float(half_end), max(end, start + min_dur))
-    if end <= start:
+    if resolved is None:
         return None
-    if float(transcript.edited_duration_sec) >= 2.0 and end - start < 2.0 - 1e-9:
-        return None
-    if anchor_word and anchor_sec_value is not None:
-        covered = _covered_text(transcript, start, end)
-    else:
-        anchor_word, anchor_sec_value, covered = _anchor_fields(transcript, sentence, start, end)
+    start, end, anchor_word, anchor_sec_value, covered = resolved
     return _make_slot(
         start=start,
         end=end,
@@ -1327,9 +1473,7 @@ def _best_slot_in_half(
         score=score,
         signals=signals,
         anchor_word=anchor_word,
-        anchor_word_sec=(
-            float(anchor_sec_value) if anchor_sec_value is not None else (start + end) / 2.0
-        ),
+        anchor_word_sec=float(anchor_sec_value),
         covered_text=covered,
         window_index=window_index,
     )
@@ -1349,72 +1493,43 @@ def _anchor_slot(
     min_slot_duration_sec: float = 2.5,
     max_slot_duration_sec: float = 5.5,
     window_index: int = 0,
+    index: _TranscriptIndex | None = None,
 ) -> BrollSlotSuggestion | None:
+    active = index if index is not None else _TranscriptIndex(transcript)
     allow_start = max(half_start, min(skip_initial_sec, half_end))
     if half_end <= allow_start:
         return None
     center = (half_start + half_end) / 2.0
-    overlapping = [
-        sentence
-        for sentence in transcript.sentences
-        if sentence.edited_start_sec <= center < sentence.edited_end_sec
-    ]
-    sentence = overlapping[0] if overlapping else None
+    sentence = active.sentence_at(center)
     anchor = _pick_anchor_word(sentence, window=(allow_start, half_end)) if sentence else None
     sentence_floor = float(sentence.edited_start_sec) if sentence is not None else allow_start
     lower_bound = max(allow_start, sentence_floor)
-    anchor_word = ""
-    anchor_sec_value: float | None = None
-    if anchor is not None:
-        anchor_word = anchor.word
-        anchor_sec_value = min(
-            max(float(anchor.edited_start_sec), allow_start),
-            half_end,
-        )
-        start = max(
-            lower_bound,
-            round(anchor_sec_value - pre_roll_sec, 3),
-        )
-    else:
-        start = _clamp_start(
-            max(center - slot_duration_sec / 2.0, lower_bound),
-            half_start=lower_bound,
-            half_end=half_end,
-            slot_duration_sec=slot_duration_sec,
-        )
-    effective = _effective_slot_duration(
-        start,
-        anchor,
+    start_hint = _clamp_start(
+        max(center - slot_duration_sec / 2.0, lower_bound),
+        half_start=lower_bound,
+        half_end=half_end,
         slot_duration_sec=slot_duration_sec,
+    )
+    resolved = _resolve_anchor_window(
+        transcript,
+        sentence,
+        anchor,
+        allow_start=allow_start,
+        half_end=half_end,
+        start_hint=start_hint,
+        slot_duration_sec=slot_duration_sec,
+        pre_roll_sec=pre_roll_sec,
         variable_pacing=variable_pacing,
         min_slot_duration_sec=min_slot_duration_sec,
         max_slot_duration_sec=max_slot_duration_sec,
+        empty_anchor_sec=center,
+        index=active,
     )
-    end = min(half_end, start + effective)
-    min_dur = _slot_min_duration(
-        transcript,
-        min_slot_duration_sec=min_slot_duration_sec,
-        half_end=half_end,
-        allow_start=allow_start,
-    )
-    if end - start < min_dur:
-        earliest = lower_bound
-        if anchor_sec_value is not None:
-            earliest = max(earliest, anchor_sec_value - MAX_ANCHOR_LEAD_SEC)
-        start = max(earliest, float(half_end) - min_dur)
-        end = min(float(half_end), max(end, start + min_dur))
-    if end <= start:
+    if resolved is None:
         return None
-    if float(transcript.edited_duration_sec) >= 2.0 and end - start < 2.0 - 1e-9:
-        return None
+    start, end, anchor_word, anchor_sec_value, covered = resolved
     text = _sentence_text(sentence) if sentence else ""
     terms = _content_terms(text)
-    if anchor_word and anchor_sec_value is not None:
-        covered = _covered_text(transcript, start, end)
-    elif sentence is not None:
-        anchor_word, anchor_sec_value, covered = _anchor_fields(transcript, sentence, start, end)
-    else:
-        anchor_word, anchor_sec_value, covered = "", center, ""
     return _make_slot(
         start=start,
         end=end,
@@ -1425,7 +1540,7 @@ def _anchor_slot(
         score=0.5,
         signals=["density_anchor"],
         anchor_word=anchor_word,
-        anchor_word_sec=(float(anchor_sec_value) if anchor_sec_value is not None else center),
+        anchor_word_sec=float(anchor_sec_value),
         covered_text=covered,
         window_index=window_index,
     )
@@ -1499,6 +1614,249 @@ def _hits_windows(
     )
 
 
+def _paired_window_halves(
+    window: int,
+    window_start: float,
+    window_end: float,
+) -> list[tuple[BrollKind, float, float, KenBurnsMotion]]:
+    midpoint = (window_start + window_end) / 2.0
+    return [
+        (
+            "video",
+            window_start,
+            midpoint,
+            _MOTIONS[(window * 2) % len(_MOTIONS)],
+        ),
+        (
+            "image",
+            midpoint,
+            window_end,
+            _MOTIONS[(window * 2 + 1) % len(_MOTIONS)],
+        ),
+    ]
+
+
+def _shift_slot_around_screen(
+    transcript: EditedTranscript,
+    *,
+    paired: list[BrollSlotSuggestion],
+    screen_windows: list[tuple[float, float]],
+    window_start: float,
+    window_end: float,
+    window_index: int,
+    avoid_sentence_start: float | None,
+    kind: BrollKind,
+    motion: KenBurnsMotion,
+    duration: float,
+    slot_duration_sec: float,
+    skip_initial_sec: float,
+    pre_roll_sec: float,
+    variable_pacing: bool,
+    min_slot_duration_sec: float,
+    max_slot_duration_sec: float,
+    index: _TranscriptIndex | None = None,
+) -> BrollSlotSuggestion | None:
+    active = index if index is not None else _TranscriptIndex(transcript)
+    # Shift inside the same density window: search the free
+    # (non-screen, unoccupied) sub-intervals before giving up on
+    # this half's slot.
+    occupied = [
+        (float(item.start_sec), float(item.end_sec))
+        for item in paired
+        if item.end_sec > window_start and item.start_sec < window_end
+    ]
+    for gap_start, gap_end in _free_intervals(
+        window_start,
+        window_end,
+        [*screen_windows, *occupied],
+    ):
+        if gap_end - gap_start < max(
+            min_slot_duration_sec,
+            _minimum_slot_floor(duration),
+        ):
+            continue
+        replacement = _best_slot_in_half(
+            transcript,
+            avoid_sentence_start=avoid_sentence_start,
+            half_start=gap_start,
+            half_end=gap_end,
+            kind=kind,
+            motion=motion,
+            slot_duration_sec=slot_duration_sec,
+            skip_initial_sec=skip_initial_sec,
+            pre_roll_sec=pre_roll_sec,
+            variable_pacing=variable_pacing,
+            min_slot_duration_sec=min_slot_duration_sec,
+            max_slot_duration_sec=max_slot_duration_sec,
+            window_index=window_index,
+            index=active,
+        )
+        if replacement is None:
+            replacement = _anchor_slot(
+                transcript,
+                half_start=gap_start,
+                half_end=gap_end,
+                kind=kind,
+                motion=motion,
+                slot_duration_sec=slot_duration_sec,
+                skip_initial_sec=skip_initial_sec,
+                pre_roll_sec=pre_roll_sec,
+                variable_pacing=variable_pacing,
+                min_slot_duration_sec=min_slot_duration_sec,
+                max_slot_duration_sec=max_slot_duration_sec,
+                window_index=window_index,
+                index=active,
+            )
+        if replacement is not None and not _hits_windows(
+            float(replacement.start_sec),
+            float(replacement.end_sec),
+            screen_windows,
+        ):
+            return replacement
+    return None
+
+
+def _shift_paired_slot_to_gap(
+    transcript: EditedTranscript,
+    slot: BrollSlotSuggestion,
+    previous: BrollSlotSuggestion,
+    *,
+    min_gap_sec: float,
+    half_end: float,
+    index: _TranscriptIndex | None = None,
+) -> BrollSlotSuggestion:
+    distance = _interval_distance(
+        previous.start_sec,
+        previous.end_sec,
+        slot.start_sec,
+        slot.end_sec,
+    )
+    if distance >= min_gap_sec:
+        return slot
+    shifted_start = previous.end_sec + min_gap_sec
+    shifted_end = shifted_start + (slot.end_sec - slot.start_sec)
+    if shifted_end > half_end:
+        return slot
+    updated_anchor_sec = (
+        min(
+            max(
+                float(slot.anchor_word_sec),
+                shifted_start,
+            ),
+            shifted_end,
+        )
+        if slot.anchor_word
+        else float(slot.anchor_word_sec)
+    )
+    return slot.model_copy(
+        update={
+            "start_sec": shifted_start,
+            "end_sec": shifted_end,
+            "anchor_word_sec": updated_anchor_sec,
+            "anchor_lead_sec": _anchor_lead_for(
+                slot.anchor_word,
+                updated_anchor_sec,
+                shifted_start,
+            ),
+            "covered_text": _covered_text(
+                transcript, shifted_start, shifted_end, index=index
+            ),
+        }
+    )
+
+
+def _paired_half_slot(
+    transcript: EditedTranscript,
+    paired: list[BrollSlotSuggestion],
+    screen_windows: list[tuple[float, float]],
+    *,
+    window: int,
+    window_start: float,
+    window_end: float,
+    kind: BrollKind,
+    half_start: float,
+    half_end: float,
+    motion: KenBurnsMotion,
+    avoid_sentence_start: float | None,
+    duration: float,
+    slot_duration_sec: float,
+    skip_initial_sec: float,
+    pre_roll_sec: float,
+    variable_pacing: bool,
+    min_slot_duration_sec: float,
+    max_slot_duration_sec: float,
+    warnings_out: list[str] | None,
+    index: _TranscriptIndex | None = None,
+) -> BrollSlotSuggestion | None:
+    active = index if index is not None else _TranscriptIndex(transcript)
+    window_index = window * 2 + (0 if kind == "video" else 1)
+    slot = _best_slot_in_half(
+        transcript,
+        avoid_sentence_start=avoid_sentence_start,
+        half_start=half_start,
+        half_end=half_end,
+        kind=kind,
+        motion=motion,
+        slot_duration_sec=slot_duration_sec,
+        skip_initial_sec=skip_initial_sec,
+        pre_roll_sec=pre_roll_sec,
+        variable_pacing=variable_pacing,
+        min_slot_duration_sec=min_slot_duration_sec,
+        max_slot_duration_sec=max_slot_duration_sec,
+        window_index=window_index,
+        index=active,
+    )
+    if slot is None:
+        slot = _anchor_slot(
+            transcript,
+            half_start=half_start,
+            half_end=half_end,
+            kind=kind,
+            motion=motion,
+            slot_duration_sec=slot_duration_sec,
+            skip_initial_sec=skip_initial_sec,
+            pre_roll_sec=pre_roll_sec,
+            variable_pacing=variable_pacing,
+            min_slot_duration_sec=min_slot_duration_sec,
+            max_slot_duration_sec=max_slot_duration_sec,
+            window_index=window_index,
+            index=active,
+        )
+    if (
+        slot is not None
+        and screen_windows
+        and _hits_windows(
+            float(slot.start_sec),
+            float(slot.end_sec),
+            screen_windows,
+        )
+    ):
+        slot = _shift_slot_around_screen(
+            transcript,
+            paired=paired,
+            screen_windows=screen_windows,
+            window_start=window_start,
+            window_end=window_end,
+            window_index=window,
+            avoid_sentence_start=avoid_sentence_start,
+            kind=kind,
+            motion=motion,
+            duration=duration,
+            slot_duration_sec=slot_duration_sec,
+            skip_initial_sec=skip_initial_sec,
+            pre_roll_sec=pre_roll_sec,
+            variable_pacing=variable_pacing,
+            min_slot_duration_sec=min_slot_duration_sec,
+            max_slot_duration_sec=max_slot_duration_sec,
+            index=active,
+        )
+        if slot is None and warnings_out is not None:
+            warning = "broll_skipped_screen_recording_windows"
+            if warning not in warnings_out:
+                warnings_out.append(warning)
+    return slot
+
+
 def _paired_slots(
     transcript: EditedTranscript,
     *,
@@ -1514,173 +1872,61 @@ def _paired_slots(
     scene_map: SceneMap | None = None,
     avoid_screen_recording: bool = True,
     warnings_out: list[str] | None = None,
+    index: _TranscriptIndex | None = None,
 ) -> list[BrollSlotSuggestion]:
+    active = index if index is not None else _TranscriptIndex(transcript)
     paired: list[BrollSlotSuggestion] = []
     screen_windows = _screen_windows(scene_map) if avoid_screen_recording else []
     for window, (window_start, window_end) in enumerate(
         _window_bounds(duration, density_sec)
     ):
-        midpoint = (window_start + window_end) / 2.0
-        halves: list[tuple[BrollKind, float, float, KenBurnsMotion]] = [
-            (
-                "video",
-                window_start,
-                midpoint,
-                _MOTIONS[(window * 2) % len(_MOTIONS)],
-            ),
-            (
-                "image",
-                midpoint,
-                window_end,
-                _MOTIONS[(window * 2 + 1) % len(_MOTIONS)],
-            ),
-        ]
-        _avoid_start: float | None = None
-        for kind, half_start, half_end, motion in halves:
-            slot = _best_slot_in_half(
+        avoid_start: float | None = None
+        for kind, half_start, half_end, motion in _paired_window_halves(
+            window,
+            window_start,
+            window_end,
+        ):
+            slot = _paired_half_slot(
                 transcript,
-                avoid_sentence_start=_avoid_start,
+                paired,
+                screen_windows,
+                window=window,
+                window_start=window_start,
+                window_end=window_end,
+                kind=kind,
                 half_start=half_start,
                 half_end=half_end,
-                kind=kind,
                 motion=motion,
+                avoid_sentence_start=avoid_start,
+                duration=duration,
                 slot_duration_sec=slot_duration_sec,
                 skip_initial_sec=skip_initial_sec,
                 pre_roll_sec=pre_roll_sec,
                 variable_pacing=variable_pacing,
                 min_slot_duration_sec=min_slot_duration_sec,
                 max_slot_duration_sec=max_slot_duration_sec,
-                window_index=window * 2 + (0 if kind == "video" else 1),
+                warnings_out=warnings_out,
+                index=active,
             )
-            if slot is None:
-                slot = _anchor_slot(
-                    transcript,
-                    half_start=half_start,
-                    half_end=half_end,
-                    kind=kind,
-                    motion=motion,
-                    slot_duration_sec=slot_duration_sec,
-                    skip_initial_sec=skip_initial_sec,
-                    pre_roll_sec=pre_roll_sec,
-                    variable_pacing=variable_pacing,
-                    min_slot_duration_sec=min_slot_duration_sec,
-                    max_slot_duration_sec=max_slot_duration_sec,
-                    window_index=window * 2 + (0 if kind == "video" else 1),
-                )
-            if (
-                slot is not None
-                and screen_windows
-                and _hits_windows(
-                    float(slot.start_sec),
-                    float(slot.end_sec),
-                    screen_windows,
-                )
-            ):
-                # Shift inside the same density window: search the
-                # free (non-screen, unoccupied) sub-intervals before
-                # giving up on this half's slot.
-                occupied = [
-                    (float(item.start_sec), float(item.end_sec))
-                    for item in paired
-                    if item.end_sec > window_start and item.start_sec < window_end
-                ]
-                replacement: BrollSlotSuggestion | None = None
-                for gap_start, gap_end in _free_intervals(
-                    window_start,
-                    window_end,
-                    [*screen_windows, *occupied],
-                ):
-                    if gap_end - gap_start < max(
-                        min_slot_duration_sec,
-                        _minimum_slot_floor(duration),
-                    ):
-                        continue
-                    replacement = _best_slot_in_half(
-                        transcript,
-                        avoid_sentence_start=_avoid_start,
-                        half_start=gap_start,
-                        half_end=gap_end,
-                        kind=kind,
-                        motion=motion,
-                        slot_duration_sec=slot_duration_sec,
-                        skip_initial_sec=skip_initial_sec,
-                        pre_roll_sec=pre_roll_sec,
-                        variable_pacing=variable_pacing,
-                        min_slot_duration_sec=min_slot_duration_sec,
-                        max_slot_duration_sec=max_slot_duration_sec,
-                        window_index=window,
-                    )
-                    if replacement is None:
-                        replacement = _anchor_slot(
-                            transcript,
-                            half_start=gap_start,
-                            half_end=gap_end,
-                            kind=kind,
-                            motion=motion,
-                            slot_duration_sec=slot_duration_sec,
-                            skip_initial_sec=skip_initial_sec,
-                            pre_roll_sec=pre_roll_sec,
-                            variable_pacing=variable_pacing,
-                            min_slot_duration_sec=min_slot_duration_sec,
-                            max_slot_duration_sec=max_slot_duration_sec,
-                            window_index=window,
-                        )
-                    if replacement is not None and not _hits_windows(
-                        float(replacement.start_sec),
-                        float(replacement.end_sec),
-                        screen_windows,
-                    ):
-                        break
-                    replacement = None
-                slot = replacement
-                if slot is None and warnings_out is not None:
-                    _warning = "broll_skipped_screen_recording_windows"
-                    if _warning not in warnings_out:
-                        warnings_out.append(_warning)
             if slot is None:
                 continue
             if kind == "video":
-                _anchor_sentence = _sentence_at(transcript, float(slot.anchor_word_sec))
-                if _anchor_sentence is not None:
-                    _avoid_start = float(_anchor_sentence.edited_start_sec)
-            if paired:
-                previous = paired[-1]
-                distance = _interval_distance(
-                    previous.start_sec,
-                    previous.end_sec,
-                    slot.start_sec,
-                    slot.end_sec,
+                anchor_sentence = _sentence_at(
+                    transcript,
+                    float(slot.anchor_word_sec),
+                    index=active,
                 )
-                if distance < min_gap_sec:
-                    shifted_start = previous.end_sec + min_gap_sec
-                    shifted_end = shifted_start + (slot.end_sec - slot.start_sec)
-                    if shifted_end <= half_end:
-                        updated_anchor_sec = (
-                            min(
-                                max(
-                                    float(slot.anchor_word_sec),
-                                    shifted_start,
-                                ),
-                                shifted_end,
-                            )
-                            if slot.anchor_word
-                            else float(slot.anchor_word_sec)
-                        )
-                        slot = slot.model_copy(
-                            update={
-                                "start_sec": shifted_start,
-                                "end_sec": shifted_end,
-                                "anchor_word_sec": updated_anchor_sec,
-                                "anchor_lead_sec": _anchor_lead_for(
-                                    slot.anchor_word,
-                                    updated_anchor_sec,
-                                    shifted_start,
-                                ),
-                                "covered_text": _covered_text(
-                                    transcript, shifted_start, shifted_end
-                                ),
-                            }
-                        )
+                if anchor_sentence is not None:
+                    avoid_start = float(anchor_sentence.edited_start_sec)
+            if paired:
+                slot = _shift_paired_slot_to_gap(
+                    transcript,
+                    slot,
+                    paired[-1],
+                    min_gap_sec=min_gap_sec,
+                    half_end=half_end,
+                    index=active,
+                )
             paired.append(slot)
     return sorted(paired, key=lambda item: item.start_sec)
 
@@ -1696,7 +1942,9 @@ def _legacy_slots(
     variable_pacing: bool = True,
     min_slot_duration_sec: float = 2.5,
     max_slot_duration_sec: float = 5.5,
+    index: _TranscriptIndex | None = None,
 ) -> list[BrollSlotSuggestion]:
+    active = index if index is not None else _TranscriptIndex(transcript)
     duration = transcript.edited_duration_sec
     candidates: list[BrollSlotSuggestion] = []
     for sentence in transcript.sentences:
@@ -1706,43 +1954,28 @@ def _legacy_slots(
         anchor = _pick_anchor_word(sentence, window=(allow_start, duration))
         sentence_floor = float(sentence.edited_start_sec)
         lower_bound = max(allow_start, sentence_floor)
-        anchor_word = ""
-        anchor_sec_value: float | None = None
-        if anchor is not None:
-            anchor_word = anchor.word
-            anchor_sec_value = min(
-                max(float(anchor.edited_start_sec), allow_start),
-                duration,
-            )
-            start = max(
-                lower_bound,
-                round(anchor_sec_value - pre_roll_sec, 3),
-            )
-        else:
-            start = min(max(lower_bound, sentence_floor), duration)
-        effective = _effective_slot_duration(
-            start,
+        resolved = _resolve_anchor_window(
+            transcript,
+            sentence,
             anchor,
+            allow_start=allow_start,
+            half_end=duration,
+            start_hint=min(lower_bound, duration),
             slot_duration_sec=slot_duration_sec,
+            pre_roll_sec=pre_roll_sec,
             variable_pacing=variable_pacing,
             min_slot_duration_sec=min_slot_duration_sec,
             max_slot_duration_sec=max_slot_duration_sec,
+            adjust_min_duration=False,
+            require_two_second_floor=False,
+            index=active,
         )
-        end = min(duration, start + effective)
-        if end <= start:
+        if resolved is None:
             continue
+        start, end, anchor_word, anchor_sec, covered = resolved
         text = _sentence_text(sentence)
-        score, terms, signals = _score(sentence)
+        score, terms, signals = active.score(sentence)
         kind = "video" if "visual_term" in signals or score >= 3.0 else "image"
-        if anchor_word and anchor_sec_value is not None:
-            covered = _covered_text(transcript, start, end)
-        else:
-            anchor_word, anchor_sec_value, covered = _anchor_fields(
-                transcript, sentence, start, end
-            )
-        anchor_sec = (
-            float(anchor_sec_value) if anchor_sec_value is not None else (start + end) / 2.0
-        )
         candidates.append(
             _make_slot(
                 start=start,
@@ -1888,15 +2121,22 @@ def _forced_fill_slot(
     kind: BrollKind,
     motion: KenBurnsMotion,
     window_index: int,
+    index: _TranscriptIndex | None = None,
 ) -> BrollSlotSuggestion:
-    sentence = _sentence_at(transcript, (start + end) / 2.0)
+    active = index if index is not None else _TranscriptIndex(transcript)
+    sentence = _sentence_at(transcript, (start + end) / 2.0, index=active)
     if sentence is not None:
         text = _sentence_text(sentence)
-        terms = _content_terms(text)
-        score, _terms2, signals = _score(sentence)
-        anchor_word, anchor_sec, covered = _anchor_fields(transcript, sentence, start, end)
+        score, terms, signals = active.score(sentence)
+        anchor_word, anchor_sec, covered = _anchor_fields(
+            transcript,
+            sentence,
+            start,
+            end,
+            index=active,
+        )
     else:
-        text = _covered_text(transcript, start, end)
+        text = _covered_text(transcript, start, end, index=active)
         terms = _content_terms(text)
         score, signals = 0.5, ["density_fill"]
         anchor_word, anchor_sec, covered = "", (start + end) / 2.0, text
@@ -1916,6 +2156,186 @@ def _forced_fill_slot(
     )
 
 
+def _slot_fits_window(
+    slot: BrollSlotSuggestion | None,
+    *,
+    win_start: float,
+    win_end: float,
+    required: float,
+    fill_gap: float,
+    base_blockers: list[tuple[float, float]],
+    filled: list[BrollSlotSuggestion],
+) -> bool:
+    if slot is None:
+        return False
+    return (
+        slot.end_sec - slot.start_sec >= required - 1e-9
+        and slot.start_sec >= win_start - 1e-9
+        and slot.end_sec <= win_end + 1e-9
+        and not _hits_windows(
+            float(slot.start_sec),
+            float(slot.end_sec),
+            base_blockers,
+        )
+        and all(
+            _interval_distance(
+                float(slot.start_sec),
+                float(slot.end_sec),
+                float(other.start_sec),
+                float(other.end_sec),
+            )
+            >= fill_gap - 1e-9
+            for other in filled
+        )
+    )
+
+
+def _forced_window_slot(
+    transcript: EditedTranscript,
+    *,
+    gap_start: float,
+    gap_end: float,
+    required: float,
+    slot_duration_sec: float,
+    max_slot_duration_sec: float,
+    kind: BrollKind,
+    motion: KenBurnsMotion,
+    window_index: int,
+    base_blockers: list[tuple[float, float]],
+    index: _TranscriptIndex | None = None,
+) -> BrollSlotSuggestion | None:
+    span = min(
+        gap_end - gap_start,
+        max(
+            required,
+            min(
+                float(max_slot_duration_sec),
+                max(
+                    float(slot_duration_sec),
+                    required,
+                ),
+            ),
+        ),
+    )
+    if span < required - 1e-9:
+        return None
+    forced = _forced_fill_slot(
+        transcript,
+        start=gap_start,
+        end=gap_start + span,
+        kind=kind,
+        motion=motion,
+        window_index=window_index,
+        index=index,
+    )
+    if (
+        forced.end_sec - forced.start_sec >= required - 1e-9
+        and not _hits_windows(
+            float(forced.start_sec),
+            float(forced.end_sec),
+            base_blockers,
+        )
+    ):
+        return forced
+    return None
+
+
+def _try_fill_window_kind(
+    transcript: EditedTranscript,
+    filled: list[BrollSlotSuggestion],
+    *,
+    kind: BrollKind,
+    window_index: int,
+    win_start: float,
+    win_end: float,
+    allow_start: float,
+    base_blockers: list[tuple[float, float]],
+    required: float,
+    fill_gap: float,
+    slot_duration_sec: float,
+    skip_initial_sec: float,
+    pre_roll_sec: float,
+    variable_pacing: bool,
+    min_slot_duration_sec: float,
+    max_slot_duration_sec: float,
+    index: _TranscriptIndex | None = None,
+) -> BrollSlotSuggestion | None:
+    active = index if index is not None else _TranscriptIndex(transcript)
+    blockers = list(base_blockers)
+    for existing in filled:
+        blockers.append(
+            (
+                float(existing.start_sec) - fill_gap,
+                float(existing.end_sec) + fill_gap,
+            )
+        )
+    motion = _MOTIONS[
+        (window_index * 2 + (0 if kind == "video" else 1))
+        % len(_MOTIONS)
+    ]
+    for gap_start, gap_end in _free_intervals(allow_start, win_end, blockers):
+        if gap_end - gap_start < required - 1e-9:
+            continue
+        slot = _best_slot_in_half(
+            transcript,
+            half_start=gap_start,
+            half_end=gap_end,
+            kind=kind,
+            motion=motion,
+            slot_duration_sec=slot_duration_sec,
+            skip_initial_sec=skip_initial_sec,
+            pre_roll_sec=pre_roll_sec,
+            variable_pacing=variable_pacing,
+            min_slot_duration_sec=min_slot_duration_sec,
+            max_slot_duration_sec=max_slot_duration_sec,
+            window_index=window_index,
+            index=active,
+        )
+        if slot is None:
+            slot = _anchor_slot(
+                transcript,
+                half_start=gap_start,
+                half_end=gap_end,
+                kind=kind,
+                motion=motion,
+                slot_duration_sec=slot_duration_sec,
+                skip_initial_sec=skip_initial_sec,
+                pre_roll_sec=pre_roll_sec,
+                variable_pacing=variable_pacing,
+                min_slot_duration_sec=min_slot_duration_sec,
+                max_slot_duration_sec=max_slot_duration_sec,
+                window_index=window_index,
+                index=active,
+            )
+        if _slot_fits_window(
+            slot,
+            win_start=win_start,
+            win_end=win_end,
+            required=required,
+            fill_gap=fill_gap,
+            base_blockers=base_blockers,
+            filled=filled,
+        ):
+            return slot
+        if slot is not None:
+            forced = _forced_window_slot(
+                transcript,
+                gap_start=gap_start,
+                gap_end=gap_end,
+                required=required,
+                slot_duration_sec=slot_duration_sec,
+                max_slot_duration_sec=max_slot_duration_sec,
+                kind=kind,
+                motion=motion,
+                window_index=window_index,
+                base_blockers=base_blockers,
+                index=active,
+            )
+            if forced is not None:
+                return forced
+    return None
+
+
 def _fill_paired_window_slots(
     transcript: EditedTranscript,
     slots: list[BrollSlotSuggestion],
@@ -1932,8 +2352,10 @@ def _fill_paired_window_slots(
     avoid_screen_recording: bool,
     occupancy: Any,
     warnings_out: list[str] | None,
+    index: _TranscriptIndex | None = None,
 ) -> list[BrollSlotSuggestion]:
     """Second pass: close 1 video + 1 image per eligible window."""
+    active = index if index is not None else _TranscriptIndex(transcript)
     filled = list(slots)
     screen_windows = _screen_windows(scene_map) if avoid_screen_recording else []
     occupancy_windows = _occupancy_windows(occupancy)
@@ -1955,105 +2377,25 @@ def _fill_paired_window_slots(
         allow_start = max(win_start, min(float(skip_initial_sec), win_end))
         base_blockers = [*screen_windows, *occupancy_windows]
         for kind in missing:
-            blockers = list(base_blockers)
-            for existing in filled:
-                blockers.append(
-                    (
-                        float(existing.start_sec) - fill_gap,
-                        float(existing.end_sec) + fill_gap,
-                    )
-                )
-            motion = _MOTIONS[(window_index * 2 + (0 if kind == "video" else 1)) % len(_MOTIONS)]
-            chosen: BrollSlotSuggestion | None = None
-            for gap_start, gap_end in _free_intervals(allow_start, win_end, blockers):
-                if gap_end - gap_start < required - 1e-9:
-                    continue
-                slot = _best_slot_in_half(
-                    transcript,
-                    half_start=gap_start,
-                    half_end=gap_end,
-                    kind=kind,
-                    motion=motion,
-                    slot_duration_sec=slot_duration_sec,
-                    skip_initial_sec=skip_initial_sec,
-                    pre_roll_sec=pre_roll_sec,
-                    variable_pacing=variable_pacing,
-                    min_slot_duration_sec=min_slot_duration_sec,
-                    max_slot_duration_sec=max_slot_duration_sec,
-                    window_index=window_index,
-                )
-                if slot is None:
-                    slot = _anchor_slot(
-                        transcript,
-                        half_start=gap_start,
-                        half_end=gap_end,
-                        kind=kind,
-                        motion=motion,
-                        slot_duration_sec=slot_duration_sec,
-                        skip_initial_sec=skip_initial_sec,
-                        pre_roll_sec=pre_roll_sec,
-                        variable_pacing=variable_pacing,
-                        min_slot_duration_sec=min_slot_duration_sec,
-                        max_slot_duration_sec=max_slot_duration_sec,
-                        window_index=window_index,
-                    )
-                valid = (
-                    slot is not None
-                    and slot.end_sec - slot.start_sec >= required - 1e-9
-                    and slot.start_sec >= win_start - 1e-9
-                    and slot.end_sec <= win_end + 1e-9
-                    and not _hits_windows(
-                        float(slot.start_sec),
-                        float(slot.end_sec),
-                        base_blockers,
-                    )
-                    and all(
-                        _interval_distance(
-                            float(slot.start_sec),
-                            float(slot.end_sec),
-                            float(other.start_sec),
-                            float(other.end_sec),
-                        )
-                        >= fill_gap - 1e-9
-                        for other in filled
-                    )
-                )
-                if not valid and slot is not None:
-                    span = min(
-                        gap_end - gap_start,
-                        max(
-                            required,
-                            min(
-                                float(max_slot_duration_sec),
-                                max(
-                                    float(slot_duration_sec),
-                                    required,
-                                ),
-                            ),
-                        ),
-                    )
-                    if span >= required - 1e-9:
-                        forced = _forced_fill_slot(
-                            transcript,
-                            start=gap_start,
-                            end=gap_start + span,
-                            kind=kind,
-                            motion=motion,
-                            window_index=window_index,
-                        )
-                        if (
-                            forced.end_sec - forced.start_sec >= required - 1e-9
-                            and not _hits_windows(
-                                float(forced.start_sec),
-                                float(forced.end_sec),
-                                base_blockers,
-                            )
-                        ):
-                            slot = forced
-                            valid = True
-                if valid and slot is not None:
-                    chosen = slot
-                    break
+            chosen = _try_fill_window_kind(
+                transcript,
+                filled,
+                kind=kind,
+                window_index=window_index,
+                win_start=win_start,
+                win_end=win_end,
+                allow_start=allow_start,
+                base_blockers=base_blockers,
+                required=required,
+                fill_gap=fill_gap,
+                slot_duration_sec=slot_duration_sec,
+                skip_initial_sec=skip_initial_sec,
+                pre_roll_sec=pre_roll_sec,
+                variable_pacing=variable_pacing,
+                min_slot_duration_sec=min_slot_duration_sec,
+                max_slot_duration_sec=max_slot_duration_sec,
+                index=active,
+            )
             if chosen is not None:
                 filled.append(chosen)
             elif (
@@ -2100,7 +2442,14 @@ def _unique_query_variant(
     normalized = " ".join(str(base).split()).strip()
     if not normalized:
         normalized = _FALLBACK_QUERIES[0]
-    counter = max(1, int(start_index))
+    try:
+        raw_start = float(start_index)
+    except (TypeError, ValueError):
+        raw_start = 1.0
+    if not math.isfinite(raw_start) or raw_start < 1.0:
+        counter = 1
+    else:
+        counter = int(raw_start)
     while True:
         candidate = f"{normalized} scene {counter}"
         if not _query_is_clean_english(candidate):
@@ -2224,6 +2573,47 @@ def _enforce_pair_kind_alternation(
     return ordered
 
 
+def _merge_blocker_ranges(
+    blockers: list[tuple[float, float]],
+) -> list[tuple[float, float]]:
+    if not blockers:
+        return []
+    ordered = sorted(blockers, key=lambda item: (item[0], item[1]))
+    merged: list[tuple[float, float]] = []
+    for start, end in ordered:
+        if not merged or start > merged[-1][1]:
+            merged.append((start, end))
+        elif end > merged[-1][1]:
+            merged[-1] = (merged[-1][0], end)
+    return merged
+
+
+def _next_grid_point_at_least(
+    target_start: float,
+    current: float,
+    threshold: float,
+) -> float:
+    steps = max(
+        1,
+        int(math.floor((threshold - target_start) / 0.25)),
+    )
+    candidate = round(target_start + steps * 0.25, 6)
+    while candidate < threshold:
+        steps += 1
+        candidate = round(target_start + steps * 0.25, 6)
+    while steps > 1:
+        previous = round(target_start + (steps - 1) * 0.25, 6)
+        if previous >= threshold:
+            steps -= 1
+            candidate = previous
+        else:
+            break
+    while candidate <= current:
+        steps += 1
+        candidate = round(target_start + steps * 0.25, 6)
+    return candidate
+
+
 def _repair_sparse_min_gaps(
     ordered: list[BrollSlotSuggestion],
     *,
@@ -2232,6 +2622,7 @@ def _repair_sparse_min_gaps(
     min_gap_sec: float,
 ) -> list[BrollSlotSuggestion]:
     required_gap = max(3.0, float(min_gap_sec))
+    merged_blockers = _merge_blocker_ranges(blockers)
     for index in range(1, len(ordered)):
         previous = ordered[index - 1]
         current = ordered[index]
@@ -2247,16 +2638,133 @@ def _repair_sparse_min_gaps(
         if target_start > limit + 1e-6:
             continue
         search = target_start
+        blocker_cursor = 0
         chosen: float | None = None
         while search <= limit + 1e-6:
             candidate_end = min(float(duration), search + slot_duration)
-            if not _hits_windows(search, candidate_end, blockers):
+            while (
+                blocker_cursor < len(merged_blockers)
+                and merged_blockers[blocker_cursor][1] <= search
+            ):
+                blocker_cursor += 1
+            hit_index = blocker_cursor
+            while (
+                hit_index < len(merged_blockers)
+                and merged_blockers[hit_index][0] < candidate_end
+            ):
+                if merged_blockers[hit_index][1] > search:
+                    break
+                hit_index += 1
+            if (
+                hit_index >= len(merged_blockers)
+                or merged_blockers[hit_index][0] >= candidate_end
+            ):
                 chosen = round(search, 6)
                 break
-            search = round(search + 0.25, 6)
+            blocker_end = float(merged_blockers[hit_index][1])
+            search = _next_grid_point_at_least(
+                target_start,
+                search,
+                blocker_end,
+            )
         if chosen is None:
             continue
         ordered[index] = _slot_shift(current, chosen)
+    return ordered
+
+
+def _anchor_opening_slot(
+    ordered: list[BrollSlotSuggestion],
+    *,
+    duration: float,
+    blockers: list[tuple[float, float]],
+    effective_min_gap: float,
+) -> list[BrollSlotSuggestion]:
+    # Stratified rhythm: keep the opening slot inside [12, 25] s
+    # unless blockers (screen recording / occupancy) occupy that band.
+    if duration < 30.0:
+        return ordered
+    first = ordered[0]
+    if 12.0 - 1e-9 <= first.start_sec <= 25.0 + 1e-9:
+        return ordered
+    slot_duration = max(
+        0.5,
+        float(first.end_sec) - float(first.start_sec),
+    )
+    upper = min(25.0, max(12.0, float(duration) - slot_duration))
+    start = 12.0
+    test_starts: list[float] = []
+    while start <= upper + 1e-9:
+        test_starts.append(round(start, 3))
+        start += 0.5
+    candidates = [
+        value
+        for value in test_starts
+        if 12.0 - 1e-9 <= value <= max(12.0, upper) + 1e-9
+        and not _hits_windows(
+            value,
+            min(duration, value + slot_duration),
+            blockers,
+        )
+        and all(
+            float(value) + slot_duration <= other.start_sec + 1e-9
+            for other in ordered[1:]
+        )
+    ]
+    if candidates:
+        gap_safe = [
+            value
+            for value in candidates
+            if all(
+                other.start_sec
+                - (float(value) + slot_duration)
+                >= effective_min_gap - 1e-9
+                for other in ordered[1:2]
+            )
+        ]
+        ordered[0] = _slot_shift(
+            first,
+            (gap_safe or candidates)[0],
+        )
+    return ordered
+
+
+def _compress_large_sparse_gaps(
+    ordered: list[BrollSlotSuggestion],
+    *,
+    duration: float,
+    blockers: list[tuple[float, float]],
+    effective_min_gap: float,
+) -> list[BrollSlotSuggestion]:
+    for index in range(1, len(ordered)):
+        previous = ordered[index - 1]
+        current = ordered[index]
+        gap = float(current.start_sec) - float(previous.end_sec)
+        if gap <= 35.0 + 1e-9:
+            continue
+        if _hits_windows(
+            float(previous.end_sec),
+            float(current.start_sec),
+            blockers,
+        ):
+            continue
+        target_gap = max(32.0, effective_min_gap)
+        if target_gap > 35.0 + 1e-9:
+            continue
+        target_start = float(previous.end_sec) + target_gap
+        if target_start >= float(current.start_sec) - 1e-9:
+            continue
+        if (
+            target_start + (float(current.end_sec) - float(current.start_sec))
+            > duration + 1e-6
+        ):
+            continue
+        shifted = _slot_shift(current, target_start)
+        if _hits_windows(shifted.start_sec, shifted.end_sec, blockers):
+            continue
+        if target_start < float(previous.end_sec) + 0.8:
+            continue
+        ordered[index] = shifted
     return ordered
 
 
@@ -2277,82 +2785,24 @@ def _postprocess_sparse_pair_slots(
     ]
     ordered = sorted(slots, key=lambda item: item.start_sec)
     effective_min_gap = max(3.0, float(min_gap_sec))
-    # Stratified rhythm: keep the opening slot inside [12, 25] s
-    # unless blockers (screen recording / occupancy) occupy that band.
-    if duration >= 30.0:
-        first = ordered[0]
-        if not (12.0 - 1e-9 <= first.start_sec <= 25.0 + 1e-9):
-            slot_duration = max(
-                0.5,
-                float(first.end_sec) - float(first.start_sec),
-            )
-            upper = min(25.0, max(12.0, float(duration) - slot_duration))
-            start = 12.0
-            test_starts: list[float] = []
-            while start <= upper + 1e-9:
-                test_starts.append(round(start, 3))
-                start += 0.5
-            candidates = [
-                value
-                for value in test_starts
-                if 12.0 - 1e-9 <= value <= max(12.0, upper) + 1e-9
-                and not _hits_windows(
-                    value,
-                    min(duration, value + slot_duration),
-                    blockers,
-                )
-                and all(
-                    float(value) + slot_duration <= other.start_sec + 1e-9
-                    for other in ordered[1:]
-                )
-            ]
-            if candidates:
-                gap_safe = [
-                    value
-                    for value in candidates
-                    if all(
-                        other.start_sec
-                        - (float(value) + slot_duration)
-                        >= effective_min_gap - 1e-9
-                        for other in ordered[1:2]
-                    )
-                ]
-                ordered[0] = _slot_shift(
-                    first,
-                    (gap_safe or candidates)[0],
-                )
+    ordered = _anchor_opening_slot(
+        ordered,
+        duration=duration,
+        blockers=blockers,
+        effective_min_gap=effective_min_gap,
+    )
     ordered = _repair_sparse_min_gaps(
         ordered,
         duration=duration,
         blockers=blockers,
         min_gap_sec=min_gap_sec,
     )
-    for index in range(1, len(ordered)):
-        previous = ordered[index - 1]
-        current = ordered[index]
-        gap = float(current.start_sec) - float(previous.end_sec)
-        if gap <= 35.0 + 1e-9:
-            continue
-        if _hits_windows(
-            float(previous.end_sec),
-            float(current.start_sec),
-            blockers,
-        ):
-            continue
-        target_gap = max(32.0, effective_min_gap)
-        if target_gap > 35.0 + 1e-9:
-            continue
-        target_start = float(previous.end_sec) + target_gap
-        if target_start >= float(current.start_sec) - 1e-9:
-            continue
-        if target_start + (float(current.end_sec) - float(current.start_sec)) > duration + 1e-6:
-            continue
-        shifted = _slot_shift(current, target_start)
-        if _hits_windows(shifted.start_sec, shifted.end_sec, blockers):
-            continue
-        if target_start < float(previous.end_sec) + 0.8:
-            continue
-        ordered[index] = shifted
+    ordered = _compress_large_sparse_gaps(
+        ordered,
+        duration=duration,
+        blockers=blockers,
+        effective_min_gap=effective_min_gap,
+    )
     ordered = _repair_sparse_min_gaps(
         ordered,
         duration=duration,
@@ -3088,6 +3538,335 @@ def _occupancy_blocked_ranges(
     return ranges
 
 
+def _validate_suggest_slots_bounds(
+    transcript: EditedTranscript,
+    *,
+    max_slots: int,
+    min_gap_sec: float,
+    slot_duration_sec: float,
+    skip_initial_sec: float,
+    density_sec: float,
+    pre_roll_sec: float,
+    min_slot_duration_sec: float,
+    max_slot_duration_sec: float,
+) -> tuple[float, float, float, float] | None:
+    if max_slots < 0:
+        raise ValueError("invalid_max_slots")
+    if not math.isfinite(float(min_gap_sec)) or min_gap_sec < 0:
+        raise ValueError("invalid_min_gap")
+    if (
+        not math.isfinite(float(slot_duration_sec))
+        or slot_duration_sec <= 0
+    ):
+        raise ValueError("invalid_slot_duration")
+    if (
+        not math.isfinite(float(skip_initial_sec))
+        or skip_initial_sec < 0
+    ):
+        raise ValueError("invalid_skip_initial")
+    if not math.isfinite(float(density_sec)) or density_sec <= 0:
+        raise ValueError("invalid_density")
+    raw_pre_roll = float(pre_roll_sec)
+    if not math.isfinite(raw_pre_roll):
+        raise ValueError("invalid_pre_roll")
+    pre_roll = max(0.0, min(MAX_ANCHOR_LEAD_SEC, raw_pre_roll))
+    min_duration = float(min_slot_duration_sec)
+    max_duration = float(max_slot_duration_sec)
+    if (
+        not math.isfinite(min_duration)
+        or not math.isfinite(max_duration)
+        or min_duration < 0
+        or max_duration <= 0
+        or max_duration < min_duration
+    ):
+        raise ValueError("invalid_slot_duration_bounds")
+    duration = float(transcript.edited_duration_sec)
+    if duration <= 0:
+        return None
+    return (
+        duration,
+        pre_roll,
+        min_slot_duration_sec,
+        max_slot_duration_sec,
+    )
+
+
+def _normalize_coverage_mode(coverage_mode: str | None) -> str:
+    normalized = (
+        str(coverage_mode or "sparse").strip().lower().replace("-", "_")
+    )
+    if normalized in {"full", "full_coverage", "fullcover"}:
+        normalized = "full_cover"
+    if normalized not in {"off", "sparse", "dense", "full_cover"}:
+        raise ValueError("invalid_coverage_mode")
+    return normalized
+
+
+def _dense_coverage_slots(
+    transcript: EditedTranscript,
+    *,
+    duration: float,
+    density_sec: float,
+    slots_per_45s: int,
+    skip_initial_sec: float,
+    pre_roll_sec: float,
+    variable_pacing: bool,
+    min_slot_duration_sec: float,
+    max_slot_duration_sec: float,
+    max_slots: int,
+    min_gap_sec: float,
+    scene_map: SceneMap | None,
+    avoid_screen_recording: bool,
+    warnings_out: list[str] | None,
+    occupancy: Any,
+    index: _TranscriptIndex | None = None,
+) -> list[BrollSlotSuggestion]:
+    dense_slots = _dense_slots(
+        transcript,
+        density_sec=density_sec,
+        slots_per_45s=max(1, int(slots_per_45s)),
+        skip_initial_sec=skip_initial_sec,
+        pre_roll_sec=pre_roll_sec,
+        variable_pacing=variable_pacing,
+        min_slot_duration_sec=min_slot_duration_sec,
+        max_slot_duration_sec=max_slot_duration_sec,
+        index=index,
+    )
+    dense_slots = _drop_screen_slots(
+        dense_slots,
+        scene_map,
+        avoid_screen_recording=avoid_screen_recording,
+        warnings_out=warnings_out,
+    )
+    dense_slots = _drop_occupancy_slots(dense_slots, occupancy)
+    dense_slots = _filter_min_slot_duration(dense_slots, duration)
+    dense_slots = _truncate_balanced(dense_slots, max_slots)
+    return enforce_broll_spacing(
+        dense_slots,
+        duration,
+        max_gap_sec=35.0,
+        min_gap_sec=max(3.0, float(min_gap_sec)),
+        coverage_mode="standard",
+        blocked_ranges=_occupancy_blocked_ranges(occupancy),
+    )
+
+
+def _paired_coverage_slots(
+    transcript: EditedTranscript,
+    *,
+    duration: float,
+    density_sec: float,
+    min_gap_sec: float,
+    slot_duration_sec: float,
+    skip_initial_sec: float,
+    pre_roll_sec: float,
+    variable_pacing: bool,
+    min_slot_duration_sec: float,
+    max_slot_duration_sec: float,
+    max_slots: int,
+    scene_map: SceneMap | None,
+    avoid_screen_recording: bool,
+    warnings_out: list[str] | None,
+    occupancy: Any,
+    index: _TranscriptIndex | None = None,
+) -> list[BrollSlotSuggestion]:
+    slots = _paired_slots(
+        transcript,
+        duration=duration,
+        density_sec=density_sec,
+        min_gap_sec=min_gap_sec,
+        slot_duration_sec=slot_duration_sec,
+        skip_initial_sec=skip_initial_sec,
+        pre_roll_sec=pre_roll_sec,
+        variable_pacing=variable_pacing,
+        min_slot_duration_sec=min_slot_duration_sec,
+        max_slot_duration_sec=max_slot_duration_sec,
+        scene_map=scene_map,
+        avoid_screen_recording=avoid_screen_recording,
+        warnings_out=warnings_out,
+        index=index,
+    )
+    slots = _drop_screen_slots(
+        slots,
+        scene_map,
+        avoid_screen_recording=avoid_screen_recording,
+        warnings_out=warnings_out,
+    )
+    slots = _drop_occupancy_slots(slots, occupancy)
+    slots = _filter_min_slot_duration(slots, duration)
+    slots = _fill_paired_window_slots(
+        transcript,
+        slots,
+        duration=duration,
+        density_sec=density_sec,
+        slot_duration_sec=slot_duration_sec,
+        skip_initial_sec=skip_initial_sec,
+        pre_roll_sec=pre_roll_sec,
+        variable_pacing=variable_pacing,
+        min_slot_duration_sec=min_slot_duration_sec,
+        max_slot_duration_sec=max_slot_duration_sec,
+        scene_map=scene_map,
+        avoid_screen_recording=avoid_screen_recording,
+        occupancy=occupancy,
+        warnings_out=warnings_out,
+        index=index,
+    )
+    slots = _postprocess_sparse_pair_slots(
+        slots,
+        duration=duration,
+        density_sec=density_sec,
+        scene_map=scene_map,
+        occupancy=occupancy,
+        min_gap_sec=min_gap_sec,
+    )
+    slots = _truncate_balanced(slots, max_slots)
+    return enforce_broll_spacing(
+        slots,
+        duration,
+        max_gap_sec=35.0,
+        min_gap_sec=max(3.0, float(min_gap_sec)),
+        coverage_mode="standard",
+        blocked_ranges=_occupancy_blocked_ranges(occupancy),
+    )
+
+
+def _legacy_coverage_slots(
+    transcript: EditedTranscript,
+    *,
+    duration: float,
+    min_gap_sec: float,
+    slot_duration_sec: float,
+    skip_initial_sec: float,
+    pre_roll_sec: float,
+    variable_pacing: bool,
+    min_slot_duration_sec: float,
+    max_slot_duration_sec: float,
+    max_slots: int,
+    scene_map: SceneMap | None,
+    avoid_screen_recording: bool,
+    warnings_out: list[str] | None,
+    occupancy: Any,
+    index: _TranscriptIndex | None = None,
+) -> list[BrollSlotSuggestion]:
+    legacy = _legacy_slots(
+        transcript,
+        max_slots=max_slots,
+        min_gap_sec=min_gap_sec,
+        slot_duration_sec=slot_duration_sec,
+        skip_initial_sec=skip_initial_sec,
+        pre_roll_sec=pre_roll_sec,
+        variable_pacing=variable_pacing,
+        min_slot_duration_sec=min_slot_duration_sec,
+        max_slot_duration_sec=max_slot_duration_sec,
+        index=index,
+    )
+    legacy = _drop_screen_slots(
+        legacy,
+        scene_map,
+        avoid_screen_recording=avoid_screen_recording,
+        warnings_out=warnings_out,
+    )
+    legacy = _drop_occupancy_slots(legacy, occupancy)
+    legacy = _filter_min_slot_duration(legacy, duration)
+    return enforce_broll_spacing(
+        legacy,
+        duration,
+        max_gap_sec=35.0,
+        min_gap_sec=max(3.0, float(min_gap_sec)),
+        coverage_mode="standard",
+        blocked_ranges=_occupancy_blocked_ranges(occupancy),
+    )
+
+
+def _dispatch_coverage_slots(
+    transcript: EditedTranscript,
+    *,
+    coverage_mode: str,
+    duration: float,
+    density_sec: float,
+    min_gap_sec: float,
+    slot_duration_sec: float,
+    skip_initial_sec: float,
+    pre_roll_sec: float,
+    variable_pacing: bool,
+    min_slot_duration_sec: float,
+    max_slot_duration_sec: float,
+    max_slots: int,
+    pair_video_and_image: bool,
+    slots_per_45s: int,
+    scene_map: SceneMap | None,
+    avoid_screen_recording: bool,
+    warnings_out: list[str] | None,
+    occupancy: Any,
+    index: _TranscriptIndex | None = None,
+) -> list[BrollSlotSuggestion]:
+    if coverage_mode == "off":
+        return []
+    active = index if index is not None else _TranscriptIndex(transcript)
+    if coverage_mode == "full_cover":
+        return _full_cover_slots(
+            transcript,
+            min_slot_duration_sec=min_slot_duration_sec,
+            max_slot_duration_sec=max_slot_duration_sec,
+            index=active,
+        )
+    if coverage_mode == "dense":
+        return _dense_coverage_slots(
+            transcript,
+            duration=duration,
+            density_sec=density_sec,
+            slots_per_45s=slots_per_45s,
+            skip_initial_sec=skip_initial_sec,
+            pre_roll_sec=pre_roll_sec,
+            variable_pacing=variable_pacing,
+            min_slot_duration_sec=min_slot_duration_sec,
+            max_slot_duration_sec=max_slot_duration_sec,
+            max_slots=max_slots,
+            min_gap_sec=min_gap_sec,
+            scene_map=scene_map,
+            avoid_screen_recording=avoid_screen_recording,
+            warnings_out=warnings_out,
+            occupancy=occupancy,
+            index=active,
+        )
+    if pair_video_and_image:
+        return _paired_coverage_slots(
+            transcript,
+            duration=duration,
+            density_sec=density_sec,
+            min_gap_sec=min_gap_sec,
+            slot_duration_sec=slot_duration_sec,
+            skip_initial_sec=skip_initial_sec,
+            pre_roll_sec=pre_roll_sec,
+            variable_pacing=variable_pacing,
+            min_slot_duration_sec=min_slot_duration_sec,
+            max_slot_duration_sec=max_slot_duration_sec,
+            max_slots=max_slots,
+            scene_map=scene_map,
+            avoid_screen_recording=avoid_screen_recording,
+            warnings_out=warnings_out,
+            occupancy=occupancy,
+            index=active,
+        )
+    return _legacy_coverage_slots(
+        transcript,
+        duration=duration,
+        min_gap_sec=min_gap_sec,
+        slot_duration_sec=slot_duration_sec,
+        skip_initial_sec=skip_initial_sec,
+        pre_roll_sec=pre_roll_sec,
+        variable_pacing=variable_pacing,
+        min_slot_duration_sec=min_slot_duration_sec,
+        max_slot_duration_sec=max_slot_duration_sec,
+        max_slots=max_slots,
+        scene_map=scene_map,
+        avoid_screen_recording=avoid_screen_recording,
+        warnings_out=warnings_out,
+        occupancy=occupancy,
+        index=active,
+    )
+
+
 def suggest_broll_slots(
     transcript: EditedTranscript,
     *,
@@ -3116,122 +3895,25 @@ def suggest_broll_slots(
     ``max_slots=0`` means unlimited (density-based); a positive value
     truncates keeping video/image balance.
     """
-    if max_slots < 0:
-        raise ValueError("invalid_max_slots")
-    if slot_duration_sec <= 0:
-        raise ValueError("invalid_slot_duration")
-    if min_gap_sec < 0:
-        raise ValueError("invalid_min_gap")
-    if density_sec <= 0:
-        raise ValueError("invalid_density")
-    pre_roll_sec = max(0.0, min(MAX_ANCHOR_LEAD_SEC, float(pre_roll_sec)))
-    if min_slot_duration_sec < 0 or max_slot_duration_sec < min_slot_duration_sec:
-        raise ValueError("invalid_slot_duration_bounds")
-    duration = float(transcript.edited_duration_sec)
-    if duration <= 0:
-        return []
-    normalized_coverage = (
-        str(coverage_mode or "sparse").strip().lower().replace("-", "_")
-    )
-    if normalized_coverage in {"full", "full_coverage", "fullcover"}:
-        normalized_coverage = "full_cover"
-    coverage_mode = normalized_coverage
-    if coverage_mode == "off":
-        return []
-    if coverage_mode == "full_cover":
-        return _full_cover_slots(
-            transcript,
-            min_slot_duration_sec=min_slot_duration_sec,
-            max_slot_duration_sec=max_slot_duration_sec,
-        )
-    if coverage_mode == "dense":
-        dense_slots = _dense_slots(
-            transcript,
-            density_sec=density_sec,
-            slots_per_45s=max(1, int(slots_per_45s)),
-            skip_initial_sec=skip_initial_sec,
-            pre_roll_sec=pre_roll_sec,
-            variable_pacing=variable_pacing,
-            min_slot_duration_sec=min_slot_duration_sec,
-            max_slot_duration_sec=max_slot_duration_sec,
-        )
-        dense_slots = _drop_screen_slots(
-            dense_slots,
-            scene_map,
-            avoid_screen_recording=avoid_screen_recording,
-            warnings_out=warnings_out,
-        )
-        dense_slots = _drop_occupancy_slots(dense_slots, occupancy)
-        dense_slots = _filter_min_slot_duration(dense_slots, duration)
-        dense_slots = _truncate_balanced(dense_slots, max_slots)
-        return enforce_broll_spacing(
-            dense_slots,
-            duration,
-            max_gap_sec=35.0,
-            min_gap_sec=max(3.0, float(min_gap_sec)),
-            coverage_mode="standard",
-            blocked_ranges=_occupancy_blocked_ranges(occupancy),
-        )
-    if pair_video_and_image:
-        slots = _paired_slots(
-            transcript,
-            duration=duration,
-            density_sec=density_sec,
-            min_gap_sec=min_gap_sec,
-            slot_duration_sec=slot_duration_sec,
-            skip_initial_sec=skip_initial_sec,
-            pre_roll_sec=pre_roll_sec,
-            variable_pacing=variable_pacing,
-            min_slot_duration_sec=min_slot_duration_sec,
-            max_slot_duration_sec=max_slot_duration_sec,
-            scene_map=scene_map,
-            avoid_screen_recording=avoid_screen_recording,
-            warnings_out=warnings_out,
-        )
-        slots = _drop_screen_slots(
-            slots,
-            scene_map,
-            avoid_screen_recording=avoid_screen_recording,
-            warnings_out=warnings_out,
-        )
-        slots = _drop_occupancy_slots(slots, occupancy)
-        slots = _filter_min_slot_duration(slots, duration)
-        slots = _fill_paired_window_slots(
-            transcript,
-            slots,
-            duration=duration,
-            density_sec=density_sec,
-            slot_duration_sec=slot_duration_sec,
-            skip_initial_sec=skip_initial_sec,
-            pre_roll_sec=pre_roll_sec,
-            variable_pacing=variable_pacing,
-            min_slot_duration_sec=min_slot_duration_sec,
-            max_slot_duration_sec=max_slot_duration_sec,
-            scene_map=scene_map,
-            avoid_screen_recording=avoid_screen_recording,
-            occupancy=occupancy,
-            warnings_out=warnings_out,
-        )
-        slots = _postprocess_sparse_pair_slots(
-            slots,
-            duration=duration,
-            density_sec=density_sec,
-            scene_map=scene_map,
-            occupancy=occupancy,
-            min_gap_sec=min_gap_sec,
-        )
-        slots = _truncate_balanced(slots, max_slots)
-        return enforce_broll_spacing(
-            slots,
-            duration,
-            max_gap_sec=35.0,
-            min_gap_sec=max(3.0, float(min_gap_sec)),
-            coverage_mode="standard",
-            blocked_ranges=_occupancy_blocked_ranges(occupancy),
-        )
-    legacy = _legacy_slots(
+    bounds = _validate_suggest_slots_bounds(
         transcript,
         max_slots=max_slots,
+        min_gap_sec=min_gap_sec,
+        slot_duration_sec=slot_duration_sec,
+        skip_initial_sec=skip_initial_sec,
+        density_sec=density_sec,
+        pre_roll_sec=pre_roll_sec,
+        min_slot_duration_sec=min_slot_duration_sec,
+        max_slot_duration_sec=max_slot_duration_sec,
+    )
+    if bounds is None:
+        return []
+    duration, pre_roll_sec, min_slot_duration_sec, max_slot_duration_sec = bounds
+    return _dispatch_coverage_slots(
+        transcript,
+        coverage_mode=_normalize_coverage_mode(coverage_mode),
+        duration=duration,
+        density_sec=density_sec,
         min_gap_sec=min_gap_sec,
         slot_duration_sec=slot_duration_sec,
         skip_initial_sec=skip_initial_sec,
@@ -3239,22 +3921,13 @@ def suggest_broll_slots(
         variable_pacing=variable_pacing,
         min_slot_duration_sec=min_slot_duration_sec,
         max_slot_duration_sec=max_slot_duration_sec,
-    )
-    legacy = _drop_screen_slots(
-        legacy,
-        scene_map,
+        max_slots=max_slots,
+        pair_video_and_image=pair_video_and_image,
+        slots_per_45s=slots_per_45s,
+        scene_map=scene_map,
         avoid_screen_recording=avoid_screen_recording,
         warnings_out=warnings_out,
-    )
-    legacy = _drop_occupancy_slots(legacy, occupancy)
-    legacy = _filter_min_slot_duration(legacy, duration)
-    return enforce_broll_spacing(
-        legacy,
-        duration,
-        max_gap_sec=35.0,
-        min_gap_sec=max(3.0, float(min_gap_sec)),
-        coverage_mode="standard",
-        blocked_ranges=_occupancy_blocked_ranges(occupancy),
+        occupancy=occupancy,
     )
 
 
@@ -3268,8 +3941,10 @@ def _dense_slots(
     variable_pacing: bool,
     min_slot_duration_sec: float,
     max_slot_duration_sec: float,
+    index: _TranscriptIndex | None = None,
 ) -> list[BrollSlotSuggestion]:
     """2-3 slots of min..max seconds per density window."""
+    active = index if index is not None else _TranscriptIndex(transcript)
     duration = float(transcript.edited_duration_sec)
     parts_n = max(1, min(4, int(slots_per_45s)))
     mid_duration = (min_slot_duration_sec + max_slot_duration_sec) / 2.0
@@ -3307,6 +3982,7 @@ def _dense_slots(
                 min_slot_duration_sec=min_slot_duration_sec,
                 max_slot_duration_sec=max_slot_duration_sec,
                 window_index=window_index,
+                index=active,
             )
             if slot is None:
                 slot = _anchor_slot(
@@ -3322,6 +3998,7 @@ def _dense_slots(
                     min_slot_duration_sec=min_slot_duration_sec,
                     max_slot_duration_sec=max_slot_duration_sec,
                     window_index=window_index,
+                    index=active,
                 )
             if slot is None:
                 continue
@@ -3370,11 +4047,10 @@ def _dense_slots(
 def _sentence_at(
     transcript: EditedTranscript,
     at_sec: float,
+    index: _TranscriptIndex | None = None,
 ) -> EditedSentence | None:
-    for sentence in transcript.sentences:
-        if sentence.edited_start_sec <= at_sec < sentence.edited_end_sec:
-            return sentence
-    return None
+    active = index if index is not None else _TranscriptIndex(transcript)
+    return active.sentence_at(at_sec)
 
 
 def _full_cover_slots(
@@ -3382,29 +4058,50 @@ def _full_cover_slots(
     *,
     min_slot_duration_sec: float,
     max_slot_duration_sec: float,
+    index: _TranscriptIndex | None = None,
 ) -> list[BrollSlotSuggestion]:
     """Contiguous 100% coverage with 6.0 s target (5.0–7.5 s), zero gaps."""
-    _ = min_slot_duration_sec, max_slot_duration_sec
+    if (
+        not math.isfinite(float(min_slot_duration_sec))
+        or not math.isfinite(float(max_slot_duration_sec))
+        or min_slot_duration_sec < 0
+        or max_slot_duration_sec <= 0
+        or max_slot_duration_sec < min_slot_duration_sec
+    ):
+        raise ValueError("invalid_slot_duration_bounds")
     duration = float(transcript.edited_duration_sec)
     if duration <= 0:
         return []
+    active = index if index is not None else _TranscriptIndex(transcript)
     boundaries = _full_coverage_boundaries(duration)
     slots: list[BrollSlotSuggestion] = []
+    cursor = 0.0
     for index, (block_start, block_end) in enumerate(boundaries):
+        if block_end <= cursor + 1e-9:
+            raise ValueError("invalid_slot_duration_bounds")
+        cursor = block_end
         kind: BrollKind = "video" if index % 2 == 0 else "image"
         motion = _MOTIONS[index % len(_MOTIONS)]
         midpoint = (block_start + block_end) / 2.0
-        sentence = _sentence_at(transcript, midpoint)
+        sentence = _sentence_at(transcript, midpoint, index=active)
         if sentence is not None:
             anchor_word, anchor_sec, covered = _anchor_fields(
-                transcript, sentence, block_start, block_end
+                transcript,
+                sentence,
+                block_start,
+                block_end,
+                index=active,
             )
             text = _sentence_text(sentence)
-            terms = _content_terms(text)
-            score, _terms2, signals = _score(sentence)
+            score, terms, signals = active.score(sentence)
         else:
             anchor_word, anchor_sec, covered = "", midpoint, ""
-            text = _covered_text(transcript, block_start, block_end)
+            text = _covered_text(
+                transcript,
+                block_start,
+                block_end,
+                index=active,
+            )
             terms = _content_terms(text)
             score, signals = 0.5, ["full_cover"]
         slot = _make_slot(

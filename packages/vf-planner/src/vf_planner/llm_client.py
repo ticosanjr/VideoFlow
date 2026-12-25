@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import contextlib
+import inspect
 import json
+import math
 import os
 import re
 import time
@@ -25,8 +27,11 @@ _QUERY_SECRET_RE = re.compile(
     r"(?i)([?&](?:api[_-]?key|apikey|access[_-]?token|token|secret|key)"
     r"\s*=\s*)[^&#\s\"']+"
 )
+_JSON_SECRET_RE = re.compile(
+    r"(?i)(\"(?:api[_-]?key|apikey|authorization|access[_-]?token|token|secret|client[_-]?id)\"\s*:\s*\")([^\"]*)(\")"
+)
 _API_KEY_ASSIGN_RE = re.compile(
-    r"(?i)((?:api[_-]?key|authorization)\s*[=:]\s*)[^\s,;\"'}&]+"
+    r"(?i)((?:api[_-]?key|apikey|authorization|access[_-]?token|token|secret|client[_-]?id)\s*[=:]\s*)[^\s,;\"'}&]+"
 )
 _KEY_TOKEN_RE = re.compile(r"\bsk-[A-Za-z0-9_\-]{8,}\b")
 
@@ -39,6 +44,7 @@ def _redact_secrets(text: object, secret: str = "") -> str:
         redacted = redacted.replace(secret_value, _REDACTED)
     redacted = _BEARER_RE.sub(r"\1" + _REDACTED, redacted)
     redacted = _QUERY_SECRET_RE.sub(r"\1" + _REDACTED, redacted)
+    redacted = _JSON_SECRET_RE.sub(r"\1" + _REDACTED + r"\3", redacted)
     redacted = _API_KEY_ASSIGN_RE.sub(r"\1" + _REDACTED, redacted)
     return _KEY_TOKEN_RE.sub(_REDACTED, redacted)
 
@@ -54,6 +60,13 @@ class LlmClientError(RuntimeError):
             if self.message != self.code
             else self.code
         )
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise LlmClientError(
+        "invalid_llm_json",
+        f"constante JSON não suportada: {token}",
+    )
 
 
 def extract_json_object(raw: str) -> dict[str, Any]:
@@ -73,7 +86,10 @@ def extract_json_object(raw: str) -> dict[str, Any]:
             )
         candidate = match.group(1).strip()
     try:
-        payload = json.loads(candidate)
+        payload = json.loads(
+            candidate,
+            parse_constant=_reject_json_constant,
+        )
     except json.JSONDecodeError as exc:
         raise LlmClientError(
             "invalid_llm_json",
@@ -120,16 +136,48 @@ class LlmClient:
                 "llm_not_configured",
                 "defina VF_LLM_BASE_URL e VF_LLM_MODEL",
             )
+        if not resolved_base.lower().startswith(("http://", "https://")):
+            raise LlmClientError(
+                "invalid_llm_base_url",
+                "VF_LLM_BASE_URL deve iniciar com http:// ou https://",
+            )
         if timeout_sec is None:
             raw_timeout = os.environ.get("VF_LLM_TIMEOUT_SEC", "").strip()
+            parsed_timeout = DEFAULT_TIMEOUT_SEC
+            if raw_timeout:
+                try:
+                    candidate_timeout = float(raw_timeout)
+                except (OverflowError, ValueError):
+                    candidate_timeout = DEFAULT_TIMEOUT_SEC
+                if math.isfinite(candidate_timeout) and candidate_timeout > 0.0:
+                    parsed_timeout = candidate_timeout
+            timeout_sec = parsed_timeout
+        else:
             try:
-                timeout_sec = (
-                    float(raw_timeout) if raw_timeout else DEFAULT_TIMEOUT_SEC
+                parsed_timeout = float(timeout_sec)
+            except (OverflowError, TypeError, ValueError) as exc:
+                raise LlmClientError(
+                    "invalid_llm_config",
+                    "timeout_sec deve ser finito e > 0",
+                ) from exc
+            if not math.isfinite(parsed_timeout) or parsed_timeout <= 0.0:
+                raise LlmClientError(
+                    "invalid_llm_config",
+                    "timeout_sec deve ser finito e > 0",
                 )
-            except ValueError:
-                timeout_sec = DEFAULT_TIMEOUT_SEC
-        if timeout_sec <= 0:
-            timeout_sec = DEFAULT_TIMEOUT_SEC
+            timeout_sec = parsed_timeout
+        try:
+            parsed_delay = float(retry_delay_sec)
+        except (OverflowError, TypeError, ValueError) as exc:
+            raise LlmClientError(
+                "invalid_llm_config",
+                "retry_delay_sec deve ser finito",
+            ) from exc
+        if not math.isfinite(parsed_delay):
+            raise LlmClientError(
+                "invalid_llm_config",
+                "retry_delay_sec deve ser finito",
+            )
         if resolved_base.endswith("/chat/completions"):
             self.endpoint = resolved_base
         else:
@@ -141,7 +189,7 @@ class LlmClient:
         ).strip()
         self.timeout_sec = float(timeout_sec)
         self.max_retries = max(0, int(max_retries))
-        self.retry_delay_sec = max(0.0, float(retry_delay_sec))
+        self.retry_delay_sec = max(0.0, parsed_delay)
         self._http_client = http_client
         self._transport = transport
         self._post_fn = post_fn
@@ -170,16 +218,28 @@ class LlmClient:
         if self._post_fn is not None:
             post = self._post_fn
             try:
-                return post(
-                    self.endpoint,
-                    headers=dict(headers),
-                    json=dict(payload),
+                signature = inspect.signature(post)
+            except (TypeError, ValueError):
+                signature = None
+            if signature is not None:
+                params = signature.parameters
+                accepts_kwargs = any(
+                    parameter.kind is inspect.Parameter.VAR_KEYWORD
+                    for parameter in params.values()
                 )
-            except TypeError:
-                try:
-                    return post(self.endpoint, json=dict(payload))
-                except TypeError:
-                    return post(self.endpoint, dict(payload))
+                if accepts_kwargs or "headers" in params or "json" in params:
+                    kwargs: dict[str, Any] = {}
+                    if accepts_kwargs or "headers" in params:
+                        kwargs["headers"] = dict(headers)
+                    if accepts_kwargs or "json" in params:
+                        kwargs["json"] = dict(payload)
+                    return post(self.endpoint, **kwargs)
+                return post(self.endpoint, dict(payload))
+            return post(
+                self.endpoint,
+                headers=dict(headers),
+                json=dict(payload),
+            )
         active_client = client or self._http_client
         if active_client is not None:
             return active_client.post(
@@ -262,6 +322,52 @@ class LlmClient:
             self._redact("resposta sem choices[0].message.content"),
         )
 
+    @staticmethod
+    def _response_header(response: Any, name: str) -> str:
+        headers = getattr(response, "headers", None)
+        if headers is None and isinstance(response, Mapping):
+            headers = response.get("headers")
+        if headers is None:
+            return ""
+        if isinstance(headers, Mapping):
+            target = name.lower()
+            for key, value in headers.items():
+                if str(key).lower() == target:
+                    return str(value)
+            return ""
+        getter = getattr(headers, "get", None)
+        if callable(getter):
+            value = getter(name)
+            if value is None:
+                value = getter(name.lower())
+            return str(value or "")
+        return ""
+
+    def _retry_delay(
+        self,
+        attempt: int,
+        *,
+        status: int = 0,
+        response: Any = None,
+    ) -> float:
+        delay = min(
+            30.0,
+            self.retry_delay_sec * (2 ** attempt),
+        )
+        if status == 429 and self.retry_delay_sec > 0.0:
+            raw_retry_after = self._response_header(
+                response,
+                "retry-after",
+            ).strip()
+            if raw_retry_after:
+                try:
+                    parsed = float(raw_retry_after)
+                except (OverflowError, ValueError):
+                    parsed = math.nan
+                if math.isfinite(parsed):
+                    delay = min(30.0, max(0.0, parsed))
+        return max(0.0, delay)
+
     def complete(
         self,
         messages: Sequence[Mapping[str, str]],
@@ -271,14 +377,40 @@ class LlmClient:
         temperature: float = 0.0,
         max_tokens: int | None = None,
     ) -> str:
+        try:
+            parsed_temperature = float(temperature)
+        except (OverflowError, TypeError, ValueError) as exc:
+            raise LlmClientError(
+                "invalid_llm_config",
+                "temperature deve ser finito",
+            ) from exc
+        if not math.isfinite(parsed_temperature):
+            raise LlmClientError(
+                "invalid_llm_config",
+                "temperature deve ser finito",
+            )
+        parsed_max_tokens: int | None = None
+        if max_tokens is not None:
+            try:
+                parsed_max_tokens = int(max_tokens)
+            except (OverflowError, TypeError, ValueError) as exc:
+                raise LlmClientError(
+                    "invalid_llm_config",
+                    "max_tokens deve ser > 0",
+                ) from exc
+            if parsed_max_tokens <= 0:
+                raise LlmClientError(
+                    "invalid_llm_config",
+                    "max_tokens deve ser > 0",
+                )
         payload: dict[str, Any] = {
             "model": self.model,
             "messages": [dict(message) for message in messages],
-            "temperature": float(temperature),
+            "temperature": parsed_temperature,
             "stream": False,
         }
-        if max_tokens is not None:
-            payload["max_tokens"] = int(max_tokens)
+        if parsed_max_tokens is not None:
+            payload["max_tokens"] = parsed_max_tokens
         if response_schema is not None:
             payload["response_format"] = {
                 "type": "json_schema",
@@ -314,7 +446,9 @@ class LlmClient:
                     last_status = 0
                     last_text = str(exc)
                     if attempt < self.max_retries:
-                        time.sleep(self.retry_delay_sec * (attempt + 1))
+                        delay = self._retry_delay(attempt)
+                        if delay > 0.0:
+                            time.sleep(delay)
                         continue
                     raise LlmClientError(
                         "llm_request_failed",
@@ -330,7 +464,13 @@ class LlmClient:
                 last_text = self._response_text(response)
                 retryable = status == 429 or 500 <= status < 600
                 if retryable and attempt < self.max_retries:
-                    time.sleep(self.retry_delay_sec * (attempt + 1))
+                    delay = self._retry_delay(
+                        attempt,
+                        status=status,
+                        response=response,
+                    )
+                    if delay > 0.0:
+                        time.sleep(delay)
                     continue
                 if status >= 400:
                     detail = self._redact(last_text[-500:]).strip()

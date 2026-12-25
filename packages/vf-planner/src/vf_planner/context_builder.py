@@ -7,11 +7,19 @@ import json
 import math
 import os
 import tempfile
+from bisect import bisect_left, bisect_right
 from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    model_validator,
+)
 
 from vf_core import cli_bridge as _cli_bridge
 from vf_core.cli_bridge import WorkerBridgeError
@@ -20,6 +28,9 @@ from vf_core.edit_plan import EditPlanViolation
 from vf_core.env import load_workspace_env
 from vf_core.recipe_spec import RecipeSpec, load_recipe_spec
 from vf_core.scene_map import SceneMap, load_scene_map
+
+from . import __version__
+from .llm_client import llm_env_configured
 
 WorkerRunner = Callable[..., dict[str, Any]]
 run_worker_json = _cli_bridge.run_worker_json
@@ -83,9 +94,9 @@ class PlannerError(RuntimeError):
 class PlannerCandidate(BaseModel):
     """Compact candidate menu entry exposed to the LLM."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
-    asset_id: int
+    asset_id: int = Field(gt=0)
     media_type: Literal["video", "image"] = "video"
     title: str = ""
     tags: list[str] = Field(default_factory=list)
@@ -95,15 +106,21 @@ class PlannerCandidate(BaseModel):
 class PlannerWindow(BaseModel):
     """One candidate timeline window with summarized speech and shortlist."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     window_id: str
-    start_sec: float
-    end_sec: float
+    start_sec: float = Field(ge=0.0)
+    end_sec: float = Field(ge=0.0)
     text: str = ""
     candidates: list[PlannerCandidate] = Field(default_factory=list)
     screen_recording_windows: list[list[float]] = Field(default_factory=list)
     forbidden_broll_windows: list[list[float]] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _validate_window_bounds(self) -> PlannerWindow:
+        if self.end_sec < self.start_sec:
+            raise ValueError("window_invalid_bounds")
+        return self
 
     @property
     def id(self) -> str:
@@ -121,7 +138,7 @@ class PlannerWindow(BaseModel):
 class PlannerBrief(BaseModel):
     """Compact, deterministic input contract for the editorial LLM."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     schema_version: Literal[1] = 1
     recipe_slug: str
@@ -184,7 +201,10 @@ def load_recipe(value: RecipeSpec | Mapping[str, Any] | str | Path) -> RecipeSpe
     if isinstance(value, RecipeSpec):
         return value
     if isinstance(value, Mapping):
-        return RecipeSpec.model_validate(dict(value))
+        try:
+            return RecipeSpec.model_validate(dict(value))
+        except ValidationError as exc:
+            raise PlannerError("invalid_recipe", str(exc)) from exc
     path = Path(value).expanduser()
     if path.is_file():
         return load_recipe_spec(path)
@@ -200,7 +220,10 @@ def load_transcript(
     if isinstance(value, EditedTranscript):
         return value
     if isinstance(value, Mapping):
-        return EditedTranscript.model_validate(dict(value))
+        try:
+            return EditedTranscript.model_validate(dict(value))
+        except ValidationError as exc:
+            raise PlannerError("invalid_transcript", str(exc)) from exc
     path = Path(value).expanduser()
     try:
         text = path.read_text(encoding="utf-8-sig") if path.is_file() else str(value)
@@ -217,7 +240,10 @@ def load_job_state(
     if isinstance(value, JobState):
         return value
     if isinstance(value, Mapping):
-        return JobState.model_validate(dict(value))
+        try:
+            return JobState.model_validate(dict(value))
+        except ValidationError as exc:
+            raise PlannerError("invalid_job_state", str(exc)) from exc
     path = Path(value).expanduser()
     if not path.is_file():
         raise PlannerError("job_state_not_found", str(path))
@@ -236,6 +262,77 @@ def load_vault_enum(value: VaultEnumCatalog | Mapping[str, Any]) -> VaultEnumCat
         return VaultEnumCatalog.model_validate(dict(value))
     except ValidationError as exc:
         raise PlannerError("invalid_vault_catalog", str(exc)) from exc
+
+
+def load_brief(
+    value: PlannerBrief | Mapping[str, Any] | str | Path,
+) -> PlannerBrief:
+    if isinstance(value, PlannerBrief):
+        return value
+    try:
+        if isinstance(value, Mapping):
+            return PlannerBrief.model_validate(dict(value))
+        path = Path(value).expanduser()
+        return PlannerBrief.model_validate_json(
+            path.read_text(encoding="utf-8-sig")
+        )
+    except (OSError, ValidationError, ValueError) as exc:
+        raise PlannerError("invalid_brief", str(exc)) from exc
+
+
+def resolve_job_transcript_path(
+    job: JobState,
+    job_state_path: str | Path | None = None,
+) -> Path:
+    """Resolve a relative ``edited_transcript_path`` against job locations."""
+    raw = str(job.edited_transcript_path or "").strip()
+    if not raw:
+        return Path("")
+    path = Path(raw).expanduser()
+    if path.is_absolute():
+        return path
+    project_dir = str(job.project_dir or "").strip()
+    if project_dir:
+        candidate = Path(project_dir).expanduser() / path
+        if candidate.is_file():
+            return candidate
+    if job_state_path is not None and str(job_state_path).strip():
+        candidate = Path(job_state_path).expanduser().parent / path
+        if candidate.is_file():
+            return candidate
+    return path
+
+
+def resolve_transcript_and_job(
+    transcript: EditedTranscript | Mapping[str, Any] | str | Path | None = None,
+    *,
+    transcript_path: str | Path = "",
+    job_state: JobState | Mapping[str, Any] | str | Path | None = None,
+    job_state_path: str | Path = "",
+    missing_message: str = (
+        "informe transcript/transcript_path ou JobState com transcript"
+    ),
+) -> tuple[EditedTranscript, JobState | None]:
+    job_obj: JobState | None = None
+    raw_job_path = str(job_state_path or "").strip()
+    if job_state is not None:
+        job_obj = load_job_state(job_state)
+    elif raw_job_path:
+        job_obj = load_job_state(raw_job_path)
+    if transcript is not None:
+        transcript_obj = load_transcript(transcript)
+    elif str(transcript_path or "").strip():
+        transcript_obj = load_transcript(str(transcript_path))
+    elif job_obj is not None and job_obj.edited_transcript_path:
+        transcript_obj = load_transcript(
+            resolve_job_transcript_path(
+                job_obj,
+                raw_job_path or None,
+            )
+        )
+    else:
+        raise PlannerError("missing_transcript", missing_message)
+    return transcript_obj, job_obj
 
 
 def _vault_command(
@@ -341,12 +438,47 @@ def fetch_vault_enum(
         raise PlannerError("invalid_vault_catalog", str(exc)) from exc
 
 
-def _is_vault_empty(catalog: VaultEnumCatalog) -> bool:
+def is_vault_empty(catalog: VaultEnumCatalog) -> bool:
     return (
         not any(catalog.tags_by_type.values())
         and not any(catalog.audio_ids.values())
         and not catalog.labels
     )
+
+
+
+def build_health_payload(
+    *,
+    include_capabilities: bool = False,
+) -> dict[str, Any]:
+    load_workspace_env()
+    payload: dict[str, Any] = {
+        "ok": True,
+        "name": "vf-planner",
+        "version": __version__,
+        "llm_configured": llm_env_configured(),
+        "llm_env": {
+            "base_url_set": bool(
+                str(os.environ.get("VF_LLM_BASE_URL", "")).strip()
+            ),
+            "model_set": bool(
+                str(os.environ.get("VF_LLM_MODEL", "")).strip()
+            ),
+            "api_key_set": bool(
+                str(os.environ.get("VF_LLM_API_KEY", "")).strip()
+            ),
+        },
+    }
+    if include_capabilities:
+        payload["capabilities"] = [
+            "build-brief",
+            "plan",
+            "validate",
+            "planner_build_brief",
+            "planner_generate_edit_plan",
+            "planner_validate_edit_plan",
+        ]
+    return payload
 
 
 def _cap_catalog(catalog: VaultEnumCatalog) -> VaultEnumCatalog:
@@ -518,7 +650,11 @@ _BROLL_MEDIA_TYPES: tuple[Literal["video", "image"], ...] = (
 def _candidate_score(item: Mapping[str, Any]) -> float:
     raw = item.get("score")
     if isinstance(raw, (int, float)) and not isinstance(raw, bool):
-        return float(raw)
+        try:
+            value = float(raw)
+        except (OverflowError, TypeError, ValueError):
+            return 0.0
+        return value if math.isfinite(value) else 0.0
     return 0.0
 
 
@@ -532,16 +668,17 @@ def _candidate_from_item(
         return None
     try:
         asset_id = int(raw_id)
-    except (TypeError, ValueError):
+    except (OverflowError, TypeError, ValueError):
         return None
     if asset_id <= 0:
         return None
     raw_media = str(item.get("media_type") or "").strip().lower()
-    resolved_media: Literal["video", "image"] = (
-        raw_media
-        if raw_media in {"video", "image"}
-        else media_type
-    )  # type: ignore[assignment]
+    if raw_media == "video":
+        resolved_media: Literal["video", "image"] = "video"
+    elif raw_media == "image":
+        resolved_media = "image"
+    else:
+        resolved_media = media_type
     raw_tags = item.get("tags")
     tags: list[str] = []
     if isinstance(raw_tags, Sequence) and not isinstance(raw_tags, (str, bytes)):
@@ -549,11 +686,25 @@ def _candidate_from_item(
     duration_ms: int
     raw_ms = item.get("duration_ms")
     if isinstance(raw_ms, (int, float)) and not isinstance(raw_ms, bool):
-        duration_ms = max(0, int(round(float(raw_ms))))
+        try:
+            parsed_ms = float(raw_ms)
+        except (OverflowError, TypeError, ValueError):
+            parsed_ms = 0.0
+        if math.isfinite(parsed_ms):
+            duration_ms = max(0, int(round(parsed_ms)))
+        else:
+            duration_ms = 0
     else:
         raw_sec = item.get("duration_sec")
         if isinstance(raw_sec, (int, float)) and not isinstance(raw_sec, bool):
-            duration_ms = max(0, int(round(float(raw_sec) * 1000.0)))
+            try:
+                parsed_sec = float(raw_sec)
+            except (OverflowError, TypeError, ValueError):
+                parsed_sec = 0.0
+            if math.isfinite(parsed_sec):
+                duration_ms = max(0, int(round(parsed_sec * 1000.0)))
+            else:
+                duration_ms = 0
         else:
             duration_ms = 0
     return PlannerCandidate(
@@ -635,6 +786,71 @@ def _query_candidates(
     return scored[: max(0, int(limit))]
 
 
+def _prepare_sentence_index(
+    transcript: EditedTranscript,
+) -> tuple[
+    list[tuple[float, float, int, str]],
+    list[float],
+    list[float],
+]:
+    indexed: list[tuple[float, float, int, str]] = []
+    for original_index, sentence in enumerate(transcript.sentences):
+        text = " ".join(str(sentence.text).split())
+        if not text:
+            continue
+        indexed.append(
+            (
+                float(sentence.edited_start_sec),
+                float(sentence.edited_end_sec),
+                original_index,
+                text,
+            )
+        )
+    indexed.sort(key=lambda item: item[0])
+    starts = [item[0] for item in indexed]
+    prefix_max_end: list[float] = []
+    running_max = -math.inf
+    for item in indexed:
+        if item[1] > running_max:
+            running_max = item[1]
+        prefix_max_end.append(running_max)
+    return indexed, starts, prefix_max_end
+
+
+def _indexed_sentence_lines(
+    indexed: Sequence[tuple[float, float, int, str]],
+    starts: Sequence[float],
+    prefix_max_end: Sequence[float],
+    *,
+    start: float,
+    end: float,
+) -> list[str]:
+    if not indexed:
+        return []
+    upper = bisect_left(starts, end - 1e-9)
+    lower = bisect_right(prefix_max_end, start + 1e-9)
+    if lower >= upper:
+        return []
+    matches: list[tuple[int, float, float, str]] = []
+    for position in range(lower, upper):
+        sentence_start, sentence_end, original_index, text = indexed[position]
+        if sentence_end <= start + 1e-9:
+            continue
+        if sentence_start >= end - 1e-9:
+            continue
+        matches.append((original_index, sentence_start, sentence_end, text))
+    matches.sort(key=lambda item: item[0])
+    lines: list[str] = []
+    for _original_index, sentence_start, sentence_end, text in matches:
+        line_start = max(sentence_start, start)
+        line_end = min(sentence_end, end)
+        lines.append(
+            f"[{_format_timestamp(line_start)}-{_format_timestamp(line_end)}] "
+            f"{text}"
+        )
+    return lines
+
+
 def _build_windows(
     transcript: EditedTranscript,
     recipe: RecipeSpec,
@@ -643,7 +859,19 @@ def _build_windows(
     win_start: float | None = None,
     win_end: float | None = None,
 ) -> list[tuple[str, float, float, str]]:
-    duration = max(0.0, float(edited_duration_sec))
+    try:
+        parsed_duration = float(edited_duration_sec)
+    except (OverflowError, TypeError, ValueError) as exc:
+        raise PlannerError(
+            "invalid_duration",
+            "edited_duration_sec deve ser finito e >= 0",
+        ) from exc
+    if not math.isfinite(parsed_duration) or parsed_duration < 0.0:
+        raise PlannerError(
+            "invalid_duration",
+            "edited_duration_sec deve ser finito e >= 0",
+        )
+    duration = parsed_duration
     if not transcript.sentences:
         duration_end = round(duration, 6)
         if win_start is not None or win_end is not None:
@@ -658,12 +886,21 @@ def _build_windows(
             float(sentence.edited_end_sec)
             for sentence in transcript.sentences
         )
+    indexed_sentences, sentence_starts, prefix_max_end = (
+        _prepare_sentence_index(transcript)
+    )
     if win_start is not None or win_end is not None:
         start = max(0.0, float(win_start or 0.0))
         end = duration if win_end is None else min(duration, float(win_end))
         if end <= start + 1e-9:
             return []
-        lines = _sentence_lines(transcript, start=start, end=end)
+        lines = _indexed_sentence_lines(
+            indexed_sentences,
+            sentence_starts,
+            prefix_max_end,
+            start=start,
+            end=end,
+        )
         return [
             (
                 "w01",
@@ -686,7 +923,13 @@ def _build_windows(
         bounds.append((0.0, round(duration, 6)))
     windows: list[tuple[str, float, float, str]] = []
     for index, (start, end) in enumerate(bounds, start=1):
-        lines = _sentence_lines(transcript, start=start, end=end)
+        lines = _indexed_sentence_lines(
+            indexed_sentences,
+            sentence_starts,
+            prefix_max_end,
+            start=start,
+            end=end,
+        )
         windows.append(
             (
                 f"w{index:02d}",
@@ -723,8 +966,294 @@ def _load_scene_map_input(
         return None
     try:
         return load_scene_map(job)
-    except Exception:  # noqa: BLE001 - malformed scene map is non-fatal
+    except (OSError, ValueError, ValidationError):
         return None
+
+
+def _resolve_brief_inputs(
+    *,
+    transcript: EditedTranscript | Mapping[str, Any] | str | Path | None,
+    recipe: RecipeSpec | Mapping[str, Any] | str | Path | None,
+    job_state: JobState | Mapping[str, Any] | str | Path | None,
+    edited_duration_sec: float | None,
+    win_start: float | None,
+    win_end: float | None,
+) -> tuple[RecipeSpec, EditedTranscript, JobState | None, float]:
+    if recipe is None:
+        raise PlannerError("missing_recipe", "RecipeSpec é obrigatório")
+    resolved_recipe = load_recipe(recipe)
+    resolved_job = load_job_state(job_state) if job_state is not None else None
+    if transcript is None:
+        if resolved_job is not None and resolved_job.edited_transcript_path:
+            transcript = resolved_job.edited_transcript_path
+        else:
+            raise PlannerError(
+                "missing_transcript",
+                "EditedTranscript ou JobState com transcript é obrigatório",
+            )
+    resolved_transcript = load_transcript(transcript)
+    duration = _validate_brief_duration(edited_duration_sec, resolved_transcript)
+    _validate_window_bounds(win_start, win_end)
+    return resolved_recipe, resolved_transcript, resolved_job, duration
+
+
+def _resolve_brief_catalog(
+    vault_enum: VaultEnumCatalog | Mapping[str, Any] | None,
+    *,
+    vault_data_dir: str,
+    runner: WorkerRunner | None,
+    workspace: Path,
+) -> VaultEnumCatalog:
+    catalog = (
+        load_vault_enum(vault_enum)
+        if vault_enum is not None
+        else fetch_vault_enum(
+            vault_data_dir=vault_data_dir,
+            worker_runner=runner,
+            workspace_root=workspace,
+        )
+    )
+    return _cap_catalog(catalog)
+
+
+def _validate_brief_duration(
+    edited_duration_sec: float | None,
+    transcript: EditedTranscript,
+) -> float:
+    try:
+        duration = float(
+            edited_duration_sec
+            if edited_duration_sec is not None
+            else transcript.edited_duration_sec
+        )
+    except (OverflowError, TypeError, ValueError) as exc:
+        raise PlannerError(
+            "invalid_duration",
+            "edited_duration_sec deve ser finito e >= 0",
+        ) from exc
+    if not math.isfinite(duration) or duration < 0.0:
+        raise PlannerError(
+            "invalid_duration",
+            "edited_duration_sec deve ser finito e >= 0",
+        )
+    return duration
+
+
+def _validate_window_bounds(
+    win_start: float | None,
+    win_end: float | None,
+) -> None:
+    for bound_name, raw_bound in (
+        ("win_start", win_start),
+        ("win_end", win_end),
+    ):
+        if raw_bound is None:
+            continue
+        try:
+            parsed_bound = float(raw_bound)
+        except (OverflowError, TypeError, ValueError) as exc:
+            raise PlannerError(
+                "invalid_window_bounds",
+                f"{bound_name} deve ser finito e >= 0",
+            ) from exc
+        if not math.isfinite(parsed_bound) or parsed_bound < 0.0:
+            raise PlannerError(
+                "invalid_window_bounds",
+                f"{bound_name} deve ser finito e >= 0",
+            )
+
+
+def _brief_screen_windows(
+    all_screen_windows: Sequence[Sequence[float]],
+    *,
+    duration: float,
+    win_start: float | None,
+    win_end: float | None,
+) -> list[list[float]]:
+    if win_start is None and win_end is None:
+        return [list(window) for window in all_screen_windows]
+    range_start = max(0.0, float(win_start or 0.0))
+    range_end = (
+        duration if win_end is None else min(duration, float(win_end))
+    )
+    return _clip_windows(all_screen_windows, range_start, range_end)
+
+
+def _brief_orientation(recipe: RecipeSpec) -> str:
+    orientation = (
+        "portrait"
+        if recipe.aspect_preset == "portrait_9_16"
+        else "square"
+        if recipe.aspect_preset == "square_1_1"
+        else "landscape"
+    )
+    return "any" if orientation == "square" else orientation
+
+
+def _select_window_candidates(
+    scored: Sequence[tuple[float, PlannerCandidate]],
+    *,
+    limit: int,
+) -> list[PlannerCandidate]:
+    ordered = sorted(
+        scored,
+        key=lambda pair: (
+            -pair[0],
+            pair[1].asset_id,
+            0 if pair[1].media_type == "video" else 1,
+        ),
+    )
+    candidates: list[PlannerCandidate] = []
+    seen_assets: set[int] = set()
+    for _score, candidate in ordered:
+        if candidate.asset_id in seen_assets:
+            continue
+        seen_assets.add(candidate.asset_id)
+        candidates.append(candidate)
+        if len(candidates) >= limit:
+            break
+    return candidates
+
+
+def _fetch_window_candidates(
+    window_specs: Sequence[tuple[str, float, float, str]],
+    recipe: RecipeSpec,
+    *,
+    vault_empty: bool,
+    workspace: Path,
+    vault_data_dir: str,
+    runner: WorkerRunner | None,
+    orientation: str,
+    limit: int,
+    request_dir: Path,
+) -> dict[str, list[PlannerCandidate]]:
+    if not recipe.broll_enabled or vault_empty:
+        return {window_id: [] for window_id, *_rest in window_specs}
+    unique_queries: list[tuple[Literal["video", "image"], str]] = []
+    seen_queries: set[tuple[Literal["video", "image"], str]] = set()
+    for _window_id, _start, _end, text in window_specs:
+        query_text = text or recipe.name
+        for media_type in _BROLL_MEDIA_TYPES:
+            key = (media_type, query_text)
+            if key in seen_queries:
+                continue
+            seen_queries.add(key)
+            unique_queries.append(key)
+
+    def _run_query(
+        media_type: Literal["video", "image"],
+        query_text: str,
+        request_index: int,
+    ) -> list[tuple[float, PlannerCandidate]]:
+        return _query_candidates(
+            workspace=workspace,
+            vault_data_dir=vault_data_dir,
+            runner=runner,
+            media_type=media_type,
+            query=query_text,
+            orientation=orientation,
+            limit=limit,
+            request_dir=request_dir,
+            request_index=request_index,
+        )
+
+    query_results: dict[
+        tuple[Literal["video", "image"], str],
+        list[tuple[float, PlannerCandidate]],
+    ] = {}
+    if len(unique_queries) <= 1:
+        for request_index, (media_type, query_text) in enumerate(
+            unique_queries,
+            start=1,
+        ):
+            query_results[(media_type, query_text)] = _run_query(
+                media_type,
+                query_text,
+                request_index,
+            )
+    else:
+        with ThreadPoolExecutor(
+            max_workers=min(4, len(unique_queries))
+        ) as executor:
+            futures = {
+                key: executor.submit(
+                    _run_query,
+                    key[0],
+                    key[1],
+                    request_index,
+                )
+                for request_index, key in enumerate(unique_queries, start=1)
+            }
+            for key in unique_queries:
+                query_results[key] = futures[key].result()
+    candidates_by_window: dict[str, list[PlannerCandidate]] = {}
+    for window_id, _start, _end, text in window_specs:
+        query_text = text or recipe.name
+        scored: list[tuple[float, PlannerCandidate]] = []
+        for media_type in _BROLL_MEDIA_TYPES:
+            scored.extend(query_results[(media_type, query_text)])
+        candidates_by_window[window_id] = _select_window_candidates(
+            scored,
+            limit=limit,
+        )
+    return candidates_by_window
+
+
+def _build_brief_windows(
+    window_specs: Sequence[tuple[str, float, float, str]],
+    candidates_by_window: Mapping[str, Sequence[PlannerCandidate]],
+    all_screen_windows: Sequence[Sequence[float]],
+) -> list[PlannerWindow]:
+    windows: list[PlannerWindow] = []
+    for window_id, start, end, text in window_specs:
+        window_screen_windows = _clip_windows(
+            all_screen_windows,
+            start,
+            end,
+        )
+        windows.append(
+            PlannerWindow(
+                window_id=window_id,
+                start_sec=start,
+                end_sec=end,
+                text=text,
+                candidates=list(candidates_by_window.get(window_id, ())),
+                screen_recording_windows=window_screen_windows,
+                forbidden_broll_windows=window_screen_windows,
+            )
+        )
+    return windows
+
+
+def _assemble_brief(
+    *,
+    recipe: RecipeSpec,
+    duration: float,
+    windows: list[PlannerWindow],
+    vault_empty: bool,
+    catalog: VaultEnumCatalog,
+    resolved_job: JobState | None,
+    screen_windows: list[list[float]],
+    recent_assets: Sequence[Mapping[str, Any]] | None,
+) -> PlannerBrief:
+    return PlannerBrief(
+        recipe_slug=recipe.slug,
+        recipe_name=recipe.name,
+        recipe=recipe,
+        edited_duration_sec=round(max(0.0, duration), 6),
+        windows=windows,
+        vault_empty=vault_empty,
+        vault_enum=catalog,
+        audio_ids={
+            "sfx": list(catalog.audio_ids.get("sfx", [])),
+            "music": list(catalog.audio_ids.get("music", [])),
+        },
+        allowed_tags_by_type=_compact_tags_by_type(catalog.tags_by_type),
+        available_b_roll_sources=available_b_roll_sources(resolved_job),
+        broll_external_fallback_available=bool(recipe.broll_enabled),
+        screen_recording_windows=screen_windows,
+        recent_assets=_normalize_recent_assets(recent_assets),
+    )
 
 
 def build_planner_brief(
@@ -746,58 +1275,33 @@ def build_planner_brief(
 ) -> PlannerBrief:
     """Build deterministic PlannerBrief (windows + closed Vault menus)."""
     load_workspace_env()
-    if recipe is None:
-        raise PlannerError("missing_recipe", "RecipeSpec é obrigatório")
-    resolved_recipe = load_recipe(recipe)
-    resolved_job = load_job_state(job_state) if job_state is not None else None
-    if transcript is None:
-        if resolved_job is not None and resolved_job.edited_transcript_path:
-            transcript = resolved_job.edited_transcript_path
-        else:
-            raise PlannerError(
-                "missing_transcript",
-                "EditedTranscript ou JobState com transcript é obrigatório",
-            )
-    resolved_transcript = load_transcript(transcript)
+    resolved_recipe, resolved_transcript, resolved_job, duration = (
+        _resolve_brief_inputs(
+            transcript=transcript, recipe=recipe, job_state=job_state,
+            edited_duration_sec=edited_duration_sec,
+            win_start=win_start, win_end=win_end,
+        )
+    )
     workspace = (
         Path(workspace_root).expanduser().resolve()
         if workspace_root is not None
         else default_workspace_root()
     )
     runner = worker_runner or vault_runner
-    resolved_catalog = (
-        load_vault_enum(vault_enum)
-        if vault_enum is not None
-        else fetch_vault_enum(
-            vault_data_dir=vault_data_dir,
-            worker_runner=runner,
-            workspace_root=workspace,
-        )
+    catalog = _resolve_brief_catalog(
+        vault_enum, vault_data_dir=vault_data_dir, runner=runner,
+        workspace=workspace,
     )
-    catalog = _cap_catalog(resolved_catalog)
-    vault_empty = _is_vault_empty(catalog)
-    duration = float(
-        edited_duration_sec
-        if edited_duration_sec is not None
-        else resolved_transcript.edited_duration_sec
-    )
+    vault_empty = is_vault_empty(catalog)
     resolved_scene_map = _load_scene_map_input(scene_map, resolved_job)
     all_screen_windows = _screen_recording_windows(
         resolved_scene_map,
         duration,
     )
-    if win_start is not None or win_end is not None:
-        range_start = max(0.0, float(win_start or 0.0))
-        range_end = (
-            duration if win_end is None else min(duration, float(win_end))
-        )
-        brief_screen_windows = _clip_windows(
-            all_screen_windows,
-            range_start,
-            range_end,
-        )
-    else:
-        brief_screen_windows = all_screen_windows
+    brief_screen_windows = _brief_screen_windows(
+        all_screen_windows, duration=duration, win_start=win_start,
+        win_end=win_end,
+    )
     window_specs = _build_windows(
         resolved_transcript,
         resolved_recipe,
@@ -806,101 +1310,31 @@ def build_planner_brief(
         win_end=win_end,
     )
     limit = max(1, min(_MAX_CANDIDATES, int(max_candidates_per_window)))
-    orientation = (
-        "portrait"
-        if resolved_recipe.aspect_preset == "portrait_9_16"
-        else "square"
-        if resolved_recipe.aspect_preset == "square_1_1"
-        else "landscape"
-    )
-    if orientation == "square":
-        orientation = "any"
-    broll_external_fallback = bool(resolved_recipe.broll_enabled)
-    windows: list[PlannerWindow] = []
-    query_cache: dict[
-        tuple[str, str],
-        list[tuple[float, PlannerCandidate]],
-    ] = {}
     with tempfile.TemporaryDirectory(prefix="vf_planner_query_") as temp_dir:
-        request_dir = Path(temp_dir)
-        request_counter = 0
-        for window_id, start, end, text in window_specs:
-            candidates: list[PlannerCandidate] = []
-            if (
-                resolved_recipe.broll_enabled
-                and not vault_empty
-                and limit > 0
-            ):
-                scored: list[tuple[float, PlannerCandidate]] = []
-                for media_type in _BROLL_MEDIA_TYPES:
-                    query_text = text or resolved_recipe.name
-                    cache_key = (media_type, query_text)
-                    cached_scored = query_cache.get(cache_key)
-                    if cached_scored is None:
-                        request_counter += 1
-                        cached_scored = _query_candidates(
-                            workspace=workspace,
-                            vault_data_dir=vault_data_dir,
-                            runner=runner,
-                            media_type=media_type,
-                            query=query_text,
-                            orientation=orientation,
-                            limit=limit,
-                            request_dir=request_dir,
-                            request_index=request_counter,
-                        )
-                        query_cache[cache_key] = cached_scored
-                    scored.extend(cached_scored)
-                scored.sort(
-                    key=lambda pair: (
-                        -pair[0],
-                        pair[1].asset_id,
-                        0 if pair[1].media_type == "video" else 1,
-                    )
-                )
-                seen_assets: set[int] = set()
-                for _score, candidate in scored:
-                    if candidate.asset_id in seen_assets:
-                        continue
-                    seen_assets.add(candidate.asset_id)
-                    candidates.append(candidate)
-                    if len(candidates) >= limit:
-                        break
-            window_screen_windows = _clip_windows(
-                all_screen_windows,
-                start,
-                end,
-            )
-            windows.append(
-                PlannerWindow(
-                    window_id=window_id,
-                    start_sec=start,
-                    end_sec=end,
-                    text=text,
-                    candidates=candidates,
-                    screen_recording_windows=window_screen_windows,
-                    forbidden_broll_windows=window_screen_windows,
-                )
-            )
-    return PlannerBrief(
-        recipe_slug=resolved_recipe.slug,
-        recipe_name=resolved_recipe.name,
+        candidates_by_window = _fetch_window_candidates(
+            window_specs,
+            resolved_recipe,
+            vault_empty=vault_empty,
+            workspace=workspace,
+            vault_data_dir=vault_data_dir,
+            runner=runner,
+            orientation=_brief_orientation(resolved_recipe),
+            limit=limit,
+            request_dir=Path(temp_dir),
+        )
+    windows = _build_brief_windows(
+        window_specs, candidates_by_window, all_screen_windows
+    )
+    return _assemble_brief(
         recipe=resolved_recipe,
-        edited_duration_sec=round(max(0.0, duration), 6),
+        duration=duration,
         windows=windows,
         vault_empty=vault_empty,
-        vault_enum=catalog,
-        audio_ids={
-            "sfx": list(catalog.audio_ids.get("sfx", [])),
-            "music": list(catalog.audio_ids.get("music", [])),
-        },
-        allowed_tags_by_type=_compact_tags_by_type(catalog.tags_by_type),
-        available_b_roll_sources=available_b_roll_sources(resolved_job),
-        broll_external_fallback_available=broll_external_fallback,
-        screen_recording_windows=brief_screen_windows,
-        recent_assets=_normalize_recent_assets(recent_assets),
+        catalog=catalog,
+        resolved_job=resolved_job,
+        screen_windows=brief_screen_windows,
+        recent_assets=recent_assets,
     )
-
 
 # Backwards-friendly alias used by callers/tests.
 build_brief = build_planner_brief
@@ -913,11 +1347,16 @@ __all__ = [
     "PlannerWindow",
     "available_b_roll_sources",
     "build_brief",
+    "build_health_payload",
     "build_planner_brief",
     "default_workspace_root",
     "fetch_vault_enum",
+    "is_vault_empty",
+    "load_brief",
     "load_job_state",
     "load_recipe",
     "load_transcript",
     "load_vault_enum",
+    "resolve_job_transcript_path",
+    "resolve_transcript_and_job",
 ]

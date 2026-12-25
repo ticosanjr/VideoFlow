@@ -15,7 +15,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal, cast
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from vf_vault.cancellation import OperationCancelledError, check_cancelled
 from vf_vault.db import RecipeRecord, normalize_tag
@@ -54,6 +54,8 @@ JobKind = Literal["ingest_urls", "slice_entity", "ingest_sfx_folder"]
 
 class JobRecord(BaseModel):
     """Estado de um job de ingestão (snapshot thread-safe)."""
+
+    model_config = ConfigDict(allow_inf_nan=False)
 
     job_id: str
     kind: JobKind
@@ -670,30 +672,6 @@ class JobManager:
             precapture_urls.append(entry.url)
         precapture_dir: Path | None = None
         precaptured: dict[str, WebCaptureResult | Exception] = {}
-        try:
-            check_cancelled(cancel_event, "job_precapture")
-            tmp_root = Path(
-                getattr(self.pipeline.settings, "tmp_dir", None)
-                or (self.pipeline.settings.data_dir / "tmp")
-            )
-            tmp_root.mkdir(parents=True, exist_ok=True)
-            precapture_dir = Path(
-                tempfile.mkdtemp(prefix="jobs-precapture-", dir=str(tmp_root))
-            )
-            pre_capture_fn = getattr(self.pipeline, "pre_capture_websites", None)
-            if callable(pre_capture_fn):
-                precaptured = pre_capture_fn(
-                    precapture_urls,
-                    precapture_dir,
-                    site_config=resolved_site_config,
-                    web_session=resolved_session,
-                    cancel_event=cancel_event,
-                )
-        except OperationCancelledError:
-            self._finish_cancelled(job_id)
-            return
-        except Exception:
-            precaptured = {}
         dedup_by_anchor = should_dedup_by_anchor(resolved_site_config)
         owner_asset_by_key: dict[tuple[str, str, str], int] = {}
         extracted_media_pages: set[str] = set()
@@ -702,6 +680,33 @@ class JobManager:
         )
         cancelled = False
         try:
+            try:
+                check_cancelled(cancel_event, "job_precapture")
+                tmp_root = Path(
+                    getattr(self.pipeline.settings, "tmp_dir", None)
+                    or (self.pipeline.settings.data_dir / "tmp")
+                )
+                tmp_root.mkdir(parents=True, exist_ok=True)
+                precapture_dir = Path(
+                    tempfile.mkdtemp(
+                        prefix="jobs-precapture-", dir=str(tmp_root)
+                    )
+                )
+                pre_capture_fn = getattr(
+                    self.pipeline, "pre_capture_websites", None
+                )
+                if callable(pre_capture_fn):
+                    precaptured = pre_capture_fn(
+                        precapture_urls,
+                        precapture_dir,
+                        site_config=resolved_site_config,
+                        web_session=resolved_session,
+                        cancel_event=cancel_event,
+                    )
+            except OperationCancelledError:
+                raise
+            except Exception:
+                precaptured = {}
             with reuse_render_browser():
                 for index, entry in enumerate(entries):
                     url = entry.url

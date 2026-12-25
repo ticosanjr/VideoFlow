@@ -19,7 +19,7 @@ from pydantic import BaseModel, ConfigDict, Field
 try:
     import cv2
 except ImportError:  # pragma: no cover - optional OpenCV runtime
-    cv2 = None  # type: ignore[assignment]
+    cv2: Any = None
 
 FALLBACK_CX_NORM = 0.5
 FALLBACK_CY_NORM = 0.40
@@ -39,7 +39,7 @@ _CASCADE_FILES = (
 class FaceAnchor(BaseModel):
     """Normalized face anchor used by every framing calculation."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     cx_norm: float = Field(default=FALLBACK_CX_NORM, ge=0.0, le=1.0)
     cy_norm: float = Field(default=FALLBACK_CY_NORM, ge=0.0, le=1.0)
@@ -74,8 +74,24 @@ def face_anchor_from_box(
     used_fallback: bool = False,
 ) -> FaceAnchor:
     """Build a ``FaceAnchor`` from normalized box values (0..1)."""
-    clamped_cx = min(1.0, max(0.0, float(cx)))
-    clamped_cy = min(1.0, max(0.0, float(cy)))
+    raw_cx = float(cx)
+    raw_cy = float(cy)
+    clamped_cx = (
+        min(1.0, max(0.0, raw_cx))
+        if math.isfinite(raw_cx)
+        else FALLBACK_CX_NORM
+    )
+    clamped_cy = (
+        min(1.0, max(0.0, raw_cy))
+        if math.isfinite(raw_cy)
+        else FALLBACK_CY_NORM
+    )
+    raw_confidence = float(confidence)
+    normalized_confidence = (
+        min(1.0, max(0.0, raw_confidence))
+        if math.isfinite(raw_confidence)
+        else 0.0
+    )
     raw_w = float(bw)
     raw_h = float(bh)
     box_w = (
@@ -93,7 +109,7 @@ def face_anchor_from_box(
         cy_norm=clamped_cy,
         box_w_norm=box_w,
         box_h_norm=box_h,
-        confidence=min(1.0, max(0.0, float(confidence))),
+        confidence=normalized_confidence,
         sample_count=max(0, int(sample_count)),
         used_fallback=bool(used_fallback),
     )
@@ -129,11 +145,6 @@ def is_plausible_face_anchor(anchor: FaceAnchor | None) -> bool:
 
 def _even_floor(value: float) -> int:
     number = max(2, int(math.floor(max(2.0, float(value)) + 1e-6)))
-    return number - (number % 2)
-
-
-def _even_round(value: float) -> int:
-    number = max(2, int(round(max(2.0, float(value)))))
     return number - (number % 2)
 
 
@@ -328,8 +339,10 @@ def stabilize_face_anchors(
     """
     if not clip_samples:
         return []
-    drift_x = max(0.0, float(max_drift_x))
-    drift_y = max(0.0, float(max_drift_y))
+    raw_drift_x = float(max_drift_x)
+    raw_drift_y = float(max_drift_y)
+    drift_x = max(0.0, raw_drift_x) if math.isfinite(raw_drift_x) else 0.14
+    drift_y = max(0.0, raw_drift_y) if math.isfinite(raw_drift_y) else 0.14
     valid = [
         sample
         for sample in clip_samples

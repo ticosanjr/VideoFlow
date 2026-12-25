@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import io
+import math
 import re
 import shutil
 import tempfile
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, cast
 from urllib.parse import urlparse
@@ -386,6 +389,15 @@ def _validate_max_dhash_distance(value: int | None) -> None:
         raise ValueError("max_dhash_distance deve ser >= 0")
 
 
+def _validate_positive_finite(value: float, name: str) -> None:
+    try:
+        number = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} deve ser finito e > 0") from exc
+    if not math.isfinite(number) or number <= 0.0:
+        raise ValueError(f"{name} deve ser finito e > 0")
+
+
 def _reject_image_content_type(content_type: str) -> bool:
     lowered = str(content_type or "").strip().casefold()
     return lowered.startswith("text/") or lowered.startswith("image/svg")
@@ -412,6 +424,16 @@ def _download_media_to_work_dir(
             client.stream("GET", url, follow_redirects=True) as response,
         ):
             response.raise_for_status()
+            length_header = response.headers.get("content-length")
+            if length_header is not None:
+                try:
+                    declared_length = int(length_header)
+                except (TypeError, ValueError):
+                    declared_length = None
+                if declared_length is not None and declared_length > int(max_bytes):
+                    raise ValueError(
+                        f"download excede {int(max_bytes)} bytes: {url}"
+                    )
             content_type = str(
                 response.headers.get("content-type", "") or ""
             )
@@ -504,6 +526,18 @@ def _download_embedded_video_to_work_dir(
             raw_path.unlink(missing_ok=True)
 
 
+@dataclass(frozen=True)
+class _WebsiteIngestContext:
+    resolved_site_config: SiteRenderConfig
+    resolved_session: WebSessionConfig
+    resolved_wallpaper_model: WallpaperConfig | None
+    base_url: str
+    effective_highlight: str | None
+    canonical_url: str
+    anchor_key: str
+    anchored: bool
+
+
 class IngestPipeline:
     """Converte URLs (X, YouTube/Facebook, sites) em assets no inbox."""
 
@@ -583,23 +617,33 @@ class IngestPipeline:
         norm = float(np.linalg.norm(vector))
         if norm > 0:
             vector = (vector / norm).astype(np.float32)
-        best_id: int | None = None
-        best_sim = -2.0
+        asset_ids: list[int] = []
+        buffers: list[bytes] = []
+        model_id = self.embedder.model_id
+        vector_size = vector.size
+        expected_bytes = vector_size * 4
         for status in ("inbox", "approved"):
             for row in self.repo.load_embeddings(status=status, media_type="video"):
-                if row.model_id != self.embedder.model_id:
+                if row.model_id != model_id:
                     continue
-                existing = np.frombuffer(row.vector, dtype=np.float32)
-                if existing.size != vector.size or int(row.dim) != int(existing.size):
+                if int(row.dim) != vector_size:
                     continue
-                existing_norm = float(np.linalg.norm(existing))
-                if existing_norm > 0:
-                    existing = (existing / existing_norm).astype(np.float32)
-                sim = float(np.dot(vector, existing))
-                if sim >= float(max_duplicate_sim) and sim > best_sim:
-                    best_sim = sim
-                    best_id = int(row.asset_id)
-        return best_id
+                if len(row.vector) != expected_bytes:
+                    continue
+                asset_ids.append(int(row.asset_id))
+                buffers.append(row.vector)
+        if not asset_ids:
+            return None
+        matrix = np.frombuffer(
+            b"".join(buffers), dtype=np.float32
+        ).reshape(len(asset_ids), vector_size)
+        norms = np.sqrt(np.einsum("ij,ij->i", matrix, matrix))
+        sims = np.einsum("ij,j->i", matrix, vector)
+        np.divide(sims, norms, out=sims, where=norms > 0.0)
+        best_idx = int(np.argmax(sims))
+        if float(sims[best_idx]) >= float(max_duplicate_sim):
+            return asset_ids[best_idx]
+        return None
 
     def _register_file(
         self,
@@ -761,6 +805,7 @@ class IngestPipeline:
         parent_asset_id: int | None = None,
     ) -> list[AssetRecord]:
         """Registra imagem real como ``media_type='image'`` (opcionalmente gera B-roll)."""
+        _validate_positive_finite(duration_sec, "duration_sec")
         source = Path(image_path)
         if not source.exists():
             raise FileNotFoundError(f"imagem não encontrada: {source}")
@@ -800,7 +845,9 @@ class IngestPipeline:
         thumb_root.mkdir(parents=True, exist_ok=True)
         thumb_path = thumb_root / f"{stem}.png"
         thumb_image.thumbnail((512, 512))
-        thumb_image.save(thumb_path, format="PNG")
+        thumb_buffer = io.BytesIO()
+        thumb_image.save(thumb_buffer, format="PNG")
+        write_bytes_atomic(thumb_path, thumb_buffer.getvalue())
         candidate_dhash_hex = format_dhash(compute_dhash(thumb_path))
         inferred_tags = infer_smart_tags(
             media_type="image",
@@ -896,6 +943,7 @@ class IngestPipeline:
         auto_approve: bool = False,
     ) -> AssetRecord:
         """Gera B-roll ``video`` filho de um asset ``image`` sem destruir o original."""
+        _validate_positive_finite(duration_sec, "duration_sec")
         if animation_mode not in ("ken_burns", "3d_orbit", "3d_tilt", "3d_zoom"):
             raise ValueError(f"animation_mode inválido: {animation_mode!r}")
         image_record = self.repo.get_asset(int(image_asset_id))
@@ -1430,28 +1478,12 @@ class IngestPipeline:
         )
         return records
 
-    def _ingest_website(
+    def _prepare_website_ingest(
         self,
         url: str,
-        work_dir: Path,
-        extra_tags: Sequence[str],
-        alpha: bool,
-        include_ken_burns: bool,
-        max_duplicate_sim: float | None = 0.95,
-        max_dhash_distance: int | None = 6,
-        site_config: SiteRenderConfig | None = None,
-        web_session: WebSessionConfig | None = None,
-        cancel_event: threading.Event | None = None,
-        look_effect: VideoLookEffect = "none",
-        transition_effect: VideoTransitionEffect = "none",
-        extract_primary_image: bool = True,
-        extract_embedded_videos: bool = True,
-        max_embedded_videos: int = 3,
-        labels: Sequence[str] = (),
-        *,
-        _precaptured: WebCaptureResult | Exception | None = None,
-        _extracted_media_pages: set[str] | None = None,
-    ) -> list[AssetRecord]:
+        site_config: SiteRenderConfig | None,
+        web_session: WebSessionConfig | None,
+    ) -> _WebsiteIngestContext:
         resolved_site_config = self._resolved_site_config(site_config)
         resolved_session = self._resolved_web_session(web_session)
         resolved_wallpaper = resolve_site_wallpaper_payload(
@@ -1479,28 +1511,48 @@ class IngestPipeline:
             if dedup_by_anchor and resolved_site_config.enable_highlight
             else ""
         )
-        anchored = bool(anchor_key)
-        if anchored:
-            existing_exact = self.repo.find_by_canonical_url(
-                canonical_url, anchor_key=anchor_key
-            )
-            if existing_exact is not None:
-                log_event(
-                    "INFO",
-                    "ingest",
-                    "website_reused",
-                    f"site reutilizado: {canonical_url}",
-                    url=url,
-                    canonical_url=canonical_url,
-                    stage="dedupe",
-                    details={
-                        "asset_id": int(existing_exact.id),
-                        "anchor_key": anchor_key,
-                        "reason": "reuse_db",
-                    },
+        return _WebsiteIngestContext(
+            resolved_site_config=resolved_site_config,
+            resolved_session=resolved_session,
+            resolved_wallpaper_model=resolved_wallpaper_model,
+            base_url=base_url,
+            effective_highlight=effective_highlight,
+            canonical_url=canonical_url,
+            anchor_key=anchor_key,
+            anchored=bool(anchor_key),
+        )
+
+    def _find_existing_website(
+        self,
+        url: str,
+        canonical_url: str,
+        *,
+        anchor_key: str,
+        anchored: bool,
+        result: WebCaptureResult | None = None,
+    ) -> tuple[list[AssetRecord] | None, str]:
+        if result is None:
+            if anchored:
+                existing_exact = self.repo.find_by_canonical_url(
+                    canonical_url, anchor_key=anchor_key
                 )
-                return self._reuse_record(existing_exact, canonical_url)
-        else:
+                if existing_exact is not None:
+                    log_event(
+                        "INFO",
+                        "ingest",
+                        "website_reused",
+                        f"site reutilizado: {canonical_url}",
+                        url=url,
+                        canonical_url=canonical_url,
+                        stage="dedupe",
+                        details={
+                            "asset_id": int(existing_exact.id),
+                            "anchor_key": anchor_key,
+                            "reason": "reuse_db",
+                        },
+                    )
+                    return self._reuse_record(existing_exact, canonical_url), ""
+                return None, ""
             existing_page = self.repo.find_by_canonical_url(
                 canonical_url, anchor_key=None
             )
@@ -1519,63 +1571,83 @@ class IngestPipeline:
                         "reason": "reuse_db",
                     },
                 )
-                return self._reuse_record(existing_page, canonical_url)
+                return self._reuse_record(existing_page, canonical_url), ""
+            return None, ""
+        if not anchored:
+            return None, ""
+        if result.highlight_found:
+            return None, anchor_key
+        existing_any = self.repo.find_by_canonical_url(
+            canonical_url, anchor_key=None
+        )
+        if existing_any is None:
+            return None, ""
+        log_event(
+            "INFO",
+            "ingest",
+            "website_reused",
+            f"site reutilizado (âncora não encontrada): {canonical_url}",
+            url=url,
+            canonical_url=canonical_url,
+            stage="dedupe",
+            details={
+                "asset_id": int(existing_any.id),
+                "anchor_key": "",
+                "reason": "page_reused_after_miss",
+            },
+        )
+        return self._reuse_record(existing_any, canonical_url), ""
+
+    def _capture_website_for_ingest(
+        self,
+        ctx: _WebsiteIngestContext,
+        *,
+        work_dir: Path,
+        include_ken_burns: bool,
+        cancel_event: threading.Event | None,
+        precaptured: WebCaptureResult | Exception | None,
+    ) -> WebCaptureResult:
         check_cancelled(cancel_event, "web_capture")
-        if isinstance(_precaptured, Exception):
-            raise _precaptured
+        if isinstance(precaptured, Exception):
+            raise precaptured
         capture_dir = work_dir / "capture"
         capture_dir.mkdir(parents=True, exist_ok=True)
-        if _precaptured is not None:
-            result = _precaptured
-        elif include_ken_burns:
-            result = capture_website(
-                base_url,
+        if precaptured is not None:
+            return precaptured
+        if include_ken_burns:
+            return capture_website(
+                ctx.base_url,
                 capture_dir,
                 extract_images=True,
-                highlight_text=effective_highlight,
-                session=resolved_session,
-                viewport_mode=resolved_site_config.viewport_mode,
+                highlight_text=ctx.effective_highlight,
+                session=ctx.resolved_session,
+                viewport_mode=ctx.resolved_site_config.viewport_mode,
                 cancel_event=cancel_event,
             )
-        else:
-            result = capture_website(
-                base_url,
-                capture_dir,
-                highlight_text=effective_highlight,
-                session=resolved_session,
-                viewport_mode=resolved_site_config.viewport_mode,
-                cancel_event=cancel_event,
-            )
-        check_cancelled(cancel_event, "site_render")
-        save_anchor_key = ""
-        if anchored:
-            if result.highlight_found:
-                save_anchor_key = anchor_key
-            else:
-                existing_any = self.repo.find_by_canonical_url(
-                    canonical_url, anchor_key=None
-                )
-                if existing_any is not None:
-                    log_event(
-                        "INFO",
-                        "ingest",
-                        "website_reused",
-                        f"site reutilizado (âncora não encontrada): {canonical_url}",
-                        url=url,
-                        canonical_url=canonical_url,
-                        stage="dedupe",
-                        details={
-                            "asset_id": int(existing_any.id),
-                            "anchor_key": "",
-                            "reason": "page_reused_after_miss",
-                        },
-                    )
-                    return self._reuse_record(existing_any, canonical_url)
+        return capture_website(
+            ctx.base_url,
+            capture_dir,
+            highlight_text=ctx.effective_highlight,
+            session=ctx.resolved_session,
+            viewport_mode=ctx.resolved_site_config.viewport_mode,
+            cancel_event=cancel_event,
+        )
+
+    def _build_website_site_payload(
+        self,
+        *,
+        url: str,
+        ctx: _WebsiteIngestContext,
+        result: WebCaptureResult,
+        alpha: bool,
+        alpha_fmt: str,
+    ) -> tuple[Site3DPayload, RenderOptions]:
+        resolved_site_config = ctx.resolved_site_config
         screenshot_path = Path(result.screenshot_path)
         title = str(getattr(result, "title", "") or "")
         if resolved_site_config.scroll_start_pct is not None:
             scroll_start = float(resolved_site_config.scroll_start_pct)
-        elif effective_highlight:
+        elif ctx.effective_highlight:
             scroll_start = float(result.recommended_scroll_start_pct)
         elif resolved_site_config.scroll_mode in ("down_up", "up_down"):
             scroll_start = 0.0
@@ -1583,17 +1655,14 @@ class IngestPipeline:
             scroll_start = float(result.recommended_scroll_start_pct)
         if resolved_site_config.scroll_end_pct is not None:
             scroll_end = float(resolved_site_config.scroll_end_pct)
-        elif effective_highlight:
+        elif ctx.effective_highlight:
             scroll_end = float(result.recommended_scroll_end_pct)
         elif resolved_site_config.scroll_mode in ("down_up", "up_down"):
             scroll_end = 0.85
         else:
             scroll_end = float(result.recommended_scroll_end_pct)
-        alpha_fmt = self.settings.default_alpha_format
-        suffix = alpha_fmt if alpha else "mp4"
-        temp_output = work_dir / f"site3d.{suffix}"
         effective_preset: SiteCameraPreset = (
-            _resolve_auto_rotate_preset(canonical_url)
+            _resolve_auto_rotate_preset(ctx.canonical_url)
             if resolved_site_config.camera_preset == "auto_rotate"
             else resolved_site_config.camera_preset
         )
@@ -1620,7 +1689,7 @@ class IngestPipeline:
             viewport_mode=resolved_site_config.viewport_mode,
             aspect_preset=resolved_site_config.aspect_preset,
             show_chrome=bool(resolved_site_config.show_chrome),
-            wallpaper=resolved_wallpaper_model,
+            wallpaper=ctx.resolved_wallpaper_model,
             page_zoom=float(resolved_site_config.page_zoom),
             window_distance=resolved_site_config.window_distance,
             window_scale=resolved_site_config.window_scale,
@@ -1636,19 +1705,25 @@ class IngestPipeline:
             alpha_format=alpha_fmt,
             encoder=self.settings.video_encoder,
         )
-        if cancel_event is None:
-            render_site_3d(site_payload, temp_output, render_options)
-        else:
-            render_site_3d(site_payload, temp_output, render_options, cancel_event)
-        effective_max_sim = (
-            None if (effective_highlight or anchored) else max_duplicate_sim
-        )
-        effective_max_dhash = (
-            None if (effective_highlight or anchored) else max_dhash_distance
-        )
+        return site_payload, render_options
+
+    def _register_website_site(
+        self,
+        url: str,
+        temp_output: Path,
+        title: str,
+        extra_tags: Sequence[str],
+        labels: Sequence[str],
+        *,
+        alpha: bool,
+        canonical_url: str,
+        save_anchor_key: str,
+        max_duplicate_sim: float | None,
+        max_dhash_distance: int | None,
+    ) -> list[AssetRecord]:
         uso_tag = "uso:alpha" if alpha else "uso:fullscreen"
         site_tags = _merged_tags(["tipo:site3d", uso_tag], extra_tags)
-        records = [
+        return [
             self._register_file(
                 temp_file=temp_output,
                 stem_hint=f"site_{_slugify(url)}",
@@ -1656,222 +1731,333 @@ class IngestPipeline:
                 source_type="website",
                 title=title or url,
                 tags=site_tags,
-                max_duplicate_sim=effective_max_sim,
-                max_dhash_distance=effective_max_dhash,
+                max_duplicate_sim=max_duplicate_sim,
+                max_dhash_distance=max_dhash_distance,
                 canonical_url=canonical_url,
                 anchor_key=save_anchor_key,
                 labels=labels,
             )
         ]
-        if include_ken_burns:
-            extracted = list(getattr(result, "extracted_images", []) or [])
-            ken_tags = _merged_tags(
-                ["tipo:kenburns", "uso:fullscreen"], extra_tags
+
+    def _ingest_website_ken_burns(
+        self,
+        result: WebCaptureResult,
+        url: str,
+        work_dir: Path,
+        extra_tags: Sequence[str],
+        labels: Sequence[str],
+        *,
+        look_effect: VideoLookEffect,
+        transition_effect: VideoTransitionEffect,
+        max_duplicate_sim: float | None,
+        max_dhash_distance: int | None,
+    ) -> list[AssetRecord]:
+        extracted = list(getattr(result, "extracted_images", []) or [])
+        ken_tags = _merged_tags(["tipo:kenburns", "uso:fullscreen"], extra_tags)
+        records: list[AssetRecord] = []
+        for index, image_obj in enumerate(extracted, start=1):
+            image_path = Path(str(image_obj))
+            if not image_path.exists():
+                continue
+            temp_ken = work_dir / f"kenburns_{index}.mp4"
+            motion = _KEN_BURNS_ROTATION[(index - 1) % len(_KEN_BURNS_ROTATION)]
+            image_to_ken_burns(
+                image_path,
+                temp_ken,
+                encoder=self.settings.video_encoder,
+                motion=motion,
+                look_effect=look_effect,
+                transition_effect=transition_effect,
             )
-            for index, image_obj in enumerate(extracted, start=1):
-                image_path = Path(str(image_obj))
-                if not image_path.exists():
-                    continue
-                temp_ken = work_dir / f"kenburns_{index}.mp4"
-                motion = _KEN_BURNS_ROTATION[(index - 1) % len(_KEN_BURNS_ROTATION)]
-                image_to_ken_burns(
-                    image_path,
-                    temp_ken,
-                    encoder=self.settings.video_encoder,
-                    motion=motion,
-                    look_effect=look_effect,
-                    transition_effect=transition_effect,
+            records.append(
+                self._register_file(
+                    temp_file=temp_ken,
+                    stem_hint=f"kenburns_{image_path.stem}",
+                    source_url=url,
+                    source_type="image",
+                    title=image_path.stem,
+                    tags=ken_tags,
+                    max_duplicate_sim=max_duplicate_sim,
+                    max_dhash_distance=max_dhash_distance,
+                    labels=labels,
+                )
+            )
+        return records
+
+    def _ingest_website_primary_image(
+        self,
+        result: WebCaptureResult,
+        url: str,
+        canonical_url: str,
+        title: str,
+        work_dir: Path,
+        extra_tags: Sequence[str],
+        labels: Sequence[str],
+    ) -> list[AssetRecord]:
+        primary_image_url = getattr(result, "primary_image_url", None)
+        if not (
+            isinstance(primary_image_url, str)
+            and primary_image_url.strip()
+        ):
+            return []
+        primary_image = primary_image_url.strip()
+        if is_svg_url(primary_image):
+            log_event(
+                "DEBUG",
+                "ingest",
+                "primary_image_svg_skipped",
+                f"imagem SVG ignorada ({url})",
+                url=url,
+                canonical_url=canonical_url,
+                stage="website",
+                details={"image_url": primary_image},
+            )
+            return []
+        try:
+            primary_path = _download_primary_image_to_work_dir(
+                primary_image, work_dir
+            )
+            return self.ingest_image_file(
+                primary_path,
+                title=title or url,
+                source_url=url,
+                extra_tags=extra_tags,
+                labels=labels,
+                generate_broll=False,
+            )
+        except OperationCancelledError:
+            raise
+        except Exception as exc:
+            log_event(
+                "WARNING",
+                "ingest",
+                "primary_image_skipped",
+                f"imagem principal ignorada ({url}): {exc}",
+                url=url,
+                canonical_url=canonical_url,
+                stage="website",
+                details={
+                    "image_url": primary_image,
+                    "error_type": type(exc).__name__,
+                    "error": str(exc),
+                },
+            )
+            return []
+
+    def _ingest_website_embedded_videos(
+        self,
+        result: WebCaptureResult,
+        url: str,
+        canonical_url: str,
+        work_dir: Path,
+        title: str,
+        extra_tags: Sequence[str],
+        labels: Sequence[str],
+        max_embedded_videos: int,
+    ) -> list[AssetRecord]:
+        embedded_urls = list(
+            getattr(result, "embedded_video_urls", []) or []
+        )
+        embedded_limit = max(0, int(max_embedded_videos))
+        seen_embedded_canonicals: set[str] = set()
+        records: list[AssetRecord] = []
+        if not embedded_urls or embedded_limit <= 0:
+            return records
+        for embedded_index, embedded_url_obj in enumerate(
+            embedded_urls[:embedded_limit], start=1
+        ):
+            embedded_url = str(embedded_url_obj or "").strip()
+            if not embedded_url:
+                continue
+            try:
+                embedded_canonical = canonicalize_url(embedded_url)
+            except ValueError as exc:
+                log_event(
+                    "WARNING",
+                    "ingest",
+                    "embedded_video_skipped",
+                    f"vídeo embutido com URL inválida ({url}): {exc}",
+                    url=url,
+                    canonical_url=canonical_url,
+                    stage="website",
+                    details={
+                        "embedded_url": embedded_url,
+                        "error_type": type(exc).__name__,
+                        "error": str(exc),
+                    },
+                )
+                continue
+            if not embedded_canonical.startswith(("http://", "https://")):
+                continue
+            if embedded_canonical in seen_embedded_canonicals:
+                continue
+            seen_embedded_canonicals.add(embedded_canonical)
+            existing_embedded = self.repo.find_by_canonical_url(
+                embedded_canonical, anchor_key=None
+            )
+            if existing_embedded is not None:
+                self._mark_reused(existing_embedded)
+                records.append(existing_embedded)
+                continue
+            try:
+                embedded_dir = work_dir / f"embedded_{embedded_index}"
+                embedded_dir.mkdir(parents=True, exist_ok=True)
+                parsed_embedded = urlparse(embedded_canonical)
+                embedded_host = (
+                    parsed_embedded.hostname or ""
+                ).lower()
+                embedded_path = parsed_embedded.path.lower()
+                embedded_kind: str
+                try:
+                    embedded_kind = classify_url(embedded_canonical)
+                except ValueError:
+                    embedded_kind = ""
+                is_stream = (
+                    embedded_kind == "video"
+                    or embedded_path.endswith(".m3u8")
+                    or embedded_host.endswith("vimeo.com")
+                )
+                if is_stream:
+                    downloaded_embedded = download_video_section(
+                        embedded_canonical,
+                        embedded_dir,
+                        cookies_file=self.settings.ytdlp_cookies_file,
+                        cookies_from_browser=(
+                            self.settings.ytdlp_cookies_from_browser
+                        ),
+                        js_runtime=self.settings.ytdlp_js_runtime,
+                        remote_components=(
+                            self.settings.ytdlp_remote_components
+                        ),
+                    )
+                    embedded_path_obj = Path(downloaded_embedded)
+                    probe_media(embedded_path_obj)
+                else:
+                    embedded_path_obj = (
+                        _download_embedded_video_to_work_dir(
+                            embedded_url,
+                            work_dir,
+                            index=embedded_index,
+                            encoder=self.settings.video_encoder,
+                        )
+                    )
+                embedded_tags = _merged_tags(
+                    ["tipo:footage", "uso:fullscreen"], extra_tags
                 )
                 records.append(
                     self._register_file(
-                        temp_file=temp_ken,
-                        stem_hint=f"kenburns_{image_path.stem}",
+                        temp_file=embedded_path_obj,
+                        stem_hint=f"embedded_video_{embedded_index}",
                         source_url=url,
-                        source_type="image",
-                        title=image_path.stem,
-                        tags=ken_tags,
-                        max_duplicate_sim=effective_max_sim,
-                        max_dhash_distance=effective_max_dhash,
+                        source_type="video",
+                        title=(
+                            f"{title or url} (vídeo {embedded_index})"
+                        ),
+                        tags=embedded_tags,
+                        max_duplicate_sim=None,
+                        max_dhash_distance=None,
+                        canonical_url=embedded_canonical,
                         labels=labels,
                     )
                 )
+            except OperationCancelledError:
+                raise
+            except Exception as exc:
+                log_event(
+                    "WARNING",
+                    "ingest",
+                    "embedded_video_skipped",
+                    f"vídeo embutido ignorado ({url}): {exc}",
+                    url=url,
+                    canonical_url=canonical_url,
+                    stage="website",
+                    details={
+                        "embedded_url": embedded_url,
+                        "error_type": type(exc).__name__,
+                        "error": str(exc),
+                    },
+                )
+        return records
+
+    def _ingest_website(
+        self, url: str, work_dir: Path, extra_tags: Sequence[str], alpha: bool,
+        include_ken_burns: bool, max_duplicate_sim: float | None = 0.95,
+        max_dhash_distance: int | None = 6,
+        site_config: SiteRenderConfig | None = None,
+        web_session: WebSessionConfig | None = None,
+        cancel_event: threading.Event | None = None,
+        look_effect: VideoLookEffect = "none",
+        transition_effect: VideoTransitionEffect = "none",
+        extract_primary_image: bool = True,
+        extract_embedded_videos: bool = True,
+        max_embedded_videos: int = 3, labels: Sequence[str] = (),
+        *, _precaptured: WebCaptureResult | Exception | None = None,
+        _extracted_media_pages: set[str] | None = None,
+    ) -> list[AssetRecord]:
+        ctx = self._prepare_website_ingest(url, site_config, web_session)
+        existing_records, save_anchor_key = self._find_existing_website(
+            url, ctx.canonical_url, anchor_key=ctx.anchor_key,
+            anchored=ctx.anchored,
+        )
+        if existing_records is not None:
+            return existing_records
+        result = self._capture_website_for_ingest(
+            ctx, work_dir=work_dir, include_ken_burns=include_ken_burns,
+            cancel_event=cancel_event, precaptured=_precaptured,
+        )
+        check_cancelled(cancel_event, "site_render")
+        existing_records, save_anchor_key = self._find_existing_website(
+            url, ctx.canonical_url, anchor_key=ctx.anchor_key,
+            anchored=ctx.anchored, result=result,
+        )
+        if existing_records is not None:
+            return existing_records
+        title = str(getattr(result, "title", "") or "")
+        alpha_fmt = self.settings.default_alpha_format
+        temp_output = work_dir / f"site3d.{alpha_fmt if alpha else 'mp4'}"
+        site_payload, render_options = self._build_website_site_payload(
+            url=url, ctx=ctx, result=result, alpha=alpha, alpha_fmt=alpha_fmt
+        )
+        if cancel_event is None:
+            render_site_3d(site_payload, temp_output, render_options)
+        else:
+            render_site_3d(site_payload, temp_output, render_options, cancel_event)
+        use_dedup = not (ctx.effective_highlight or ctx.anchored)
+        effective_max_sim = max_duplicate_sim if use_dedup else None
+        effective_max_dhash = max_dhash_distance if use_dedup else None
+        records = self._register_website_site(
+            url, temp_output, title, extra_tags, labels, alpha=alpha,
+            canonical_url=ctx.canonical_url, save_anchor_key=save_anchor_key,
+            max_duplicate_sim=effective_max_sim, max_dhash_distance=effective_max_dhash,
+        )
+        if include_ken_burns:
+            records.extend(
+                self._ingest_website_ken_burns(
+                    result, url, work_dir, extra_tags, labels,
+                    look_effect=look_effect, transition_effect=transition_effect,
+                    max_duplicate_sim=effective_max_sim, max_dhash_distance=effective_max_dhash,
+                )
+            )
         should_extract_secondary = not (
-            _extracted_media_pages is not None
-            and canonical_url in _extracted_media_pages
+            _extracted_media_pages is not None and ctx.canonical_url in _extracted_media_pages
         )
         if should_extract_secondary:
-            primary_image_url = getattr(result, "primary_image_url", None)
-            if (
-                extract_primary_image
-                and isinstance(primary_image_url, str)
-                and primary_image_url.strip()
-            ):
-                primary_image = primary_image_url.strip()
-                if is_svg_url(primary_image):
-                    log_event(
-                        "DEBUG",
-                        "ingest",
-                        "primary_image_svg_skipped",
-                        f"imagem SVG ignorada ({url})",
-                        url=url,
-                        canonical_url=canonical_url,
-                        stage="website",
-                        details={"image_url": primary_image},
+            if extract_primary_image:
+                records.extend(
+                    self._ingest_website_primary_image(
+                        result, url, ctx.canonical_url, title, work_dir,
+                        extra_tags, labels,
                     )
-                else:
-                    try:
-                        primary_path = _download_primary_image_to_work_dir(
-                            primary_image, work_dir
-                        )
-                        records.extend(
-                            self.ingest_image_file(
-                                primary_path,
-                                title=title or url,
-                                source_url=url,
-                                extra_tags=extra_tags,
-                                labels=labels,
-                                generate_broll=False,
-                            )
-                        )
-                    except OperationCancelledError:
-                        raise
-                    except Exception as exc:
-                        log_event(
-                            "WARNING",
-                            "ingest",
-                            "primary_image_skipped",
-                            f"imagem principal ignorada ({url}): {exc}",
-                            url=url,
-                            canonical_url=canonical_url,
-                            stage="website",
-                            details={
-                                "image_url": primary_image,
-                                "error_type": type(exc).__name__,
-                                "error": str(exc),
-                            },
-                        )
-            embedded_urls = list(
-                getattr(result, "embedded_video_urls", []) or []
-            )
-            embedded_limit = max(0, int(max_embedded_videos))
-            seen_embedded_canonicals: set[str] = set()
-            if extract_embedded_videos and embedded_urls and embedded_limit > 0:
-                for embedded_index, embedded_url_obj in enumerate(
-                    embedded_urls[:embedded_limit], start=1
-                ):
-                    embedded_url = str(embedded_url_obj or "").strip()
-                    if not embedded_url:
-                        continue
-                    try:
-                        embedded_canonical = canonicalize_url(embedded_url)
-                    except ValueError as exc:
-                        log_event(
-                            "WARNING",
-                            "ingest",
-                            "embedded_video_skipped",
-                            f"vídeo embutido com URL inválida ({url}): {exc}",
-                            url=url,
-                            canonical_url=canonical_url,
-                            stage="website",
-                            details={
-                                "embedded_url": embedded_url,
-                                "error_type": type(exc).__name__,
-                                "error": str(exc),
-                            },
-                        )
-                        continue
-                    if not embedded_canonical.startswith(("http://", "https://")):
-                        continue
-                    if embedded_canonical in seen_embedded_canonicals:
-                        continue
-                    seen_embedded_canonicals.add(embedded_canonical)
-                    existing_embedded = self.repo.find_by_canonical_url(
-                        embedded_canonical, anchor_key=None
+                )
+            if extract_embedded_videos:
+                records.extend(
+                    self._ingest_website_embedded_videos(
+                        result, url, ctx.canonical_url, work_dir, title,
+                        extra_tags, labels, max_embedded_videos,
                     )
-                    if existing_embedded is not None:
-                        self._mark_reused(existing_embedded)
-                        records.append(existing_embedded)
-                        continue
-                    try:
-                        embedded_dir = work_dir / f"embedded_{embedded_index}"
-                        embedded_dir.mkdir(parents=True, exist_ok=True)
-                        parsed_embedded = urlparse(embedded_canonical)
-                        embedded_host = (
-                            parsed_embedded.hostname or ""
-                        ).lower()
-                        embedded_path = parsed_embedded.path.lower()
-                        embedded_kind: str
-                        try:
-                            embedded_kind = classify_url(embedded_canonical)
-                        except ValueError:
-                            embedded_kind = ""
-                        is_stream = (
-                            embedded_kind == "video"
-                            or embedded_path.endswith(".m3u8")
-                            or embedded_host.endswith("vimeo.com")
-                        )
-                        if is_stream:
-                            downloaded_embedded = download_video_section(
-                                embedded_canonical,
-                                embedded_dir,
-                                cookies_file=self.settings.ytdlp_cookies_file,
-                                cookies_from_browser=(
-                                    self.settings.ytdlp_cookies_from_browser
-                                ),
-                                js_runtime=self.settings.ytdlp_js_runtime,
-                                remote_components=(
-                                    self.settings.ytdlp_remote_components
-                                ),
-                            )
-                            embedded_path_obj = Path(downloaded_embedded)
-                            probe_media(embedded_path_obj)
-                        else:
-                            embedded_path_obj = (
-                                _download_embedded_video_to_work_dir(
-                                    embedded_url,
-                                    work_dir,
-                                    index=embedded_index,
-                                    encoder=self.settings.video_encoder,
-                                )
-                            )
-                        embedded_tags = _merged_tags(
-                            ["tipo:footage", "uso:fullscreen"], extra_tags
-                        )
-                        records.append(
-                            self._register_file(
-                                temp_file=embedded_path_obj,
-                                stem_hint=f"embedded_video_{embedded_index}",
-                                source_url=url,
-                                source_type="video",
-                                title=(
-                                    f"{title or url} (vídeo {embedded_index})"
-                                ),
-                                tags=embedded_tags,
-                                max_duplicate_sim=None,
-                                max_dhash_distance=None,
-                                canonical_url=embedded_canonical,
-                                labels=labels,
-                            )
-                        )
-                    except OperationCancelledError:
-                        raise
-                    except Exception as exc:
-                        log_event(
-                            "WARNING",
-                            "ingest",
-                            "embedded_video_skipped",
-                            f"vídeo embutido ignorado ({url}): {exc}",
-                            url=url,
-                            canonical_url=canonical_url,
-                            stage="website",
-                            details={
-                                "embedded_url": embedded_url,
-                                "error_type": type(exc).__name__,
-                                "error": str(exc),
-                            },
-                        )
+                )
             if _extracted_media_pages is not None:
-                _extracted_media_pages.add(canonical_url)
+                _extracted_media_pages.add(ctx.canonical_url)
         return records
 
     def _social_photo_fallback(
@@ -2235,6 +2421,9 @@ class IngestPipeline:
         _precaptured: WebCaptureResult | Exception | None = None,
         _extracted_media_pages: set[str] | None = None,
     ) -> list[AssetRecord]:
+        _validate_positive_finite(
+            long_video_threshold_sec, "long_video_threshold_sec"
+        )
         if recipe is not None:
             applied = apply_recipe_to_ingest_kwargs(
                 recipe,
@@ -2465,6 +2654,9 @@ class IngestPipeline:
         recipe: str | IngestRecipe | None = None,
     ) -> BatchIngestReport:
         report = BatchIngestReport()
+        _validate_positive_finite(
+            long_video_threshold_sec, "long_video_threshold_sec"
+        )
         url_list = [str(url) for url in urls]
         check_cancelled(cancel_event, "batch_precapture")
         resolved_site_config = self._resolved_site_config(site_config)

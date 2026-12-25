@@ -15,6 +15,7 @@ import wave
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from fractions import Fraction
+from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 from uuid import uuid4
@@ -110,6 +111,7 @@ class AnalysisAssets:
 
 _DLL_DIRECTORY_HANDLES: list[object] = []
 _REGISTERED_DLL_DIRS: set[str] = set()
+_DLL_LOCK = threading.Lock()
 
 
 def _translate_core_error(
@@ -142,17 +144,6 @@ def find_ffprobe() -> str:
         return _core_find_ffprobe()
     except CoreMediaError as exc:
         raise _translate_core_error(exc) from exc
-
-
-def _command_preview(argv: list[str], limit: int = 500) -> str:
-    text = " ".join(argv)
-    if len(text) <= limit:
-        return text
-    return text[: limit - 3] + "..."
-
-
-def _stderr_tail(text: str, lines: int = 15) -> str:
-    return "\n".join((text or "").strip().splitlines()[-lines:])
 
 
 def _with_stdin_guards(argv: list[str]) -> list[str]:
@@ -212,7 +203,15 @@ def _ffmpeg_timeout(duration_sec: float | None) -> int:
             configured = 0
         if configured > 0:
             return configured
-    return max(600, int((duration_sec or 0.0) * 1.5))
+    if duration_sec is None:
+        safe_duration = 0.0
+    else:
+        try:
+            parsed = float(duration_sec)
+        except (TypeError, ValueError):
+            parsed = 0.0
+        safe_duration = parsed if math.isfinite(parsed) and parsed >= 0.0 else 0.0
+    return max(600, int(safe_duration * 1.5))
 
 
 def _write_json_atomic(path: Path, payload: object) -> None:
@@ -222,6 +221,7 @@ def _write_json_atomic(path: Path, payload: object) -> None:
     )
 
 
+@lru_cache(maxsize=8)
 def _k_weighting_frequency_response(
     size: int,
     *,
@@ -260,7 +260,9 @@ def _k_weighting_frequency_response(
     high_pass = (1.0 - 2.0 * z + z2) / (
         1.0 + a1_hp * z + a2_hp * z2
     )
-    return shelf * high_pass
+    response = shelf * high_pass
+    response.setflags(write=False)
+    return response
 
 
 def _apply_k_weighting_fft(
@@ -279,55 +281,22 @@ def _apply_k_weighting_fft(
     response = _k_weighting_frequency_response(block_size, sample_rate=sample_rate)
     overlap = block_size // 2
     hop = block_size - overlap
-    filtered = np.empty(size, dtype=np.float64)
-    position = 0
-    while position < size:
-        block = np.zeros(block_size, dtype=np.float64)
-        source_start = position - overlap
-        copy_start = max(0, source_start)
-        copy_end = min(size, position + hop)
-        if copy_end > copy_start:
-            block[
-                copy_start - source_start : copy_end - source_start
-            ] = data[copy_start:copy_end]
-        spectrum = np.fft.rfft(block) * response
-        convolved = np.fft.irfft(spectrum, n=block_size)
-        valid = min(hop, size - position)
-        filtered[position : position + valid] = convolved[
-            overlap : overlap + valid
-        ]
-        position += hop
-    return filtered
+    pad_right = ((size + hop - 1) // hop) * hop - size
+    padded = np.pad(data, (overlap, pad_right))
+    windows = np.lib.stride_tricks.sliding_window_view(
+        padded,
+        block_size,
+    )[::hop]
+    chunks: list[np.ndarray] = []
+    for start in range(0, windows.shape[0], 64):
+        batch = windows[start : start + 64]
+        spectrum = np.fft.rfft(batch, axis=1) * response
+        convolved = np.fft.irfft(spectrum, n=block_size, axis=1)
+        chunks.append(convolved[:, overlap:])
+    return np.concatenate(chunks, axis=0).reshape(-1)[:size]
 
 
-def measure_k_weighted_lufs_16k(audio_16k: np.ndarray) -> float:
-    """Measure ITU-R BS.1770-4 integrated K-weighted loudness in LUFS."""
-    audio = np.asarray(audio_16k, dtype=np.float64)
-    if audio.ndim != 1:
-        raise ValueError("audio_16k must be a 1-D array")
-    if audio.size == 0:
-        return SILENCE_LUFS
-    if not bool(np.all(np.isfinite(audio))):
-        audio = np.nan_to_num(audio, nan=0.0, posinf=0.0, neginf=0.0)
-    if float(np.max(np.abs(audio))) <= 1e-12:
-        return SILENCE_LUFS
-    weighted = _apply_k_weighting_fft(audio)
-    if audio.size < K_WEIGHTING_WINDOW_SAMPLES:
-        mean_square = float(np.mean(weighted * weighted))
-        if not math.isfinite(mean_square) or mean_square <= 0.0:
-            return SILENCE_LUFS
-        loudness = K_WEIGHTING_OFFSET_DB + 10.0 * math.log10(mean_square)
-        return max(SILENCE_LUFS, float(loudness))
-
-    energy = np.concatenate(([0.0], np.cumsum(weighted * weighted)))
-    starts = np.arange(
-        0,
-        audio.size - K_WEIGHTING_WINDOW_SAMPLES + 1,
-        K_WEIGHTING_HOP_SAMPLES,
-    )
-    block_power = (
-        energy[starts + K_WEIGHTING_WINDOW_SAMPLES] - energy[starts]
-    ) / float(K_WEIGHTING_WINDOW_SAMPLES)
+def _integrated_lufs_from_block_powers(block_power: np.ndarray) -> float:
     positive = np.maximum(block_power, 1e-20)
     block_loudness = K_WEIGHTING_OFFSET_DB + 10.0 * np.log10(positive)
     absolute_mask = block_loudness > K_WEIGHTING_ABSOLUTE_GATE_LUFS
@@ -347,6 +316,43 @@ def measure_k_weighted_lufs_16k(audio_16k: np.ndarray) -> float:
         max(gated_mean, 1e-20)
     )
     return max(SILENCE_LUFS, float(integrated))
+
+
+def _measure_k_weighted_blocks(
+    audio: np.ndarray,
+) -> tuple[float, np.ndarray | None]:
+    weighted = _apply_k_weighting_fft(audio)
+    if audio.size < K_WEIGHTING_WINDOW_SAMPLES:
+        mean_square = float(np.mean(weighted * weighted))
+        if not math.isfinite(mean_square) or mean_square <= 0.0:
+            return SILENCE_LUFS, None
+        loudness = K_WEIGHTING_OFFSET_DB + 10.0 * math.log10(mean_square)
+        return max(SILENCE_LUFS, float(loudness)), None
+    energy = np.concatenate(([0.0], np.cumsum(weighted * weighted)))
+    starts = np.arange(
+        0,
+        audio.size - K_WEIGHTING_WINDOW_SAMPLES + 1,
+        K_WEIGHTING_HOP_SAMPLES,
+    )
+    block_power = (
+        energy[starts + K_WEIGHTING_WINDOW_SAMPLES] - energy[starts]
+    ) / float(K_WEIGHTING_WINDOW_SAMPLES)
+    return _integrated_lufs_from_block_powers(block_power), block_power
+
+
+def measure_k_weighted_lufs_16k(audio_16k: np.ndarray) -> float:
+    """Measure ITU-R BS.1770-4 integrated K-weighted loudness in LUFS."""
+    audio = np.asarray(audio_16k, dtype=np.float64)
+    if audio.ndim != 1:
+        raise ValueError("audio_16k must be a 1-D array")
+    if audio.size == 0:
+        return SILENCE_LUFS
+    if not bool(np.all(np.isfinite(audio))):
+        audio = np.nan_to_num(audio, nan=0.0, posinf=0.0, neginf=0.0)
+    if float(np.max(np.abs(audio))) <= 1e-12:
+        return SILENCE_LUFS
+    loudness, _block_power = _measure_k_weighted_blocks(audio)
+    return loudness
 
 
 def _soft_clip(samples: np.ndarray) -> np.ndarray:
@@ -388,7 +394,7 @@ def normalize_audio_linear_mem(
             0.0,
             SILENCE_LUFS,
         )
-    input_lufs = measure_k_weighted_lufs_16k(audio)
+    input_lufs, input_block_power = _measure_k_weighted_blocks(audio)
     if input_lufs <= SILENCE_GAIN_THRESHOLD_LUFS:
         gain_db = 0.0
     else:
@@ -396,9 +402,22 @@ def normalize_audio_linear_mem(
             MIN_LINEAR_GAIN_DB,
             min(MAX_LINEAR_GAIN_DB, float(target_lufs) - input_lufs),
         )
-    boosted = audio * (10.0 ** (gain_db / 20.0))
-    output = _soft_clip(boosted)
-    output_lufs = measure_k_weighted_lufs_16k(output)
+    linear_gain = 10.0 ** (gain_db / 20.0)
+    boosted = audio * linear_gain
+    boosted_peak = max(
+        abs(float(np.max(boosted))),
+        abs(float(np.min(boosted))),
+    )
+    if boosted_peak > SOFT_CLIP_THRESHOLD:
+        output = _soft_clip(boosted)
+        output_lufs = measure_k_weighted_lufs_16k(output)
+    else:
+        output = boosted
+        if input_block_power is not None:
+            scaled_power = input_block_power * (linear_gain * linear_gain)
+            output_lufs = _integrated_lufs_from_block_powers(scaled_power)
+        else:
+            output_lufs = max(SILENCE_LUFS, input_lufs + gain_db)
     return (
         np.ascontiguousarray(output, dtype=np.float32),
         float(input_lufs),
@@ -489,6 +508,47 @@ def _analysis_cache_valid(
     )
 
 
+def _cached_analysis_values(
+    payload: dict[str, object],
+) -> tuple[float, float, float] | None:
+    def checked(value: object) -> float | None:
+        if value is None or value == "":
+            return 0.0
+        if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+            return None
+        try:
+            parsed = float(value)
+        except (TypeError, ValueError):
+            return None
+        return parsed if math.isfinite(parsed) else None
+
+    input_db = checked(payload.get("input_db"))
+    input_lufs = checked(payload.get("input_lufs"))
+    applied = checked(payload.get("applied_gain_db"))
+    output_db = checked(payload.get("output_db"))
+    output_lufs = checked(payload.get("output_lufs"))
+    if any(
+        value is None
+        for value in (input_db, input_lufs, applied, output_db, output_lufs)
+    ):
+        return None
+    chosen_input = (
+        input_db
+        if payload.get("input_db") not in (None, "")
+        else input_lufs
+    )
+    chosen_output = (
+        output_db
+        if payload.get("output_db") not in (None, "")
+        else output_lufs
+    )
+    return (
+        float(chosen_input or 0.0),
+        float(applied or 0.0),
+        float(chosen_output or 0.0),
+    )
+
+
 def ensure_analysis_assets(
     video_path: str | Path,
     work_dir: str | Path,
@@ -522,30 +582,22 @@ def ensure_analysis_assets(
         except (OSError, ValueError):
             cached_payload = None
         else:
-            if isinstance(cached_payload, dict):
+            cached_values = (
+                _cached_analysis_values(cached_payload)
+                if isinstance(cached_payload, dict)
+                else None
+            )
+            if cached_values is not None:
+                input_lufs, applied_gain_db, output_lufs = cached_values
                 return AnalysisAssets(
                     media=media_info,
                     wav_path=wav_path,
                     rms_path=rms_path,
                     analysis_json=analysis_path,
                     cached=True,
-                    input_lufs=float(
-                        cached_payload.get(
-                            "input_db",
-                            cached_payload.get("input_lufs", 0.0),
-                        )
-                        or 0.0
-                    ),
-                    applied_gain_db=float(
-                        cached_payload.get("applied_gain_db", 0.0) or 0.0
-                    ),
-                    output_lufs=float(
-                        cached_payload.get(
-                            "output_db",
-                            cached_payload.get("output_lufs", 0.0),
-                        )
-                        or 0.0
-                    ),
+                    input_lufs=input_lufs,
+                    applied_gain_db=applied_gain_db,
+                    output_lufs=output_lufs,
                     norm_version=str(cached_payload.get("norm_version", NORM_VERSION)),
                     hf_rms_path=hf_rms_path,
                 )
@@ -607,10 +659,13 @@ def load_wav_16k_float32(wav_path: str | Path) -> np.ndarray:
     source = Path(wav_path)
     if not source.is_file():
         raise MediaError(f"wav file not found: {source}")
-    with wave.open(str(source), "rb") as handle:
-        channels = handle.getnchannels()
-        sample_width = handle.getsampwidth()
-        rate = handle.getframerate()
+    try:
+        with wave.open(str(source), "rb") as handle:
+            channels = handle.getnchannels()
+            sample_width = handle.getsampwidth()
+            rate = handle.getframerate()
+    except (wave.Error, EOFError, OSError) as exc:
+        raise MediaError(f"invalid wav file: {source}", code="invalid_wav") from exc
     if channels != 1 or sample_width != 2 or rate != 16000:
         raise MediaError(
             "analysis wav must be mono 16-bit PCM at 16000 Hz "
@@ -618,8 +673,10 @@ def load_wav_16k_float32(wav_path: str | Path) -> np.ndarray:
         )
     try:
         samples, _rate = _core_read_wav_mono_float32(source)
-    except (CoreMediaError, ValueError, OSError) as exc:
+    except CoreMediaError as exc:
         raise MediaError(str(exc)) from exc
+    except (wave.Error, EOFError, ValueError, OSError) as exc:
+        raise MediaError(f"invalid wav file: {source}", code="invalid_wav") from exc
     return np.ascontiguousarray(samples.astype(np.float32))
 
 
@@ -643,6 +700,8 @@ def register_windows_cuda_dlls() -> list[str]:
             if resolved in directories:
                 continue
             directories.append(resolved)
+    with _DLL_LOCK:
+        for resolved in directories:
             if resolved in _REGISTERED_DLL_DIRS:
                 continue
             _DLL_DIRECTORY_HANDLES.append(os.add_dll_directory(resolved))
@@ -652,16 +711,20 @@ def register_windows_cuda_dlls() -> list[str]:
 
 
 def _as_float(value: object, default: float = 0.0) -> float:
+    if not isinstance(value, (int, float, str)):
+        return default
     try:
-        return float(value)  # type: ignore[arg-type]
+        return float(value)
     except (TypeError, ValueError):
         return default
 
 
 def _as_int(value: object, default: int = 0) -> int:
+    if not isinstance(value, (int, float, str)):
+        return default
     try:
-        return int(value)  # type: ignore[arg-type]
-    except (TypeError, ValueError):
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
         return default
 
 
@@ -825,7 +888,14 @@ def _probe_stream_extras(
         timeout=60,
         stage="ffprobe",
     )
-    payload = json.loads(completed.stdout)
+    try:
+        payload = json.loads(completed.stdout)
+    except (json.JSONDecodeError, ValueError) as exc:
+        raise MediaError(
+            "invalid ffprobe json output",
+            code="ffprobe_invalid_json",
+            stage="ffprobe",
+        ) from exc
     streams = payload.get("streams", []) if isinstance(payload, dict) else []
     if not isinstance(streams, list):
         streams = []
@@ -959,11 +1029,6 @@ def extract_analysis_wav(
     return output
 
 
-def _short_reason(error: BaseException, limit: int = 300) -> str:
-    text = " ".join(str(error).split())
-    return text if len(text) <= limit else text[: limit - 3] + "..."
-
-
 def probe_nvenc() -> NvencProbe:
     try:
         core_probe = _core_probe_nvenc()
@@ -1036,7 +1101,25 @@ def measure_loudness_details(
         true_peak=true_peak,
         lra=lra,
     )
-    return float(payload["input_i"]), float(payload["input_tp"])
+    if not isinstance(payload, dict):
+        raise MediaError(
+            "invalid loudnorm measurement",
+            code="loudnorm_failed",
+        )
+    try:
+        integrated = float(payload.get("input_i"))
+        true_peak_value = float(payload.get("input_tp"))
+    except (TypeError, ValueError) as exc:
+        raise MediaError(
+            "invalid loudnorm measurement",
+            code="loudnorm_failed",
+        ) from exc
+    if not math.isfinite(integrated) or not math.isfinite(true_peak_value):
+        raise MediaError(
+            "invalid loudnorm measurement",
+            code="loudnorm_failed",
+        )
+    return integrated, true_peak_value
 
 
 def measure_loudness(

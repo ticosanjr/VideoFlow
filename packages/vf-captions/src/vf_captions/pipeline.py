@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import json
+import math
 import tempfile
 import time
 import wave
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -32,10 +34,14 @@ from vf_core.envelope import (
     compile_envelope_kdenlive,
     upsert_stage_manifest,
 )
+from vf_core.ffmpeg import CoreMediaError
 from vf_core.melt import MeltRenderResult, render_kdenlive_mp4
 from vf_core.profiles import load_channel_profile
 from vf_core.themes import load_brand_theme
-from vf_core.timeline_occupancy import load_timeline_occupancy
+from vf_core.timeline_occupancy import (
+    OccupancyTrack,
+    load_timeline_occupancy,
+)
 from vf_core.transcript import (
     resolve_transcript,
     sanitize_transcript_text,
@@ -68,11 +74,147 @@ from .models import (
 )
 from .presets import resolve_installed_font_status
 from .smart_selector import (
+    _DEFAULT_EXCLUDE_TERMS,
+    _candidate_windows,
     select_first_seconds_range,
     select_smart_caption_ranges,
 )
 
 HighlightMode = Literal["active_word", "karaoke_fill"]
+
+_REPLAY_SPEC_ALLOWED_KEYS = frozenset(
+    {
+        "output_dir",
+        "preset",
+        "ranges",
+        "caption_mode",
+        "first_seconds",
+        "smart_max_moments",
+        "smart_max_coverage",
+        "smart_hook_window_sec",
+        "smart_hook_preset",
+        "highlight_mode",
+        "max_words_per_line",
+        "max_lines",
+        "uppercase",
+        "tail_linger_sec",
+        "min_last_word_sec",
+        "timing_offset_ms",
+        "align_words",
+        "language",
+        "glossary",
+        "allow_fallback_asr",
+        "project_name",
+        "text_corrections",
+        "min_gap_sec",
+        "style_rotation",
+        "exclude_terms",
+        "theme",
+        "theme_path",
+        "channel_profile",
+        "allow_over_broll",
+        "caption_size",
+        "caption_position",
+        "size_rotation",
+    }
+)
+
+
+def _validate_replay_spec(raw: Mapping[str, Any]) -> dict[str, Any]:
+    if set(raw) - _REPLAY_SPEC_ALLOWED_KEYS:
+        raise ValueError("invalid_replay_spec")
+    spec = dict(raw)
+    if "output_dir" in spec and not isinstance(spec["output_dir"], (str, Path)):
+        raise ValueError("invalid_replay_spec")
+    string_keys = (
+        "preset",
+        "smart_hook_preset",
+        "language",
+        "project_name",
+        "theme",
+        "theme_path",
+        "channel_profile",
+    )
+    for key in string_keys:
+        if key in spec and not isinstance(spec[key], str):
+            raise ValueError("invalid_replay_spec")
+    enum_keys = {
+        "caption_mode": {"full", "first_30s", "smart", "ranges"},
+        "highlight_mode": {"active_word", "karaoke_fill"},
+        "align_words": {"off", "auto", "ctc"},
+        "caption_size": {"pequena", "media", "grande"},
+        "caption_position": {"bottom", "lower_third", "center"},
+    }
+    for key, allowed_values in enum_keys.items():
+        if key in spec and spec[key] not in allowed_values:
+            raise ValueError("invalid_replay_spec")
+    for key in (
+        "smart_max_moments",
+        "max_words_per_line",
+        "max_lines",
+        "timing_offset_ms",
+    ):
+        value = spec.get(key)
+        if key in spec and (
+            isinstance(value, bool) or not isinstance(value, int)
+        ):
+            raise ValueError("invalid_replay_spec")
+    for key in (
+        "first_seconds",
+        "smart_max_coverage",
+        "smart_hook_window_sec",
+        "tail_linger_sec",
+        "min_last_word_sec",
+        "min_gap_sec",
+    ):
+        if key in spec:
+            value = spec[key]
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not math.isfinite(float(value))
+            ):
+                raise ValueError("invalid_replay_spec")
+    if "allow_fallback_asr" in spec and not isinstance(
+        spec["allow_fallback_asr"],
+        bool,
+    ):
+        raise ValueError("invalid_replay_spec")
+    for key in ("uppercase", "allow_over_broll"):
+        if key in spec and spec[key] is not None and not isinstance(spec[key], bool):
+            raise ValueError("invalid_replay_spec")
+    for key in ("glossary", "style_rotation", "size_rotation"):
+        if key in spec:
+            value = spec[key]
+            if not isinstance(value, (list, tuple)) or not all(
+                isinstance(item, str) for item in value
+            ):
+                raise ValueError("invalid_replay_spec")
+    if "size_rotation" in spec and any(
+        item not in {"pequena", "media", "grande"}
+        for item in spec["size_rotation"]
+    ):
+        raise ValueError("invalid_replay_spec")
+    if "exclude_terms" in spec and spec["exclude_terms"] is not None:
+        value = spec["exclude_terms"]
+        if not isinstance(value, (list, tuple)) or not all(
+            isinstance(item, str) for item in value
+        ):
+            raise ValueError("invalid_replay_spec")
+    if "text_corrections" in spec and spec["text_corrections"] is not None:
+        value = spec["text_corrections"]
+        if not isinstance(value, Mapping) or not all(
+            isinstance(key, str) and isinstance(item, str)
+            for key, item in value.items()
+        ):
+            raise ValueError("invalid_replay_spec")
+    if "ranges" in spec:
+        value = spec["ranges"]
+        if not isinstance(value, (list, tuple)) or not all(
+            isinstance(item, (Mapping, CaptionRange)) for item in value
+        ):
+            raise ValueError("invalid_replay_spec")
+    return spec
 
 
 def _resolve_path(base: Path, raw: str) -> Path:
@@ -360,6 +502,7 @@ def _load_edited_audio_16k(
     output: Path,
     *,
     needed_until_sec: float | None = None,
+    dialogue_candidates: Sequence[Path] | None = None,
 ) -> tuple[Any, int] | None:
     """Edited-timeline mono 16 kHz audio, best-effort (or ``None``).
 
@@ -368,7 +511,12 @@ def _load_edited_audio_16k(
     the source video. Any failure leaves caption timing untouched.
     """
     try:
-        for candidate in _dialogue_wav_candidates(job, job_path, output):
+        candidates = (
+            [Path(candidate) for candidate in dialogue_candidates]
+            if dialogue_candidates is not None
+            else _dialogue_wav_candidates(job, job_path, output)
+        )
+        for candidate in candidates:
             if candidate.is_file():
                 return read_wav_mono_float32(candidate)
         if not job.base_timeline_path:
@@ -383,7 +531,10 @@ def _load_edited_audio_16k(
         if not clips:
             return None
         clips.sort(key=lambda clip: clip.timeline_in_frame)
-        total_frames = max(clip.timeline_in_frame + clip.duration_frames for clip in clips)
+        total_frames = max(
+            0,
+            max(clip.timeline_in_frame + clip.duration_frames for clip in clips),
+        )
         if needed_until_sec is not None:
             cap_frames = int(needed_until_sec * fps) + 1
             total_frames = min(total_frames, cap_frames)
@@ -448,7 +599,13 @@ def _load_edited_audio_16k(
         finally:
             if wav_path is not None:
                 wav_path.unlink(missing_ok=True)
-    except Exception:  # noqa: BLE001 - acoustic clamp is best-effort
+    except (
+        OSError,
+        ValueError,
+        ValidationError,
+        wave.Error,
+        CoreMediaError,
+    ):
         return None
 
 
@@ -477,16 +634,16 @@ def _motion_bottom_windows(
 def _occupancy_windows(
     job: JobState,
     job_path: Path,
-    tracks: tuple[str, ...],
+    tracks: list[OccupancyTrack] | tuple[OccupancyTrack, ...],
     stage: str,
 ) -> list[tuple[float, float]]:
     """Occupied windows from the shared bus, manifest fallback."""
     try:
         occupancy = load_timeline_occupancy(job_path)
-    except Exception:  # noqa: BLE001 - best-effort bus read
+    except (OSError, ValueError, ValidationError):
         occupancy = None
     if occupancy is not None and occupancy.windows:
-        return occupancy.intervals(tracks=tracks)  # type: ignore[arg-type]
+        return occupancy.intervals(tracks=tracks)
     return _manifest_stage_windows(job, job_path, stage)
 
 
@@ -511,6 +668,871 @@ def _manifest_stage_windows(
         for asset in manifest.assets
         if asset.approved and asset.end_sec > asset.start_sec
     ]
+
+
+@dataclass
+class _CaptionGenerationState:
+    output: Path
+    job_state_path: Path | None
+    video_path: Path | None
+    transcript_path: Path | None
+    preset: str
+    ranges: Sequence[CaptionRange | dict[str, Any]]
+    caption_mode: CaptionMode | None
+    first_seconds: float
+    smart_max_moments: int
+    smart_max_coverage: float
+    min_gap_sec: float
+    smart_hook_window_sec: float
+    smart_hook_preset: str
+    highlight_mode: HighlightMode
+    max_words_per_line: int
+    max_lines: int
+    uppercase: bool | None
+    tail_linger_sec: float
+    min_last_word_sec: float
+    timing_offset_ms: int
+    align_words: Literal["off", "auto", "ctc"]
+    language: str
+    glossary: Sequence[str]
+    allow_fallback_asr: bool
+    project_name: str
+    text_corrections: Mapping[str, str] | None
+    style_rotation: Sequence[str]
+    exclude_terms: Sequence[str] | None
+    theme: str
+    theme_path: str
+    channel_profile: str
+    allow_over_broll: bool | None
+    caption_size: CaptionSize | None
+    caption_position: CaptionPosition | None
+    size_rotation: Sequence[CaptionSize]
+    job: JobState
+    job_path: Path
+    transcript: EditedTranscript
+    effective_text_corrections: dict[str, str]
+    effective_channel_profile: str
+    effective_allow_over_broll: bool
+    effective_caption_size: CaptionSize
+    effective_caption_position: CaptionPosition
+    job_profile: Any = None
+    explicit_ranges: list[CaptionRange] = field(default_factory=list)
+    effective_mode: CaptionMode = "full"
+    selected_moments: list[SmartCaptionMoment] = field(default_factory=list)
+    selection_diff: list[dict[str, Any]] = field(default_factory=list)
+    computed_ranges: list[CaptionRange] = field(default_factory=list)
+    range_windows: list[tuple[float, float]] = field(default_factory=list)
+    rotation_sizes: list[CaptionSize] = field(default_factory=list)
+    alignment: dict[str, Any] = field(default_factory=dict)
+    alignment_applied: bool = False
+    reused_cut_alignments: int = 0
+    reused_cut_words_count: int = 0
+    width: int = 0
+    height: int = 0
+    fps_num: int = 0
+    fps_den: int = 1
+    effective_tail_linger_sec: float = 0.0
+    chunk_warnings: list[str] = field(default_factory=list)
+    tail_linger_notes: list[str] = field(default_factory=list)
+    chunks: list[CaptionChunk] = field(default_factory=list)
+    font_resolved_text: str = ""
+    sizes_used: list[str] = field(default_factory=list)
+    clamped_chunks_count: int = 0
+    collision_shifts: int = 0
+    range_presets: list[dict[str, Any]] = field(default_factory=list)
+    total_dialogues: int = 0
+
+
+def _resolve_job_and_transcript(
+    *,
+    output: Path,
+    job_state_path: Path | None,
+    video_path: Path | None,
+    transcript_path: Path | None,
+    preset: str,
+    ranges: Sequence[CaptionRange | dict[str, Any]],
+    caption_mode: CaptionMode | None,
+    first_seconds: float,
+    smart_max_moments: int,
+    smart_max_coverage: float,
+    min_gap_sec: float,
+    smart_hook_window_sec: float,
+    smart_hook_preset: str,
+    highlight_mode: HighlightMode,
+    max_words_per_line: int,
+    max_lines: int,
+    uppercase: bool | None,
+    tail_linger_sec: float,
+    min_last_word_sec: float,
+    timing_offset_ms: int,
+    align_words: Literal["off", "auto", "ctc"],
+    language: str,
+    glossary: Sequence[str],
+    allow_fallback_asr: bool,
+    project_name: str,
+    text_corrections: Mapping[str, str] | None,
+    style_rotation: Sequence[str],
+    exclude_terms: Sequence[str] | None,
+    theme: str,
+    theme_path: str,
+    channel_profile: str,
+    allow_over_broll: bool | None,
+    caption_size: CaptionSize | None,
+    caption_position: CaptionPosition | None,
+    size_rotation: Sequence[CaptionSize],
+) -> _CaptionGenerationState:
+    if job_state_path is not None:
+        job_path = _prepare_job_copy(Path(job_state_path), output)
+        job = read_json_model(job_path, JobState)
+        transcript, _ = _load_transcript(
+            job,
+            job_path,
+            Path(transcript_path) if transcript_path else None,
+        )
+    else:
+        video = Path(str(video_path)).expanduser().resolve()
+        transcript, resolved_transcript = resolve_transcript(
+            video,
+            transcript_path=transcript_path,
+            work_dir=output / "work",
+            language=language,
+            glossary=glossary,
+            allow_fallback_asr=allow_fallback_asr,
+        )
+        job, job_path = _standalone_job(
+            output,
+            video,
+            resolved_transcript,
+        )
+    job_glossary = tuple(
+        str(term)
+        for term in (getattr(job, "glossary", []) or [])
+        if str(term).strip()
+    )
+    job_corrections = dict(getattr(job, "text_corrections", {}) or {})
+    effective_text_corrections: dict[str, str] = {
+        **job_corrections,
+        **dict(text_corrections or {}),
+    }
+    effective_glossary = tuple(
+        dict.fromkeys(
+            [
+                *job_glossary,
+                *(str(term) for term in glossary if str(term).strip()),
+            ]
+        )
+    )
+    if job_glossary or job_corrections:
+        transcript = sanitize_transcript_text(
+            transcript,
+            glossary=effective_glossary,
+            replacements=effective_text_corrections or None,
+        )
+    effective_channel_profile = channel_profile or str(
+        getattr(job, "channel_profile", "") or ""
+    )
+    job_profile = None
+    if effective_channel_profile:
+        job_profile = load_channel_profile(
+            effective_channel_profile,
+            search_from=job_path.parent,
+        )
+        if not theme:
+            theme = job_profile.theme
+        if preset == "auto":
+            preset = job_profile.caption_preset
+    effective_allow_over_broll = (
+        allow_over_broll
+        if allow_over_broll is not None
+        else bool(getattr(job_profile, "captions_allow_over_broll", False))
+    )
+    portrait = transcript.height > transcript.width
+    if caption_size is not None:
+        effective_caption_size: CaptionSize = caption_size
+    elif portrait:
+        effective_caption_size = "grande"
+    elif job_profile is not None:
+        effective_caption_size = job_profile.caption_size
+    else:
+        effective_caption_size = "media"
+    if caption_position is not None:
+        effective_caption_position: CaptionPosition = caption_position
+    elif portrait:
+        effective_caption_position = "lower_third"
+    elif job_profile is not None:
+        effective_caption_position = job_profile.caption_position
+    else:
+        effective_caption_position = "bottom"
+    return _CaptionGenerationState(
+        output=output,
+        job_state_path=job_state_path,
+        video_path=video_path,
+        transcript_path=transcript_path,
+        preset=preset,
+        ranges=ranges,
+        caption_mode=caption_mode,
+        first_seconds=first_seconds,
+        smart_max_moments=smart_max_moments,
+        smart_max_coverage=smart_max_coverage,
+        min_gap_sec=min_gap_sec,
+        smart_hook_window_sec=smart_hook_window_sec,
+        smart_hook_preset=smart_hook_preset,
+        highlight_mode=highlight_mode,
+        max_words_per_line=max_words_per_line,
+        max_lines=max_lines,
+        uppercase=uppercase,
+        tail_linger_sec=tail_linger_sec,
+        min_last_word_sec=min_last_word_sec,
+        timing_offset_ms=timing_offset_ms,
+        align_words=align_words,
+        language=language,
+        glossary=glossary,
+        allow_fallback_asr=allow_fallback_asr,
+        project_name=project_name,
+        text_corrections=text_corrections,
+        style_rotation=style_rotation,
+        exclude_terms=exclude_terms,
+        theme=theme,
+        theme_path=theme_path,
+        channel_profile=channel_profile,
+        allow_over_broll=allow_over_broll,
+        caption_size=caption_size,
+        caption_position=caption_position,
+        size_rotation=size_rotation,
+        job=job,
+        job_path=job_path,
+        transcript=transcript,
+        effective_text_corrections=effective_text_corrections,
+        effective_channel_profile=effective_channel_profile,
+        effective_allow_over_broll=effective_allow_over_broll,
+        effective_caption_size=effective_caption_size,
+        effective_caption_position=effective_caption_position,
+        job_profile=job_profile,
+    )
+
+
+def _resolve_caption_ranges(state: _CaptionGenerationState) -> None:
+    explicit_ranges = [
+        raw_range
+        if isinstance(raw_range, CaptionRange)
+        else CaptionRange.model_validate(raw_range)
+        for raw_range in state.ranges
+    ]
+    effective_mode: CaptionMode = (
+        state.caption_mode
+        if state.caption_mode is not None
+        else ("ranges" if explicit_ranges else "full")
+    )
+    selected_moments: list[SmartCaptionMoment] = []
+    selection_diff: list[dict[str, Any]] = []
+    computed_ranges = explicit_ranges
+    rotation_sizes = [item for item in state.size_rotation if item]
+    for size in rotation_sizes:
+        if size not in ("pequena", "media", "grande"):
+            raise ValueError("invalid_caption_size")
+    if effective_mode == "ranges":
+        if not explicit_ranges:
+            raise ValueError("missing_caption_ranges")
+    elif effective_mode == "full":
+        computed_ranges = []
+    elif effective_mode == "first_30s":
+        computed_ranges = select_first_seconds_range(
+            state.transcript,
+            first_seconds=state.first_seconds,
+            preset=state.preset,
+        )
+        if not computed_ranges:
+            raise ValueError("empty_ass_events")
+    else:
+        blocked_windows = _occupancy_windows(
+            state.job,
+            state.job_path,
+            ("V3", "V4"),
+            "motion",
+        )
+        soft_windows = (
+            []
+            if state.effective_allow_over_broll
+            else _occupancy_windows(
+                state.job,
+                state.job_path,
+                ("V2",),
+                "broll",
+            )
+        )
+        smart_kwargs: dict[str, Any] = {
+            "hook_window_sec": state.smart_hook_window_sec,
+            "max_moments": state.smart_max_moments,
+            "max_coverage_ratio": state.smart_max_coverage,
+            "min_gap_sec": float(state.min_gap_sec),
+            "hook_preset": state.smart_hook_preset,
+            "body_preset": state.preset,
+            "style_rotation": state.style_rotation,
+            "exclude_terms": state.exclude_terms,
+            "captions_per_minute": (
+                state.job_profile.smart_captions_per_min
+                if state.job_profile is not None
+                else None
+            ),
+            "captions_window_sec": (
+                state.job_profile.smart_captions_window_sec
+                if state.job_profile is not None
+                else 60.0
+            ),
+        }
+        if not blocked_windows and not soft_windows:
+            selected_moments = select_smart_caption_ranges(
+                state.transcript,
+                blocked_windows=[],
+                soft_windows=[],
+                **smart_kwargs,
+            )
+            selection_diff = []
+        else:
+            resolved_exclude_terms = (
+                _DEFAULT_EXCLUDE_TERMS
+                if state.exclude_terms is None
+                else tuple(
+                    str(term)
+                    for term in state.exclude_terms
+                    if str(term).strip()
+                )
+            )
+            precomputed_candidates = _candidate_windows(
+                state.transcript,
+                hook_window_sec=state.smart_hook_window_sec,
+                min_moment_sec=2.2,
+                max_moment_sec=8.5,
+                exclude_terms=resolved_exclude_terms,
+            )
+            selected_moments = select_smart_caption_ranges(
+                state.transcript,
+                blocked_windows=blocked_windows,
+                soft_windows=soft_windows,
+                precomputed_candidates=precomputed_candidates,
+                **smart_kwargs,
+            )
+            suggested_moments = select_smart_caption_ranges(
+                state.transcript,
+                blocked_windows=[],
+                soft_windows=[],
+                precomputed_candidates=precomputed_candidates,
+                **smart_kwargs,
+            )
+            selection_diff = _selection_diff(
+                suggested_moments,
+                selected_moments,
+                blocked_windows,
+                soft_windows,
+            )
+        if not selected_moments:
+            raise ValueError("empty_ass_events")
+        if rotation_sizes:
+            selected_moments = [
+                item.model_copy(
+                    update={
+                        "caption_size": rotation_sizes[
+                            min(
+                                len(rotation_sizes) - 1,
+                                index
+                                * len(rotation_sizes)
+                                // len(selected_moments),
+                            )
+                        ]
+                    }
+                )
+                for index, item in enumerate(selected_moments)
+            ]
+        computed_ranges = [
+            CaptionRange(
+                start_sec=item.start_sec,
+                end_sec=item.end_sec,
+                preset=item.preset,
+                caption_size=item.caption_size,
+                caption_position=item.caption_position,
+            )
+            for item in selected_moments
+        ]
+    source_video = _resolve_path(
+        state.job_path.parent,
+        state.job.source_video,
+    )
+    range_windows = [
+        (item.start_sec, item.end_sec) for item in computed_ranges
+    ]
+    if not range_windows:
+        range_windows = [(0.0, state.transcript.edited_duration_sec)]
+    find_dirs: list[Path] = []
+    if state.job_state_path:
+        find_dirs.append(Path(state.job_state_path).parent)
+    if state.job.project_dir:
+        find_dirs.append(Path(state.job.project_dir))
+    cut_aligned_words_path = _find_cut_aligned_words(
+        state.job_path,
+        find_dirs,
+        job=state.job,
+    )
+    transcript, alignment = align_transcript_ranges(
+        state.transcript,
+        source_video,
+        range_windows,
+        mode=state.align_words,
+        cut_aligned_words_path=cut_aligned_words_path,
+        work_dir=state.output,
+    )
+    state.explicit_ranges = explicit_ranges
+    state.effective_mode = effective_mode
+    state.selected_moments = selected_moments
+    state.selection_diff = selection_diff
+    state.computed_ranges = computed_ranges
+    state.range_windows = range_windows
+    state.rotation_sizes = rotation_sizes
+    state.transcript = transcript
+    state.alignment = alignment
+    state.alignment_applied = bool(alignment.get("applied"))
+    state.reused_cut_alignments = int(
+        alignment.get("reused_cut_alignments", 0)
+    )
+    state.reused_cut_words_count = _reused_cut_words_count(
+        transcript,
+        range_windows,
+        alignment,
+    )
+    (
+        state.width,
+        state.height,
+        state.fps_num,
+        state.fps_den,
+    ) = _project_geometry(state.job, state.job_path, transcript)
+
+
+def _resolve_fonts_and_warnings(state: _CaptionGenerationState) -> None:
+    alignment_applied = bool(state.alignment.get("applied"))
+    state.alignment_applied = alignment_applied
+    state.effective_tail_linger_sec = min(
+        float(state.tail_linger_sec),
+        0.25,
+    )
+    state.chunk_warnings = []
+    state.tail_linger_notes = []
+    max_sentence_tail_expand_sec = (
+        0.12 if alignment_applied else 0.45
+    )
+    brand_theme = (
+        load_brand_theme(
+            state.theme or "default",
+            theme_path=state.theme_path or None,
+            search_from=state.job_path.parent,
+        )
+        if state.theme or state.theme_path
+        else None
+    )
+    chunks = build_caption_chunks(
+        state.transcript,
+        state.computed_ranges,
+        preset=state.preset,
+        width=state.width,
+        height=state.height,
+        max_words_per_line=state.max_words_per_line,
+        max_lines=state.max_lines,
+        uppercase=state.uppercase,
+        tail_linger_sec=float(state.tail_linger_sec),
+        min_last_word_sec=state.min_last_word_sec,
+        timing_offset_ms=state.timing_offset_ms,
+        max_sentence_tail_expand_sec=max_sentence_tail_expand_sec,
+        text_corrections=state.effective_text_corrections or None,
+        alignment_applied=alignment_applied,
+        warnings_out=state.chunk_warnings,
+        tail_linger_note_out=state.tail_linger_notes,
+        theme=brand_theme,
+        smart_hygiene=state.effective_mode == "smart",
+        caption_size=state.effective_caption_size,
+        caption_position=state.effective_caption_position,
+    )
+    fonts_resolved: list[str] = []
+    font_status_cache: dict[
+        tuple[str, tuple[str, ...]],
+        tuple[str, str],
+    ] = {}
+    for chunk in chunks:
+        requested_font = str(chunk.preset.font_name or "")
+        font_cache_key = (
+            requested_font,
+            tuple(chunk.preset.font_fallbacks),
+        )
+        font_result = font_status_cache.get(font_cache_key)
+        if font_result is None:
+            font_result = resolve_installed_font_status(chunk.preset)
+            font_status_cache[font_cache_key] = font_result
+        resolved_font, font_status = font_result
+        if resolved_font and resolved_font not in fonts_resolved:
+            fonts_resolved.append(resolved_font)
+        if not requested_font:
+            continue
+        declared_fallbacks = {
+            str(fallback).casefold()
+            for fallback in chunk.preset.font_fallbacks
+        }
+        fallback_outside_declared = (
+            resolved_font.casefold() != requested_font.casefold()
+            and resolved_font.casefold() not in declared_fallbacks
+        )
+        if font_status == "missing" or fallback_outside_declared:
+            font_warning = (
+                "caption_font_fallback_used:"
+                f"{requested_font}->{resolved_font}"
+            )
+            if font_warning not in state.chunk_warnings:
+                state.chunk_warnings.append(font_warning)
+    state.font_resolved_text = ",".join(fonts_resolved)
+    sizes_used: list[str] = []
+    for chunk in chunks:
+        chunk_size = chunk.caption_size or state.effective_caption_size
+        if chunk_size not in sizes_used:
+            sizes_used.append(chunk_size)
+    state.sizes_used = sizes_used
+    state.chunks = chunks
+
+
+def _apply_audio_clamp_and_collisions(
+    state: _CaptionGenerationState,
+) -> None:
+    chunks = state.chunks
+    tail_linger_sec = float(state.tail_linger_sec)
+    dialogue_candidates = _dialogue_wav_candidates(
+        state.job,
+        state.job_path,
+        state.output,
+    )
+    has_dialogue_wav = any(
+        candidate.is_file() for candidate in dialogue_candidates
+    )
+    needed_until_sec = (
+        max(chunk.end_sec for chunk in chunks) + 0.5
+        if chunks
+        else None
+    )
+    clamped_chunks_count = 0
+    edited_audio = None
+    if has_dialogue_wav:
+        edited_audio = _load_edited_audio_16k(
+            state.job,
+            state.job_path,
+            state.output,
+            needed_until_sec=needed_until_sec,
+            dialogue_candidates=dialogue_candidates,
+        )
+    if edited_audio is not None:
+        audio_16k, audio_sample_rate = edited_audio
+        chunks, clamped_chunks_count = clamp_chunks_to_edited_audio(
+            chunks,
+            audio_16k,
+            audio_sample_rate,
+            tail_linger_sec=tail_linger_sec,
+        )
+    else:
+        envelope = load_audio_envelope(state.job)
+        if envelope is not None and envelope.rms_db_10ms:
+            chunks, clamped_chunks_count = clamp_chunks_to_edited_audio(
+                chunks,
+                np.zeros(0),
+                16000,
+                tail_linger_sec=tail_linger_sec,
+                envelope_db=envelope.rms_db_10ms,
+            )
+        else:
+            edited_audio = _load_edited_audio_16k(
+                state.job,
+                state.job_path,
+                state.output,
+                needed_until_sec=needed_until_sec,
+                dialogue_candidates=dialogue_candidates,
+            )
+            if edited_audio is not None:
+                audio_16k, audio_sample_rate = edited_audio
+                chunks, clamped_chunks_count = clamp_chunks_to_edited_audio(
+                    chunks,
+                    audio_16k,
+                    audio_sample_rate,
+                    tail_linger_sec=tail_linger_sec,
+                )
+    collision_shifts = 0
+    for start_sec, end_sec in _motion_bottom_windows(
+        state.job,
+        state.job_path,
+    ):
+        for chunk in chunks:
+            if (
+                chunk.caption_position
+                or state.effective_caption_position
+            ) == "center":
+                # Centered captions already sit outside the bottom
+                # band; forcing \an8 would move them to the top.
+                continue
+            if (
+                not chunk.avoid_bottom_overlap
+                and chunk.start_sec < end_sec
+                and chunk.end_sec > start_sec
+            ):
+                chunk.avoid_bottom_overlap = True
+                collision_shifts += 1
+    state.chunk_warnings = [
+        warning
+        for warning in state.chunk_warnings
+        if warning != "tail_linger_clamped"
+    ]
+    state.chunks = chunks
+    state.clamped_chunks_count = clamped_chunks_count
+    state.collision_shifts = collision_shifts
+
+
+def _write_outputs_and_manifest(
+    state: _CaptionGenerationState,
+    *,
+    _gen_started: float,
+) -> CaptionGenerateResult:
+    chunks = state.chunks
+    alignment = state.alignment
+    range_presets = _range_presets(
+        state.computed_ranges,
+        state.selected_moments,
+    )
+    state.range_presets = range_presets
+    source_stem = Path(state.job.source_video).stem
+    stage_path: Path | None = None
+    job_stem = (
+        state.job_path.name[: -len("_job_state.json")]
+        if state.job_path.name.endswith("_job_state.json")
+        else ""
+    )
+    short_stem = (
+        job_stem
+        if job_stem.startswith("short_")
+        else (
+            state.job_path.parent.name
+            if state.job_path.parent.name.startswith("short_")
+            else ""
+        )
+    )
+    if state.project_name:
+        stem = _project_stem(state.job, state.project_name)
+    elif short_stem:
+        stem = f"{short_stem}_captions"
+    else:
+        stem = f"{source_stem}_captions"
+    kdenlive_path, stage_path = resolve_target_kdenlive_path(
+        state.output,
+        state.job,
+        project_name=state.project_name,
+        stage="captions",
+    )
+    if state.project_name or short_stem:
+        stage_path = None
+    use_dados = (
+        int(getattr(state.job, "layout_version", 1) or 1) >= 2
+        or (state.job_path.parent / "_dados").is_dir()
+    )
+    layout = ensure_project_layout(state.output) if use_dados else None
+    ass_path = (
+        layout.legendas_dir / f"{kdenlive_path.stem}.ass"
+        if layout is not None
+        else Path(str(kdenlive_path) + ".ass")
+    )
+    srt_path = (
+        layout.legendas_dir / f"{stem}.srt"
+        if layout is not None
+        else state.output / f"{stem}.srt"
+    )
+    write_captions_files(
+        chunks,
+        ass_path,
+        srt_path,
+        highlight_mode=state.highlight_mode,
+    )
+    total_dialogues = dialogue_count(chunks, state.highlight_mode)
+    state.total_dialogues = total_dialogues
+    first_start = chunks[0].start_sec
+    last_end = chunks[-1].end_sec
+    caption_plan = CaptionPlan(
+        source_video=state.job.source_video,
+        width=state.width,
+        height=state.height,
+        fps_num=state.fps_num,
+        fps_den=state.fps_den,
+        preset=state.preset,
+        font_resolved=state.font_resolved_text,
+        caption_size=state.effective_caption_size,
+        caption_position=state.effective_caption_position,
+        sizes_used=state.sizes_used,
+        caption_mode=state.effective_mode,
+        highlight_mode=state.highlight_mode,
+        tail_linger_sec=state.effective_tail_linger_sec,
+        timing_offset_ms=state.timing_offset_ms,
+        selected_moments=state.selected_moments,
+        range_presets=range_presets,
+        reused_cut_alignments=state.reused_cut_alignments,
+        reused_cut_alignments_unit="sentences",
+        reused_cut_words_count=int(state.reused_cut_words_count),
+        selection_diff=state.selection_diff,
+        collision_shifts=int(state.collision_shifts),
+        clamped_chunks_count=int(state.clamped_chunks_count),
+        chunks=chunks,
+        dialogue_count=total_dialogues,
+    )
+    plan_path = (
+        layout.legendas_dir / "captions_plan.json"
+        if layout is not None
+        else state.output / "assets" / "captions" / "captions_plan.json"
+    )
+    write_json_atomic(plan_path, caption_plan)
+    replay_spec: dict[str, Any] = {
+        "output_dir": str(state.output.resolve()),
+        "preset": state.preset,
+        "ranges": [
+            item.model_dump(mode="json")
+            for item in state.explicit_ranges
+        ],
+        "caption_mode": state.effective_mode,
+        "first_seconds": state.first_seconds,
+        "smart_max_moments": state.smart_max_moments,
+        "smart_max_coverage": state.smart_max_coverage,
+        "smart_hook_window_sec": state.smart_hook_window_sec,
+        "smart_hook_preset": state.smart_hook_preset,
+        "highlight_mode": state.highlight_mode,
+        "max_words_per_line": state.max_words_per_line,
+        "max_lines": state.max_lines,
+        "uppercase": state.uppercase,
+        "tail_linger_sec": float(state.tail_linger_sec),
+        "min_last_word_sec": state.min_last_word_sec,
+        "timing_offset_ms": state.timing_offset_ms,
+        "align_words": state.align_words,
+        "language": state.language,
+        "glossary": list(state.glossary),
+        "allow_fallback_asr": state.allow_fallback_asr,
+        "project_name": state.project_name,
+        "text_corrections": (
+            state.effective_text_corrections
+            if state.effective_text_corrections
+            else None
+        ),
+        "min_gap_sec": float(state.min_gap_sec),
+        "style_rotation": list(state.style_rotation),
+        "exclude_terms": (
+            list(state.exclude_terms)
+            if state.exclude_terms is not None
+            else None
+        ),
+        "theme": state.theme,
+        "theme_path": state.theme_path,
+        "channel_profile": state.effective_channel_profile,
+        "allow_over_broll": state.effective_allow_over_broll,
+        "caption_size": state.effective_caption_size,
+        "caption_position": state.effective_caption_position,
+        "size_rotation": list(state.rotation_sizes),
+    }
+    manifest = StageManifest(
+        stage="captions",
+        base_video=state.job.base_video or state.job.source_video,
+        assets=[
+            AssetEntry(
+                asset_id="captions_ass",
+                stage="captions",
+                kind="subtitle",
+                path=str(ass_path.resolve()),
+                start_sec=first_start,
+                end_sec=last_end,
+                duration_sec=last_end - first_start,
+                z_hint=40,
+                provider="generated",
+                license="generated",
+                meta={
+                    "highlight_mode": state.highlight_mode,
+                    "preset": _unique_presets(chunks),
+                    "font_resolved": state.font_resolved_text,
+                    "dialogue_count": total_dialogues,
+                },
+            )
+        ],
+        kdenlive_path=str(kdenlive_path.resolve()),
+        created_at_utc=datetime.now(UTC).isoformat(),
+        meta={
+            "replay_spec": replay_spec,
+            "font_resolved": state.font_resolved_text,
+        },
+    )
+    manifest_path = (
+        layout.manifests_dir / "captions.json"
+        if layout is not None
+        else state.output / "manifests" / "captions.json"
+    )
+    upsert_stage_manifest(
+        state.job_path,
+        manifest,
+        manifest_path,
+        kdenlive_path=kdenlive_path,
+    )
+    compile_envelope_kdenlive(
+        state.job_path,
+        kdenlive_path,
+    )
+    sidecar_ass = kdenlive_path.with_name(f"{kdenlive_path.name}.ass")
+    if not sidecar_ass.is_file():
+        raise ValueError("ass_sidecar_missing")
+    if stage_path is not None:
+        stage_path.parent.mkdir(parents=True, exist_ok=True)
+        copy_kdenlive_with_sidecar(kdenlive_path, stage_path)
+    try:
+        record_stage_metric(
+            state.output,
+            "captions",
+            time.perf_counter() - _gen_started,
+            {
+                "caption_mode": state.effective_mode,
+                "chunks": len(chunks),
+            },
+        )
+    except Exception as exc:  # noqa: BLE001 - reported in warnings
+        state.chunk_warnings.append(
+            f"run_metrics_failed: {type(exc).__name__}"
+        )
+    return CaptionGenerateResult(
+        kdenlive_path=str(kdenlive_path.resolve()),
+        ass_path=str(ass_path.resolve()),
+        srt_path=str(srt_path.resolve()),
+        manifest_path=str(manifest_path.resolve()),
+        job_state_path=str(state.job_path.resolve()),
+        caption_plan_path=str(plan_path.resolve()),
+        preset_used=_unique_presets(chunks),
+        font_resolved=state.font_resolved_text,
+        chunk_count=len(chunks),
+        dialogue_count=total_dialogues,
+        transcript_origin=state.transcript.origin,
+        alignment_applied=state.alignment_applied,
+        aligned_sentences=int(alignment.get("aligned_sentences", 0)),
+        reused_cut_alignments=state.reused_cut_alignments,
+        reused_cut_alignments_unit="sentences",
+        reused_cut_words_count=int(state.reused_cut_words_count),
+        selection_diff=state.selection_diff,
+        collision_shifts=int(state.collision_shifts),
+        clamped_chunks_count=int(state.clamped_chunks_count),
+        reuse_reason=str(alignment.get("reuse_reason", "")),
+        effective_tail_linger_sec=float(
+            state.effective_tail_linger_sec
+        ),
+        tail_linger_note=(
+            state.tail_linger_notes[0]
+            if state.tail_linger_notes
+            else ""
+        ),
+        warnings=state.chunk_warnings,
+        range_presets=range_presets,
+        alignment_reason=str(alignment.get("reason", "")),
+        caption_mode=state.effective_mode,
+        caption_size=state.effective_caption_size,
+        caption_position=state.effective_caption_position,
+        sizes_used=state.sizes_used,
+        selected_moments=state.selected_moments,
+    )
 
 
 def generate_captions_project(
@@ -557,553 +1579,30 @@ def generate_captions_project(
         raise ValueError("missing_caption_input")
     output = Path(output_dir)
     output.mkdir(parents=True, exist_ok=True)
-
-    if job_state_path is not None:
-        job_path = _prepare_job_copy(
-            Path(job_state_path),
-            output,
-        )
-        job = read_json_model(job_path, JobState)
-        transcript, resolved_transcript = _load_transcript(
-            job,
-            job_path,
-            Path(transcript_path) if transcript_path else None,
-        )
-    else:
-        video = Path(str(video_path)).expanduser().resolve()
-        transcript, resolved_transcript = resolve_transcript(
-            video,
-            transcript_path=transcript_path,
-            work_dir=output / "work",
-            language=language,
-            glossary=glossary,
-            allow_fallback_asr=allow_fallback_asr,
-        )
-        job, job_path = _standalone_job(
-            output,
-            video,
-            resolved_transcript,
-        )
-
-    _job_glossary = tuple(
-        str(term) for term in (getattr(job, "glossary", []) or []) if str(term).strip()
-    )
-    _job_corrections = dict(getattr(job, "text_corrections", {}) or {})
-    effective_text_corrections: dict[str, str] = {
-        **_job_corrections,
-        **dict(text_corrections or {}),
-    }
-    _effective_glossary = tuple(
-        dict.fromkeys(
-            [
-                *_job_glossary,
-                *(str(term) for term in glossary if str(term).strip()),
-            ]
-        )
-    )
-    if _job_glossary or _job_corrections:
-        transcript = sanitize_transcript_text(
-            transcript,
-            glossary=_effective_glossary,
-            replacements=effective_text_corrections or None,
-        )
-    effective_channel_profile = channel_profile or str(getattr(job, "channel_profile", "") or "")
-    _job_profile = None
-    if effective_channel_profile:
-        _job_profile = load_channel_profile(
-            effective_channel_profile,
-            search_from=job_path.parent,
-        )
-        if not theme:
-            theme = _job_profile.theme
-        if preset == "auto":
-            preset = _job_profile.caption_preset
-    explicit_ranges = [
-        raw_range if isinstance(raw_range, CaptionRange) else CaptionRange.model_validate(raw_range)
-        for raw_range in ranges
-    ]
-    effective_mode: CaptionMode = (
-        caption_mode if caption_mode is not None else ("ranges" if explicit_ranges else "full")
-    )
-    selected_moments: list[SmartCaptionMoment] = []
-    selection_diff: list[dict[str, Any]] = []
-    computed_ranges = explicit_ranges
-    effective_allow_over_broll = (
-        allow_over_broll
-        if allow_over_broll is not None
-        else bool(getattr(_job_profile, "captions_allow_over_broll", False))
-    )
-    _portrait = transcript.height > transcript.width
-    if caption_size is not None:
-        effective_caption_size: CaptionSize = caption_size
-    elif _portrait:
-        effective_caption_size = "grande"
-    elif _job_profile is not None:
-        effective_caption_size = _job_profile.caption_size
-    else:
-        effective_caption_size = "media"
-    if caption_position is not None:
-        effective_caption_position: CaptionPosition = caption_position
-    elif _portrait:
-        effective_caption_position = "lower_third"
-    elif _job_profile is not None:
-        effective_caption_position = _job_profile.caption_position
-    else:
-        effective_caption_position = "bottom"
-    rotation_sizes = [item for item in size_rotation if item]
-    for _size in rotation_sizes:
-        if _size not in ("pequena", "media", "grande"):
-            raise ValueError("invalid_caption_size")
-    if effective_mode == "ranges":
-        if not explicit_ranges:
-            raise ValueError("missing_caption_ranges")
-    elif effective_mode == "full":
-        computed_ranges = []
-    elif effective_mode == "first_30s":
-        computed_ranges = select_first_seconds_range(
-            transcript,
-            first_seconds=first_seconds,
-            preset=preset,
-        )
-        if not computed_ranges:
-            raise ValueError("empty_ass_events")
-    else:
-        blocked_windows = _occupancy_windows(job, job_path, ("V3", "V4"), "motion")
-        soft_windows = (
-            []
-            if effective_allow_over_broll
-            else _occupancy_windows(job, job_path, ("V2",), "broll")
-        )
-        smart_kwargs: dict[str, Any] = {
-            "hook_window_sec": smart_hook_window_sec,
-            "max_moments": smart_max_moments,
-            "max_coverage_ratio": smart_max_coverage,
-            "min_gap_sec": float(min_gap_sec),
-            "hook_preset": smart_hook_preset,
-            "body_preset": preset,
-            "style_rotation": style_rotation,
-            "exclude_terms": exclude_terms,
-            "captions_per_minute": (
-                _job_profile.smart_captions_per_min if _job_profile is not None else None
-            ),
-            "captions_window_sec": (
-                _job_profile.smart_captions_window_sec if _job_profile is not None else 60.0
-            ),
-        }
-        selected_moments = select_smart_caption_ranges(
-            transcript,
-            blocked_windows=blocked_windows,
-            soft_windows=soft_windows,
-            **smart_kwargs,
-        )
-        suggested_moments = select_smart_caption_ranges(
-            transcript,
-            blocked_windows=[],
-            soft_windows=[],
-            **smart_kwargs,
-        )
-        selection_diff = _selection_diff(
-            suggested_moments,
-            selected_moments,
-            blocked_windows,
-            soft_windows,
-        )
-        if not selected_moments:
-            raise ValueError("empty_ass_events")
-        if rotation_sizes:
-            # Contiguous chronological bands: moment i of N takes
-            # rotation band i * len(rotation) // N (1st third
-            # pequena, 2nd media, 3rd grande for the 3-size list).
-            selected_moments = [
-                item.model_copy(
-                    update={
-                        "caption_size": rotation_sizes[
-                            min(
-                                len(rotation_sizes) - 1,
-                                index * len(rotation_sizes) // len(selected_moments),
-                            )
-                        ]
-                    }
-                )
-                for index, item in enumerate(selected_moments)
-            ]
-        computed_ranges = [
-            CaptionRange(
-                start_sec=item.start_sec,
-                end_sec=item.end_sec,
-                preset=item.preset,
-                caption_size=item.caption_size,
-                caption_position=item.caption_position,
-            )
-            for item in selected_moments
-        ]
-
-    source_video = _resolve_path(job_path.parent, job.source_video)
-    range_windows = [(item.start_sec, item.end_sec) for item in computed_ranges]
-    if not range_windows:
-        range_windows = [(0.0, transcript.edited_duration_sec)]
-    find_dirs: list[Path] = []
-    if job_state_path:
-        find_dirs.append(Path(job_state_path).parent)
-    if job.project_dir:
-        find_dirs.append(Path(job.project_dir))
-    cut_aligned_words_path = _find_cut_aligned_words(
-        job_path,
-        find_dirs,
-        job=job,
-    )
-    transcript, alignment = align_transcript_ranges(
-        transcript,
-        source_video,
-        range_windows,
-        mode=align_words,
-        cut_aligned_words_path=cut_aligned_words_path,
-        work_dir=output,
-    )
-    reused_cut_alignments = int(alignment.get("reused_cut_alignments", 0))
-    reused_cut_words_count = _reused_cut_words_count(transcript, range_windows, alignment)
-    width, height, fps_num, fps_den = _project_geometry(
-        job,
-        job_path,
-        transcript,
-    )
-    alignment_applied = bool(alignment.get("applied"))
-    effective_tail_linger_sec = min(float(tail_linger_sec), 0.25)
-    chunk_warnings: list[str] = []
-    tail_linger_notes: list[str] = []
-    max_sentence_tail_expand_sec = 0.12 if alignment_applied else 0.45
-    brand_theme = (
-        load_brand_theme(
-            theme or "default",
-            theme_path=theme_path or None,
-            search_from=job_path.parent,
-        )
-        if theme or theme_path
-        else None
-    )
-    chunks = build_caption_chunks(
-        transcript,
-        computed_ranges,
-        preset=preset,
-        width=width,
-        height=height,
-        max_words_per_line=max_words_per_line,
-        max_lines=max_lines,
-        uppercase=uppercase,
-        tail_linger_sec=float(tail_linger_sec),
+    state = _resolve_job_and_transcript(
+        output=output, job_state_path=job_state_path, video_path=video_path,
+        transcript_path=transcript_path, preset=preset, ranges=ranges,
+        caption_mode=caption_mode, first_seconds=first_seconds,
+        smart_max_moments=smart_max_moments,
+        smart_max_coverage=smart_max_coverage, min_gap_sec=min_gap_sec,
+        smart_hook_window_sec=smart_hook_window_sec,
+        smart_hook_preset=smart_hook_preset, highlight_mode=highlight_mode,
+        max_words_per_line=max_words_per_line, max_lines=max_lines,
+        uppercase=uppercase, tail_linger_sec=tail_linger_sec,
         min_last_word_sec=min_last_word_sec,
-        timing_offset_ms=timing_offset_ms,
-        max_sentence_tail_expand_sec=max_sentence_tail_expand_sec,
-        text_corrections=effective_text_corrections or None,
-        alignment_applied=alignment_applied,
-        warnings_out=chunk_warnings,
-        tail_linger_note_out=tail_linger_notes,
-        theme=brand_theme,
-        smart_hygiene=effective_mode == "smart",
-        caption_size=effective_caption_size,
-        caption_position=effective_caption_position,
+        timing_offset_ms=timing_offset_ms, align_words=align_words,
+        language=language, glossary=glossary,
+        allow_fallback_asr=allow_fallback_asr, project_name=project_name,
+        text_corrections=text_corrections, style_rotation=style_rotation,
+        exclude_terms=exclude_terms, theme=theme, theme_path=theme_path,
+        channel_profile=channel_profile,
+        allow_over_broll=allow_over_broll, caption_size=caption_size,
+        caption_position=caption_position, size_rotation=size_rotation,
     )
-    fonts_resolved: list[str] = []
-    font_status_cache: dict[tuple[str, tuple[str, ...]], tuple[str, str]] = {}
-    for _chunk in chunks:
-        _requested_font = str(_chunk.preset.font_name or "")
-        _font_cache_key = (
-            _requested_font,
-            tuple(_chunk.preset.font_fallbacks),
-        )
-        _font_result = font_status_cache.get(_font_cache_key)
-        if _font_result is None:
-            _font_result = resolve_installed_font_status(_chunk.preset)
-            font_status_cache[_font_cache_key] = _font_result
-        _resolved_font, _font_status = _font_result
-        if _resolved_font and _resolved_font not in fonts_resolved:
-            fonts_resolved.append(_resolved_font)
-        if not _requested_font:
-            continue
-        _declared_fallbacks = {
-            str(_fallback).casefold()
-            for _fallback in _chunk.preset.font_fallbacks
-        }
-        _fallback_outside_declared = (
-            _resolved_font.casefold() != _requested_font.casefold()
-            and _resolved_font.casefold() not in _declared_fallbacks
-        )
-        if _font_status == "missing" or _fallback_outside_declared:
-            _font_warning = (
-                f"caption_font_fallback_used:"
-                f"{_requested_font}->{_resolved_font}"
-            )
-            if _font_warning not in chunk_warnings:
-                chunk_warnings.append(_font_warning)
-    font_resolved_text = ",".join(fonts_resolved)
-    sizes_used: list[str] = []
-    for chunk in chunks:
-        chunk_size = chunk.caption_size or effective_caption_size
-        if chunk_size not in sizes_used:
-            sizes_used.append(chunk_size)
-    clamped_chunks_count = 0
-    has_dialogue_wav = any(
-        candidate.is_file() for candidate in _dialogue_wav_candidates(job, job_path, output)
-    )
-    edited_audio = None
-    if has_dialogue_wav:
-        edited_audio = _load_edited_audio_16k(
-            job,
-            job_path,
-            output,
-            needed_until_sec=(max(chunk.end_sec for chunk in chunks) + 0.5 if chunks else None),
-        )
-    if edited_audio is not None:
-        audio_16k, audio_sample_rate = edited_audio
-        chunks, clamped_chunks_count = clamp_chunks_to_edited_audio(
-            chunks,
-            audio_16k,
-            audio_sample_rate,
-            tail_linger_sec=float(tail_linger_sec),
-        )
-    else:
-        envelope = load_audio_envelope(job)
-        if envelope is not None and envelope.rms_db_10ms:
-            chunks, clamped_chunks_count = clamp_chunks_to_edited_audio(
-                chunks,
-                np.zeros(0),
-                16000,
-                tail_linger_sec=float(tail_linger_sec),
-                envelope_db=envelope.rms_db_10ms,
-            )
-        else:
-            edited_audio = _load_edited_audio_16k(
-                job,
-                job_path,
-                output,
-                needed_until_sec=(max(chunk.end_sec for chunk in chunks) + 0.5 if chunks else None),
-            )
-            if edited_audio is not None:
-                audio_16k, audio_sample_rate = edited_audio
-                chunks, clamped_chunks_count = clamp_chunks_to_edited_audio(
-                    chunks,
-                    audio_16k,
-                    audio_sample_rate,
-                    tail_linger_sec=float(tail_linger_sec),
-                )
-    collision_shifts = 0
-    for _start, _end in _motion_bottom_windows(job, job_path):
-        for chunk in chunks:
-            if (chunk.caption_position or effective_caption_position) == "center":
-                # Centered captions already sit outside the bottom
-                # band; forcing \an8 would move them to the top.
-                continue
-            if not chunk.avoid_bottom_overlap and chunk.start_sec < _end and chunk.end_sec > _start:
-                chunk.avoid_bottom_overlap = True
-                collision_shifts += 1
-    chunk_warnings = [w for w in chunk_warnings if w != "tail_linger_clamped"]
-    range_presets = _range_presets(computed_ranges, selected_moments)
-    source_stem = Path(job.source_video).stem
-    stage_path: Path | None = None
-    job_stem = (
-        job_path.name[: -len("_job_state.json")]
-        if job_path.name.endswith("_job_state.json")
-        else ""
-    )
-    short_stem = (
-        job_stem
-        if job_stem.startswith("short_")
-        else (job_path.parent.name if job_path.parent.name.startswith("short_") else "")
-    )
-    if project_name:
-        stem = _project_stem(job, project_name)
-    elif short_stem:
-        stem = f"{short_stem}_captions"
-    else:
-        stem = f"{source_stem}_captions"
-    kdenlive_path, stage_path = resolve_target_kdenlive_path(
-        output,
-        job,
-        project_name=project_name,
-        stage="captions",
-    )
-    if project_name or short_stem:
-        stage_path = None
-    _use_dados = (
-        int(getattr(job, "layout_version", 1) or 1) >= 2 or (job_path.parent / "_dados").is_dir()
-    )
-    _layout = ensure_project_layout(output) if _use_dados else None
-    ass_path = (
-        _layout.legendas_dir / f"{kdenlive_path.stem}.ass"
-        if _layout is not None
-        else Path(str(kdenlive_path) + ".ass")
-    )
-    srt_path = (
-        _layout.legendas_dir / f"{stem}.srt" if _layout is not None else output / f"{stem}.srt"
-    )
-    write_captions_files(
-        chunks,
-        ass_path,
-        srt_path,
-        highlight_mode=highlight_mode,
-    )
-    total_dialogues = dialogue_count(chunks, highlight_mode)
-    first_start = chunks[0].start_sec
-    last_end = chunks[-1].end_sec
-    caption_plan = CaptionPlan(
-        source_video=job.source_video,
-        width=width,
-        height=height,
-        fps_num=fps_num,
-        fps_den=fps_den,
-        preset=preset,
-        font_resolved=font_resolved_text,
-        caption_size=effective_caption_size,
-        caption_position=effective_caption_position,
-        sizes_used=sizes_used,
-        caption_mode=effective_mode,
-        highlight_mode=highlight_mode,
-        tail_linger_sec=effective_tail_linger_sec,
-        timing_offset_ms=timing_offset_ms,
-        selected_moments=selected_moments,
-        range_presets=range_presets,
-        reused_cut_alignments=reused_cut_alignments,
-        reused_cut_alignments_unit="sentences",
-        reused_cut_words_count=int(reused_cut_words_count),
-        selection_diff=selection_diff,
-        collision_shifts=int(collision_shifts),
-        clamped_chunks_count=int(clamped_chunks_count),
-        chunks=chunks,
-        dialogue_count=total_dialogues,
-    )
-    plan_path = (
-        _layout.legendas_dir / "captions_plan.json"
-        if _layout is not None
-        else output / "assets" / "captions" / "captions_plan.json"
-    )
-    write_json_atomic(plan_path, caption_plan)
-    replay_spec: dict[str, Any] = {
-        "output_dir": str(output.resolve()),
-        "preset": preset,
-        "ranges": [item.model_dump(mode="json") for item in explicit_ranges],
-        "caption_mode": effective_mode,
-        "first_seconds": first_seconds,
-        "smart_max_moments": smart_max_moments,
-        "smart_max_coverage": smart_max_coverage,
-        "smart_hook_window_sec": smart_hook_window_sec,
-        "smart_hook_preset": smart_hook_preset,
-        "highlight_mode": highlight_mode,
-        "max_words_per_line": max_words_per_line,
-        "max_lines": max_lines,
-        "uppercase": uppercase,
-        "tail_linger_sec": float(tail_linger_sec),
-        "min_last_word_sec": min_last_word_sec,
-        "timing_offset_ms": timing_offset_ms,
-        "align_words": align_words,
-        "language": language,
-        "glossary": list(glossary),
-        "allow_fallback_asr": allow_fallback_asr,
-        "project_name": project_name,
-        "text_corrections": (effective_text_corrections if effective_text_corrections else None),
-        "min_gap_sec": float(min_gap_sec),
-        "style_rotation": list(style_rotation),
-        "exclude_terms": (list(exclude_terms) if exclude_terms is not None else None),
-        "theme": theme,
-        "theme_path": theme_path,
-        "channel_profile": effective_channel_profile,
-        "allow_over_broll": effective_allow_over_broll,
-        "caption_size": effective_caption_size,
-        "caption_position": effective_caption_position,
-        "size_rotation": list(rotation_sizes),
-    }
-    manifest = StageManifest(
-        stage="captions",
-        base_video=job.base_video or job.source_video,
-        assets=[
-            AssetEntry(
-                asset_id="captions_ass",
-                stage="captions",
-                kind="subtitle",
-                path=str(ass_path.resolve()),
-                start_sec=first_start,
-                end_sec=last_end,
-                duration_sec=last_end - first_start,
-                z_hint=40,
-                provider="generated",
-                license="generated",
-                meta={
-                    "highlight_mode": highlight_mode,
-                    "preset": _unique_presets(chunks),
-                    "font_resolved": font_resolved_text,
-                    "dialogue_count": total_dialogues,
-                },
-            )
-        ],
-        kdenlive_path=str(kdenlive_path.resolve()),
-        created_at_utc=datetime.now(UTC).isoformat(),
-        meta={
-            "replay_spec": replay_spec,
-            "font_resolved": font_resolved_text,
-        },
-    )
-    manifest_path = (
-        _layout.manifests_dir / "captions.json"
-        if _layout is not None
-        else output / "manifests" / "captions.json"
-    )
-    upsert_stage_manifest(
-        job_path,
-        manifest,
-        manifest_path,
-        kdenlive_path=kdenlive_path,
-    )
-    compile_envelope_kdenlive(
-        job_path,
-        kdenlive_path,
-    )
-    sidecar_ass = kdenlive_path.with_name(f"{kdenlive_path.name}.ass")
-    if not sidecar_ass.is_file():
-        raise ValueError("ass_sidecar_missing")
-    if stage_path is not None:
-        stage_path.parent.mkdir(parents=True, exist_ok=True)
-        copy_kdenlive_with_sidecar(kdenlive_path, stage_path)
-    try:
-        record_stage_metric(
-            output,
-            "captions",
-            time.perf_counter() - _gen_started,
-            {"caption_mode": effective_mode, "chunks": len(chunks)},
-        )
-    except Exception as exc:  # noqa: BLE001 - reported in warnings
-        chunk_warnings.append(f"run_metrics_failed: {type(exc).__name__}")
-    return CaptionGenerateResult(
-        kdenlive_path=str(kdenlive_path.resolve()),
-        ass_path=str(ass_path.resolve()),
-        srt_path=str(srt_path.resolve()),
-        manifest_path=str(manifest_path.resolve()),
-        job_state_path=str(job_path.resolve()),
-        caption_plan_path=str(plan_path.resolve()),
-        preset_used=_unique_presets(chunks),
-        font_resolved=font_resolved_text,
-        chunk_count=len(chunks),
-        dialogue_count=total_dialogues,
-        transcript_origin=transcript.origin,
-        alignment_applied=alignment_applied,
-        aligned_sentences=int(alignment.get("aligned_sentences", 0)),
-        reused_cut_alignments=reused_cut_alignments,
-        reused_cut_alignments_unit="sentences",
-        reused_cut_words_count=int(reused_cut_words_count),
-        selection_diff=selection_diff,
-        collision_shifts=int(collision_shifts),
-        clamped_chunks_count=int(clamped_chunks_count),
-        reuse_reason=str(alignment.get("reuse_reason", "")),
-        effective_tail_linger_sec=float(effective_tail_linger_sec),
-        tail_linger_note=tail_linger_notes[0] if tail_linger_notes else "",
-        warnings=chunk_warnings,
-        range_presets=range_presets,
-        alignment_reason=str(alignment.get("reason", "")),
-        caption_mode=effective_mode,
-        caption_size=effective_caption_size,
-        caption_position=effective_caption_position,
-        sizes_used=sizes_used,
-        selected_moments=selected_moments,
-    )
-
+    _resolve_caption_ranges(state)
+    _resolve_fonts_and_warnings(state)
+    _apply_audio_clamp_and_collisions(state)
+    return _write_outputs_and_manifest(state, _gen_started=_gen_started)
 
 def replay_captions_project(
     job_state_path: Path | str,
@@ -1130,12 +1629,12 @@ def replay_captions_project(
                 spec = (manifest.meta or {}).get("replay_spec")
     if not isinstance(spec, dict) or not spec:
         raise ValueError("captions_replay_spec_missing")
-    spec = dict(spec)
-    output_dir = Path(str(spec.pop("output_dir", job_path.parent)))
+    validated = _validate_replay_spec(spec)
+    output_dir = Path(str(validated.pop("output_dir", job_path.parent)))
     return generate_captions_project(
         output_dir=output_dir,
         job_state_path=job_path,
-        **spec,
+        **validated,
     )
 
 

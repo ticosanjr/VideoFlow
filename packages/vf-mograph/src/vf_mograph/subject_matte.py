@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -153,9 +154,11 @@ def _compose_rgba(
     feather_px: float,
 ) -> np.ndarray:
     original_shape = (rgb.shape[0], rgb.shape[1])
+    if alpha.dtype != np.uint8:
+        alpha = alpha.astype(np.uint8)
     if alpha.shape != original_shape:
         alpha = np.asarray(
-            Image.fromarray(alpha.astype(np.uint8)).resize(
+            Image.fromarray(alpha).resize(
                 (original_shape[1], original_shape[0]),
                 resample=Image.BILINEAR,
             )
@@ -165,80 +168,81 @@ def _compose_rgba(
             ImageFilter.GaussianBlur(radius=float(feather_px))
         )
         alpha = np.asarray(alpha_image)
-    return np.dstack([rgb, alpha]).astype(np.uint8)
+    rgba = np.empty(
+        (original_shape[0], original_shape[1], 4),
+        dtype=np.uint8,
+    )
+    rgba[..., 0] = rgb[..., 0]
+    rgba[..., 1] = rgb[..., 1]
+    rgba[..., 2] = rgb[..., 2]
+    rgba[..., 3] = alpha
+    return rgba
 
 
 def _write_worker_status(status_path: Path, payload: dict[str, Any]) -> None:
     write_text_atomic(status_path, json.dumps(payload) + "\n")
 
 
-def detect_face_band_y(
-    video_path: Path,
-    start_sec: float,
-    end_sec: float,
-) -> tuple[float, float]:
-    """Estimate the face vertical band ``(top, bottom)`` fractions.
-
-    Samples a few frames in ``[start_sec, end_sec]``; uses Haar
-    faces when OpenCV is installed, otherwise a skin-tone row
-    heuristic over ffmpeg-extracted frames. Returns ``(0.0, 0.0)``
-    when no face/skin band is found (caller falls back safely).
-    """
-    source = Path(video_path).expanduser()
-    if not source.is_file() or end_sec <= start_sec:
-        return 0.0, 0.0
-    sample_times = [
-        start_sec + (end_sec - start_sec) * frac
-        for frac in (0.25, 0.5, 0.75)
-    ]
+def _detect_face_band_cv2(
+    source: Path,
+    sample_times: Sequence[float],
+) -> tuple[float, float] | None:
+    cv2: Any = None
     try:
-        import cv2
+        import cv2 as _cv2
     except ImportError:
-        cv2 = None  # type: ignore[assignment]
-    if cv2 is not None:
-        capture: Any = None
-        try:
-            cascade = cv2.CascadeClassifier(
-                cv2.data.haarcascades
-                + "haarcascade_frontalface_default.xml"
+        return None
+    else:
+        cv2 = _cv2
+    capture: Any = None
+    try:
+        cascade = cv2.CascadeClassifier(
+            cv2.data.haarcascades
+            + "haarcascade_frontalface_default.xml"
+        )
+        capture = cv2.VideoCapture(str(source))
+        top_frac = 1.0
+        bottom_frac = 0.0
+        found = False
+        for ts in sample_times:
+            capture.set(cv2.CAP_PROP_POS_MSEC, ts * 1000.0)
+            ok, frame = capture.read()
+            if not ok or frame is None:
+                continue
+            height = frame.shape[0]
+            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+            faces = cascade.detectMultiScale(
+                gray,
+                scaleFactor=1.1,
+                minNeighbors=4,
+                minSize=(40, 40),
             )
-            capture = cv2.VideoCapture(str(source))
-            top_frac = 1.0
-            bottom_frac = 0.0
-            found = False
-            for ts in sample_times:
-                capture.set(cv2.CAP_PROP_POS_MSEC, ts * 1000.0)
-                ok, frame = capture.read()
-                if not ok or frame is None:
-                    continue
-                height = frame.shape[0]
-                gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-                faces = cascade.detectMultiScale(
-                    gray,
-                    scaleFactor=1.1,
-                    minNeighbors=4,
-                    minSize=(40, 40),
+            for _x, y, _w, h in faces:
+                top_frac = min(top_frac, float(y) / height)
+                bottom_frac = max(
+                    bottom_frac, float(y + h) / height
                 )
-                for _x, y, _w, h in faces:
-                    top_frac = min(top_frac, float(y) / height)
-                    bottom_frac = max(
-                        bottom_frac, float(y + h) / height
-                    )
-                    found = True
-            if found:
-                return (
-                    round(max(0.0, top_frac), 6),
-                    round(min(1.0, bottom_frac), 6),
-                )
-        except Exception:  # noqa: BLE001 - detection is best-effort
-            pass
-        finally:
-            if capture is not None:
-                try:
-                    capture.release()
-                except Exception:  # noqa: BLE001 - handle cleanup best effort
-                    pass
-    # Fallback: skin-tone row density over extracted frames.
+                found = True
+        if found:
+            return (
+                round(max(0.0, top_frac), 6),
+                round(min(1.0, bottom_frac), 6),
+            )
+    except Exception:  # noqa: BLE001 - detection is best-effort
+        pass
+    finally:
+        if capture is not None:
+            try:
+                capture.release()
+            except Exception:  # noqa: BLE001 - handle cleanup best effort
+                pass
+    return None
+
+
+def _detect_face_band_skin(
+    source: Path,
+    sample_times: Sequence[float],
+) -> tuple[float, float] | None:
     top_frac = 1.0
     bottom_frac = 0.0
     found = False
@@ -276,7 +280,7 @@ def detect_face_band_y(
                 )
             if ycbcr.ndim != 3 or ycbcr.shape[0] == 0:
                 continue
-            height, width = ycbcr.shape[:2]
+            height = ycbcr.shape[0]
             cb = ycbcr[:, :, 1]
             cr = ycbcr[:, :, 2]
             skin = (
@@ -286,22 +290,57 @@ def detect_face_band_y(
                 & (cb <= 127)
             )
             row_frac = skin.mean(axis=1)
-            rows = [
-                i for i, frac in enumerate(row_frac) if frac > 0.05
-            ]
-            if rows:
+            rows = np.flatnonzero(row_frac > 0.05)
+            if rows.size:
                 found = True
-                top_frac = min(top_frac, rows[0] / height)
+                top_frac = min(
+                    top_frac, float(int(rows[0])) / height
+                )
                 bottom_frac = max(
-                    bottom_frac, (rows[-1] + 1) / height
+                    bottom_frac,
+                    (float(int(rows[-1])) + 1) / height,
                 )
     if not found:
-        return 0.0, 0.0
+        return None
     return (
         round(max(0.0, top_frac), 6),
         round(min(1.0, bottom_frac), 6),
     )
 
+
+def detect_face_band_y(
+    video_path: Path,
+    start_sec: float,
+    end_sec: float,
+) -> tuple[float, float]:
+    """Estimate the face vertical band ``(top, bottom)`` fractions.
+
+    Samples a few frames in ``[start_sec, end_sec]``; uses Haar
+    faces when OpenCV is installed, otherwise a skin-tone row
+    heuristic over ffmpeg-extracted frames. Returns ``(0.0, 0.0)``
+    when no face/skin band is found (caller falls back safely).
+    """
+    try:
+        start_value = float(start_sec)
+        end_value = float(end_sec)
+    except (OverflowError, TypeError, ValueError):
+        return 0.0, 0.0
+    if not (math.isfinite(start_value) and math.isfinite(end_value)):
+        return 0.0, 0.0
+    source = Path(video_path).expanduser()
+    if not source.is_file() or end_value <= start_value:
+        return 0.0, 0.0
+    sample_times = [
+        start_value + (end_value - start_value) * frac
+        for frac in (0.25, 0.5, 0.75)
+    ]
+    for detected in (
+        _detect_face_band_cv2(source, sample_times),
+        _detect_face_band_skin(source, sample_times),
+    ):
+        if detected is not None:
+            return detected
+    return 0.0, 0.0
 
 
 def _matte_worker_main(argv: list[str]) -> int:
@@ -417,40 +456,53 @@ def _normalize_alpha(raw: Any, shape: tuple[int, int]) -> np.ndarray:
         array = array[:, :, 3]
     elif array.ndim == 3:
         array = array[:, :, 0]
+    if array.dtype != np.uint8:
+        array = np.nan_to_num(array)
+        if np.issubdtype(array.dtype, np.floating):
+            if array.size and float(np.max(array)) <= 1.0:
+                array = np.clip(array, 0.0, 1.0) * 255.0
+            else:
+                array = np.clip(array, 0.0, 255.0)
+            array = array.astype(np.uint8)
+        else:
+            array = np.clip(array, 0, 255).astype(np.uint8)
     if array.shape != shape:
-        image = Image.fromarray(array.astype(np.uint8))
+        image = Image.fromarray(array)
         image = image.resize(
             (shape[1], shape[0]), resample=Image.BILINEAR
         )
         array = np.asarray(image)
-    if array.dtype != np.uint8:
-        scaled = np.clip(array.astype(np.float64), 0.0, 1.0)
-        array = (scaled * 255).astype(np.uint8)
     return array
 
 
-def _segment_frames_via_worker(
+def _stage_worker_frames(
     frame_files: Sequence[Path],
-    rgba_dir: Path,
+    frames_dir: Path,
+    alphas_dir: Path,
+) -> None:
+    frames_dir.mkdir(parents=True, exist_ok=True)
+    alphas_dir.mkdir(parents=True, exist_ok=True)
+    for index, frame_path in enumerate(frame_files):
+        destination = frames_dir / f"frame{index:06d}.png"
+        try:
+            os.link(frame_path, destination)
+        except OSError:
+            shutil.copyfile(frame_path, destination)
+
+
+def _run_matte_worker_process(
+    frame_files: Sequence[Path],
+    frames_dir: Path,
+    alphas_dir: Path,
+    status_path: Path,
     *,
-    feather_px: float,
     matte_max_width: int,
     deadline: float | None,
     progress: TaskProgress | None,
     init_timeout_sec: float,
     allow_download: bool,
-    progress_callback: MatteProgressCallback | None = None,
+    progress_callback: MatteProgressCallback | None,
 ) -> None:
-    work_root = rgba_dir.parent / "matte_worker"
-    frames_dir = work_root / "frames"
-    alphas_dir = work_root / "alphas"
-    frames_dir.mkdir(parents=True, exist_ok=True)
-    alphas_dir.mkdir(parents=True, exist_ok=True)
-    for index, frame_path in enumerate(frame_files):
-        shutil.copyfile(
-            frame_path, frames_dir / f"frame{index:06d}.png"
-        )
-    status_path = work_root / "status.json"
     command = [
         sys.executable,
         "-m",
@@ -519,7 +571,7 @@ def _segment_frames_via_worker(
                     f"matte worker {stage}",
                 )
             if (
-                stage == "init"
+                stage in {"", "init"}
                 and now - started > float(init_timeout_sec)
             ):
                 _kill_process_tree(process)
@@ -532,7 +584,7 @@ def _segment_frames_via_worker(
             _kill_process_tree(process)
         try:
             stderr_file.close()
-        except Exception:
+        except OSError:
             pass
         if process is not None:
             try:
@@ -556,6 +608,18 @@ def _segment_frames_via_worker(
         raise RuntimeError(
             f"matte_worker_failed: {stderr_text.strip()[-500:]}"
         )
+
+
+def _compose_worker_alphas(
+    frame_files: Sequence[Path],
+    rgba_dir: Path,
+    alphas_dir: Path,
+    *,
+    feather_px: float,
+    deadline: float | None,
+    progress: TaskProgress | None,
+    progress_callback: MatteProgressCallback | None,
+) -> None:
     for index, frame_path in enumerate(frame_files):
         if deadline is not None and time.monotonic() > deadline:
             raise TimeoutError("matte_timeout")
@@ -570,6 +634,10 @@ def _segment_frames_via_worker(
         with Image.open(frame_path) as image:
             rgb = np.asarray(image.convert("RGB"))
         alpha_path = alphas_dir / f"frame{index:06d}.png"
+        if not alpha_path.is_file():
+            raise RuntimeError(
+                f"matte_worker_missing_alpha:{alpha_path.name}"
+            )
         with Image.open(alpha_path) as alpha_image:
             alpha = np.asarray(alpha_image.convert("L"))
         rgba = _compose_rgba(rgb, alpha, feather_px)
@@ -577,6 +645,46 @@ def _segment_frames_via_worker(
             rgba_dir / f"frame{index:06d}.png",
             format="PNG",
         )
+
+
+def _segment_frames_via_worker(
+    frame_files: Sequence[Path],
+    rgba_dir: Path,
+    *,
+    feather_px: float,
+    matte_max_width: int,
+    deadline: float | None,
+    progress: TaskProgress | None,
+    init_timeout_sec: float,
+    allow_download: bool,
+    progress_callback: MatteProgressCallback | None = None,
+) -> None:
+    work_root = rgba_dir.parent / "matte_worker"
+    frames_dir = work_root / "frames"
+    alphas_dir = work_root / "alphas"
+    status_path = work_root / "status.json"
+    _stage_worker_frames(frame_files, frames_dir, alphas_dir)
+    _run_matte_worker_process(
+        frame_files,
+        frames_dir,
+        alphas_dir,
+        status_path,
+        matte_max_width=matte_max_width,
+        deadline=deadline,
+        progress=progress,
+        init_timeout_sec=init_timeout_sec,
+        allow_download=allow_download,
+        progress_callback=progress_callback,
+    )
+    _compose_worker_alphas(
+        frame_files,
+        rgba_dir,
+        alphas_dir,
+        feather_px=feather_px,
+        deadline=deadline,
+        progress=progress,
+        progress_callback=progress_callback,
+    )
 
 
 def _segment_frames_to_rgba(
@@ -705,6 +813,57 @@ def _finish_alpha_webm(
     return probe_media(dest)
 
 
+def _validate_matte_duration_params(
+    *,
+    max_duration_sec: float,
+    feather_px: float,
+    matte_max_width: int,
+) -> tuple[float, float, int]:
+    try:
+        max_duration = float(max_duration_sec)
+        feather = float(feather_px)
+        max_width = int(matte_max_width)
+    except (OverflowError, TypeError, ValueError) as exc:
+        raise ValueError("invalid_matte_duration") from exc
+    if (
+        not math.isfinite(max_duration)
+        or max_duration <= 0.0
+        or not math.isfinite(feather)
+        or feather < 0.0
+        or max_width < 0
+    ):
+        raise ValueError("invalid_matte_duration")
+    return max_duration, feather, max_width
+
+
+def _validate_matte_timeout_params(
+    *,
+    init_timeout_sec: float,
+    timeout_sec: float | None,
+) -> tuple[float, float | None]:
+    try:
+        init_timeout = float(init_timeout_sec)
+        timeout = None if timeout_sec is None else float(timeout_sec)
+    except (OverflowError, TypeError, ValueError) as exc:
+        raise ValueError("invalid_matte_timeout") from exc
+    if not math.isfinite(init_timeout) or init_timeout <= 0.0:
+        raise ValueError("invalid_matte_timeout")
+    if timeout is not None and (
+        not math.isfinite(timeout) or timeout <= 0.0
+    ):
+        raise ValueError("invalid_matte_timeout")
+    return init_timeout, timeout
+
+
+def _validate_matte_fps(fps: float) -> None:
+    try:
+        fps_value = float(fps)
+    except (OverflowError, TypeError, ValueError) as exc:
+        raise ValueError("invalid_matte_duration") from exc
+    if not math.isfinite(fps_value) or fps_value <= 0.0:
+        raise ValueError("invalid_matte_duration")
+
+
 def render_foreground_alpha_webm(
     source_video: Path,
     source_start_sec: float,
@@ -723,27 +882,41 @@ def render_foreground_alpha_webm(
     progress_callback: MatteProgressCallback | None = None,
 ) -> MediaProbe:
     """Render only [start, start+duration] of the presenter with alpha."""
-    if duration_sec > max_duration_sec:
-        raise ValueError("matte_window_too_long")
-    if duration_sec <= 0 or fps <= 0:
+    max_duration, feather_value, max_width = _validate_matte_duration_params(
+        max_duration_sec=max_duration_sec,
+        feather_px=feather_px,
+        matte_max_width=matte_max_width,
+    )
+    init_timeout, timeout_value = _validate_matte_timeout_params(
+        init_timeout_sec=init_timeout_sec,
+        timeout_sec=timeout_sec,
+    )
+    _validate_matte_fps(fps)
+    try:
+        duration_value = float(duration_sec)
+    except (OverflowError, TypeError, ValueError) as exc:
+        raise ValueError("invalid_matte_duration") from exc
+    if not math.isfinite(duration_value) or duration_value <= 0.0:
         raise ValueError("invalid_matte_duration")
+    if duration_value > max_duration:
+        raise ValueError("matte_window_too_long")
     segment_start = max(0.0, float(source_start_sec))
     return render_foreground_alpha_webm_from_segments(
         source_video,
         [
             {
                 "source_start_sec": segment_start,
-                "source_end_sec": segment_start + float(duration_sec),
+                "source_end_sec": segment_start + duration_value,
             }
         ],
         output_webm,
         fps=fps,
-        max_duration_sec=max_duration_sec,
-        feather_px=feather_px,
+        max_duration_sec=max_duration,
+        feather_px=feather_value,
         segment_frame_fn=segment_frame_fn,
-        timeout_sec=timeout_sec,
-        init_timeout_sec=init_timeout_sec,
-        matte_max_width=matte_max_width,
+        timeout_sec=timeout_value,
+        init_timeout_sec=init_timeout,
+        matte_max_width=max_width,
         progress_dir=progress_dir,
         allow_matte_download=allow_matte_download,
         progress_callback=progress_callback,
@@ -752,15 +925,22 @@ def render_foreground_alpha_webm(
 
 def _segment_bounds(segment: Any) -> tuple[float, float] | None:
     if isinstance(segment, dict):
-        getter = segment.get
+        raw_start = segment.get("source_start_sec")
+        raw_end = segment.get("source_end_sec")
     else:
-        getter = lambda key: getattr(segment, key, None)  # noqa: E731
+        raw_start = getattr(segment, "source_start_sec", None)
+        raw_end = getattr(segment, "source_end_sec", None)
     try:
-        start = float(getter("source_start_sec"))
-        end = float(getter("source_end_sec"))
-    except (TypeError, ValueError):
+        start = float(raw_start)
+        end = float(raw_end)
+    except (OverflowError, TypeError, ValueError):
         return None
-    if end <= start or start < 0:
+    if (
+        not math.isfinite(start)
+        or not math.isfinite(end)
+        or end <= start
+        or start < 0
+    ):
         return None
     return start, end
 
@@ -788,15 +968,23 @@ def render_foreground_alpha_webm_from_segments(
     extracted per segment in order, so the alpha track stays frame
     synchronized with the edited (mode ``2b``) timeline across cuts.
     """
-    if fps <= 0:
-        raise ValueError("invalid_matte_duration")
+    max_duration, feather_value, max_width = _validate_matte_duration_params(
+        max_duration_sec=max_duration_sec,
+        feather_px=feather_px,
+        matte_max_width=matte_max_width,
+    )
+    init_timeout, timeout_value = _validate_matte_timeout_params(
+        init_timeout_sec=init_timeout_sec,
+        timeout_sec=timeout_sec,
+    )
+    _validate_matte_fps(fps)
     bounds = [
         value
         for value in (_segment_bounds(segment) for segment in source_segments)
         if value is not None
     ]
     total_duration = sum(end - start for start, end in bounds)
-    if total_duration > max_duration_sec:
+    if total_duration > max_duration:
         raise ValueError("matte_window_too_long")
     if total_duration <= 0:
         raise ValueError("invalid_matte_duration")
@@ -808,8 +996,8 @@ def render_foreground_alpha_webm_from_segments(
         1, int(round(total_duration * effective_fps))
     )
     budget = (
-        float(timeout_sec)
-        if timeout_sec is not None
+        timeout_value
+        if timeout_value is not None
         else min(600.0, max(180.0, expected_frames * 2.5))
     )
     deadline = time.monotonic() + budget
@@ -872,11 +1060,11 @@ def render_foreground_alpha_webm_from_segments(
                 frame_files,
                 rgba_dir,
                 segment=segment,
-                feather_px=feather_px,
-                matte_max_width=int(matte_max_width),
+                feather_px=feather_value,
+                matte_max_width=max_width,
                 deadline=deadline,
                 progress=progress,
-                init_timeout_sec=init_timeout_sec,
+                init_timeout_sec=init_timeout,
                 allow_download=allow_matte_download,
                 progress_callback=progress_callback,
             )

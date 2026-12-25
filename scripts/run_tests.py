@@ -41,6 +41,19 @@ def valid_packages(root: Path = ROOT) -> list[str]:
     )
 
 
+def collect_test_roots(root: Path = ROOT) -> list[str]:
+    """Lista diretórios de testes para coleta isolada (evita conflito de basenames)."""
+    base = Path(root)
+    roots: list[str] = []
+    if (base / "tests").is_dir():
+        roots.append("tests")
+    for package in valid_packages(base):
+        relative = Path("packages") / package / "tests"
+        if (base / relative).is_dir():
+            roots.append(relative.as_posix())
+    return roots
+
+
 def smoke_test_paths(root: Path = ROOT) -> list[str]:
     paths: list[str] = []
     for relative in SMOKE_TEST_FILES:
@@ -142,10 +155,35 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"FileNotFoundError: {exc}", file=sys.stderr)
         return 2
     started = time.perf_counter()
-    completed = subprocess.run(command, cwd=str(ROOT), check=False)
+    if args.collect_only and args.profile in (
+        "core",
+        "extended",
+        "integration",
+        "all",
+    ):
+        commands = [
+            [*command, "--rootdir", str(ROOT), test_root]
+            for test_root in collect_test_roots(ROOT)
+        ]
+    else:
+        commands = [command]
+    returncode = 0
+    collected_any = False
+    for item in commands:
+        completed = subprocess.run(item, cwd=str(ROOT), check=False)
+        item_rc = int(completed.returncode)
+        if item_rc == 0:
+            collected_any = True
+        elif args.collect_only and item_rc == 5:
+            continue
+        else:
+            returncode = item_rc
+            break
+    if returncode == 0 and args.collect_only and not collected_any:
+        returncode = 5
     elapsed = time.perf_counter() - started
     print(f"Tempo total ({args.profile}): {elapsed:.2f}s")
-    return int(completed.returncode)
+    return returncode
 
 
 if __name__ == "__main__":

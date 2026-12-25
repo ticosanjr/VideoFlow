@@ -2,18 +2,22 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 import hashlib
 import html
 import json
 import math
 import os
+import random
 import re
 import shutil
 import threading
 import time
 import unicodedata
 import wave
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import quote
@@ -38,7 +42,11 @@ from vf_core.video_cache import (
     link_or_copy_file,
     resolve_shared_media_pool,
 )
-from vf_core.workspace import SearchCache, resolve_shared_cache_dir
+from vf_core.workspace import (
+    SearchCache,
+    collect_referenced_media_paths,
+    resolve_shared_cache_dir,
+)
 
 from . import vault_adapter
 from .cues import SFX_TAXONOMY
@@ -48,6 +56,21 @@ from .models import AudioCandidate, AudioKind, AudioProvider
 USER_AGENT = "VFStudio/2.0 (https://github.com/ticosanjr/vf-studio; contact@bernardes.ai) httpx"
 HTTP_TIMEOUT_SEC = 10.0
 HTTP_CONNECT_TIMEOUT_SEC = 5.0
+MAX_SEARCH_LIMIT = 100
+MAX_BATCH_WORKERS = 16
+_STDLIB_THREAD_POOL_EXECUTOR = ThreadPoolExecutor
+MAX_SFX_DOWNLOAD_BYTES = 25 * 1024 * 1024
+MAX_MUSIC_DOWNLOAD_BYTES = 100 * 1024 * 1024
+_DOWNLOAD_CHUNK_BYTES = 65536
+_SECRET_ENV_VARS = (
+    "FREESOUND_API_KEY",
+    "JAMENDO_CLIENT_ID",
+    "COVERR_API_KEY",
+)
+_SECRET_QUERY_PARAM_RE = re.compile(
+    r"(?i)([?&](?:token|client_id|api_key|apikey|key|access_token)=)"
+    r"([^&#\s\"'<>]+)"
+)
 _KEYLESS_PROVIDERS = frozenset({"openverse", "wikimedia", "archive"})
 _KEYLESS_CIRCUIT_COOLDOWN_SEC = 60.0
 _KEYLESS_CIRCUIT_LOCK = threading.Lock()
@@ -128,6 +151,9 @@ VaultSourceMode = Literal[
     "auto",
     "approved_only",
 ]
+_VAULT_SOURCE_MODES = frozenset(
+    {"vault_only", "vault_first", "online_only", "auto", "approved_only"}
+)
 OPENVERSE_AUDIO_API = "https://api.openverse.org/v1/audio/"
 WIKIMEDIA_API = "https://commons.wikimedia.org/w/api.php"
 
@@ -378,6 +404,25 @@ def _clear_keyless_circuits() -> None:
         _KEYLESS_CIRCUIT_OPEN_UNTIL.clear()
 
 
+def _sanitize_error_text(text: str) -> str:
+    """Redact API keys from exception and warning text."""
+    cleaned = _SECRET_QUERY_PARAM_RE.sub(r"\1***", str(text or ""))
+    for env_name in _SECRET_ENV_VARS:
+        secret = os.environ.get(env_name, "")
+        if secret:
+            cleaned = cleaned.replace(secret, "***")
+    return cleaned
+
+
+def _capped_search_limit(limit: int) -> int:
+    return max(1, min(int(limit), MAX_SEARCH_LIMIT))
+
+
+def _sleep_retry_delay(delays: list[float]) -> None:
+    delay = delays.pop(0)
+    time.sleep(delay * random.uniform(0.85, 1.15))
+
+
 def _request_with_retry(
     client: httpx.Client,
     url: str,
@@ -400,12 +445,12 @@ def _request_with_retry(
         except httpx.TimeoutException:
             if fail_fast_429_timeout or not delays:
                 raise
-            time.sleep(delays.pop(0))
+            _sleep_retry_delay(delays)
             continue
         if response.status_code == 429 and fail_fast_429_timeout:
             return response
         if response.status_code in RETRY_STATUS_CODES and delays:
-            time.sleep(delays.pop(0))
+            _sleep_retry_delay(delays)
             continue
         return response
 
@@ -490,6 +535,7 @@ def _freesound_candidates(
     key = os.environ.get("FREESOUND_API_KEY", "")
     if not key:
         return []
+    limit = _capped_search_limit(limit)
     payload = _get_json(
         client,
         "https://freesound.org/apiv2/search/text/",
@@ -538,6 +584,7 @@ def _jamendo_candidates(
     client_id = os.environ.get("JAMENDO_CLIENT_ID", "")
     if not client_id:
         return []
+    limit = _capped_search_limit(limit)
     payload = _get_json(
         client,
         "https://api.jamendo.com/v3.0/tracks/",
@@ -590,6 +637,7 @@ def _openverse_candidates(
     *,
     allow_attribution: bool,
 ) -> list[AudioCandidate]:
+    limit = _capped_search_limit(limit)
     payload = _get_json(
         client,
         OPENVERSE_AUDIO_API,
@@ -632,6 +680,7 @@ def _wikimedia_candidates(
     *,
     allow_attribution: bool,
 ) -> list[AudioCandidate]:
+    limit = _capped_search_limit(limit)
     payload = _get_json(
         client,
         WIKIMEDIA_API,
@@ -715,6 +764,7 @@ def _archive_candidates(
     *,
     allow_attribution: bool,
 ) -> list[AudioCandidate]:
+    limit = _capped_search_limit(limit)
     payload = _get_json(
         client,
         "https://archive.org/advancedsearch.php",
@@ -789,67 +839,111 @@ def _archive_candidates(
     return candidates
 
 
+def _fast_probe_local_audio(path: Path) -> MediaProbe | None:
+    if path.suffix.lower() == ".wav":
+        try:
+            with wave.open(str(path), "rb") as reader:
+                channels = int(reader.getnchannels())
+                sample_width = int(reader.getsampwidth())
+                frame_rate = int(reader.getframerate())
+                frames = int(reader.getnframes())
+        except (OSError, EOFError, wave.Error):
+            try:
+                probe = probe_media(path)
+            except CoreMediaError:
+                return None
+            return probe
+        if channels <= 0 or frame_rate <= 0 or frames <= 0:
+            return None
+        codecs = {
+            1: "pcm_u8",
+            2: "pcm_s16le",
+            3: "pcm_s24le",
+            4: "pcm_s32le",
+        }
+        return MediaProbe(
+            path=str(path.resolve()),
+            duration_sec=frames / float(frame_rate),
+            has_audio=True,
+            sample_rate=frame_rate,
+            channels=channels,
+            audio_codec=codecs.get(sample_width, ""),
+            total_frames=frames,
+        )
+    try:
+        probe = probe_media(path)
+    except CoreMediaError:
+        return None
+    return probe
+
+
 def _local_candidates(
     query: str,
     kind: AudioKind,
     limit: int,
     local_audio_dir: Path | str | None,
 ) -> list[AudioCandidate]:
-    if not local_audio_dir:
+    if not local_audio_dir or limit <= 0:
         return []
     root = Path(local_audio_dir).expanduser()
     if not root.is_dir():
         return []
-    collected: list[AudioCandidate] = []
+    tokens = [
+        token.casefold()
+        for token in re.findall(r"[A-Za-zÀ-ÿ0-9]+", query)
+        if len(token) >= 2 or token.isdigit()
+    ]
+    matching_paths: list[Path] = []
+    other_paths: list[Path] = []
     for path in sorted(root.rglob("*")):
         if not path.is_file() or path.suffix.lower() not in AUDIO_EXTENSIONS:
             continue
         parent_name = path.parent.name.casefold()
         if parent_name in {"music", "sfx"} and parent_name != kind:
             continue
-        try:
-            probe = probe_media(path)
-        except CoreMediaError:
+        if kind == "sfx" and _is_speech_blocked(path.name, str(path)):
             continue
-        if not probe.has_audio or probe.duration_sec <= 0:
-            continue
-        if not _duration_acceptable(kind, probe.duration_sec):
-            continue
-        if kind == "sfx" and _is_speech_blocked(
-            path.name,
-            str(path),
-        ):
-            continue
-        collected.append(
-            AudioCandidate(
-                candidate_id=_safe_stem(f"local-{path.stem}"),
-                kind=kind,
-                provider="local",
-                title=path.stem,
-                license="local_curated",
-                license_safe=True,
-                attribution_required=False,
-                source_url=str(path.resolve()),
-                download_url=str(path.resolve()),
-                local_path=str(path.resolve()),
-                duration_sec=probe.duration_sec,
-                sample_rate=probe.sample_rate,
-                channels=probe.channels,
-                query=query,
+        stem_folded = path.stem.casefold()
+        if any(token in stem_folded for token in tokens):
+            matching_paths.append(path)
+        else:
+            other_paths.append(path)
+
+    def collect(paths: Sequence[Path]) -> list[AudioCandidate]:
+        collected: list[AudioCandidate] = []
+        for path in paths:
+            if len(collected) >= limit:
+                break
+            probe = _fast_probe_local_audio(path)
+            if probe is None or not probe.has_audio or probe.duration_sec <= 0:
+                continue
+            if not _duration_acceptable(kind, probe.duration_sec):
+                continue
+            resolved = str(path.resolve())
+            collected.append(
+                AudioCandidate(
+                    candidate_id=_safe_stem(f"local-{path.stem}"),
+                    kind=kind,
+                    provider="local",
+                    title=path.stem,
+                    license="local_curated",
+                    license_safe=True,
+                    attribution_required=False,
+                    source_url=resolved,
+                    download_url=resolved,
+                    local_path=resolved,
+                    duration_sec=probe.duration_sec,
+                    sample_rate=probe.sample_rate,
+                    channels=probe.channels,
+                    query=query,
+                )
             )
-        )
-    tokens = [
-        token.casefold()
-        for token in re.findall(r"[A-Za-zÀ-ÿ0-9]+", query)
-        if len(token) >= 2 or token.isdigit()
-    ]
-    matching = [
-        candidate
-        for candidate in collected
-        if any(token in Path(candidate.local_path).stem.casefold() for token in tokens)
-    ]
-    pool = matching if matching else collected
-    return pool[:limit]
+        return collected
+
+    collected = collect(matching_paths)
+    if not collected:
+        collected = collect(other_paths)
+    return collected[:limit]
 
 
 def _convert_to_wav(
@@ -1207,7 +1301,15 @@ def prepare_audio_wav(
             if kind == "sfx":
                 leading_silence, peak_offset = analyze_sfx_envelope(dest)
             with _PREPARED_AUDIO_CACHE_LOCK:
-                link_or_copy_file(dest, cached_wav)
+                cached_wav.parent.mkdir(parents=True, exist_ok=True)
+                tmp_cache = cached_wav.with_name(
+                    f".{cached_wav.name}.{uuid4().hex}.tmp"
+                )
+                try:
+                    link_or_copy_file(dest, tmp_cache)
+                    os.replace(tmp_cache, cached_wav)
+                finally:
+                    tmp_cache.unlink(missing_ok=True)
                 write_json_atomic(
                     cached_sidecar,
                     {
@@ -1293,6 +1395,102 @@ def _store_in_download_cache(
         temporary.unlink(missing_ok=True)
 
 
+def _validate_download_url(url: str) -> str:
+    if (
+        not isinstance(url, str)
+        or not url.startswith(("http://", "https://"))
+        or any(
+            character.isspace()
+            or ord(character) < 32
+            or ord(character) == 127
+            for character in url
+        )
+    ):
+        raise ValueError("invalid_download_url")
+    return url
+
+
+def _download_limit_bytes(kind: AudioKind) -> int:
+    if kind == "music":
+        return MAX_MUSIC_DOWNLOAD_BYTES
+    return MAX_SFX_DOWNLOAD_BYTES
+
+
+def _invalid_audio_content_type(value: object) -> bool:
+    content_type = str(value or "").strip().casefold()
+    return (
+        content_type.startswith("text/")
+        or content_type.startswith("application/json")
+    )
+
+
+def _write_response_limited(
+    response: httpx.Response,
+    destination: Path,
+    *,
+    byte_limit: int,
+) -> None:
+    if _invalid_audio_content_type(response.headers.get("content-type")):
+        raise ValueError("invalid_audio_content_type")
+    declared = response.headers.get("content-length")
+    if declared:
+        try:
+            declared_bytes = int(declared.strip())
+        except ValueError:
+            declared_bytes = 0
+        if declared_bytes > byte_limit:
+            raise ValueError("download_too_large")
+    total = 0
+    with destination.open("wb") as handle:
+        for chunk in response.iter_bytes(chunk_size=_DOWNLOAD_CHUNK_BYTES):
+            if not chunk:
+                continue
+            total += len(chunk)
+            if total > byte_limit:
+                raise ValueError("download_too_large")
+            handle.write(chunk)
+
+
+def _stream_get_to_file(
+    client: httpx.Client,
+    url: str,
+    destination: Path,
+    *,
+    byte_limit: int,
+    timeout: float,
+    fail_fast_429_timeout: bool,
+) -> None:
+    delays = list(RETRY_DELAYS)
+    while True:
+        retry = False
+        try:
+            with client.stream(
+                "GET",
+                url,
+                timeout=_http_timeout(timeout),
+            ) as response:
+                if response.status_code == 429 and fail_fast_429_timeout:
+                    response.raise_for_status()
+                if response.status_code in RETRY_STATUS_CODES and delays:
+                    retry = True
+                else:
+                    response.raise_for_status()
+                    _write_response_limited(
+                        response,
+                        destination,
+                        byte_limit=byte_limit,
+                    )
+                    return
+            if retry:
+                _sleep_retry_delay(delays)
+                continue
+        except httpx.TimeoutException:
+            if fail_fast_429_timeout or not delays:
+                raise
+            _sleep_retry_delay(delays)
+            continue
+
+
 def _download_prepared(
     candidate: AudioCandidate,
     output_dir: Path,
@@ -1300,36 +1498,60 @@ def _download_prepared(
     *,
     downloads_dir: Path | None = None,
 ) -> AudioCandidate:
+    download_url = _validate_download_url(candidate.download_url)
     pool_dir = Path(output_dir) / "audio_pool"
     pool_dir.mkdir(parents=True, exist_ok=True)
     stem = _safe_stem(candidate.candidate_id)
     dest = pool_dir / f"{stem}.wav"
+    same_file = False
     cached = _cached_download(downloads_dir, stem)
     if cached is not None:
-        same_file = False
         try:
             same_file = cached.resolve() == dest.resolve()
-            if not same_file:
-                shutil.copyfile(cached, dest)
-            probe = probe_media(dest)
-        except (OSError, CoreMediaError):
-            if not same_file:
-                dest.unlink(missing_ok=True)
+        except OSError:
+            same_file = False
+        restored = False
+        if same_file:
+            restored = True
         else:
-            if candidate.kind == "sfx" and probe.duration_sec > MAX_SFX_DURATION_SEC:
-                dest.unlink(missing_ok=True)
-            elif candidate.kind == "music" and probe.duration_sec < MIN_MUSIC_DURATION_SEC:
-                dest.unlink(missing_ok=True)
+            copy_temp = pool_dir / f".{stem}.copy.{uuid4().hex}.wav"
+            try:
+                shutil.copyfile(cached, copy_temp)
+                os.replace(copy_temp, dest)
+                restored = True
+            except OSError:
+                restored = False
+            finally:
+                copy_temp.unlink(missing_ok=True)
+        if restored:
+            try:
+                probe = probe_media(dest)
+            except (OSError, CoreMediaError):
+                if not same_file:
+                    dest.unlink(missing_ok=True)
             else:
-                return candidate.model_copy(
-                    update={
-                        "local_path": str(dest.resolve()),
-                        "duration_sec": probe.duration_sec,
-                        "sample_rate": probe.sample_rate,
-                        "channels": probe.channels,
-                    }
+                invalid_duration = (
+                    candidate.kind == "sfx"
+                    and probe.duration_sec > MAX_SFX_DURATION_SEC
+                ) or (
+                    candidate.kind == "music"
+                    and probe.duration_sec < MIN_MUSIC_DURATION_SEC
                 )
-    raw_temp = pool_dir / (f".{stem}.tmp.{uuid4().hex}{_audio_suffix(candidate.download_url)}")
+                if invalid_duration:
+                    if not same_file:
+                        dest.unlink(missing_ok=True)
+                else:
+                    return candidate.model_copy(
+                        update={
+                            "local_path": str(dest.resolve()),
+                            "duration_sec": probe.duration_sec,
+                            "sample_rate": probe.sample_rate,
+                            "channels": probe.channels,
+                        }
+                    )
+    raw_temp = pool_dir / (
+        f".{stem}.tmp.{uuid4().hex}{_audio_suffix(download_url)}"
+    )
     download_timeout = min(
         HTTP_TIMEOUT_SEC,
         compute_task_timeout(
@@ -1340,16 +1562,16 @@ def _download_prepared(
         ),
     )
     try:
-        response = _request_with_retry(
+        _stream_get_to_file(
             client,
-            candidate.download_url,
+            download_url,
+            raw_temp,
+            byte_limit=_download_limit_bytes(candidate.kind),
             timeout=download_timeout,
             fail_fast_429_timeout=(
                 candidate.provider in _KEYLESS_PROVIDERS
             ),
         )
-        response.raise_for_status()
-        raw_temp.write_bytes(response.content)
         _prepared, probe = prepare_audio_wav(
             raw_temp,
             dest,
@@ -1370,13 +1592,11 @@ def _download_prepared(
         _store_in_download_cache(downloads_dir, stem, dest)
         return validated
     except Exception:
-        dest.unlink(missing_ok=True)
+        if not same_file:
+            dest.unlink(missing_ok=True)
         raise
     finally:
         raw_temp.unlink(missing_ok=True)
-
-
-_VOCAL_TERMS = _VOCAL_BLOCKLIST
 
 
 _COVERR_MUSIC_UNAVAILABLE = False
@@ -1400,6 +1620,7 @@ def _coverr_music_candidates(
     key = os.environ.get("COVERR_API_KEY", "")
     if not key:
         return []
+    limit = _capped_search_limit(limit)
     payload = _get_json(
         client,
         "https://coverr.co/api/music",
@@ -1648,8 +1869,6 @@ def cleanup_unused_audio_pool(output_dir: Path) -> dict[str, Any]:
         for asset in assets:
             if isinstance(asset, dict):
                 _add_reference(asset.get("path"))
-    from vf_core.workspace import collect_referenced_media_paths
-
     _shared_paths, _shared_names = collect_referenced_media_paths(output)
     referenced_paths |= {_norm(p) for p in _shared_paths}
     referenced_names |= {_norm(n) for n in _shared_names}
@@ -1705,12 +1924,13 @@ def _vault_audio_candidate_from_item(
     if local.is_file():
         try:
             probe = probe_media(local)
-            if probe.has_audio:
-                duration = float(probe.duration_sec or duration)
-                sample_rate = int(probe.sample_rate or 0)
-                channels = int(probe.channels or 0)
         except CoreMediaError:
-            pass
+            return None
+        if not probe.has_audio:
+            return None
+        duration = float(probe.duration_sec or duration)
+        sample_rate = int(probe.sample_rate or 0)
+        channels = int(probe.channels or 0)
     media_type = str(item.get("media_type") or kind).lower()
     resolved_kind: AudioKind = "music" if media_type == "music" else "sfx"
     if resolved_kind != kind:
@@ -2149,6 +2369,974 @@ def _requested_audio_asset_ids(
     return ids
 
 
+def _audio_min_duration(kind: AudioKind, min_duration_sec: float | None) -> float:
+    if min_duration_sec is not None:
+        return float(min_duration_sec)
+    return 60.0 if kind == "music" else 0.0
+
+
+def _audio_provider_order(
+    kind: AudioKind,
+    providers: Sequence[str] | None,
+    *,
+    prefer_local: bool,
+) -> list[str]:
+    order = _provider_order(kind, providers, prefer_local=prefer_local)
+    if (
+        kind == "music"
+        and providers is not None
+        and any(name in order for name in ("freesound", "jamendo", "coverr"))
+    ):
+        for keyless in ("wikimedia", "archive"):
+            if keyless not in order:
+                order.append(keyless)
+    return order
+
+
+def _audio_search_cache(
+    output: Path,
+    shared_cache_dir: str | Path | None,
+    *,
+    use_cache: bool,
+) -> SearchCache | None:
+    if not use_cache:
+        return None
+    return SearchCache(
+        resolve_shared_cache_dir(output, shared_cache_dir),
+        ttl_sec=86400.0,
+    )
+
+
+def _audio_search_cache_key(
+    *,
+    kind: AudioKind,
+    providers: Sequence[str] | None,
+    allow_attribution: bool,
+    allow_vocals: bool,
+    prefer_local: bool,
+    limit: int,
+    local_audio_dir: Path | str | None,
+    resolved_min_duration: float,
+    sfx_max_duration: float,
+    effective_source_mode: str,
+    query: str,
+) -> str:
+    return "|".join(
+        [
+            kind,
+            ",".join(providers or []),
+            f"attr={allow_attribution}",
+            f"vocals={allow_vocals}",
+            f"prefer={prefer_local}",
+            f"limit={limit}",
+            f"local={local_audio_dir}",
+            f"mindur={resolved_min_duration}",
+            f"maxdur={sfx_max_duration if kind == 'sfx' else ''}",
+            f"mode={effective_source_mode}",
+            query,
+        ]
+    )
+
+
+def _search_direct_vault_ids(
+    query: str,
+    kind: AudioKind,
+    limit: int,
+    *,
+    requested_asset_ids: Sequence[int],
+    exclude_ids: Sequence[int | str] | int | str | None,
+    recent_used_ids: Sequence[int | str] | int | str | None,
+    cooldown_window: int,
+    vault_data_dir: str | Path | None,
+    vault_runner: object | None,
+    vault_adapter_instance: object | None,
+    source_mode: VaultSourceMode,
+    output: Path,
+    persist_catalog: bool,
+) -> tuple[list[AudioCandidate], list[str]]:
+    direct_warnings: list[str] = []
+    vault_error_code = ""
+    try:
+        direct_candidates = _vault_search_audio_candidates(
+            query,
+            kind,
+            max(max(1, int(limit)), len(requested_asset_ids)),
+            min_score=0.0,
+            required_tags=(),
+            prefer_tags=(),
+            asset_ids=requested_asset_ids,
+            exclude_ids=exclude_ids,
+            recent_used_ids=recent_used_ids,
+            cooldown_window=cooldown_window,
+            vault_data_dir=vault_data_dir,
+            vault_runner=vault_runner,
+            vault_adapter_instance=vault_adapter_instance,
+        )
+    except vault_adapter.VaultAdapterError as exc:
+        if exc.code in {"invalid_enum_tag", "vault_invalid_request"}:
+            raise ValueError(str(exc)) from exc
+        direct_candidates = []
+        vault_error_code = str(exc.code or "vault_unavailable")
+    direct_candidates = [
+        candidate
+        for candidate in direct_candidates
+        if candidate.local_path
+        and Path(candidate.local_path).expanduser().is_file()
+    ]
+    found_ids = {
+        int(candidate.asset_id)
+        for candidate in direct_candidates
+        if int(candidate.asset_id) > 0
+    }
+    missing_ids = [
+        asset_id for asset_id in requested_asset_ids if asset_id not in found_ids
+    ]
+    for asset_id in missing_ids:
+        warning = f"vault_asset_id_not_found:{asset_id}"
+        if warning not in direct_warnings:
+            direct_warnings.append(warning)
+    if missing_ids and source_mode == "vault_only":
+        raise ValueError(f"vault_asset_id_not_found:{missing_ids[0]}")
+    if vault_error_code:
+        direct_warnings.append(
+            "vault_unavailable: " f"{_sanitize_error_text(vault_error_code)}"
+        )
+    requested_set = set(requested_asset_ids)
+    direct_results = [
+        candidate
+        for candidate in direct_candidates
+        if int(candidate.asset_id) in requested_set
+    ][: max(1, int(limit))]
+    if direct_results and persist_catalog:
+        _persist_audio_catalog(output, direct_results)
+    return direct_results, direct_warnings
+
+
+def _search_vault_candidates_or_fail(
+    query: str,
+    kind: AudioKind,
+    limit: int,
+    *,
+    min_score: float,
+    required_tags: Sequence[str],
+    prefer_tags: Sequence[str],
+    asset_ids: Sequence[int | str] | int | str | None,
+    exclude_ids: Sequence[int | str] | int | str | None,
+    recent_used_ids: Sequence[int | str] | int | str | None,
+    cooldown_window: int,
+    vault_data_dir: str | Path | None,
+    vault_runner: object | None,
+    vault_adapter_instance: object | None,
+    source_mode: VaultSourceMode,
+    allow_external_fallback: bool,
+    output: Path,
+    persist_catalog: bool,
+    warnings: list[str],
+) -> tuple[list[AudioCandidate], list[str]] | None:
+    try:
+        vault_candidates = _vault_search_audio_candidates(
+            query,
+            kind,
+            limit,
+            min_score=float(min_score),
+            required_tags=required_tags,
+            prefer_tags=prefer_tags,
+            asset_ids=asset_ids,
+            exclude_ids=exclude_ids,
+            recent_used_ids=recent_used_ids,
+            cooldown_window=cooldown_window,
+            vault_data_dir=vault_data_dir,
+            vault_runner=vault_runner,
+            vault_adapter_instance=vault_adapter_instance,
+        )
+    except vault_adapter.VaultAdapterError as exc:
+        if exc.code in {"invalid_enum_tag", "vault_invalid_request"}:
+            raise ValueError(str(exc)) from exc
+        if source_mode == "vault_only":
+            raise ValueError(f"vault_empty_no_fallback: {exc}") from exc
+        vault_candidates = []
+        warnings.append(
+            "vault_unavailable: " f"{_sanitize_error_text(str(exc.code))}"
+        )
+    best_score = max(
+        (candidate.score for candidate in vault_candidates),
+        default=0.0,
+    )
+    if vault_candidates and best_score >= float(min_score):
+        results = vault_candidates[:limit]
+        if persist_catalog:
+            _persist_audio_catalog(output, results)
+        return results, warnings
+    if source_mode == "vault_only":
+        if not _vault_has_media(
+            kind,
+            vault_data_dir=vault_data_dir,
+            vault_runner=vault_runner,
+            vault_adapter_instance=vault_adapter_instance,
+        ):
+            raise ValueError(
+                "vault_empty_no_fallback: vf-vault sem áudio curado "
+                f"({kind}); rode vf-vault ingest-json/ingest para popular "
+                "o Vault ou use source_mode='online_only' explicitamente"
+            )
+        warnings.append(f"audio_search_no_results: {query}")
+        return [], warnings
+    if not allow_external_fallback:
+        warnings.append("vault_fallback_blocked")
+        return [], warnings
+    return None
+
+
+def _search_approved_or_return(
+    query: str,
+    kind: AudioKind,
+    limit: int,
+    *,
+    approved_dir: str | Path | None,
+    output: Path,
+    effective_source_mode: str,
+    persist_catalog: bool,
+    warnings: list[str],
+) -> tuple[list[AudioCandidate], list[str]] | None:
+    if effective_source_mode == "online_only":
+        return None
+    approved = _approved_audio_candidates(
+        query,
+        kind,
+        limit,
+        approved_dir=approved_dir,
+        search_from=output,
+    )
+    if approved:
+        results = approved[:limit]
+        if persist_catalog:
+            _persist_audio_catalog(output, results)
+        return results, warnings
+    if effective_source_mode == "approved_only":
+        warnings.append("approved_audio_dir_empty")
+        return [], warnings
+    return None
+
+
+def _restore_cached_audio(
+    cache: SearchCache | None,
+    cache_key: str,
+    *,
+    limit: int,
+    output: Path,
+    persist_catalog: bool,
+) -> tuple[list[AudioCandidate], list[str]] | None:
+    if cache is None:
+        return None
+    cached_items = cache.get("audio", cache_key)
+    if cached_items is None:
+        return None
+    restored: list[AudioCandidate] = []
+    cache_valid = True
+    for raw_item in cached_items:
+        try:
+            restored_candidate = AudioCandidate.model_validate(raw_item)
+        except Exception:  # noqa: BLE001 - stale cache refetches
+            cache_valid = False
+            break
+        if (
+            not restored_candidate.local_path
+            or not Path(restored_candidate.local_path).is_file()
+        ):
+            cache_valid = False
+            break
+        restored.append(restored_candidate)
+    if cache_valid and restored:
+        if persist_catalog:
+            _persist_audio_catalog(output, restored[:limit])
+        return restored[:limit], []
+    return None
+
+
+def _provider_candidates_for(
+    provider: str,
+    client: httpx.Client,
+    provider_query: str,
+    *,
+    effective_query: str,
+    kind: AudioKind,
+    remaining: int,
+    allow_vocals: bool,
+    allow_attribution: bool,
+    local_audio_dir: Path | str | None,
+    warnings: list[str],
+) -> list[AudioCandidate]:
+    if provider == "local":
+        return _local_candidates(
+            effective_query,
+            kind,
+            remaining,
+            local_audio_dir,
+        )
+    if provider == "freesound":
+        return _freesound_candidates(
+            client,
+            provider_query,
+            kind,
+            remaining,
+            allow_attribution=allow_attribution,
+        )
+    if provider == "coverr":
+        with _COVERR_LOCK:
+            coverr_unavailable = _COVERR_MUSIC_UNAVAILABLE
+        if coverr_unavailable:
+            return []
+        try:
+            return _search_coverr_music(
+                client,
+                provider_query,
+                remaining,
+                allow_attribution=allow_attribution,
+                allow_vocals=allow_vocals,
+            )
+        except httpx.HTTPStatusError as exc:
+            status = exc.response.status_code if exc.response is not None else 0
+            if status in {401, 403}:
+                warnings.append("coverr_auth_error")
+                return []
+            if status in {404, 410}:
+                _set_coverr_music_unavailable()
+                warnings.append("coverr_music_endpoint_unavailable")
+                return []
+            raise
+    if provider == "jamendo":
+        return _jamendo_candidates(
+            client,
+            provider_query,
+            kind,
+            remaining,
+            allow_attribution=allow_attribution,
+        )
+    if provider == "openverse":
+        return _openverse_candidates(
+            client,
+            provider_query,
+            kind,
+            remaining,
+            allow_attribution=allow_attribution,
+        )
+    if provider == "archive":
+        return _archive_candidates(
+            client,
+            provider_query,
+            kind,
+            remaining,
+            allow_attribution=allow_attribution,
+        )
+    return _wikimedia_candidates(
+        client,
+        provider_query,
+        kind,
+        remaining,
+        allow_attribution=allow_attribution,
+    )
+
+
+def _candidate_filter_result(
+    candidate: AudioCandidate,
+    *,
+    kind: AudioKind,
+    allow_vocals: bool,
+    effective_query: str,
+    sfx_max_duration: float,
+) -> str:
+    if kind == "music" and not allow_vocals and _is_vocal_title(candidate.title):
+        return "skip"
+    if kind == "sfx" and _is_rejected_sfx(
+        candidate.title,
+        candidate.source_url,
+        candidate.download_url,
+        candidate.creator,
+        candidate.local_path,
+    ):
+        return "skip"
+    if (
+        kind == "sfx"
+        and candidate.duration_sec > sfx_max_duration
+        and candidate.duration_sec > 0
+    ):
+        if candidate.duration_sec <= SFX_TRIM_FALLBACK_MAX_SEC:
+            return "defer"
+        return "too_long"
+    if kind == "sfx" and _is_speech_blocked(
+        candidate.title,
+        candidate.source_url,
+        candidate.download_url,
+        candidate.creator,
+        candidate.local_path,
+    ):
+        return "skip"
+    if (
+        kind == "sfx"
+        and any(
+            family in effective_query.casefold()
+            for family in _WHOOSH_SYNONYMS
+        )
+        and any(
+            term in candidate.title.casefold()
+            for term in _SFX_WEATHER_BLOCKLIST
+        )
+    ):
+        return "skip"
+    return "ok"
+
+
+def _download_candidate_safely(
+    candidate: AudioCandidate,
+    *,
+    provider: str,
+    output: Path,
+    client: httpx.Client,
+    shared_cache_dir: str | Path | None,
+    warnings: list[str],
+) -> tuple[AudioCandidate | None, bool]:
+    try:
+        validated = _download_prepared(
+            candidate,
+            output,
+            client,
+            downloads_dir=_shared_downloads_dir(output, shared_cache_dir),
+        )
+    except (httpx.HTTPError, OSError, ValueError) as exc:
+        warnings.append(
+            f"{provider}: {type(exc).__name__}: "
+            f"{_sanitize_error_text(str(exc))}"
+        )
+        if provider in _KEYLESS_PROVIDERS and (
+            isinstance(exc, httpx.TimeoutException)
+            or (
+                isinstance(exc, httpx.HTTPStatusError)
+                and exc.response is not None
+                and exc.response.status_code == 429
+            )
+        ):
+            _mark_keyless_circuit_open(provider, client)
+        return None, _keyless_circuit_open(provider, client)
+    return validated, False
+
+
+def _collect_provider_results(
+    effective_query: str,
+    client: httpx.Client,
+    *,
+    kind: AudioKind,
+    limit: int,
+    allow_vocals: bool,
+    allow_attribution: bool,
+    order: Sequence[str],
+    local_audio_dir: Path | str | None,
+    output: Path,
+    shared_cache_dir: str | Path | None,
+    sfx_max_duration: float,
+    results: list[AudioCandidate],
+    warnings: list[str],
+    deferred_sfx: list[tuple[str, AudioCandidate, str]],
+    sfx_long_filtered: dict[str, bool],
+) -> None:
+    provider_query = effective_query
+    if (
+        kind == "music"
+        and not allow_vocals
+        and "instrumental" not in effective_query.casefold()
+    ):
+        provider_query = f"{effective_query} instrumental"
+    for provider in order:
+        if len(results) >= limit:
+            break
+        if _keyless_circuit_open(provider, client):
+            warnings.append(f"{provider}: circuit_open")
+            continue
+        remaining = limit - len(results)
+        try:
+            candidates = _provider_candidates_for(
+                provider,
+                client,
+                provider_query,
+                effective_query=effective_query,
+                kind=kind,
+                remaining=remaining,
+                allow_vocals=allow_vocals,
+                allow_attribution=allow_attribution,
+                local_audio_dir=local_audio_dir,
+                warnings=warnings,
+            )
+        except (
+            httpx.HTTPError,
+            AttributeError,
+            KeyError,
+            TypeError,
+            ValueError,
+        ) as exc:
+            warnings.append(
+                f"{provider}: {type(exc).__name__}: "
+                f"{_sanitize_error_text(str(exc))}"
+            )
+            continue
+        for candidate in candidates:
+            if len(results) >= limit:
+                break
+            filter_result = _candidate_filter_result(
+                candidate,
+                kind=kind,
+                allow_vocals=allow_vocals,
+                effective_query=effective_query,
+                sfx_max_duration=sfx_max_duration,
+            )
+            if filter_result == "skip":
+                continue
+            if filter_result == "defer":
+                deferred_sfx.append((provider, candidate, effective_query))
+                continue
+            if filter_result == "too_long":
+                sfx_long_filtered["value"] = True
+                continue
+            if provider == "local":
+                results.append(candidate)
+                continue
+            validated, should_break = _download_candidate_safely(
+                candidate,
+                provider=provider,
+                output=output,
+                client=client,
+                shared_cache_dir=shared_cache_dir,
+                warnings=warnings,
+            )
+            if validated is None:
+                if should_break:
+                    break
+                continue
+            if (
+                kind == "sfx"
+                and validated.duration_sec > sfx_max_duration
+                and validated.duration_sec > SFX_TRIM_FALLBACK_MAX_SEC
+            ):
+                sfx_long_filtered["value"] = True
+                Path(validated.local_path).unlink(missing_ok=True)
+                continue
+            if validated.query != effective_query:
+                validated = validated.model_copy(update={"query": effective_query})
+            results.append(validated)
+
+
+def _apply_sfx_fallbacks(
+    query: str,
+    client: httpx.Client,
+    *,
+    kind: AudioKind,
+    results: list[AudioCandidate],
+    collect: Callable[[str, httpx.Client], None],
+) -> None:
+    if kind != "sfx" or results:
+        return
+    tokens = [
+        token
+        for token in re.findall(r"[A-Za-zÀ-ÿ0-9]+", query)
+        if len(token) >= 2 or token.isdigit()
+    ]
+    known = {
+        token
+        for token in tokens
+        if token.casefold() in {"whoosh", "click", "pop", "bell", "chime"}
+    }
+    fallback_tokens = list(known) or tokens[:1]
+    family_token = next(
+        (token for token in tokens if token.casefold() in _WHOOSH_SYNONYMS),
+        None,
+    )
+    if family_token is not None:
+        for synonym in _WHOOSH_SYNONYMS[family_token.casefold()]:
+            if synonym.casefold() not in {item.casefold() for item in fallback_tokens}:
+                fallback_tokens.append(synonym)
+    for token in fallback_tokens:
+        if token.casefold() == query.casefold():
+            continue
+        before = len(results)
+        collect(token, client)
+        for index in range(before, len(results)):
+            results[index] = results[index].model_copy(update={"query": query})
+        if results:
+            break
+    if results:
+        return
+    folded_query = query.casefold()
+    matched: list[str] = []
+    for category, spec in SFX_TAXONOMY.items():
+        terms = [category, *spec["queries"]]
+        if any(term.casefold() in folded_query for term in terms):
+            matched.append(category)
+    for category in matched:
+        for short_query in SFX_TAXONOMY[category]["queries"]:
+            if short_query.casefold() == folded_query:
+                continue
+            before = len(results)
+            collect(short_query, client)
+            for index in range(before, len(results)):
+                results[index] = results[index].model_copy(update={"query": query})
+            if results:
+                break
+        if results:
+            break
+
+
+def _collect_deferred_sfx(
+    deferred_sfx: Sequence[tuple[str, AudioCandidate, str]],
+    *,
+    kind: AudioKind,
+    limit: int,
+    output: Path,
+    client: httpx.Client,
+    shared_cache_dir: str | Path | None,
+    results: list[AudioCandidate],
+    warnings: list[str],
+) -> None:
+    if kind != "sfx" or not deferred_sfx or len(results) >= limit:
+        return
+    _trim_warned = False
+    for _provider, _cand, _eff_query in deferred_sfx:
+        if len(results) >= limit:
+            break
+        if _provider == "local":
+            results.append(_cand)
+            if not _trim_warned:
+                warnings.append("sfx_long_candidate_will_trim_to_peak")
+                _trim_warned = True
+            continue
+        try:
+            _validated = _download_prepared(
+                _cand,
+                output,
+                client,
+                downloads_dir=_shared_downloads_dir(
+                    output,
+                    shared_cache_dir,
+                ),
+            )
+        except (
+            httpx.HTTPError,
+            OSError,
+            ValueError,
+        ) as _exc:
+            warnings.append(
+                f"{_provider}: {type(_exc).__name__}: "
+                f"{_sanitize_error_text(str(_exc))}"
+            )
+            continue
+        if _validated.duration_sec > SFX_TRIM_FALLBACK_MAX_SEC:
+            Path(_validated.local_path).unlink(missing_ok=True)
+            continue
+        if _validated.query != _eff_query:
+            _validated = _validated.model_copy(update={"query": _eff_query})
+        results.append(_validated)
+        if not _trim_warned:
+            warnings.append("sfx_long_candidate_will_trim_to_peak")
+            _trim_warned = True
+
+
+def _resolve_search_request(
+    query: str,
+    output_dir: Path,
+    kind: AudioKind,
+    limit: int,
+    providers: Sequence[str] | None,
+    prefer_local: bool,
+    min_duration_sec: float | None,
+    max_duration_sec: float | None,
+    source_mode: VaultSourceMode,
+    approved_dir: str | Path | None,
+    allow_external_fallback: bool,
+    min_score: float,
+    required_tags: Sequence[str],
+    prefer_tags: Sequence[str],
+    asset_ids: Sequence[int | str] | int | str | None,
+    exclude_ids: Sequence[int | str] | int | str | None,
+    recent_used_ids: Sequence[int | str] | int | str | None,
+    cooldown_window: int,
+    vault_data_dir: str | Path | None,
+    vault_runner: object | None,
+    vault_adapter_instance: object | None,
+    vault_required_tags: Sequence[str],
+    vault_prefer_tags: Sequence[str],
+    vault_asset_ids: Sequence[int | str] | int | str | None,
+    vault_recent_used_ids: Sequence[int | str] | int | str | None,
+    persist_catalog: bool,
+) -> tuple[
+    tuple[list[AudioCandidate], list[str]] | None,
+    str,
+    Path,
+    list[str],
+    float,
+    float,
+    str,
+    list[str],
+]:
+    load_workspace_env()
+    requested_asset_ids = _requested_audio_asset_ids(asset_ids, vault_asset_ids)
+    query = query.strip()
+    if not query and not requested_asset_ids:
+        raise ValueError("missing_audio_query")
+    if not query:
+        query = "audio"
+    if kind not in {"music", "sfx"}:
+        raise ValueError("invalid_kind")
+    if limit < 0:
+        raise ValueError("invalid_limit")
+    if limit == 0:
+        return ([], []), query, Path(output_dir), [], 0.0, 0.0, str(source_mode), []
+    resolved_min_duration = _audio_min_duration(kind, min_duration_sec)
+    sfx_max_duration = (
+        float(max_duration_sec)
+        if max_duration_sec is not None
+        else SFX_MAX_SOURCE_DURATION_SEC
+    )
+    order = _audio_provider_order(kind, providers, prefer_local=prefer_local)
+    output = Path(output_dir)
+    if source_mode not in _VAULT_SOURCE_MODES:
+        raise ValueError("invalid_source_mode")
+    effective_source_mode = str(source_mode)
+    required_tags = (*required_tags, *vault_required_tags)
+    prefer_tags = (*prefer_tags, *vault_prefer_tags)
+    if asset_ids is None:
+        asset_ids = vault_asset_ids
+    if recent_used_ids is None:
+        recent_used_ids = vault_recent_used_ids
+    warnings: list[str] = []
+    if requested_asset_ids:
+        direct_result = _search_direct_vault_ids(
+            query,
+            kind,
+            limit,
+            requested_asset_ids=requested_asset_ids,
+            exclude_ids=exclude_ids,
+            recent_used_ids=recent_used_ids,
+            cooldown_window=cooldown_window,
+            vault_data_dir=vault_data_dir,
+            vault_runner=vault_runner,
+            vault_adapter_instance=vault_adapter_instance,
+            source_mode=source_mode,
+            output=output,
+            persist_catalog=persist_catalog,
+        )
+        return (
+            direct_result,
+            query,
+            output,
+            order,
+            resolved_min_duration,
+            sfx_max_duration,
+            effective_source_mode,
+            warnings,
+        )
+    if source_mode in {"vault_only", "vault_first"}:
+        vault_result = _search_vault_candidates_or_fail(
+            query,
+            kind,
+            limit,
+            min_score=min_score,
+            required_tags=required_tags,
+            prefer_tags=prefer_tags,
+            asset_ids=asset_ids,
+            exclude_ids=exclude_ids,
+            recent_used_ids=recent_used_ids,
+            cooldown_window=cooldown_window,
+            vault_data_dir=vault_data_dir,
+            vault_runner=vault_runner,
+            vault_adapter_instance=vault_adapter_instance,
+            source_mode=source_mode,
+            allow_external_fallback=allow_external_fallback,
+            output=output,
+            persist_catalog=persist_catalog,
+            warnings=warnings,
+        )
+        if vault_result is not None:
+            return (
+                vault_result,
+                query,
+                output,
+                order,
+                resolved_min_duration,
+                sfx_max_duration,
+                effective_source_mode,
+                warnings,
+            )
+        effective_source_mode = "online_only"
+    approved_result = _search_approved_or_return(
+        query,
+        kind,
+        limit,
+        approved_dir=approved_dir,
+        output=output,
+        effective_source_mode=effective_source_mode,
+        persist_catalog=persist_catalog,
+        warnings=warnings,
+    )
+    if approved_result is not None:
+        return (
+            approved_result,
+            query,
+            output,
+            order,
+            resolved_min_duration,
+            sfx_max_duration,
+            effective_source_mode,
+            warnings,
+        )
+    return (
+        None,
+        query,
+        output,
+        order,
+        resolved_min_duration,
+        sfx_max_duration,
+        effective_source_mode,
+        warnings,
+    )
+
+
+def _finalize_audio_search(
+    results: list[AudioCandidate],
+    warnings: list[str],
+    *,
+    kind: AudioKind,
+    query: str,
+    cache: SearchCache | None,
+    cache_key: str,
+    resolved_min_duration: float,
+    sfx_long_filtered: dict[str, bool],
+    output: Path,
+    persist_catalog: bool,
+) -> list[AudioCandidate]:
+    if kind == "music" and results and resolved_min_duration > 0:
+        long_tracks = [c for c in results if c.duration_sec >= resolved_min_duration]
+        if long_tracks:
+            results = long_tracks
+        else:
+            results = sorted(results, key=lambda c: -c.duration_sec)
+            warnings.append("music_short_track_fallback")
+    if cache is not None and results:
+        cache.set(
+            "audio",
+            cache_key,
+            [candidate.model_dump(mode="json") for candidate in results],
+        )
+    if kind == "sfx" and not results and sfx_long_filtered["value"]:
+        warnings.append("sfx_candidates_exceeded_max_duration")
+    if not results:
+        warnings.append(f"audio_search_no_results: {query}")
+    if persist_catalog:
+        _persist_audio_catalog(output, results)
+    return results
+
+
+def _run_online_audio_search(
+    query: str,
+    output: Path,
+    *,
+    kind: AudioKind,
+    limit: int,
+    providers: Sequence[str] | None,
+    local_audio_dir: Path | str | None,
+    prefer_local: bool,
+    allow_attribution: bool,
+    allow_vocals: bool,
+    use_cache: bool,
+    shared_cache_dir: str | Path | None,
+    resolved_min_duration: float,
+    sfx_max_duration: float,
+    effective_source_mode: str,
+    order: Sequence[str],
+    warnings: list[str],
+    transport: httpx.BaseTransport | None,
+    client: httpx.Client | None,
+    persist_catalog: bool,
+) -> tuple[list[AudioCandidate], list[str]]:
+    if kind == "sfx" and providers and "coverr" in providers:
+        warnings.append("coverr_supports_music_only")
+    results: list[AudioCandidate] = []
+    cache = _audio_search_cache(output, shared_cache_dir, use_cache=use_cache)
+    sfx_long_filtered = {"value": False}
+    deferred_sfx: list[tuple[str, AudioCandidate, str]] = []
+    cache_key = _audio_search_cache_key(
+        kind=kind,
+        providers=providers,
+        allow_attribution=allow_attribution,
+        allow_vocals=allow_vocals,
+        prefer_local=prefer_local,
+        limit=limit,
+        local_audio_dir=local_audio_dir,
+        resolved_min_duration=resolved_min_duration,
+        sfx_max_duration=sfx_max_duration,
+        effective_source_mode=effective_source_mode,
+        query=query,
+    )
+    restored = _restore_cached_audio(
+        cache,
+        cache_key,
+        limit=limit,
+        output=output,
+        persist_catalog=persist_catalog,
+    )
+    if restored is not None:
+        return restored
+
+    def collect(effective_query: str, active_client: httpx.Client) -> None:
+        _collect_provider_results(
+            effective_query,
+            active_client,
+            kind=kind,
+            limit=limit,
+            allow_vocals=allow_vocals,
+            allow_attribution=allow_attribution,
+            order=order,
+            local_audio_dir=local_audio_dir,
+            output=output,
+            shared_cache_dir=shared_cache_dir,
+            sfx_max_duration=sfx_max_duration,
+            results=results,
+            warnings=warnings,
+            deferred_sfx=deferred_sfx,
+            sfx_long_filtered=sfx_long_filtered,
+        )
+
+    client_ctx = nullcontext(client) if client is not None else _build_client(transport)
+    with client_ctx as active_client:
+        collect(query, active_client)
+        _apply_sfx_fallbacks(
+            query,
+            active_client,
+            kind=kind,
+            results=results,
+            collect=collect,
+        )
+        _collect_deferred_sfx(
+            deferred_sfx,
+            kind=kind,
+            limit=limit,
+            output=output,
+            client=active_client,
+            shared_cache_dir=shared_cache_dir,
+            results=results,
+            warnings=warnings,
+        )
+    results = _finalize_audio_search(
+        results,
+        warnings,
+        kind=kind,
+        query=query,
+        cache=cache,
+        cache_key=cache_key,
+        resolved_min_duration=resolved_min_duration,
+        sfx_long_filtered=sfx_long_filtered,
+        output=output,
+        persist_catalog=persist_catalog,
+    )
+    return results, warnings
+
+
 def search_audio(
     query: str,
     output_dir: Path,
@@ -2186,520 +3374,36 @@ def search_audio(
     client: httpx.Client | None = None,
 ) -> tuple[list[AudioCandidate], list[str]]:
     """Vault-only by default; external providers require explicit opt-in."""
-    load_workspace_env()
-    requested_asset_ids = _requested_audio_asset_ids(
-        asset_ids, vault_asset_ids
+    (
+        early_result, query, output, order, resolved_min_duration,
+        sfx_max_duration, effective_source_mode, warnings,
+    ) = _resolve_search_request(
+        query, output_dir, kind, limit, providers, prefer_local,
+        min_duration_sec, max_duration_sec, source_mode, approved_dir,
+        allow_external_fallback, min_score, required_tags, prefer_tags,
+        asset_ids, exclude_ids, recent_used_ids, cooldown_window,
+        vault_data_dir, vault_runner, vault_adapter_instance,
+        vault_required_tags, vault_prefer_tags, vault_asset_ids,
+        vault_recent_used_ids, persist_catalog,
     )
-    query = query.strip()
-    if not query and not requested_asset_ids:
-        raise ValueError("missing_audio_query")
-    if not query:
-        query = "audio"
-    if kind not in {"music", "sfx"}:
-        raise ValueError("invalid_kind")
-    if limit <= 0:
-        return [], []
-    resolved_min_duration = (
-        float(min_duration_sec)
-        if min_duration_sec is not None
-        else (60.0 if kind == "music" else 0.0)
+    if early_result is not None:
+        return early_result
+    return _run_online_audio_search(
+        query, output, kind=kind, limit=limit, providers=providers,
+        local_audio_dir=local_audio_dir, prefer_local=prefer_local,
+        allow_attribution=allow_attribution, allow_vocals=allow_vocals,
+        use_cache=use_cache, shared_cache_dir=shared_cache_dir,
+        resolved_min_duration=resolved_min_duration,
+        sfx_max_duration=sfx_max_duration,
+        effective_source_mode=effective_source_mode, order=order,
+        warnings=warnings, transport=transport, client=client,
+        persist_catalog=persist_catalog,
     )
-    sfx_max_duration = (
-        float(max_duration_sec) if max_duration_sec is not None else SFX_MAX_SOURCE_DURATION_SEC
-    )
-    order = _provider_order(
-        kind,
-        providers,
-        prefer_local=prefer_local,
-    )
-    if (
-        kind == "music"
-        and providers is not None
-        and any(name in order for name in ("freesound", "jamendo", "coverr"))
-    ):
-        for _keyless in ("wikimedia", "archive"):
-            if _keyless not in order:
-                order.append(_keyless)
-    output = Path(output_dir)
-    results: list[AudioCandidate] = []
-    warnings: list[str] = []
-    if source_mode not in {
-        "vault_only",
-        "vault_first",
-        "online_only",
-        "auto",
-        "approved_only",
-    }:
-        raise ValueError("invalid_source_mode")
-    effective_source_mode = str(source_mode)
-    required_tags = (*required_tags, *vault_required_tags)
-    prefer_tags = (*prefer_tags, *vault_prefer_tags)
-    if asset_ids is None:
-        asset_ids = vault_asset_ids
-    if recent_used_ids is None:
-        recent_used_ids = vault_recent_used_ids
-    if requested_asset_ids:
-        direct_warnings: list[str] = []
-        vault_error_code = ""
-        try:
-            direct_candidates = _vault_search_audio_candidates(
-                query,
-                kind,
-                max(max(1, int(limit)), len(requested_asset_ids)),
-                min_score=0.0,
-                required_tags=(),
-                prefer_tags=(),
-                asset_ids=requested_asset_ids,
-                exclude_ids=exclude_ids,
-                recent_used_ids=recent_used_ids,
-                cooldown_window=cooldown_window,
-                vault_data_dir=vault_data_dir,
-                vault_runner=vault_runner,
-                vault_adapter_instance=vault_adapter_instance,
-            )
-        except vault_adapter.VaultAdapterError as exc:
-            if exc.code in {"invalid_enum_tag", "vault_invalid_request"}:
-                raise ValueError(str(exc)) from exc
-            direct_candidates = []
-            vault_error_code = str(exc.code or "vault_unavailable")
-        direct_candidates = [
-            candidate
-            for candidate in direct_candidates
-            if candidate.local_path
-            and Path(candidate.local_path).expanduser().is_file()
-        ]
-        found_ids = {
-            int(candidate.asset_id)
-            for candidate in direct_candidates
-            if int(candidate.asset_id) > 0
-        }
-        missing_ids = [
-            asset_id
-            for asset_id in requested_asset_ids
-            if asset_id not in found_ids
-        ]
-        for asset_id in missing_ids:
-            warning = f"vault_asset_id_not_found:{asset_id}"
-            if warning not in direct_warnings:
-                direct_warnings.append(warning)
-        if missing_ids and source_mode == "vault_only":
-            raise ValueError(
-                f"vault_asset_id_not_found:{missing_ids[0]}"
-            )
-        if vault_error_code:
-            direct_warnings.append(
-                f"vault_unavailable: {vault_error_code}"
-            )
-        requested_set = set(requested_asset_ids)
-        direct_results = [
-            candidate
-            for candidate in direct_candidates
-            if int(candidate.asset_id) in requested_set
-        ][: max(1, int(limit))]
-        if direct_results and persist_catalog:
-            _persist_audio_catalog(output, direct_results)
-        return direct_results, direct_warnings
-    if source_mode in {"vault_only", "vault_first"}:
-        try:
-            vault_candidates = _vault_search_audio_candidates(
-                query,
-                kind,
-                limit,
-                min_score=float(min_score),
-                required_tags=required_tags,
-                prefer_tags=prefer_tags,
-                asset_ids=asset_ids,
-                exclude_ids=exclude_ids,
-                recent_used_ids=recent_used_ids,
-                cooldown_window=cooldown_window,
-                vault_data_dir=vault_data_dir,
-                vault_runner=vault_runner,
-                vault_adapter_instance=vault_adapter_instance,
-            )
-        except vault_adapter.VaultAdapterError as exc:
-            if exc.code in {"invalid_enum_tag", "vault_invalid_request"}:
-                raise ValueError(str(exc)) from exc
-            if source_mode == "vault_only":
-                raise ValueError(f"vault_empty_no_fallback: {exc}") from exc
-            vault_candidates = []
-            warnings.append(f"vault_unavailable: {exc.code}")
-        best_score = max(
-            (candidate.score for candidate in vault_candidates),
-            default=0.0,
-        )
-        if vault_candidates and best_score >= float(min_score):
-            results = vault_candidates[:limit]
-            if persist_catalog:
-                _persist_audio_catalog(output, results)
-            return results, warnings
-        if source_mode == "vault_only":
-            if not _vault_has_media(
-                kind,
-                vault_data_dir=vault_data_dir,
-                vault_runner=vault_runner,
-                vault_adapter_instance=vault_adapter_instance,
-            ):
-                raise ValueError(
-                    "vault_empty_no_fallback: vf-vault sem áudio curado "
-                    f"({kind}); rode vf-vault ingest-json/ingest para popular "
-                    "o Vault ou use source_mode='online_only' explicitamente"
-                )
-            warnings.append(f"audio_search_no_results: {query}")
-            return [], warnings
-        if not allow_external_fallback:
-            warnings.append("vault_fallback_blocked")
-            return [], warnings
-        effective_source_mode = "online_only"
-    if effective_source_mode != "online_only":
-        _approved = _approved_audio_candidates(
-            query,
-            kind,
-            limit,
-            approved_dir=approved_dir,
-            search_from=output,
-        )
-        if _approved:
-            results = _approved[:limit]
-            if persist_catalog:
-                _persist_audio_catalog(output, results)
-            return results, warnings
-        if effective_source_mode == "approved_only":
-            warnings.append("approved_audio_dir_empty")
-            return [], warnings
-    if kind == "sfx" and providers and "coverr" in providers:
-        warnings.append("coverr_supports_music_only")
-    cache = (
-        SearchCache(
-            resolve_shared_cache_dir(output, shared_cache_dir),
-            ttl_sec=86400.0,
-        )
-        if use_cache
-        else None
-    )
-    sfx_long_filtered = {"value": False}
-    deferred_sfx: list[tuple[str, AudioCandidate, str]] = []
-    cache_key = "|".join(
-        [
-            kind,
-            ",".join(providers or []),
-            f"attr={allow_attribution}",
-            f"vocals={allow_vocals}",
-            f"prefer={prefer_local}",
-            f"limit={limit}",
-            f"local={local_audio_dir}",
-            f"mindur={resolved_min_duration}",
-            f"maxdur={sfx_max_duration if kind == 'sfx' else ''}",
-            f"mode={effective_source_mode}",
-            query,
-        ]
-    )
-    if cache is not None:
-        cached_items = cache.get("audio", cache_key)
-        if cached_items is not None:
-            restored: list[AudioCandidate] = []
-            cache_valid = True
-            for raw_item in cached_items:
-                try:
-                    restored_candidate = AudioCandidate.model_validate(raw_item)
-                except Exception:  # noqa: BLE001 - stale cache refetches
-                    cache_valid = False
-                    break
-                if (
-                    not restored_candidate.local_path
-                    or not Path(restored_candidate.local_path).is_file()
-                ):
-                    cache_valid = False
-                    break
-                restored.append(restored_candidate)
-            if cache_valid and restored:
-                if persist_catalog:
-                    _persist_audio_catalog(output, restored[:limit])
-                return restored[:limit], []
 
-    def collect(effective_query: str, client: httpx.Client) -> None:
-        provider_query = effective_query
-        if (
-            kind == "music"
-            and not allow_vocals
-            and "instrumental" not in effective_query.casefold()
-        ):
-            provider_query = f"{effective_query} instrumental"
-        for provider in order:
-            if len(results) >= limit:
-                break
-            if _keyless_circuit_open(provider, client):
-                warnings.append(f"{provider}: circuit_open")
-                continue
-            remaining = limit - len(results)
-            try:
-                if provider == "local":
-                    candidates = _local_candidates(
-                        effective_query,
-                        kind,
-                        remaining,
-                        local_audio_dir,
-                    )
-                elif provider == "freesound":
-                    candidates = _freesound_candidates(
-                        client,
-                        provider_query,
-                        kind,
-                        remaining,
-                        allow_attribution=allow_attribution,
-                    )
-                elif provider == "coverr":
-                    with _COVERR_LOCK:
-                        coverr_unavailable = _COVERR_MUSIC_UNAVAILABLE
-                    if coverr_unavailable:
-                        candidates = []
-                    else:
-                        try:
-                            candidates = _search_coverr_music(
-                                client,
-                                provider_query,
-                                remaining,
-                                allow_attribution=allow_attribution,
-                                allow_vocals=allow_vocals,
-                            )
-                        except httpx.HTTPStatusError as exc:
-                            status = exc.response.status_code if exc.response is not None else 0
-                            if status in {401, 403}:
-                                warnings.append("coverr_auth_error")
-                                candidates = []
-                            elif status in {404, 410}:
-                                _set_coverr_music_unavailable()
-                                warnings.append("coverr_music_endpoint_unavailable")
-                                candidates = []
-                            else:
-                                raise
-                elif provider == "jamendo":
-                    candidates = _jamendo_candidates(
-                        client,
-                        provider_query,
-                        kind,
-                        remaining,
-                        allow_attribution=allow_attribution,
-                    )
-                elif provider == "openverse":
-                    candidates = _openverse_candidates(
-                        client,
-                        provider_query,
-                        kind,
-                        remaining,
-                        allow_attribution=allow_attribution,
-                    )
-                elif provider == "archive":
-                    candidates = _archive_candidates(
-                        client,
-                        provider_query,
-                        kind,
-                        remaining,
-                        allow_attribution=allow_attribution,
-                    )
-                else:
-                    candidates = _wikimedia_candidates(
-                        client,
-                        provider_query,
-                        kind,
-                        remaining,
-                        allow_attribution=allow_attribution,
-                    )
-            except (
-                httpx.HTTPError,
-                AttributeError,
-                KeyError,
-                TypeError,
-                ValueError,
-            ) as exc:
-                warnings.append(f"{provider}: {type(exc).__name__}: {exc}")
-                continue
-            for candidate in candidates:
-                if len(results) >= limit:
-                    break
-                if kind == "music" and not allow_vocals and _is_vocal_title(candidate.title):
-                    continue
-                if kind == "sfx" and _is_rejected_sfx(
-                    candidate.title,
-                    candidate.source_url,
-                    candidate.download_url,
-                    candidate.creator,
-                    candidate.local_path,
-                ):
-                    continue
-                if (
-                    kind == "sfx"
-                    and candidate.duration_sec > sfx_max_duration
-                    and candidate.duration_sec > 0
-                ):
-                    if candidate.duration_sec <= SFX_TRIM_FALLBACK_MAX_SEC:
-                        deferred_sfx.append((provider, candidate, effective_query))
-                    else:
-                        sfx_long_filtered["value"] = True
-                    continue
-                if kind == "sfx" and _is_speech_blocked(
-                    candidate.title,
-                    candidate.source_url,
-                    candidate.download_url,
-                    candidate.creator,
-                    candidate.local_path,
-                ):
-                    continue
-                if (
-                    kind == "sfx"
-                    and any(family in effective_query.casefold() for family in _WHOOSH_SYNONYMS)
-                    and any(term in candidate.title.casefold() for term in _SFX_WEATHER_BLOCKLIST)
-                ):
-                    continue
-                if provider == "local":
-                    results.append(candidate)
-                    continue
-                try:
-                    validated = _download_prepared(
-                        candidate,
-                        output,
-                        client,
-                        downloads_dir=_shared_downloads_dir(output, shared_cache_dir),
-                    )
-                except (
-                    httpx.HTTPError,
-                    OSError,
-                    ValueError,
-                ) as exc:
-                    warnings.append(f"{provider}: {type(exc).__name__}: {exc}")
-                    if provider in _KEYLESS_PROVIDERS and (
-                        isinstance(exc, httpx.TimeoutException)
-                        or (
-                            isinstance(exc, httpx.HTTPStatusError)
-                            and exc.response is not None
-                            and exc.response.status_code == 429
-                        )
-                    ):
-                        _mark_keyless_circuit_open(provider, client)
-                    if _keyless_circuit_open(provider, client):
-                        break
-                    continue
-                if (
-                    kind == "sfx"
-                    and validated.duration_sec > sfx_max_duration
-                    and validated.duration_sec > SFX_TRIM_FALLBACK_MAX_SEC
-                ):
-                    sfx_long_filtered["value"] = True
-                    Path(validated.local_path).unlink(missing_ok=True)
-                    continue
-                if validated.query != effective_query:
-                    validated = validated.model_copy(update={"query": effective_query})
-                results.append(validated)
-
-    from contextlib import nullcontext
-
-    client_ctx = nullcontext(client) if client is not None else _build_client(transport)
-    with client_ctx as active_client:
-        collect(query, active_client)
-        if kind == "sfx" and not results:
-            tokens = [
-                token
-                for token in re.findall(r"[A-Za-zÀ-ÿ0-9]+", query)
-                if len(token) >= 2 or token.isdigit()
-            ]
-            known = {
-                token
-                for token in tokens
-                if token.casefold() in {"whoosh", "click", "pop", "bell", "chime"}
-            }
-            fallback_tokens = list(known) or tokens[:1]
-            family_token = next(
-                (token for token in tokens if token.casefold() in _WHOOSH_SYNONYMS),
-                None,
-            )
-            if family_token is not None:
-                for synonym in _WHOOSH_SYNONYMS[family_token.casefold()]:
-                    if synonym.casefold() not in {item.casefold() for item in fallback_tokens}:
-                        fallback_tokens.append(synonym)
-            for token in fallback_tokens:
-                if token.casefold() == query.casefold():
-                    continue
-                before = len(results)
-                collect(token, active_client)
-                for index in range(before, len(results)):
-                    results[index] = results[index].model_copy(update={"query": query})
-                if results:
-                    break
-        if kind == "sfx" and not results:
-            folded_query = query.casefold()
-            matched: list[str] = []
-            for category, spec in SFX_TAXONOMY.items():
-                terms = [category, *spec["queries"]]
-                if any(term.casefold() in folded_query for term in terms):
-                    matched.append(category)
-            for category in matched:
-                for short_query in SFX_TAXONOMY[category]["queries"]:
-                    if short_query.casefold() == folded_query:
-                        continue
-                    before = len(results)
-                    collect(short_query, active_client)
-                    for index in range(before, len(results)):
-                        results[index] = results[index].model_copy(update={"query": query})
-                    if results:
-                        break
-                if results:
-                    break
-        if kind == "sfx" and deferred_sfx and len(results) < limit:
-            _trim_warned = False
-            for _provider, _cand, _eff_query in deferred_sfx:
-                if len(results) >= limit:
-                    break
-                if _provider == "local":
-                    results.append(_cand)
-                    if not _trim_warned:
-                        warnings.append("sfx_long_candidate_will_trim_to_peak")
-                        _trim_warned = True
-                    continue
-                try:
-                    _validated = _download_prepared(
-                        _cand,
-                        output,
-                        active_client,
-                        downloads_dir=_shared_downloads_dir(
-                            output,
-                            shared_cache_dir,
-                        ),
-                    )
-                except (
-                    httpx.HTTPError,
-                    OSError,
-                    ValueError,
-                ) as _exc:
-                    warnings.append(f"{_provider}: {type(_exc).__name__}: {_exc}")
-                    continue
-                if _validated.duration_sec > SFX_TRIM_FALLBACK_MAX_SEC:
-                    Path(_validated.local_path).unlink(missing_ok=True)
-                    continue
-                if _validated.query != _eff_query:
-                    _validated = _validated.model_copy(update={"query": _eff_query})
-                results.append(_validated)
-                if not _trim_warned:
-                    warnings.append("sfx_long_candidate_will_trim_to_peak")
-                    _trim_warned = True
-    if kind == "music" and results and resolved_min_duration > 0:
-        long_tracks = [c for c in results if c.duration_sec >= resolved_min_duration]
-        if long_tracks:
-            results = long_tracks
-        else:
-            results = sorted(results, key=lambda c: -c.duration_sec)
-            warnings.append("music_short_track_fallback")
-    if cache is not None and results:
-        cache.set(
-            "audio",
-            cache_key,
-            [candidate.model_dump(mode="json") for candidate in results],
-        )
-    if kind == "sfx" and not results and sfx_long_filtered["value"]:
-        warnings.append("sfx_candidates_exceeded_max_duration")
-    if not results:
-        warnings.append(f"audio_search_no_results: {query}")
-    if persist_catalog:
-        _persist_audio_catalog(output, results)
-    return results, warnings
+def _thread_pool_executor(max_workers: int) -> ThreadPoolExecutor:
+    if concurrent.futures.ThreadPoolExecutor is not _STDLIB_THREAD_POOL_EXECUTOR:
+        return concurrent.futures.ThreadPoolExecutor(max_workers=max_workers)
+    return ThreadPoolExecutor(max_workers=max_workers)
 
 
 def search_audio_batch(
@@ -2744,9 +3448,6 @@ def search_audio_batch(
     ``allow_attribution``, ``allow_vocals``, ``min_duration_sec`` and
     ``max_duration_sec``.
     """
-    from concurrent.futures import ThreadPoolExecutor
-    from contextlib import nullcontext
-
     output = Path(output_dir)
     parsed: list[dict[str, Any]] = []
     for entry in queries:
@@ -2853,9 +3554,9 @@ def search_audio_batch(
                 client=shared_client,
             )
         except ValueError as exc:
-            return [], [str(exc)]
+            return [], [_sanitize_error_text(str(exc))]
 
-    workers = max(1, min(int(max_workers), len(parsed)))
+    workers = max(1, min(int(max_workers), MAX_BATCH_WORKERS, len(parsed)))
     results_models: list[tuple[list[AudioCandidate], list[str]]] = [([], []) for _ in parsed]
     client_ctx = nullcontext(client) if client is not None else _build_client(transport)
     with client_ctx as shared_client:
@@ -2863,7 +3564,7 @@ def search_audio_batch(
             for index, item in enumerate(parsed):
                 results_models[index] = _run_one(item, shared_client)
         else:
-            with ThreadPoolExecutor(max_workers=workers) as executor:
+            with _thread_pool_executor(workers) as executor:
                 futures = {
                     executor.submit(_run_one, item, shared_client): index
                     for index, item in enumerate(parsed)

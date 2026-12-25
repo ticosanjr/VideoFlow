@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Any, Literal
 
@@ -17,7 +18,7 @@ from .contracts import (
 
 
 class ChannelProfile(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
+    model_config = ConfigDict(extra="forbid", frozen=True, allow_inf_nan=False)
 
     name: str
     description: str = ""
@@ -28,22 +29,22 @@ class ChannelProfile(BaseModel):
     caption_mode: Literal["smart", "first_seconds", "full", "ranges"] = "smart"
     voice_polish: Literal["off", "clean", "broadcast"] = "clean"
     ducking_mode: Literal["standard", "tight_adaptive"] = "tight_adaptive"
-    music_min_duration_sec: float = 60.0
-    broll_min_duration_sec: float = 2.5
-    broll_max_duration_sec: float = 5.5
+    music_min_duration_sec: float = Field(default=60.0, ge=0.0)
+    broll_min_duration_sec: float = Field(default=2.5, ge=0.0)
+    broll_max_duration_sec: float = Field(default=5.5, gt=0.0)
     speaker_x_hint: float | None = None
     local_music_dir: str = ""
     local_sfx_dir: str = ""
     local_broll_dir: str = ""
     default_glossary: list[str] = Field(default_factory=list)
-    smart_captions_per_min: float | None = None
-    smart_captions_window_sec: float = 60.0
+    smart_captions_per_min: float | None = Field(default=None, gt=0.0)
+    smart_captions_window_sec: float = Field(default=60.0, gt=0.0)
     captions_allow_over_broll: bool = False
     camera_fx_enabled: bool = True
     camera_fx_mode: Literal["semantic", "hybrid", "cadence"] = "semantic"
     camera_fx_styles: list[str] = Field(default_factory=list)
     broll_coverage_mode: Literal["off", "sparse", "dense", "full_cover"] = "sparse"
-    broll_slots_per_45s: int = 2
+    broll_slots_per_45s: int = Field(default=2, ge=1)
     motion_graphics_enabled: bool = True
     music_enabled: bool = True
     sfx_enabled: bool = True
@@ -56,6 +57,9 @@ class ChannelProfile(BaseModel):
         if self.broll_min_duration_sec > self.broll_max_duration_sec:
             raise ValueError("invalid_broll_duration_bounds")
         return self
+
+
+_SAFE_PROFILE_NAME_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 
 
 _AI_TECH_GLOSSARY = [
@@ -296,6 +300,8 @@ def load_channel_profile(
                 base = base.parent
             explicit = base / explicit
         return _load_profile_file(explicit)
+    if not _SAFE_PROFILE_NAME_RE.match(wanted):
+        raise ValueError("unknown_channel_profile")
     if search_from is not None:
         local = Path(search_from).expanduser() / "channel_profile.json"
         if local.is_file():

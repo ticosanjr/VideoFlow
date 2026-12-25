@@ -18,12 +18,14 @@ from pathlib import Path
 from typing import Any, Literal
 
 from fastmcp import FastMCP
+from pydantic import ValidationError
 from vf_core import __version__ as vf_core_version
 from vf_core.contracts import (
     EditedTranscript,
     JobState,
     read_json_model,
 )
+from vf_core.env import configure_clean_cli
 from vf_core.mcp_common import (
     base_media_health,
     build_tool_guard,
@@ -46,8 +48,13 @@ install_mcp_error_middleware(mcp)
 
 _FIX_HINTS = {
     "missing_short_input": ("Informe job_state_path (modo 2b) ou video_path (mp4 avulso)."),
+    "invalid_short_name": (
+        "Use short_name com até 64 caracteres [A-Za-z0-9._-], sem barras ou '..'."
+    ),
     "invalid_short_bounds": ("Use end_sec > start_sec dentro da duração editada do vídeo."),
     "invalid_split_ratio": "Use split_ratio entre 0.15 e 0.85.",
+    "invalid_hook_duration_bounds": "Use 0 < min_duration_sec <= max_duration_sec.",
+    "invalid_hook_separation": "Use min_separation_sec >= 0.",
     "invalid_source_mode": ("Use source_mode='from_long_job' ou 'standalone_vertical'."),
     "standalone_vertical_requires_portrait_video": (
         "Use um vídeo 9:16 (altura > largura) no modo standalone_vertical."
@@ -59,6 +66,21 @@ _FIX_HINTS = {
     "invalid_speaker_x_hint": "Use speaker_x_hint entre 0.0 e 1.0.",
     "invalid_bottom_fit_mode": 'Use bottom_fit_mode "cover" ou "blur_bg".',
     "short_bottom_media_missing": ("Confira bottom_media_path: o arquivo precisa existir."),
+    "short_bottom_media_too_short": (
+        "Use mídia inferior com duração suficiente para o Short."
+    ),
+    "short_bottom_media_loop_exceeded": (
+        "Aumente max_loop_repeats ou use mídia inferior mais longa."
+    ),
+    "faceless_broll_requires_media": (
+        "Informe bottom_media_path/bottom_media_paths para faceless_broll."
+    ),
+    "missing_source_transcript": (
+        "Rode cut_plan (2b) ou forneça edited_transcript.json/transcript_path."
+    ),
+    "short_output_collides_with_parent_job": (
+        "Use um output_dir diferente do project_dir do job de origem."
+    ),
     "subtitle_not_found": "Confira subtitle_ass_path informado.",
     "transcript_not_found": (
         "Rode cut_plan (2b) ou forneça edited_transcript.json/transcript_path."
@@ -85,7 +107,7 @@ def _health_payload(work_dir: str = "") -> dict[str, Any]:
             import cv2
 
             opencv_version = str(cv2.__version__)
-        except Exception:
+        except (ImportError, OSError, RuntimeError):
             opencv_version = None
     return {
         **base,
@@ -100,30 +122,35 @@ def run_self_check() -> dict[str, Any]:
     return _health_payload()
 
 
-def _load_transcript(
+def _load_transcript_and_job(
     job_state_path: str,
     video_path: str,
     transcript_path: str,
-) -> EditedTranscript:
+) -> tuple[EditedTranscript, JobState | None]:
     if not job_state_path and not video_path:
         raise ValueError("missing_short_input")
     if job_state_path:
-        if not transcript_path:
-            loaded = load_job_transcript(job_state_path)
-            if loaded is not None:
-                return loaded
         job_path = Path(job_state_path).expanduser()
         job = read_json_model(job_path, JobState)
+        if not transcript_path:
+            loaded = load_job_transcript(job)
+            if loaded is not None:
+                return loaded, job
         raw = transcript_path or job.edited_transcript_path
         if not raw:
             raise FileNotFoundError("transcript_not_found")
         path = Path(raw).expanduser()
         if not path.is_absolute():
-            path = job_path.parent / path
+            candidate = job_path.parent / path
+            if not candidate.is_file() and job.project_dir:
+                project_candidate = Path(job.project_dir).expanduser() / path
+                if project_candidate.is_file():
+                    candidate = project_candidate
+            path = candidate
         if not path.is_file():
             raise FileNotFoundError("transcript_not_found")
         try:
-            return read_json_model(path, EditedTranscript)
+            return read_json_model(path, EditedTranscript), job
         except ValueError as exc:
             raise ValueError("invalid_transcript_schema") from exc
     video = Path(video_path).expanduser().resolve()
@@ -131,6 +158,19 @@ def _load_transcript(
         video,
         transcript_path=(Path(transcript_path) if transcript_path else None),
         work_dir=video.parent,
+    )
+    return transcript, None
+
+
+def _load_transcript(
+    job_state_path: str,
+    video_path: str,
+    transcript_path: str,
+) -> EditedTranscript:
+    transcript, _job = _load_transcript_and_job(
+        job_state_path,
+        video_path,
+        transcript_path,
     )
     return transcript
 
@@ -157,17 +197,16 @@ def shorts_suggest_hooks_impl(
     max_duration_sec: float = 55.0,
 ) -> dict[str, Any]:
     """Suggest viral hook windows for Shorts from the transcript."""
-    transcript = _load_transcript(
+    transcript, job = _load_transcript_and_job(
         job_state_path,
         video_path,
         transcript_path,
     )
     scene_map = None
-    if job_state_path:
+    if job is not None:
         try:
-            _job = read_json_model(Path(job_state_path).expanduser(), JobState)
-            scene_map = load_scene_map(_job)
-        except Exception:  # noqa: BLE001 - scene_map is best-effort
+            scene_map = load_scene_map(job)
+        except (OSError, ValueError, ValidationError):
             scene_map = None
     hooks = suggest_short_hooks(
         transcript,
@@ -421,6 +460,7 @@ def shorts_render(
 
 
 def main(argv: list[str] | None = None) -> int:
+    configure_clean_cli()
     parser = argparse.ArgumentParser(prog="vf-shorts-mcp")
     parser.add_argument(
         "--check",

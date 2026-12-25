@@ -242,8 +242,18 @@ def main(argv: list[str] | None = None) -> int:
     apply_parser.add_argument("--shared-cache-dir", default="")
     apply_parser.add_argument("--music-tracks", default="")
     apply_parser.add_argument("--crossfade", type=float, default=2.0, dest="crossfade_sec")
-    apply_parser.add_argument("--voice-polish", default=None, dest="voice_polish")
-    apply_parser.add_argument("--ducking-mode", default=None, dest="ducking_mode")
+    apply_parser.add_argument(
+        "--voice-polish",
+        choices=("off", "clean", "broadcast"),
+        default=None,
+        dest="voice_polish",
+    )
+    apply_parser.add_argument(
+        "--ducking-mode",
+        choices=("standard", "tight_adaptive"),
+        default=None,
+        dest="ducking_mode",
+    )
 
     replay_parser = subparsers.add_parser("replay")
     replay_parser.add_argument("job_state")
@@ -403,8 +413,8 @@ def main(argv: list[str] | None = None) -> int:
                 dialogue_gain_db_override=args.gain_override,
                 generate_review_html=args.generate_review_html,
                 project_name=args.project_name,
-                vault_data_dir=args.vault_data_dir or None,
-                shared_cache_dir=args.shared_cache_dir or None,
+                vault_data_dir=args.vault_data_dir,
+                shared_cache_dir=args.shared_cache_dir,
             )
         )
     if args.command == "replay":

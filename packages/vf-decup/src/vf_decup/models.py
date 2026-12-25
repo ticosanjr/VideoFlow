@@ -140,7 +140,7 @@ def samples_to_seconds(sample: int, sample_rate: int = SAMPLE_RATE) -> float:
 
 
 class SpacingConfig(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
+    model_config = ConfigDict(extra="forbid", frozen=True, allow_inf_nan=False)
 
     word_gap_ms: int = Field(ge=0, le=2000)
     sentence_gap_ms: int = Field(ge=0, le=3000)
@@ -248,7 +248,7 @@ def resolve_spacing(
 
 # Compatibility helpers kept for modules still importing the legacy profile API.
 class AggressivenessProfile(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
+    model_config = ConfigDict(extra="forbid", frozen=True, allow_inf_nan=False)
 
     min_silence_ms: int = Field(ge=0)
     max_pause_ms: int = Field(ge=0)
@@ -312,7 +312,7 @@ def resolve_profile(
 
 
 class MediaInfo(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     path: str = Field(min_length=1)
     duration_sec: float = Field(gt=0)
@@ -346,7 +346,7 @@ class MediaInfo(BaseModel):
 
 
 class Word(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     index: int = Field(ge=0)
     text: str
@@ -363,7 +363,7 @@ class Word(BaseModel):
 
 
 class WordNode(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     word_id: int = Field(ge=0)
     clip_id: int = Field(ge=0)
@@ -392,7 +392,7 @@ class WordNode(BaseModel):
 
 
 class AtomicClip(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     clip_id: int = Field(ge=0)
     kind: ClipKind = "speech"
@@ -418,7 +418,7 @@ class AtomicClip(BaseModel):
 
 
 class WordGraph(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     version: str = PLAN_VERSION
     sample_rate: int = SAMPLE_RATE
@@ -430,7 +430,7 @@ class WordGraph(BaseModel):
 
 
 class ReviewFlag(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     kind: ReviewFlagKind
     clip_ids: list[int] = Field(default_factory=list)
@@ -440,9 +440,17 @@ class ReviewFlag(BaseModel):
     snippet: str = ""
     note: str = ""
 
+    @model_validator(mode="after")
+    def _check_source_bounds(self) -> ReviewFlag:
+        if self.source_end_sec <= self.source_start_sec:
+            raise ValueError(
+                "review flag source_end_sec must be greater than source_start_sec"
+            )
+        return self
+
 
 class ResidualRepetition(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     kind: ResidualKind
     sentence_ids: list[int] = Field(default_factory=list)
@@ -453,7 +461,7 @@ class ResidualRepetition(BaseModel):
 
 
 class ClipExcision(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     start_word_index: int = Field(ge=0)
     end_before_word_index: int = Field(gt=0)
@@ -469,7 +477,7 @@ class ClipExcision(BaseModel):
 
 
 class ClipTrim(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     clip_id: int = Field(ge=0)
     trim_start_at_word_index: int | None = Field(default=None, ge=0)
@@ -501,7 +509,7 @@ class ClipTrim(BaseModel):
 
 
 class LongSilentGap(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     source_start_sec: float = Field(ge=0.0)
     source_end_sec: float = Field(gt=0.0)
@@ -523,7 +531,7 @@ class LongSilentGap(BaseModel):
 
 
 class DestructiveDropWarning(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     clip_id: int = Field(ge=0)
     source_start_sec: float = Field(ge=0.0)
@@ -541,7 +549,7 @@ class DestructiveDropWarning(BaseModel):
 
 
 class BrokenContinuityWarning(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     clip_id: int = Field(ge=0)
     previous_kept_clip_id: int | None = None
@@ -551,7 +559,7 @@ class BrokenContinuityWarning(BaseModel):
 
 
 class DiscardRange(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     start_sec: float | None = Field(default=None, ge=0.0)
     end_sec: float | None = Field(default=None, ge=0.0)
@@ -582,7 +590,7 @@ class DiscardRange(BaseModel):
 
 
 class RemovedSegment(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     source_in_sample: int = Field(ge=0)
     source_out_sample: int = Field(gt=0)
@@ -596,7 +604,7 @@ class RemovedSegment(BaseModel):
 
 
 class CutSegment(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     clip_id: str = Field(min_length=1)
 
@@ -639,7 +647,7 @@ class CutSegment(BaseModel):
 
 
 class RiskyCut(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     clip_id: str
     edge: Literal["start", "end"]
@@ -652,7 +660,7 @@ class RiskyCut(BaseModel):
 
 
 class CutStats(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     segment_count: int = Field(default=0, ge=0)
     removed_count: int = Field(default=0, ge=0)
@@ -665,7 +673,7 @@ class CutStats(BaseModel):
 
 
 class VerifySummary(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     dead_silences_count: int = Field(default=0, ge=0)
     dead_silences: list[dict[str, object]] = Field(default_factory=list)
@@ -680,7 +688,7 @@ class VerifySummary(BaseModel):
 
 
 class CutPlan(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     version: str = PLAN_VERSION
     source_path: str = Field(min_length=1)

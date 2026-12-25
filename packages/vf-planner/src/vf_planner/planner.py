@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import copy
 import inspect
 import json
+import math
 import re
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
@@ -25,11 +27,14 @@ from vf_core.edit_plan import (
 from vf_core.recipe_spec import RecipeSpec
 
 from .context_builder import (
+    _MAX_SLICE_WINDOW_TEXT_CHARS,
     PlannerBrief,
     PlannerError,
     PlannerWindow,
     build_planner_brief,
     fetch_vault_enum,
+    is_vault_empty,
+    load_brief,
     load_job_state,
     load_recipe,
     load_transcript,
@@ -43,7 +48,6 @@ _EPS = 1e-9
 _AUDIO_ID_RE = re.compile(r"^\s*(\d+)")
 _LONG_VIDEO_THRESHOLD_SEC = 480.0
 _PLANNING_WINDOW_SEC = 300.0
-_MAX_WINDOW_TEXT_CHARS = 4000
 
 
 def _object_schema(
@@ -60,8 +64,10 @@ def _object_schema(
     return schema
 
 
-def edit_plan_schema() -> dict[str, Any]:
-    """Concise JSON schema for the restricted EditPlan output."""
+_EDIT_PLAN_SCHEMA_CACHE: dict[str, Any] | None = None
+
+
+def _build_edit_plan_schema() -> dict[str, Any]:
     number_or_null = {"type": ["integer", "null"]}
     broll_item = _object_schema(
         {
@@ -198,6 +204,14 @@ def edit_plan_schema() -> dict[str, Any]:
             "captions": captions,
         },
     }
+
+
+def edit_plan_schema() -> dict[str, Any]:
+    """Concise JSON schema for the restricted EditPlan output."""
+    global _EDIT_PLAN_SCHEMA_CACHE
+    if _EDIT_PLAN_SCHEMA_CACHE is None:
+        _EDIT_PLAN_SCHEMA_CACHE = _build_edit_plan_schema()
+    return copy.deepcopy(_EDIT_PLAN_SCHEMA_CACHE)
 
 
 def _recipe_limits(recipe: RecipeSpec) -> dict[str, Any]:
@@ -350,78 +364,57 @@ def _brief_candidate_ids(brief: PlannerBrief | None) -> set[int]:
     }
 
 
-def _strict_plan_violations(
+def _filter_brief_broll_violations(
+    base_violations: Sequence[EditPlanViolation],
+    plan: EditPlan,
+    brief_ids: set[int],
+) -> list[EditPlanViolation]:
+    if not brief_ids:
+        return list(base_violations)
+    filtered: list[EditPlanViolation] = []
+    for violation in base_violations:
+        if (
+            violation.code == "asset_not_in_vault_enum"
+            and violation.field_path.startswith("brolls[")
+        ):
+            raw_index = violation.field_path[len("brolls[") :].split(
+                "]",
+                1,
+            )[0]
+            try:
+                broll_index = int(raw_index)
+            except ValueError:
+                broll_index = -1
+            if (
+                0 <= broll_index < len(plan.brolls)
+                and plan.brolls[broll_index].vault_asset_id is not None
+                and int(plan.brolls[broll_index].vault_asset_id) in brief_ids
+            ):
+                continue
+        filtered.append(violation)
+    return filtered
+
+
+def _check_catalog_tags(
     plan: EditPlan,
     catalog: VaultEnumCatalog,
-    recipe: RecipeSpec,
-    edited_duration_sec: float,
-    brief_candidate_ids: set[int] | None = None,
-) -> list[EditPlanViolation]:
-    duration = float(edited_duration_sec)
-    brief_ids = {int(asset_id) for asset_id in (brief_candidate_ids or ())}
-    base_violations = list(
-        validate_edit_plan(plan, recipe, catalog, duration)
-    )
-    if brief_ids:
-        filtered: list[EditPlanViolation] = []
-        for violation in base_violations:
-            if (
-                violation.code == "asset_not_in_vault_enum"
-                and violation.field_path.startswith("brolls[")
-            ):
-                raw_index = violation.field_path[
-                    len("brolls[") :
-                ].split("]", 1)[0]
-                try:
-                    broll_index = int(raw_index)
-                except ValueError:
-                    broll_index = -1
-                if (
-                    0 <= broll_index < len(plan.brolls)
-                    and plan.brolls[broll_index].vault_asset_id is not None
-                    and int(plan.brolls[broll_index].vault_asset_id)
-                    in brief_ids
-                ):
-                    continue
-            filtered.append(violation)
-        violations = filtered
-    else:
-        violations = base_violations
-    seen = {
-        (violation.code, violation.field_path)
-        for violation in violations
-    }
-
-    def add(
-        code: str,
-        field_path: str,
-        message: str,
-        fix_hint: str,
-    ) -> None:
-        key = (code, field_path)
-        if key in seen:
-            return
-        seen.add(key)
-        violations.append(
-            EditPlanViolation(
-                code=code,
-                field_path=field_path,
-                message=message,
-                fix_hint=fix_hint,
-            )
-        )
-
-    tag_checks: tuple[tuple[Sequence[Any], str, tuple[str, ...]], ...] = (
+    add: Callable[[str, str, str, str], None],
+) -> None:
+    tag_checks: tuple[
+        tuple[Sequence[Any], str, tuple[str, ...]],
+        ...,
+    ] = (
         (plan.brolls, "brolls", ("video", "image")),
         (plan.sfx, "sfx", ("sfx",)),
         (plan.music, "music", ("music",)),
     )
     for items, section, media_types in tag_checks:
         allowed_tags = _catalog_tags(catalog, media_types)
+        allowed_tags_set = set(allowed_tags)
         allowed_text = _allowed_values_text(allowed_tags)
         for index, item in enumerate(items):
             for tag_index, tag in enumerate(item.required_tags):
-                if str(tag) in allowed_tags:
+                if str(tag) in allowed_tags_set:
                     continue
                 add(
                     "tag_not_in_vault_enum",
@@ -433,6 +426,14 @@ def _strict_plan_violations(
                     f"Use apenas tags permitidas: {allowed_text}",
                 )
 
+
+def _check_catalog_asset_ids(
+    plan: EditPlan,
+    catalog: VaultEnumCatalog,
+    brief_ids: set[int],
+    add: Callable[[str, str, str, str], None],
+) -> None:
+    catalog_empty = is_vault_empty(catalog)
     asset_checks: tuple[
         tuple[Sequence[Any], str, tuple[str, ...], bool],
         ...,
@@ -444,11 +445,6 @@ def _strict_plan_violations(
     for items, section, media_types, required_list in asset_checks:
         allowed_ids = _catalog_asset_ids(catalog, media_types)
         allowed_text = _allowed_values_text(sorted(allowed_ids))
-        catalog_empty = (
-            not any(catalog.tags_by_type.values())
-            and not any(catalog.audio_ids.values())
-            and not catalog.labels
-        )
         for index, item in enumerate(items):
             raw_id = getattr(item, "vault_asset_id", None)
             if raw_id is None:
@@ -458,11 +454,7 @@ def _strict_plan_violations(
                 continue
             if not required_list and asset_id in brief_ids:
                 continue
-            if (
-                not required_list
-                and not allowed_ids
-                and not catalog_empty
-            ):
+            if not required_list and not allowed_ids and not catalog_empty:
                 continue
             add(
                 "asset_not_in_vault_enum",
@@ -474,7 +466,15 @@ def _strict_plan_violations(
                 f"Use apenas IDs do VaultEnumCatalog: {allowed_text}",
             )
 
-    allowed_templates = [str(template) for template in recipe.allowed_mograph_templates]
+
+def _check_recipe_allowlists(
+    plan: EditPlan,
+    recipe: RecipeSpec,
+    add: Callable[[str, str, str, str], None],
+) -> None:
+    allowed_templates = [
+        str(template) for template in recipe.allowed_mograph_templates
+    ]
     templates_text = _allowed_values_text(allowed_templates)
     for index, mograph in enumerate(plan.mographs):
         template = str(mograph.template)
@@ -492,7 +492,6 @@ def _strict_plan_violations(
                 "template 'site_3d' exige allow_site_3d=true na receita",
                 "Ative allow_site_3d ou remova o template site_3d.",
             )
-
     allowed_effects = [str(effect) for effect in recipe.allowed_camera_fx]
     effects_text = _allowed_values_text(allowed_effects)
     for index, camera in enumerate(plan.camera_fx):
@@ -506,6 +505,12 @@ def _strict_plan_violations(
             f"Use um destes efeitos: {effects_text}",
         )
 
+
+def _check_time_bounds(
+    plan: EditPlan,
+    duration: float,
+    add: Callable[[str, str, str, str], None],
+) -> None:
     window_items: tuple[tuple[str, Sequence[Any]], ...] = (
         ("brolls", plan.brolls),
         ("mographs", plan.mographs),
@@ -536,7 +541,6 @@ def _strict_plan_violations(
                     ),
                     f"Ajuste o intervalo para ficar dentro de 0.0..{duration}.",
                 )
-
     for index, sfx in enumerate(plan.sfx):
         at_sec = float(sfx.at_sec)
         if at_sec < -_EPS or at_sec > duration + _EPS:
@@ -546,6 +550,53 @@ def _strict_plan_violations(
                 f"at_sec={at_sec} fora de [0.0, {duration}]",
                 f"Ajuste at_sec para ficar dentro de 0.0..{duration}.",
             )
+
+
+def _strict_plan_violations(
+    plan: EditPlan,
+    catalog: VaultEnumCatalog,
+    recipe: RecipeSpec,
+    edited_duration_sec: float,
+    brief_candidate_ids: set[int] | None = None,
+) -> list[EditPlanViolation]:
+    duration = float(edited_duration_sec)
+    brief_ids = {int(asset_id) for asset_id in (brief_candidate_ids or ())}
+    base_violations = list(
+        validate_edit_plan(plan, recipe, catalog, duration)
+    )
+    violations = _filter_brief_broll_violations(
+        base_violations,
+        plan,
+        brief_ids,
+    )
+    seen = {
+        (violation.code, violation.field_path)
+        for violation in violations
+    }
+
+    def add(
+        code: str,
+        field_path: str,
+        message: str,
+        fix_hint: str,
+    ) -> None:
+        key = (code, field_path)
+        if key in seen:
+            return
+        seen.add(key)
+        violations.append(
+            EditPlanViolation(
+                code=code,
+                field_path=field_path,
+                message=message,
+                fix_hint=fix_hint,
+            )
+        )
+
+    _check_catalog_tags(plan, catalog, add)
+    _check_catalog_asset_ids(plan, catalog, brief_ids, add)
+    _check_recipe_allowlists(plan, recipe, add)
+    _check_time_bounds(plan, duration, add)
     return violations
 
 
@@ -838,7 +889,24 @@ def _run_repair_loop(
     )
 
 
+def _finite_duration(value: Any) -> float:
+    try:
+        duration = float(value)
+    except (OverflowError, TypeError, ValueError) as exc:
+        raise PlannerError(
+            "invalid_duration",
+            "edited_duration_sec deve ser finito e >= 0",
+        ) from exc
+    if not math.isfinite(duration) or duration < 0.0:
+        raise PlannerError(
+            "invalid_duration",
+            "edited_duration_sec deve ser finito e >= 0",
+        )
+    return duration
+
+
 def _planning_window_ranges(duration: float) -> list[tuple[float, float]]:
+    duration = _finite_duration(duration)
     if duration <= 0.0:
         return [(0.0, 0.0)]
     ranges: list[tuple[float, float]] = []
@@ -863,8 +931,8 @@ def _slice_brief_for_window(
         if window.end_sec > start + _EPS and window.start_sec < end - _EPS
     ]
     text = "\n".join(window.text for window in matching if window.text)
-    if len(text) > _MAX_WINDOW_TEXT_CHARS:
-        text = f"{text[: _MAX_WINDOW_TEXT_CHARS - 1].rstrip()}…"
+    if len(text) > _MAX_SLICE_WINDOW_TEXT_CHARS:
+        text = f"{text[: _MAX_SLICE_WINDOW_TEXT_CHARS - 1].rstrip()}…"
     candidates: list[dict[str, Any]] = []
     seen: set[int] = set()
     for window in matching:
@@ -1255,112 +1323,97 @@ def _resolve_planning_duration(
     return None
 
 
-def generate_edit_plan(
-    transcript: EditedTranscript | Mapping[str, Any] | str | Path | None = None,
-    recipe: RecipeSpec | Mapping[str, Any] | str | Path | None = None,
+def _resolve_generate_target(
+    mode: str,
     *,
-    brief: PlannerBrief | None = None,
-    vault_enum: VaultEnumCatalog | Mapping[str, Any] | None = None,
-    job_state: JobState | Mapping[str, Any] | str | Path | None = None,
-    edited_duration_sec: float | None = None,
-    vault_data_dir: str = "",
-    worker_runner: Callable[..., dict[str, Any]] | None = None,
-    workspace_root: Path | str | None = None,
-    mode: str = "llm_api",
-    llm_client: Any | None = None,
-    llm_callable: Callable[..., Any] | None = None,
-    llm: Callable[..., Any] | None = None,
-    llm_fn: Callable[..., Any] | None = None,
-    llm_caller: Callable[..., Any] | None = None,
-    output_dir: Path | str | None = None,
-    output_path: Path | str | None = None,
-    edit_plan_path: Path | str | None = None,
-    max_retries: int = _MAX_REPAIR_RETRIES,
-    max_candidates_per_window: int = 3,
-) -> EditPlan | PlannerBrief:
-    """Generate and validate an EditPlan, with at most ``max_retries`` repairs."""
-    if mode not in {"llm_api", "brief_only"}:
-        raise PlannerError("invalid_planner_mode", f"modo inválido: {mode}")
-    if brief is not None and not isinstance(brief, PlannerBrief):
-        if isinstance(brief, Mapping):
-            brief = PlannerBrief.model_validate(dict(brief))
-        else:
-            brief_file = Path(brief).expanduser()
-            brief = PlannerBrief.model_validate_json(
-                brief_file.read_text(encoding="utf-8-sig")
-            )
-    target: Any | None = None
-    if mode == "llm_api":
-        target = _resolve_target(
-            llm_client=llm_client,
-            llm_callable=llm_callable,
-            llm=llm,
-            llm_fn=llm_fn,
-            llm_caller=llm_caller,
+    llm_client: Any | None,
+    llm_callable: Callable[..., Any] | None,
+    llm: Callable[..., Any] | None,
+    llm_fn: Callable[..., Any] | None,
+    llm_caller: Callable[..., Any] | None,
+) -> Any | None:
+    if mode != "llm_api":
+        return None
+    return _resolve_target(
+        llm_client=llm_client,
+        llm_callable=llm_callable,
+        llm=llm,
+        llm_fn=llm_fn,
+        llm_caller=llm_caller,
+    )
+
+
+def _resolve_generate_recipe_model(
+    recipe: RecipeSpec | Mapping[str, Any] | str | Path | None,
+    brief: PlannerBrief | None,
+) -> RecipeSpec:
+    if recipe is not None:
+        return (
+            recipe
+            if isinstance(recipe, RecipeSpec)
+            else load_recipe(recipe)
         )
-    if brief is None and recipe is None:
-        raise PlannerError("missing_recipe", "RecipeSpec é obrigatório")
-    resolved_recipe = recipe if recipe is not None else brief.recipe  # type: ignore[union-attr]
-    resolved_recipe_model = (
-        resolved_recipe
-        if isinstance(resolved_recipe, RecipeSpec)
-        else load_recipe(resolved_recipe)
-    )
-    debug_path = _debug_path(
-        output_dir=output_dir,
-        output_path=output_path,
-        edit_plan_path=edit_plan_path,
-    )
-    retry_budget = max(0, min(_MAX_REPAIR_RETRIES, int(max_retries)))
-    if mode == "brief_only":
-        if brief is None:
-            brief = build_planner_brief(
-                transcript,
-                resolved_recipe_model,
-                job_state=job_state,
-                edited_duration_sec=edited_duration_sec,
-                vault_enum=vault_enum,
-                vault_data_dir=vault_data_dir,
-                worker_runner=worker_runner,
-                workspace_root=workspace_root,
-                max_candidates_per_window=max_candidates_per_window,
-            )
-        if output_dir is not None:
-            write_json_atomic(
-                Path(output_dir).expanduser() / "planner_brief.json",
-                brief,
-            )
-        if output_path is not None:
-            write_json_atomic(Path(output_path).expanduser(), brief)
-        return brief
-    planning_duration = _resolve_planning_duration(
-        transcript=transcript,
-        brief=brief,
-        job_state=job_state,
-        edited_duration_sec=edited_duration_sec,
-    )
-    if (
-        planning_duration is not None
-        and planning_duration > _LONG_VIDEO_THRESHOLD_SEC
-    ):
-        return _generate_windowed_edit_plan(
-            transcript=transcript,
-            recipe=resolved_recipe_model,
-            brief=brief,
-            vault_enum=vault_enum,
+    if brief is not None:
+        return brief.recipe
+    raise PlannerError("missing_recipe", "RecipeSpec é obrigatório")
+
+
+def _generate_brief_only(
+    *,
+    brief: PlannerBrief | None,
+    transcript: EditedTranscript | Mapping[str, Any] | str | Path | None,
+    resolved_recipe_model: RecipeSpec,
+    job_state: JobState | Mapping[str, Any] | str | Path | None,
+    edited_duration_sec: float | None,
+    vault_enum: VaultEnumCatalog | Mapping[str, Any] | None,
+    vault_data_dir: str,
+    worker_runner: Callable[..., dict[str, Any]] | None,
+    workspace_root: Path | str | None,
+    max_candidates_per_window: int,
+    output_dir: Path | str | None,
+    output_path: Path | str | None,
+) -> PlannerBrief:
+    if brief is None:
+        brief = build_planner_brief(
+            transcript,
+            resolved_recipe_model,
             job_state=job_state,
-            duration=planning_duration,
+            edited_duration_sec=edited_duration_sec,
+            vault_enum=vault_enum,
             vault_data_dir=vault_data_dir,
             worker_runner=worker_runner,
             workspace_root=workspace_root,
-            target=target,
-            retry_budget=retry_budget,
             max_candidates_per_window=max_candidates_per_window,
-            debug_path=debug_path,
-            output_dir=output_dir,
-            output_path=output_path,
-            edit_plan_path=edit_plan_path,
         )
+    if output_dir is not None:
+        write_json_atomic(
+            Path(output_dir).expanduser() / "planner_brief.json",
+            brief,
+        )
+    if output_path is not None:
+        write_json_atomic(Path(output_path).expanduser(), brief)
+    return brief
+
+
+def _generate_single_edit_plan(
+    *,
+    transcript: EditedTranscript | Mapping[str, Any] | str | Path | None,
+    resolved_recipe_model: RecipeSpec,
+    brief: PlannerBrief | None,
+    vault_enum: VaultEnumCatalog | Mapping[str, Any] | None,
+    job_state: JobState | Mapping[str, Any] | str | Path | None,
+    edited_duration_sec: float | None,
+    vault_data_dir: str,
+    worker_runner: Callable[..., dict[str, Any]] | None,
+    workspace_root: Path | str | None,
+    target: Any | None,
+    retry_budget: int,
+    max_candidates_per_window: int,
+    debug_path: Path | None,
+    output_dir: Path | str | None,
+    output_path: Path | str | None,
+    edit_plan_path: Path | str | None,
+) -> EditPlan:
     if brief is None:
         brief = build_planner_brief(
             transcript,
@@ -1404,6 +1457,155 @@ def generate_edit_plan(
     return plan
 
 
+def _generate_llm_edit_plan(
+    *,
+    transcript: EditedTranscript | Mapping[str, Any] | str | Path | None,
+    resolved_recipe_model: RecipeSpec,
+    brief: PlannerBrief | None,
+    vault_enum: VaultEnumCatalog | Mapping[str, Any] | None,
+    job_state: JobState | Mapping[str, Any] | str | Path | None,
+    edited_duration_sec: float | None,
+    vault_data_dir: str,
+    worker_runner: Callable[..., dict[str, Any]] | None,
+    workspace_root: Path | str | None,
+    target: Any | None,
+    retry_budget: int,
+    max_candidates_per_window: int,
+    debug_path: Path | None,
+    output_dir: Path | str | None,
+    output_path: Path | str | None,
+    edit_plan_path: Path | str | None,
+) -> EditPlan:
+    planning_duration = _resolve_planning_duration(
+        transcript=transcript,
+        brief=brief,
+        job_state=job_state,
+        edited_duration_sec=edited_duration_sec,
+    )
+    if planning_duration is not None:
+        planning_duration = _finite_duration(planning_duration)
+    if (
+        planning_duration is not None
+        and planning_duration > _LONG_VIDEO_THRESHOLD_SEC
+    ):
+        return _generate_windowed_edit_plan(
+            transcript=transcript,
+            recipe=resolved_recipe_model,
+            brief=brief,
+            vault_enum=vault_enum,
+            job_state=job_state,
+            duration=planning_duration,
+            vault_data_dir=vault_data_dir,
+            worker_runner=worker_runner,
+            workspace_root=workspace_root,
+            target=target,
+            retry_budget=retry_budget,
+            max_candidates_per_window=max_candidates_per_window,
+            debug_path=debug_path,
+            output_dir=output_dir,
+            output_path=output_path,
+            edit_plan_path=edit_plan_path,
+        )
+    return _generate_single_edit_plan(
+        transcript=transcript,
+        resolved_recipe_model=resolved_recipe_model,
+        brief=brief,
+        vault_enum=vault_enum,
+        job_state=job_state,
+        edited_duration_sec=edited_duration_sec,
+        vault_data_dir=vault_data_dir,
+        worker_runner=worker_runner,
+        workspace_root=workspace_root,
+        target=target,
+        retry_budget=retry_budget,
+        max_candidates_per_window=max_candidates_per_window,
+        debug_path=debug_path,
+        output_dir=output_dir,
+        output_path=output_path,
+        edit_plan_path=edit_plan_path,
+    )
+
+
+def generate_edit_plan(
+    transcript: EditedTranscript | Mapping[str, Any] | str | Path | None = None,
+    recipe: RecipeSpec | Mapping[str, Any] | str | Path | None = None,
+    *,
+    brief: PlannerBrief | None = None,
+    vault_enum: VaultEnumCatalog | Mapping[str, Any] | None = None,
+    job_state: JobState | Mapping[str, Any] | str | Path | None = None,
+    edited_duration_sec: float | None = None,
+    vault_data_dir: str = "",
+    worker_runner: Callable[..., dict[str, Any]] | None = None,
+    workspace_root: Path | str | None = None,
+    mode: str = "llm_api",
+    llm_client: Any | None = None,
+    llm_callable: Callable[..., Any] | None = None,
+    llm: Callable[..., Any] | None = None,
+    llm_fn: Callable[..., Any] | None = None,
+    llm_caller: Callable[..., Any] | None = None,
+    output_dir: Path | str | None = None,
+    output_path: Path | str | None = None,
+    edit_plan_path: Path | str | None = None,
+    max_retries: int = _MAX_REPAIR_RETRIES,
+    max_candidates_per_window: int = 3,
+) -> EditPlan | PlannerBrief:
+    """Generate and validate an EditPlan, with at most ``max_retries`` repairs."""
+    if mode not in {"llm_api", "brief_only"}:
+        raise PlannerError("invalid_planner_mode", f"modo inválido: {mode}")
+    if brief is not None and not isinstance(brief, PlannerBrief):
+        brief = load_brief(brief)
+    if edited_duration_sec is not None:
+        edited_duration_sec = _finite_duration(edited_duration_sec)
+    target = _resolve_generate_target(
+        mode,
+        llm_client=llm_client,
+        llm_callable=llm_callable,
+        llm=llm,
+        llm_fn=llm_fn,
+        llm_caller=llm_caller,
+    )
+    resolved_recipe_model = _resolve_generate_recipe_model(recipe, brief)
+    debug_path = _debug_path(
+        output_dir=output_dir,
+        output_path=output_path,
+        edit_plan_path=edit_plan_path,
+    )
+    retry_budget = max(0, min(_MAX_REPAIR_RETRIES, int(max_retries)))
+    if mode == "brief_only":
+        return _generate_brief_only(
+            brief=brief,
+            transcript=transcript,
+            resolved_recipe_model=resolved_recipe_model,
+            job_state=job_state,
+            edited_duration_sec=edited_duration_sec,
+            vault_enum=vault_enum,
+            vault_data_dir=vault_data_dir,
+            worker_runner=worker_runner,
+            workspace_root=workspace_root,
+            max_candidates_per_window=max_candidates_per_window,
+            output_dir=output_dir,
+            output_path=output_path,
+        )
+    return _generate_llm_edit_plan(
+        transcript=transcript,
+        resolved_recipe_model=resolved_recipe_model,
+        brief=brief,
+        vault_enum=vault_enum,
+        job_state=job_state,
+        edited_duration_sec=edited_duration_sec,
+        vault_data_dir=vault_data_dir,
+        worker_runner=worker_runner,
+        workspace_root=workspace_root,
+        target=target,
+        retry_budget=retry_budget,
+        max_candidates_per_window=max_candidates_per_window,
+        debug_path=debug_path,
+        output_dir=output_dir,
+        output_path=output_path,
+        edit_plan_path=edit_plan_path,
+    )
+
+
 def _normalize_plan_input(
     value: EditPlan | Mapping[str, Any] | str | Path,
 ) -> EditPlan:
@@ -1436,15 +1638,9 @@ def validate_plan_payload(
     """Validate a proposed EditPlan payload against recipe + closed Vault enum."""
     resolved_brief: PlannerBrief | None = None
     if brief is not None:
-        if isinstance(brief, PlannerBrief):
-            resolved_brief = brief
-        elif isinstance(brief, Mapping):
-            resolved_brief = PlannerBrief.model_validate(dict(brief))
-        else:
-            path = Path(brief).expanduser()
-            resolved_brief = PlannerBrief.model_validate_json(
-                path.read_text(encoding="utf-8-sig")
-            )
+        resolved_brief = load_brief(brief)
+    if edited_duration_sec is not None:
+        edited_duration_sec = _finite_duration(edited_duration_sec)
     try:
         parsed_plan = _normalize_plan_input(plan)
     except (ValidationError, OSError, ValueError) as exc:
@@ -1492,13 +1688,14 @@ def validate_plan_payload(
     elif transcript is not None:
         resolved_transcript = load_transcript(transcript)
     if edited_duration_sec is not None:
-        duration = float(edited_duration_sec)
+        duration = edited_duration_sec
     elif resolved_transcript is not None:
         duration = float(resolved_transcript.edited_duration_sec)
     elif resolved_brief is not None:
         duration = float(resolved_brief.edited_duration_sec)
     else:
         duration = float(parsed_plan.edited_duration_sec)
+    duration = _finite_duration(duration)
     violations = _strict_plan_violations(
         parsed_plan,
         resolved_vault,

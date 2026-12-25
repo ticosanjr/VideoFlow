@@ -4,15 +4,17 @@ from __future__ import annotations
 
 import gc
 import inspect
+import math
 import re
 import threading
-import unicodedata
+from collections import deque
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import numpy as np
+from vf_core.ctc_utils import fold_text_for_ctc
 from vf_core.video_cache import (
     load_shared_asr_cache,
     save_shared_asr_cache,
@@ -47,7 +49,6 @@ NON_SPEECH_MIN_PEAK_DB = -24.0
 
 _WORD_RE = re.compile(r"[^\W_]+", re.UNICODE)
 _BIN_SECONDS = 0.01
-_PAD_BIN_SECONDS = 0.20
 _PROMPT_PREFIXES = {
     "pt": "Assunto e termos deste vídeo:",
     "en": "Topic and terms in this video:",
@@ -73,13 +74,7 @@ _INTERNAL_STUTTER_STOPLIST = frozenset(
 
 
 def _internal_stutter_token(token: str) -> str:
-    decomposed = unicodedata.normalize("NFKD", str(token or ""))
-    stripped = "".join(
-        character
-        for character in decomposed
-        if not unicodedata.combining(character)
-    )
-    return stripped.casefold()
+    return fold_text_for_ctc(str(token or ""))
 
 
 def _internal_stutter_tokens(text: str) -> list[str]:
@@ -569,9 +564,9 @@ def _split_long_region(
     half_left_overlap = overlap_bins // 2
     half_right_overlap = overlap_bins - half_left_overlap
     chunks: list[MacroChunk] = []
-    queue: list[tuple[int, int, int]] = [(start_bin, end_bin, 0)]
+    queue: deque[tuple[int, int, int]] = deque([(start_bin, end_bin, 0)])
     while queue:
-        current_start, current_end, left_overlap_samples = queue.pop(0)
+        current_start, current_end, left_overlap_samples = queue.popleft()
         if current_end <= current_start:
             continue
         duration_bins = current_end - current_start
@@ -618,6 +613,8 @@ def _split_long_region(
             current_start,
             min(split_bin - half_right_overlap, current_end - 1),
         )
+        if right_start_bin <= current_start:
+            right_start_bin = min(current_end, current_start + 1)
         overlap_bins_actual = max(0, left_end_bin - right_start_bin)
         overlap_samples = overlap_bins_actual * BIN_SAMPLES_16K
         left_start_16k = min(
@@ -650,6 +647,20 @@ def build_macro_chunks(
 ) -> tuple[list[MacroChunk], list[tuple[int, int, float]]]:
     """Build <=28 s VAD macro-chunks with breath split or safe 0.50 s overlap."""
     del noise_floor_db
+    try:
+        vad_value = float(vad_threshold)
+        non_speech_min_sec_value = float(non_speech_min_sec)
+        non_speech_min_db_value = float(non_speech_min_db)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("invalid_macro_chunk_params") from exc
+    if (
+        not math.isfinite(vad_value)
+        or not 0.0 <= vad_value <= 1.0
+        or not math.isfinite(non_speech_min_sec_value)
+        or non_speech_min_sec_value < 0.0
+        or not math.isfinite(non_speech_min_db_value)
+    ):
+        raise ValueError("invalid_macro_chunk_params")
     audio = np.asarray(audio_16k, dtype=np.float32)
     if audio.ndim != 1:
         raise ValueError("audio_16k must be a one-dimensional array")
@@ -668,12 +679,12 @@ def build_macro_chunks(
         vad,
         rms,
         bin_count,
-        vad_threshold=vad_threshold,
-        non_speech_min_sec=non_speech_min_sec,
-        non_speech_min_db=non_speech_min_db,
+        vad_threshold=vad_value,
+        non_speech_min_sec=non_speech_min_sec_value,
+        non_speech_min_db=non_speech_min_db_value,
     )
 
-    speech_runs = _find_low_runs(vad >= vad_threshold)
+    speech_runs = _find_low_runs(vad >= vad_value)
     if not speech_runs:
         return [], non_speech_spans
 
@@ -853,11 +864,23 @@ def _get_value(obj: object, name: str, default: object = None) -> object:
     return getattr(obj, name, default)
 
 
+def _finite_float(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
 def _sanitize_probability(value: object) -> float | None:
     if value is None:
         return None
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        return None
     try:
-        probability = float(value)  # type: ignore[arg-type]
+        probability = float(value)
     except (TypeError, ValueError):
         return None
     if not np.isfinite(probability):
@@ -866,8 +889,10 @@ def _sanitize_probability(value: object) -> float | None:
 
 
 def _clamp_prob(value: object, default: float = 0.0) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        return default
     try:
-        result = float(value)  # type: ignore[arg-type]
+        result = float(value)
     except (TypeError, ValueError):
         return default
     if not np.isfinite(result):
@@ -900,9 +925,11 @@ def _mean_vad_prob(
 
 def _segment_words(segment: object) -> list[object]:
     words = _get_value(segment, "words", None)
-    if words is None:
+    if words is None or isinstance(words, (str, bytes)):
         return []
-    return list(words)  # type: ignore[arg-type]
+    if not isinstance(words, Iterable):
+        return []
+    return list(words)
 
 
 def _segment_word_count(segment: object, words: list[object]) -> int:
@@ -916,8 +943,10 @@ def _supported_transcribe_kwargs(
     method: object,
     candidates: dict[str, object],
 ) -> dict[str, object]:
+    if not callable(method):
+        return dict(candidates)
     try:
-        signature = inspect.signature(method)  # type: ignore[arg-type]
+        signature = inspect.signature(method)
     except (TypeError, ValueError):
         return dict(candidates)
     parameters = signature.parameters
@@ -956,8 +985,10 @@ def _transcription_model(
 
 
 def _has_named_parameter(method: object, name: str) -> bool:
+    if not callable(method):
+        return False
     try:
-        return name in inspect.signature(method).parameters  # type: ignore[arg-type]
+        return name in inspect.signature(method).parameters
     except (TypeError, ValueError):
         return False
 
@@ -991,39 +1022,43 @@ def _consume_transcription(
             language_probability = _clamp_prob(probability)
     words: list[RawAsrWord] = []
     for segment in segments:
-        compression = float(
-            _get_value(segment, "compression_ratio", 0.0) or 0.0
-        )
-        if compression > MAX_COMPRESSION_RATIO:
+        raw_compression = _get_value(segment, "compression_ratio", 0.0)
+        compression = _finite_float(raw_compression or 0.0)
+        if compression is None or compression > MAX_COMPRESSION_RATIO:
             continue
         raw_words = _segment_words(segment)
-        raw_start = _get_value(segment, "start", None)
-        raw_end = _get_value(segment, "end", None)
+        raw_start = _finite_float(_get_value(segment, "start", None))
+        raw_end = _finite_float(_get_value(segment, "end", None))
         if (
             raw_start is None
             or raw_end is None
-            or (
-                raw_words
-                and float(raw_end or 0.0) <= float(raw_start or 0.0)
-            )
+            or (raw_words and raw_end <= raw_start)
         ):
-            word_starts = [
-                float(_get_value(word, "start", 0.0) or 0.0)
-                for word in raw_words
-            ]
-            word_ends = [
-                float(
+            word_starts: list[float] = []
+            word_ends: list[float] = []
+            for word in raw_words:
+                word_start_value = _finite_float(
+                    _get_value(word, "start", 0.0) or 0.0
+                )
+                word_end_value = _finite_float(
                     _get_value(word, "end", 0.0)
                     or _get_value(word, "start", 0.0)
                     or 0.0
                 )
-                for word in raw_words
-            ]
+                if word_start_value is not None:
+                    word_starts.append(word_start_value)
+                    word_ends.append(
+                        word_end_value
+                        if word_end_value is not None
+                        else word_start_value
+                    )
+                elif word_end_value is not None:
+                    word_ends.append(word_end_value)
             seg_start = min(word_starts) if word_starts else 0.0
             seg_end = max(word_ends) if word_ends else seg_start
         else:
-            seg_start = float(raw_start or 0.0)
-            seg_end = float(raw_end or seg_start)
+            seg_start = raw_start
+            seg_end = raw_end
         duration = max(seg_end - seg_start, 0.0)
         token_count = _segment_word_count(segment, raw_words)
         if _impossible_rate(token_count, duration):
@@ -1035,12 +1070,22 @@ def _consume_transcription(
             text = str(_get_value(raw_word, "word", "") or "").strip()
             if not text:
                 continue
-            word_start = float(
-                _get_value(raw_word, "start", seg_start) or seg_start
-            )
-            word_end = float(
-                _get_value(raw_word, "end", word_start) or word_start
-            )
+            raw_word_start = _get_value(raw_word, "start", seg_start)
+            if not raw_word_start:
+                word_start = seg_start
+            else:
+                parsed_start = _finite_float(raw_word_start)
+                word_start = (
+                    parsed_start if parsed_start is not None else seg_start
+                )
+            raw_word_end = _get_value(raw_word, "end", word_start)
+            if not raw_word_end:
+                word_end = word_start
+            else:
+                parsed_end = _finite_float(raw_word_end)
+                word_end = (
+                    parsed_end if parsed_end is not None else word_start
+                )
             word_end = max(word_end, word_start)
             global_start = max(0.0, chunk_offset_sec + word_start)
             global_end = max(global_start, chunk_offset_sec + word_end)
@@ -1073,6 +1118,114 @@ def _consume_transcription(
     return words, detected_language, language_probability
 
 
+def _transcribe_clip_timestamps(
+    transcriber: Any,
+    audio_16k: np.ndarray,
+    chunks: Sequence[MacroChunk],
+    vad_probs_10ms: np.ndarray,
+    *,
+    language: str,
+    hotwords: str | None,
+    initial_prompt: str,
+    batch_size: int,
+    total_samples: int,
+) -> tuple[list[tuple[MacroChunk, list[RawAsrWord]]], str | None, float | None]:
+    clip_timestamps = [
+        {
+            "start": chunk.start_sample_16k / ASR_SAMPLE_RATE,
+            "end": chunk.end_sample_16k / ASR_SAMPLE_RATE,
+        }
+        for chunk in chunks
+    ]
+    candidates: dict[str, object] = {
+        "language": language or None,
+        "word_timestamps": True,
+        "condition_on_previous_text": False,
+        "hotwords": hotwords,
+        "batch_size": batch_size,
+        "clip_timestamps": clip_timestamps,
+        "vad_filter": False,
+    }
+    if initial_prompt:
+        candidates["initial_prompt"] = initial_prompt
+    kwargs = _supported_transcribe_kwargs(transcriber.transcribe, candidates)
+    segments, info = transcriber.transcribe(audio_16k, **kwargs)
+    words, chunk_language, chunk_probability = _consume_transcription(
+        segments,
+        info,
+        chunk_offset_sec=0.0,
+        vad_probs_10ms=vad_probs_10ms,
+        total_samples=total_samples,
+    )
+    chunk_results = [
+        (
+            MacroChunk(
+                start_sample_16k=0,
+                end_sample_16k=int(audio_16k.size),
+            ),
+            words,
+        )
+    ]
+    return chunk_results, chunk_language, chunk_probability
+
+
+def _transcribe_macro_chunks(
+    transcriber: Any,
+    audio_16k: np.ndarray,
+    chunks: Sequence[MacroChunk],
+    vad_probs_10ms: np.ndarray,
+    *,
+    language: str,
+    hotwords: str | None,
+    initial_prompt: str,
+    batch_size: int,
+    use_pipeline: bool,
+    total_samples: int,
+) -> tuple[list[tuple[MacroChunk, list[RawAsrWord]]], str | None, float | None]:
+    chunk_results: list[tuple[MacroChunk, list[RawAsrWord]]] = []
+    detected_language: str | None = None
+    language_probability: float | None = None
+    for chunk_index, chunk in enumerate(chunks):
+        start_16k = max(0, min(int(chunk.start_sample_16k), audio_16k.size))
+        end_16k = max(
+            start_16k,
+            min(int(chunk.end_sample_16k), audio_16k.size),
+        )
+        if end_16k <= start_16k:
+            continue
+        chunk_audio = np.asarray(
+            audio_16k[start_16k:end_16k],
+            dtype=np.float32,
+        )
+        chunk_offset_sec = start_16k / ASR_SAMPLE_RATE
+        candidates = {
+            "language": language or None,
+            "word_timestamps": True,
+            "condition_on_previous_text": False,
+            "hotwords": hotwords,
+            "vad_filter": False,
+        }
+        if initial_prompt and chunk_index == 0:
+            candidates["initial_prompt"] = initial_prompt
+        if use_pipeline:
+            candidates["batch_size"] = batch_size
+        kwargs = _supported_transcribe_kwargs(transcriber.transcribe, candidates)
+        segments, info = transcriber.transcribe(chunk_audio, **kwargs)
+        chunk_words, chunk_language, chunk_probability = _consume_transcription(
+            segments,
+            info,
+            chunk_offset_sec=chunk_offset_sec,
+            vad_probs_10ms=vad_probs_10ms,
+            total_samples=total_samples,
+        )
+        if chunk_language:
+            detected_language = chunk_language
+        if chunk_probability is not None:
+            language_probability = chunk_probability
+        chunk_results.append((chunk, chunk_words))
+    return chunk_results, detected_language, language_probability
+
+
 def _run_transcriber(
     audio_16k: np.ndarray,
     chunks: Sequence[MacroChunk],
@@ -1093,15 +1246,12 @@ def _run_transcriber(
         model_factory=model_factory,
     )
     use_pipeline = model_factory is None and BatchedInferencePipeline is not None
-    transcriber = (
-        BatchedInferencePipeline(model)  # type: ignore[misc]
-        if use_pipeline
-        else model
-    )
+    transcriber: Any = model
+    if use_pipeline and BatchedInferencePipeline is not None:
+        transcriber = BatchedInferencePipeline(model)
     batch_size = (
         DEFAULT_CUDA_BATCH_SIZE if device == "cuda" else DEFAULT_CPU_BATCH_SIZE
     )
-    chunk_results: list[tuple[MacroChunk, list[RawAsrWord]]] = []
     total_samples = int(
         round(audio_16k.size * SAMPLE_RATE / ASR_SAMPLE_RATE)
     )
@@ -1112,87 +1262,38 @@ def _run_transcriber(
         and _has_named_parameter(transcriber.transcribe, "clip_timestamps")
         and _chunks_non_overlapping(chunks)
     ):
-        clip_timestamps = [
-            {
-                "start": chunk.start_sample_16k / ASR_SAMPLE_RATE,
-                "end": chunk.end_sample_16k / ASR_SAMPLE_RATE,
-            }
-            for chunk in chunks
-        ]
-        candidates: dict[str, object] = {
-            "language": language or None,
-            "word_timestamps": True,
-            "condition_on_previous_text": False,
-            "hotwords": hotwords,
-            "batch_size": batch_size,
-            "clip_timestamps": clip_timestamps,
-            "vad_filter": False,
-        }
-        if initial_prompt:
-            candidates["initial_prompt"] = initial_prompt
-        kwargs = _supported_transcribe_kwargs(transcriber.transcribe, candidates)
-        segments, info = transcriber.transcribe(audio_16k, **kwargs)
-        words, chunk_language, chunk_probability = _consume_transcription(
-            segments,
-            info,
-            chunk_offset_sec=0.0,
-            vad_probs_10ms=vad_probs_10ms,
-            total_samples=total_samples,
-        )
-        if chunk_language:
-            detected_language = chunk_language
-        if chunk_probability is not None:
-            language_probability = chunk_probability
-        chunk_results.append(
-            (
-                MacroChunk(
-                    start_sample_16k=0,
-                    end_sample_16k=int(audio_16k.size),
-                ),
-                words,
+        chunk_results, chunk_language, chunk_probability = (
+            _transcribe_clip_timestamps(
+                transcriber,
+                audio_16k,
+                chunks,
+                vad_probs_10ms,
+                language=language,
+                hotwords=hotwords,
+                initial_prompt=initial_prompt,
+                batch_size=batch_size,
+                total_samples=total_samples,
             )
         )
     else:
-        for chunk_index, chunk in enumerate(chunks):
-            start_16k = max(0, min(int(chunk.start_sample_16k), audio_16k.size))
-            end_16k = max(
-                start_16k,
-                min(int(chunk.end_sample_16k), audio_16k.size),
+        chunk_results, chunk_language, chunk_probability = (
+            _transcribe_macro_chunks(
+                transcriber,
+                audio_16k,
+                chunks,
+                vad_probs_10ms,
+                language=language,
+                hotwords=hotwords,
+                initial_prompt=initial_prompt,
+                batch_size=batch_size,
+                use_pipeline=use_pipeline,
+                total_samples=total_samples,
             )
-            if end_16k <= start_16k:
-                continue
-            chunk_audio = np.asarray(
-                audio_16k[start_16k:end_16k],
-                dtype=np.float32,
-            )
-            chunk_offset_sec = start_16k / ASR_SAMPLE_RATE
-            candidates = {
-                "language": language or None,
-                "word_timestamps": True,
-                "condition_on_previous_text": False,
-                "hotwords": hotwords,
-                "vad_filter": False,
-            }
-            if initial_prompt and chunk_index == 0:
-                candidates["initial_prompt"] = initial_prompt
-            if use_pipeline:
-                candidates["batch_size"] = batch_size
-            kwargs = _supported_transcribe_kwargs(transcriber.transcribe, candidates)
-            segments, info = transcriber.transcribe(chunk_audio, **kwargs)
-            chunk_words, chunk_language, chunk_probability = (
-                _consume_transcription(
-                    segments,
-                    info,
-                    chunk_offset_sec=chunk_offset_sec,
-                    vad_probs_10ms=vad_probs_10ms,
-                    total_samples=total_samples,
-                )
-            )
-            if chunk_language:
-                detected_language = chunk_language
-            if chunk_probability is not None:
-                language_probability = chunk_probability
-            chunk_results.append((chunk, chunk_words))
+        )
+    if chunk_language:
+        detected_language = chunk_language
+    if chunk_probability is not None:
+        language_probability = chunk_probability
     words = deduplicate_overlap_words(chunk_results)
     return words, detected_language, language_probability
 
@@ -1526,6 +1627,7 @@ def transcribe_audio_batched(
         fallback_reason = f"{type(exc).__name__}: {exc}"
         device_used = "cpu"
         compute_used = "int8"
+        unload_asr_models()
         words, detected_language, language_probability = attempt(
             "cpu",
             "int8",
@@ -1568,8 +1670,12 @@ def sample_audio_for_glossary(
 ) -> dict[str, object]:
     """Sample real speech windows at five anchors without persisting ASR."""
     del asr_backend
-    if max_slice_sec <= 0:
-        raise ValueError("max_slice_sec must be positive")
+    try:
+        slice_limit = float(max_slice_sec)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("max_slice_sec must be finite and positive") from exc
+    if not math.isfinite(slice_limit) or slice_limit <= 0.0:
+        raise ValueError("max_slice_sec must be finite and positive")
     audio = np.asarray(audio_16k, dtype=np.float32)
     if audio.ndim != 1:
         raise ValueError("audio_16k must be one-dimensional")
@@ -1595,7 +1701,7 @@ def sample_audio_for_glossary(
             for fraction in (0.10, 0.30, 0.50, 0.70, 0.90)
         }
     )
-    max_slice_samples = int(round(max_slice_sec * ASR_SAMPLE_RATE))
+    max_slice_samples = int(round(slice_limit * ASR_SAMPLE_RATE))
     max_total_samples = min(
         int(round(100.0 * ASR_SAMPLE_RATE)),
         max(
@@ -1688,6 +1794,7 @@ def sample_audio_for_glossary(
         if requested_device != "cuda":
             raise
         fallback_reason = f"{type(exc).__name__}: {exc}"
+        unload_asr_models()
         sample_text = attempt("cpu", "int8")
     return {
         "ok": True,
@@ -1708,12 +1815,7 @@ sample_clips_for_glossary = sample_audio_for_glossary
 
 
 def _fold_text(text: str) -> str:
-    normalized = unicodedata.normalize("NFKD", text.lower())
-    return "".join(
-        character
-        for character in normalized
-        if not unicodedata.combining(character)
-    )
+    return fold_text_for_ctc(str(text))
 
 
 def _normalize_tokens(text: str) -> list[str]:
@@ -2073,42 +2175,9 @@ def _is_unknown_single_token_acronym(surface: str, count: int) -> bool:
     return key not in _TECH_GLOSSARY_ACRONYMS
 
 
-def extract_post_transcript_glossary_candidates(
+def _prepare_glossary_clips(
     clips: Sequence[AtomicClip],
-    existing_glossary: Sequence[str] = (),
-    *,
-    max_candidates: int = 20,
-) -> list[str]:
-    """Suggest glossary terms the transcript itself surfaced."""
-    if max_candidates <= 0:
-        return []
-    existing_keys = {
-        " ".join(_normalize_tokens(term))
-        for term in existing_glossary
-        if " ".join(_normalize_tokens(term))
-    }
-    token_re = re.compile(r"[^\W_]+", re.UNICODE)
-    proper: dict[str, dict[str, Any]] = {}
-    content: dict[str, dict[str, Any]] = {}
-    sequence = 0
-
-    def register(
-        bucket: dict[str, dict[str, Any]],
-        key: str,
-        surface: str,
-    ) -> None:
-        nonlocal sequence
-        entry = bucket.get(key)
-        if entry is None:
-            bucket[key] = {
-                "surface": surface,
-                "count": 1,
-                "first": sequence,
-            }
-            sequence += 1
-        else:
-            entry["count"] += 1
-
+) -> tuple[list[tuple[str, list[re.Match[str]]]], set[str]]:
     prepared: list[tuple[str, list[re.Match[str]]]] = []
     lowercase_seen: set[str] = set()
     for clip in clips:
@@ -2120,68 +2189,109 @@ def extract_post_transcript_glossary_candidates(
             text = getattr(clip, "text", "") or ""
         if kind != "speech" or not text:
             continue
-        tokens = list(token_re.finditer(text))
+        tokens = list(_WORD_RE.finditer(text))
         prepared.append((text, tokens))
         for match in tokens:
             if match.group()[:1].islower():
                 lowercase_seen.update(_normalize_tokens(match.group()))
+    return prepared, lowercase_seen
 
-    def register_run(
-        run_matches: list[re.Match[str]],
-        clip_text: str,
-    ) -> None:
-        trimmed = list(run_matches)
-        while len(trimmed) > 1:
-            first = trimmed[0]
-            first_key_parts = _normalize_tokens(first.group())
-            first_key = first_key_parts[0] if first_key_parts else ""
-            if not (
-                _is_sentence_initial(clip_text, first.start())
-                and (first_key in lowercase_seen or first_key in _STOPWORDS)
-            ):
-                break
-            trimmed.pop(0)
-        while len(trimmed) > 1:
-            last_parts = _normalize_tokens(trimmed[-1].group())
-            if not last_parts or last_parts[0] not in _TRAILING_CONNECTOR_FOLDED:
-                break
-            trimmed.pop()
-        if not trimmed:
-            return
-        if len(trimmed) == 1:
-            only_parts = _normalize_tokens(trimmed[0].group())
-            if only_parts and only_parts[0] in _TRAILING_CONNECTOR_FOLDED:
-                return
-        acronym = (
-            len(trimmed) == 1
-            and trimmed[0].group().isupper()
-            and len(trimmed[0].group()) >= 2
-        )
-        qualifies = (
-            acronym
-            or len(trimmed) >= 2
-            or not _is_sentence_initial(clip_text, trimmed[0].start())
-        )
-        if not qualifies:
-            return
-        surface = " ".join(match.group() for match in trimmed)
-        if set(_normalize_tokens(surface)) & (
-            _GLOSSARY_BLOCKED_FOLDED
-            | _GLOSSARY_COMMON_FOLDED
-            | {
-                "entao",
-                "agora",
-                "depois",
-                "quando",
-                "porque",
-                "mais",
-            }
+
+def _register_glossary_entry(
+    bucket: dict[str, dict[str, Any]],
+    key: str,
+    surface: str,
+    sequence: list[int],
+) -> None:
+    entry = bucket.get(key)
+    if entry is None:
+        bucket[key] = {
+            "surface": surface,
+            "count": 1,
+            "first": sequence[0],
+        }
+        sequence[0] += 1
+    else:
+        entry["count"] += 1
+
+
+def _trimmed_glossary_run(
+    run_matches: list[re.Match[str]],
+    clip_text: str,
+    lowercase_seen: set[str],
+) -> list[re.Match[str]]:
+    trimmed = list(run_matches)
+    while len(trimmed) > 1:
+        first = trimmed[0]
+        first_key_parts = _normalize_tokens(first.group())
+        first_key = first_key_parts[0] if first_key_parts else ""
+        if not (
+            _is_sentence_initial(clip_text, first.start())
+            and (first_key in lowercase_seen or first_key in _STOPWORDS)
         ):
-            return
-        key = " ".join(_normalize_tokens(surface))
-        if key and key not in existing_keys:
-            register(proper, key, surface)
+            break
+        trimmed.pop(0)
+    while len(trimmed) > 1:
+        last_parts = _normalize_tokens(trimmed[-1].group())
+        if not last_parts or last_parts[0] not in _TRAILING_CONNECTOR_FOLDED:
+            break
+        trimmed.pop()
+    return trimmed
 
+
+def _register_glossary_run(
+    run_matches: list[re.Match[str]],
+    clip_text: str,
+    lowercase_seen: set[str],
+    existing_keys: set[str],
+    proper: dict[str, dict[str, Any]],
+    sequence: list[int],
+) -> None:
+    trimmed = _trimmed_glossary_run(run_matches, clip_text, lowercase_seen)
+    if not trimmed:
+        return
+    if len(trimmed) == 1:
+        only_parts = _normalize_tokens(trimmed[0].group())
+        if only_parts and only_parts[0] in _TRAILING_CONNECTOR_FOLDED:
+            return
+    acronym = (
+        len(trimmed) == 1
+        and trimmed[0].group().isupper()
+        and len(trimmed[0].group()) >= 2
+    )
+    qualifies = (
+        acronym
+        or len(trimmed) >= 2
+        or not _is_sentence_initial(clip_text, trimmed[0].start())
+    )
+    if not qualifies:
+        return
+    surface = " ".join(match.group() for match in trimmed)
+    if set(_normalize_tokens(surface)) & (
+        _GLOSSARY_BLOCKED_FOLDED
+        | _GLOSSARY_COMMON_FOLDED
+        | {
+            "entao",
+            "agora",
+            "depois",
+            "quando",
+            "porque",
+            "mais",
+        }
+    ):
+        return
+    key = " ".join(_normalize_tokens(surface))
+    if key and key not in existing_keys:
+        _register_glossary_entry(proper, key, surface, sequence)
+
+
+def _extract_proper_glossary_candidates(
+    prepared: list[tuple[str, list[re.Match[str]]]],
+    lowercase_seen: set[str],
+    existing_keys: set[str],
+    proper: dict[str, dict[str, Any]],
+    sequence: list[int],
+) -> None:
     for text, tokens in prepared:
         run: list[re.Match[str]] = []
         for match in tokens:
@@ -2198,10 +2308,32 @@ def extract_post_transcript_glossary_candidates(
             if capitalized:
                 run.append(match)
             else:
-                register_run(run, text)
+                _register_glossary_run(
+                    run,
+                    text,
+                    lowercase_seen,
+                    existing_keys,
+                    proper,
+                    sequence,
+                )
                 run = []
-        register_run(run, text)
+        _register_glossary_run(
+            run,
+            text,
+            lowercase_seen,
+            existing_keys,
+            proper,
+            sequence,
+        )
 
+
+def _extract_content_glossary_candidates(
+    prepared: list[tuple[str, list[re.Match[str]]]],
+    existing_keys: set[str],
+    content: dict[str, dict[str, Any]],
+    sequence: list[int],
+) -> None:
+    for text, tokens in prepared:
         surfaces: dict[str, str] = {}
         for match in tokens:
             normalized = _normalize_tokens(match.group())
@@ -2221,8 +2353,15 @@ def extract_post_transcript_glossary_candidates(
                 or token.isdigit()
             ):
                 continue
-            register(content, token, surface)
+            _register_glossary_entry(content, token, surface, sequence)
 
+
+def _rank_glossary_candidates(
+    proper: dict[str, dict[str, Any]],
+    content: dict[str, dict[str, Any]],
+    existing_keys: set[str],
+    max_candidates: int,
+) -> list[str]:
     candidates: list[str] = []
     seen_keys: set[str] = set()
     for key in sorted(
@@ -2256,6 +2395,45 @@ def extract_post_transcript_glossary_candidates(
         seen_keys.add(key)
         candidates.append(surface)
     return candidates[:max_candidates]
+
+
+def extract_post_transcript_glossary_candidates(
+    clips: Sequence[AtomicClip],
+    existing_glossary: Sequence[str] = (),
+    *,
+    max_candidates: int = 20,
+) -> list[str]:
+    """Suggest glossary terms the transcript itself surfaced."""
+    if max_candidates <= 0:
+        return []
+    existing_keys = {
+        " ".join(_normalize_tokens(term))
+        for term in existing_glossary
+        if " ".join(_normalize_tokens(term))
+    }
+    prepared, lowercase_seen = _prepare_glossary_clips(clips)
+    proper: dict[str, dict[str, Any]] = {}
+    content: dict[str, dict[str, Any]] = {}
+    sequence = [0]
+    _extract_proper_glossary_candidates(
+        prepared,
+        lowercase_seen,
+        existing_keys,
+        proper,
+        sequence,
+    )
+    _extract_content_glossary_candidates(
+        prepared,
+        existing_keys,
+        content,
+        sequence,
+    )
+    return _rank_glossary_candidates(
+        proper,
+        content,
+        existing_keys,
+        max_candidates,
+    )
 
 
 suggest_post_glossary_candidates = extract_post_transcript_glossary_candidates

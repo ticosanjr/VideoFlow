@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import Any, Literal
 
 from pydantic import (
@@ -42,7 +43,7 @@ DialogueNormMode = Literal["auto", "track_gain", "normalized_wav"]
 
 
 class AudioCandidate(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     candidate_id: str = Field(min_length=1)
     kind: AudioKind
@@ -69,7 +70,7 @@ class AudioCandidate(BaseModel):
 
 
 class MusicPlacement(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     asset_id: str = Field(default="", pattern=r"^[a-zA-Z0-9_-]{0,64}$")
     candidate_id: str = ""
@@ -102,8 +103,20 @@ class MusicPlacement(BaseModel):
         return self
 
 
+def _finite_alias_float(value: Any, error_code: str) -> float:
+    if isinstance(value, bool) or value is None:
+        raise ValueError(error_code)
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(error_code) from exc
+    if not math.isfinite(parsed):
+        raise ValueError(error_code)
+    return parsed
+
+
 class SfxPlacement(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     asset_id: str = Field(pattern=r"^[a-zA-Z0-9_-]{1,64}$")
     candidate_id: str = ""
@@ -117,15 +130,28 @@ class SfxPlacement(BaseModel):
             return data
         merged = dict(data)
         if "start_sec" in merged:
+            start_alias = _finite_alias_float(
+                merged.pop("start_sec"),
+                "invalid_sfx_time_alias",
+            )
             if "at_sec" not in merged:
-                merged["at_sec"] = merged.pop("start_sec")
-            else:
-                merged.pop("start_sec")
+                merged["at_sec"] = start_alias
+        if "at_sec" in merged:
+            merged["at_sec"] = _finite_alias_float(
+                merged["at_sec"],
+                "invalid_sfx_time_alias",
+            )
+        end_alias: float | None = None
+        if "end_sec" in merged:
+            end_alias = _finite_alias_float(
+                merged["end_sec"],
+                "invalid_sfx_time_alias",
+            )
         if "max_duration_sec" not in merged:
             if "duration_sec" in merged:
                 merged["max_duration_sec"] = merged.pop("duration_sec")
-            elif "end_sec" in merged:
-                merged["max_duration_sec"] = float(merged["end_sec"]) - float(
+            elif end_alias is not None:
+                merged["max_duration_sec"] = end_alias - float(
                     merged.get("at_sec") or 0.0
                 )
         else:
@@ -140,16 +166,15 @@ class SfxPlacement(BaseModel):
                 if alias in merged:
                     merged["event_asset_id"] = merged.pop(alias)
                     break
-        if "peak_frame_ms" not in merged:
-            if "peak_offset_sec" in merged:
-                try:
-                    merged["peak_frame_ms"] = int(
-                        round(float(merged.pop("peak_offset_sec")) * 1000.0)
-                    )
-                except (TypeError, ValueError):
-                    merged.pop("peak_offset_sec", None)
-            elif "sfx_peak_frame_ms" in merged:
-                merged["peak_frame_ms"] = merged.pop("sfx_peak_frame_ms")
+        if "peak_offset_sec" in merged:
+            peak_offset = _finite_alias_float(
+                merged.pop("peak_offset_sec"),
+                "invalid_peak_offset_sec",
+            )
+            if "peak_frame_ms" not in merged:
+                merged["peak_frame_ms"] = int(round(peak_offset * 1000.0))
+        if "peak_frame_ms" not in merged and "sfx_peak_frame_ms" in merged:
+            merged["peak_frame_ms"] = merged.pop("sfx_peak_frame_ms")
         if "sync_to_visual" not in merged and "align_to_visual" in merged:
             merged["sync_to_visual"] = bool(merged.pop("align_to_visual"))
         return merged
@@ -183,7 +208,7 @@ class SfxPlacement(BaseModel):
 
 
 class AudioCueSuggestion(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     start_sec: float = Field(ge=0.0)
     end_sec: float = Field(gt=0.0)
@@ -207,7 +232,7 @@ class AudioCueSuggestion(BaseModel):
 
 
 class AudioApplyResult(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     output_dir: str = ""
     kdenlive_path: str = ""

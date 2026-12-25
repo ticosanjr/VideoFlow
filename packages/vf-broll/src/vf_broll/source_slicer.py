@@ -35,6 +35,7 @@ _DEFAULT_MAX_LUMINANCE = 245.0
 _DUPLICATE_SIGNATURE_SIZE = 8
 _DUPLICATE_MEAN_DIFF_THRESHOLD = 2.0
 _MANIFEST_NAME = "source_slices_manifest.json"
+_MANIFEST_LOCK = threading.Lock()
 
 
 class _SlicedBrollCandidate(BrollCandidate):
@@ -145,17 +146,32 @@ def _extract_center_grays(
     """Extract quality frames in one OpenCV opening with FFmpeg fallback."""
     results: list[np.ndarray | None] = [None] * len(timestamps)
     pending = list(range(len(timestamps)))
+    cv2: Any
     try:
         import cv2
     except ImportError:
-        cv2 = None  # type: ignore[assignment]
+        cv2 = None
     if cv2 is not None and timestamps:
         capture: Any = None
+        recovered_errors: tuple[type[BaseException], ...] = (
+            AttributeError,
+            OSError,
+            RuntimeError,
+            TypeError,
+            ValueError,
+        )
+        cv2_error = getattr(cv2, "error", None)
+        if isinstance(cv2_error, type) and issubclass(
+            cv2_error,
+            BaseException,
+        ):
+            recovered_errors = (*recovered_errors, cv2_error)
+        resolved_indices: set[int] = set()
         try:
             capture = cv2.VideoCapture(str(source))
             is_opened = getattr(capture, "isOpened", None)
             if callable(is_opened) and is_opened():
-                for index in list(pending):
+                for index in pending:
                     at_sec = max(0.0, float(timestamps[index]))
                     capture.set(cv2.CAP_PROP_POS_MSEC, at_sec * 1000.0)
                     ok, frame = capture.read()
@@ -170,8 +186,8 @@ def _extract_center_grays(
                     else:
                         gray = frame
                     results[index] = np.asarray(gray, dtype=np.float32)
-                    pending.remove(index)
-        except Exception:  # noqa: BLE001 - optional OpenCV falls back to FFmpeg
+                    resolved_indices.add(index)
+        except recovered_errors:
             pass
         finally:
             if capture is not None:
@@ -179,8 +195,12 @@ def _extract_center_grays(
                 if callable(release):
                     try:
                         release()
-                    except Exception:  # noqa: BLE001 - handle cleanup best effort
+                    except recovered_errors:
                         pass
+        if resolved_indices:
+            pending = [
+                index for index in pending if index not in resolved_indices
+            ]
     for index in pending:
         results[index] = _extract_center_gray(
             source,
@@ -397,12 +417,41 @@ def _cached_candidates(
             return None
         try:
             candidate = _SlicedBrollCandidate.model_validate(dict(raw))
-        except Exception:  # noqa: BLE001 - stale manifest entries are ignored
+        except (KeyError, TypeError, ValueError):
             return None
         if not candidate.local_path or not Path(candidate.local_path).is_file():
             return None
         candidates.append(candidate)
     return candidates
+
+
+def _validate_slice_params(
+    *,
+    min_sec: float,
+    max_sec: float,
+    max_clips: int,
+    min_sharpness: float,
+    min_luminance: float,
+    max_luminance: float,
+) -> None:
+    numeric_values = (
+        min_sec,
+        max_sec,
+        min_sharpness,
+        min_luminance,
+        max_luminance,
+    )
+    if any(not math.isfinite(float(value)) for value in numeric_values):
+        raise ValueError("invalid_slice_params")
+    if (
+        min_luminance > max_luminance
+        or min_luminance < 0.0
+        or max_luminance > 255.0
+        or max_clips < 0
+    ):
+        raise ValueError("invalid_slice_params")
+    if min_sec <= 0.0 or max_sec < min_sec:
+        raise ValueError("invalid_slice_duration_range")
 
 
 def slice_broll_source(
@@ -418,11 +467,17 @@ def slice_broll_source(
     max_luminance: float = _DEFAULT_MAX_LUMINANCE,
 ) -> list[BrollCandidate]:
     """Slice one ``b_roll_source`` video into validated local candidates."""
+    _validate_slice_params(
+        min_sec=min_sec,
+        max_sec=max_sec,
+        max_clips=max_clips,
+        min_sharpness=min_sharpness,
+        min_luminance=min_luminance,
+        max_luminance=max_luminance,
+    )
     source = Path(video_path).expanduser().resolve()
     if not source.is_file():
         raise FileNotFoundError(f"broll source not found: {source}")
-    if min_sec <= 0.0 or max_sec < min_sec:
-        raise ValueError("invalid_slice_duration_range")
     output = Path(output_dir).expanduser().resolve()
     output.mkdir(parents=True, exist_ok=True)
     probe = probe_media(source)
@@ -440,8 +495,9 @@ def slice_broll_source(
         min_sharpness=min_sharpness,
     )
     manifest_path = output / _MANIFEST_NAME
-    manifest = _read_manifest(manifest_path)
-    cached = _cached_candidates(manifest, key)
+    with _MANIFEST_LOCK:
+        manifest = _read_manifest(manifest_path)
+        cached = _cached_candidates(manifest, key)
     if cached is not None:
         return cached
     windows = _partition_windows(
@@ -526,11 +582,15 @@ def slice_broll_source(
                 query=item.query,
             )
         )
-    entries = manifest.setdefault("entries", {})
-    if isinstance(entries, dict):
-        entries[key] = [candidate.model_dump(mode="json") for candidate in candidates]
-    manifest["schema_version"] = 1
-    write_json_atomic(manifest_path, manifest)
+    with _MANIFEST_LOCK:
+        manifest = _read_manifest(manifest_path)
+        entries = manifest.setdefault("entries", {})
+        if isinstance(entries, dict):
+            entries[key] = [
+                candidate.model_dump(mode="json") for candidate in candidates
+            ]
+        manifest["schema_version"] = 1
+        write_json_atomic(manifest_path, manifest)
     return candidates
 
 

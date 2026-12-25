@@ -93,16 +93,20 @@ SFX_TAXONOMY: dict[SfxCategory, dict[str, Any]] = {
 }
 
 
-def _camera_fx_starts(motion_manifest: StageManifest | None) -> list[float]:
+def _camera_fx_items(
+    motion_manifest: StageManifest | None,
+) -> list[dict[str, Any]]:
     if motion_manifest is None:
         return []
     fx_items = (motion_manifest.meta or {}).get("v1_camera_fx")
     if not isinstance(fx_items, list):
         return []
+    return [item for item in fx_items if isinstance(item, dict)]
+
+
+def _camera_fx_starts(motion_manifest: StageManifest | None) -> list[float]:
     starts: list[float] = []
-    for item in fx_items:
-        if not isinstance(item, dict):
-            continue
+    for item in _camera_fx_items(motion_manifest):
         effect = str(item.get("effect") or "")
         if not (
             effect
@@ -139,7 +143,17 @@ def _motion_visual_anchors(
         if not asset.approved:
             continue
         meta = asset.meta or {}
-        start = float(asset.start_sec)
+        try:
+            start = float(asset.start_sec)
+            end_sec = float(asset.end_sec)
+        except (TypeError, ValueError):
+            continue
+        if (
+            not math.isfinite(start)
+            or not math.isfinite(end_sec)
+            or end_sec <= start
+        ):
+            continue
         template = str(meta.get("template") or "")
         if "corners" in meta:
             category: SfxCategory = "whoosh" if basic_only else "shutter"
@@ -154,7 +168,6 @@ def _motion_visual_anchors(
             category = "click"
             reason = "motion_graphic"
         anchors.append((start, 4.0, category, reason, ["motion"]))
-        end_sec = float(asset.end_sec)
         last_end = end_sec if last_end is None else max(last_end, end_sec)
     for fx_start in _camera_fx_starts(motion_manifest):
         anchors.append(
@@ -183,6 +196,23 @@ def _sentence_text(sentence: EditedSentence) -> str:
     return sentence.text.strip() or " ".join(word.word for word in sentence.words)
 
 
+def _caption_anchor_start(item: dict[str, Any]) -> float | None:
+    try:
+        start = float(item.get("start_sec", -1.0))
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(start) or start < 0:
+        return None
+    if item.get("end_sec") is not None:
+        try:
+            end = float(item.get("end_sec"))
+        except (TypeError, ValueError):
+            return None
+        if not math.isfinite(end) or end <= start:
+            return None
+    return start
+
+
 def _captions_plan_anchors(
     captions_plan_path: Path | None,
 ) -> list[tuple[float, float, str, str, list[str]]]:
@@ -200,11 +230,8 @@ def _captions_plan_anchors(
         for moment in moments:
             if not isinstance(moment, dict) or not moment.get("is_hook"):
                 continue
-            try:
-                start = float(moment.get("start_sec", -1.0))
-            except (TypeError, ValueError):
-                continue
-            if start >= 0:
+            start = _caption_anchor_start(moment)
+            if start is not None:
                 anchors.append(
                     (
                         start,
@@ -219,11 +246,8 @@ def _captions_plan_anchors(
         if isinstance(chunks, list) and chunks:
             first = chunks[0]
             if isinstance(first, dict):
-                try:
-                    start = float(first.get("start_sec", -1.0))
-                except (TypeError, ValueError):
-                    start = -1.0
-                if start >= 0:
+                start = _caption_anchor_start(first)
+                if start is not None:
                     anchors.append(
                         (
                             start,
@@ -250,7 +274,14 @@ def _v3_suppression_windows(
             continue
         if (asset.meta or {}).get("allow_broll_overlap") is True:
             continue
-        windows.append((float(asset.start_sec), float(asset.end_sec)))
+        try:
+            start = float(asset.start_sec)
+            end = float(asset.end_sec)
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(start) or not math.isfinite(end) or end <= start:
+            continue
+        windows.append((start, end))
     return sorted(windows)
 
 
@@ -260,53 +291,50 @@ def _free_segment_start(
     windows: Sequence[tuple[float, float]],
 ) -> float | None:
     """Start of the largest free segment >= 2.0 s, or None."""
-    segments: list[tuple[float, float]] = [(start, end)]
-    for win_start, win_end in windows:
-        remaining: list[tuple[float, float]] = []
-        for seg_start, seg_end in segments:
-            if win_end <= seg_start or win_start >= seg_end:
-                remaining.append((seg_start, seg_end))
-                continue
-            if win_start > seg_start:
-                remaining.append((seg_start, min(win_start, seg_end)))
-            if win_end < seg_end:
-                remaining.append((max(win_end, seg_start), seg_end))
-        segments = remaining
-        if not segments:
-            break
+    segments = subtract_windows([(start, end)], windows)
     kept = [seg for seg in segments if seg[1] - seg[0] >= 2.0]
     if not kept:
         return None
     return max(kept, key=lambda seg: seg[1] - seg[0])[0]
 
 
-def suggest_audio_cues(
-    transcript: EditedTranscript,
-    *,
-    base_timeline: BaseTimeline | None = None,
-    broll_manifest: StageManifest | None = None,
-    motion_manifest: StageManifest | None = None,
-    captions_plan_path: Path | None = None,
-    max_sfx: int = 10,
-    min_sfx_gap_sec: float = 6.0,
-    basic_only: bool = True,
-    occupancy: TimelineOccupancy | None = None,
-    hide_v1: bool = False,
-) -> list[AudioCueSuggestion]:
-    """Suggest one music bed plus spaced SFX cues from timeline signals.
+_CueAnchor = tuple[float, float, SfxCategory, str, list[str]]
 
-    With ``basic_only=True`` (default) SFX use only whoosh/click/pop/
-    hit. When B-roll/motion manifests contain approved events, cues
-    land exclusively on real visual-change anchors (never invented
-    midpoints) and events before 0.5 s are ignored unless a V2/V3
-    overlay actually starts there.
-    """
-    if min_sfx_gap_sec < 0:
-        raise ValueError("invalid_min_gap")
-    duration = float(transcript.edited_duration_sec)
-    if duration <= 0:
-        return []
-    music = AudioCueSuggestion(
+
+def _visual_end_times(
+    broll_manifest: StageManifest | None,
+    motion_manifest: StageManifest | None,
+) -> list[float]:
+    ends: list[float] = []
+    for manifest in (broll_manifest, motion_manifest):
+        if manifest is None:
+            continue
+        for asset in manifest.assets:
+            if not asset.approved:
+                continue
+            try:
+                asset_start = float(asset.start_sec)
+                asset_end = float(asset.end_sec)
+            except (TypeError, ValueError):
+                continue
+            if (
+                math.isfinite(asset_start)
+                and math.isfinite(asset_end)
+                and asset_end > asset_start
+            ):
+                ends.append(asset_end)
+        for item in _camera_fx_items(manifest):
+            try:
+                fx_end = float(item.get("end_sec"))
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(fx_end) and fx_end >= 0.0:
+                ends.append(fx_end)
+    return ends
+
+
+def _music_bed_cue(duration: float) -> AudioCueSuggestion:
+    return AudioCueSuggestion(
         start_sec=0.0,
         end_sec=duration,
         kind="music",
@@ -321,42 +349,14 @@ def suggest_audio_cues(
         category="ambience",
         gain_db=-18.0,
     )
-    effective_max_sfx = max_sfx
-    last_visual_end: float | None = None
-    if hide_v1:
-        proportional = max(4, min(16, int(duration // 45)))
-        effective_max_sfx = min(max_sfx, proportional) if max_sfx > 0 else proportional
-        visual_ends: list[float] = []
-        for manifest in (broll_manifest, motion_manifest):
-            if manifest is None:
-                continue
-            visual_ends.extend(
-                float(asset.end_sec)
-                for asset in manifest.assets
-                if asset.approved
-            )
-            fx_items = (manifest.meta or {}).get("v1_camera_fx")
-            if isinstance(fx_items, list):
-                for item in fx_items:
-                    if not isinstance(item, dict):
-                        continue
-                    try:
-                        fx_end = float(item.get("end_sec"))
-                    except (TypeError, ValueError):
-                        continue
-                    if fx_end >= 0.0:
-                        visual_ends.append(fx_end)
-        last_visual_end = max(visual_ends) if visual_ends else None
-    if max_sfx <= 0 and not hide_v1:
-        return [music]
-    if hide_v1 and effective_max_sfx <= 0:
-        return [music]
 
-    anchors: list[tuple[float, float, SfxCategory, str, list[str]]] = []
-    sentences = sorted(
-        transcript.sentences,
-        key=lambda item: item.edited_start_sec,
-    )
+
+def _collect_transcript_anchors(
+    sentences: Sequence[EditedSentence],
+    *,
+    basic_only: bool,
+) -> list[_CueAnchor]:
+    anchors: list[_CueAnchor] = []
     if sentences:
         anchors.append(
             (
@@ -380,7 +380,10 @@ def suggest_audio_cues(
                     ["metric"],
                 )
             )
-        tokens = {token.casefold().strip(".,;:!?()[]{}\"'") for token in text.split()}
+        tokens = {
+            token.casefold().strip(".,;:!?()[]{}\"'")
+            for token in text.split()
+        }
         if tokens.intersection(_EDITORIAL_TERMS) or "?" in text or "!" in text:
             anchors.append(
                 (
@@ -391,89 +394,133 @@ def suggest_audio_cues(
                     ["editorial_turn"],
                 )
             )
-    if occupancy is not None:
-        v3_windows = occupancy.intervals(tracks=("V3",))
-        if motion_manifest is not None:
-            allowed_windows = [
-                (float(asset.start_sec), float(asset.end_sec))
-                for asset in motion_manifest.assets
-                if asset.approved
-                and 15 <= int(asset.z_hint) <= 25
-                and (asset.meta or {}).get("allow_broll_overlap") is True
-            ]
-            if allowed_windows:
-                v3_windows = subtract_windows(v3_windows, allowed_windows)
-    else:
-        v3_windows = _v3_suppression_windows(motion_manifest)
-    if broll_manifest is not None:
-        for asset in broll_manifest.assets:
-            if not asset.approved:
-                continue
-            anchor_start = _free_segment_start(
-                float(asset.start_sec), float(asset.end_sec), v3_windows
+    return anchors
+
+
+def _resolve_v3_windows(
+    occupancy: TimelineOccupancy | None,
+    motion_manifest: StageManifest | None,
+) -> list[tuple[float, float]]:
+    if occupancy is None:
+        return _v3_suppression_windows(motion_manifest)
+    v3_windows = occupancy.intervals(tracks=("V3",))
+    if motion_manifest is not None:
+        allowed_windows = [
+            (float(asset.start_sec), float(asset.end_sec))
+            for asset in motion_manifest.assets
+            if asset.approved
+            and 15 <= int(asset.z_hint) <= 25
+            and (asset.meta or {}).get("allow_broll_overlap") is True
+        ]
+        if allowed_windows:
+            v3_windows = subtract_windows(v3_windows, allowed_windows)
+    return list(v3_windows)
+
+
+def _collect_broll_anchors(
+    broll_manifest: StageManifest | None,
+    v3_windows: Sequence[tuple[float, float]],
+) -> list[_CueAnchor]:
+    if broll_manifest is None:
+        return []
+    anchors: list[_CueAnchor] = []
+    for asset in broll_manifest.assets:
+        if not asset.approved:
+            continue
+        try:
+            asset_start = float(asset.start_sec)
+            asset_end = float(asset.end_sec)
+        except (TypeError, ValueError):
+            continue
+        if (
+            not math.isfinite(asset_start)
+            or not math.isfinite(asset_end)
+            or asset_end <= asset_start
+        ):
+            continue
+        anchor_start = _free_segment_start(asset_start, asset_end, v3_windows)
+        if anchor_start is None:
+            continue
+        anchors.append(
+            (
+                float(anchor_start),
+                4.0,
+                "whoosh",
+                "broll_transition",
+                ["broll"],
             )
-            if anchor_start is None:
-                continue
+        )
+    return anchors
+
+
+def _collect_cut_transition_anchors(
+    base_timeline: BaseTimeline | None,
+) -> list[_CueAnchor]:
+    if base_timeline is None:
+        return []
+    video_track = next(
+        (track for track in base_timeline.tracks if track.kind == "video"),
+        None,
+    )
+    if video_track is None:
+        return []
+    anchors: list[_CueAnchor] = []
+    fps_num = base_timeline.profile.fps_num
+    fps_den = base_timeline.profile.fps_den
+    for clip in sorted(
+        video_track.clips,
+        key=lambda item: item.timeline_in_frame,
+    ):
+        moment = clip.timeline_in_frame * fps_den / fps_num
+        if moment > 0:
             anchors.append(
                 (
-                    float(anchor_start),
-                    4.0,
+                    float(moment),
+                    2.0,
                     "whoosh",
-                    "broll_transition",
-                    ["broll"],
+                    "cut_transition",
+                    ["cut"],
                 )
             )
-    anchors.extend(_motion_visual_anchors(motion_manifest, basic_only=basic_only))
-    anchors.extend(_captions_plan_anchors(captions_plan_path))
-    if base_timeline is not None:
-        video_track = next(
-            (track for track in base_timeline.tracks if track.kind == "video"),
-            None,
-        )
-        if video_track is not None:
-            fps_num = base_timeline.profile.fps_num
-            fps_den = base_timeline.profile.fps_den
-            for clip in sorted(
-                video_track.clips,
-                key=lambda item: item.timeline_in_frame,
-            ):
-                moment = clip.timeline_in_frame * fps_den / fps_num
-                if moment > 0:
-                    anchors.append(
-                        (
-                            float(moment),
-                            2.0,
-                            "whoosh",
-                            "cut_transition",
-                            ["cut"],
-                        )
-                    )
+    return anchors
 
-    # Uniform distribution: one cue per equal bucket across the whole
-    # timeline, so late buckets are never starved by dense early anchors.
-    # With visual manifests present, buckets without a real anchor
-    # stay empty: SFX only where the screen actually changes.
+
+def _visual_event_starts(
+    broll_manifest: StageManifest | None,
+    motion_manifest: StageManifest | None,
+) -> tuple[set[float], bool]:
     visual_starts: set[float] = set()
     has_visual_events = False
     for manifest in (broll_manifest, motion_manifest):
         if manifest is None:
             continue
         for asset in manifest.assets:
-            if asset.approved:
-                has_visual_events = True
-                visual_starts.add(round(float(asset.start_sec), 6))
-    _visual_reasons = {
-        "broll_transition",
-        "motion_kpi",
-        "motion_graphic",
-        "motion_perspective",
-        "motion_camera_fx",
-        "motion_block_end",
-        "cut_transition",
-    }
-    optional_fill_anchors: list[
-        tuple[float, float, SfxCategory, str, list[str]]
-    ] = []
+            if not asset.approved:
+                continue
+            try:
+                asset_start = float(asset.start_sec)
+                asset_end = float(asset.end_sec)
+            except (TypeError, ValueError):
+                continue
+            if (
+                not math.isfinite(asset_start)
+                or not math.isfinite(asset_end)
+                or asset_end <= asset_start
+            ):
+                continue
+            has_visual_events = True
+            visual_starts.add(round(asset_start, 6))
+    return visual_starts, has_visual_events
+
+
+def _build_optional_fill_anchors(
+    sentences: Sequence[EditedSentence],
+    motion_manifest: StageManifest | None,
+    *,
+    duration: float,
+    basic_only: bool,
+) -> list[_CueAnchor]:
+    optional_fill_anchors: list[_CueAnchor] = []
     for fx_start in _camera_fx_starts(motion_manifest):
         if 0.0 <= fx_start < duration:
             optional_fill_anchors.append(
@@ -506,14 +553,56 @@ def suggest_audio_cues(
                     ["chapter"],
                 )
             )
-    valid_anchors = [
+    return optional_fill_anchors
+
+
+def _valid_cue_anchors(
+    anchors: Sequence[_CueAnchor],
+    *,
+    duration: float,
+    visual_starts: set[float],
+    has_visual_events: bool,
+) -> list[_CueAnchor]:
+    visual_reasons = {
+        "broll_transition",
+        "motion_kpi",
+        "motion_graphic",
+        "motion_perspective",
+        "motion_camera_fx",
+        "motion_block_end",
+        "cut_transition",
+    }
+    return [
         anchor
         for anchor in anchors
         if 0 <= anchor[0] < duration
-        and (anchor[0] >= 0.5 or round(float(anchor[0]), 6) in visual_starts)
-        and (not has_visual_events or anchor[3] in _visual_reasons)
+        and (
+            anchor[0] >= 0.5
+            or round(float(anchor[0]), 6) in visual_starts
+        )
+        and (not has_visual_events or anchor[3] in visual_reasons)
     ]
-    accepted: list[tuple[float, float, SfxCategory, str, list[str]]] = []
+
+
+def _bucket_rank(anchor: _CueAnchor) -> int:
+    reason = str(anchor[3])
+    if reason.startswith("motion_"):
+        return 0
+    if reason == "broll_transition":
+        return 1
+    return 2
+
+
+def _select_bucketed_anchors(
+    valid_anchors: Sequence[_CueAnchor],
+    *,
+    effective_max_sfx: int,
+    duration: float,
+    min_sfx_gap_sec: float,
+    basic_only: bool,
+    has_visual_events: bool,
+) -> list[_CueAnchor]:
+    accepted: list[_CueAnchor] = []
     fallback_categories: tuple[SfxCategory, ...] = (
         BASIC_SFX_CATEGORIES if basic_only else ("whoosh", "click", "ding", "hit")
     )
@@ -526,17 +615,10 @@ def suggest_audio_cues(
             if bucket_start <= anchor[0] < bucket_end
             or (bucket == effective_max_sfx - 1 and anchor[0] == bucket_end)
         ]
-
-        def _bucket_rank(item: tuple) -> int:
-            reason = str(item[3])
-            if reason.startswith("motion_"):
-                return 0
-            if reason == "broll_transition":
-                return 1
-            return 2
-
-        in_bucket.sort(key=lambda item: (-item[1], _bucket_rank(item), item[0]))
-        chosen: tuple[float, float, SfxCategory, str, list[str]] | None = None
+        in_bucket.sort(
+            key=lambda item: (-item[1], _bucket_rank(item), item[0])
+        )
+        chosen: _CueAnchor | None = None
         for anchor in in_bucket:
             if accepted and (anchor[0] - accepted[-1][0] < min_sfx_gap_sec):
                 continue
@@ -561,7 +643,99 @@ def suggest_audio_cues(
                 ["uniform"],
             )
         accepted.append(chosen)
+    return accepted
 
+
+def _next_visual_gap_fill(
+    accepted: Sequence[_CueAnchor],
+    optional_fill_anchors: Sequence[_CueAnchor],
+    *,
+    duration: float,
+    min_visual_gap: float,
+    fallback_categories: Sequence[SfxCategory],
+) -> _CueAnchor | None:
+    starts = sorted(float(item[0]) for item in accepted)
+    gaps: list[tuple[float, float]] = []
+    cursor = 0.0
+    for moment in starts:
+        if moment - cursor > 28.0 + 1e-9:
+            gaps.append((cursor, moment))
+        cursor = max(cursor, moment)
+    if duration - cursor > 28.0 + 1e-9:
+        gaps.append((cursor, duration))
+    if not gaps:
+        return None
+    gap_start, gap_end = max(
+        gaps,
+        key=lambda item: (item[1] - item[0], -item[0]),
+    )
+    midpoint = (gap_start + gap_end) / 2.0
+    optional_candidates = [
+        anchor
+        for anchor in optional_fill_anchors
+        if gap_start + min_visual_gap - 1e-9
+        <= float(anchor[0])
+        <= gap_end - min_visual_gap + 1e-9
+        and all(
+            abs(float(anchor[0]) - float(item[0]))
+            >= max(min_visual_gap, 4.0) - 1e-9
+            for item in accepted
+        )
+    ]
+    if optional_candidates:
+        return min(
+            optional_candidates,
+            key=lambda item: (
+                0 if str(item[3]) == "motion_camera_fx" else 1,
+                abs(float(item[0]) - midpoint),
+                float(item[0]),
+            ),
+        )
+    bias = 0.0
+    if gap_start <= 1e-9:
+        bias = min(32.0, max(0.0, gap_end - min_visual_gap))
+    elif gap_end >= duration - 1e-9:
+        bias = max(gap_start, min(gap_end - 32.0, duration - 0.5))
+    candidate = (
+        bias
+        if bias > 0.0
+        else min(
+            max(midpoint, gap_start + min_visual_gap),
+            gap_end - min_visual_gap,
+        )
+    )
+    if (
+        candidate <= gap_start + min_visual_gap - 1e-9
+        or candidate >= gap_end - min_visual_gap + 1e-9
+        or candidate >= duration - 0.5 - 1e-9
+        or candidate < 0.5
+    ):
+        return None
+    if any(
+        abs(candidate - float(item[0])) < min_visual_gap - 1e-9
+        for item in accepted
+    ):
+        return None
+    return (
+        round(candidate, 3),
+        1.0,
+        fallback_categories[len(accepted) % len(fallback_categories)],
+        "visual_gap_fill",
+        ["visual_gap"],
+    )
+
+
+def _fill_large_visual_gaps(
+    accepted: list[_CueAnchor],
+    valid_anchors: Sequence[_CueAnchor],
+    optional_fill_anchors: Sequence[_CueAnchor],
+    *,
+    duration: float,
+    effective_max_sfx: int,
+    min_sfx_gap_sec: float,
+    has_visual_events: bool,
+    basic_only: bool,
+) -> None:
     min_visual_gap = max(float(min_sfx_gap_sec), 4.0)
     visual_entry_anchors = [
         anchor
@@ -574,108 +748,46 @@ def suggest_audio_cues(
             "motion_perspective",
         }
     ]
-    if has_visual_events and visual_entry_anchors:
-        for anchor in sorted(
-            visual_entry_anchors,
-            key=lambda item: (float(item[0]), str(item[3])),
-        ):
-            if len(accepted) >= effective_max_sfx:
-                break
-            anchor_start = float(anchor[0])
-            if any(
-                abs(anchor_start - float(item[0])) < min_visual_gap - 1e-9
-                for item in accepted
-            ):
-                continue
-            accepted.append(anchor)
-    if has_visual_events and (
-        optional_fill_anchors or len(visual_entry_anchors) >= 3
+    if not has_visual_events:
+        return
+    for anchor in sorted(
+        visual_entry_anchors,
+        key=lambda item: (float(item[0]), str(item[3])),
     ):
-        fill_trigger_gap = 28.0
-        fill_target_gap = 32.0
-        while len(accepted) < effective_max_sfx:
-            starts = sorted(float(item[0]) for item in accepted)
-            gaps: list[tuple[float, float]] = []
-            cursor = 0.0
-            for moment in starts:
-                if moment - cursor > fill_trigger_gap + 1e-9:
-                    gaps.append((cursor, moment))
-                cursor = max(cursor, moment)
-            if duration - cursor > fill_trigger_gap + 1e-9:
-                gaps.append((cursor, duration))
-            if not gaps:
-                break
-            gap_start, gap_end = max(
-                gaps,
-                key=lambda item: (item[1] - item[0], -item[0]),
-            )
-            midpoint = (gap_start + gap_end) / 2.0
-            optional_candidates = [
-                anchor
-                for anchor in optional_fill_anchors
-                if gap_start + min_visual_gap - 1e-9
-                <= float(anchor[0])
-                <= gap_end - min_visual_gap + 1e-9
-                and all(
-                    abs(float(anchor[0]) - float(item[0]))
-                    >= max(min_visual_gap, 4.0) - 1e-9
-                    for item in accepted
-                )
-            ]
-            if optional_candidates:
-                chosen_fill = min(
-                    optional_candidates,
-                    key=lambda item: (
-                        0 if str(item[3]) == "motion_camera_fx" else 1,
-                        abs(float(item[0]) - midpoint),
-                        float(item[0]),
-                    ),
-                )
-                accepted.append(chosen_fill)
-                continue
-            bias = 0.0
-            if gap_start <= 1e-9:
-                bias = min(
-                    fill_target_gap,
-                    max(0.0, gap_end - min_visual_gap),
-                )
-            elif gap_end >= duration - 1e-9:
-                bias = max(
-                    gap_start,
-                    min(gap_end - fill_target_gap, duration - 0.5),
-                )
-            candidate = (
-                bias
-                if bias > 0.0
-                else min(
-                    max(midpoint, gap_start + min_visual_gap),
-                    gap_end - min_visual_gap,
-                )
-            )
-            if (
-                candidate <= gap_start + min_visual_gap - 1e-9
-                or candidate >= gap_end - min_visual_gap + 1e-9
-                or candidate >= duration - 0.5 - 1e-9
-                or candidate < 0.5
-            ):
-                break
-            if any(
-                abs(candidate - float(item[0])) < min_visual_gap - 1e-9
-                for item in accepted
-            ):
-                break
-            accepted.append(
-                (
-                    round(candidate, 3),
-                    1.0,
-                    fallback_categories[
-                        len(accepted) % len(fallback_categories)
-                    ],
-                    "visual_gap_fill",
-                    ["visual_gap"],
-                )
-            )
+        if len(accepted) >= effective_max_sfx:
+            break
+        anchor_start = float(anchor[0])
+        if any(
+            abs(anchor_start - float(item[0])) < min_visual_gap - 1e-9
+            for item in accepted
+        ):
+            continue
+        accepted.append(anchor)
+    if not (optional_fill_anchors or len(visual_entry_anchors) >= 3):
+        return
+    fallback_categories: tuple[SfxCategory, ...] = (
+        BASIC_SFX_CATEGORIES if basic_only else ("whoosh", "click", "ding", "hit")
+    )
+    while len(accepted) < effective_max_sfx:
+        chosen = _next_visual_gap_fill(
+            accepted,
+            optional_fill_anchors,
+            duration=duration,
+            min_visual_gap=min_visual_gap,
+            fallback_categories=fallback_categories,
+        )
+        if chosen is None:
+            break
+        accepted.append(chosen)
 
+
+def _build_sfx_cues(
+    accepted: Sequence[_CueAnchor],
+    *,
+    duration: float,
+    hide_v1: bool,
+    last_visual_end: float | None,
+) -> list[AudioCueSuggestion]:
     sfx_cues = [
         AudioCueSuggestion(
             start_sec=start,
@@ -697,4 +809,79 @@ def suggest_audio_cues(
         sfx_cues = [
             cue for cue in sfx_cues if cue.start_sec <= last_visual_end
         ]
+    return sfx_cues
+
+
+def suggest_audio_cues(
+    transcript: EditedTranscript,
+    *,
+    base_timeline: BaseTimeline | None = None,
+    broll_manifest: StageManifest | None = None,
+    motion_manifest: StageManifest | None = None,
+    captions_plan_path: Path | None = None,
+    max_sfx: int = 10,
+    min_sfx_gap_sec: float = 6.0,
+    basic_only: bool = True,
+    occupancy: TimelineOccupancy | None = None,
+    hide_v1: bool = False,
+) -> list[AudioCueSuggestion]:
+    """Suggest one music bed plus spaced SFX cues from timeline signals.
+
+    With ``basic_only=True`` (default) SFX use only whoosh/click/pop/
+    hit. When B-roll/motion manifests contain approved events, cues
+    land exclusively on real visual-change anchors (never invented
+    midpoints) and events before 0.5 s are ignored unless a V2/V3
+    overlay actually starts there.
+    """
+    gap_sec = float(min_sfx_gap_sec)
+    if not math.isfinite(gap_sec) or gap_sec < 0:
+        raise ValueError("invalid_min_gap")
+    min_sfx_gap_sec = gap_sec
+    duration = float(transcript.edited_duration_sec)
+    if not math.isfinite(duration) or duration <= 0:
+        return []
+    music = _music_bed_cue(duration)
+    effective_max_sfx = min(max_sfx, 200)
+    last_visual_end: float | None = None
+    if hide_v1:
+        proportional = max(4, min(16, int(duration // 45)))
+        effective_max_sfx = min(max_sfx, proportional) if max_sfx > 0 else proportional
+        effective_max_sfx = min(effective_max_sfx, 200)
+        visual_ends = _visual_end_times(broll_manifest, motion_manifest)
+        last_visual_end = max(visual_ends) if visual_ends else None
+    if max_sfx <= 0 and not hide_v1:
+        return [music]
+    if hide_v1 and effective_max_sfx <= 0:
+        return [music]
+    sentences = sorted(transcript.sentences, key=lambda item: item.edited_start_sec)
+    anchors = _collect_transcript_anchors(sentences, basic_only=basic_only)
+    v3_windows = _resolve_v3_windows(occupancy, motion_manifest)
+    anchors.extend(_collect_broll_anchors(broll_manifest, v3_windows))
+    anchors.extend(_motion_visual_anchors(motion_manifest, basic_only=basic_only))
+    anchors.extend(_captions_plan_anchors(captions_plan_path))
+    anchors.extend(_collect_cut_transition_anchors(base_timeline))
+    visual_starts, has_visual_events = _visual_event_starts(
+        broll_manifest, motion_manifest
+    )
+    optional_fill_anchors = _build_optional_fill_anchors(
+        sentences, motion_manifest, duration=duration, basic_only=basic_only
+    )
+    valid_anchors = _valid_cue_anchors(
+        anchors, duration=duration, visual_starts=visual_starts,
+        has_visual_events=has_visual_events,
+    )
+    accepted = _select_bucketed_anchors(
+        valid_anchors, effective_max_sfx=effective_max_sfx, duration=duration,
+        min_sfx_gap_sec=min_sfx_gap_sec, basic_only=basic_only,
+        has_visual_events=has_visual_events,
+    )
+    _fill_large_visual_gaps(
+        accepted, valid_anchors, optional_fill_anchors, duration=duration,
+        effective_max_sfx=effective_max_sfx, min_sfx_gap_sec=min_sfx_gap_sec,
+        has_visual_events=has_visual_events, basic_only=basic_only,
+    )
+    sfx_cues = _build_sfx_cues(
+        accepted, duration=duration, hide_v1=hide_v1,
+        last_visual_end=last_visual_end,
+    )
     return [music, *sfx_cues]

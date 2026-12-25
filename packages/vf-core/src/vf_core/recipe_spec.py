@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 from typing import Literal
 
@@ -50,7 +51,7 @@ class RecipeSpecError(ValueError):
 class RecipeSpec(BaseModel):
     """Structured metadata block embedded at the top of ``recipes/*.md``."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     schema_version: Literal[1] = 1
     slug: str = Field(pattern=_SLUG_RE)
@@ -137,6 +138,11 @@ class RecipeSpec(BaseModel):
 
     @model_validator(mode="after")
     def _validate_gain_relations(self) -> RecipeSpec:
+        if not (
+            math.isfinite(self.music_duck_gain_db)
+            and math.isfinite(self.music_base_gain_db)
+        ):
+            raise ValueError("invalid_music_gain_db")
         if self.music_duck_gain_db > self.music_base_gain_db:
             raise ValueError("music_duck_gain_db_must_not_exceed_base_gain_db")
         return self

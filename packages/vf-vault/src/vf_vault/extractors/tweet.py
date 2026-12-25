@@ -544,13 +544,19 @@ def download_image_as_data_uri(
     url: str, max_bytes: int = 10 * 1024 * 1024
 ) -> str | None:
     """Baixa uma imagem em stream com limite de bytes e retorna data URI, ou None."""
+    try:
+        max_bytes_value = int(max_bytes)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError("max_bytes deve ser > 0") from exc
+    if max_bytes_value <= 0:
+        raise ValueError("max_bytes deve ser > 0")
     candidate = str(url).strip()
     if not candidate:
         return None
     if candidate.startswith("data:"):
         return candidate
     local = Path(candidate)
-    if not candidate.startswith(("http://", "https://")) and local.exists():
+    if not candidate.startswith(("http://", "https://")) and local.is_file():
         mime = "image/png"
         suffix = local.suffix.lower()
         if suffix in (".jpg", ".jpeg"):
@@ -559,19 +565,31 @@ def download_image_as_data_uri(
             mime = "image/webp"
         elif suffix == ".gif":
             mime = "image/gif"
-        encoded_local = base64.b64encode(local.read_bytes()).decode("ascii")
+        try:
+            if local.stat().st_size > max_bytes_value:
+                return None
+            local_payload = local.read_bytes()
+        except OSError:
+            return None
+        if len(local_payload) > max_bytes_value:
+            return None
+        encoded_local = base64.b64encode(local_payload).decode("ascii")
         return f"data:{mime};base64,{encoded_local}"
     try:
         with (
             build_http_client(timeout=10.0) as client,
             client.stream("GET", candidate) as response,
         ):
+            if not str(response.url).lower().startswith(
+                ("http://", "https://")
+            ):
+                return None
             if response.status_code != 200:
                 return None
             length_header = response.headers.get("content-length")
             if length_header is not None:
                 try:
-                    if int(length_header) > int(max_bytes):
+                    if int(length_header) > max_bytes_value:
                         return None
                 except ValueError:
                     pass
@@ -584,9 +602,9 @@ def download_image_as_data_uri(
                 if not chunk:
                     continue
                 data.extend(chunk)
-                if len(data) > int(max_bytes):
+                if len(data) > max_bytes_value:
                     return None
-    except Exception:
+    except (httpx.HTTPError, OSError, ValueError, RuntimeError):
         return None
     if not data:
         return None

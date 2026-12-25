@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 from pathlib import Path
 from typing import Any
 
@@ -25,9 +26,21 @@ def _parse_range(raw: str) -> dict[str, Any]:
     parts = raw.split(":")
     if len(parts) not in {2, 3}:
         raise ValueError(f"invalid range: {raw!r}; use START:END[:PRESET]")
+    start_sec = float(parts[0])
+    end_sec = float(parts[1])
+    if (
+        not math.isfinite(start_sec)
+        or not math.isfinite(end_sec)
+        or start_sec < 0.0
+        or end_sec <= start_sec
+    ):
+        raise ValueError(
+            f"invalid range: {raw!r}; use START:END[:PRESET] "
+            "with finite 0 <= START < END"
+        )
     payload: dict[str, Any] = {
-        "start_sec": float(parts[0]),
-        "end_sec": float(parts[1]),
+        "start_sec": start_sec,
+        "end_sec": end_sec,
     }
     if len(parts) == 3 and parts[2]:
         payload["preset"] = parts[2]
@@ -294,8 +307,8 @@ def main(argv: list[str] | None = None) -> int:
                 theme_path=args.theme_path,
                 channel_profile=args.channel_profile,
                 allow_over_broll=args.allow_over_broll,
-                caption_size=args.caption_size or None,
-                caption_position=args.caption_position or None,
+                caption_size=args.caption_size,
+                caption_position=args.caption_position,
                 size_rotation=[
                     item.strip() for item in args.size_rotation.split(",") if item.strip()
                 ],
@@ -308,14 +321,21 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "replay":
         try:
             replayed = replay_captions_project(Path(args.job_state))
-        except ValueError as exc:
+        except (OSError, ValueError) as exc:
+            error_code = (
+                str(exc)
+                if isinstance(exc, ValueError) and str(exc).strip()
+                else "captions_replay_spec_missing"
+            )
             return _print(
                 {
                     "ok": False,
-                    "error_code": str(exc),
+                    "error_code": error_code,
+                    "message": str(exc),
                     "fix_hint": (
-                        "Gere as legendas uma vez para gravar o "
-                        "replay_spec em manifests/captions.json."
+                        "Confira o caminho do job_state.json e gere as "
+                        "legendas uma vez para gravar o replay_spec em "
+                        "manifests/captions.json."
                     ),
                 }
             )

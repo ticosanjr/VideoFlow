@@ -12,6 +12,7 @@ configure_mcp_stdio_guard_if_server(("vf-audio-mcp",), module_name=__name__)
 
 import argparse
 import json
+import math
 import sys
 from pathlib import Path
 from typing import Any, Literal
@@ -30,6 +31,7 @@ from vf_core.contracts import (
 )
 from vf_core.env import configure_clean_cli, load_workspace_env
 from vf_core.envelope import BaseTimeline, base_timeline_from_video
+from vf_core.ffmpeg import CoreMediaError
 from vf_core.mcp_common import (
     base_media_health,
     build_tool_guard,
@@ -42,7 +44,12 @@ from vf_core.workspace import resolve_project_root
 
 from . import __version__
 from .cues import suggest_audio_cues
-from .models import MusicPlacement, SfxPlacement
+from .models import (
+    DuckingMode,
+    MusicPlacement,
+    SfxPlacement,
+    VoicePolishPreset,
+)
 from .pipeline import apply_audio_project, render_audio_kdenlive
 from .providers import (
     cleanup_unused_audio_pool,
@@ -192,32 +199,75 @@ def _load_transcript(
     return transcript, None, None
 
 
+def _warn_optional_json_failure(
+    warning: str,
+    path: Path,
+    exc: Exception,
+    **extra: Any,
+) -> None:
+    print(
+        json.dumps(
+            {
+                "warning": warning,
+                "path": str(path),
+                "error": f"{type(exc).__name__}: {exc}",
+                **extra,
+            },
+            ensure_ascii=False,
+        ),
+        file=sys.stderr,
+    )
+
+
 def _load_base_timeline(
     job: JobState | None,
     job_path: Path | None,
     video_path: str,
 ) -> BaseTimeline | None:
-    try:
-        if job is not None and job_path is not None:
-            if job.base_timeline_path:
-                return read_json_model(
-                    _resolve_from(
-                        job_path.parent,
-                        job.base_timeline_path,
-                        project_dir=job.project_dir,
-                    ),
-                    BaseTimeline,
-                )
-            source = _resolve_from(
+    if job is not None and job_path is not None:
+        if job.base_timeline_path:
+            path = _resolve_from(
                 job_path.parent,
-                job.base_video or job.source_video,
+                job.base_timeline_path,
                 project_dir=job.project_dir,
             )
+            try:
+                return read_json_model(path, BaseTimeline)
+            except (OSError, ValueError, CoreMediaError) as exc:
+                if path.exists():
+                    _warn_optional_json_failure(
+                        "base_timeline_load_failed",
+                        path,
+                        exc,
+                    )
+                return None
+        source = _resolve_from(
+            job_path.parent,
+            job.base_video or job.source_video,
+            project_dir=job.project_dir,
+        )
+        try:
             return base_timeline_from_video(source)
-        if video_path:
-            return base_timeline_from_video(Path(video_path).expanduser().resolve())
-    except Exception:
-        return None
+        except (OSError, ValueError, CoreMediaError) as exc:
+            if source.exists():
+                _warn_optional_json_failure(
+                    "base_timeline_load_failed",
+                    source,
+                    exc,
+                )
+            return None
+    if video_path:
+        source = Path(video_path).expanduser().resolve()
+        try:
+            return base_timeline_from_video(source)
+        except (OSError, ValueError, CoreMediaError) as exc:
+            if source.exists():
+                _warn_optional_json_failure(
+                    "base_timeline_load_failed",
+                    source,
+                    exc,
+                )
+            return None
     return None
 
 
@@ -231,17 +281,59 @@ def _load_manifest(
     raw = job.manifests.get(stage)
     if not raw:
         return None
+    path = _resolve_from(
+        job_path.parent,
+        raw,
+        project_dir=job.project_dir,
+    )
     try:
-        return read_json_model(
-            _resolve_from(
-                job_path.parent,
-                raw,
-                project_dir=job.project_dir,
-            ),
-            StageManifest,
-        )
-    except Exception:
+        return read_json_model(path, StageManifest)
+    except (OSError, ValueError, CoreMediaError) as exc:
+        if path.exists():
+            _warn_optional_json_failure(
+                "manifest_load_failed",
+                path,
+                exc,
+                stage=stage,
+            )
         return None
+
+
+def _validate_search_numeric_params(
+    *,
+    limit: int,
+    min_score: float,
+    cooldown_window: int,
+    min_duration_sec: float | None,
+    max_duration_sec: float | None,
+    max_workers: int | None = None,
+) -> None:
+    if int(limit) < 0:
+        raise ValueError("validation_error")
+    if not math.isfinite(float(min_score)) or not (0.0 <= float(min_score) <= 1.0):
+        raise ValueError("validation_error")
+    if int(cooldown_window) < 0:
+        raise ValueError("validation_error")
+    if max_workers is not None and int(max_workers) < 1:
+        raise ValueError("validation_error")
+    for value in (min_duration_sec, max_duration_sec):
+        if value is not None and not math.isfinite(float(value)):
+            raise ValueError("validation_error")
+
+
+def _validate_batch_entry_numeric_params(
+    queries: list[dict[str, Any]] | list[str],
+) -> None:
+    for entry in queries:
+        if not isinstance(entry, dict):
+            continue
+        for key in ("min_duration_sec", "max_duration_sec"):
+            value = entry.get(key)
+            if value is not None and not math.isfinite(float(value)):
+                raise ValueError("validation_error")
+        raw_limit = entry.get("limit")
+        if raw_limit is not None and int(raw_limit) < 0:
+            raise ValueError("validation_error")
 
 
 def _find_captions_plan(
@@ -392,6 +484,13 @@ def audio_search_impl(
     vault_data_dir: str = "",
 ) -> dict[str, Any]:
     """Search Vault-only (or explicitly opted-in online) audio."""
+    _validate_search_numeric_params(
+        limit=limit,
+        min_score=min_score,
+        cooldown_window=cooldown_window,
+        min_duration_sec=min_duration_sec,
+        max_duration_sec=max_duration_sec,
+    )
     load_workspace_env()
     effective_min = min_duration_sec
     effective_local = local_audio_dir
@@ -588,6 +687,15 @@ def audio_search_batch_impl(
     vault_data_dir: str = "",
 ) -> dict[str, Any]:
     """Search several music/SFX queries in parallel sharing one catalog."""
+    _validate_search_numeric_params(
+        limit=limit,
+        min_score=min_score,
+        cooldown_window=cooldown_window,
+        min_duration_sec=min_duration_sec,
+        max_duration_sec=max_duration_sec,
+        max_workers=max_workers,
+    )
+    _validate_batch_entry_numeric_params(queries)
     load_workspace_env()
     effective_min = min_duration_sec
     effective_local = local_audio_dir
@@ -604,6 +712,7 @@ def audio_search_batch_impl(
                 profile=_profile,
                 min_duration_sec=min_duration_sec,
             )
+    _validate_batch_entry_numeric_params(effective_queries)
     results, warnings = search_audio_batch(
         effective_queries,
         Path(output_dir),
@@ -730,8 +839,8 @@ def audio_apply_impl(
     music_tracks: list[dict[str, Any]] | None = None,
     crossfade_sec: float = 2.0,
     sfx: list[dict[str, Any]] | None = None,
-    voice_polish: str | None = None,
-    ducking_mode: str | None = None,
+    voice_polish: VoicePolishPreset | None = None,
+    ducking_mode: DuckingMode | None = None,
     normalize_dialogue: bool = True,
     dialogue_target_lufs: float = -16.0,
     dialogue_mode: Literal["auto", "track_gain", "normalized_wav"] = "auto",
@@ -742,6 +851,17 @@ def audio_apply_impl(
     shared_cache_dir: str = "",
 ) -> dict[str, Any]:
     """Apply dialogue gain, ducked music and SFX without generating MP4."""
+    if voice_polish is not None and voice_polish not in {
+        "off",
+        "clean",
+        "broadcast",
+    }:
+        raise ValueError("validation_error")
+    if ducking_mode is not None and ducking_mode not in {
+        "standard",
+        "tight_adaptive",
+    }:
+        raise ValueError("validation_error")
     result = apply_audio_project(
         output_dir=Path(output_dir),
         job_state_path=(Path(job_state_path) if job_state_path else None),
@@ -751,8 +871,8 @@ def audio_apply_impl(
         music_tracks=music_tracks,
         crossfade_sec=crossfade_sec,
         sfx=sfx or (),
-        voice_polish=voice_polish,  # type: ignore[arg-type]
-        ducking_mode=ducking_mode,  # type: ignore[arg-type]
+        voice_polish=voice_polish,
+        ducking_mode=ducking_mode,
         normalize_dialogue=normalize_dialogue,
         dialogue_target_lufs=dialogue_target_lufs,
         dialogue_mode=dialogue_mode,
@@ -775,8 +895,8 @@ def audio_apply(
     music_tracks: list[MusicPlacement] | None = None,
     crossfade_sec: float = 2.0,
     sfx: list[SfxPlacement] | None = None,
-    voice_polish: str | None = None,
-    ducking_mode: str | None = None,
+    voice_polish: VoicePolishPreset | None = None,
+    ducking_mode: DuckingMode | None = None,
     normalize_dialogue: bool = True,
     dialogue_target_lufs: float = -16.0,
     dialogue_mode: Literal["auto", "track_gain", "normalized_wav"] = "auto",

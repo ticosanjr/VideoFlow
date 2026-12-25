@@ -8,8 +8,10 @@ import io
 import mimetypes
 import os
 import subprocess
+import sys
 import tempfile
 import threading
+import urllib.error
 import urllib.request
 from collections.abc import Iterable
 from datetime import UTC, datetime
@@ -20,7 +22,12 @@ from uuid import uuid4
 
 from PIL import Image
 from pydantic import BaseModel, ConfigDict, Field
-from vf_core.ffmpeg import find_ffmpeg, probe_media, probe_webm_has_alpha
+from vf_core.ffmpeg import (
+    find_ffmpeg,
+    kill_process_tree,
+    probe_media,
+    probe_webm_has_alpha,
+)
 
 from ..models import MotionRenderError
 
@@ -156,12 +163,24 @@ def download_image_as_data_uri(
             headers={"User-Agent": "Mozilla/5.0 (vf-mograph)"},
         )
         with urllib.request.urlopen(request, timeout=10.0) as response:
+            geturl = getattr(response, "geturl", None)
+            if callable(geturl):
+                final_url = str(geturl() or "").strip().lower()
+            else:
+                final_url = candidate.lower()
+            if not final_url.startswith(("http://", "https://")):
+                return None
             content_type = str(response.headers.get("Content-Type", ""))
             mime = content_type.split(";")[0].strip().lower()
             if not mime.startswith("image/"):
                 return None
             data = response.read(int(max_bytes) + 1)
-    except Exception:  # noqa: BLE001 - optional remote media
+    except (
+        urllib.error.URLError,
+        OSError,
+        TimeoutError,
+        ValueError,
+    ):
         return None
     if not data or len(data) > int(max_bytes):
         return None
@@ -303,6 +322,20 @@ def _png_frame_has_visible_pixels(frame: bytes) -> bool:
         raise MediaProcessingError("frame PNG inválido") from exc
 
 
+def _stop_png_encoder_process(
+    process: subprocess.Popen[bytes] | None,
+) -> None:
+    if process is None or process.poll() is not None:
+        return
+    try:
+        kill_process_tree(process)
+    except AttributeError:
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            process.kill()
+    with contextlib.suppress(OSError, subprocess.SubprocessError):
+        process.wait(timeout=5)
+
+
 def encode_png_stream(
     frames: Iterable[bytes],
     output_path: Path,
@@ -353,12 +386,19 @@ def encode_png_stream(
         frame_count = 0
         visible_frame_found = not alpha
         try:
-            proc = subprocess.Popen(
-                cmd,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.DEVNULL,
-                stderr=stderr_file,
-            )
+            popen_kwargs: dict[str, Any] = {
+                "stdin": subprocess.PIPE,
+                "stdout": subprocess.DEVNULL,
+                "stderr": stderr_file,
+            }
+            if sys.platform == "win32":
+                popen_kwargs["creationflags"] = (
+                    getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                    | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                )
+            else:
+                popen_kwargs["start_new_session"] = True
+            proc = subprocess.Popen(cmd, **popen_kwargs)
             assert proc.stdin is not None
             for frame in frames:
                 if not frame:
@@ -372,9 +412,15 @@ def encode_png_stream(
                 try:
                     proc.stdin.write(frame_bytes)
                 except BrokenPipeError as exc:
-                    with contextlib.suppress(Exception):
+                    with contextlib.suppress(
+                        OSError,
+                        subprocess.SubprocessError,
+                    ):
                         proc.stdin.close()
-                    with contextlib.suppress(Exception):
+                    with contextlib.suppress(
+                        OSError,
+                        subprocess.SubprocessError,
+                    ):
                         proc.wait(timeout=10)
                     detail = _read_tail(stderr_file)
                     message = "ffmpeg encerrou antes de receber todos os frames"
@@ -390,7 +436,10 @@ def encode_png_stream(
             try:
                 proc.stdin.close()
             except BrokenPipeError as exc:
-                with contextlib.suppress(Exception):
+                with contextlib.suppress(
+                    OSError,
+                    subprocess.SubprocessError,
+                ):
                     proc.wait(timeout=10)
                 detail = _read_tail(stderr_file)
                 message = "ffmpeg encerrou antes de receber todos os frames"
@@ -403,13 +452,13 @@ def encode_png_stream(
             if return_code != 0:
                 detail = _read_tail(stderr_file)
                 raise MediaProcessingError(f"ffmpeg falhou (exit {return_code}): {detail}")
-        except BaseException:
-            if proc is not None and proc.poll() is None:
-                with contextlib.suppress(Exception):
-                    proc.kill()
-                with contextlib.suppress(Exception):
-                    proc.wait(timeout=5)
+        except BaseException as exc:
+            _stop_png_encoder_process(proc)
             tmp_path.unlink(missing_ok=True)
+            if isinstance(exc, subprocess.TimeoutExpired):
+                raise MediaProcessingError(
+                    "ffmpeg timeout ao codificar stream PNG"
+                ) from exc
             raise
     try:
         if alpha and alpha_format == "webm":

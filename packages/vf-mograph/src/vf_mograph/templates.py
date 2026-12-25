@@ -6,6 +6,7 @@ import html
 import json
 import math
 import re
+from collections.abc import Callable
 from typing import Any
 
 from vf_core.contracts import AspectPreset, safe_area_for
@@ -182,6 +183,15 @@ def _esc(value: Any) -> str:
     return html.escape(str(value), quote=True)
 
 
+def _js_json(value: Any) -> str:
+    return (
+        json.dumps(value, ensure_ascii=False)
+        .replace("</", "<\\/")
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
+    )
+
+
 def _safe_color(value: Any) -> str:
     text = str(value or "")
     return text if _COLOR_RE.match(text) else "#FFD60A"
@@ -199,8 +209,18 @@ def _accent_for(params: dict[str, Any], theme: BrandTheme | None) -> str:
     if isinstance(raw, str) and _COLOR_RE.match(raw):
         return raw
     if theme is not None:
-        return theme.accent_color
+        theme_accent = str(theme.accent_color or "")
+        if _COLOR_RE.match(theme_accent):
+            return theme_accent
     return "#FFD60A"
+
+
+def _secondary_for(theme: BrandTheme | None) -> str:
+    if theme is not None:
+        theme_secondary = str(theme.secondary_color or "")
+        if _COLOR_RE.match(theme_secondary):
+            return theme_secondary
+    return "#22D3EE"
 
 
 def _theme_css(theme: BrandTheme) -> str:
@@ -218,14 +238,18 @@ def _theme_css(theme: BrandTheme) -> str:
         if _FONT_RE.match(theme.font_family)
         else "Segoe UI, Arial, sans-serif"
     )
+    accent = str(theme.accent_color or "")
+    secondary = str(theme.secondary_color or "")
+    text_color = str(theme.text_color or "")
+    muted_color = str(theme.muted_color or "")
     return (
         ":root{"
-        f"--vf-accent:{theme.accent_color};"
-        f"--vf-accent-2:{theme.secondary_color};"
+        f"--vf-accent:{accent if _COLOR_RE.match(accent) else '#38BDF8'};"
+        f"--vf-accent-2:{secondary if _COLOR_RE.match(secondary) else '#22D3EE'};"
         f"--vf-bg:{bg};"
         f"--vf-border:{border};"
-        f"--vf-text:{theme.text_color};"
-        f"--vf-muted:{theme.muted_color};"
+        f"--vf-text:{text_color if _COLOR_RE.match(text_color) else '#F8FAFC'};"
+        f"--vf-muted:{muted_color if _COLOR_RE.match(muted_color) else '#94A3B8'};"
         f"--vf-font:{font};"
         "}"
         "body{font-family:var(--vf-font);color:var(--vf-text);}"
@@ -357,11 +381,11 @@ def _kpi_counter(params: dict[str, Any], theme: BrandTheme | None = None) -> tup
         "</div>"
     )
     script = (
-        "const FROM=" + json.dumps(value_from)
-        + ",TO=" + json.dumps(value_to)
-        + ",DEC=" + json.dumps(decimals)
-        + ",PRE=" + json.dumps(str(params.get("prefix", "")))
-        + ",SUF=" + json.dumps(str(params.get("suffix", ""))) + ";\n"
+        "const FROM=" + _js_json(value_from)
+        + ",TO=" + _js_json(value_to)
+        + ",DEC=" + _js_json(decimals)
+        + ",PRE=" + _js_json(str(params.get("prefix", "")))
+        + ",SUF=" + _js_json(str(params.get("suffix", ""))) + ";\n"
         + "window.__vfSetTime = function(t) {"
         + "var p = __vfEaseOut(t / 1.4);"
         + "var v = FROM + (TO - FROM) * p;"
@@ -398,10 +422,10 @@ def _bar_chart(params: dict[str, Any], theme: BrandTheme | None = None) -> tuple
                 ),
             }
         )
-    rows = ""
+    row_parts: list[str] = []
     for index, bar in enumerate(cleaned):
         pct = (abs(bar["value"]) / maximum * 100.0) if maximum > 0 else 0.0
-        rows += (
+        row_parts.append(
             '<div class="bar-row"><div class="bar-label">'
             + bar["label"]
             + '</div><div class="bar-track"><div class="bar-fill" id="bar'
@@ -413,13 +437,14 @@ def _bar_chart(params: dict[str, Any], theme: BrandTheme | None = None) -> tuple
             + "</div></div>"
         )
         bar["pct"] = pct
+    rows = "".join(row_parts)
     body = (
         '<div class="chart"><div class="chart-title">'
         + _esc(params.get("title", ""))
         + "</div>" + rows + "</div>"
     )
     script = (
-        "const PCTS=" + json.dumps([bar["pct"] for bar in cleaned]) + ";\n"
+        "const PCTS=" + _js_json([bar["pct"] for bar in cleaned]) + ";\n"
         + "window.__vfSetTime = function(t) {"
         + "for (var i = 0; i < PCTS.length; i++) {"
         + "var p = __vfEaseOut((t - i * 0.15) / 0.9);"
@@ -444,7 +469,7 @@ def _lower_third(
         + "</div></div></div>"
     )
     script = (
-        "const DUR=" + json.dumps(float(duration)) + ";\n"
+        "const DUR=" + _js_json(float(duration)) + ";\n"
         + "window.__vfSetTime = function(t) {"
         + "var p = __vfInOut(t, DUR);"
         + "var el = document.getElementById('lt');"
@@ -614,7 +639,7 @@ def _line_chart(
     if not isinstance(points, list) or len(points) < 2:
         raise ValueError("line_chart_requires_two_points")
     accent = _accent_for(params, theme)
-    secondary = theme.secondary_color if theme else "#22D3EE"
+    secondary = _secondary_for(theme)
     cleaned: list[tuple[str, float]] = []
     for point in points:
         if not isinstance(point, dict):
@@ -632,11 +657,11 @@ def _line_chart(
         y = height_vb - pad - ((value - low) / span) * (height_vb - 2 * pad)
         coords.append((x, y))
     polyline_points = " ".join(f"{x:.1f},{y:.1f}" for x, y in coords)
-    elements = ""
+    element_parts: list[str] = []
     for index, ((label, value), (x, y)) in enumerate(
         zip(cleaned, coords, strict=True)
     ):
-        elements += (
+        element_parts.append(
             f'<circle id="pt{index}" cx="{x:.1f}" cy="{y:.1f}" r="7" '
             f'fill="{secondary}"/>'
             f'<text x="{x:.1f}" y="{y - 16:.1f}" text-anchor="middle" '
@@ -644,6 +669,7 @@ def _line_chart(
             f'<text x="{x:.1f}" y="{height_vb - 8}" text-anchor="middle" '
             f'font-size="26" fill="#94A3B8">{label}</text>'
         )
+    elements = "".join(element_parts)
     body = (
         '<div class="card wide-card" id="lineCard">'
         '<div class="kicker">' + _esc(params.get("kicker", "")) + "</div>"
@@ -658,7 +684,7 @@ def _line_chart(
         "</div>"
     )
     script = (
-        "const N=" + json.dumps(len(cleaned)) + ";\n"
+        "const N=" + _js_json(len(cleaned)) + ";\n"
         + "window.__vfSetTime = function(t) {"
         + "var p = __vfEaseOut(t / 1.1);"
         + "var line = document.getElementById('linePath');"
@@ -697,12 +723,12 @@ def _donut_chart(
     if total <= 0:
         raise ValueError("donut_chart_positive_values_required")
     accent = _accent_for(params, theme)
-    secondary = theme.secondary_color if theme else "#22D3EE"
+    secondary = _secondary_for(theme)
     palette = [accent, secondary, "#FACC15", "#EC4899", "#A3E635"]
 
     circumference = 2 * math.pi * 130
-    arcs = ""
-    legend = ""
+    arc_parts: list[str] = []
+    legend_parts: list[str] = []
     start_frac = 0.0
     for index, item in enumerate(cleaned):
         frac = item["value"] / total if total else 0.0
@@ -714,13 +740,13 @@ def _donut_chart(
         )
         dash = max(0.0, frac * circumference - 6)
         offset = circumference * 0.25 - start_frac * circumference
-        arcs += (
+        arc_parts.append(
             f'<circle cx="180" cy="180" r="130" fill="none" '
             f'stroke="{color}" stroke-width="52" '
             f'stroke-dasharray="{dash:.1f} {circumference - dash:.1f}" '
             f'stroke-dashoffset="{offset:.1f}"/>'
         )
-        legend += (
+        legend_parts.append(
             '<span><span class="legend-dot" style="background:'
             + color
             + '"></span>'
@@ -728,6 +754,8 @@ def _donut_chart(
             + f' ({frac * 100:.0f}%)</span>'
         )
         start_frac += frac
+    arcs = "".join(arc_parts)
+    legend = "".join(legend_parts)
     body = (
         '<div class="card wide-card" id="donutCard">'
         '<div class="chart-title">' + _esc(params.get("title", "")) + "</div>"
@@ -762,18 +790,19 @@ def _comparison_table(
     if winner not in {"left", "right", "none"}:
         winner = "none"
     rows_data = params.get("rows")
-    rows = ""
+    row_parts: list[str] = []
     if isinstance(rows_data, list):
         for row in rows_data:
             if not isinstance(row, dict):
                 continue
             left_cls = ' class="win"' if winner == "left" else ""
             right_cls = ' class="win"' if winner == "right" else ""
-            rows += (
+            row_parts.append(
                 "<tr><td>" + _esc(row.get("criterion", "")) + "</td>"
                 + f"<td{left_cls}>" + _esc(row.get("left", "")) + "</td>"
                 + f"<td{right_cls}>" + _esc(row.get("right", "")) + "</td></tr>"
             )
+    rows = "".join(row_parts)
     body = (
         '<div class="card wide-card" id="compareCard">'
         '<div class="chart-title">' + _esc(params.get("title", "")) + "</div>"
@@ -802,25 +831,26 @@ def _timeline_steps(
     steps = params.get("steps")
     if not isinstance(steps, list) or not (2 <= len(steps) <= 5):
         raise ValueError("invalid_template_param:timeline_steps:steps")
-    blocks = ""
+    block_parts: list[str] = []
     for index, step in enumerate(steps):
         if not isinstance(step, dict):
             raise ValueError("invalid_template_param:timeline_steps:steps")
         alt = " alt" if index % 2 else ""
-        blocks += (
+        block_parts.append(
             f'<div class="step{alt}" id="step{index}">'
             '<div class="step-dot"></div>'
             '<div class="step-title">' + _esc(step.get("title", "")) + "</div>"
             '<div class="step-sub">' + _esc(step.get("subtitle", "")) + "</div>"
             "</div>"
         )
+    blocks = "".join(block_parts)
     body = (
         '<div class="card wide-card" id="stepsCard">'
         '<div class="chart-title">' + _esc(params.get("heading", "")) + "</div>"
         '<div class="steps">' + blocks + "</div></div>"
     )
     script = (
-        "const N=" + json.dumps(len(steps)) + ";\n"
+        "const N=" + _js_json(len(steps)) + ";\n"
         + "window.__vfSetTime = function(t) {"
         + "for (var i = 0; i < N; i++) {"
         + "var p = __vfEaseOut((t - i * 0.25) / 0.4);"
@@ -905,14 +935,15 @@ def _bullet_checklist(
     position = str(params.get("position") or "right")
     if position not in {"left", "right"}:
         position = "right"
-    rows = ""
+    row_parts: list[str] = []
     for index, item in enumerate(items):
-        rows += (
+        row_parts.append(
             f'<div class="check-item" id="chk{index}">'
             '<span class="check-mark">&#10003;</span><span>'
             + _esc(item)
             + "</span></div>"
         )
+    rows = "".join(row_parts)
     body = (
         f'<div class="card checklist {position}" id="checkCard">'
         '<div class="chart-title">' + _esc(params.get("title", "")) + "</div>"
@@ -920,7 +951,7 @@ def _bullet_checklist(
         + "</div>"
     )
     script = (
-        "const N=" + json.dumps(len(items)) + ";\n"
+        "const N=" + _js_json(len(items)) + ";\n"
         + "window.__vfSetTime = function(t) {"
         + "for (var i = 0; i < N; i++) {"
         + "var p = __vfEaseOut((t - i * 0.18) / 0.4);"
@@ -956,15 +987,16 @@ def _code_block(
         }
     except (TypeError, ValueError):
         highlight = set()
-    rows = ""
+    row_parts: list[str] = []
     for index, line in enumerate(lines):
         cls = "code-line hl" if (index + 1) in highlight else "code-line"
-        rows += (
+        row_parts.append(
             f'<div class="{cls}" id="cl{index}">'
             f'<span class="code-no">{index + 1}</span>'
             + _esc(line)
             + "</div>"
         )
+    rows = "".join(row_parts)
     title = str(params.get("title") or "")
     language = str(params.get("language") or "")
     head = ""
@@ -982,7 +1014,7 @@ def _code_block(
         + "</div>"
     )
     script = (
-        "const N=" + json.dumps(len(lines)) + ";\n"
+        "const N=" + _js_json(len(lines)) + ";\n"
         + "window.__vfSetTime = function(t) {"
         + "for (var i = 0; i < N; i++) {"
         + "var p = __vfEaseOut((t - i * 0.12) / 0.35);"
@@ -1013,10 +1045,13 @@ def _terminal_command(
         raise ValueError("missing_template_param:terminal_command:command")
     accent = _accent_for(params, theme)
     lines = _output_lines(params)
-    rows = ""
+    row_parts: list[str] = []
     for index, line in enumerate(lines):
         cls = "term-out first" if index == 0 else "term-out"
-        rows += f'<div class="{cls}" id="to{index}">' + _esc(line) + "</div>"
+        row_parts.append(
+            f'<div class="{cls}" id="to{index}">' + _esc(line) + "</div>"
+        )
+    rows = "".join(row_parts)
     body = (
         '<div class="card wide-card" id="termCard">'
         '<div class="term-cmd"><span class="term-mark" '
@@ -1027,7 +1062,7 @@ def _terminal_command(
         + "</div>"
     )
     script = (
-        "const N=" + json.dumps(len(lines)) + ";\n"
+        "const N=" + _js_json(len(lines)) + ";\n"
         + "window.__vfSetTime = function(t) {"
         + "for (var i = 0; i < N; i++) {"
         + "var p = __vfEaseOut((t - 0.3 - i * 0.18) / 0.35);"
@@ -1110,7 +1145,7 @@ def _architecture_flow(
         + "</div>"
     )
     script = (
-        "const N=" + json.dumps(len(nodes)) + ";\n"
+        "const N=" + _js_json(len(nodes)) + ";\n"
         "window.__vfSetTime = function(t) {"
         + "for (var i = 0; i < N; i++) {"
         + "var p = __vfEaseOut((t - i * 0.22) / 0.4);"
@@ -1159,6 +1194,42 @@ def _prompt_card(
         "};"
     )
     return body, script
+
+
+def _template_builder(
+    builder: Callable[[dict[str, Any], BrandTheme | None], tuple[str, str]],
+) -> Callable[[dict[str, Any], float, BrandTheme], tuple[str, str]]:
+    def _build(
+        params: dict[str, Any],
+        _duration_sec: float,
+        theme: BrandTheme,
+    ) -> tuple[str, str]:
+        return builder(params, theme)
+
+    return _build
+
+
+_TEMPLATE_BUILDERS: dict[
+    MotionTemplateKind,
+    Callable[[dict[str, Any], float, BrandTheme], tuple[str, str]],
+] = {
+    "kpi_counter": _template_builder(_kpi_counter),
+    "bar_chart": _template_builder(_bar_chart),
+    "lower_third": _lower_third,
+    "news_card": _template_builder(_news_card),
+    "kinetic_title": _template_builder(_kinetic_title),
+    "callout_box": _template_builder(_callout_box),
+    "line_chart": _template_builder(_line_chart),
+    "donut_chart": _template_builder(_donut_chart),
+    "comparison_table": _template_builder(_comparison_table),
+    "timeline_steps": _template_builder(_timeline_steps),
+    "quote_card": _template_builder(_quote_card),
+    "bullet_checklist": _template_builder(_bullet_checklist),
+    "code_block": _template_builder(_code_block),
+    "terminal_command": _template_builder(_terminal_command),
+    "architecture_flow": _template_builder(_architecture_flow),
+    "prompt_card": _template_builder(_prompt_card),
+}
 
 
 _MIN_READABLE_FLOOR_SEC: dict[str, float] = {
@@ -1256,45 +1327,28 @@ def render_template(
     aspect_preset: AspectPreset | None = None,
 ) -> str:
     """Render one deterministic offline HTML template document."""
+    try:
+        width_value = int(width)
+        height_value = int(height)
+        duration_value = float(duration_sec)
+    except (OverflowError, TypeError, ValueError) as exc:
+        raise ValueError("invalid_template_dimensions") from exc
+    if (
+        width_value <= 0
+        or height_value <= 0
+        or not math.isfinite(duration_value)
+        or duration_value <= 0.0
+    ):
+        raise ValueError("invalid_template_dimensions")
     values: dict[str, Any] = dict(params or {})
     brand_theme = load_brand_theme(
         theme or "default",
         theme_path=theme_path or None,
     )
-    if template == "kpi_counter":
-        body, script = _kpi_counter(values, brand_theme)
-    elif template == "bar_chart":
-        body, script = _bar_chart(values, brand_theme)
-    elif template == "lower_third":
-        body, script = _lower_third(values, duration_sec, brand_theme)
-    elif template == "news_card":
-        body, script = _news_card(values, brand_theme)
-    elif template == "kinetic_title":
-        body, script = _kinetic_title(values, brand_theme)
-    elif template == "callout_box":
-        body, script = _callout_box(values, brand_theme)
-    elif template == "line_chart":
-        body, script = _line_chart(values, brand_theme)
-    elif template == "donut_chart":
-        body, script = _donut_chart(values, brand_theme)
-    elif template == "comparison_table":
-        body, script = _comparison_table(values, brand_theme)
-    elif template == "timeline_steps":
-        body, script = _timeline_steps(values, brand_theme)
-    elif template == "quote_card":
-        body, script = _quote_card(values, brand_theme)
-    elif template == "bullet_checklist":
-        body, script = _bullet_checklist(values, brand_theme)
-    elif template == "code_block":
-        body, script = _code_block(values, brand_theme)
-    elif template == "terminal_command":
-        body, script = _terminal_command(values, brand_theme)
-    elif template == "architecture_flow":
-        body, script = _architecture_flow(values, brand_theme)
-    elif template == "prompt_card":
-        body, script = _prompt_card(values, brand_theme)
-    else:
+    builder = _TEMPLATE_BUILDERS.get(template)
+    if builder is None:
         raise ValueError("unknown_motion_template")
+    body, script = builder(values, duration_value, brand_theme)
     theme_css = _theme_css(brand_theme)
     variant_accent = values.get("_vf_variant_css")
     if (
@@ -1311,12 +1365,16 @@ def render_template(
     return _document(
         body,
         script,
-        width=width,
-        height=height,
+        width=width_value,
+        height=height_value,
         theme_css=theme_css,
         bottom_safe_px=int(bottom_safe_px),
         dock=dock,
-        safe_area_css=_safe_area_css(width, height, aspect_preset),
+        safe_area_css=_safe_area_css(
+            width_value,
+            height_value,
+            aspect_preset,
+        ),
     )
 
 

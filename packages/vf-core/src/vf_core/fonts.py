@@ -22,10 +22,13 @@ _DEFAULT_FONT_NAMES = (
 def _font_dirs() -> list[Path]:
     home = Path.home()
     if sys.platform == "win32":
-        roots = [
-            Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts",
-            Path(os.environ.get("LOCALAPPDATA", "")) / "Microsoft/Windows/Fonts",
-        ]
+        roots: list[Path] = []
+        windir = os.environ.get("WINDIR", "").strip()
+        if windir:
+            roots.append(Path(windir) / "Fonts")
+        local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
+        if local_app_data:
+            roots.append(Path(local_app_data) / "Microsoft/Windows/Fonts")
     elif sys.platform == "darwin":
         roots = [
             Path("/System/Library/Fonts"),

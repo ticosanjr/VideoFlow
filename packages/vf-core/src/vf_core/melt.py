@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import shutil
 import subprocess
@@ -44,7 +45,7 @@ class MeltRenderResult(BaseModel):
 
 def find_melt() -> Path | None:
     """Find melt in the override, PATH or usual Kdenlive locations."""
-    override = os.environ.get("VF_MELT_PATH")
+    override = os.environ.get("VF_MELT_PATH", "").strip()
     if override:
         candidate = Path(override).expanduser()
         if candidate.is_file():
@@ -53,10 +54,15 @@ def find_melt() -> Path | None:
         found = shutil.which(name)
         if found:
             return Path(found)
-    roots = [
-        Path(os.environ.get("PROGRAMFILES", "C:/Program Files")) / "kdenlive" / "bin",
-        Path(os.environ.get("LOCALAPPDATA", "")) / "Programs" / "kdenlive" / "bin",
-    ]
+    roots: list[Path] = []
+    program_files = os.environ.get("PROGRAMFILES", "").strip()
+    if program_files:
+        roots.append(Path(program_files) / "kdenlive" / "bin")
+    local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
+    if local_app_data:
+        roots.append(
+            Path(local_app_data) / "Programs" / "kdenlive" / "bin"
+        )
     for root in roots:
         if root.is_dir():
             for candidate in sorted(root.glob("melt*.exe")):
@@ -121,7 +127,7 @@ def _run_melt(
             _kill_process_tree(process)
         try:
             stderr_file.close()
-        except Exception:
+        except OSError:
             pass
         try:
             if stderr_path.is_file():
@@ -172,17 +178,6 @@ def _fps_from_root(root: Any) -> tuple[int, int]:
     return fps_num, fps_den
 
 
-def _profile_fps(project_path: Path) -> tuple[int, int]:
-    try:
-        root = ET.parse(project_path).getroot()
-    except (ET.ParseError, OSError) as exc:
-        raise CoreMediaError(
-            f"could not read Kdenlive profile: {exc}",
-            code="invalid_kdenlive_file",
-        ) from exc
-    return _fps_from_root(root)
-
-
 def _codec_properties(
     mode: Literal["preview", "final"],
     *,
@@ -211,6 +206,12 @@ def render_kdenlive_mp4(
     auto_suffix_if_locked: bool = True,
 ) -> MeltRenderResult:
     """Render a validated Kdenlive project to MP4 through melt."""
+    try:
+        timeout_value = float(timeout)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("invalid_melt_timeout") from exc
+    if not math.isfinite(timeout_value) or timeout_value <= 0.0:
+        raise ValueError("invalid_melt_timeout")
     project = Path(project_path).resolve()
     try:
         parsed_root = ET.parse(project).getroot()
@@ -257,7 +258,7 @@ def render_kdenlive_mp4(
         _run_melt(
             command,
             cwd=project.parent,
-            timeout=timeout,
+            timeout=timeout_value,
             env=environment,
         )
         probe = probe_media(temporary)

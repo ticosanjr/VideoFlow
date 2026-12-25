@@ -48,7 +48,7 @@ BrollProvider = Literal[
 
 
 class BrollCandidate(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     candidate_id: str = Field(min_length=1)
     kind: BrollKind
@@ -74,7 +74,7 @@ class BrollCandidate(BaseModel):
 
 
 class BrollSlotSuggestion(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     start_sec: float = Field(ge=0.0)
     end_sec: float = Field(gt=0.0)
@@ -102,7 +102,7 @@ class BrollSlotSuggestion(BaseModel):
 
 
 class BrollPlacement(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     asset_id: str = Field(default="", pattern=r"^[a-zA-Z0-9_-]{0,64}$")
     candidate_id: str = ""
@@ -159,7 +159,7 @@ class BrollPlacement(BaseModel):
 
     @model_validator(mode="after")
     def _check_bounds(self) -> BrollPlacement:
-        if self.anchor_phrase:
+        if self.anchor_phrase.strip():
             # Bounds are resolved at apply time via locate_phrase;
             # explicit bounds, when given, must still be valid.
             if self.end_sec and self.end_sec <= self.start_sec:
@@ -172,7 +172,7 @@ class BrollPlacement(BaseModel):
 
 
 class BrollApplyResult(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     output_dir: str = ""
     kdenlive_path: str = ""

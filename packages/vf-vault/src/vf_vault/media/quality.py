@@ -2,16 +2,19 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 from pathlib import Path
 
 import numpy as np
 from PIL import Image, ImageOps
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 
 
 class FrameQuality(BaseModel):
     """Avaliação de um frame para descarte de clipes ruins/duplicados."""
+
+    model_config = ConfigDict(allow_inf_nan=False)
 
     mean_luma: float
     sharpness: float
@@ -25,8 +28,11 @@ def _dhash_from_gray_image(gray_image: Image.Image, hash_size: int = 8) -> int:
     if int(hash_size) < 1:
         raise ValueError("hash_size deve ser >= 1")
     size = int(hash_size)
-    arr = np.array(gray_image.resize((size + 1, size)), dtype=np.float32)
+    arr = np.asarray(gray_image.resize((size + 1, size)), dtype=np.uint8)
     diff = (arr[:, 1:] > arr[:, :-1]).reshape(-1)
+    if (size * size) % 8 == 0:
+        packed = np.packbits(diff, bitorder="big")
+        return int.from_bytes(packed.tobytes(), "big")
     result = 0
     for bit in diff:
         result = (result << 1) | int(bit)
@@ -67,33 +73,48 @@ def evaluate_frame_quality(
 ) -> FrameQuality:
     """Avalia luminância e nitidez (variância Laplaciana) de um frame."""
     path = Path(image_path)
-    if min_luma > max_luma:
+    min_luma_value = float(min_luma)
+    max_luma_value = float(max_luma)
+    min_sharpness_value = float(min_sharpness)
+    if not (
+        math.isfinite(min_luma_value)
+        and math.isfinite(max_luma_value)
+        and math.isfinite(min_sharpness_value)
+    ):
+        raise ValueError("limiares de qualidade devem ser finitos")
+    if min_luma_value > max_luma_value:
         raise ValueError("min_luma deve ser <= max_luma")
+    if min_sharpness_value < 0.0:
+        raise ValueError("min_sharpness deve ser >= 0.0")
     with Image.open(path) as image:
-        gray_img = ImageOps.exif_transpose(image).convert("L")
-        gray = np.array(gray_img, dtype=np.float32)
+        ImageOps.exif_transpose(image, in_place=True)
+        gray_img = image if image.mode == "L" else image.convert("L")
+        gray = np.asarray(gray_img, dtype=np.uint8)
         if gray.ndim != 2 or gray.shape[0] < 3 or gray.shape[1] < 3:
             raise ValueError(
                 f"imagem menor que 3x3 px não pode ser avaliada: {path} shape={gray.shape}"
             )
         mean_luma = float(gray.mean())
-        center = gray[1:-1, 1:-1]
-        laplacian = (
-            center * -4.0
-            + gray[:-2, 1:-1]
-            + gray[2:, 1:-1]
-            + gray[1:-1, :-2]
-            + gray[1:-1, 2:]
+        laplacian = np.empty(
+            (gray.shape[0] - 2, gray.shape[1] - 2), dtype=np.float32
         )
-        sharpness = float(np.var(laplacian))
+        np.multiply(gray[1:-1, 1:-1], -4.0, out=laplacian, casting="unsafe")
+        np.add(laplacian, gray[:-2, 1:-1], out=laplacian, casting="unsafe")
+        np.add(laplacian, gray[2:, 1:-1], out=laplacian, casting="unsafe")
+        np.add(laplacian, gray[1:-1, :-2], out=laplacian, casting="unsafe")
+        np.add(laplacian, gray[1:-1, 2:], out=laplacian, casting="unsafe")
+        laplacian_mean = np.mean(laplacian, dtype=np.float32)
+        np.subtract(laplacian, laplacian_mean, out=laplacian)
+        np.multiply(laplacian, laplacian, out=laplacian)
+        sharpness = float(np.mean(laplacian, dtype=np.float32))
         dhash = _dhash_from_gray_image(gray_img)
 
     reject_reason: str | None = None
-    if mean_luma < float(min_luma):
+    if mean_luma < min_luma_value:
         reject_reason = "too_dark"
-    elif mean_luma > float(max_luma):
+    elif mean_luma > max_luma_value:
         reject_reason = "too_bright"
-    elif sharpness < float(min_sharpness):
+    elif sharpness < min_sharpness_value:
         reject_reason = "too_blurry"
     return FrameQuality(
         mean_luma=mean_luma,
