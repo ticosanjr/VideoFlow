@@ -1,4 +1,4 @@
-# VideoFlow 1.0.16
+# VideoFlow 1.0.17
 
 Monorepo modular para edição editorial automatizada com Kdenlive-first
 (`2b`, sem MP4 intermediário por padrão): decupagem por dois motores
@@ -11,7 +11,7 @@ retenção (4–8 s, sem buracos > 12 s), auditoria XML de `.kdenlive` no
 
 ### Correções críticas e novidades desta versão
 
-- **Auditoria v1.0.16 (Fases 1–5):** convergência sem perda de palavras no
+- **Auditoria v1.0.17 (Fases 1–5):** convergência sem perda de palavras no
   Golden (`lost_words`/anti-drop `>= 0,85` de cobertura em `±45 s`, retakes
   `balanced` com `>= 0,85`/`>= 0,90x` em `±35 s`), trim de silêncios
   concatenados de fronteira `<= 520 ms` (respiro mínimo `60 ms`),
@@ -275,7 +275,7 @@ retenção (4–8 s, sem buracos > 12 s), auditoria XML de `.kdenlive` no
 
 ## Instalação rápida (Windows)
 
-1. Extraia o ZIP de release (`releases/videoflow-studio-v1.0.16-windows.zip`).
+1. Extraia o ZIP de release (`releases/videoflow-studio-v1.0.17-windows.zip`).
 2. Execute `instalar_videoflow.bat` (duplo clique) na raiz extraída. O instalador otimizado:
    - faz pré-check fail-fast de `uv`, `ffmpeg` e `ffprobe`;
    - importa chaves legadas de `Legado/VF_Studio/.env` e `Legado/BRolling/.env` para `~/.vf-studio/.env` sem sobrescrever chaves existentes (`configure_apis.py --import-legacy-auto`);
@@ -1151,17 +1151,20 @@ releases existentes nunca são reutilizados; cada release sobe a versão. Em
 falha de validação, `git`, `repomix` ou `gh`, o comando retorna exit code `1`
 fail-closed.
 
-Os arquivos gerados usam a versão de `pyproject.toml` (`1.0.16`):
+Os arquivos gerados usam a versão de `pyproject.toml` (`1.0.17`):
 
-- `releases/repomix-videoflow-v1.0.16.md` (consolidado);
-- `releases/repomix-videoflow-v1.0.16-src.md` (src/docs/contratos);
-- `releases/repomix-videoflow-v1.0.16-src-core-decup.md` (inclui `vf-planner`);
-- `releases/repomix-videoflow-v1.0.16-src-media-vault.md`;
-- `releases/repomix-videoflow-v1.0.16-pkg-<subprojeto>.md` (um para cada
+- `releases/repomix-videoflow-v1.0.17.md` (consolidado);
+- `releases/repomix-videoflow-v1.0.17-src.md` (src/docs/contratos);
+- `releases/repomix-videoflow-v1.0.17-src-core-decup.md` (inclui `vf-planner`);
+- `releases/repomix-videoflow-v1.0.17-src-media-vault.md`;
+- `releases/repomix-videoflow-v1.0.17-interfaces-apis-mcps.md` (Interfaces,
+  CLIs, APIs externas/locais, Web/UI do Vault, MCPs, contratos, comandos
+  OpenCode, receitas, canais, temas e guias de comunicação/uso);
+- `releases/repomix-videoflow-v1.0.17-pkg-<subprojeto>.md` (um para cada
   subprojeto em `packages/*/pyproject.toml`: `vf-core`, `vf-cut`, `vf-decup`,
   `vf-vault`, `vf-planner`, `vf-mograph`, `vf-broll`, `vf-audio`,
   `vf-captions`, `vf-shorts`, `vf-orchestrator`);
-- `releases/videoflow-studio-v1.0.16-windows.zip`;
+- `releases/videoflow-studio-v1.0.17-windows.zip`;
 - `releases/SHA256SUMS.txt`.
 
 `Legado/`, `.venv/`, `.git/`, caches, `.env` real, `TesteRapido/`, artefatos de
@@ -1174,7 +1177,8 @@ no ZIP nem nos Repomix; o comando `/resultados`
 `docs/MIDIA_APROVADA.md` e `recipes/testar_vf_decup.md`, e falha fechado se
 faltarem. Os `.bat` são normalizados em CRLF no empacotamento. Configs:
 `repomix.config.json`, `repomix.src.config.json`,
-`repomix.src-core-decup.config.json` e `repomix.src-media-vault.config.json`.
+`repomix.src-core-decup.config.json`, `repomix.src-media-vault.config.json` e
+`repomix.interfaces-apis-mcps.config.json`.
 
 ## Variáveis de ambiente úteis
 

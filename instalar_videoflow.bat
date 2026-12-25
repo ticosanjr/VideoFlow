@@ -55,7 +55,7 @@ goto :parse_args
 setlocal EnableDelayedExpansion
 if "%FORCE%"=="1" set "FORCE_FLAG=--force"
 echo ============================================
-echo  VideoFlow 1.0.16 - instalador otimizado
+echo  VideoFlow 1.0.17 - instalador otimizado
 echo ============================================
 echo [1/7] Verificando uv, ffmpeg, ffprobe e melt...
 where uv >nul 2>nul

@@ -1,6 +1,6 @@
 # VideoFlow Studio — guia para agentes OpenCode
 
-Você opera o monorepo VideoFlow 1.0.16. Trabalhe preferencialmente
+Você opera o monorepo VideoFlow 1.0.17. Trabalhe preferencialmente
 dentro da pasta de projeto do usuário (`TesteRapido/` ou pasta preparada por
 `videoflow.bat prepare`), não na raiz do monorepo, e preserve `Legado/` como
 somente leitura.
@@ -186,7 +186,8 @@ uv run --project packages/vf-core pytest tests/ -q
 ```
 
 Para atualizar os pacotes de contexto:
-`videoflow.bat repomix` (gera os 4 arquivos em `releases/`, sem `Legado/`).
+`videoflow.bat repomix` (gera todos os repomix versionados em `releases/`:
+consolidados, Interfaces/APIs/MCPs e um por subprojeto, sem `Legado/`).
 Para publicar um **release completo** quando o usuário pedir release:
 
 ```bash

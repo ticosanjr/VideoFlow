@@ -4,7 +4,7 @@
     "maxFileSize": 1048576
   },
   "output": {
-    "filePath": "releases/repomix-videoflow-v1.0.16-src-media-vault.md",
+    "filePath": "releases/repomix-videoflow-v1.0.17-src-media-vault.md",
     "style": "markdown",
     "compress": false,
     "headerText": "# VideoFlow Studio — repomix media + vault + mograph + shorts (sem Legado/)",

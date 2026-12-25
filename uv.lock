@@ -4748,7 +4748,7 @@ dev = [
 
 [[package]]
 name = "videoflow-studio"
-version = "1.0.16"
+version = "1.0.17"
 source = { virtual = "." }
 
 [[package]]

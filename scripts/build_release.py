@@ -37,6 +37,7 @@ REQUIRED_FILES: tuple[str, ...] = (
     "repomix.src.config.json",
     "repomix.src-core-decup.config.json",
     "repomix.src-media-vault.config.json",
+    "repomix.interfaces-apis-mcps.config.json",
     "packages/vf-planner/pyproject.toml",
     "packages/vf-planner/AGENTS.md",
     "packages/vf-planner/README.md",
@@ -101,6 +102,7 @@ _REPOMIX_CONSOLIDATED_OUTPUTS: tuple[str, ...] = (
     "repomix-videoflow-v{version}-src.md",
     "repomix-videoflow-v{version}-src-core-decup.md",
     "repomix-videoflow-v{version}-src-media-vault.md",
+    "repomix-videoflow-v{version}-interfaces-apis-mcps.md",
 )
 _REPOMIX_PACKAGE_OUTPUT = "repomix-videoflow-v{version}-pkg-{package}.md"
 
@@ -1092,7 +1094,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--repomix",
         action=argparse.BooleanOptionalAction,
         default=True,
-        help="regenera os quatro arquivos Repomix antes do release (default: sim)",
+        help="regenera todos os arquivos Repomix antes do release (default: sim)",
     )
     parser.add_argument(
         "--git-push",

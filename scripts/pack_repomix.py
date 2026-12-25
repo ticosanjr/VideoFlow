@@ -1,4 +1,4 @@
-"""Gera os quatro arquivos Repomix versionados do VideoFlow Studio."""
+"""Gera todos os arquivos Repomix versionados do VideoFlow Studio."""
 
 from __future__ import annotations
 
@@ -26,6 +26,9 @@ CONFIG_OUTPUTS: dict[str, str] = {
     ),
     "repomix.src-media-vault.config.json": (
         "repomix-videoflow-v{version}-src-media-vault.md"
+    ),
+    "repomix.interfaces-apis-mcps.config.json": (
+        "repomix-videoflow-v{version}-interfaces-apis-mcps.md"
     ),
 }
 PACKAGE_OUTPUT_TEMPLATE = "repomix-videoflow-v{version}-pkg-{package}.md"
@@ -206,7 +209,7 @@ def package_targets(
 
 
 def sync_configs(root: Path = ROOT, version: str | None = None) -> list[RepomixTarget]:
-    """Sincroniza ``output.filePath``/``style`` nos quatro configs versionados."""
+    """Sincroniza ``output.filePath``/``style`` nos configs versionados."""
     base = Path(root).expanduser().resolve()
     resolved_version = str(version) if version else read_version(base)
     targets: list[RepomixTarget] = []

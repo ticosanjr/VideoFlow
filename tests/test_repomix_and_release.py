@@ -60,6 +60,7 @@ def _write_fake_workspace(tmp_path: Path, version: str = "9.9.9") -> Path:
         "repomix.src.config.json",
         "repomix.src-core-decup.config.json",
         "repomix.src-media-vault.config.json",
+        "repomix.interfaces-apis-mcps.config.json",
         "recipes/exemplo.md",
         "channels/exemplo.json",
         "themes/exemplo.json",
@@ -111,6 +112,9 @@ def _write_fake_workspace(tmp_path: Path, version: str = "9.9.9") -> Path:
         ),
         "repomix.src-media-vault.config.json": (
             "releases/repomix-videoflow-v{version}-src-media-vault.md"
+        ),
+        "repomix.interfaces-apis-mcps.config.json": (
+            "releases/repomix-videoflow-v{version}-interfaces-apis-mcps.md"
         ),
     }
     for config_name, output_path in configs.items():
@@ -177,6 +181,29 @@ def test_repomix_configs_are_valid_versioned_and_exclude_legado() -> None:
     )
     assert "packages/vf-vault/src/**/*.py" in media_config["include"]
     assert "packages/vf-mograph/src/**/*.py" in media_config["include"]
+    interface_config = json.loads(
+        (ROOT / "repomix.interfaces-apis-mcps.config.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    interface_include = interface_config["include"]
+    for expected in (
+        "mcp_registry.json",
+        "AGENTS.md",
+        "ARCHITECTURE.md",
+        ".opencode/commands/*.md",
+        "packages/*/src/*/mcp_server.py",
+        "packages/*/src/*/cli.py",
+        "packages/*/src/*/setup_local.py",
+        "packages/vf-vault/src/vf_vault/api/**/*.py",
+        "packages/vf-planner/src/vf_planner/llm_client.py",
+        "tools/configure_apis.py",
+        "tools/vf_studio_setup.py",
+    ):
+        assert expected in interface_include
+    interface_ignore = interface_config["ignore"]["customPatterns"]
+    for expected in ("Legado/**", "**/tests/**", "**/*.mp4", "**/*.db", "**/*.sqlite"):
+        assert expected in interface_ignore
     packages = pack_repomix.package_names(ROOT)
     assert "vf-core" in packages
     assert "vf-planner" in packages
@@ -220,11 +247,11 @@ def test_pack_repomix_syncs_outputs_removes_stale_and_generates(
     assert packages == ["vf-planner"]
     assert result["ok"] is True
     assert result["version"] == "9.9.9"
-    assert len(result["outputs"]) == 4 + len(packages)
+    assert len(result["outputs"]) == len(pack_repomix.CONFIG_OUTPUTS) + len(packages)
     assert len(result["subproject_outputs"]) == len(packages)
     assert not stale.exists()
     assert all(Path(path).is_file() for path in result["outputs"])
-    assert len(commands) == 4 + len(packages)
+    assert len(commands) == len(pack_repomix.CONFIG_OUTPUTS) + len(packages)
     for package in packages:
         expected = root / "releases" / pack_repomix.expected_package_output_name(
             package,
@@ -793,6 +820,7 @@ def test_release_requires_all_repomixes_in_checksums_and_publish(
         "repomix-videoflow-v9.9.9-src.md",
         "repomix-videoflow-v9.9.9-src-core-decup.md",
         "repomix-videoflow-v9.9.9-src-media-vault.md",
+        "repomix-videoflow-v9.9.9-interfaces-apis-mcps.md",
         "repomix-videoflow-v9.9.9-pkg-vf-planner.md",
     ]
     assert {
@@ -802,7 +830,7 @@ def test_release_requires_all_repomixes_in_checksums_and_publish(
     with pytest.raises(build_release.ReleaseError, match="repomix_missing"):
         build_release.require_all_repomixes(root, "9.9.9")
 
-    for index, name in enumerate(expected_names[:4]):
+    for index, name in enumerate(expected_names[:-1]):
         (releases / name).write_text(
             f"# repomix {index}\n",
             encoding="utf-8",
