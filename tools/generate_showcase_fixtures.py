@@ -27,12 +27,16 @@ from typing import Any
 import numpy as np
 
 from vf_core import (
+    DYNAMIC_BROLL_PIPELINE_MOTION,
+    DynamicVisualBlock,
     EditPlan,
     GoldenReferenceSpec,
     RecipeSpec,
     VaultEnumCatalog,
     load_recipe_spec,
     normalize_words,
+    plan_dynamic_visual_blocks,
+    validate_dynamic_visual_blocks,
     validate_edit_plan,
 )
 
@@ -1793,8 +1797,11 @@ def _broll_payload(
     pip_corner: str,
     query: str,
     reason: str,
+    kind: str = "",
+    transition_in: str = "",
+    transition_out: str = "",
 ) -> dict[str, Any]:
-    return {
+    payload: dict[str, Any] = {
         "slot_id": slot_id,
         "start_sec": _clean_float(start),
         "end_sec": _clean_float(end),
@@ -1809,6 +1816,13 @@ def _broll_payload(
         "pip_corner": pip_corner,
         "reason": reason,
     }
+    if kind:
+        payload["kind"] = kind
+    if transition_in:
+        payload["transition_in"] = transition_in
+    if transition_out:
+        payload["transition_out"] = transition_out
+    return payload
 
 
 def _mograph_params(template: str, screenshot: str) -> dict[str, Any]:
@@ -3031,6 +3045,264 @@ def _full_cover_showcase_layout(
     }
 
 
+def _dynamic_layout_required_tags(
+    record: dict[str, Any],
+    vault_enum: VaultEnumCatalog,
+) -> list[str]:
+    allowed = _allowed_tags_for(vault_enum, ("video", "image"))
+    for raw in (record.get("required_tag"), *(record.get("tags") or [])):
+        tag = str(raw or "").strip()
+        if tag and tag in allowed:
+            return [tag]
+    return []
+
+
+def _dynamic_showcase_layout(
+    *,
+    duration: float,
+    recipe: RecipeSpec,
+    vault_enum: VaultEnumCatalog,
+    vault_info: dict[str, Any],
+    screenshot: str,
+    speech_segments: Sequence[Any] | None = None,
+    blocks: Sequence[DynamicVisualBlock] | None = None,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Dynamic 4s..8s non-uniform long layout built from the visual planner."""
+    videos = _vault_video_records(vault_info)
+    images = _vault_image_records(vault_info)
+    sfx_records = _vault_sfx_records(vault_info)
+    music_records = _vault_music_records(vault_info)
+    planned = (
+        list(blocks)
+        if blocks is not None
+        else plan_dynamic_visual_blocks(
+            duration,
+            speech_segments or (),
+            seed=seed,
+        )
+    )
+    issues = validate_dynamic_visual_blocks(planned, duration)
+    if issues:
+        raise FixtureError(
+            "long_dynamic_plan_invalid:" + ",".join(issues[:8])
+        )
+    if not videos and not images:
+        raise FixtureError(
+            "long_dynamic_missing_broll_pools: video=0 image=0"
+        )
+    brolls: list[dict[str, Any]] = []
+    camera_fx: list[dict[str, Any]] = []
+    mographs: list[dict[str, Any]] = []
+    video_cursor = 0
+    image_cursor = 0
+    previous_video_id: int | None = None
+    previous_image_id: int | None = None
+    mograph_slot_by_block: dict[int, str] = {}
+    broll_slot_by_block: dict[int, str] = {}
+    for block in planned:
+        if block.modality == "broll_video":
+            if not videos:
+                raise FixtureError(
+                    "long_dynamic_missing_broll_video_pool"
+                )
+            record = videos[video_cursor % len(videos)]
+            record_id = _record_asset_id(record)
+            if len(videos) > 1 and record_id == previous_video_id:
+                video_cursor += 1
+                record = videos[video_cursor % len(videos)]
+                record_id = _record_asset_id(record)
+            video_cursor += 1
+            previous_video_id = record_id
+            slot_id = f"b{block.index + 1:03d}"
+            broll_slot_by_block[block.index] = slot_id
+            motion = DYNAMIC_BROLL_PIPELINE_MOTION.get(
+                str(block.ken_burns or ""),
+                "zoom_in",
+            )
+            brolls.append(
+                _broll_payload(
+                    slot_id=slot_id,
+                    start=block.start_sec,
+                    end=block.end_sec,
+                    record=record,
+                    vault_enum=vault_enum,
+                    motion=motion,
+                    pip_narrator=block.pip_narrator,
+                    pip_corner=block.pip_corner or "top_right",
+                    query=f"dynamic visual video {block.block_id}",
+                    reason=(
+                        f"Bloco dinâmico {block.block_id}: B-roll vídeo "
+                        f"{block.ken_burns}"
+                    ),
+                    kind="video",
+                    transition_in=block.transition_in,
+                    transition_out=block.transition_out,
+                )
+            )
+        elif block.modality == "broll_image":
+            if not images:
+                raise FixtureError(
+                    "long_dynamic_missing_broll_image_pool"
+                )
+            record = images[image_cursor % len(images)]
+            record_id = _record_asset_id(record)
+            if len(images) > 1 and record_id == previous_image_id:
+                image_cursor += 1
+                record = images[image_cursor % len(images)]
+                record_id = _record_asset_id(record)
+            image_cursor += 1
+            previous_image_id = record_id
+            slot_id = f"b{block.index + 1:03d}"
+            broll_slot_by_block[block.index] = slot_id
+            motion = DYNAMIC_BROLL_PIPELINE_MOTION.get(
+                str(block.ken_burns or ""),
+                "zoom_in",
+            )
+            brolls.append(
+                _broll_payload(
+                    slot_id=slot_id,
+                    start=block.start_sec,
+                    end=block.end_sec,
+                    record=record,
+                    vault_enum=vault_enum,
+                    motion=motion,
+                    pip_narrator=block.pip_narrator,
+                    pip_corner=block.pip_corner or "top_right",
+                    query=f"dynamic visual image {block.block_id}",
+                    reason=(
+                        f"Bloco dinâmico {block.block_id}: B-roll imagem "
+                        f"{block.ken_burns}"
+                    ),
+                    kind="image",
+                    transition_in=block.transition_in,
+                    transition_out=block.transition_out,
+                )
+            )
+        elif block.modality == "a_roll_fx":
+            if block.camera_fx:
+                camera_fx.append(
+                    _camera_payload(
+                        slot_id=f"fx_{block.index + 1:03d}",
+                        start=block.start_sec,
+                        end=block.end_sec,
+                        effect=block.camera_fx,
+                        reason=(
+                            f"Bloco dinâmico {block.block_id}: A-roll FX "
+                            f"{block.camera_fx}"
+                        ),
+                    )
+                )
+        if block.has_mograph:
+            assert block.mograph_start_sec is not None
+            assert block.mograph_end_sec is not None
+            assert block.mograph_template is not None
+            mograph_slot = f"mograph_{len(mographs) + 1:02d}"
+            mograph_slot_by_block[block.index] = mograph_slot
+            mographs.append(
+                _mograph_payload(
+                    slot_id=mograph_slot,
+                    start=block.mograph_start_sec,
+                    end=block.mograph_end_sec,
+                    template=block.mograph_template,
+                    screenshot=screenshot,
+                    dock=block.mograph_dock,
+                    sync_sfx_tag=(
+                        "sfx:whoosh"
+                        if len(mographs) % 2 == 0
+                        else ""
+                    ),
+                    reason=(
+                        f"MoGraph dinâmico {block.mograph_template} em "
+                        f"{block.block_id} com safe-area de legenda"
+                    ),
+                )
+            )
+
+    sfx_events: list[dict[str, Any]] = []
+    for block in planned:
+        if block.index in mograph_slot_by_block:
+            mograph_start = float(block.mograph_start_sec or block.start_sec)
+            sfx_events.append(
+                {
+                    "slot_id": mograph_slot_by_block[block.index],
+                    "at_sec": mograph_start + 0.05,
+                    "linked_slot_id": mograph_slot_by_block[block.index],
+                    "reason": f"MoGraph {block.block_id}",
+                }
+            )
+        elif block.index in broll_slot_by_block and block.index % 5 == 2:
+            sfx_events.append(
+                {
+                    "slot_id": broll_slot_by_block[block.index],
+                    "at_sec": block.start_sec + 0.05,
+                    "linked_slot_id": broll_slot_by_block[block.index],
+                    "reason": f"transição B-roll {block.block_id}",
+                }
+            )
+    sfx_events.sort(key=lambda item: float(item["at_sec"]))
+    min_gap = max(10.0, float(recipe.sfx_min_gap_sec))
+    selected_events: list[dict[str, Any]] = []
+    max_events = max(
+        1,
+        min(
+            len(sfx_records),
+            int(math.ceil(duration / 45.0)),
+        ),
+    ) if sfx_records else 0
+    last_at = -1e9
+    for event in sfx_events:
+        at = float(event["at_sec"])
+        if at < 0.0 or at > max(0.0, duration - 0.02):
+            continue
+        if at - last_at < min_gap - 1e-9:
+            continue
+        selected_events.append(event)
+        last_at = at
+        if len(selected_events) >= max_events:
+            break
+    if not selected_events and sfx_records and duration >= 4.0:
+        first_mograph = next(
+            (
+                float(block.mograph_start_sec or block.start_sec) + 0.05
+                for block in planned
+                if block.has_mograph
+            ),
+            0.05,
+        )
+        if first_mograph <= max(0.0, duration - 0.02):
+            selected_events.append(
+                {
+                    "slot_id": mograph_slot_by_block.get(0, "mograph_01"),
+                    "at_sec": first_mograph,
+                    "linked_slot_id": mograph_slot_by_block.get(0, "mograph_01"),
+                    "reason": "entrada dinâmica",
+                }
+            )
+    sfx = _sfx_slots_with_gap(
+        events=selected_events,
+        sfx_records=sfx_records[:max_events] if max_events else [],
+        vault_enum=vault_enum,
+        recipe=recipe,
+        duration=duration,
+    )
+    music = _music_slots(
+        music_records=music_records,
+        vault_enum=vault_enum,
+        recipe=recipe,
+        duration=duration,
+        split_sec=duration * 0.5,
+    )
+    return {
+        "brolls": brolls,
+        "mographs": mographs,
+        "camera_fx": camera_fx,
+        "sfx": sfx,
+        "music": music,
+        "dynamic_blocks": [block.__dict__ for block in planned],
+    }
+
+
 def build_showcase_edit_plan(
     *,
     edited_duration_sec: float,
@@ -3039,10 +3311,19 @@ def build_showcase_edit_plan(
     vault_info: dict[str, Any],
     recipe_slug: str = RECIPE_SLUG,
     screenshot_path: str = "",
+    speech_segments: Sequence[Any] | None = None,
+    dynamic_blocks: Sequence[DynamicVisualBlock] | None = None,
 ) -> EditPlan:
     """Build and fail-closed validate the deterministic 6-act EditPlan."""
     duration = float(edited_duration_sec)
-    if duration < 5.30:
+    is_dynamic_format = recipe.slug == "long_dynamic_ready_16x9"
+    if is_dynamic_format:
+        if duration < 4.0 - 1e-9:
+            raise FixtureError(
+                "long_dynamic_requires_duration_min_4s: "
+                f"{duration:.3f}s"
+            )
+    elif duration < 5.30:
         raise FixtureError(
             f"edited_duration_too_short_for_showcase: {duration:.3f}s"
         )
@@ -3058,7 +3339,17 @@ def build_showcase_edit_plan(
             )
         )
     )
-    if full_cover_requested:
+    if is_dynamic_format:
+        layout = _dynamic_showcase_layout(
+            duration=duration,
+            recipe=recipe,
+            vault_enum=vault_enum,
+            vault_info=vault_info,
+            screenshot=screenshot,
+            speech_segments=speech_segments,
+            blocks=dynamic_blocks,
+        )
+    elif full_cover_requested:
         layout = _full_cover_showcase_layout(
             duration=duration,
             recipe=recipe,

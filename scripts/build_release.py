@@ -67,6 +67,7 @@ _SKIP_PARTS = frozenset(
         "Legado",
         "releases",
         "TesteRapido",
+        "showcase_out",
         "data",
         "_dados",
         "_vf_cache",

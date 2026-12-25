@@ -5,7 +5,9 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
 import sys
+import unicodedata
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from difflib import SequenceMatcher
@@ -69,6 +71,44 @@ from .planner_trims import (
 
 WORD_MARGIN_SAMPLES = int(0.04 * SAMPLE_RATE)
 MIN_SEGMENT_FRAMES = 2
+_EDITORIAL_MIN_SEGMENT_SEC = 0.35
+_EDITORIAL_MERGE_GAP_SEC = 0.15
+_EDITORIAL_FILLER_TOKENS = frozenset(
+    {
+        "hum",
+        "hmm",
+        "hm",
+        "uhum",
+        "aham",
+        "ahem",
+        "ehem",
+        "hem",
+        "ahn",
+        "ha",
+        "eh",
+        "uh",
+        "ah",
+        "ne",
+        "gente",
+        "ta",
+        "entao",
+        "tipo",
+        "sabe",
+        "cara",
+        "ok",
+        "okay",
+        "cof",
+        "tosse",
+        "shh",
+        "m",
+        "mmm",
+        "humm",
+        "ahm",
+        "uhm",
+    }
+)
+_EDITORIAL_FILLER_RE = re.compile(r"(?:h+u*m*|h+m+|m+|u+m{2,}|e+|a+|n+)")
+_EDITORIAL_TOKEN_RE = re.compile(r"[A-Za-zÀ-ÿ0-9]+")
 _STUB_MAX_DURATION_SEC = 0.65
 _SUSPENDED_STUB_TOKENS = frozenset(
     {"e", "ou", "mas", "que", "de", "do", "da", "o", "a", "um", "uma"}
@@ -371,8 +411,20 @@ def _removed_segments(
     drafts: Sequence[_Draft],
     hard_cuts: Sequence[_HardCut],
 ) -> list[RemovedSegment]:
-    kept = sorted(
+    return _removed_segments_for_spans(
+        media,
         ((draft.src_in_frame, draft.src_out_frame) for draft in drafts),
+        hard_cuts,
+    )
+
+
+def _removed_segments_for_spans(
+    media: MediaInfo,
+    kept_spans: Sequence[tuple[int, int]] | Any,
+    hard_cuts: Sequence[_HardCut],
+) -> list[RemovedSegment]:
+    kept = sorted(
+        ((int(start), int(end)) for start, end in kept_spans),
         key=lambda item: item[0],
     )
     gaps: list[tuple[int, int]] = []
@@ -688,6 +740,14 @@ def _clip_ids(
                 ):
                     continue
                 dropped.add(clip.clip_id)
+    for clip in clips:
+        if clip.clip_id in confirmed or clip.clip_id in dropped:
+            continue
+        if (
+            "FILLER" in clip.flags
+            or _editorial_text_is_filler_only(clip.text)
+        ):
+            dropped.add(clip.clip_id)
     auto_retakes = 0
     auto_retake_ids: set[int] = set()
     guard_flags: list[dict[str, object]] = []
@@ -2451,6 +2511,170 @@ def _cut_internal_silent_runs(
     return internal
 
 
+def _editorial_fold(text: str) -> str:
+    normalized = unicodedata.normalize("NFKD", str(text or "").casefold())
+    return "".join(
+        char for char in normalized if not unicodedata.combining(char)
+    )
+
+
+def _editorial_tokens(text: str) -> list[str]:
+    return [_editorial_fold(token) for token in _EDITORIAL_TOKEN_RE.findall(text)]
+
+
+def _editorial_is_filler_token(token: str) -> bool:
+    folded = _editorial_fold(token)
+    if not folded:
+        return True
+    if folded in _EDITORIAL_FILLER_TOKENS:
+        return True
+    return len(folded) >= 2 and bool(_EDITORIAL_FILLER_RE.fullmatch(folded))
+
+
+def _editorial_text_is_filler_only(text: str) -> bool:
+    tokens = [token for token in _editorial_tokens(text) if token]
+    return bool(tokens) and all(_editorial_is_filler_token(token) for token in tokens)
+
+
+def _editorial_segment_annotations(
+    clips: Sequence[AtomicClip],
+) -> tuple[list[tuple[int, int]], list[tuple[int, int]]]:
+    content: list[tuple[int, int]] = []
+    filler: list[tuple[int, int]] = []
+    for clip in clips:
+        if clip.words:
+            for word in clip.words:
+                tokens = [token for token in _editorial_tokens(word.text) if token]
+                if not tokens:
+                    continue
+                span = (int(word.start_sample), int(word.end_sample))
+                if all(_editorial_is_filler_token(token) for token in tokens):
+                    filler.append(span)
+                else:
+                    content.append(span)
+        elif clip.text.strip():
+            tokens = [token for token in _editorial_tokens(clip.text) if token]
+            if not tokens:
+                continue
+            span = (int(clip.start_sample), int(clip.end_sample))
+            if all(_editorial_is_filler_token(token) for token in tokens):
+                filler.append(span)
+            else:
+                content.append(span)
+    return content, filler
+
+
+def _postprocess_editorial_segments(
+    segments: Sequence[CutSegment],
+    *,
+    media: MediaInfo,
+    clips: Sequence[AtomicClip],
+    blocked_ranges: Sequence[tuple[int, int]] = (),
+) -> list[CutSegment]:
+    """Remove filler-only/micro segments and bridge <=0.15 s source gaps."""
+    if not segments:
+        return []
+    content_ranges, filler_ranges = _editorial_segment_annotations(clips)
+    protected_ranges = [*blocked_ranges, *filler_ranges]
+    fps_num = media.fps_num
+    fps_den = media.fps_den
+    fps = fps_num / max(1, fps_den)
+    min_frames = max(1, int(math.ceil(_EDITORIAL_MIN_SEGMENT_SEC * fps - 1e-9)))
+    gap_limit_samples = int(round(_EDITORIAL_MERGE_GAP_SEC * SAMPLE_RATE))
+    ordered = sorted(
+        segments,
+        key=lambda item: (item.timeline_in_frame, item.source_in_frame),
+    )
+
+    def _overlaps(span: tuple[int, int], ranges: Sequence[tuple[int, int]]) -> bool:
+        start, end = span
+        return any(start < other_end and end > other_start for other_start, other_end in ranges)
+
+    kept: list[CutSegment] = []
+    for segment in ordered:
+        source_span = (
+            frame_to_sample(segment.source_in_frame, fps_num, fps_den),
+            frame_to_sample(segment.source_out_frame, fps_num, fps_den),
+        )
+        has_content = _overlaps(source_span, content_ranges)
+        has_filler = _overlaps(source_span, filler_ranges)
+        if has_filler and not has_content:
+            continue
+        kept.append(segment.model_copy(deep=True))
+
+    merged: list[CutSegment] = []
+    for segment in kept:
+        if not merged:
+            merged.append(segment)
+            continue
+        previous = merged[-1]
+        source_gap_frames = segment.source_in_frame - previous.source_out_frame
+        source_gap_samples = frame_to_sample(
+            max(0, source_gap_frames),
+            fps_num,
+            fps_den,
+        )
+        gap_span = (
+            frame_to_sample(previous.source_out_frame, fps_num, fps_den),
+            frame_to_sample(segment.source_in_frame, fps_num, fps_den),
+        )
+        gap_blocked = gap_span[1] > gap_span[0] and _overlaps(
+            gap_span, protected_ranges
+        )
+        if source_gap_samples > gap_limit_samples or gap_blocked:
+            merged.append(segment)
+            continue
+        extends = segment.source_out_frame >= previous.source_out_frame
+        merged[-1] = previous.model_copy(
+            update={
+                "source_out_frame": max(
+                    previous.source_out_frame,
+                    segment.source_out_frame,
+                ),
+                "audio_source_out_sample": max(
+                    previous.audio_source_out_sample,
+                    segment.audio_source_out_sample,
+                ),
+                "last_word_end_sample": max(
+                    previous.last_word_end_sample,
+                    segment.last_word_end_sample,
+                ),
+                "fade_out_samples": (
+                    segment.fade_out_samples
+                    if extends
+                    else previous.fade_out_samples
+                ),
+            }
+        )
+    filtered = [
+        segment
+        for segment in merged
+        if segment.source_out_frame - segment.source_in_frame >= min_frames
+    ]
+    if not filtered:
+        return []
+    normalized = _normalize_cut_segments(
+        filtered,
+        fps_num=fps_num,
+        fps_den=fps_den,
+        preserve_audio_source=True,
+    )
+    # Drop any segment that became shorter after frame normalization.
+    final = [
+        segment
+        for segment in normalized
+        if segment.source_out_frame - segment.source_in_frame >= min_frames
+    ]
+    if not final:
+        return []
+    return _normalize_cut_segments(
+        final,
+        fps_num=fps_num,
+        fps_den=fps_den,
+        preserve_audio_source=True,
+    )
+
+
 def _normalize_cut_segments(
     segments: Sequence[CutSegment],
     *,
@@ -2460,6 +2684,7 @@ def _normalize_cut_segments(
 ) -> list[CutSegment]:
     normalized: list[CutSegment] = []
     cursor_frame = 0
+    previous_audio_out: int | None = None
     for segment in segments:
         duration_frames = max(
             1, segment.source_out_frame - segment.source_in_frame
@@ -2468,11 +2693,23 @@ def _normalize_cut_segments(
         timeline_out = timeline_in + duration_frames
         cursor_frame = timeline_out
         if preserve_audio_source:
-            audio_source_in = max(0, int(segment.audio_source_in_sample))
-            audio_source_out = max(
-                audio_source_in + 1,
-                int(segment.audio_source_out_sample),
+            duration_audio = max(
+                1,
+                int(segment.audio_source_out_sample)
+                - int(segment.audio_source_in_sample),
             )
+            video_shift = frame_to_sample(
+                timeline_in, fps_num, fps_den
+            ) - frame_to_sample(
+                segment.source_in_frame, fps_num, fps_den
+            )
+            audio_timeline_in = (
+                0 if previous_audio_out is None else previous_audio_out
+            )
+            audio_source_in = max(0, audio_timeline_in - video_shift)
+            audio_source_out = audio_source_in + duration_audio
+            audio_timeline_out = audio_timeline_in + duration_audio
+            previous_audio_out = audio_timeline_out
         else:
             audio_source_in = frame_to_sample(
                 segment.source_in_frame, fps_num, fps_den
@@ -2480,14 +2717,14 @@ def _normalize_cut_segments(
             audio_source_out = frame_to_sample(
                 segment.source_out_frame, fps_num, fps_den
             )
-        if audio_source_out <= audio_source_in:
-            audio_source_out = audio_source_in + 1
-        audio_timeline_in = frame_to_sample(
-            timeline_in, fps_num, fps_den
-        )
-        audio_timeline_out = frame_to_sample(
-            timeline_out, fps_num, fps_den
-        )
+            if audio_source_out <= audio_source_in:
+                audio_source_out = audio_source_in + 1
+            audio_timeline_in = frame_to_sample(
+                timeline_in, fps_num, fps_den
+            )
+            audio_timeline_out = frame_to_sample(
+                timeline_out, fps_num, fps_den
+            )
         if audio_timeline_out <= audio_timeline_in:
             audio_timeline_out = audio_timeline_in + 1
         duration_audio = audio_source_out - audio_source_in
@@ -3417,6 +3654,30 @@ def _build_clip_plan(
                 media.fps_den,
             )
 
+    editorial_blocked_ranges = [
+        (int(clip.start_sample), int(clip.end_sample))
+        for clip in working_clips
+        if clip.clip_id in dropped
+    ]
+    editorial_blocked_ranges.extend(
+        item.to_samples() for item in snapped_discard_ranges
+    )
+    editorial_blocked_ranges.extend(
+        item.to_samples() for item in excised_ranges
+    )
+    segments = _postprocess_editorial_segments(
+        segments,
+        media=media,
+        clips=working_clips,
+        blocked_ranges=editorial_blocked_ranges,
+    )
+    if not segments:
+        raise PlannerError("no_video_frames_remain_after_editorial_postprocess")
+    total_timeline_samples = frame_to_sample(
+        segments[-1].timeline_out_frame,
+        media.fps_num,
+        media.fps_den,
+    )
     hard_cuts = [
         _HardCut(clip.start_sample, clip.end_sample, "discard")
         for clip in working_clips
@@ -3426,7 +3687,14 @@ def _build_clip_plan(
         _HardCut(item.to_samples()[0], item.to_samples()[1], "range")
         for item in discard_ranges
     )
-    removed_segments = _removed_segments(media, drafts, hard_cuts)
+    removed_segments = _removed_segments_for_spans(
+        media,
+        (
+            (segment.source_in_frame, segment.source_out_frame)
+            for segment in segments
+        ),
+        hard_cuts,
+    )
     long_silent_gaps = _long_silent_gaps(
         removed_segments,
         segments,

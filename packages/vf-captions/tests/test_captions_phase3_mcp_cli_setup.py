@@ -23,6 +23,7 @@ from vf_core.kdenlive import (
     KdenliveTrackSpec,
     validate_kdenlive_file,
 )
+from vf_core.mcp_protocol import decode_mcp_tool_result
 
 from vf_captions import mcp_server, setup_local
 
@@ -198,13 +199,14 @@ def test_mcp_generate_structured_error(
                     "job_state_path": str(job_path),
                     "preset": "bogus",
                 },
+                raise_on_error=False,
             )
-            return result.data
+            assert result.is_error is True
+            return decode_mcp_tool_result(result)
 
     payload = asyncio.run(_run())
-    assert payload["ok"] is False
-    assert payload["error_code"] == "unknown_caption_preset"
-    assert payload["fix_hint"]
+    assert payload["code"] == "unknown_caption_preset"
+    assert payload["details"]["fix_hint"]
 
 
 def test_mcp_suggest_smart_is_read_only(tmp_path: Path) -> None:
@@ -219,8 +221,10 @@ def test_mcp_suggest_smart_is_read_only(tmp_path: Path) -> None:
             missing = await client.call_tool(
                 "captions_suggest_smart",
                 {},
+                raise_on_error=False,
             )
-            return suggestion.data, missing.data
+            assert missing.is_error is True
+            return suggestion.data, decode_mcp_tool_result(missing)
 
     suggestion, missing = asyncio.run(_run())
     assert suggestion["ok"] is True
@@ -236,9 +240,8 @@ def test_mcp_suggest_smart_is_read_only(tmp_path: Path) -> None:
         for preset in (range_item["preset"] for range_item in suggestion["suggested_ranges"])
     )
     assert not output.exists()
-    assert missing["ok"] is False
-    assert missing["error_code"] == "missing_caption_input"
-    assert missing["fix_hint"]
+    assert missing["code"] == "missing_caption_input"
+    assert missing["details"]["fix_hint"]
 
 
 def test_mcp_generate_smart_mode(tmp_path: Path) -> None:
@@ -297,13 +300,14 @@ def test_mcp_new_structured_errors(
                     "job_state_path": str(job_path),
                     **extra,
                 },
+                raise_on_error=False,
             )
-            return result.data
+            assert result.is_error is True
+            return decode_mcp_tool_result(result)
 
     payload = asyncio.run(_run())
-    assert payload["ok"] is False
-    assert payload["error_code"] == error_code
-    assert payload["fix_hint"]
+    assert payload["code"] == error_code
+    assert payload["details"]["fix_hint"]
 
 
 def test_mcp_generate_ctc_without_align_extra(tmp_path: Path) -> None:
@@ -323,13 +327,14 @@ def test_mcp_generate_ctc_without_align_extra(tmp_path: Path) -> None:
                     "job_state_path": str(job_path),
                     "align_words": "ctc",
                 },
+                raise_on_error=False,
             )
-            return result.data
+            assert result.is_error is True
+            return decode_mcp_tool_result(result)
 
     payload = asyncio.run(_run())
-    assert payload["ok"] is False
-    assert payload["error_code"] == "aligner_unavailable"
-    assert payload["fix_hint"]
+    assert payload["code"] == "aligner_unavailable"
+    assert payload["details"]["fix_hint"]
 
 
 def test_cli_suggest_smart_subprocess(tmp_path: Path) -> None:

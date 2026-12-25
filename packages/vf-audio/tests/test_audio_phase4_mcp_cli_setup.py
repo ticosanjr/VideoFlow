@@ -25,6 +25,7 @@ from vf_core.kdenlive import (
     KdenliveTrackSpec,
     validate_kdenlive_file,
 )
+from vf_core.mcp_protocol import decode_mcp_tool_result
 
 from vf_audio import mcp_server, setup_local
 
@@ -283,6 +284,7 @@ def test_mcp_structured_errors(tmp_path: Path) -> None:
                         }
                     ],
                 },
+                raise_on_error=False,
             )
             empty = await client.call_tool(
                 "audio_apply",
@@ -293,6 +295,7 @@ def test_mcp_structured_errors(tmp_path: Path) -> None:
                     "sfx": [],
                     "normalize_dialogue": False,
                 },
+                raise_on_error=False,
             )
             empty_query = await client.call_tool(
                 "audio_search",
@@ -302,17 +305,21 @@ def test_mcp_structured_errors(tmp_path: Path) -> None:
                     "kind": "sfx",
                     "providers": ["local"],
                 },
+                raise_on_error=False,
             )
-            return no_input.data, empty.data, empty_query.data
+            for result in (no_input, empty, empty_query):
+                assert result.is_error is True
+            return (
+                decode_mcp_tool_result(no_input),
+                decode_mcp_tool_result(empty),
+                decode_mcp_tool_result(empty_query),
+            )
 
     no_input, empty, empty_query = asyncio.run(_run())
-    assert no_input["ok"] is False
-    assert no_input["error_code"] == "missing_audio_input"
-    assert no_input["fix_hint"]
-    assert empty["ok"] is False
-    assert empty["error_code"] == "empty_audio_plan"
-    assert empty_query["ok"] is False
-    assert empty_query["error_code"] == "missing_audio_query"
+    assert no_input["code"] == "missing_audio_input"
+    assert no_input["details"]["fix_hint"]
+    assert empty["code"] == "empty_audio_plan"
+    assert empty_query["code"] == "missing_audio_query"
 
 
 def test_cli_health_and_suggest_subprocess(tmp_path: Path) -> None:
@@ -461,13 +468,14 @@ def test_mcp_candidate_not_found_error_code(tmp_path: Path) -> None:
                     ],
                     "normalize_dialogue": False,
                 },
+                raise_on_error=False,
             )
-            return applied.data
+            assert applied.is_error is True
+            return decode_mcp_tool_result(applied)
 
     payload = asyncio.run(_run())
-    assert payload["ok"] is False
-    assert payload["error_code"] == "audio_candidate_not_found"
-    assert payload["fix_hint"]
+    assert payload["code"] == "audio_candidate_not_found"
+    assert payload["details"]["fix_hint"]
 
 
 def test_health_capability_summary_keyless(

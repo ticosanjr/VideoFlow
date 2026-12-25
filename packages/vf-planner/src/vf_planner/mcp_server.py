@@ -1,10 +1,19 @@
+# ruff: noqa: E402
 """FastMCP tools for the restricted editorial planner."""
 
 from __future__ import annotations
 
+from vf_core.mcp_protocol import (
+    configure_mcp_stdio_guard,
+    configure_mcp_stdio_guard_if_server,
+)
+
+configure_mcp_stdio_guard_if_server(("vf-planner-mcp",), module_name=__name__)
+
 import argparse
 import json
 import os
+import sys
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -12,6 +21,7 @@ from typing import Any
 from fastmcp import FastMCP
 
 from vf_core.env import configure_clean_cli, load_workspace_env
+from vf_core.mcp_protocol import install_mcp_error_middleware
 
 from . import __version__
 from .context_builder import (
@@ -28,7 +38,8 @@ from .planner import generate_edit_plan, validate_plan_payload
 configure_clean_cli()
 load_workspace_env()
 
-mcp = FastMCP("vf-planner", version=__version__)
+mcp = FastMCP("vf-planner", version=__version__, strict_input_validation=True)
+install_mcp_error_middleware(mcp)
 
 
 def _error_payload(exc: BaseException) -> dict[str, Any]:
@@ -288,6 +299,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         payload = run_self_check()
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 0 if payload.get("ok") is True else 1
+    if "pytest" not in sys.modules:
+        configure_mcp_stdio_guard()
     mcp.run()
     return 0
 

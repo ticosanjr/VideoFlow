@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import io
 import json
 import shutil
@@ -691,9 +692,17 @@ def _batch_sync(
         session = MotionBrowserSession()
         session.__enter__()
         browser = session.browser
+    rendered_by_signature: dict[str, tuple[Path, MediaProbe]] = {}
     try:
         for index, job in enumerate(jobs):
             key = job.asset_id or str(index)
+            signature = hashlib.sha256(
+                (
+                    f"{int(job.width)}x{int(job.height)}|{int(job.fps)}|"
+                    f"{float(job.duration_sec):.6f}|{job.aspect_preset}|"
+                    f"{job.html_content}"
+                ).encode()
+            ).hexdigest()
             if cancel_event is not None and cancel_event.is_set():
                 errors[key] = MotionRenderError(
                     "motion_render_cancelled"
@@ -717,6 +726,38 @@ def _batch_sync(
                     "output": str(job.output_webm),
                 },
             )
+            existing = rendered_by_signature.get(signature)
+            if existing is not None:
+                canonical_path, probe = existing
+                try:
+                    job.output_webm.parent.mkdir(
+                        parents=True,
+                        exist_ok=True,
+                    )
+                    if canonical_path.resolve() != job.output_webm.resolve():
+                        shutil.copyfile(canonical_path, job.output_webm)
+                    probes[key] = probe
+                    _emit_batch_progress(
+                        progress_callback,
+                        {
+                            "type": "item_done",
+                            "index": index,
+                            "asset_id": job.asset_id,
+                            "elapsed_sec": 0.0,
+                        },
+                    )
+                except BaseException as exc:  # noqa: BLE001 - per-item isolation
+                    errors[key] = exc
+                    _emit_batch_progress(
+                        progress_callback,
+                        {
+                            "type": "item_error",
+                            "index": index,
+                            "asset_id": job.asset_id,
+                            "error": str(exc),
+                        },
+                    )
+                continue
             started = time.monotonic()
             try:
                 probe = _render_html_alpha_webm_sync(
@@ -732,6 +773,7 @@ def _batch_sync(
                     aspect_preset=job.aspect_preset,
                 )
                 probes[key] = probe
+                rendered_by_signature[signature] = (job.output_webm, probe)
                 _emit_batch_progress(
                     progress_callback,
                     {

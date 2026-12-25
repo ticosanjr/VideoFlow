@@ -116,6 +116,8 @@ class BrollPlacement(BaseModel):
     fade_in_sec: float = Field(default=0.20, ge=0.0, le=1.0)
     fade_out_sec: float = Field(default=0.20, ge=0.0, le=1.0)
     transition: Literal["auto", "fade", "cut"] = "auto"
+    transition_in: Literal["", "cut", "fade", "slide_right", "slide_up"] = ""
+    transition_out: Literal["", "cut", "fade", "slide_right", "slide_up"] = ""
     z_hint: int = Field(default=10, ge=1, le=35)
     approved: bool = True
     spoken_context: str = ""

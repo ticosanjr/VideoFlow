@@ -125,8 +125,20 @@ def _resolve_output_path(output_path: Path | str, *, alpha: bool) -> Path:
 
 def _copy_atomic(source: Path, destination: Path) -> Path:
     destination.parent.mkdir(parents=True, exist_ok=True)
+    if destination.exists():
+        try:
+            if os.path.samefile(source, destination):
+                return destination
+        except OSError:
+            pass
     temporary = destination.with_name(f".{destination.name}.{uuid4().hex}.tmp")
     try:
+        try:
+            os.link(source, temporary)
+            os.replace(temporary, destination)
+            return destination
+        except OSError:
+            temporary.unlink(missing_ok=True)
         shutil.copyfile(source, temporary)
         os.replace(temporary, destination)
     finally:

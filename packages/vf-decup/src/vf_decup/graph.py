@@ -60,8 +60,39 @@ OPENING_RETAKE_WINDOW_SEC = 25.0
 OPENING_MIN_CONTENT_WORDS = 2
 
 FILLER_TOKENS = frozenset(
-    {"ne", "gente", "ta", "entao", "tipo", "sabe", "cara", "ok", "okay"}
+    {
+        "ne",
+        "gente",
+        "ta",
+        "entao",
+        "tipo",
+        "sabe",
+        "cara",
+        "ok",
+        "okay",
+        "ha",
+        "eh",
+        "uh",
+        "ah",
+        "ahn",
+        "uhm",
+        "humm",
+        "ahm",
+        "m",
+        "mmm",
+        "ahem",
+        "aham",
+        "uhum",
+        "hum",
+        "hmm",
+        "cof",
+        "tosse",
+        "ehem",
+        "hem",
+        "shh",
+    }
 )
+_FILLER_TOKEN_RE = re.compile(r"(?:h+u*m*|h+m+|m+|u+m{2,}|e+|a+|n+)")
 STUTTER_STOPLIST = frozenset(
     {"muito", "bem", "mais", "ja", "devagar", "pouco", "nao", "sem", "nem", "nunca"}
 )
@@ -1142,6 +1173,15 @@ def _mark_retakes(
                 _add_clip_flag(clip, "ABORTED")
 
 
+def _is_filler_token(token: str) -> bool:
+    folded = _fold_ascii(str(token or ""))
+    if not folded:
+        return True
+    if folded in FILLER_TOKENS:
+        return True
+    return len(folded) >= 2 and bool(_FILLER_TOKEN_RE.fullmatch(folded))
+
+
 def _mark_fillers_and_aggregate(
     words: list[WordNode],
     clips: list[AtomicClip],
@@ -1158,7 +1198,7 @@ def _mark_fillers_and_aggregate(
             for index in indices
             for token in (_tokens(words[index].text) or [_word_token(words[index])])
         ]
-        if clip_tokens and all(token in FILLER_TOKENS for token in clip_tokens):
+        if clip_tokens and all(_is_filler_token(token) for token in clip_tokens):
             _add_clip_flag(clip, "FILLER")
         for index in indices:
             for flag in words[index].flags:

@@ -1,3 +1,4 @@
+# ruff: noqa: E402
 """Unified FastMCP facade for VideoFlow Studio.
 
 The facade orchestrates every worker through the CLI JSON bridge and preserves
@@ -7,20 +8,30 @@ artifacts on disk; individual ``*-mcp`` entrypoints remain usable).
 
 from __future__ import annotations
 
+from vf_core.mcp_protocol import (
+    configure_mcp_stdio_guard,
+    configure_mcp_stdio_guard_if_server,
+)
+
+configure_mcp_stdio_guard_if_server(("vf-studio-mcp",), module_name=__name__)
+
 import argparse
 import json
+import sys
 from typing import Any
 
 from fastmcp import FastMCP
 
 from vf_core.env import configure_clean_cli
+from vf_core.mcp_protocol import install_mcp_error_middleware
 from vf_core.results_audit import audit_results
 
 from . import __version__
 from .models import StudioRunReport, StudioRunSpec
 from .runner import StudioRunner
 
-mcp = FastMCP("vf-orchestrator", version=__version__)
+mcp = FastMCP("vf-orchestrator", version=__version__, strict_input_validation=True)
+install_mcp_error_middleware(mcp)
 
 
 def _error_payload(exc: BaseException) -> dict[str, Any]:
@@ -470,6 +481,8 @@ def main(argv: list[str] | None = None) -> int:
         payload = run_self_check()
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 0 if payload.get("ok") is True else 1
+    if "pytest" not in sys.modules:
+        configure_mcp_stdio_guard()
     mcp.run()
     return 0
 

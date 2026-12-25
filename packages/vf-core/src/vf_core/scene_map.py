@@ -10,6 +10,10 @@ from typing import Any, Literal
 import numpy as np
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from .artifact_cache import (
+    compute_artifact_key,
+    get_or_build_artifact,
+)
 from .contracts import JobState, read_json_model, write_json_atomic
 from .envelope import BaseTimeline
 from .ffmpeg import CoreMediaError, decode_video_frame_rgb
@@ -656,6 +660,109 @@ def build_scene_map(
     )
     write_json_atomic(Path(output_path), scene_map)
     return scene_map
+
+
+def scene_map_cache_key(
+    base_timeline: BaseTimeline,
+    *,
+    source_fingerprint: str = "",
+    version: str = "scene_map_v2",
+) -> str:
+    """Deterministic content key for one edited timeline's scene analysis."""
+    profile = base_timeline.profile
+    fps = profile.fps_num / max(1, profile.fps_den)
+    video_track = next(
+        (
+            track
+            for track in base_timeline.tracks
+            if track.name == "V1" and track.kind == "video"
+        ),
+        next(
+            (track for track in base_timeline.tracks if track.kind == "video"),
+            None,
+        ),
+    )
+    clips: list[list[object]] = []
+    if video_track is not None:
+        for clip in sorted(
+            video_track.clips,
+            key=lambda item: (item.timeline_in_frame, item.source_in_frame),
+        ):
+            clips.append(
+                [
+                    int(clip.timeline_in_frame),
+                    int(clip.source_in_frame),
+                    int(clip.duration_frames),
+                ]
+            )
+    fingerprint = str(source_fingerprint or "").strip()
+    source_path = Path(str(base_timeline.source_video or "")).expanduser()
+    source_meta: dict[str, object]
+    if fingerprint:
+        source_meta = {"fingerprint": fingerprint}
+    else:
+        try:
+            stat = source_path.stat()
+            source_meta = {
+                "source_name": source_path.name,
+                "size": int(stat.st_size),
+                "mtime_ns": int(stat.st_mtime_ns),
+            }
+        except OSError:
+            source_meta = {"source_path": str(source_path)}
+    params = {
+        "profile": {
+            "width": int(profile.width),
+            "height": int(profile.height),
+            "fps_num": int(profile.fps_num),
+            "fps_den": int(profile.fps_den),
+            "fps": round(float(fps), 6),
+        },
+        "source": source_meta,
+        "clips": clips,
+    }
+    return compute_artifact_key("scene_map", params, version=version)
+
+
+def _is_valid_scene_map_file(path: Path) -> bool:
+    try:
+        payload = read_json_model(Path(path), SceneMap)
+    except (OSError, ValueError):
+        return False
+    return payload.schema_version == 1
+
+
+def build_scene_map_cached(
+    base_timeline: BaseTimeline,
+    output_path: Path | str,
+    *,
+    cache_dir: Path | str | None = None,
+    source_fingerprint: str = "",
+) -> SceneMap:
+    """Build or reuse a content-addressed scene map and materialize it."""
+    output = Path(output_path).expanduser()
+    if cache_dir is None:
+        return build_scene_map(base_timeline, output)
+    key = scene_map_cache_key(
+        base_timeline,
+        source_fingerprint=source_fingerprint,
+    )
+    cached = get_or_build_artifact(
+        cache_dir,
+        key,
+        lambda staging: build_scene_map(base_timeline, Path(staging)),
+        suffix=".json",
+        validator=_is_valid_scene_map_file,
+        materialize_to=output,
+        copy_fallback=True,
+    )
+    if cached.is_file():
+        try:
+            return read_json_model(cached, SceneMap)
+        except (OSError, ValueError):
+            pass
+    # Fail-closed fallback if a cache hit was somehow unreadable.
+    return build_scene_map(base_timeline, output)
 
 
 def load_scene_map(

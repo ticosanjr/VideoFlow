@@ -1,6 +1,16 @@
+# ruff: noqa: E402
 """Servidor MCP (stdio) do vf-vault para editores semi-automáticos."""
 
 from __future__ import annotations
+
+from vf_core.mcp_protocol import (
+    configure_mcp_stdio_guard,
+    configure_mcp_stdio_guard_if_server,
+    create_legacy_mcp_server,
+    wrap_legacy_mcp_tool,
+)
+
+configure_mcp_stdio_guard_if_server(("vf-vault-mcp",), module_name=__name__)
 
 import contextlib
 import hashlib
@@ -9,6 +19,7 @@ import json
 import math
 import re
 import shutil
+import sys
 import tempfile
 from array import array
 from collections.abc import Callable, Mapping, Sequence
@@ -24,6 +35,7 @@ try:
     from mcp.server.fastmcp import FastMCP  # type: ignore[attr-defined]
 except ImportError:  # mcp >= 2 renomeou FastMCP para MCPServer
     from mcp.server.mcpserver import MCPServer as FastMCP
+
 
 from vf_vault import __version__
 from vf_vault.config import Settings
@@ -617,7 +629,7 @@ def call_guarded(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
     return tool_guard(fn)(*args, **kwargs)
 
 
-mcp = FastMCP("vf-vault")
+mcp = create_legacy_mcp_server(FastMCP, "vf-vault")
 
 
 def search_broll(
@@ -2399,12 +2411,14 @@ for _tool_fn in (
     export_debug_logs,
     preview_card_broll,
 ):
-    mcp.tool()(tool_guard(_tool_fn))
+    mcp.tool()(wrap_legacy_mcp_tool(tool_guard(_tool_fn)))
 del _tool_fn
 
 
 def run_mcp_server(settings: Settings | None = None) -> None:
     """Inicia o servidor MCP em stdio."""
+    if "pytest" not in sys.modules:
+        configure_mcp_stdio_guard()
     configure_mcp(settings=settings)
     mcp.run(transport="stdio")
 

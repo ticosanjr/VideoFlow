@@ -10,6 +10,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 from fastmcp import Client
+from vf_core.mcp_protocol import decode_mcp_tool_result
 
 from vf_cut import mcp_server, media, models, nle, planner
 
@@ -218,12 +219,15 @@ def test_tool_guard_returns_error_json(tmp_path: Path) -> None:
             result = await client.call_tool(
                 "cut_transcript",
                 {"work_dir": str(tmp_path / "missing")},
+                raise_on_error=False,
             )
-            return result.data
+            assert result.is_error is True
+            return decode_mcp_tool_result(result)
 
     data = asyncio.run(_call())
-    assert data["ok"] is False
-    assert "error" in data
+    assert data["code"] == "file_not_found"
+    assert data["message"]
+    assert isinstance(data["details"], dict)
 
 
 def _make_speech_video(ffmpeg: str, path: Path) -> None:

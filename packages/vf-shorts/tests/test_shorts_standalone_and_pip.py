@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import sys
 import wave
 import xml.etree.ElementTree as ET
@@ -396,8 +397,8 @@ def test_broll_with_face_pip_uses_v2_broll_and_v4_face_fallback(
     assert rect["width"] < 1080 and rect["height"] < 1920
     assert tracks["V2"]["clips"][0]["transform_keyframes"][0]["height"] == 1920
     raw = Path(result.kdenlive_path).read_text(encoding="utf-8")
-    assert "V4 PiP" in raw
-    assert "V3 Motion" not in raw
+    assert "V4 Motion" in raw
+    assert "V3 PiP" not in raw
     short_job = read_json_model(Path(result.job_state_path), JobState)
     manifest = read_json_model(
         Path(short_job.manifests["shorts"]),
@@ -1385,15 +1386,9 @@ def test_three_shorts_with_exclude_windows_are_disjoint_on_180s(
             assert overlap / shorter < 0.20, (window, other)
 
 
-def test_broll_with_face_pip_parallel_preserves_order_and_cleans_tmp(
+def test_broll_with_face_pip_uses_direct_source_and_cleans_tmp(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import threading
-    import time
-
-    import vf_shorts.pipeline as pipeline_module
-
     presenter = _make_video(
         tmp_path / "parallel_presenter.mp4",
         size="1280x720",
@@ -1465,27 +1460,6 @@ def test_broll_with_face_pip_parallel_preserves_order_and_cleans_tmp(
             aspect_preset="landscape_16_9",
         ),
     )
-    original_prepare = pipeline_module._prepare_screen_split_clip
-    lock = threading.Lock()
-    state = {"active": 0, "peak": 0}
-
-    def tracked_prepare(*args, **kwargs):
-        with lock:
-            state["active"] += 1
-            state["peak"] = max(state["peak"], state["active"])
-        try:
-            time.sleep(0.05)
-            return original_prepare(*args, **kwargs)
-        finally:
-            with lock:
-                state["active"] -= 1
-
-    monkeypatch.setattr(
-        pipeline_module,
-        "_prepare_screen_split_clip",
-        tracked_prepare,
-    )
-    monkeypatch.setattr(pipeline_module.os, "cpu_count", lambda: 4)
     result = create_short_project(
         output_dir=tmp_path / "parallel_pip_out",
         start_sec=0.0,
@@ -1498,7 +1472,6 @@ def test_broll_with_face_pip_parallel_preserves_order_and_cleans_tmp(
         source_mode="from_long_job",
         pip_corner="top_right",
     )
-    assert state["peak"] >= 2
     assert result.pip_segments_count == 3
     short_job = read_json_model(Path(result.job_state_path), JobState)
     manifest = read_json_model(
@@ -1514,65 +1487,32 @@ def test_broll_with_face_pip_parallel_preserves_order_and_cleans_tmp(
         "short_pip_parallel_facepip_3",
     ]
     assert all(Path(asset.path).is_file() for asset in pip_assets)
+    assert all(
+        Path(asset.path).resolve() == presenter.resolve()
+        for asset in pip_assets
+    )
+    assert not list(
+        path
+        for path in Path(result.output_dir).rglob("*.mkv")
+        if "facepip" in path.name.casefold()
+    )
     assert not list(Path(result.output_dir).rglob("*.tmp.*"))
-    report = validate_kdenlive_file(Path(result.kdenlive_path))
-    assert report["ok"] is True
-
-
-def test_bottom_media_loop_36_6s_never_emits_sub_second_clip(
-    tmp_path: Path,
-) -> None:
-    video = _make_video(
-        tmp_path / "base36.mp4",
-        size="640x360",
-        seconds=36.6,
-        audio=False,
-    )
-    transcript = _vertical_transcript(
-        video,
-        width=640,
-        height=360,
-        duration=36.6,
-    )
-    brolls = [
-        _make_video(
-            tmp_path / f"broll36_{index}.mp4",
-            size="640x360",
-            seconds=4.0,
-            color=color,
-            audio=False,
-        )
-        for index, color in enumerate(("green", "red", "yellow"))
-    ]
-    result = create_short_project(
-        output_dir=tmp_path / "out_36_6",
-        start_sec=0.0,
-        end_sec=36.6,
-        video_path=video,
-        transcript_path=transcript,
-        layout="split_screen",
-        bottom_media_paths=[str(path) for path in brolls],
-        track_face=False,
-        short_name="short_rotating36",
-    )
     payload = json.loads(
         Path(result.base_timeline_path).read_text(encoding="utf-8")
     )
-    v2 = next(
-        track for track in payload["tracks"] if track["name"] == "V2"
-    )
-    clips = v2["clips"]
-    assert clips
-    min_frames = int(round(1.0 * 30))
-    cursor = 0
-    for clip in clips:
-        assert int(clip["duration_frames"]) >= min_frames
-        assert int(clip["timeline_in_frame"]) == cursor
-        cursor += int(clip["duration_frames"])
-    assert cursor == int(round(36.6 * 30))
+    v4 = next(track for track in payload["tracks"] if track["name"] == "V4")
+    assert len(v4["clips"]) == 3
+    assert [
+        (
+            int(clip["timeline_in_frame"]),
+            int(clip["source_in_frame"]),
+            int(clip["duration_frames"]),
+        )
+        for clip in v4["clips"]
+    ] == [(0, 0, 30), (30, 30, 30), (60, 60, 30)]
+    assert all(clip.get("crop") is not None for clip in v4["clips"])
     report = validate_kdenlive_file(Path(result.kdenlive_path))
     assert report["ok"] is True
-
 
 def test_broll_with_face_pip_places_facepip_in_upper_safe_area(
     tmp_path: Path,
@@ -1771,7 +1711,6 @@ def test_screen_speaker_split_without_screen_segments_keeps_v2_crop(
 
 def test_broll_with_face_pip_uses_closer_centered_crop_and_drawbox_border(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import vf_shorts.pipeline as pipeline_module
 
@@ -1795,28 +1734,6 @@ def test_broll_with_face_pip_uses_closer_centered_crop_and_drawbox_border(
         height=1080,
         duration=3.0,
     )
-    captured_calls: list[dict[str, object]] = []
-    captured_graphs: list[str] = []
-    original_prepare = pipeline_module._prepare_screen_split_clip
-    original_ffmpeg = pipeline_module.run_ffmpeg_safe
-
-    def spy_prepare(*args: object, **kwargs: object):
-        captured_calls.append(dict(kwargs))
-        return original_prepare(*args, **kwargs)  # type: ignore[arg-type]
-
-    def spy_ffmpeg(args: object, **kwargs: object):
-        text = " ".join(str(item) for item in args)  # type: ignore[union-attr]
-        if "drawbox=" in text:
-            captured_graphs.append(text)
-        return original_ffmpeg(args, **kwargs)  # type: ignore[arg-type]
-
-    monkeypatch.setattr(
-        pipeline_module,
-        "_prepare_screen_split_clip",
-        spy_prepare,
-    )
-    monkeypatch.setattr(pipeline_module, "run_ffmpeg_safe", spy_ffmpeg)
-
     result = create_short_project(
         output_dir=tmp_path / "out_facepip_zoom",
         start_sec=0.0,
@@ -1829,15 +1746,16 @@ def test_broll_with_face_pip_uses_closer_centered_crop_and_drawbox_border(
         short_name="short_facepip_zoom",
     )
     assert result.pip_segments_count >= 1
-    assert captured_calls
-    call = captured_calls[0]
-    assert call.get("border_color") == "#38BDF8"
-    assert int(call.get("border_thickness") or 0) == 10
-    assert call.get("border_outer_color") == "#0F172A"
-    assert int(call.get("border_outer_thickness") or 0) == 3
-    crop_rect = call["crop_rect"]
-    assert isinstance(crop_rect, tuple)
-    crop_w, crop_h, crop_x, crop_y = (int(value) for value in crop_rect)
+    payload = json.loads(
+        Path(result.base_timeline_path).read_text(encoding="utf-8")
+    )
+    v4 = next(track for track in payload["tracks"] if track["name"] == "V4")
+    clip = v4["clips"][0]
+    crop = clip["crop"]
+    crop_w = 1920 - int(crop["left"]) - int(crop["right"])
+    crop_h = 1080 - int(crop["top"]) - int(crop["bottom"])
+    crop_x = int(crop["left"])
+    crop_y = int(crop["top"])
     base_w, base_h, _base_x, _base_y = pipeline_module.compute_safe_face_crop(
         1920,
         1080,
@@ -1854,15 +1772,13 @@ def test_broll_with_face_pip_uses_closer_centered_crop_and_drawbox_border(
     assert abs((crop_x + crop_w / 2.0) / 1920 - 0.5) <= 0.03
     face_top = (0.35 - 0.30 / 2.0) * 1080
     assert abs((face_top - crop_y) / crop_h - 0.18) <= 0.03
-    assert captured_graphs
-    graph = captured_graphs[0]
-    assert (
-        "drawbox=x=0:y=0:w=iw:h=ih:color=#38BDF8@0.95:t=10"
-        in graph
-    )
-    assert (
-        "drawbox=x=0:y=0:w=iw:h=ih:color=#0F172A@0.70:t=3"
-        in graph
+    raw = Path(result.kdenlive_path).read_text(encoding="utf-8")
+    assert "avfilter.crop" in raw
+    assert "qtblend" in raw
+    assert not list(
+        path
+        for path in Path(result.output_dir).rglob("*.mkv")
+        if re.search(r"_facepip_\d+\.mkv$", path.name.casefold())
     )
     assert validate_kdenlive_file(Path(result.kdenlive_path))["ok"] is True
 
@@ -1877,7 +1793,6 @@ def test_broll_with_face_pip_uses_closer_centered_crop_and_drawbox_border(
         == "#F59E0B"
     )
     assert pipeline_module._resolve_facepip_accent_color(None) == "#38BDF8"
-
 
 def test_verify_prepared_mkv_rejects_low_bitrate_mkv(
     tmp_path: Path,

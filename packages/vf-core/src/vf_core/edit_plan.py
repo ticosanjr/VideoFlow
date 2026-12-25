@@ -65,6 +65,8 @@ class BrollIntent(BaseModel):
         "top_right",
         "top_left",
     ] = "bottom_right"
+    transition_in: str = ""
+    transition_out: str = ""
     reason: str = ""
 
     @model_validator(mode="after")
@@ -556,6 +558,25 @@ def _validate_asset_ids(
     return violations
 
 
+def _validate_broll_transitions(plan: EditPlan) -> list[EditPlanViolation]:
+    allowed = {"", "cut", "fade", "slide_right", "slide_up"}
+    violations: list[EditPlanViolation] = []
+    for index, broll in enumerate(plan.brolls):
+        for field_name in ("transition_in", "transition_out"):
+            value = str(getattr(broll, field_name, "") or "").strip()
+            if value in allowed:
+                continue
+            violations.append(
+                _violation(
+                    "broll_transition_invalid",
+                    f"brolls[{index}].{field_name}",
+                    f"transição {value!r} inválida",
+                    "Use cut, fade, slide_right ou slide_up.",
+                )
+            )
+    return violations
+
+
 def _validate_broll_queries(plan: EditPlan) -> list[EditPlanViolation]:
     violations: list[EditPlanViolation] = []
     for index, broll in enumerate(plan.brolls):
@@ -588,6 +609,7 @@ def _validate_vault_enum(
     vault_enum: VaultEnumCatalog,
 ) -> list[EditPlanViolation]:
     violations: list[EditPlanViolation] = []
+    violations.extend(_validate_broll_transitions(plan))
     violations.extend(_validate_broll_queries(plan))
     violations.extend(
         _validate_required_tags(

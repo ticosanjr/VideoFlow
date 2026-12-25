@@ -13,6 +13,7 @@ Fluxo fail-closed, 100% Kdenlive-first (zero ``melt``):
 from __future__ import annotations
 
 import argparse
+import copy
 import hashlib
 import html
 import inspect
@@ -24,6 +25,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unicodedata
 import uuid
 import xml.etree.ElementTree as ET
@@ -110,7 +113,287 @@ _STYLE_LONG_PROJECTS: tuple[dict[str, str], ...] = (
         "caption_preset": "royal_electric",
         "pip_mode": "always",
     },
+    {
+        "key": "long_dynamic_ready_16x9",
+        "published_name": "10_longo_dinamico_pronto_16x9",
+        "recipe_slug": "long_dynamic_ready_16x9",
+        "caption_preset": "editorial_gold",
+        "pip_mode": "auto",
+    },
 )
+
+
+_MCP_PROBE_LATENCY_BUDGET_MS = 200.0
+_MCP_PROBE_TIMED_CALLS = 5
+_MCP_PROBE_CACHE: dict[str, dict[str, Any]] = {}
+_MCP_PROBE_CACHE_LOCK = threading.Lock()
+
+
+def _mcp_error_payload_valid(payload: object) -> bool:
+    return (
+        isinstance(payload, Mapping)
+        and isinstance(payload.get("code"), str)
+        and bool(str(payload.get("code") or "").strip())
+        and isinstance(payload.get("message"), str)
+        and bool(str(payload.get("message") or "").strip())
+        and isinstance(payload.get("details"), Mapping)
+    )
+
+
+def _probe_mcp_servers(workspace: Path) -> dict[str, Any]:
+    """Exercise every local MCP server over real stdio JSON-RPC frames.
+
+    Uses one persistent ``McpSessionManager`` session per server for warm-up,
+    valid call, invalid-params fail-closed check, recovery and latency samples.
+    """
+    from vf_core.mcp_protocol import (
+        McpSessionManager,
+        compute_mcp_latency_stats,
+        decode_mcp_tool_result,
+        default_mcp_server_specs,
+    )
+
+    errors: list[str] = []
+    server_results: dict[str, dict[str, Any]] = {}
+    all_latency_samples: list[float] = []
+    handshake_samples: list[float] = []
+    list_samples: list[float] = []
+    with tempfile.TemporaryDirectory(prefix="vf-showcase-mcp-probe-") as temp_raw:
+        temp_root = Path(temp_raw)
+        cut_work = temp_root / "cut_work"
+        decup_work = temp_root / "decup_work"
+        for work in (cut_work, decup_work):
+            work.mkdir(parents=True, exist_ok=True)
+            (work / "transcript.json").write_text(
+                '{"clips": []}\n',
+                encoding="utf-8",
+            )
+        vault_cwd = temp_root / "vault_cwd"
+        vault_cwd.mkdir(parents=True, exist_ok=True)
+        vault_data = temp_root / "vault_data"
+        cases: dict[str, tuple[str, dict[str, Any], dict[str, Any]]] = {
+            "vf-cut": (
+                "cut_transcript",
+                {"work_dir": str(cut_work), "limit": 1},
+                {},
+            ),
+            "vf-decup": (
+                "cut_transcript",
+                {"work_dir": str(decup_work), "limit": 1},
+                {},
+            ),
+            "vf-mograph": ("motion_templates", {}, {}),
+            "vf-broll": ("broll_health", {}, {}),
+            "vf-audio": ("audio_health", {}, {}),
+            "vf-captions": ("captions_presets", {}, {}),
+            "vf-shorts": ("shorts_health", {}, {}),
+            "vf-planner": ("planner_health", {}, {}),
+            "vf-orchestrator": (
+                "studio_health",
+                {"include_workers": False},
+                {"cwd": vault_cwd},
+            ),
+            "vf-vault": (
+                "list_recipes",
+                {},
+                {"cwd": vault_cwd, "env": {"DATA_DIR": str(vault_data)}},
+            ),
+        }
+        specs = default_mcp_server_specs(workspace)
+        manager = McpSessionManager(specs=specs)
+        try:
+            for server_name, (tool_name, arguments, session_kwargs) in cases.items():
+                entry: dict[str, Any] = {
+                    "server": server_name,
+                    "tool": tool_name,
+                    "ok": False,
+                    "stdout_clean": False,
+                    "invalid_params_structured": False,
+                    "session_reused": False,
+                    "closed_cleanly": False,
+                }
+                session = manager.session(server_name, **session_kwargs)
+                pid = 0
+                close_started = 0.0
+                close_returncode: int | None = None
+                try:
+                    started = time.perf_counter()
+                    session.start()
+                    handshake_elapsed = time.perf_counter() - started
+                    handshake_samples.append(handshake_elapsed)
+                    pid = session.pid
+                    entry["pid"] = pid
+                    entry["handshake_ms"] = round(handshake_elapsed * 1000.0, 3)
+                    entry["server_info"] = dict(session.server_info)
+                    list_started = time.perf_counter()
+                    tools = session.list_tools()
+                    list_elapsed = time.perf_counter() - list_started
+                    list_samples.append(list_elapsed)
+                    entry["tools_count"] = len(tools)
+                    entry["tools_list_ms"] = round(list_elapsed * 1000.0, 3)
+
+                    warmup = session.call_tool(
+                        tool_name,
+                        arguments,
+                        timeout_sec=30.0,
+                    )
+                    warmup_payload = decode_mcp_tool_result(warmup)
+                    warmup_ok = (
+                        not bool(warmup.get("isError"))
+                        and not (
+                            isinstance(warmup_payload, Mapping)
+                            and warmup_payload.get("ok") is False
+                        )
+                    )
+                    entry["warmup_ok"] = warmup_ok
+                    if not warmup_ok:
+                        raise RuntimeError(
+                            f"warmup_call_failed:{server_name}:{tool_name}"
+                        )
+
+                    invalid_arguments = {
+                        **arguments,
+                        "__vf_unexpected_parameter__": True,
+                    }
+                    invalid_result = session.call_tool(
+                        tool_name,
+                        invalid_arguments,
+                        timeout_sec=15.0,
+                    )
+                    invalid_payload = decode_mcp_tool_result(invalid_result)
+                    invalid_structured = bool(
+                        invalid_result.get("isError")
+                        and _mcp_error_payload_valid(invalid_payload)
+                    )
+                    entry["invalid_params_structured"] = invalid_structured
+                    if invalid_structured:
+                        entry["invalid_error_code"] = str(
+                            invalid_payload.get("code") or ""
+                        )
+                    else:
+                        raise RuntimeError(
+                            f"invalid_params_not_structured:{server_name}:{tool_name}"
+                        )
+
+                    timed_samples: list[float] = []
+                    for _ in range(_MCP_PROBE_TIMED_CALLS):
+                        call_started = time.perf_counter()
+                        result = session.call_tool(
+                            tool_name,
+                            arguments,
+                            timeout_sec=30.0,
+                        )
+                        timed_samples.append(
+                            time.perf_counter() - call_started
+                        )
+                        if bool(result.get("isError")):
+                            raise RuntimeError(
+                                f"post_error_call_failed:{server_name}:{tool_name}"
+                            )
+                    all_latency_samples.extend(timed_samples)
+                    latency = compute_mcp_latency_stats(timed_samples)
+                    entry["latency"] = latency
+                    entry["latency_ok"] = bool(
+                        latency["avg_ms"] < _MCP_PROBE_LATENCY_BUDGET_MS
+                        and latency["p95_ms"] < _MCP_PROBE_LATENCY_BUDGET_MS
+                    )
+                    entry["session_reused"] = bool(pid and session.pid == pid)
+                    entry["stdout_clean"] = not session.spurious_stdout
+                    entry["ok"] = bool(
+                        entry["tools_count"] > 0
+                        and warmup_ok
+                        and invalid_structured
+                        and entry["session_reused"]
+                        and entry["stdout_clean"]
+                        and entry["latency_ok"]
+                    )
+                    if not entry["ok"]:
+                        raise RuntimeError(
+                            f"protocol_contract_failed:{server_name}:{tool_name}"
+                        )
+                except Exception as exc:  # noqa: BLE001 - per-server fail-closed
+                    entry["error"] = f"{type(exc).__name__}: {exc}"
+                    tail = session.stderr_text()[-500:]
+                    if tail:
+                        entry["stderr_tail"] = tail
+                    errors.append(f"{server_name}:{exc}")
+                finally:
+                    entry["stdout_clean"] = not session.spurious_stdout
+                    close_started = time.perf_counter()
+                    try:
+                        close_returncode = session.close()
+                    except Exception as exc:  # noqa: BLE001 - cleanup fail-closed
+                        entry["close_error"] = f"{type(exc).__name__}: {exc}"
+                    close_elapsed = time.perf_counter() - close_started
+                    entry["close_ms"] = round(close_elapsed * 1000.0, 3)
+                    entry["close_returncode"] = close_returncode
+                    entry["closed_cleanly"] = bool(
+                        close_returncode == 0 and close_elapsed <= 3.0
+                    )
+                    if not entry["closed_cleanly"]:
+                        errors.append(
+                            f"{server_name}:unclean_shutdown:"
+                            f"rc={close_returncode}:"
+                            f"ms={round(close_elapsed * 1000.0, 1)}"
+                        )
+                    if not entry["stdout_clean"]:
+                        errors.append(f"{server_name}:dirty_stdout")
+                    server_results[server_name] = entry
+        finally:
+            manager.close()
+
+    missing_servers = sorted(set(specs) - set(server_results))
+    for name in missing_servers:
+        errors.append(f"{name}:missing_probe")
+    ok = bool(
+        server_results
+        and not errors
+        and all(item.get("ok") for item in server_results.values())
+        and all(item.get("closed_cleanly") for item in server_results.values())
+    )
+    return {
+        "schema_version": 1,
+        "ok": ok,
+        "latency_budget_ms": _MCP_PROBE_LATENCY_BUDGET_MS,
+        "servers": server_results,
+        "latency": compute_mcp_latency_stats(all_latency_samples),
+        "handshake": compute_mcp_latency_stats(handshake_samples),
+        "tools_list": compute_mcp_latency_stats(list_samples),
+        "all_stdout_clean": bool(
+            server_results
+            and all(item.get("stdout_clean") for item in server_results.values())
+        ),
+        "all_errors_structured": bool(
+            server_results
+            and all(
+                item.get("invalid_params_structured")
+                for item in server_results.values()
+            )
+        ),
+        "all_processes_closed": bool(
+            server_results
+            and all(
+                item.get("closed_cleanly")
+                for item in server_results.values()
+            )
+        ),
+        "errors": errors,
+        "checked_at_utc": datetime.now(UTC).isoformat(),
+    }
+
+
+def _showcase_mcp_protocol_probe(workspace: Path) -> dict[str, Any]:
+    key = f"{workspace.resolve()}|{Path(sys.executable).resolve()}"
+    with _MCP_PROBE_CACHE_LOCK:
+        cached = _MCP_PROBE_CACHE.get(key)
+        if cached is not None:
+            result = copy.deepcopy(cached)
+            result["cached"] = True
+            return result
+        result = _probe_mcp_servers(workspace)
+        result["cached"] = False
+        _MCP_PROBE_CACHE[key] = copy.deepcopy(result)
+        return result
 
 
 def _showcase_short_caption_preset(short_name: str) -> str:
@@ -1346,14 +1629,22 @@ def _invoke_worker_json(
 
 
 def _hardlink_or_copy(source: Path, destination: Path) -> Path:
+    """Hardlink an input once; fall back to a direct read-only source reference."""
+    source_resolved = Path(source).expanduser().resolve()
     destination.parent.mkdir(parents=True, exist_ok=True)
     if destination.exists():
+        try:
+            if os.path.samefile(source_resolved, destination):
+                return destination.resolve()
+        except OSError:
+            pass
         destination.unlink()
     try:
-        os.link(source.resolve(), destination)
+        os.link(source_resolved, destination)
+        return destination.resolve()
     except OSError:
-        shutil.copyfile(source.resolve(), destination)
-    return destination.resolve()
+        destination.unlink(missing_ok=True)
+        return source_resolved
 
 
 def _probe_duration(video: Path) -> float:
@@ -4479,6 +4770,13 @@ def build_high_retention_showcase_plan(
             )
             mograph_index += 1
         effects_pool = allowed_effects or list(_REQUIRED_CAMERA_FX)
+        from vf_mograph.camera_fx import camera_fx_effect_sequence
+
+        scheduled_effects = camera_fx_effect_sequence(
+            effects_pool,
+            max(1, len(camera_slots)),
+            seed=int(round(resolved_duration * 1000.0)),
+        )
         for camera_index, slot_index in enumerate(camera_slots):
             start = starts[slot_index]
             next_start = (
@@ -4508,7 +4806,7 @@ def build_high_retention_showcase_plan(
                     end = min(end, max_end)
             if end <= start:
                 continue
-            effect = effects_pool[camera_index % len(effects_pool)]
+            effect = scheduled_effects[camera_index]
             camera_payload.append(
                 {
                     "slot_id": f"camera_{camera_index + 1:02d}",
@@ -5186,8 +5484,8 @@ def _ensure_showcase_scene_map(
     """Load or build scene_map.json before creating the explicit plan."""
     from vf_core.contracts import JobState, read_json_model, write_json_atomic
     from vf_core.envelope import BaseTimeline
-    from vf_core.scene_map import build_scene_map, load_scene_map
-    from vf_core.workspace import ensure_project_layout
+    from vf_core.scene_map import build_scene_map_cached, load_scene_map
+    from vf_core.workspace import ensure_project_layout, resolve_shared_cache_dir
 
     if job is not None:
         try:
@@ -5212,8 +5510,29 @@ def _ensure_showcase_scene_map(
     scene_path = layout.state_dir / "scene_map.json"
     try:
         from vf_core.ffmpeg import CoreMediaError
+        from vf_core.video_cache import compute_video_fingerprint
 
-        scene_map = build_scene_map(base, scene_path)
+        source_fingerprint = str(
+            getattr(job, "video_fingerprint", "") or ""
+        ).strip()
+        if not source_fingerprint:
+            source_candidate = Path(str(base.source_video or "")).expanduser()
+            if source_candidate.is_file():
+                try:
+                    source_fingerprint = compute_video_fingerprint(
+                        source_candidate
+                    )
+                except OSError:
+                    source_fingerprint = ""
+        scene_cache_dir = (
+            resolve_shared_cache_dir(engine_out) / "scene_maps"
+        )
+        scene_map = build_scene_map_cached(
+            base,
+            scene_path,
+            cache_dir=scene_cache_dir,
+            source_fingerprint=source_fingerprint,
+        )
     except (CoreMediaError, OSError, ValueError):
         return None
     try:
@@ -8306,6 +8625,7 @@ def _audit_style_long_project(
     caption_preset: str = "",
     pip_mode: str = "",
     job_state_path: Path | None = None,
+    dynamic_plan_path: Path | None = None,
 ) -> dict[str, Any]:
     """Deterministic contract audit for 08/09 style long projects."""
     from vf_core.kdenlive import validate_kdenlive_file
@@ -8381,10 +8701,18 @@ def _audit_style_long_project(
             return 0.0
         return max(0.0, min(100.0, stats["covered_frames"] / total_frames * 100.0))
 
+    def _track_any(*names: str) -> dict[str, Any] | None:
+        for name in names:
+            stats = _track(name)
+            if stats is not None:
+                return stats
+        return None
+
+    is_dynamic = str(key or "") == "long_dynamic_ready_16x9"
     v1 = _track("V1 Principal")
     v2 = _track("V2 B-Roll")
-    v3 = _track("V3 Motion")
-    v4 = _track("V4 PiP")
+    v3 = _track_any("V4 Motion", "V3 Motion")
+    v4 = _track_any("V3 PiP", "V4 PiP")
     a1 = _track("A1 Voz")
     a2 = _track("A2 SFX")
     a3 = _track("A3 Música")
@@ -8414,26 +8742,135 @@ def _audit_style_long_project(
     }
     if kdenlive_report.get("ok") is not True:
         issues.append("kdenlive_report_not_ok")
-    if v2 is None:
-        issues.append("v2_broll_missing")
-    else:
-        if _pct(v2) < 99.0:
-            issues.append(f"v2_coverage_below_99:{_pct(v2):.2f}")
-        if v2["internal_blanks"]:
-            issues.append("v2_internal_blank")
-        ken_burns = 0
+    dynamic_metrics: dict[str, Any] = {}
+    if is_dynamic and dynamic_plan_path is not None:
+        plan_candidate = Path(str(dynamic_plan_path)).expanduser()
+        if plan_candidate.is_file():
+            try:
+                plan_payload = _read_json_object_safe(plan_candidate)
+            except (OSError, ValueError):
+                plan_payload = {}
+            dynamic_metrics = dict(plan_payload.get("metrics") or {})
+            blocks_raw = plan_payload.get("blocks")
+            if isinstance(blocks_raw, list) and blocks_raw:
+                from vf_core.dynamic_visual import (
+                    DynamicVisualBlock,
+                    validate_dynamic_visual_blocks,
+                )
+
+                try:
+                    blocks_value = [
+                        DynamicVisualBlock(**dict(item))
+                        for item in blocks_raw
+                        if isinstance(item, Mapping)
+                    ]
+                except TypeError:
+                    blocks_value = []
+                if blocks_value:
+                    try:
+                        duration_value = float(
+                            plan_payload.get("total_duration_sec")
+                            or (total_frames / max(fps_num / fps_den, 1e-9))
+                        )
+                    except (TypeError, ValueError):
+                        duration_value = 0.0
+                    issues.extend(
+                        f"dynamic_plan:{item}"
+                        for item in validate_dynamic_visual_blocks(
+                            blocks_value,
+                            duration_value,
+                        )
+                    )
+            metrics["dynamic_plan"] = dynamic_metrics
+            metrics["dynamic_plan_issues"] = [
+                item for item in issues if item.startswith("dynamic_plan:")
+            ]
+
+    ken_burns = 0
+    if v2 is not None:
         for entry in v2["entries"]:
             services = _xml_entry_services(entry)
             qtblend = services.get("qtblend")
             if qtblend and str(qtblend.get("rect") or "").strip():
                 ken_burns += 1
         metrics["ken_burns_entries"] = ken_burns
-        if ken_burns != v2["entry_count"] or ken_burns == 0:
-            issues.append(
-                f"v2_ken_burns_incomplete:{ken_burns}/{v2['entry_count']}"
+
+    if not is_dynamic:
+        if v2 is None:
+            issues.append("v2_broll_missing")
+        else:
+            if _pct(v2) < 99.0:
+                issues.append(f"v2_coverage_below_99:{_pct(v2):.2f}")
+            if v2["internal_blanks"]:
+                issues.append("v2_internal_blank")
+            if ken_burns != v2["entry_count"] or ken_burns == 0:
+                issues.append(
+                    f"v2_ken_burns_incomplete:{ken_burns}/{v2['entry_count']}"
+                )
+        if v3 is None or int(v3["entry_count"]) == 0:
+            issues.append("v3_motion_missing")
+    else:
+        broll_count = (
+            int(dynamic_metrics.get("broll_count") or 0)
+            if dynamic_metrics
+            else (int(v2["entry_count"]) if v2 else 0)
+        )
+        if broll_count > 0:
+            if v2 is None or int(v2["entry_count"]) == 0:
+                issues.append("v2_broll_missing")
+            elif ken_burns != v2["entry_count"]:
+                issues.append(
+                    f"v2_ken_burns_incomplete:{ken_burns}/{v2['entry_count']}"
+                )
+        mograph_count = (
+            int(dynamic_metrics.get("mograph_count") or 0)
+            if dynamic_metrics
+            else (int(v3["entry_count"]) if v3 else 0)
+        )
+        if mograph_count > 0 and (
+            v3 is None or int(v3["entry_count"]) == 0
+        ):
+            issues.append("v3_motion_missing")
+        if v1 is None:
+            issues.append("v1_missing")
+        elif dynamic_metrics:
+            modality_counts = dynamic_metrics.get("modality_counts")
+            modality_map = (
+                dict(modality_counts)
+                if isinstance(modality_counts, Mapping)
+                else {}
             )
-    if v3 is None or int(v3["entry_count"]) == 0:
-        issues.append("v3_motion_missing")
+            a_roll_count = int(modality_map.get("a_roll_fx") or 0)
+            if a_roll_count > 0 and int(v1["entry_count"]) == 0:
+                issues.append("v1_aroll_fx_missing")
+            pip_count = int(dynamic_metrics.get("pip_count") or 0)
+            if pip_count > 0 and (
+                v4 is None or int(v4["entry_count"]) == 0
+            ):
+                issues.append("v4_pip_missing")
+            duration_sec = float(
+                dynamic_metrics.get("total_duration_sec") or 0.0
+            )
+            if duration_sec >= 60.0:
+                if not bool(dynamic_metrics.get("has_all_modalities")):
+                    issues.append("dynamic_missing_modalities")
+                if (
+                    float(dynamic_metrics.get("duration_stdev_sec") or 0.0)
+                    < 0.85 - 1e-3
+                ):
+                    issues.append("dynamic_duration_not_varied")
+                spacings = dynamic_metrics.get("mograph_spacings")
+                if isinstance(spacings, list) and len(spacings) >= 2:
+                    if (
+                        float(
+                            dynamic_metrics.get(
+                                "mograph_spacing_stdev_sec"
+                            )
+                            or 0.0
+                        )
+                        < 3.0 - 1e-3
+                    ):
+                        issues.append("dynamic_mograph_spacing_not_varied")
     for label, stats in (
         ("a1", a1),
         ("a2", a2),
@@ -8444,12 +8881,12 @@ def _audit_style_long_project(
 
     is_dark = pip_mode == "none"
     is_overlay = pip_mode == "always"
-    if is_dark:
+    if is_dark and not is_dynamic:
         if v1 is None or not bool(v1.get("hide")) or int(v1["entry_count"]) != 0:
             issues.append("v1_not_hidden")
         if v4 is not None and int(v4["entry_count"]) > 0:
             issues.append("v4_pip_present_in_dark_style")
-    if is_overlay:
+    if is_overlay and not is_dynamic:
         if v4 is None:
             issues.append("v4_pip_missing")
         else:
@@ -8608,6 +9045,70 @@ def _run_style_long_project(
             f"{duration}",
             stage=key,
         )
+    speech_segments: list[dict[str, Any]] = []
+    for sentence in transcript.get("sentences") or []:
+        if not isinstance(sentence, Mapping):
+            continue
+        try:
+            start_sec = float(
+                sentence.get("edited_start_sec")
+                or sentence.get("start_sec")
+                or 0.0
+            )
+            end_sec = float(
+                sentence.get("edited_end_sec")
+                or sentence.get("end_sec")
+                or start_sec
+            )
+        except (TypeError, ValueError):
+            continue
+        if end_sec <= start_sec:
+            continue
+        speech_segments.append(
+            {
+                "start_sec": start_sec,
+                "end_sec": end_sec,
+                "text": str(sentence.get("text") or ""),
+            }
+        )
+    dynamic_blocks: list[Any] | None = None
+    dynamic_plan_path: Path | None = None
+    dynamic_plan_payload: dict[str, Any] = {}
+    if recipe.slug == "long_dynamic_ready_16x9":
+        from vf_core.dynamic_visual import (
+            DYNAMIC_FORMAT_ID,
+            dynamic_visual_metrics,
+            plan_dynamic_visual_blocks,
+            validate_dynamic_visual_blocks,
+        )
+
+        dynamic_blocks = plan_dynamic_visual_blocks(
+            duration,
+            speech_segments,
+            seed=42,
+        )
+        dynamic_issues = validate_dynamic_visual_blocks(
+            dynamic_blocks,
+            duration,
+        )
+        if dynamic_issues:
+            raise ShowcaseError(
+                "long_dynamic_plan_invalid",
+                "; ".join(dynamic_issues[:8]),
+                stage=key,
+            )
+        dynamic_metrics = dynamic_visual_metrics(dynamic_blocks, duration)
+        dynamic_plan_path = showcase_out / f"{key}_dynamic_blocks.json"
+        dynamic_plan_payload = {
+            "format_id": DYNAMIC_FORMAT_ID,
+            "published_name": published_name,
+            "seed": 42,
+            "total_duration_sec": round(duration, 6),
+            "blocks": [dict(block.__dict__) for block in dynamic_blocks],
+            "metrics": dynamic_metrics,
+            "issues": list(dynamic_issues),
+        }
+        _write_json_atomic(dynamic_plan_path, dynamic_plan_payload)
     plan = fixtures.build_showcase_edit_plan(
         edited_duration_sec=duration,
         recipe=recipe,
@@ -8615,6 +9116,8 @@ def _run_style_long_project(
         vault_info=vault_info,
         recipe_slug=recipe.slug,
         screenshot_path=screenshot_path,
+        speech_segments=speech_segments,
+        dynamic_blocks=dynamic_blocks,
     )
     plan = _validate_showcase_plan_or_raise(
         plan,
@@ -8707,6 +9210,7 @@ def _run_style_long_project(
         caption_preset=str(getattr(recipe, "caption_preset", "") or ""),
         pip_mode=str(getattr(recipe, "pip_mode", "auto") or "auto"),
         job_state_path=job_path,
+        dynamic_plan_path=dynamic_plan_path,
     )
     if audit.get("ok") is not True:
         raise ShowcaseError(
@@ -8726,6 +9230,16 @@ def _run_style_long_project(
         "job_state_path": str(job_path.resolve()),
         "kdenlive_path": str(final_path.resolve()),
         "plan_path": str(plan_path.resolve()),
+        "dynamic_plan_path": (
+            str(dynamic_plan_path.resolve())
+            if dynamic_plan_path is not None
+            else ""
+        ),
+        "dynamic_validation": (
+            dynamic_plan_payload.get("metrics", {})
+            if dynamic_plan_payload
+            else {}
+        ),
         "edited_duration_sec": round(duration, 6),
         "validation": validation,
         "contract_audit": audit,
@@ -8855,12 +9369,11 @@ def _create_shorts(
     recipe: Any = None,
 ) -> tuple[dict[str, str], list[str]]:
     from vf_core.envelope import compile_envelope_kdenlive
+    from vf_core.parallel import run_parallel_ordered
 
     shorts_dir = showcase_out / "shorts"
     projects_dir = shorts_dir / "_projects"
     projects_dir.mkdir(parents=True, exist_ok=True)
-    errors: list[str] = []
-    outputs: dict[str, str] = {}
     meta: dict[str, Any] = {
         "jobs": {},
         "warnings": [],
@@ -8907,213 +9420,235 @@ def _create_shorts(
         _load_short_source_sentences(vf_cut_job_path, vf_cut_duration)
     )
     selected_short_windows: list[tuple[float, float]] = []
-
-    def _choose_short_window(index: int) -> tuple[float, float] | None:
+    short_windows: dict[int, tuple[float, float] | None] = {}
+    for window_index in (0, 1, 2, 3):
         window = _pick_showcase_short_window(
             short_source_duration,
             short_source_sentences,
-            index=index,
+            index=window_index,
             total=4,
             exclude_windows=selected_short_windows,
         )
+        short_windows[window_index] = window
         if window is not None:
             selected_short_windows.append(window)
-        return window
 
-    derived_command = [
-        "create",
-        "--output-dir",
-        str(projects_dir),
-        "--job-state",
-        str(vf_cut_job_path),
-        "--source-mode",
-        "from_long_job",
-        "--layout",
-        "broll_with_face_pip",
-        "--short-name",
-        "short_derived_9x16",
-        "--no-track-face",
-    ]
-    _append_scene_map_arg(derived_command)
-    if len(bottom_paths) >= 2:
-        derived_command.extend(
-            ["--bottom-media-paths", ",".join(bottom_paths)]
-        )
-    else:
-        derived_command.extend(
-            ["--bottom-media", str(b_roll_source)]
-        )
-    derived_window = _choose_short_window(0)
-    if derived_window is not None:
-        derived_command.extend(
-            [
-                "--start",
-                f"{derived_window[0]:.3f}",
-                "--end",
-                f"{derived_window[1]:.3f}",
-            ]
-        )
-    _ensure_isolated_short_output(
-        showcase_out=showcase_out,
-        output_root=projects_dir,
-        short_name="short_derived_9x16",
-        vf_cut_job_path=vf_cut_job_path,
-    )
-    derived = _invoke_worker_json(
-        workspace,
-        "vf-shorts",
-        "vf-shorts",
-        derived_command,
-        timeout=300.0,
-        vault_data_dir=vault_data_dir,
-    )
-    meta["warnings"].extend(_payload_warnings(derived))
-    if derived.get("ok") is not True:
-        errors.append(
-            "short_derived_failed:"
-            + str(derived.get("error_code") or derived.get("error") or "unknown")
-        )
-    else:
-        nested_job = Path(str(derived.get("job_state_path") or ""))
-        target = shorts_dir / "short_derived_9x16.kdenlive"
-        if not nested_job.is_file():
-            errors.append("short_derived_job_state_missing")
-        else:
-            meta["jobs"]["derived"] = str(nested_job.resolve())
-            derived_info, derived_errors, derived_warnings = (
-                _enrich_showcase_short(
-                    workspace=workspace,
-                    short_name="short_derived_9x16",
-                    job_state_path=nested_job,
-                    payload=derived,
-                    shorts_media=shorts_media,
-                    vault_data_dir=vault_data_dir,
-                    recipe=recipe,
-                    fallback_duration=min(
-                        60.0,
-                        max(0.2, float(vf_cut_duration or 9.0)),
-                    ),
-                    fallback_source_video=str(b_roll_source),
-                    sfx_rotation_index=0,
-                )
-            )
-            derived_info.update(_short_tracking_fields(derived))
-            meta["warnings"].extend(derived_warnings)
-            errors.extend(derived_errors)
-            meta["effects"]["derived"] = derived_info
-            try:
-                compile_envelope_kdenlive(nested_job, target)
-                outputs["derived"] = str(target.resolve())
-            except Exception as exc:  # noqa: BLE001 - fail-closed report
-                errors.append(f"short_derived_compile_failed:{type(exc).__name__}")
     short_vertical_path = str(
         shorts_media.get("short_vertical") or b_roll_source
     )
     short_transcript_raw = str(shorts_media.get("short_transcript") or "")
-    standalone_command = [
-        "create",
-        "--output-dir",
-        str(projects_dir),
-        "--video",
-        short_vertical_path,
-    ]
-    if short_transcript_raw.strip():
-        standalone_command.extend(["--transcript", short_transcript_raw])
-    standalone_command.extend(
-        [
+
+    def _empty_result(key: str) -> dict[str, Any]:
+        return {
+            "key": key,
+            "warnings": [],
+            "errors": [],
+            "job": "",
+            "effect": None,
+            "output": "",
+        }
+
+    def _create_derived_task() -> dict[str, Any]:
+        key = "derived"
+        result = _empty_result(key)
+        derived_command = [
+            "create",
+            "--output-dir",
+            str(projects_dir),
+            "--job-state",
+            str(vf_cut_job_path),
             "--source-mode",
-            "standalone_vertical",
+            "from_long_job",
             "--layout",
-            "full_face",
+            "broll_with_face_pip",
             "--short-name",
-            "short_standalone_9x16",
+            "short_derived_9x16",
             "--no-track-face",
         ]
-    )
-    _ensure_isolated_short_output(
-        showcase_out=showcase_out,
-        output_root=projects_dir,
-        short_name="short_standalone_9x16",
-        vf_cut_job_path=vf_cut_job_path,
-    )
-    standalone = _invoke_worker_json(
-        workspace,
-        "vf-shorts",
-        "vf-shorts",
-        standalone_command,
-        timeout=300.0,
-        vault_data_dir=vault_data_dir,
-    )
-    meta["warnings"].extend(_payload_warnings(standalone))
-    if standalone.get("ok") is not True:
-        errors.append(
-            "short_standalone_failed:"
-            + str(
-                standalone.get("error_code")
-                or standalone.get("error")
-                or "unknown"
+        _append_scene_map_arg(derived_command)
+        if len(bottom_paths) >= 2:
+            derived_command.extend(
+                ["--bottom-media-paths", ",".join(bottom_paths)]
+            )
+        else:
+            derived_command.extend(
+                ["--bottom-media", str(b_roll_source)]
+            )
+        derived_window = short_windows.get(0)
+        if derived_window is not None:
+            derived_command.extend(
+                [
+                    "--start",
+                    f"{derived_window[0]:.3f}",
+                    "--end",
+                    f"{derived_window[1]:.3f}",
+                ]
+            )
+        _ensure_isolated_short_output(
+            showcase_out=showcase_out,
+            output_root=projects_dir,
+            short_name="short_derived_9x16",
+            vf_cut_job_path=vf_cut_job_path,
+        )
+        derived = _invoke_worker_json(
+            workspace,
+            "vf-shorts",
+            "vf-shorts",
+            derived_command,
+            timeout=300.0,
+            vault_data_dir=vault_data_dir,
+        )
+        result["warnings"].extend(_payload_warnings(derived))
+        if derived.get("ok") is not True:
+            result["errors"].append(
+                "short_derived_failed:"
+                + str(
+                    derived.get("error_code")
+                    or derived.get("error")
+                    or "unknown"
+                )
+            )
+            return result
+        nested_job = Path(str(derived.get("job_state_path") or ""))
+        target = shorts_dir / "short_derived_9x16.kdenlive"
+        if not nested_job.is_file():
+            result["errors"].append("short_derived_job_state_missing")
+            return result
+        result["job"] = str(nested_job.resolve())
+        derived_info, derived_errors, derived_warnings = (
+            _enrich_showcase_short(
+                workspace=workspace,
+                short_name="short_derived_9x16",
+                job_state_path=nested_job,
+                payload=derived,
+                shorts_media=shorts_media,
+                vault_data_dir=vault_data_dir,
+                recipe=recipe,
+                fallback_duration=min(
+                    60.0,
+                    max(0.2, float(vf_cut_duration or 9.0)),
+                ),
+                fallback_source_video=str(b_roll_source),
+                sfx_rotation_index=0,
             )
         )
-    else:
+        derived_info.update(_short_tracking_fields(derived))
+        result["warnings"].extend(derived_warnings)
+        result["errors"].extend(derived_errors)
+        result["effect"] = derived_info
+        try:
+            compile_envelope_kdenlive(nested_job, target)
+            result["output"] = str(target.resolve())
+        except Exception as exc:  # noqa: BLE001 - fail-closed report
+            result["errors"].append(
+                f"short_derived_compile_failed:{type(exc).__name__}"
+            )
+        return result
+
+    def _create_standalone_task() -> dict[str, Any]:
+        key = "standalone"
+        result = _empty_result(key)
+        standalone_command = [
+            "create",
+            "--output-dir",
+            str(projects_dir),
+            "--video",
+            short_vertical_path,
+        ]
+        if short_transcript_raw.strip():
+            standalone_command.extend(
+                ["--transcript", short_transcript_raw]
+            )
+        standalone_command.extend(
+            [
+                "--source-mode",
+                "standalone_vertical",
+                "--layout",
+                "full_face",
+                "--short-name",
+                "short_standalone_9x16",
+                "--no-track-face",
+            ]
+        )
+        _ensure_isolated_short_output(
+            showcase_out=showcase_out,
+            output_root=projects_dir,
+            short_name="short_standalone_9x16",
+            vf_cut_job_path=vf_cut_job_path,
+        )
+        standalone = _invoke_worker_json(
+            workspace,
+            "vf-shorts",
+            "vf-shorts",
+            standalone_command,
+            timeout=300.0,
+            vault_data_dir=vault_data_dir,
+        )
+        result["warnings"].extend(_payload_warnings(standalone))
+        if standalone.get("ok") is not True:
+            result["errors"].append(
+                "short_standalone_failed:"
+                + str(
+                    standalone.get("error_code")
+                    or standalone.get("error")
+                    or "unknown"
+                )
+            )
+            return result
         nested_job = Path(str(standalone.get("job_state_path") or ""))
         target = shorts_dir / "short_standalone_9x16.kdenlive"
         if not nested_job.is_file():
-            errors.append("short_standalone_job_state_missing")
-        else:
-            meta["jobs"]["standalone"] = str(nested_job.resolve())
-            standalone_fallback_duration = 8.0
-            if short_transcript_raw.strip():
-                transcript_candidate = Path(short_transcript_raw).expanduser()
-                if not transcript_candidate.is_absolute():
-                    transcript_candidate = Path.cwd() / transcript_candidate
-                if transcript_candidate.is_file():
-                    try:
-                        transcript_payload = _read_json(transcript_candidate)
-                    except (OSError, ValueError):
-                        transcript_payload = {}
-                    raw_duration = transcript_payload.get("edited_duration_sec")
-                    if isinstance(raw_duration, (int, float)) and not isinstance(
-                        raw_duration, bool
-                    ):
-                        if float(raw_duration) > 0:
-                            standalone_fallback_duration = float(raw_duration)
-            standalone_info, standalone_errors, standalone_warnings = (
-                _enrich_showcase_short(
-                    workspace=workspace,
-                    short_name="short_standalone_9x16",
-                    job_state_path=nested_job,
-                    payload=standalone,
-                    shorts_media=shorts_media,
-                    vault_data_dir=vault_data_dir,
-                    recipe=recipe,
-                    fallback_duration=standalone_fallback_duration,
-                    fallback_source_video=short_vertical_path,
-                    sfx_rotation_index=1,
-                )
+            result["errors"].append("short_standalone_job_state_missing")
+            return result
+        result["job"] = str(nested_job.resolve())
+        standalone_fallback_duration = 8.0
+        if short_transcript_raw.strip():
+            transcript_candidate = Path(short_transcript_raw).expanduser()
+            if not transcript_candidate.is_absolute():
+                transcript_candidate = Path.cwd() / transcript_candidate
+            if transcript_candidate.is_file():
+                try:
+                    transcript_payload = _read_json(transcript_candidate)
+                except (OSError, ValueError):
+                    transcript_payload = {}
+                raw_duration = transcript_payload.get("edited_duration_sec")
+                if isinstance(raw_duration, (int, float)) and not isinstance(
+                    raw_duration, bool
+                ):
+                    if float(raw_duration) > 0:
+                        standalone_fallback_duration = float(raw_duration)
+        standalone_info, standalone_errors, standalone_warnings = (
+            _enrich_showcase_short(
+                workspace=workspace,
+                short_name="short_standalone_9x16",
+                job_state_path=nested_job,
+                payload=standalone,
+                shorts_media=shorts_media,
+                vault_data_dir=vault_data_dir,
+                recipe=recipe,
+                fallback_duration=standalone_fallback_duration,
+                fallback_source_video=short_vertical_path,
+                sfx_rotation_index=1,
             )
-            standalone_info.update(_short_tracking_fields(standalone))
-            meta["warnings"].extend(standalone_warnings)
-            errors.extend(standalone_errors)
-            meta["effects"]["standalone"] = standalone_info
-            try:
-                compile_envelope_kdenlive(nested_job, target)
-                outputs["standalone"] = str(target.resolve())
-            except Exception as exc:  # noqa: BLE001 - fail-closed report
-                errors.append(
-                    f"short_standalone_compile_failed:{type(exc).__name__}"
-                )
-    # Legacy superset: three distinct 9:16 Shorts (full_face,
-    # split_screen with auto Vault/broll bottom media, screen_speaker_split).
-    legacy_specs: tuple[tuple[str, str], ...] = (
-        ("short_01", "full_face"),
-        ("short_02", "split_screen"),
-        ("short_03", "screen_speaker_split"),
-    )
-    legacy_window_index = 1
-    for legacy_index, (short_name, legacy_layout) in enumerate(
-        legacy_specs,
-        start=2,
-    ):
+        )
+        standalone_info.update(_short_tracking_fields(standalone))
+        result["warnings"].extend(standalone_warnings)
+        result["errors"].extend(standalone_errors)
+        result["effect"] = standalone_info
+        try:
+            compile_envelope_kdenlive(nested_job, target)
+            result["output"] = str(target.resolve())
+        except Exception as exc:  # noqa: BLE001 - fail-closed report
+            result["errors"].append(
+                f"short_standalone_compile_failed:{type(exc).__name__}"
+            )
+        return result
+
+    def _create_legacy_task(
+        spec_item: tuple[str, str, int, int],
+    ) -> dict[str, Any]:
+        short_name, legacy_layout, legacy_index, window_index = spec_item
+        result = _empty_result(short_name)
         legacy_command = [
             "create",
             "--output-dir",
@@ -9133,8 +9668,7 @@ def _create_shorts(
             legacy_command.extend(
                 ["--bottom-media-paths", ",".join(bottom_paths)]
             )
-        legacy_window = _choose_short_window(legacy_window_index)
-        legacy_window_index += 1
+        legacy_window = short_windows.get(window_index)
         if legacy_window is not None:
             legacy_command.extend(
                 [
@@ -9158,9 +9692,9 @@ def _create_shorts(
             timeout=300.0,
             vault_data_dir=vault_data_dir,
         )
-        meta["warnings"].extend(_payload_warnings(legacy_payload))
+        result["warnings"].extend(_payload_warnings(legacy_payload))
         if legacy_payload.get("ok") is not True:
-            errors.append(
+            result["errors"].append(
                 f"{short_name}_failed:"
                 + str(
                     legacy_payload.get("error_code")
@@ -9168,13 +9702,13 @@ def _create_shorts(
                     or "unknown"
                 )
             )
-            continue
+            return result
         nested_job = Path(str(legacy_payload.get("job_state_path") or ""))
         target = showcase_out / short_name / f"{short_name}.kdenlive"
         if not nested_job.is_file():
-            errors.append(f"{short_name}_job_state_missing")
-            continue
-        meta["jobs"][short_name] = str(nested_job.resolve())
+            result["errors"].append(f"{short_name}_job_state_missing")
+            return result
+        result["job"] = str(nested_job.resolve())
         legacy_info, legacy_errors, legacy_warnings = (
             _enrich_showcase_short(
                 workspace=workspace,
@@ -9193,14 +9727,44 @@ def _create_shorts(
             )
         )
         legacy_info.update(_short_tracking_fields(legacy_payload))
-        meta["warnings"].extend(legacy_warnings)
-        errors.extend(legacy_errors)
-        meta["effects"][short_name] = legacy_info
+        result["warnings"].extend(legacy_warnings)
+        result["errors"].extend(legacy_errors)
+        result["effect"] = legacy_info
         try:
             compile_envelope_kdenlive(nested_job, target)
-            outputs[short_name] = str(target.resolve())
+            result["output"] = str(target.resolve())
         except Exception as exc:  # noqa: BLE001 - fail-closed report
-            errors.append(f"{short_name}_compile_failed:{type(exc).__name__}")
+            result["errors"].append(
+                f"{short_name}_compile_failed:{type(exc).__name__}"
+            )
+        return result
+
+    # Legacy superset: three distinct 9:16 Shorts (full_face,
+    # split_screen with auto Vault/broll bottom media, screen_speaker_split).
+    legacy_specs: tuple[tuple[str, str, int, int], ...] = (
+        ("short_01", "full_face", 2, 1),
+        ("short_02", "split_screen", 3, 2),
+        ("short_03", "screen_speaker_split", 4, 3),
+    )
+    tasks: list[Any] = [
+        _create_derived_task,
+        _create_standalone_task,
+        *(lambda item=item: _create_legacy_task(item) for item in legacy_specs),
+    ]
+    results = run_parallel_ordered(tasks, lambda task: task())
+    outputs: dict[str, str] = {}
+    errors: list[str] = []
+    for result in results:
+        key = str(result["key"])
+        meta["warnings"].extend(result.get("warnings") or [])
+        errors.extend(result.get("errors") or [])
+        if result.get("job"):
+            meta["jobs"][key] = str(result["job"])
+        effect = result.get("effect")
+        if isinstance(effect, Mapping):
+            meta["effects"][key] = dict(effect)
+        if result.get("output"):
+            outputs[key] = str(result["output"])
     meta["errors"] = list(errors)
     meta["error_details"] = [
         dict(entry)
@@ -9232,12 +9796,14 @@ _TRANSIENT_OUTPUT_DIRS: tuple[str, ...] = (
     "kdenlive",
     "long_dark_full_broll",
     "long_broll_narrator_overlay",
+    "long_dynamic_ready_16x9",
 )
 _TRANSIENT_OUTPUT_FILES: tuple[str, ...] = (
     "decup_comparison.html",
     "decup_comparison.json",
     "dashboard.html",
     "showcase_report.json",
+    "timings.json",
     "golden_reference.json",
     "showcase_edit_plan_seed.json",
     "vf_cut_edit_plan.json",
@@ -9832,7 +10398,11 @@ def _build_stage_transparency(
     return stages_summary, skipped_sorted, reused_sorted
 
 
-def _discover_input_copies(showcase_out: Path) -> list[str]:
+def _discover_input_copies(
+    showcase_out: Path,
+    source_path: Path | None = None,
+) -> list[str]:
+    """List real duplicate copies under inputs/ (hardlinks to source excluded)."""
     root = showcase_out / "inputs"
     if not root.is_dir():
         return []
@@ -9840,6 +10410,12 @@ def _discover_input_copies(showcase_out: Path) -> list[str]:
     for candidate in sorted(root.rglob("*.mp4")):
         if not candidate.is_file():
             continue
+        if source_path is not None and source_path.is_file():
+            try:
+                if os.path.samefile(candidate, source_path):
+                    continue
+            except OSError:
+                pass
         try:
             copies.append(candidate.relative_to(showcase_out).as_posix())
         except ValueError:
@@ -10172,7 +10748,7 @@ def _publish_kdenlive_dir(
     shorts: Mapping[str, Any],
     style_projects: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> tuple[Path, dict[str, str], list[str]]:
-    """Copy the nine final `.kdenlive` projects (+ `.ass` sidecars) centrally."""
+    """Copy the ten final `.kdenlive` projects (+ `.ass` sidecars) centrally."""
     from vf_core.workspace import copy_kdenlive_with_sidecar
 
     dest_dir = showcase_out / "kdenlive"
@@ -10776,7 +11352,7 @@ def _write_dashboard(
     )
     content = (
         "<!doctype html>\n<html lang=\"pt-BR\"><head><meta charset=\"utf-8\">"
-        "<title>VideoFlow 1.0.12 — Showcase Dual</title>"
+        "<title>VideoFlow 1.0.13 — Showcase Dual</title>"
         "<style>body{font-family:system-ui,sans-serif;margin:24px;"
         "background:#0f172a;color:#f8fafc;}a{color:#38bdf8;}"
         "ul{line-height:1.9;}.composite-banner{padding:12px 16px;"
@@ -10786,7 +11362,7 @@ def _write_dashboard(
         ".composite-banner.fail{background:#fee2e2;}pre{white-space:pre-wrap;}"
         "</style></head><body>"
         f"{banner}"
-        "<h1>VideoFlow 1.0.12 — Showcase Dual</h1>"
+        "<h1>VideoFlow 1.0.13 — Showcase Dual</h1>"
         f"<p>Status composto: <strong>{_escape(composite_label)}</strong>"
         f" · melt_executed: {_escape(report.get('melt_executed'))}"
         f" · missing_effects: {_escape(report.get('missing_effects'))}</p>"
@@ -11827,6 +12403,68 @@ def _generate_synthetic_only_video(
         shutil.rmtree(work_dir, ignore_errors=True)
 
 
+def _timing_cache_stats(
+    summaries: Sequence[Mapping[str, Any]],
+    artifact_stats: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Aggregate cache hit/miss counters from run summaries and artifact cache."""
+    buckets: dict[str, dict[str, int]] = {}
+
+    def _add(bucket: str, hits: Any, misses: Any) -> None:
+        def _int(value: Any) -> int:
+            if isinstance(value, bool):
+                return 0
+            if isinstance(value, (int, float)):
+                return max(0, int(value))
+            return 0
+
+        entry = buckets.setdefault(
+            str(bucket),
+            {"hits": 0, "misses": 0},
+        )
+        entry["hits"] += _int(hits)
+        entry["misses"] += _int(misses)
+
+    for summary in summaries:
+        if not isinstance(summary, Mapping):
+            continue
+        candidates: list[Any] = []
+        pipeline = summary.get("pipeline_report")
+        if isinstance(pipeline, Mapping):
+            artifacts = pipeline.get("artifacts")
+            if isinstance(artifacts, Mapping):
+                candidates.append(artifacts.get("cache_stats"))
+            candidates.append(pipeline.get("cache_stats"))
+        candidates.append(summary.get("cache_stats"))
+        for raw in candidates:
+            if not isinstance(raw, Mapping):
+                continue
+            for bucket_name, values in raw.items():
+                if not isinstance(values, Mapping):
+                    continue
+                _add(
+                    str(bucket_name),
+                    values.get("hits"),
+                    values.get("misses"),
+                )
+    if isinstance(artifact_stats, Mapping):
+        _add(
+            "artifact_cache",
+            artifact_stats.get("hits"),
+            artifact_stats.get("misses"),
+        )
+    hits = sum(int(item["hits"]) for item in buckets.values())
+    misses = sum(int(item["misses"]) for item in buckets.values())
+    total = hits + misses
+    return {
+        "buckets": buckets,
+        "hits": hits,
+        "misses": misses,
+        "total": total,
+        "hit_rate": round(hits / total, 4) if total else 0.0,
+    }
+
+
 def _validate_synthetic_only_smoke(
     temp_root: Path,
     *,
@@ -11961,6 +12599,14 @@ def run_showcase(
     target.mkdir(parents=True, exist_ok=True)
     if synthetic_only:
         return _validate_synthetic_only_smoke(target, workspace=workspace)
+    from vf_core.artifact_cache import (
+        get_artifact_cache_stats,
+        reset_artifact_cache_stats,
+    )
+
+    _run_started = time.perf_counter()
+    timings_sec: dict[str, float] = {}
+    reset_artifact_cache_stats()
 
     def _validated_job_state(
         raw: Path | str | None,
@@ -12017,6 +12663,7 @@ def run_showcase(
 
     user_video = None if synthetic else _find_user_video(target)
     use_synthetic = synthetic or user_video is None
+    _fixture_started = time.perf_counter()
     fixture_result = fixtures.generate_fixtures(
         target,
         synthetic=use_synthetic,
@@ -12024,6 +12671,7 @@ def run_showcase(
         seed_vault=True,
         workspace_root=workspace,
     )
+    timings_sec["fixtures"] = round(time.perf_counter() - _fixture_started, 3)
     media = fixture_result["media"]
     vault_info = fixture_result["vault"]
     vault_data_dir = Path(fixture_result["vault_data_dir"])
@@ -12080,12 +12728,17 @@ def run_showcase(
     ]
     if (showcase_out / "_cache").is_dir():
         preserved_dirs.add("_cache")
+    _prepare_started = time.perf_counter()
     _prepare_showcase_out(
         showcase_out,
         keep_out=bool(keep_out),
         decup_cache_dir=cache_dir,
         preserve_dirs=sorted(preserved_dirs),
         protected_paths=protected_job_paths,
+    )
+    timings_sec["prepare_output"] = round(
+        time.perf_counter() - _prepare_started,
+        3,
     )
     recipe_path = workspace / "recipes" / f"{RECIPE_SLUG}.md"
     recipe = load_recipe_spec(recipe_path)
@@ -12149,6 +12802,10 @@ def run_showcase(
     os.environ["VF_STUDIO_MEDIA_POOL_DIR"] = str(broll_pool_root)
     previous_studio_cache_env = os.environ.get("VF_STUDIO_CACHE_DIR")
     os.environ["VF_STUDIO_CACHE_DIR"] = str(prepared_media_dir)
+    previous_mograph_cache_env = os.environ.get("VF_MOGRAPH_CACHE_DIR")
+    mograph_cache_dir = prepared_media_dir / "mograph_cache"
+    mograph_cache_dir.mkdir(parents=True, exist_ok=True)
+    os.environ["VF_MOGRAPH_CACHE_DIR"] = str(mograph_cache_dir)
     previous_probe_env = os.environ.get("VF_PROBE_CACHE_DIR")
     probe_cache_dir = prepared_media_dir / "audio" / "probe_cache"
     probe_cache_dir.mkdir(parents=True, exist_ok=True)
@@ -12164,6 +12821,7 @@ def run_showcase(
     pending_review_states: dict[str, dict[str, Any]] = {}
     try:
         for engine in ("vf_cut", "vf_decup"):
+            _engine_started = time.perf_counter()
             try:
                 summary = _run_engine(
                     workspace=workspace,
@@ -12261,6 +12919,10 @@ def run_showcase(
                         )
                 errors.append(error_text)
             engines[engine] = summary
+            timings_sec[f"engine_{engine}"] = round(
+                time.perf_counter() - _engine_started,
+                3,
+            )
             _api_info = summary.get("api_brolls")
             if isinstance(_api_info, Mapping):
                 for _api_warning in _api_info.get("warnings") or []:
@@ -12317,7 +12979,7 @@ def run_showcase(
         stages_summary, stages_skipped, stages_reused_from_previous_run = (
             _build_stage_transparency(engines)
         )
-        input_copies = _discover_input_copies(showcase_out)
+        input_copies = _discover_input_copies(showcase_out, source_path=a_roll)
         decup_origin = {
             engine_name: (
                 "pre_revised"
@@ -12421,9 +13083,33 @@ def run_showcase(
                 retention_pacing=retention_pacing,
                 allow_golden_alert=bool(allow_golden_alert),
             )
+        _mcp_started = time.perf_counter()
+        mcp_protocol_probe = _showcase_mcp_protocol_probe(workspace)
+        timings_sec["mcp_protocol"] = round(
+            time.perf_counter() - _mcp_started,
+            3,
+        )
+        if not mcp_protocol_probe.get("ok"):
+            errors.append("mcp_protocol_failed")
+            error_details.append(
+                {
+                    "stage": "mcp_protocol",
+                    "error_code": "mcp_protocol_failed",
+                    "message": "; ".join(
+                        str(item)
+                        for item in mcp_protocol_probe.get("errors") or []
+                    )
+                    or "MCP protocol probe failed",
+                    "fix_hint": (
+                        "Rode `uv run pytest tests/test_mcp_protocol.py` e "
+                        "confira stdout/latência dos entrypoints *-mcp."
+                    ),
+                }
+            )
         comparison_report: dict[str, Any] = {}
         html_path = showcase_out / "decup_comparison.html"
         json_path = showcase_out / "decup_comparison.json"
+        _comparison_started = time.perf_counter()
         try:
             comparison_report, html_path, json_path = _build_comparison(
                 showcase_out=showcase_out,
@@ -12449,8 +13135,12 @@ def run_showcase(
                 json_path,
                 {"schema_version": 1, "ok": False, "error_code": code},
             )
+        timings_sec["comparison"] = round(
+            time.perf_counter() - _comparison_started,
+            3,
+        )
         shorts_outputs: dict[str, str] = {}
-        shorts_outputs: dict[str, str] = {}
+        _shorts_started = time.perf_counter()
         if (
             engines.get("vf_cut", {}).get("ok") is True
             and engines["vf_cut"].get("job_state_path")
@@ -12476,6 +13166,10 @@ def run_showcase(
                 _capture_exception("shorts", exc, stage="shorts")
         else:
             errors.append("shorts:vf_cut_job_missing")
+        timings_sec["shorts"] = round(
+            time.perf_counter() - _shorts_started,
+            3,
+        )
         shorts_state = {
             str(key): str(value)
             for key, value in shorts_outputs.items()
@@ -12515,6 +13209,7 @@ def run_showcase(
             short_jobs,
         )
         style_projects: dict[str, dict[str, Any]] = {}
+        _style_started = time.perf_counter()
         try:
             (
                 style_projects,
@@ -12542,6 +13237,10 @@ def run_showcase(
             error_details.extend(style_error_details)
         except Exception as exc:  # noqa: BLE001 - style variants fail-closed
             _capture_exception("style_projects", exc, stage="style_projects")
+        timings_sec["style_projects"] = round(
+            time.perf_counter() - _style_started,
+            3,
+        )
 
         missing_effects: list[str] = []
         if not shorts_state["derived"]:
@@ -13044,6 +13743,35 @@ def run_showcase(
             and not all_gates_passed
             and composite_status == "PASS_COM_ALERTA_GOLDEN"
         )
+        timings_sec["total"] = round(time.perf_counter() - _run_started, 3)
+        artifact_cache_stats = get_artifact_cache_stats()
+        cache_stats_payload = _timing_cache_stats(
+            [
+                *(value for value in engines.values() if isinstance(value, Mapping)),
+                *(value for value in style_projects.values() if isinstance(value, Mapping)),
+            ],
+            artifact_cache_stats,
+        )
+        timings_payload = {
+            "schema_version": 1,
+            "ok": bool(
+                mcp_protocol_probe.get("ok") and pipeline_ok and not errors
+            ),
+            "pipeline_ok": pipeline_ok,
+            "all_gates_passed": all_gates_passed,
+            "total_sec": timings_sec["total"],
+            "timings_sec": dict(timings_sec),
+            "cache_stats": cache_stats_payload,
+            "cache_hits": cache_stats_payload["hits"],
+            "cache_misses": cache_stats_payload["misses"],
+            "cache_hit_rate": cache_stats_payload["hit_rate"],
+            "mcp_latency": dict(mcp_protocol_probe.get("latency") or {}),
+            "mcp_handshake": dict(mcp_protocol_probe.get("handshake") or {}),
+            "mcp_ok": bool(mcp_protocol_probe.get("ok")),
+        }
+        timings_path = showcase_out / "timings.json"
+        _write_json_atomic(timings_path, timings_payload)
+        outputs["timings"] = str(timings_path.resolve())
         report: dict[str, Any] = {
             "schema_version": 1,
             "ok": bool(pipeline_ok and all_gates_passed),
@@ -13120,6 +13848,11 @@ def run_showcase(
                 "native",
             ),
             "cache": dict(cache_info),
+            "cache_stats": cache_stats_payload,
+            "timings_path": str(timings_path.resolve()),
+            "timings_sec": dict(timings_sec),
+            "mcp_protocol": mcp_protocol_probe,
+            "mcp_latency": dict(mcp_protocol_probe.get("latency") or {}),
             "final_validation": {
                 "ok": bool(final_validation_payload.get("ok")),
                 "pipeline_ok": bool(
@@ -13293,6 +14026,10 @@ def run_showcase(
             os.environ.pop("VF_STUDIO_CACHE_DIR", None)
         else:
             os.environ["VF_STUDIO_CACHE_DIR"] = previous_studio_cache_env
+        if previous_mograph_cache_env is None:
+            os.environ.pop("VF_MOGRAPH_CACHE_DIR", None)
+        else:
+            os.environ["VF_MOGRAPH_CACHE_DIR"] = previous_mograph_cache_env
         if previous_probe_env is None:
             os.environ.pop("VF_PROBE_CACHE_DIR", None)
         else:

@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import copy
 import inspect
+import os
+import threading
+import time
 from collections.abc import Callable, Mapping
 from dataclasses import asdict
 from functools import wraps
@@ -11,6 +15,27 @@ from typing import Any, TypeVar
 
 from .contracts import EditedTranscript, JobState, read_json_model
 from .ffmpeg import CoreMediaError, find_ffmpeg, find_ffprobe
+from .mcp_protocol import (
+    McpClientError,
+    McpClientSession,
+    McpProtocolError,
+    McpServerSpec,
+    McpSessionManager,
+    McpTimeoutError,
+    compute_mcp_latency_stats,
+    configure_mcp_stdio_guard,
+    configure_mcp_stdio_guard_if_server,
+    create_legacy_mcp_server,
+    decode_mcp_tool_result,
+    default_mcp_server_specs,
+    install_mcp_error_middleware,
+    legacy_mcp_error_result,
+    mcp_error_payload,
+    mcp_stdio_guard_active,
+    protocol_error_payload_from_exception,
+    protocol_error_payload_from_result,
+    wrap_legacy_mcp_tool,
+)
 from .melt import find_melt
 from .nvenc import probe_nvenc
 from .profiles import ChannelProfile, load_channel_profile
@@ -18,9 +43,24 @@ from .profiles import ChannelProfile, load_channel_profile
 F = TypeVar("F", bound=Callable[..., Any])
 
 
+_BASE_HEALTH_CACHE_LOCK = threading.Lock()
+_BASE_HEALTH_CACHE: dict[tuple[str, str, str], tuple[float, dict[str, Any]]] = {}
+
+
 def base_media_health(work_dir: str = "") -> dict[str, Any]:
-    """Probe FFmpeg, ffprobe, melt and NVENC without raising."""
-    _ = work_dir
+    """Probe FFmpeg, ffprobe, melt and NVENC without raising.
+
+    Results are cached briefly per process so repeated light MCP health calls
+    after warm-up stay below interactive latency budgets.
+    """
+    env_melt = os.environ.get("VF_MELT_PATH", "")
+    env_path = os.environ.get("PATH", "")
+    cache_key = (env_melt, env_path, str(work_dir or ""))
+    now = time.monotonic()
+    with _BASE_HEALTH_CACHE_LOCK:
+        cached = _BASE_HEALTH_CACHE.get(cache_key)
+        if cached is not None and now - cached[0] <= 10.0:
+            return copy.deepcopy(cached[1])
     ffmpeg: str | None = None
     ffprobe: str | None = None
     nvenc_payload: dict[str, object] | None = None
@@ -37,7 +77,7 @@ def base_media_health(work_dir: str = "") -> dict[str, Any]:
     except CoreMediaError:
         pass
     melt = find_melt()
-    return {
+    payload = {
         "ok": bool(ffmpeg and ffprobe),
         "ffmpeg": ffmpeg,
         "ffprobe": ffprobe,
@@ -45,6 +85,9 @@ def base_media_health(work_dir: str = "") -> dict[str, Any]:
         "melt_ok": melt is not None,
         "nvenc": nvenc_payload,
     }
+    with _BASE_HEALTH_CACHE_LOCK:
+        _BASE_HEALTH_CACHE[cache_key] = (now, copy.deepcopy(payload))
+    return payload
 
 
 def build_tool_guard(
@@ -199,10 +242,29 @@ def make_tool_guard(
 mcp_tool_guard = make_tool_guard
 
 __all__ = [
+    "McpClientError",
+    "McpClientSession",
+    "McpProtocolError",
+    "McpServerSpec",
+    "McpSessionManager",
+    "McpTimeoutError",
     "base_media_health",
     "build_tool_guard",
+    "compute_mcp_latency_stats",
+    "configure_mcp_stdio_guard",
+    "configure_mcp_stdio_guard_if_server",
+    "create_legacy_mcp_server",
+    "decode_mcp_tool_result",
+    "default_mcp_server_specs",
+    "install_mcp_error_middleware",
+    "legacy_mcp_error_result",
     "load_job_transcript",
     "make_tool_guard",
+    "mcp_error_payload",
+    "mcp_stdio_guard_active",
     "mcp_tool_guard",
+    "protocol_error_payload_from_exception",
+    "protocol_error_payload_from_result",
     "resolve_job_profile",
+    "wrap_legacy_mcp_tool",
 ]

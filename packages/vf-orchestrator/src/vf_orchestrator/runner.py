@@ -68,10 +68,11 @@ from vf_core.multi_source import (
     build_narrator_pip_entry,
     merge_media_inputs,
 )
+from vf_core.parallel import bounded_worker_count, run_parallel_ordered
 from vf_core.profiles import ChannelProfile, load_channel_profile
 from vf_core.qa_sheet import generate_qa_contact_sheet
 from vf_core.recipe_spec import RecipeSpec, RecipeSpecError, load_recipe_spec
-from vf_core.scene_map import build_scene_map
+from vf_core.scene_map import build_scene_map_cached
 from vf_core.validator import validate_final_project
 from vf_core.vault_client import VaultAdapter, resolve_vault_data_dir
 from vf_core.video_cache import (
@@ -4435,8 +4436,29 @@ class StudioRunner:
         if base is None:
             return
         scene_path = Path(layout.state_dir) / "scene_map.json"
+        shared_cache_raw = os.environ.get("VF_STUDIO_CACHE_DIR", "").strip()
+        scene_cache_dir = (
+            Path(shared_cache_raw).expanduser() / "scene_maps"
+            if shared_cache_raw
+            else Path(layout.state_dir) / "_scene_map_cache"
+        )
+        source_fingerprint = str(job.video_fingerprint or "").strip()
+        if not source_fingerprint:
+            source_candidate = Path(str(base.source_video or "")).expanduser()
+            if source_candidate.is_file():
+                try:
+                    source_fingerprint = compute_video_fingerprint(
+                        source_candidate
+                    )
+                except OSError:
+                    source_fingerprint = ""
         try:
-            build_scene_map(base, scene_path)
+            build_scene_map_cached(
+                base,
+                scene_path,
+                cache_dir=scene_cache_dir,
+                source_fingerprint=source_fingerprint,
+            )
         except (CoreMediaError, OSError, ValueError) as exc:
             code = str(getattr(exc, "code", "") or type(exc).__name__)
             report.warnings.append(f"scene_map_failed:{code}")
@@ -4819,7 +4841,7 @@ class StudioRunner:
 
         errors: dict[str, BaseException] = {}
         durations: dict[str, float] = {}
-        with ThreadPoolExecutor(max_workers=2) as executor:
+        with ThreadPoolExecutor(max_workers=bounded_worker_count(2)) as executor:
             futures = {
                 "mograph": executor.submit(_run_motion),
                 "broll": executor.submit(_run_broll),
@@ -6133,13 +6155,51 @@ class StudioRunner:
             if isinstance(raw_items, list)
             else []
         )
-        worker_items: list[dict[str, Any]] = []
+        ordered_entries: list[tuple[str, dict[str, Any]]] = []
+        graphics_items: list[dict[str, Any]] = []
         for raw_item in planned_items:
             item = dict(raw_item)
             kind = str(item.get("kind") or "graphic")
             if kind == "camera_fx":
                 if not recipe.camera_fx_enabled:
                     continue
+                ordered_entries.append(("camera_fx", item))
+                continue
+            if not recipe.mograph_enabled:
+                continue
+            ordered_entries.append(("graphic", item))
+            graphics_items.append(item)
+
+        rendered_graphics: list[
+            tuple[str, int, list[str]]
+        ] = []
+
+        def _render_graphic_task(
+            indexed_item: tuple[int, dict[str, Any]],
+        ) -> tuple[str, int, list[str]]:
+            _graphic_index, graphic_item = indexed_item
+            local_report = StudioRunReport(ok=True)
+            rendered_path, peak_frame_ms = self._render_planned_mograph(
+                item=graphic_item,
+                plan=plan,
+                job_path=job_path,
+                output_dir=output_dir,
+                layout=layout,
+                profile=profile,
+                report=local_report,
+            )
+            return rendered_path, peak_frame_ms, list(local_report.warnings)
+
+        if graphics_items:
+            rendered_graphics = run_parallel_ordered(
+                list(enumerate(graphics_items)),
+                _render_graphic_task,
+            )
+
+        worker_items: list[dict[str, Any]] = []
+        graphic_cursor = 0
+        for kind, item in ordered_entries:
+            if kind == "camera_fx":
                 worker_items.append(
                     {
                         "kind": "camera_fx",
@@ -6151,17 +6211,11 @@ class StudioRunner:
                     }
                 )
                 continue
-            if not recipe.mograph_enabled:
-                continue
-            rendered_path, peak_frame_ms = self._render_planned_mograph(
-                item=item,
-                plan=plan,
-                job_path=job_path,
-                output_dir=output_dir,
-                layout=layout,
-                profile=profile,
-                report=report,
-            )
+            rendered_path, peak_frame_ms, item_warnings = rendered_graphics[
+                graphic_cursor
+            ]
+            graphic_cursor += 1
+            report.warnings.extend(item_warnings)
             template = str(item.get("template") or "").strip()
             route_kind, canonical_template = resolve_mograph_template(template)
             worker_item: dict[str, Any] = {

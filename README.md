@@ -1,4 +1,4 @@
-# VideoFlow 1.0.12
+# VideoFlow 1.0.13
 
 Monorepo modular para edição editorial automatizada com Kdenlive-first
 (`2b`, sem MP4 intermediário por padrão): decupagem por dois motores
@@ -11,7 +11,7 @@ retenção (4–8 s, sem buracos > 12 s), auditoria XML de `.kdenlive` no
 
 ### Correções críticas e novidades desta versão
 
-- **Auditoria v1.0.12 (Fases 1–5):** convergência sem perda de palavras no
+- **Auditoria v1.0.13 (Fases 1–5):** convergência sem perda de palavras no
   Golden (`lost_words`/anti-drop `>= 0,85` de cobertura em `±45 s`, retakes
   `balanced` com `>= 0,85`/`>= 0,90x` em `±35 s`), trim de silêncios
   concatenados de fronteira `<= 520 ms` (respiro mínimo `60 ms`),
@@ -275,7 +275,7 @@ retenção (4–8 s, sem buracos > 12 s), auditoria XML de `.kdenlive` no
 
 ## Instalação rápida (Windows)
 
-1. Extraia o ZIP de release (`releases/videoflow-studio-v1.0.12-windows.zip`).
+1. Extraia o ZIP de release (`releases/videoflow-studio-v1.0.13-windows.zip`).
 2. Execute `instalar_videoflow.bat` (duplo clique) na raiz extraída. O instalador otimizado:
    - faz pré-check fail-fast de `uv`, `ffmpeg` e `ffprobe`;
    - importa chaves legadas de `Legado/VF_Studio/.env` e `Legado/BRolling/.env` para `~/.vf-studio/.env` sem sobrescrever chaves existentes (`configure_apis.py --import-legacy-auto`);
@@ -1151,17 +1151,17 @@ releases existentes nunca são reutilizados; cada release sobe a versão. Em
 falha de validação, `git`, `repomix` ou `gh`, o comando retorna exit code `1`
 fail-closed.
 
-Os arquivos gerados usam a versão de `pyproject.toml` (`1.0.12`):
+Os arquivos gerados usam a versão de `pyproject.toml` (`1.0.13`):
 
-- `releases/repomix-videoflow-v1.0.12.md` (consolidado);
-- `releases/repomix-videoflow-v1.0.12-src.md` (src/docs/contratos);
-- `releases/repomix-videoflow-v1.0.12-src-core-decup.md` (inclui `vf-planner`);
-- `releases/repomix-videoflow-v1.0.12-src-media-vault.md`;
-- `releases/repomix-videoflow-v1.0.12-pkg-<subprojeto>.md` (um para cada
+- `releases/repomix-videoflow-v1.0.13.md` (consolidado);
+- `releases/repomix-videoflow-v1.0.13-src.md` (src/docs/contratos);
+- `releases/repomix-videoflow-v1.0.13-src-core-decup.md` (inclui `vf-planner`);
+- `releases/repomix-videoflow-v1.0.13-src-media-vault.md`;
+- `releases/repomix-videoflow-v1.0.13-pkg-<subprojeto>.md` (um para cada
   subprojeto em `packages/*/pyproject.toml`: `vf-core`, `vf-cut`, `vf-decup`,
   `vf-vault`, `vf-planner`, `vf-mograph`, `vf-broll`, `vf-audio`,
   `vf-captions`, `vf-shorts`, `vf-orchestrator`);
-- `releases/videoflow-studio-v1.0.12-windows.zip`;
+- `releases/videoflow-studio-v1.0.13-windows.zip`;
 - `releases/SHA256SUMS.txt`.
 
 `Legado/`, `.venv/`, `.git/`, caches, `.env` real, `TesteRapido/`, artefatos de

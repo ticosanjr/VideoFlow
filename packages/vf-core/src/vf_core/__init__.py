@@ -9,6 +9,17 @@ from .approved_media import (
     list_approved_media,
     resolve_approved_dir,
 )
+from .artifact_cache import (
+    ArtifactValidator,
+    artifact_cache_path,
+    compute_artifact_key,
+    get_artifact_cache_stats,
+    get_or_build_artifact,
+    lookup_cached_artifact,
+    materialize_cached_artifact,
+    reset_artifact_cache_stats,
+    store_artifact_file,
+)
 from .cli_bridge import WorkerBridgeError, run_worker_json
 from .contracts import (
     AspectPreset,
@@ -41,6 +52,26 @@ from .decup_guards import (
     UniqueWordRecallResult,
     guard_unique_word_recall,
     split_internal_silences,
+)
+from .dynamic_visual import (
+    DYNAMIC_A_ROLL_EFFECTS,
+    DYNAMIC_BASE_MODALITIES,
+    DYNAMIC_BROLL_PIPELINE_MOTION,
+    DYNAMIC_FORMAT_ID,
+    DYNAMIC_KEN_BURNS,
+    DYNAMIC_MAX_BLOCK_SEC,
+    DYNAMIC_MIN_BLOCK_SEC,
+    DYNAMIC_MOGRAPH_MAX_DURATION_SEC,
+    DYNAMIC_MOGRAPH_MAX_SPACING_SEC,
+    DYNAMIC_MOGRAPH_MIN_DURATION_SEC,
+    DYNAMIC_MOGRAPH_MIN_SPACING_SEC,
+    DYNAMIC_MOGRAPH_TEMPLATES,
+    DYNAMIC_PUBLISHED_NAME,
+    DYNAMIC_TRANSITIONS,
+    DynamicVisualBlock,
+    dynamic_visual_metrics,
+    plan_dynamic_visual_blocks,
+    validate_dynamic_visual_blocks,
 )
 from .edit_plan import (
     BrollIntent,
@@ -98,6 +129,27 @@ from .kdenlive import (
     compile_kdenlive_project,
     validate_kdenlive_file,
 )
+from .mcp_protocol import (
+    McpClientError,
+    McpClientSession,
+    McpProtocolError,
+    McpServerSpec,
+    McpSessionManager,
+    McpTimeoutError,
+    compute_mcp_latency_stats,
+    configure_mcp_stdio_guard,
+    configure_mcp_stdio_guard_if_server,
+    create_legacy_mcp_server,
+    decode_mcp_tool_result,
+    default_mcp_server_specs,
+    install_mcp_error_middleware,
+    legacy_mcp_error_result,
+    mcp_error_payload,
+    mcp_stdio_guard_active,
+    protocol_error_payload_from_exception,
+    protocol_error_payload_from_result,
+    wrap_legacy_mcp_tool,
+)
 from .melt import render_kdenlive_mp4
 from .multi_source import (
     attach_auxiliary_inputs,
@@ -107,6 +159,7 @@ from .multi_source import (
     choose_safe_pip_corner,
     map_edited_window_to_source_clips,
 )
+from .parallel import bounded_worker_count, run_parallel_ordered
 from .profiles import (
     ChannelProfile,
     list_channel_profiles,
@@ -116,7 +169,14 @@ from .progress import TaskProgress, compute_task_timeout
 from .qa_sheet import extract_thumbnail_candidates, generate_qa_contact_sheet
 from .recipe_spec import RecipeSpec, RecipeSpecError, load_recipe_spec
 from .review import build_review_html, build_transcript_check_html
-from .scene_map import SceneMap, SceneSegment, build_scene_map, load_scene_map
+from .scene_map import (
+    SceneMap,
+    SceneSegment,
+    build_scene_map,
+    build_scene_map_cached,
+    load_scene_map,
+    scene_map_cache_key,
+)
 from .setup_local import (
     build_mcp_uv_command,
     default_global_config_dirs,
@@ -209,6 +269,54 @@ from .workspace import (
 
 __all__ = [
     "__version__",
+    "ArtifactValidator",
+    "artifact_cache_path",
+    "compute_artifact_key",
+    "get_artifact_cache_stats",
+    "get_or_build_artifact",
+    "lookup_cached_artifact",
+    "materialize_cached_artifact",
+    "reset_artifact_cache_stats",
+    "store_artifact_file",
+    "McpClientError",
+    "McpClientSession",
+    "McpProtocolError",
+    "McpServerSpec",
+    "McpSessionManager",
+    "McpTimeoutError",
+    "compute_mcp_latency_stats",
+    "configure_mcp_stdio_guard",
+    "configure_mcp_stdio_guard_if_server",
+    "create_legacy_mcp_server",
+    "decode_mcp_tool_result",
+    "default_mcp_server_specs",
+    "install_mcp_error_middleware",
+    "bounded_worker_count",
+    "run_parallel_ordered",
+    "legacy_mcp_error_result",
+    "mcp_error_payload",
+    "mcp_stdio_guard_active",
+    "protocol_error_payload_from_exception",
+    "protocol_error_payload_from_result",
+    "wrap_legacy_mcp_tool",
+    "DYNAMIC_A_ROLL_EFFECTS",
+    "DYNAMIC_BASE_MODALITIES",
+    "DYNAMIC_BROLL_PIPELINE_MOTION",
+    "DYNAMIC_FORMAT_ID",
+    "DYNAMIC_KEN_BURNS",
+    "DYNAMIC_MAX_BLOCK_SEC",
+    "DYNAMIC_MIN_BLOCK_SEC",
+    "DYNAMIC_MOGRAPH_MAX_DURATION_SEC",
+    "DYNAMIC_MOGRAPH_MAX_SPACING_SEC",
+    "DYNAMIC_MOGRAPH_MIN_DURATION_SEC",
+    "DYNAMIC_MOGRAPH_MIN_SPACING_SEC",
+    "DYNAMIC_MOGRAPH_TEMPLATES",
+    "DYNAMIC_PUBLISHED_NAME",
+    "DYNAMIC_TRANSITIONS",
+    "DynamicVisualBlock",
+    "dynamic_visual_metrics",
+    "plan_dynamic_visual_blocks",
+    "validate_dynamic_visual_blocks",
     "DEFAULT_MAX_SILENCE_MS",
     "DEFAULT_WORD_PAD_MS",
     "UniqueWordRecallResult",
@@ -322,8 +430,10 @@ __all__ = [
     "OccupancyInterval",
     "load_timeline_occupancy",
     "SceneSegment",
+    "scene_map_cache_key",
     "SceneMap",
     "build_scene_map",
+    "build_scene_map_cached",
     "load_scene_map",
     "AudioEnvelope",
     "load_audio_envelope",

@@ -22,6 +22,7 @@ from vf_core.kdenlive import (
     KdenliveTrackSpec,
     validate_kdenlive_file,
 )
+from vf_core.mcp_protocol import decode_mcp_tool_result
 
 from vf_shorts import mcp_server, setup_local
 
@@ -207,10 +208,12 @@ def test_mcp_structured_errors(tmp_path: Path) -> None:
                     "start_sec": 1.0,
                     "end_sec": 5.0,
                 },
+                raise_on_error=False,
             )
             no_hooks_input = await client.call_tool(
                 "shorts_suggest_hooks",
                 {},
+                raise_on_error=False,
             )
             bad_bounds = await client.call_tool(
                 "shorts_create",
@@ -220,16 +223,21 @@ def test_mcp_structured_errors(tmp_path: Path) -> None:
                     "end_sec": 5.0,
                     "job_state_path": str(job_path),
                 },
+                raise_on_error=False,
             )
-            return no_input.data, no_hooks_input.data, bad_bounds.data
+            for result in (no_input, no_hooks_input, bad_bounds):
+                assert result.is_error is True
+            return (
+                decode_mcp_tool_result(no_input),
+                decode_mcp_tool_result(no_hooks_input),
+                decode_mcp_tool_result(bad_bounds),
+            )
 
     no_input, no_hooks_input, bad_bounds = asyncio.run(_run())
     for payload in (no_input, no_hooks_input):
-        assert payload["ok"] is False
-        assert payload["error_code"] == "missing_short_input"
-        assert payload["fix_hint"]
-    assert bad_bounds["ok"] is False
-    assert bad_bounds["error_code"] == "invalid_short_bounds"
+        assert payload["code"] == "missing_short_input"
+        assert payload["details"]["fix_hint"]
+    assert bad_bounds["code"] == "invalid_short_bounds"
 
 
 def test_cli_health_and_suggest_subprocess(tmp_path: Path) -> None:

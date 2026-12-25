@@ -1,10 +1,19 @@
+# ruff: noqa: E402
 """FastMCP server for 9:16 Shorts projects."""
 
 from __future__ import annotations
 
+from vf_core.mcp_protocol import (
+    configure_mcp_stdio_guard,
+    configure_mcp_stdio_guard_if_server,
+)
+
+configure_mcp_stdio_guard_if_server(("vf-shorts-mcp",), module_name=__name__)
+
 import argparse
 import importlib.util
 import json
+import sys
 from pathlib import Path
 from typing import Any, Literal
 
@@ -20,6 +29,7 @@ from vf_core.mcp_common import (
     build_tool_guard,
     load_job_transcript,
 )
+from vf_core.mcp_protocol import install_mcp_error_middleware
 from vf_core.scene_map import load_scene_map
 from vf_core.transcript import locate_phrase, resolve_transcript
 
@@ -31,7 +41,8 @@ from .pipeline import (
     render_short_kdenlive,
 )
 
-mcp = FastMCP("vf-shorts", version=__version__)
+mcp = FastMCP("vf-shorts", version=__version__, strict_input_validation=True)
+install_mcp_error_middleware(mcp)
 
 _FIX_HINTS = {
     "missing_short_input": ("Informe job_state_path (modo 2b) ou video_path (mp4 avulso)."),
@@ -421,6 +432,8 @@ def main(argv: list[str] | None = None) -> int:
         payload = run_self_check()
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 0 if payload["ok"] else 1
+    if "pytest" not in sys.modules:
+        configure_mcp_stdio_guard()
     mcp.run()
     return 0
 

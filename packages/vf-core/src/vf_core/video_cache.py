@@ -36,13 +36,15 @@ def is_shared_cache_disabled() -> bool:
 
 _FINGERPRINT_CACHE_LIMIT = 512
 _FINGERPRINT_MEMORY_CACHE: dict[tuple[str, int, int], str] = {}
+_FINGERPRINT_INODE_CACHE: dict[tuple[int, int, int, int], str] = {}
 _FINGERPRINT_CACHE_LOCK = threading.Lock()
 
 
 def clear_fingerprint_cache() -> None:
-    """Clear the in-memory stat-keyed video fingerprint cache."""
+    """Clear the in-memory stat/inode-keyed video fingerprint caches."""
     with _FINGERPRINT_CACHE_LOCK:
         _FINGERPRINT_MEMORY_CACHE.clear()
+        _FINGERPRINT_INODE_CACHE.clear()
 
 
 def _fingerprint_cache_path(video_path: Path) -> Path:
@@ -137,8 +139,15 @@ def compute_video_fingerprint(video_path: Path) -> str:
     mtime_ns = int(stat.st_mtime_ns)
     size = int(stat.st_size)
     memory_key = (path_key, mtime_ns, size)
+    device = int(getattr(stat, "st_dev", 0) or 0)
+    inode = int(getattr(stat, "st_ino", 0) or 0)
+    inode_key = (device, inode, mtime_ns, size) if inode else None
     with _FINGERPRINT_CACHE_LOCK:
         cached = _FINGERPRINT_MEMORY_CACHE.get(memory_key)
+        if cached is None and inode_key is not None:
+            cached = _FINGERPRINT_INODE_CACHE.get(inode_key)
+            if cached is not None:
+                _FINGERPRINT_MEMORY_CACHE[memory_key] = cached
     if cached is not None:
         return cached
     disk_enabled = not is_shared_cache_disabled()
@@ -162,6 +171,11 @@ def compute_video_fingerprint(video_path: Path) -> str:
     fingerprint = digest.hexdigest()
     with _FINGERPRINT_CACHE_LOCK:
         _remember_fingerprint_locked(memory_key, fingerprint)
+        if inode_key is not None:
+            _FINGERPRINT_INODE_CACHE[inode_key] = fingerprint
+            if len(_FINGERPRINT_INODE_CACHE) > _FINGERPRINT_CACHE_LIMIT:
+                oldest_inode = next(iter(_FINGERPRINT_INODE_CACHE))
+                _FINGERPRINT_INODE_CACHE.pop(oldest_inode, None)
         if disk_enabled:
             _store_persistent_fingerprint(
                 cache_path,

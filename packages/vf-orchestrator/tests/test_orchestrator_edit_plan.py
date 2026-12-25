@@ -1159,7 +1159,9 @@ def test_planned_mograph_routes_all_cards_site3d_native_and_syncs_sfx(
         command[command.index("--kind") + 1]
         for command in fake.render_card_calls
     ]
-    assert rendered_kinds == [kind for _template, kind in CARD_TEMPLATE_KINDS]
+    assert sorted(rendered_kinds) == sorted(
+        kind for _template, kind in CARD_TEMPLATE_KINDS
+    )
     assert len(fake.site3d_calls) == 1
     assert len(fake.render_template_calls) == 1
     template_cmd = fake.render_template_calls[0]

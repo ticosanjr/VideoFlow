@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-import shutil
+import os
 import threading
 import time
 from collections.abc import Sequence
@@ -16,6 +16,12 @@ from uuid import uuid4
 
 from PIL import Image, ImageEnhance, ImageFilter, ImageOps, UnidentifiedImageError
 from pydantic import ValidationError
+from vf_core.artifact_cache import (
+    artifact_cache_path,
+    lookup_cached_artifact,
+    materialize_cached_artifact,
+    store_artifact_file,
+)
 from vf_core.contracts import (
     AssetEntry,
     AssetTimingMeta,
@@ -534,6 +540,39 @@ def _webm_cache_hit(
     return probe_webm_has_alpha(dest)
 
 
+def _shared_mograph_cache_dir() -> Path | None:
+    """Session/workspace shared MoGraph cache when explicitly configured."""
+    explicit = os.environ.get("VF_MOGRAPH_CACHE_DIR", "").strip()
+    if explicit:
+        return Path(explicit).expanduser()
+    studio_cache = os.environ.get("VF_STUDIO_CACHE_DIR", "").strip()
+    if studio_cache:
+        return Path(studio_cache).expanduser() / "mograph_cache"
+    return None
+
+
+def _shared_mograph_cache_path(
+    cache_dir: Path | None,
+    digest: str,
+) -> Path | None:
+    if cache_dir is None or not digest:
+        return None
+    return artifact_cache_path(
+        cache_dir,
+        f"pipeline_{digest}",
+        suffix=".webm",
+    )
+
+
+def _is_valid_alpha_webm(path: Path) -> bool:
+    try:
+        if not path.is_file() or path.stat().st_size <= 0:
+            return False
+        return bool(probe_webm_has_alpha(path))
+    except Exception:  # noqa: BLE001 - corrupted cache is a miss
+        return False
+
+
 def _html_render_jobs(
     resolved: Sequence[tuple[MotionPlacement, Path | None]],
     uids: Sequence[str],
@@ -619,6 +658,7 @@ def _video_entry_meta(
 
 
 _PEAK_FRAME_RATIO = 0.16
+_MIN_CAMERA_FX_CONTINUOUS_SEC = 1.2
 
 
 def _motion_aspect_preset(profile: KdenliveProfile) -> str:
@@ -997,6 +1037,7 @@ def _normalize_placements(
     profile_theme: str = "",
     scene_map: SceneMap | None = None,
     occupancy: Any = None,
+    ensure_distinct: bool = True,
 ) -> tuple[list[MotionPlacement], list[str]]:
     """Derive ids, align ``anchor_text`` and enforce reading time."""
     warnings: list[str] = []
@@ -1168,7 +1209,7 @@ def _normalize_placements(
                 "theme_path": placement.theme_path,
             }
         )
-    if graphic_items:
+    if graphic_items and ensure_distinct:
         varied_items = ensure_distinct_mograph_items(graphic_items)
         for index, varied_item in zip(
             graphic_indices, varied_items, strict=True
@@ -1304,6 +1345,7 @@ def apply_motion_project(
         profile_theme=_profile.theme,
         scene_map=_scene_map,
         occupancy=_occupancy,
+        ensure_distinct=False,
     )
     if not _profile.motion_graphics_enabled:
         before = len(parsed)
@@ -1507,23 +1549,57 @@ def apply_motion_project(
         item_has_alpha = False
         duration = float(placement.end_sec - placement.start_sec)
         if placement.kind == "graphic":
-            dest = assets_dir / f"{uid}.webm"
+            dest = artifact_path_by_index.get(
+                item_index,
+                assets_dir / f"{uid}.webm",
+            )
             pre_rendered = local is not None
             pre_rendered_alpha = False
-            if pre_rendered:
+            duplicate_owner = duplicate_map.get(item_index)
+            if duplicate_owner is not None:
+                dest = artifact_path_by_index.get(
+                    duplicate_owner,
+                    assets_dir / f"{uids[duplicate_owner]}.webm",
+                )
+                pre_rendered_alpha = local is not None
+                try:
+                    probe = probe_media(dest)
+                except CoreMediaError as exc:
+                    raise ValueError("invalid_motion_webm") from exc
+                item_has_alpha = bool(probe_webm_has_alpha(dest))
+            elif pre_rendered:
                 assert local is not None
                 if local.suffix.casefold() != ".webm":
                     raise ValueError("motion_webm_missing_alpha")
                 if not probe_webm_has_alpha(local):
                     raise ValueError("motion_webm_missing_alpha")
                 pre_rendered_alpha = True
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                if local.resolve() != dest.resolve():
-                    shutil.copyfile(local, dest)
-                try:
-                    probe = probe_media(dest)
-                except CoreMediaError as exc:
-                    raise ValueError("invalid_motion_webm") from exc
+                local_hash = hashlib.sha256(local.read_bytes()).hexdigest()
+                existing_local = local_webm_owner.get(local_hash)
+                if existing_local is not None:
+                    local_owner, local_dest = existing_local
+                    duplicate_map[item_index] = local_owner
+                    dest = local_dest
+                    artifact_path_by_index[item_index] = local_dest
+                    try:
+                        probe = probe_media(dest)
+                    except CoreMediaError as exc:
+                        raise ValueError("invalid_motion_webm") from exc
+                    item_has_alpha = bool(probe_webm_has_alpha(dest))
+                else:
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    if local.resolve() != dest.resolve():
+                        materialize_cached_artifact(
+                            local,
+                            dest,
+                            copy_fallback=True,
+                        )
+                    local_webm_owner[local_hash] = (item_index, dest)
+                    try:
+                        probe = probe_media(dest)
+                    except CoreMediaError as exc:
+                        raise ValueError("invalid_motion_webm") from exc
+                    item_has_alpha = bool(probe_webm_has_alpha(dest))
             else:
                 assert placement.template is not None
                 render_duration = (
@@ -1566,6 +1642,21 @@ def apply_motion_project(
                             assets_dir / f".{uid}.hash",
                             _digest + "\n",
                         )
+                        _shared_path = _shared_mograph_cache_path(
+                            shared_mograph_cache_dir,
+                            _digest,
+                        )
+                        if _shared_path is not None:
+                            try:
+                                store_artifact_file(
+                                    shared_mograph_cache_dir,  # type: ignore[arg-type]
+                                    f"pipeline_{_digest}",
+                                    dest,
+                                    suffix=".webm",
+                                    validator=_is_valid_alpha_webm,
+                                )
+                            except (OSError, ValueError, RuntimeError):
+                                pass
                 item_has_alpha = bool(
                     pre_rendered_alpha
                     or probe_webm_has_alpha(dest)
@@ -1883,7 +1974,10 @@ def apply_motion_project(
             )
         elif placement.kind == "camera_fx":
             effect = placement.effect or "zoom_in"
-            if duration <= MIN_CAMERA_FX_CLIP_SEC + 1e-9:
+            if duration < max(
+                float(MIN_CAMERA_FX_CLIP_SEC),
+                _MIN_CAMERA_FX_CONTINUOUS_SEC,
+            ) - 1e-9:
                 warnings.append(f"camera_fx_clip_too_short:{uid}")
             else:
                 duration_frames = max(
@@ -2181,6 +2275,25 @@ def apply_motion_project(
                 caption_collisions_avoided += 1
         webm_digests: dict[int, str] = {}
         cached_indices: set[int] = set()
+        duplicate_map: dict[int, int] = {}
+        digest_owner: dict[str, int] = {}
+        local_webm_owner: dict[str, tuple[int, Path]] = {}
+        artifact_path_by_index: dict[int, Path] = {}
+        disk_digest_owner: dict[str, Path] = {}
+        shared_mograph_cache_dir = _shared_mograph_cache_dir()
+        for _sidecar in sorted(assets_dir.glob(".*.hash")):
+            _owner_uid = _sidecar.name[1:-len(".hash")]
+            _owner_path = assets_dir / f"{_owner_uid}.webm"
+            if not _owner_uid or not _owner_path.is_file():
+                continue
+            try:
+                _sidecar_digest = _sidecar.read_text(
+                    encoding="utf-8"
+                ).strip()
+            except OSError:
+                continue
+            if _sidecar_digest:
+                disk_digest_owner.setdefault(_sidecar_digest, _owner_path)
         for _idx, (_placement, _local) in enumerate(resolved):
             if _placement.kind != "graphic" or _local is not None:
                 continue
@@ -2200,14 +2313,60 @@ def apply_motion_project(
                 dock=_dock_by_index.get(_idx),
             )
             webm_digests[_idx] = _digest
+            existing_owner = digest_owner.get(_digest)
+            if existing_owner is not None:
+                duplicate_map[_idx] = existing_owner
+                artifact_path_by_index[_idx] = artifact_path_by_index.get(
+                    existing_owner,
+                    assets_dir / f"{uids[existing_owner]}.webm",
+                )
+                continue
+            digest_owner[_digest] = _idx
+            _own_dest = assets_dir / f"{uids[_idx]}.webm"
             if _webm_cache_hit(assets_dir, uids[_idx], _digest):
                 cached_indices.add(_idx)
+                artifact_path_by_index[_idx] = _own_dest
+                continue
+            _disk_owner = disk_digest_owner.get(_digest)
+            if _disk_owner is not None and probe_webm_has_alpha(
+                _disk_owner
+            ):
+                cached_indices.add(_idx)
+                artifact_path_by_index[_idx] = _disk_owner
+                continue
+            _shared_path = (
+                lookup_cached_artifact(
+                    shared_mograph_cache_dir,
+                    f"pipeline_{_digest}",
+                    suffix=".webm",
+                    validator=_is_valid_alpha_webm,
+                )
+                if shared_mograph_cache_dir is not None
+                else None
+            )
+            if _shared_path is not None:
+                try:
+                    materialize_cached_artifact(
+                        _shared_path,
+                        _own_dest,
+                        copy_fallback=True,
+                    )
+                    write_text_atomic(
+                        assets_dir / f".{uids[_idx]}.hash",
+                        _digest + "\n",
+                    )
+                    cached_indices.add(_idx)
+                    artifact_path_by_index[_idx] = _own_dest
+                    continue
+                except OSError:
+                    pass
+            artifact_path_by_index[_idx] = _own_dest
         html_jobs = _html_render_jobs(
             resolved,
             uids,
             assets_dir,
             bottom_safe_by_index,
-            cached_indices=frozenset(cached_indices),
+            cached_indices=frozenset(cached_indices | set(duplicate_map)),
             dock_by_index=_dock_by_index,
         )
         _early_indices = [
@@ -2438,6 +2597,32 @@ def apply_motion_project(
                 rendered_probes[int(_key)] = _probe
             for _key, _exc in _errors.items():
                 render_errors[int(_key)] = _exc
+            rendered_owners: dict[str, tuple[int, Path]] = {}
+            for _key in sorted(rendered_probes):
+                owner_index = int(_key)
+                if owner_index in duplicate_map:
+                    continue
+                owner_dest = assets_dir / f"{uids[owner_index]}.webm"
+                if not owner_dest.is_file():
+                    continue
+                try:
+                    file_digest = hashlib.sha256(
+                        owner_dest.read_bytes()
+                    ).hexdigest()
+                except OSError:
+                    continue
+                existing = rendered_owners.get(file_digest)
+                if existing is None:
+                    rendered_owners[file_digest] = (owner_index, owner_dest)
+                    continue
+                canonical_owner, _canonical_path = existing
+                if owner_dest.is_file():
+                    duplicate_map[owner_index] = canonical_owner
+                    artifact_path_by_index[owner_index] = _canonical_path
+                    owner_dest.unlink(missing_ok=True)
+                    (assets_dir / f".{uids[owner_index]}.hash").unlink(
+                        missing_ok=True
+                    )
         for _drop_idx, _drop_placement in _dropped_placements:
             items_status.append(
                 {

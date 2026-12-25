@@ -179,8 +179,29 @@ _FILLER_TOKENS = frozenset(
         "cara",
         "ok",
         "okay",
+        "ha",
+        "eh",
+        "uh",
+        "ah",
+        "ahn",
+        "uhm",
+        "humm",
+        "ahm",
+        "m",
+        "mmm",
+        "ahem",
+        "aham",
+        "uhum",
+        "hum",
+        "hmm",
+        "cof",
+        "tosse",
+        "ehem",
+        "hem",
+        "shh",
     }
 )
+_FILLER_TOKEN_RE = re.compile(r"(?:h+u*m*|h+m+|m+|u+m{2,}|e+|a+|n+)")
 _EMPHATIC_ECHO_STOPLIST = frozenset(
     {
         "já",
@@ -1372,7 +1393,14 @@ def _mark_clip_flags(
                 )
             ) and "HALLUCINATION" not in flags:
                 flags.append("HALLUCINATION")
-            if tokens and all(token in _FILLER_TOKENS for token in tokens):
+            if tokens and all(
+                token in _FILLER_TOKENS
+                or (
+                    len(token) >= 2
+                    and bool(_FILLER_TOKEN_RE.fullmatch(token))
+                )
+                for token in tokens
+            ):
                 if "FILLER" not in flags:
                     flags.append("FILLER")
             stutter_tokens = _stutter_tokens(text)

@@ -221,6 +221,8 @@ def _broll_item(intent: BrollIntent, index: int) -> dict[str, Any]:
         "motion": _normalize_motion(intent.motion),
         "pip_narrator": _normalize_pip_narrator(intent),
         "pip_corner": _normalize_pip_corner(intent.pip_corner),
+        "transition_in": str(getattr(intent, "transition_in", "") or ""),
+        "transition_out": str(getattr(intent, "transition_out", "") or ""),
         "reason": str(intent.reason or ""),
         "candidate_id": _candidate_id_for(vault_id),
         "use_vault_broll": vault_id is not None,

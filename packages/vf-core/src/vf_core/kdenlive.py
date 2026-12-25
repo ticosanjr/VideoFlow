@@ -9,6 +9,7 @@ import os
 import shutil
 import threading
 import xml.etree.ElementTree as ET
+from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Literal
@@ -715,6 +716,23 @@ def _serialized_guides(
     return serialized
 
 
+def _effective_video_fade_frames(
+    clip: KdenliveClipItem,
+    *,
+    fade_in: bool,
+) -> int:
+    """Return a non-degenerate fade length in frames (0 disables fade)."""
+    requested = (
+        clip.video_fade_in_frames if fade_in else clip.video_fade_out_frames
+    )
+    if requested < 2 or clip.duration_frames < 3:
+        return 0
+    if clip.duration_frames <= 2 * requested:
+        return 0
+    effective = min(requested, clip.duration_frames - 1)
+    return effective if effective >= 2 else 0
+
+
 def _append_video_fade(
     entry: ET.Element,
     clip: KdenliveClipItem,
@@ -723,26 +741,31 @@ def _append_video_fade(
     filter_id: int,
     fade_in: bool,
 ) -> None:
-    duration = clip.video_fade_in_frames if fade_in else clip.video_fade_out_frames
-    if duration <= 0:
+    duration = _effective_video_fade_frames(clip, fade_in=fade_in)
+    if duration < 2:
         return
     source_in = clip.source_in_frame
     source_out = source_in + clip.duration_frames - 1
-    end_tc = frames_to_mlt_timecode(
-        max(0, duration - 1),
-        profile.fps_num,
-        profile.fps_den,
-    )
     if fade_in:
         start = source_in
         end = min(source_out, source_in + duration - 1)
-        alpha = "00:00:00.000=1" if duration <= 1 else f"00:00:00.000=0;{end_tc}=1"
         kdenlive_id = "fade_from_black"
+        alpha_start = 0
+        alpha_end = 1
     else:
         start = max(source_in, source_out - duration + 1)
         end = source_out
-        alpha = "00:00:00.000=0" if duration <= 1 else f"00:00:00.000=1;{end_tc}=0"
         kdenlive_id = "fade_to_black"
+        alpha_start = 1
+        alpha_end = 0
+    if end <= start:
+        return
+    end_tc = frames_to_mlt_timecode(
+        max(0, end - start),
+        profile.fps_num,
+        profile.fps_den,
+    )
+    alpha = f"00:00:00.000={alpha_start};{end_tc}={alpha_end}"
     fade_filter = ET.SubElement(
         entry,
         "filter",
@@ -767,6 +790,148 @@ def _append_video_fade(
     _property(fade_filter, "alpha", alpha)
 
 
+def _clamped_transform_keyframes(
+    clip: KdenliveClipItem,
+) -> list[KdenliveTransformKeyframe]:
+    """Return keyframes clamped to clip bounds, sorted, unique, closing on out."""
+    if not clip.transform_keyframes:
+        return []
+    last_frame = max(0, clip.duration_frames - 1)
+    by_offset: dict[int, KdenliveTransformKeyframe] = {}
+    for keyframe in clip.transform_keyframes:
+        offset = max(0, min(last_frame, int(keyframe.frame_offset)))
+        by_offset[offset] = keyframe.model_copy(update={"frame_offset": offset})
+    ordered = [by_offset[offset] for offset in sorted(by_offset)]
+    if not ordered:
+        return []
+    if ordered[0].frame_offset > 0:
+        ordered.insert(
+            0,
+            ordered[0].model_copy(update={"frame_offset": 0}),
+        )
+    if ordered[-1].frame_offset < last_frame:
+        ordered.append(
+            ordered[-1].model_copy(update={"frame_offset": last_frame})
+        )
+    return ordered
+
+
+def enforce_ducking_keyframe_spacing(
+    points: Sequence[tuple[int, float]],
+    *,
+    duration_frames: int,
+    fps_num: int,
+    fps_den: int,
+) -> list[tuple[int, float]]:
+    """Enforce the max 3 dB change inside fewer than 3 frames rule."""
+    if not points:
+        return []
+    last_frame = max(0, int(duration_frames) - 1)
+    fps = float(fps_num) / max(1, float(fps_den))
+    min_gap_frames = max(3, int(math.ceil(0.05 * fps - 1e-9)))
+    by_frame: dict[int, float] = {}
+    for raw_frame, raw_db in points:
+        frame = max(0, min(last_frame, int(raw_frame)))
+        by_frame[frame] = float(raw_db)
+    result: list[list[float]] = [
+        [int(frame), float(by_frame[frame])]
+        for frame in sorted(by_frame)
+    ]
+    index = 1
+    guard = 0
+    max_guard = max(8, len(result) * 4)
+    while index < len(result) and guard < max_guard:
+        guard += 1
+        previous = result[index - 1]
+        current = result[index]
+        if (
+            abs(current[1] - previous[1]) <= 3.0 + 1e-9
+            or current[0] - previous[0] >= min_gap_frames
+        ):
+            index += 1
+            continue
+        next_offset = (
+            result[index + 1][0]
+            if index + 1 < len(result)
+            else last_frame + 1
+        )
+        current_is_last_anchor = (
+            index == len(result) - 1 and current[0] == last_frame
+        )
+        shifted = False
+        if not current_is_last_anchor:
+            target = int(previous[0]) + min_gap_frames
+            if target < next_offset and target <= last_frame:
+                current[0] = target
+                shifted = True
+        if not shifted:
+            previous_target = int(current[0]) - min_gap_frames
+            previous_previous_offset = (
+                result[index - 2][0] if index >= 2 else -1
+            )
+            if (
+                previous[0] != 0
+                and previous_target > previous_previous_offset
+                and previous_target >= 0
+            ):
+                previous[0] = previous_target
+                shifted = True
+        if shifted:
+            index = max(1, index - 1)
+            continue
+        if not current_is_last_anchor:
+            if current[1] < previous[1]:
+                previous[1] = current[1]
+            result.pop(index)
+            continue
+        previous[1] = current[1]
+        index += 1
+    result.sort(key=lambda item: item[0])
+    cleaned: list[list[float]] = []
+    for frame, db in result:
+        if cleaned and int(frame) <= int(cleaned[-1][0]):
+            cleaned[-1][1] = min(float(cleaned[-1][1]), float(db))
+            continue
+        cleaned.append([int(frame), float(db)])
+    return [(int(frame), float(db)) for frame, db in cleaned]
+
+
+def _clamped_volume_keyframes(
+    clip: KdenliveClipItem,
+    profile: KdenliveProfile,
+) -> list[KdenliveVolumeKeyframe]:
+    """Return volume keyframes clamped to clip bounds, sorted and unique."""
+    if not clip.volume_keyframes:
+        return []
+    last_frame = max(0, clip.duration_frames - 1)
+    by_offset: dict[int, KdenliveVolumeKeyframe] = {}
+    for keyframe in clip.volume_keyframes:
+        offset = max(0, min(last_frame, int(keyframe.frame_offset)))
+        by_offset[offset] = keyframe.model_copy(update={"frame_offset": offset})
+    ordered = [by_offset[offset] for offset in sorted(by_offset)]
+    if not ordered:
+        return []
+    if ordered[0].frame_offset > 0:
+        ordered.insert(
+            0,
+            ordered[0].model_copy(update={"frame_offset": 0}),
+        )
+    if ordered[-1].frame_offset < last_frame:
+        ordered.append(
+            ordered[-1].model_copy(update={"frame_offset": last_frame})
+        )
+    spaced = enforce_ducking_keyframe_spacing(
+        [(keyframe.frame_offset, keyframe.db) for keyframe in ordered],
+        duration_frames=clip.duration_frames,
+        fps_num=profile.fps_num,
+        fps_den=profile.fps_den,
+    )
+    return [
+        KdenliveVolumeKeyframe(frame_offset=offset, db=db)
+        for offset, db in spaced
+    ]
+
+
 def _append_transform_filter(
     entry: ET.Element,
     clip: KdenliveClipItem,
@@ -774,12 +939,13 @@ def _append_transform_filter(
     *,
     filter_id: int,
 ) -> None:
-    if not clip.transform_keyframes:
+    keyframes = _clamped_transform_keyframes(clip)
+    if not keyframes:
         return
     source_in, _source_out = _source_range(clip, profile)
     rect_values: list[str] = []
     rotation_values: list[str] = []
-    for keyframe in clip.transform_keyframes:
+    for keyframe in keyframes:
         frame = source_in + keyframe.frame_offset
         timecode = frames_to_mlt_timecode(
             frame,
@@ -818,12 +984,13 @@ def build_slot_ken_burns_keyframes(
     duration_frames: int,
     fps: int = 30,
 ) -> list[dict[str, Any]]:
-    """Build slot-confined Ken Burns qtblend keyframes.
+    """Build slot-confined uniform Ken Burns qtblend keyframes.
 
-    Every keyframe covers the target slot without bars and never
-    extends above/left of the slot's origin (``y == slot_y`` and
-    ``x <= slot_x``) so split-screen lower panels cannot invade the
-    presenter panel above.
+    Every zoom/pan scales width and height by the same factor ``s`` so
+    ``distort="0"`` keeps the source aspect ratio. Vertical growth is
+    centered on the slot (``y = base_y - (h - base_h) // 2``); lower-half
+    slots are clipped to ``y >= slot_y`` so they never leak into the
+    upper half of a split screen.
     """
     width = int(slot_w)
     height = int(slot_h)
@@ -873,22 +1040,26 @@ def build_slot_ken_burns_keyframes(
     if end_offset <= 0 or motion == "static":
         return [start]
     zoom = 1.06
-    dx = max(1, int(round(width * zoom)) - width)
-    dy = max(1, int(round(height * zoom)) - height)
-    enlarged_w = width + dx
-    enlarged_h = height + dy
-    centered_x = origin_x - (dx // 2)
-    right_x = origin_x - dx
+    scaled_w = max(width, int(round(width * zoom)))
+    scaled_h = max(height, int(round(height * zoom)))
+    delta_w = max(0, scaled_w - width)
+    delta_h = max(0, scaled_h - height)
+    centered_x = origin_x - (delta_w // 2)
+    right_x = origin_x - delta_w
+    centered_y = origin_y - (delta_h // 2)
+    if origin_y > 0:
+        # Lower split-screen panel: clip so it never leaks above slot top.
+        centered_y = max(origin_y, centered_y)
     if motion in {"zoom_in", "slide_in_right"}:
-        end = frame(end_offset, centered_x, origin_y, enlarged_w, enlarged_h)
+        end = frame(end_offset, centered_x, centered_y, scaled_w, scaled_h)
     elif motion in {"zoom_out", "slide_in_bottom"}:
-        end = frame(end_offset, origin_x, origin_y, enlarged_w, enlarged_h)
+        end = frame(end_offset, origin_x, centered_y, scaled_w, scaled_h)
     elif motion in {"pan_left", "tilt_up"}:
-        end = frame(end_offset, right_x, origin_y, enlarged_w, height)
+        end = frame(end_offset, right_x, centered_y, scaled_w, scaled_h)
     elif motion in {"pan_right", "tilt_down"}:
-        end = frame(end_offset, origin_x, origin_y, enlarged_w, height)
+        end = frame(end_offset, origin_x, centered_y, scaled_w, scaled_h)
     else:
-        end = frame(end_offset, right_x, origin_y, enlarged_w, enlarged_h)
+        end = frame(end_offset, right_x, centered_y, scaled_w, scaled_h)
     return [start, end]
 
 
@@ -983,9 +1154,10 @@ def _append_volume_filter(
     if not clip.volume_keyframes and abs(clip.gain_db) < 0.05:
         return
     source_in, source_out = _source_range(clip, profile)
-    if clip.volume_keyframes:
+    keyframes = _clamped_volume_keyframes(clip, profile)
+    if keyframes:
         level_parts: list[str] = []
-        for keyframe in clip.volume_keyframes:
+        for keyframe in keyframes:
             adjusted_db = max(
                 -60.0,
                 min(24.0, keyframe.db + clip.gain_db),
@@ -1062,7 +1234,7 @@ def _append_clip_filters(
                 filter_id=filter_ids[0],
             )
     else:
-        if clip.video_fade_in_frames > 0:
+        if _effective_video_fade_frames(clip, fade_in=True) >= 2:
             filter_ids[0] += 1
             _append_video_fade(
                 entry,
@@ -1071,7 +1243,7 @@ def _append_clip_filters(
                 filter_id=filter_ids[0],
                 fade_in=True,
             )
-        if clip.video_fade_out_frames > 0:
+        if _effective_video_fade_frames(clip, fade_in=False) >= 2:
             filter_ids[0] += 1
             _append_video_fade(
                 entry,
@@ -1853,10 +2025,50 @@ def _build_project_tree(
 ) -> ET.Element:
     profile = spec.profile
     output_dir = output_path.parent
-    ordered_tracks = [
-        *[track for track in spec.tracks if track.kind == "audio"],
-        *[track for track in spec.tracks if track.kind == "video"],
+    audio_tracks = [
+        track for track in spec.tracks if track.kind == "audio"
     ]
+
+    def _video_track_order_key(
+        indexed_track: tuple[int, KdenliveTrackSpec],
+    ) -> tuple[int, int, int]:
+        index, track = indexed_track
+        lowered = track.name.strip().casefold()
+        digits = ""
+        stripped = lowered[1:] if lowered.startswith("v") else lowered
+        for character in stripped:
+            if not character.isdigit():
+                break
+            digits += character
+        number = int(digits) if digits else 9
+        if "pip" in lowered:
+            semantic = 3
+        elif "motion" in lowered or "mograph" in lowered:
+            semantic = 4
+        elif "b-roll" in lowered or "broll" in lowered or "b_roll" in lowered:
+            semantic = 2
+        elif "principal" in lowered:
+            semantic = 1
+        elif "caption" in lowered or "subtitle" in lowered:
+            semantic = 5
+        elif 1 <= number <= 5:
+            semantic = number
+        else:
+            semantic = 9
+        return (semantic, number, index)
+
+    video_tracks = [
+        track
+        for _index, track in sorted(
+            (
+                (index, track)
+                for index, track in enumerate(spec.tracks)
+                if track.kind == "video"
+            ),
+            key=_video_track_order_key,
+        )
+    ]
+    ordered_tracks = [*audio_tracks, *video_tracks]
     total_frames = max(
         (
             clip.timeline_in_frame + clip.duration_frames

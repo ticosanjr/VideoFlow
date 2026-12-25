@@ -1,6 +1,14 @@
+# ruff: noqa: E402
 """FastMCP server exposing the four vf-cut tools."""
 
 from __future__ import annotations
+
+from vf_core.mcp_protocol import (
+    configure_mcp_stdio_guard,
+    configure_mcp_stdio_guard_if_server,
+)
+
+configure_mcp_stdio_guard_if_server(("vf-cut-mcp",), module_name=__name__)
 
 import argparse
 import asyncio
@@ -33,6 +41,7 @@ from vf_core.contracts import (
 )
 from vf_core.envelope import canonical_final_kdenlive_path
 from vf_core.ffmpeg import CoreMediaError, wrap_audio_to_black_mkv
+from vf_core.mcp_protocol import install_mcp_error_middleware
 from vf_core.melt import find_melt, render_kdenlive_mp4
 from vf_core.profiles import load_channel_profile
 from vf_core.progress import TaskProgress
@@ -97,7 +106,8 @@ DEFAULT_EXPORT_TARGETS: tuple[ExportTarget, ...] = ("kdenlive",)
 
 EXPORT_TARGETS: tuple[ExportTarget, ...] = ("kdenlive", "preview", "final")
 
-mcp = FastMCP("vf-cut", version=__version__)
+mcp = FastMCP("vf-cut", version=__version__, strict_input_validation=True)
+install_mcp_error_middleware(mcp)
 _PROGRESS_LOCK = threading.Lock()
 _EXPORT_LOCKS: dict[str, threading.Lock] = {}
 _EXPORT_LOCKS_GUARD = threading.Lock()
@@ -3758,6 +3768,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.check:
         print(json.dumps(run_self_check(), ensure_ascii=False, indent=2))
         return 0
+    if "pytest" not in sys.modules:
+        configure_mcp_stdio_guard()
     mcp.run(show_banner=False)
     return 0
 

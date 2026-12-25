@@ -1,12 +1,21 @@
+# ruff: noqa: E402
 """FastMCP server for Web Animation motion graphics."""
 
 from __future__ import annotations
+
+from vf_core.mcp_protocol import (
+    configure_mcp_stdio_guard,
+    configure_mcp_stdio_guard_if_server,
+)
+
+configure_mcp_stdio_guard_if_server(("vf-mograph-mcp",), module_name=__name__)
 
 import argparse
 import importlib.util
 import json
 import re
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any, Literal
 
@@ -26,6 +35,7 @@ from vf_core.mcp_common import (
     load_job_transcript,
     resolve_job_profile,
 )
+from vf_core.mcp_protocol import install_mcp_error_middleware
 from vf_core.transcript import locate_phrase, resolve_transcript
 
 from . import __version__
@@ -52,7 +62,8 @@ from .renderer import (
 from .subject_matte import matte_health_check
 from .templates import list_templates, render_template
 
-mcp = FastMCP("vf-mograph", version=__version__)
+mcp = FastMCP("vf-mograph", version=__version__, strict_input_validation=True)
+install_mcp_error_middleware(mcp)
 
 _TEMPLATE_KINDS: tuple[MotionTemplateKind, ...] = tuple(
     str(item["name"]) for item in list_templates()
@@ -792,6 +803,8 @@ def main(argv: list[str] | None = None) -> int:
         payload = run_self_check()
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 0 if payload["ok"] else 1
+    if "pytest" not in sys.modules:
+        configure_mcp_stdio_guard()
     mcp.run()
     return 0
 

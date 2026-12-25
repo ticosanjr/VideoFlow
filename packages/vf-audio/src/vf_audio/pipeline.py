@@ -67,6 +67,7 @@ from .ducking import (
     build_audio_envelope_from_wav,
     build_ducking_keyframes,
     build_speech_intervals,
+    slice_keyframes_for_clip,
 )
 from .models import (
     AudioApplyResult,
@@ -495,20 +496,14 @@ def _tile_short_music_wav(
     return dest
 
 
-def _render_continuous_music_wav(
+def _write_continuous_music_wav(
     prepared_wav: Path,
     dest_wav: Path,
     *,
     duration_sec: float,
     crossfade_sec: float = 1.5,
 ) -> Path:
-    """Render a continuous PCM16 music block with overlap-add crossfades.
-
-    Internal loop seams are mixed in the WAV itself (no per-loop MLT
-    clip/fade filters), so long sections play as one uninterrupted
-    asset. The output covers at least ``duration_sec`` (plus a small
-    frame margin) and is written atomically.
-    """
+    """Render a continuous PCM16 music block without shared-cache lookup."""
     source = Path(prepared_wav)
     dest = Path(dest_wav)
     if not source.is_file():
@@ -585,6 +580,87 @@ def _render_continuous_music_wav(
     finally:
         temporary.unlink(missing_ok=True)
     return dest
+
+
+def _sha256_audio_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _is_valid_pcm_music_wav(path: Path) -> bool:
+    try:
+        if not path.is_file() or path.stat().st_size <= 44:
+            return False
+        with wave.open(str(path), "rb") as reader:
+            return (
+                int(reader.getnchannels()) > 0
+                and int(reader.getsampwidth()) == 2
+                and int(reader.getframerate()) > 0
+                and int(reader.getnframes()) > 0
+            )
+    except (OSError, EOFError, wave.Error):
+        return False
+
+
+def _render_continuous_music_wav(
+    prepared_wav: Path,
+    dest_wav: Path,
+    *,
+    duration_sec: float,
+    crossfade_sec: float = 1.5,
+    cache_dir: str | Path | None = None,
+) -> Path:
+    """Render a continuous PCM16 music block with overlap-add crossfades.
+
+    Internal loop seams are mixed in the WAV itself (no per-loop MLT
+    clip/fade filters), so long sections play as one uninterrupted
+    asset. The output covers at least ``duration_sec`` (plus a small
+    frame margin) and is written atomically. When ``cache_dir`` is set,
+    the result is content-addressed by normalized source bytes plus
+    duration/crossfade and reused via hardlink/reference.
+    """
+    source = Path(prepared_wav)
+    dest = Path(dest_wav)
+    if not source.is_file():
+        raise FileNotFoundError("audio_asset_missing")
+    if cache_dir is None or is_shared_cache_disabled():
+        return _write_continuous_music_wav(
+            source,
+            dest,
+            duration_sec=duration_sec,
+            crossfade_sec=crossfade_sec,
+        )
+    from vf_core.artifact_cache import (
+        compute_artifact_key,
+        get_or_build_artifact,
+    )
+
+    key = compute_artifact_key(
+        _sha256_audio_file(source),
+        {
+            "kind": "continuous_music_wav",
+            "duration_sec": round(float(duration_sec), 6),
+            "crossfade_sec": round(float(crossfade_sec), 6),
+        },
+        version="continuous_music_wav_v1",
+    )
+    return get_or_build_artifact(
+        cache_dir,
+        key,
+        lambda staging: _write_continuous_music_wav(
+            source,
+            Path(staging),
+            duration_sec=duration_sec,
+            crossfade_sec=crossfade_sec,
+        ),
+        suffix=".wav",
+        validator=_is_valid_pcm_music_wav,
+        materialize_to=dest,
+        copy_fallback=True,
+    )
 
 
 def _load_audio_catalogs(
@@ -1715,6 +1791,15 @@ def apply_audio_project(
         _layout_audio.audio_dir if _layout_audio is not None else output / "assets" / "audio"
     )
     assets_dir.mkdir(parents=True, exist_ok=True)
+    _music_tiled_cache_dir: Path | None = None
+    if not is_shared_cache_disabled():
+        try:
+            _music_tiled_cache_dir = (
+                resolve_shared_cache_dir(output, shared_cache_dir)
+                / "music_tiled"
+            )
+        except OSError:
+            _music_tiled_cache_dir = None
 
     dialogue_wav_path_str = ""
     if use_normalized_wav:
@@ -1854,7 +1939,7 @@ def apply_audio_project(
     elif music_jobs:
         music_errors: dict[int, BaseException] = {}
         with ThreadPoolExecutor(
-            max_workers=min(4, os.cpu_count() or 2, len(music_jobs))
+            max_workers=min(4, os.cpu_count() or 1, len(music_jobs))
         ) as executor:
             futures = {
                 executor.submit(_prepare_music_job, item): item[0]
@@ -1883,6 +1968,31 @@ def apply_audio_project(
             first_index = min(music_errors)
             raise music_errors[first_index]
 
+    global_duck_cache: dict[tuple[float, float], list[dict[str, object]]] = {}
+
+    def _global_duck_keyframes(
+        base_gain_db: float,
+        duck_gain_db: float,
+    ) -> list[dict[str, object]]:
+        cache_key = (round(float(base_gain_db), 4), round(float(duck_gain_db), 4))
+        cached = global_duck_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        generated = build_ducking_keyframes(
+            0.0,
+            max(0.001, float(edited_duration)),
+            speech_intervals,
+            fps_num=profile.fps_num,
+            fps_den=profile.fps_den,
+            base_gain_db=base_gain_db,
+            duck_gain_db=duck_gain_db,
+            ducking_mode=ducking_mode,
+            breath_points_sec=breath_points_sec,
+            audio_envelope=audio_envelope,
+        )
+        global_duck_cache[cache_key] = generated
+        return generated
+
     for music_index, (placement, _local) in enumerate(resolved_music):
         uid = music_uids[music_index]
         music_path, music_probe = music_prepared[music_index]
@@ -1904,6 +2014,7 @@ def apply_audio_project(
                     assets_dir / f"{uid}_tiled.wav",
                     duration_sec=block_duration,
                     crossfade_sec=1.5,
+                    cache_dir=_music_tiled_cache_dir,
                 )
                 with wave.open(str(continuous_path), "rb") as reader:
                     rendered_duration = reader.getnframes() / float(
@@ -1954,17 +2065,17 @@ def apply_audio_project(
                 + float(getattr(placement, "gain_jitter_db", 0.0)),
             ),
         )
-        keyframes = build_ducking_keyframes(
+        global_keyframes = _global_duck_keyframes(
+            effective_base_gain,
+            float(placement.duck_gain_db),
+        )
+        keyframes = slice_keyframes_for_clip(
+            global_keyframes,
             start_sec,
-            block_duration,
-            speech_intervals,
+            end_sec,
             fps_num=profile.fps_num,
             fps_den=profile.fps_den,
             base_gain_db=effective_base_gain,
-            duck_gain_db=float(placement.duck_gain_db),
-            ducking_mode=ducking_mode,
-            breath_points_sec=breath_points_sec,
-            audio_envelope=audio_envelope,
         )
         music_timing = AssetTimingMeta(
             duration_ms=int(round(block_duration * 1000.0)),
@@ -2148,7 +2259,7 @@ def apply_audio_project(
     else:
         sfx_errors: dict[tuple[str, bool], BaseException] = {}
         with ThreadPoolExecutor(
-            max_workers=min(4, os.cpu_count() or 2, len(sfx_jobs))
+            max_workers=min(4, os.cpu_count() or 1, len(sfx_jobs))
         ) as executor:
             futures = {
                 executor.submit(_prepare_sfx_job, item): item[0] for item in sfx_jobs.items()

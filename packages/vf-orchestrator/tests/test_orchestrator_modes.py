@@ -1686,7 +1686,8 @@ def test_root_recipes_channels_and_themes_migrated() -> None:
     recipes = sorted((root / "recipes").glob("*.md"))
     themes = sorted((root / "themes").glob("*.json"))
     assert len(channels) == 8
-    assert len(recipes) == 17
+    assert len(recipes) == 18
+    assert "long_dynamic_ready_16x9" in {path.stem for path in recipes}
     assert {path.stem for path in themes} == {"bernardes_ai", "canal_principal"}
     for path in channels:
         data = json.loads(path.read_text(encoding="utf-8"))

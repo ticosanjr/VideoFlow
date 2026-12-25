@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import math
 import wave
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 import numpy as np
 from vf_core.audio import read_wav_mono_float32
 from vf_core.contracts import AudioEnvelope, EditedTranscript
+from vf_core.kdenlive import enforce_ducking_keyframe_spacing
 
 
 def build_audio_envelope_from_wav(
@@ -310,6 +311,295 @@ def _envelope_low_energy_runs(
     return runs
 
 
+def merge_ducking_windows(
+    windows: Sequence[Sequence[float]],
+    gap_sec: float = 0.25,
+    *,
+    strict: bool = False,
+    gap: float | None = None,
+    min_gap_sec: float | None = None,
+    max_gap_sec: float | None = None,
+) -> list[tuple[float, ...]]:
+    """Merge overlapping/touching windows with gap smaller than ``gap_sec``.
+
+    Two or three-element windows are supported; when gains are present
+    (``(start, end, gain_db)``) the merged plateau keeps the lowest gain
+    (largest attenuation). Ordering is deterministic (sorted by start).
+    """
+    for alias in (gap, min_gap_sec, max_gap_sec):
+        if alias is not None:
+            gap_sec = float(alias)
+            break
+    threshold = max(0.0, float(gap_sec))
+    parsed: list[tuple[float, float, float | None]] = []
+    previous_start: float | None = None
+    has_gain = False
+    for raw in windows:
+        values = list(raw)
+        if len(values) < 2:
+            if strict:
+                raise ValueError("invalid_ducking_window")
+            continue
+        start = float(values[0])
+        end = float(values[1])
+        gain: float | None = None
+        if len(values) >= 3 and values[2] is not None:
+            gain = float(values[2])
+            has_gain = True
+        if not math.isfinite(start) or not math.isfinite(end):
+            if strict:
+                raise ValueError("invalid_ducking_window")
+            continue
+        if gain is not None and not math.isfinite(gain):
+            if strict:
+                raise ValueError("invalid_ducking_window")
+            gain = None
+        if end < start:
+            if strict:
+                raise ValueError("invalid_ducking_window")
+            start, end = end, start
+        if strict and previous_start is not None and start < previous_start - 1e-9:
+            raise ValueError("ducking_windows_out_of_order")
+        previous_start = start
+        parsed.append((start, end, gain))
+    if not parsed:
+        return []
+    ordered = sorted(parsed, key=lambda item: (item[0], item[1]))
+    merged: list[list[float | None]] = []
+    for start, end, gain in ordered:
+        if (
+            merged
+            and start - float(merged[-1][1] or 0.0) < threshold - 1e-12
+        ):
+            merged[-1][1] = max(float(merged[-1][1] or 0.0), end)
+            current_gain = merged[-1][2]
+            if gain is not None:
+                if current_gain is None:
+                    merged[-1][2] = gain
+                else:
+                    merged[-1][2] = min(float(current_gain), gain)
+        else:
+            merged.append([start, end, gain])
+    if has_gain:
+        return [
+            (
+                float(item[0]),
+                float(item[1]),
+                float(item[2]) if item[2] is not None else 0.0,
+            )
+            for item in merged
+        ]
+    return [(float(item[0]), float(item[1])) for item in merged]
+
+
+def _keyframe_global_point(
+    raw: Mapping[str, object],
+    *,
+    fps: float,
+) -> tuple[float, float] | None:
+    db_raw = raw.get("db", raw.get("gain_db"))
+    if isinstance(db_raw, bool):
+        return None
+    try:
+        db = float(db_raw)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(db):
+        return None
+    if "frame_offset" in raw and raw.get("frame_offset") is not None:
+        try:
+            frame = float(raw.get("frame_offset"))  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            return None
+        if not math.isfinite(frame):
+            return None
+        return frame / fps, db
+    for key in ("time_sec", "time", "t"):
+        if key in raw and raw.get(key) is not None:
+            try:
+                value = float(raw.get(key))  # type: ignore[arg-type]
+            except (TypeError, ValueError):
+                return None
+            if not math.isfinite(value):
+                return None
+            return value, db
+    return None
+
+
+def slice_keyframes_for_clip(
+    keyframes: Sequence[Mapping[str, object]],
+    clip_start_sec: float | None = None,
+    clip_end_sec: float | None = None,
+    *,
+    clip_duration_sec: float | None = None,
+    start_sec: float | None = None,
+    end_sec: float | None = None,
+    duration_sec: float | None = None,
+    fps_num: int = 30,
+    fps_den: int = 1,
+    base_gain_db: float | None = None,
+    strict: bool = False,
+) -> list[dict[str, object]]:
+    """Slice global volume keyframes to one local clip interval.
+
+    Boundary values are linearly interpolated and anchored at local
+    frame ``0`` and at the clip ``out`` frame (``duration_frames - 1``).
+    """
+    if fps_num <= 0 or fps_den <= 0:
+        raise ValueError("invalid_fps")
+    raw_start = clip_start_sec if clip_start_sec is not None else start_sec
+    if raw_start is None:
+        raise ValueError("missing_clip_bounds")
+    start_sec_value = float(raw_start)
+    raw_end = clip_end_sec if clip_end_sec is not None else end_sec
+    if raw_end is None:
+        duration = (
+            clip_duration_sec
+            if clip_duration_sec is not None
+            else duration_sec
+        )
+        if duration is None:
+            raise ValueError("missing_clip_bounds")
+        end_sec_value = start_sec_value + float(duration)
+    else:
+        end_sec_value = float(raw_end)
+    if not math.isfinite(start_sec_value) or not math.isfinite(end_sec_value):
+        raise ValueError("invalid_clip_bounds")
+    if end_sec_value <= start_sec_value:
+        raise ValueError("invalid_clip_bounds")
+    fps = fps_num / fps_den
+    start_frame = int(round(start_sec_value * fps))
+    end_frame = int(round(end_sec_value * fps))
+    duration_frames = max(1, end_frame - start_frame)
+    last_frame = duration_frames - 1
+
+    points: list[tuple[float, float]] = []
+    for raw in keyframes:
+        if not isinstance(raw, Mapping):
+            continue
+        point = _keyframe_global_point(raw, fps=fps)
+        if point is None:
+            continue
+        if strict and points and point[0] <= points[-1][0] + 1e-12:
+            raise ValueError("ducking_keyframes_out_of_order")
+        points.append(point)
+    if not points:
+        if base_gain_db is None:
+            return []
+        value = round(float(base_gain_db), 2)
+        if duration_frames <= 1:
+            return [{"frame_offset": 0, "db": value}]
+        return [
+            {"frame_offset": 0, "db": value},
+            {"frame_offset": last_frame, "db": value},
+        ]
+    points.sort(key=lambda item: item[0])
+
+    def _sample(at_sec: float) -> float:
+        if at_sec <= points[0][0]:
+            return points[0][1]
+        if at_sec >= points[-1][0]:
+            return points[-1][1]
+        for (t0, db0), (t1, db1) in zip(points, points[1:], strict=False):
+            if t0 <= at_sec <= t1:
+                if t1 <= t0 + 1e-12:
+                    return db1
+                fraction = (at_sec - t0) / (t1 - t0)
+                return db0 + (db1 - db0) * fraction
+        return points[-1][1]
+
+    by_offset: dict[int, float] = {0: _sample(start_sec_value)}
+    if last_frame > 0:
+        by_offset[last_frame] = _sample(end_sec_value)
+    for time_sec, db in points:
+        if time_sec <= start_sec_value + 1e-9 or time_sec >= end_sec_value - 1e-9:
+            continue
+        offset = int(round((time_sec - start_sec_value) * fps))
+        if 0 < offset < last_frame:
+            by_offset[offset] = db
+    spaced = enforce_ducking_keyframe_spacing(
+        [(offset, by_offset[offset]) for offset in sorted(by_offset)],
+        duration_frames=duration_frames,
+        fps_num=fps_num,
+        fps_den=fps_den,
+    )
+    return [
+        {"frame_offset": offset, "db": round(float(db), 2)}
+        for offset, db in spaced
+    ]
+
+
+def _sanitize_ducking_keyframes(
+    points: Sequence[tuple[float, float]],
+    *,
+    duration_frames: int,
+    fps: float,
+    base_gain_db: float,
+    close_last: bool,
+) -> list[dict[str, object]]:
+    """Quantize points to frames enforcing the >=3-frame / 3 dB rule."""
+    max_frame = max(0, int(duration_frames) - 1)
+    min_gap_frames = max(3, int(math.ceil(0.05 * fps - 1e-9)))
+    by_frame: dict[int, float] = {}
+    for moment, db in sorted(points, key=lambda item: item[0]):
+        frame = min(max_frame, max(0, int(round(float(moment) * fps))))
+        value = float(db)
+        if frame in by_frame:
+            by_frame[frame] = min(by_frame[frame], value)
+        else:
+            by_frame[frame] = value
+    ordered = [[frame, by_frame[frame]] for frame in sorted(by_frame)]
+    if not ordered:
+        ordered = [[0, float(base_gain_db)]]
+    result: list[list[float]] = []
+    for frame, value in ordered:
+        frame_i = int(frame)
+        value_f = float(value)
+        if not result:
+            result.append([frame_i, value_f])
+            continue
+        previous_frame = int(result[-1][0])
+        previous_value = float(result[-1][1])
+        if frame_i <= previous_frame:
+            result[-1][1] = (
+                min(previous_value, value_f)
+                if value_f < previous_value
+                else previous_value
+            )
+            continue
+        if (
+            abs(value_f - previous_value) > 3.0 + 1e-9
+            and frame_i - previous_frame < min_gap_frames
+        ):
+            shifted = previous_frame + min_gap_frames
+            if shifted <= max_frame:
+                frame_i = shifted
+            else:
+                result[-1][1] = (
+                    min(previous_value, value_f)
+                    if value_f < previous_value
+                    else previous_value
+                )
+                continue
+        if result and frame_i <= int(result[-1][0]):
+            result[-1][1] = min(float(result[-1][1]), value_f)
+            continue
+        result.append([frame_i, value_f])
+    if result and result[0][0] > 0:
+        result.insert(0, [0, float(base_gain_db)])
+    if (
+        close_last
+        and max_frame > 0
+        and result[-1][0] < max_frame
+        and abs(float(result[-1][1]) - float(base_gain_db)) > 1e-9
+    ):
+        result.append([max_frame, float(result[-1][1])])
+    return [
+        {"frame_offset": int(frame), "db": round(float(db), 2)}
+        for frame, db in result
+    ]
+
+
 def build_ducking_keyframes(
     clip_timeline_start_sec: float,
     clip_duration_sec: float,
@@ -375,7 +665,10 @@ def build_ducking_keyframes(
             merged_unified[-1] = (prev_start, max(prev_end, end))
         else:
             merged_unified.append((start, end))
-    intervals = merged_unified
+    intervals = [
+        (float(win[0]), float(win[1]))
+        for win in merge_ducking_windows(merged_unified, gap_sec=0.0)
+    ]
     if intervals and clip_duration_sec - intervals[-1][1] < 0.50:
         # Never rise inside the final 0.50 s (fadeout zone).
         intervals[-1] = (intervals[-1][0], clip_duration_sec)
@@ -475,15 +768,13 @@ def build_ducking_keyframes(
                 tail = clip_duration_sec - last_end
                 if 0.25 - 1e-9 <= tail < 0.90 - 1e-9:
                     breathing_windows.append((last_end, clip_duration_sec))
-        merged_breaths: list[tuple[float, float]] = []
-        for start, end in sorted(breathing_windows):
-            if merged_breaths and start <= merged_breaths[-1][1] + 1e-9:
-                merged_breaths[-1] = (
-                    merged_breaths[-1][0],
-                    max(merged_breaths[-1][1], end),
-                )
-            else:
-                merged_breaths.append((start, end))
+        merged_breaths = [
+            (float(win[0]), float(win[1]))
+            for win in merge_ducking_windows(
+                breathing_windows,
+                gap_sec=0.25,
+            )
+        ]
         for start, end in merged_breaths:
             add_breathing(start, end, min_length=0.25)
 
@@ -508,21 +799,14 @@ def build_ducking_keyframes(
         ):
             add(clip_duration_sec, duck_gain_db)
 
-    keyframes: list[dict[str, object]] = []
-    for moment, db in sorted(points, key=lambda item: item[0]):
-        frame_offset = min(
-            duration_frames - 1,
-            max(0, int(round(moment * fps_num / fps_den))),
-        )
-        entry: dict[str, object] = {
-            "frame_offset": frame_offset,
-            "db": round(float(db), 2),
-        }
-        if keyframes and keyframes[-1]["frame_offset"] == frame_offset:
-            keyframes[-1] = entry
-        else:
-            keyframes.append(entry)
-    return keyframes
+    fps = fps_num / fps_den
+    return _sanitize_ducking_keyframes(
+        points,
+        duration_frames=duration_frames,
+        fps=fps,
+        base_gain_db=base_gain_db,
+        close_last=bool(intervals or speech_blocks),
+    )
 
 
 def build_looped_music_segments(

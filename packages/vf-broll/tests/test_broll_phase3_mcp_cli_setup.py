@@ -25,6 +25,7 @@ from vf_core.kdenlive import (
     KdenliveTrackSpec,
     validate_kdenlive_file,
 )
+from vf_core.mcp_protocol import decode_mcp_tool_result
 
 from vf_broll import mcp_server, setup_local
 
@@ -270,6 +271,7 @@ def test_mcp_structured_errors(tmp_path: Path) -> None:
                         }
                     ],
                 },
+                raise_on_error=False,
             )
             missing_asset = await client.call_tool(
                 "broll_apply",
@@ -286,6 +288,7 @@ def test_mcp_structured_errors(tmp_path: Path) -> None:
                         }
                     ],
                 },
+                raise_on_error=False,
             )
             empty_query = await client.call_tool(
                 "broll_search",
@@ -294,21 +297,21 @@ def test_mcp_structured_errors(tmp_path: Path) -> None:
                     "output_dir": str(tmp_path / "search"),
                     "providers": ["local"],
                 },
+                raise_on_error=False,
             )
+            for result in (no_input, missing_asset, empty_query):
+                assert result.is_error is True
             return (
-                no_input.data,
-                missing_asset.data,
-                empty_query.data,
+                decode_mcp_tool_result(no_input),
+                decode_mcp_tool_result(missing_asset),
+                decode_mcp_tool_result(empty_query),
             )
 
     no_input, missing_asset, empty_query = asyncio.run(_run())
-    assert no_input["ok"] is False
-    assert no_input["error_code"] == "missing_broll_input"
-    assert no_input["fix_hint"]
-    assert missing_asset["ok"] is False
-    assert missing_asset["error_code"] == "broll_asset_missing"
-    assert empty_query["ok"] is False
-    assert empty_query["error_code"] == "missing_broll_query"
+    assert no_input["code"] == "missing_broll_input"
+    assert no_input["details"]["fix_hint"]
+    assert missing_asset["code"] == "broll_asset_missing"
+    assert empty_query["code"] == "missing_broll_query"
 
 
 def test_cli_health_subprocess() -> None:

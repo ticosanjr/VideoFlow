@@ -694,6 +694,42 @@ def test_run_showcase_report_contract_and_fail_closed(
         "vf_cut": "native",
         "vf_decup": "native",
     }
+    mcp_protocol = report["mcp_protocol"]
+    assert mcp_protocol["ok"] is True
+    assert set(mcp_protocol["servers"]) == {
+        "vf-cut",
+        "vf-decup",
+        "vf-mograph",
+        "vf-broll",
+        "vf-audio",
+        "vf-captions",
+        "vf-shorts",
+        "vf-planner",
+        "vf-orchestrator",
+        "vf-vault",
+    }
+    assert mcp_protocol["all_stdout_clean"] is True
+    assert mcp_protocol["all_errors_structured"] is True
+    assert mcp_protocol["all_processes_closed"] is True
+    assert mcp_protocol["latency"]["avg_ms"] < 200.0
+    assert mcp_protocol["latency"]["p95_ms"] < 200.0
+    assert report["mcp_latency"] == mcp_protocol["latency"]
+    timings_path = Path(report["timings_path"])
+    assert timings_path.is_file()
+    timings = json.loads(timings_path.read_text(encoding="utf-8"))
+    assert timings["schema_version"] == 1
+    assert timings["mcp_ok"] is True
+    assert timings["mcp_latency"] == mcp_protocol["latency"]
+    assert timings["total_sec"] >= 0.0
+    assert "fixtures" in timings["timings_sec"]
+    assert "engine_vf_cut" in timings["timings_sec"]
+    assert "shorts" in timings["timings_sec"]
+    assert "style_projects" in timings["timings_sec"]
+    assert "mcp_protocol" in timings["timings_sec"]
+    assert "cache_stats" in timings and "cache_hit_rate" in timings
+    assert "cache_hits" in timings and "cache_misses" in timings
+    assert report["outputs"]["timings"] == str(timings_path.resolve())
+    assert report["timings_sec"] == timings["timings_sec"]
     assert report["final_validation"]["ok"] is True
     assert report["final_validation"]["attributions_complete"] is True
     assert report["final_validation"]["editorial_checks"]["motion_alpha_ok"] is True
@@ -1841,7 +1877,7 @@ def test_keep_out_cache_and_central_kdenlive_plus_missing_job_state(
     )
     assert sentinel.read_text(encoding="utf-8") == "preserve"
     assert cache_sentinel.read_text(encoding="utf-8") == "cache"
-    assert len(captured) == 4
+    assert len(captured) == 5
     assert all(item["auto_approve_clean"] is True for item in captured)
     prepared_media_dir = (
         target / "showcase_out" / "_cache" / "prepared_media"
@@ -1862,6 +1898,7 @@ def test_keep_out_cache_and_central_kdenlive_plus_missing_job_state(
     assert [item["engine"] for item in captured[2:]] == [
         "long_dark_full_broll",
         "long_broll_narrator_overlay",
+        "long_dynamic_ready_16x9",
     ]
     kdenlive_dir = report["outputs"]["kdenlive_dir"]
     assert Path(kdenlive_dir).is_dir()
@@ -1875,12 +1912,13 @@ def test_keep_out_cache_and_central_kdenlive_plus_missing_job_state(
         "07_short_03_screen_speaker_split_9x16",
         "08_longo_dark_100_broll_16x9",
         "09_longo_narrator_overlay_broll_16x9",
+        "10_longo_dinamico_pronto_16x9",
     )
     for name in expected_names:
         kdenlive = Path(kdenlive_dir) / f"{name}.kdenlive"
         assert kdenlive.is_file()
         assert kdenlive.with_name(f"{kdenlive.name}.ass").is_file()
-    assert len(report["outputs"]["kdenlive_files"]) == 9
+    assert len(report["outputs"]["kdenlive_files"]) == 10
     # Missing pre-revised job state is fail-closed before any fixture worker.
     def fail_if_called(*_args: Any, **_kwargs: Any) -> Any:
         raise AssertionError("fixtures must not run for missing job state")
@@ -2143,7 +2181,7 @@ def test_run_showcase_reports_honest_gates_warnings_and_outputs(
     assert report["shorts_validation"]["standalone"]["ok"] is True
     assert report["long_validation"]["vf_cut"]["ok"] is True
     assert report["long_validation"]["vf_decup"]["ok"] is True
-    assert len(validation_calls) == 6
+    assert len(validation_calls) == 7
     kdenlive_dir = (target / "showcase_out" / "kdenlive").resolve()
     assert all(
         str(Path(call[2]).resolve()) == str(kdenlive_dir)
@@ -2161,7 +2199,7 @@ def test_run_showcase_reports_honest_gates_warnings_and_outputs(
     outputs = report["outputs"]
     assert Path(outputs["kdenlive_dir"]).is_dir()
     assert isinstance(outputs["kdenlive_files"], dict)
-    assert len(outputs["kdenlive_files"]) == 6
+    assert len(outputs["kdenlive_files"]) == 7
     assert all(Path(item).is_file() for item in outputs["kdenlive_files"].values())
     for key in ("golden_reference", "edit_plan_seed", "benchmark_html"):
         assert Path(outputs[key]).is_file(), key
@@ -3289,12 +3327,13 @@ def test_run_showcase_auto_resumes_revised_job_states_without_flags(
         "vf_cut": "pre_revised",
         "vf_decup": "pre_revised",
     }
-    assert len(captured_engines) == 4
+    assert len(captured_engines) == 5
     assert captured_engines[0]["pre_revised_job_state"] == cut_job.resolve()
     assert captured_engines[1]["pre_revised_job_state"] == decup_job.resolve()
     assert [item["engine"] for item in captured_engines[2:]] == [
         "long_dark_full_broll",
         "long_broll_narrator_overlay",
+        "long_dynamic_ready_16x9",
     ]
     assert cut_job.is_file()
     assert report["manual_decisions"]["vf_cut"]["origin"] == "pre_revised"
@@ -4254,6 +4293,10 @@ def test_run_showcase_phase3_top_level_transparency_and_resume_review(
                         "broll": {"placement_count": 3},
                         "mograph": {"placement_count": 2},
                         "captions": {"chunk_count": 1},
+                        "cache_stats": {
+                            "mograph": {"hits": 3, "misses": 1},
+                            "vault": {"hits": 2, "misses": 0},
+                        },
                     },
                 }
             }
@@ -4298,6 +4341,13 @@ def test_run_showcase_phase3_top_level_transparency_and_resume_review(
         "inputs/vf_cut/showcase_video_vf_cut.mp4",
         "inputs/vf_decup/showcase_video_vf_decup.mp4",
     ]
+    timings = json.loads(
+        (showcase_out / "timings.json").read_text(encoding="utf-8")
+    )
+    assert timings["cache_hits"] >= 5
+    assert timings["cache_misses"] >= 1
+    assert timings["cache_hit_rate"] > 0.0
+    assert timings["cache_stats"]["buckets"]["mograph"]["hits"] >= 3
     assert report["shorts_tracking_summary"]["derived"] == {
         "tracking_method": "face_tracker",
         "tracking_mode": "face",

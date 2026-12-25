@@ -73,10 +73,11 @@ def test_all_recipe_allowed_camera_fx_exist_in_vf_mograph_catalog() -> None:
 
 def test_all_recipes_parse_with_unique_slugs_and_editorial_body() -> None:
     recipes = _load_recipes()
-    assert len(recipes) == 17
+    assert len(recipes) == 18
     assert "testar_vf_decup.md" in recipes
     assert "long_dark_full_broll.md" in recipes
     assert "long_broll_narrator_overlay.md" in recipes
+    assert "long_dynamic_ready_16x9.md" in recipes
     slugs = [spec.slug for spec in recipes.values()]
     assert len(slugs) == len(set(slugs))
     for filename, spec in recipes.items():
@@ -207,3 +208,24 @@ def test_phase5_full_cover_style_recipes_contract() -> None:
     assert overlay.sfx_enabled is True
     assert overlay.music_enabled is True
     assert overlay.captions_mode == "smart"
+
+    dynamic = recipes["long_dynamic_ready_16x9.md"]
+    assert dynamic.slug == "long_dynamic_ready_16x9"
+    assert dynamic.video_kind == "youtube_long"
+    assert dynamic.aspect_preset == "landscape_16_9"
+    assert dynamic.hide_v1 is False
+    assert dynamic.pip_mode == "auto"
+    assert dynamic.caption_preset == "editorial_gold"
+    assert dynamic.allow_pip_narrator is True
+    assert dynamic.broll_enabled is True
+    assert dynamic.broll_duration_sec == (4.0, 8.0)
+    assert dynamic.broll_coverage_target[0] < 0.99
+    assert dynamic.mograph_enabled is True
+    assert dynamic.mograph_duration_sec == (4.0, 6.5)
+    assert dynamic.mograph_cadence_sec == (18.0, 42.0)
+    assert dynamic.camera_fx_enabled is True
+    assert len(dynamic.allowed_camera_fx) == 9
+    assert dynamic.sfx_enabled is True
+    assert dynamic.sfx_min_gap_sec >= 10.0
+    assert dynamic.music_enabled is True
+    assert dynamic.captions_mode == "smart"

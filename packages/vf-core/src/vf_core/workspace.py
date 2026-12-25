@@ -989,6 +989,7 @@ _PT_TRAILING_STOPWORDS = {
     "aos",
     "à",
     "às",
+    "mais",
     "segundo",
 }
 _PT_TRAILING_STOPWORDS_FOLDED = frozenset(
@@ -1026,6 +1027,7 @@ _PT_TRAILING_STOPWORDS_FOLDED = frozenset(
         "umas",
         "ao",
         "aos",
+        "mais",
         "segundo",
     }
 )
@@ -1057,6 +1059,62 @@ def _fold_chapter_token(token: str) -> str:
         if not unicodedata.combining(character)
     )
     return stripped.casefold().strip(_CHAPTER_TRAILING_PUNCTUATION)
+
+
+_CHAPTER_FILLER_TOKENS_FOLDED = frozenset(
+    {
+        "hum",
+        "hmm",
+        "hm",
+        "uhum",
+        "aham",
+        "ahem",
+        "ehem",
+        "hem",
+        "ahn",
+        "ha",
+        "eh",
+        "uh",
+        "ah",
+        "ne",
+        "gente",
+        "ta",
+        "entao",
+        "tipo",
+        "sabe",
+        "cara",
+        "ok",
+        "okay",
+        "cof",
+        "tosse",
+        "shh",
+        "m",
+        "mmm",
+        "humm",
+        "ahm",
+        "uhm",
+    }
+)
+_CHAPTER_FILLER_RE = re.compile(r"(?:h+u*m*|h+m+|m+|u+m{2,}|e+|a+|n+)")
+
+
+def _chapter_is_filler_token(token: str) -> bool:
+    folded = _fold_chapter_token(token)
+    if not folded:
+        return True
+    if folded in _CHAPTER_FILLER_TOKENS_FOLDED:
+        return True
+    return len(folded) >= 2 and bool(_CHAPTER_FILLER_RE.fullmatch(folded))
+
+
+def _chapter_content_words(text: str) -> list[str]:
+    return [
+        word
+        for word in _chapter_words(text)
+        if not _chapter_is_filler_token(word)
+        and _fold_chapter_token(word)
+        not in _PT_TRAILING_STOPWORDS_FOLDED
+    ]
 
 
 def _strip_trailing_stopwords(
@@ -1092,9 +1150,11 @@ def _strip_trailing_stopwords(
 def _chapter_is_fragmentary(text: str) -> bool:
     normalized = " ".join(str(text or "").split()).strip()
     words = _chapter_words(normalized)
-    if not words:
+    if not words or not _chapter_content_words(normalized):
         return True
     first = _fold_chapter_token(words[0])
+    if _chapter_is_filler_token(words[0]):
+        return True
     if first in {
         "e",
         "mas",
@@ -1185,13 +1245,15 @@ def _is_clean_chapter_candidate(
     if _chapter_is_fragmentary(normalized):
         return False
     words = _chapter_words(normalized)
-    if len(words) < 3:
+    if len(words) < 3 or len(_chapter_content_words(normalized)) < 3:
         return False
     first = _fold_chapter_token(words[0])
-    if first in _CHAPTER_BAD_START_WORDS:
+    if first in _CHAPTER_BAD_START_WORDS or _chapter_is_filler_token(
+        words[0]
+    ):
         return False
     trimmed = _strip_trailing_stopwords(normalized, min_words=3)
-    return bool(trimmed)
+    return bool(trimmed and len(_chapter_content_words(trimmed)) >= 3)
 
 
 def _clean_chapter_title(
@@ -1214,7 +1276,7 @@ def _clean_chapter_title(
         return ""
     if _chapter_is_fragmentary(title):
         return ""
-    if len(_chapter_words(title)) < 3:
+    if len(_chapter_content_words(title)) < 3:
         return ""
     return title
 
@@ -1260,12 +1322,18 @@ def _fallback_chapter_title(
     if not normalized:
         return ""
     words = _chapter_words(normalized)
-    if len(words) < 3:
+    if len(words) < 3 or len(_chapter_content_words(normalized)) < 3:
         return ""
-    while len(words) >= 3 and _fold_chapter_token(words[0]) in _CHAPTER_BAD_START_WORDS:
+    while (
+        len(words) >= 3
+        and (
+            _fold_chapter_token(words[0]) in _CHAPTER_BAD_START_WORDS
+            or _chapter_is_filler_token(words[0])
+        )
+    ):
         normalized = re.sub(r"^\s*\S+\s*", "", normalized).lstrip(" ,;:-")
         words = _chapter_words(normalized)
-        if len(words) < 3:
+        if len(words) < 3 or len(_chapter_content_words(normalized)) < 3:
             return ""
     title = _capitalize_chapter_text(
         _strip_trailing_stopwords(
@@ -1275,7 +1343,7 @@ def _fallback_chapter_title(
     )
     if not title or title.casefold() == "capítulo":
         return ""
-    if len(_chapter_words(title)) < 3:
+    if len(_chapter_content_words(title)) < 3:
         return ""
     return title
 
@@ -1299,7 +1367,7 @@ def _select_fallback_chapter_sentence(
         if not title:
             continue
         words = _chapter_words(text)
-        if len(words) < 3:
+        if len(words) < 3 or len(_chapter_content_words(text)) < 3:
             continue
         is_cta = _chapter_is_cta(text)
         is_fragment = _chapter_is_fragmentary(text)
@@ -1521,11 +1589,15 @@ def extract_chapters_from_job(
                 after_sec=last_chapter_at,
                 window_sec=45.0,
             )
-        if selected is not None:
-            chosen_start, title = selected
-        else:
-            chosen_start = start
-            title = f"Parte {len(chapters)} — Continuação"
+        if selected is None:
+            continue
+        chosen_start, title = selected
+        if (
+            not title
+            or _chapter_is_fragmentary(title)
+            or len(_chapter_content_words(title)) < 3
+        ):
+            continue
         if chosen_start > max_chapter_at + 1e-9:
             continue
         chapters.append((_chapter_stamp(chosen_start), title))

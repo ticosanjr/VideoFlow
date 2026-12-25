@@ -31,6 +31,7 @@ from vf_core.kdenlive import (
     KdenliveTrackSpec,
     validate_kdenlive_file,
 )
+from vf_core.mcp_protocol import decode_mcp_tool_result
 from vf_core.melt import find_melt
 
 from vf_mograph import mcp_server, setup_local
@@ -497,9 +498,16 @@ def test_mcp_tools_templates_render_and_errors(tmp_path: Path) -> None:
                     "template": "nope",
                     "params": {},
                 },
+                raise_on_error=False,
             )
+            assert unknown.is_error is True
             health = await client.call_tool("motion_health", {})
-            return templates.data, unknown.data, health.data, {}
+            return (
+                templates.data,
+                decode_mcp_tool_result(unknown),
+                health.data,
+                {},
+            )
 
     templates, unknown, health, _extra = asyncio.run(_run())
     assert templates["ok"] is True
@@ -522,8 +530,8 @@ def test_mcp_tools_templates_render_and_errors(tmp_path: Path) -> None:
         "architecture_flow",
         "prompt_card",
     }
-    assert unknown["ok"] is False
-    assert unknown["error_code"] == "unknown_motion_template"
+    assert unknown["code"] == "unknown_motion_template"
+    assert unknown["details"]["fix_hint"]
     assert health["ok"] is True
     assert "browser_path" in health
     assert "playwright_ok" in health
@@ -574,6 +582,7 @@ def test_mcp_apply_structured_errors(tmp_path: Path) -> None:
                     "items": [],
                     "job_state_path": str(job_path),
                 },
+                raise_on_error=False,
             )
             out_of_bounds = await client.call_tool(
                 "motion_apply",
@@ -590,16 +599,20 @@ def test_mcp_apply_structured_errors(tmp_path: Path) -> None:
                         }
                     ],
                 },
+                raise_on_error=False,
             )
-            return empty.data, out_of_bounds.data
+            assert empty.is_error is True
+            assert out_of_bounds.is_error is True
+            return (
+                decode_mcp_tool_result(empty),
+                decode_mcp_tool_result(out_of_bounds),
+            )
 
     empty, out_of_bounds = asyncio.run(_run())
-    assert empty["ok"] is False
-    assert empty["error_code"] == "empty_motion_items"
+    assert empty["code"] == "empty_motion_items"
     # duration 4s window itself is within matte limit; timeline bounds
     # (end 9 > edited 6) must be reported as out of bounds by pipeline
-    assert out_of_bounds["ok"] is False
-    assert out_of_bounds["error_code"] == "motion_out_of_bounds"
+    assert out_of_bounds["code"] == "motion_out_of_bounds"
 
 
 def test_cli_health_templates_subprocess() -> None:

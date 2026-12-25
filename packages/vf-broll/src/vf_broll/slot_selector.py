@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import math
 import re
 from collections.abc import Mapping, Sequence
@@ -2185,11 +2186,11 @@ def _enforce_pair_kind_alternation(
     duration: float,
     density_sec: float,
 ) -> list[BrollSlotSuggestion]:
+    """Balance video/image kinds without a rigid 1:1 alternation."""
     if len(ordered) < 2:
         return ordered
     windows = _window_bounds(duration, density_sec)
-    previous_kind: str | None = None
-    for window_start, window_end in windows:
+    for window_index, (window_start, window_end) in enumerate(windows):
         indexes = [
             index
             for index, slot in enumerate(ordered)
@@ -2197,38 +2198,29 @@ def _enforce_pair_kind_alternation(
         ]
         if not indexes:
             continue
-        for offset, index in enumerate(indexes):
-            expected = (
-                "video"
-                if previous_kind is None
-                else ("image" if previous_kind == "video" else "video")
+        present_kinds = [
+            kind
+            for kind in dict.fromkeys(
+                ordered[index].recommended_kind
+                for index in indexes
             )
+            if kind
+        ]
+        available = list(present_kinds)
+        for kind in ("video", "image"):
+            if kind not in available:
+                available.append(kind)
+        schedule = _balanced_kind_schedule(
+            window_index=window_index,
+            slot_count=len(indexes),
+            available_kinds=available,
+        )
+        for index, target_kind in zip(indexes, schedule, strict=False):
             current = ordered[index]
-            if current.recommended_kind == expected:
-                previous_kind = expected
-                continue
-            swap_index = next(
-                (
-                    candidate_index
-                    for candidate_index in indexes[offset + 1 :]
-                    if ordered[candidate_index].recommended_kind == expected
-                ),
-                None,
-            )
-            if swap_index is not None:
-                other = ordered[swap_index]
+            if current.recommended_kind != target_kind:
                 ordered[index] = current.model_copy(
-                    update={"recommended_kind": expected}
+                    update={"recommended_kind": target_kind}
                 )
-                ordered[swap_index] = other.model_copy(
-                    update={"recommended_kind": current.recommended_kind}
-                )
-                previous_kind = expected
-            else:
-                ordered[index] = current.model_copy(
-                    update={"recommended_kind": expected}
-                )
-                previous_kind = expected
     return ordered
 
 
@@ -2596,6 +2588,224 @@ def _place_fills_in_free_ranges(
                 )
     return placements
 
+
+def adaptive_broll_cooldown_window(pool_size: int) -> int:
+    """Anti-repetition window in slots for a pool of ``pool_size`` assets."""
+    size = max(0, int(pool_size))
+    return max(1, min(max(0, size - 1), 8))
+
+
+def _balanced_kind_schedule(
+    *,
+    window_index: int,
+    slot_count: int,
+    available_kinds: Sequence[str],
+) -> list[str]:
+    if slot_count <= 0:
+        return []
+    kinds = [str(kind) for kind in available_kinds if str(kind).strip()]
+    if not kinds:
+        return ["video"] * slot_count
+    if len(kinds) == 1:
+        return [kinds[0]] * slot_count
+    # Deterministic balanced rotation that avoids rigid 1:1 alternation.
+    seed = hashlib.sha256(
+        f"{int(window_index)}|{int(slot_count)}|{'|'.join(kinds)}".encode()
+    ).digest()
+    sequence: list[str] = []
+    remaining = {kind: 0 for kind in kinds}
+    base = slot_count // len(kinds)
+    extra = slot_count % len(kinds)
+    for index, kind in enumerate(kinds):
+        remaining[kind] = base + (1 if index < extra else 0)
+    cursor = seed[0] % len(kinds)
+    last_kind: str | None = None
+    for _ in range(slot_count):
+        candidates = [kind for kind in kinds if remaining[kind] > 0]
+        if not candidates:
+            break
+        # Prefer not to repeat the same kind more than twice in a row.
+        if (
+            last_kind is not None
+            and len(sequence) >= 2
+            and sequence[-2] == sequence[-1] == last_kind
+        ):
+            filtered = [kind for kind in candidates if kind != last_kind]
+            if filtered:
+                candidates = filtered
+        if len(candidates) > 1 and last_kind in candidates:
+            filtered = [kind for kind in candidates if kind != last_kind]
+            if filtered and (len(sequence) % 3 != 0):
+                candidates = filtered
+        choice_index = (cursor + len(sequence)) % len(candidates)
+        choice = candidates[choice_index]
+        sequence.append(choice)
+        remaining[choice] -= 1
+        last_kind = choice
+    is_strict_alternation = len(sequence) >= 3 and all(
+        left != right
+        for left, right in zip(sequence, sequence[1:], strict=False)
+    )
+    if is_strict_alternation:
+        swap_index = 1 + (seed[1] % max(1, len(sequence) - 3))
+        sequence[swap_index], sequence[swap_index + 1] = (
+            sequence[swap_index + 1],
+            sequence[swap_index],
+        )
+    return sequence
+
+
+def _broll_pool_cycle(
+    pool: Sequence[dict[str, Any]],
+    *,
+    seed: int,
+) -> list[dict[str, Any]]:
+    """Deterministic non-rigid pool cycle honoring video/image balance."""
+    def _key(item: Mapping[str, Any]) -> str:
+        return str(
+            item.get("local_path") or item.get("candidate_id") or ""
+        )
+
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for item in pool:
+        kind = str(item.get("kind") or "video")
+        grouped.setdefault(kind, []).append(item)
+    for kind, items in grouped.items():
+        items.sort(
+            key=lambda item: hashlib.sha256(
+                f"{int(seed)}|{kind}|{_key(item)}".encode()
+            ).hexdigest()
+        )
+    kinds = list(grouped)
+    if not kinds:
+        return []
+    start_kind = max(
+        kinds,
+        key=lambda kind: (
+            len(grouped[kind]),
+            hashlib.sha256(
+                f"{int(seed)}|{kind}".encode()
+            ).hexdigest(),
+        ),
+    )
+    order = [start_kind, *[kind for kind in kinds if kind != start_kind]]
+    positions = {kind: 0 for kind in grouped}
+    cycle: list[dict[str, Any]] = []
+    while any(
+        positions[kind] < len(grouped[kind]) for kind in kinds
+    ):
+        progressed = False
+        for kind in order:
+            if positions[kind] >= len(grouped[kind]):
+                continue
+            batch = 2
+            for _ in range(batch):
+                if positions[kind] >= len(grouped[kind]):
+                    break
+                cycle.append(grouped[kind][positions[kind]])
+                positions[kind] += 1
+            progressed = True
+            if len(cycle) >= len(pool):
+                break
+        if not progressed:
+            break
+    return cycle
+
+
+def select_broll_pool_sequence(
+    descriptors: Sequence[Mapping[str, Any]],
+    slot_count: int,
+    *,
+    warnings_out: list[str] | None = None,
+    seed: int = 0,
+    max_cooldown_window: int = 8,
+) -> list[dict[str, Any]]:
+    """Deterministic pool rotation honoring adaptive anti-repetition cooldown.
+
+    A file is never reused while inside the adaptive cooldown window
+    ``max(1, min(pool_size - 1, 8))``; small pools emit a structured
+    adaptive warning instead of crashing. Kind selection balances
+    video/image counts without rigid 1:1 alternation.
+    """
+    total = max(0, int(slot_count))
+    if total <= 0 or not descriptors:
+        return []
+    deduped: dict[str, dict[str, Any]] = {}
+    for item in descriptors:
+        key = str(item.get("local_path") or "")
+        if not key:
+            key = str(item.get("candidate_id") or id(item))
+        if key in deduped:
+            continue
+        deduped[key] = dict(item)
+    pool = list(deduped.values())
+    if not pool:
+        return []
+    pool_size = len(pool)
+    cooldown = adaptive_broll_cooldown_window(pool_size)
+    if max_cooldown_window > 0:
+        cooldown = min(cooldown, max(1, int(max_cooldown_window)))
+    if pool_size < 8 and warnings_out is not None:
+        warning = (
+            f"broll_pool_cooldown_adaptive:pool={pool_size}:window={cooldown}"
+        )
+        if warning not in warnings_out:
+            warnings_out.append(warning)
+    if pool_size <= 1 and total > 1 and warnings_out is not None:
+        warning = f"broll_pool_single_item_repeat:pool={pool_size}"
+        if warning not in warnings_out:
+            warnings_out.append(warning)
+    cycle = _broll_pool_cycle(pool, seed=seed)
+    cycle_position = {
+        str(
+            item.get("local_path") or item.get("candidate_id") or ""
+        ): index
+        for index, item in enumerate(cycle)
+    }
+    recent: list[str] = []
+    usage: dict[str, int] = {
+        str(item.get("local_path") or item.get("candidate_id") or ""): 0
+        for item in pool
+    }
+    result: list[dict[str, Any]] = []
+    while len(result) < total:
+        recent_set = set(recent[-cooldown:]) if cooldown > 0 else set()
+        candidates = [
+            item
+            for item in cycle
+            if str(item.get("local_path") or item.get("candidate_id") or "")
+            not in recent_set
+        ]
+        if not candidates:
+            candidates = list(cycle)
+        seed_payload = hashlib.sha256(
+            f"{int(seed)}:{len(result)}:{pool_size}".encode()
+        ).hexdigest()
+
+        def _rank(
+            item: Mapping[str, Any],
+            payload_token: str = seed_payload,
+        ) -> tuple[int, int, str]:
+            key = str(item.get("local_path") or item.get("candidate_id") or "")
+            digest = hashlib.sha256(
+                f"{payload_token}:{key}".encode()
+            ).hexdigest()
+            return (
+                usage.get(key, 0),
+                cycle_position.get(key, 0),
+                digest,
+            )
+
+        chosen = min(candidates, key=_rank)
+        chosen_key = str(
+            chosen.get("local_path") or chosen.get("candidate_id") or ""
+        )
+        result.append(chosen)
+        usage[chosen_key] = usage.get(chosen_key, 0) + 1
+        recent.append(chosen_key)
+        if len(recent) > max(cooldown, 1) * 2:
+            recent = recent[-max(cooldown, 1) * 2 :]
+    return result
 
 def enforce_broll_spacing(
     slots: Sequence[BrollSlotSuggestion],

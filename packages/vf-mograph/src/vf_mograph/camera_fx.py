@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import random
 import re
 from collections.abc import Sequence
 from typing import Any
@@ -529,6 +530,55 @@ def _style_keyframes(
     )
 
 
+def camera_fx_effect_sequence(
+    allowed_effects: Sequence[CameraFxKind],
+    count: int,
+    *,
+    seed: int = 0,
+    avoid_first: str | None = None,
+) -> list[CameraFxKind]:
+    """Return a deterministic non-cyclic effect sequence without repeats.
+
+    Each pass shuffles the full allowed pool with a deterministic RNG and
+    rotates/reorders to avoid consecutive duplicates, so long sequences do
+    not repeat a fixed 15-effect cyclic order.
+    """
+    total = max(0, int(count))
+    pool = list(dict.fromkeys(str(effect) for effect in allowed_effects if str(effect).strip()))
+    if total <= 0 or not pool:
+        return []
+    rng = random.Random(int(seed))
+    result: list[CameraFxKind] = []
+    cycle = 0
+    while len(result) < total:
+        deck = list(pool)
+        rng.shuffle(deck)
+        if not deck:
+            break
+        previous = result[-1] if result else avoid_first
+        if previous is not None and deck[0] == previous:
+            for swap_index in range(1, len(deck)):
+                if deck[swap_index] != previous:
+                    deck[0], deck[swap_index] = deck[swap_index], deck[0]
+                    break
+        if len(deck) > 1 and result and deck[0] == result[-1]:
+            deck.append(deck.pop(0))
+        for effect in deck:
+            if result and effect == result[-1]:
+                continue
+            result.append(effect)  # type: ignore[arg-type]
+            if len(result) >= total:
+                break
+        cycle += 1
+        if cycle > total + 4:
+            break
+    while len(result) < total and pool:
+        previous = result[-1] if result else avoid_first
+        candidate = next((item for item in pool if item != previous), pool[0])
+        result.append(candidate)  # type: ignore[arg-type]
+    return result
+
+
 def build_camera_fx_keyframes(
     effect: CameraFxKind,
     *,
@@ -977,6 +1027,13 @@ def _cadence_fill(
         free.append((cursor, duration))
     result = list(selected)
     last_effect = result[-1].effect if result else None
+    fill_sequence = camera_fx_effect_sequence(
+        allowed_effects,
+        quota,
+        seed=int(round(float(duration) * 1000.0)),
+        avoid_first=last_effect,
+    )
+    fill_index = 0
     for free_start, free_end in free:
         at = free_start + 18.0
         while len(result) < quota and at + 3.0 <= free_end + 1e-9:
@@ -989,14 +1046,25 @@ def _cadence_fill(
             if not spoken_text:
                 at += 18.0
                 continue
-            effect = next(
-                (
+            if fill_index < len(fill_sequence):
+                effect = fill_sequence[fill_index]
+                fill_index += 1
+            else:
+                effect = next(
+                    (
+                        candidate
+                        for candidate in allowed_effects
+                        if candidate != last_effect
+                    ),
+                    allowed_effects[0],
+                )
+            if effect == last_effect and len(allowed_effects) > 1:
+                effect = next(
                     candidate
                     for candidate in allowed_effects
                     if candidate != last_effect
-                ),
-                allowed_effects[0],
-            )
+                )
+                fill_index = max(0, fill_index - 1)
             result.append(
                 CameraFxSuggestion(
                     start_sec=round(float(at), 6),

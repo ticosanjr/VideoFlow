@@ -82,7 +82,9 @@ from .slot_selector import (
     DEFAULT_ANCHOR_LEAD_SEC,
     MAX_ANCHOR_LEAD_SEC,
     _pick_anchor_word,
+    adaptive_broll_cooldown_window,
     enforce_broll_spacing,
+    select_broll_pool_sequence,
 )
 
 
@@ -1303,19 +1305,26 @@ def _asset_from_placement(
             profile.fps_den,
         ),
     )
+    transition_in = str(placement.transition_in or "").strip()
+    transition_out = str(placement.transition_out or "").strip()
     fade_in_frames = (
         0
         if placement.motion in ("slide_in_right", "slide_in_bottom")
+        or transition_in in {"cut", "slide_right", "slide_up"}
         else _frame_at(
             placement.fade_in_sec,
             profile.fps_num,
             profile.fps_den,
         )
     )
-    fade_out_frames = _frame_at(
-        placement.fade_out_sec,
-        profile.fps_num,
-        profile.fps_den,
+    fade_out_frames = (
+        0
+        if transition_out in {"cut", "slide_right", "slide_up"}
+        else _frame_at(
+            placement.fade_out_sec,
+            profile.fps_num,
+            profile.fps_den,
+        )
     )
     meta: dict[str, object] = {
         "motion": placement.motion,
@@ -1338,6 +1347,8 @@ def _asset_from_placement(
         "video_fade_in_frames": fade_in_frames,
         "video_fade_out_frames": fade_out_frames,
         "transition": placement.transition,
+        "transition_in": transition_in or "cut",
+        "transition_out": transition_out or "cut",
         "query": placement.query,
         "provider": placement.provider,
         "pip_narrator": bool(placement.pip_narrator),
@@ -2763,25 +2774,36 @@ def _asset_descriptors_from_source_slices(
 def _interleave_pool_by_kind(
     descriptors: Sequence[dict[str, Any]],
 ) -> list[dict[str, Any]]:
-    videos = [item for item in descriptors if item.get("kind") == "video"]
-    images = [item for item in descriptors if item.get("kind") == "image"]
-    others = [
-        item
-        for item in descriptors
-        if item.get("kind") not in {"video", "image"}
-    ]
-    ordered: list[dict[str, Any]] = []
-    index_video = 0
-    index_image = 0
-    while index_video < len(videos) or index_image < len(images):
-        if index_video < len(videos):
-            ordered.append(videos[index_video])
-            index_video += 1
-        if index_image < len(images):
-            ordered.append(images[index_image])
-            index_image += 1
-    ordered.extend(others)
-    return ordered
+    """Balanced non-rigid ordering across video/image descriptors."""
+    ordered = select_broll_pool_sequence(
+        descriptors,
+        len(descriptors),
+        seed=len(descriptors),
+    )
+    if ordered:
+        return ordered
+    return list(descriptors)
+
+
+def _broll_cooldown_violation(
+    keys: Sequence[str],
+    *,
+    pool_size: int | None = None,
+) -> bool:
+    values = [str(key or "") for key in keys]
+    if len(values) < 2:
+        return False
+    unique_count = len({value for value in values if value})
+    window = adaptive_broll_cooldown_window(
+        unique_count if pool_size is None else int(pool_size)
+    )
+    for index, value in enumerate(values):
+        if not value:
+            continue
+        limit = min(len(values), index + window + 1)
+        if value in values[index + 1 : limit]:
+            return True
+    return False
 
 
 def _rebalance_full_cover_placements(
@@ -2793,6 +2815,7 @@ def _rebalance_full_cover_placements(
     source_paths: Sequence[Path],
     vault_data_dir: str | Path | None,
     warnings_out: list[str] | None = None,
+    force_balance: bool = False,
 ) -> list[BrollPlacement]:
     if not placements:
         return placements
@@ -2800,7 +2823,7 @@ def _rebalance_full_cover_placements(
         str(_resolved_broll_local(item.local_path, output) or item.local_path)
         for item in placements
     ]
-    if len(set(current_keys)) >= len(placements):
+    if not force_balance and not _broll_cooldown_violation(current_keys):
         return placements
     candidates: list[dict[str, Any]] = []
     candidates.extend(
@@ -2830,27 +2853,49 @@ def _rebalance_full_cover_placements(
         key = str(item.get("local_path") or "")
         if key and key not in deduped:
             deduped[key] = item
-    pool = _interleave_pool_by_kind(list(deduped.values()))
-    if not pool:
+    if not deduped:
         return placements
     slot_count = len(placements)
-    if len(pool) >= slot_count:
-        assignment = pool[:slot_count]
-    else:
-        assignment = [pool[index % len(pool)] for index in range(slot_count)]
+    if (
+        not force_balance
+        and not _broll_cooldown_violation(
+            current_keys,
+            pool_size=len(deduped),
+        )
+    ):
+        return placements
+    assignment = select_broll_pool_sequence(
+        list(deduped.values()),
+        slot_count,
+        warnings_out=warnings_out,
+        seed=slot_count,
+    )
+    if not assignment:
+        return placements
     rebalanced: list[BrollPlacement] = []
     for index, (template, asset) in enumerate(
         zip(placements, assignment, strict=False)
     ):
         asset_id = template.asset_id or f"broll_{index:02d}"
+        chosen_path = str(asset.get("local_path") or "")
+        template_local = _resolved_broll_local(template.local_path, output)
+        keep_source_window = bool(
+            template_local is not None
+            and chosen_path
+            and str(template_local) == chosen_path
+        )
         rebalanced.append(
             template.model_copy(
                 update={
                     "asset_id": asset_id,
                     "candidate_id": str(asset.get("candidate_id") or ""),
-                    "local_path": str(asset.get("local_path") or ""),
+                    "local_path": chosen_path,
                     "kind": asset.get("kind") or template.kind,
-                    "source_in_sec": 0.0,
+                    "source_in_sec": (
+                        float(template.source_in_sec or 0.0)
+                        if keep_source_window
+                        else 0.0
+                    ),
                     "provider": str(asset.get("provider") or "local"),
                     "creator": str(asset.get("creator") or ""),
                     "license": str(asset.get("license") or "local_curated"),
@@ -3133,7 +3178,19 @@ def apply_broll_project(
             resolved_pip.append(placement)
         parsed = resolved_pip
     catalog = _load_broll_catalogs(output, job_path)
-    if is_full_cover:
+    current_broll_keys = [
+        str(
+            _resolved_broll_local(item.local_path, output)
+            or item.local_path
+        )
+        for item in parsed
+    ]
+    should_rebalance = is_full_cover or (
+        not reject_duplicates
+        and not forbid_any_source_reuse
+        and _broll_cooldown_violation(current_broll_keys)
+    )
+    if should_rebalance:
         parsed = _rebalance_full_cover_placements(
             parsed,
             output=output,
@@ -3142,6 +3199,7 @@ def apply_broll_project(
             source_paths=source_broll_paths_from_job_state(job),
             vault_data_dir=vault_data_dir,
             warnings_out=_overlap_warnings,
+            force_balance=is_full_cover,
         )
     resolved: list[tuple[BrollPlacement, Path]] = []
     image_promotion_warnings: list[str] = []
@@ -3315,7 +3373,7 @@ def apply_broll_project(
         with ThreadPoolExecutor(
             max_workers=min(
                 4,
-                os.cpu_count() or 2,
+                os.cpu_count() or 1,
                 len(tasks),
             )
         ) as executor:
@@ -3658,6 +3716,12 @@ def _placements_from_manifest(
             "static",
         }:
             motion = "zoom_in"
+        transition_in = str(meta.get("transition_in") or "")
+        if transition_in not in {"", "cut", "fade", "slide_right", "slide_up"}:
+            transition_in = ""
+        transition_out = str(meta.get("transition_out") or "")
+        if transition_out not in {"", "cut", "fade", "slide_right", "slide_up"}:
+            transition_out = ""
         transition = str(meta.get("transition") or "auto")
         if transition not in {"auto", "fade", "cut"}:
             transition = "auto"
@@ -3675,6 +3739,8 @@ def _placements_from_manifest(
             fade_in_sec=(int(meta.get("video_fade_in_frames") or 0) / fps),
             fade_out_sec=(int(meta.get("video_fade_out_frames") or 0) / fps),
             transition=transition,  # type: ignore[arg-type]
+            transition_in=transition_in,  # type: ignore[arg-type]
+            transition_out=transition_out,  # type: ignore[arg-type]
             z_hint=int(asset.z_hint),
             approved=bool(asset.approved),
             provider=asset.provider,
