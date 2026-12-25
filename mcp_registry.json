@@ -1,6 +1,6 @@
 {
   "schema_version": 2,
-  "workspace_version": "1.0.15",
+  "workspace_version": "1.0.16",
   "packages": [
     {
       "name": "vf-core",
@@ -320,7 +320,7 @@
     {
       "name": "testar-vf-decup",
       "source": "recipes/testar_vf_decup.md",
-      "description": "Testa o motor vf-decupp de ponta a ponta sem gerar MP4"
+      "description": "Testa o motor vf-decup de ponta a ponta sem gerar MP4"
     }
   ]
 }

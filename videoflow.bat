@@ -50,7 +50,7 @@ goto :usage_error
 :menu
 set "INTERACTIVE=1"
 set "CMD="
-echo ==== VideoFlow 1.0.15 - videoflow.bat ====
+echo ==== VideoFlow 1.0.16 - videoflow.bat ====
 echo Pasta: %ROOT%
 echo [1] Instalar completo (extras + Playwright Chromium + TesteRapido)
 echo [2] Instalar leve (--lite, sem extras CUDA/SigLIP pesados)
@@ -88,6 +88,7 @@ echo Uso: videoflow.bat [install ^| install-lite ^| prepare ^<pasta^> ^| run ^<v
 exit /b 2
 
 :mode_install
+rem Delegacao unica para instalar_videoflow.bat: taskkill dos MCPs antigos (ex.: vf-planner-mcp.exe), porta 64011, sync e Chromium.
 set "LITE_FLAG="
 set "INSTALL_EXTRA="
 goto :install_collect
@@ -98,128 +99,28 @@ set "INSTALL_EXTRA="
 goto :install_collect
 
 :install_collect
-if "%~1"=="" goto :install_common
+if "%~1"=="" goto :install_run
 if /I "%~1"=="--no-pause" (
   set "NO_PAUSE=1"
   shift
   goto :install_collect
 )
-set "INSTALL_EXTRA=!INSTALL_EXTRA! %1"
+set "INSTALL_EXTRA=!INSTALL_EXTRA! "%~1""
 shift
 goto :install_collect
 
-:install_common
-echo ============================================
-echo  VideoFlow 1.0.15 - instalacao unificada
-echo ============================================
-where uv >nul 2>nul
-if errorlevel 1 goto :install_install_uv
-echo [1/7] uv encontrado.
-goto :install_after_uv
-
-:install_install_uv
-echo [1/7] uv nao encontrado. Instalando...
-powershell -NoProfile -ExecutionPolicy ByPass -Command "irm https://astral.sh/uv/install.ps1 | iex"
-if errorlevel 1 goto :install_uv_fail
-set "PATH=%USERPROFILE%\.local\bin;%PATH%"
-where uv >nul 2>nul
-if errorlevel 1 goto :install_uv_fail
-
-:install_after_uv
-echo [2/7] Encerrando MCPs antigos...
-taskkill /F /IM vf-cut-mcp.exe >nul 2>nul
-taskkill /F /IM vf-decup-mcp.exe >nul 2>nul
-taskkill /F /IM vf-vault-mcp.exe >nul 2>nul
-taskkill /F /IM vf-planner-mcp.exe >nul 2>nul
-taskkill /F /IM vf-mograph-mcp.exe >nul 2>nul
-taskkill /F /IM vf-broll-mcp.exe >nul 2>nul
-taskkill /F /IM vf-audio-mcp.exe >nul 2>nul
-taskkill /F /IM vf-captions-mcp.exe >nul 2>nul
-taskkill /F /IM vf-shorts-mcp.exe >nul 2>nul
-taskkill /F /IM vf-studio-mcp.exe >nul 2>nul
-echo [3/7] Liberando porta 64011 via scripts\free_port.py...
-uv run --no-project python "%ROOT%\scripts\free_port.py" --port 64011 --host 127.0.0.1 --wait 10
-if errorlevel 1 goto :install_port_fail
-
-echo [4/7] Importando chaves de API legadas (se existirem)...
-uv run --project "%ROOT%\packages\vf-core" python "%ROOT%\tools\configure_apis.py" --import-legacy
-if errorlevel 1 echo [AVISO] Importacao legada nao concluida; use videoflow.bat apis.
-where ffmpeg >nul 2>nul
-if errorlevel 1 goto :install_ffmpeg
-where ffprobe >nul 2>nul
-if errorlevel 1 goto :install_ffmpeg
-echo [5/7] FFmpeg e ffprobe encontrados.
-goto :install_ffmpeg_ready
-
-:install_ffmpeg
-echo [5/7] FFmpeg/ffprobe nao encontrados. Tentando instalar com winget...
-where winget >nul 2>nul
-if errorlevel 1 goto :install_no_winget
-winget install Gyan.FFmpeg -e --accept-source-agreements --accept-package-agreements --silent
-if errorlevel 1 goto :install_winget_fail
-set "PATH=%LOCALAPPDATA%\Microsoft\WinGet\Links;%PATH%"
-where ffmpeg >nul 2>nul
-if errorlevel 1 goto :install_ffmpeg_fail
-where ffprobe >nul 2>nul
-if errorlevel 1 goto :install_ffmpeg_fail
-
-:install_ffmpeg_ready
-where melt >nul 2>nul
-if errorlevel 1 (
-  if exist "%PROGRAMFILES%\kdenlive\bin\melt.exe" (
-    set "PATH=%PROGRAMFILES%\kdenlive\bin;%PATH%"
-  ) else (
-    echo [AVISO] melt/Kdenlive nao encontrado no PATH; o render opt-in via melt dependera dele.
-  )
-)
-echo [6/7] Sincronizando pacotes, extras, MCPs e TesteRapido...
-uv run --no-project python "%ROOT%\tools\vf_studio_setup.py" install %LITE_FLAG% !INSTALL_EXTRA!
-if errorlevel 1 goto :install_setup_fail
-echo [7/7] Smoke health check dos pacotes...
-uv run --no-project python "%ROOT%\tools\vf_studio_setup.py" health
-if errorlevel 1 goto :install_health_fail
-echo [PASS] Health check concluido.
-echo.
-echo Instalacao concluida. TesteRapido criado/preparado na raiz.
-echo Abra o OpenCode em TesteRapido\ e digite /teste-completo.
-echo Chaves de API (opcional): videoflow.bat apis
-echo.
-set "RC=0"
+:install_run
+set "NO_PAUSE_FLAG="
+if "%NO_PAUSE%"=="1" set "NO_PAUSE_FLAG=--no-pause"
+if defined INTERACTIVE set "NO_PAUSE_FLAG=--no-pause"
+if "%LITE_FLAG%"=="--lite" goto :install_call_lite
+call "%~dp0instalar_videoflow.bat" !NO_PAUSE_FLAG! !INSTALL_EXTRA!
+set "RC=%errorlevel%"
 goto :finish
 
-:install_health_fail
-echo [FAIL] Health check reportou falhas. Veja o JSON acima. 1>&2
-set "RC=1"
-goto :finish
-
-:install_uv_fail
-echo ERRO: falha ao instalar o uv. Feche e abra o instalador novamente. 1>&2
-set "RC=1"
-goto :finish
-
-:install_port_fail
-echo ERRO: nao foi possivel liberar a porta 64011. 1>&2
-set "RC=1"
-goto :finish
-
-:install_no_winget
-echo ERRO: winget indisponivel. Instale manualmente com: winget install Gyan.FFmpeg 1>&2
-set "RC=1"
-goto :finish
-
-:install_winget_fail
-echo ERRO: winget nao conseguiu instalar o FFmpeg. 1>&2
-set "RC=1"
-goto :finish
-
-:install_ffmpeg_fail
-echo ERRO: FFmpeg/ffprobe nao encontrados apos a instalacao. 1>&2
-set "RC=1"
-goto :finish
-
-:install_setup_fail
-echo ERRO: a instalacao unificada falhou. 1>&2
-set "RC=1"
+:install_call_lite
+call "%~dp0instalar_videoflow.bat" --lite !NO_PAUSE_FLAG! !INSTALL_EXTRA!
+set "RC=%errorlevel%"
 goto :finish
 
 :mode_prepare
@@ -234,8 +135,10 @@ if /I "%~1"=="--no-pause" (
 set "TARGET_DIR=%~1"
 shift
 goto :prepare_check_target
+
 :prepare_prompt_target
 set /p "TARGET_DIR=Digite o caminho completo da pasta de edicao: "
+
 :prepare_check_target
 if not defined TARGET_DIR goto :prepare_empty
 set "PREP_ARGS="
@@ -251,8 +154,8 @@ shift
 goto :prepare_collect
 
 :prepare_run
+for /f "delims=" %%A in ("!TARGET_DIR!") do set "TARGET_DIR=%%~A"
 for %%I in ("!TARGET_DIR!") do set "TARGET_DIR=%%~fI"
-set "TARGET_DIR=%TARGET_DIR:"=%"
 :strip_slash
 if "!TARGET_DIR:~-1!"=="\" if not "!TARGET_DIR:~-2!"==":\" (
   set "TARGET_DIR=!TARGET_DIR:~0,-1!"

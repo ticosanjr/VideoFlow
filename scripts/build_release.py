@@ -96,6 +96,13 @@ _SKIP_NAMES = frozenset(
 
 _ZIP_DATE_TIME = (2024, 1, 1, 0, 0, 0)
 _VERSION_BANNER_RE = re.compile(r"VideoFlow\s+([0-9]+\.[0-9]+\.[0-9]+)")
+_REPOMIX_CONSOLIDATED_OUTPUTS: tuple[str, ...] = (
+    "repomix-videoflow-v{version}.md",
+    "repomix-videoflow-v{version}-src.md",
+    "repomix-videoflow-v{version}-src-core-decup.md",
+    "repomix-videoflow-v{version}-src-media-vault.md",
+)
+_REPOMIX_PACKAGE_OUTPUT = "repomix-videoflow-v{version}-pkg-{package}.md"
 
 
 class ReleaseError(RuntimeError):
@@ -676,6 +683,45 @@ def validate_release(root: Path = ROOT, *, runner: Runner | None = None) -> list
     return commands
 
 
+def expected_repomix_paths(root: Path, version: str) -> list[Path]:
+    """Todos os repomixes obrigatórios: 4 consolidados + 1 por subprojeto."""
+    base = Path(root).expanduser().resolve()
+    releases_dir = base / "releases"
+    names = [
+        template.format(version=version)
+        for template in _REPOMIX_CONSOLIDATED_OUTPUTS
+    ]
+    packages_dir = base / "packages"
+    if packages_dir.is_dir():
+        for package in sorted(packages_dir.iterdir()):
+            if not package.is_dir():
+                continue
+            if not (package / "pyproject.toml").is_file():
+                continue
+            names.append(
+                _REPOMIX_PACKAGE_OUTPUT.format(
+                    version=version,
+                    package=package.name,
+                )
+            )
+    return [releases_dir / name for name in names]
+
+
+def require_all_repomixes(root: Path, version: str) -> list[Path]:
+    """Fail-closed quando qualquer repomix obrigatório estiver ausente/vazio."""
+    paths = expected_repomix_paths(root, version)
+    missing = [
+        str(path)
+        for path in paths
+        if not path.is_file() or path.stat().st_size <= 0
+    ]
+    if missing:
+        raise ReleaseError(
+            "repomix_missing: " + ", ".join(missing)
+        )
+    return paths
+
+
 def write_checksums(releases_dir: Path, version: str, zip_path: Path) -> Path:
     targets = [zip_path]
     targets.extend(
@@ -717,11 +763,15 @@ def build_bundle(
     run_validation: bool = True,
     runner: Runner | None = None,
     verify: bool = True,
+    require_repomixes: bool = False,
 ) -> dict[str, Any]:
     """Valida e gera ZIP + SHA256SUMS do release versionado."""
     base = Path(root).expanduser().resolve()
     resolved_version = str(version) if version else read_version(base)
     _repository_checks(base)
+    required_repomixes: list[Path] = []
+    if require_repomixes:
+        required_repomixes = require_all_repomixes(base, resolved_version)
     validation_commands: list[list[str]] = []
     if run_validation:
         validation_commands = validate_release(base, runner=runner)
@@ -752,6 +802,22 @@ def build_bundle(
     finally:
         temporary.unlink(missing_ok=True)
     checksum_path = write_checksums(releases_dir, resolved_version, zip_path)
+    if required_repomixes:
+        checksum_names = {
+            line.strip().partition("  ")[2]
+            for line in checksum_path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        }
+        missing_checksums = [
+            path.name
+            for path in required_repomixes
+            if path.name not in checksum_names
+        ]
+        if missing_checksums:
+            raise ReleaseError(
+                "checksums_missing_repomix: "
+                + ", ".join(missing_checksums)
+            )
     report: dict[str, Any] = {
         "ok": True,
         "version": resolved_version,
@@ -760,6 +826,10 @@ def build_bundle(
         "files": len(files),
         "validation_commands": len(validation_commands),
     }
+    if required_repomixes:
+        report["repomixes"] = [
+            str(path) for path in required_repomixes
+        ]
     if verify:
         report["verification"] = verify_bundle(zip_path, base)
         report["checksum_verification"] = verify_checksums(releases_dir)
@@ -884,12 +954,19 @@ def publish_github_release(
     repo: str | None = None,
     notes: str | None = None,
     runner: Runner | None = None,
+    require_repomixes: bool = False,
 ) -> dict[str, Any]:
     """Create or update the GitHub Release for ``version`` with all assets."""
     releases_root = Path(releases_dir).expanduser().resolve()
     target_zip = Path(zip_path).expanduser().resolve()
     if not target_zip.is_file():
         raise ReleaseError(f"github_release_zip_missing: {target_zip}")
+    required_repomix_paths: list[Path] = []
+    if require_repomixes:
+        required_repomix_paths = require_all_repomixes(
+            releases_root.parent,
+            version,
+        )
     tag = f"v{version}"
     title = f"VideoFlow {version}"
     body = notes if notes is not None else default_release_notes(
@@ -899,6 +976,18 @@ def publish_github_release(
     gh = _resolve_gh_executable(runner)
     repo_args = ["--repo", str(repo)] if repo else []
     asset_paths = _release_asset_paths(releases_root, version, target_zip)
+    if required_repomix_paths:
+        asset_names = {path.name for path in asset_paths}
+        missing_assets = [
+            str(path)
+            for path in required_repomix_paths
+            if path.name not in asset_names
+        ]
+        if missing_assets:
+            raise ReleaseError(
+                "github_release_repomix_missing: "
+                + ", ".join(missing_assets)
+            )
     asset_args = [str(path) for path in asset_paths]
 
     view_command = [
@@ -1019,6 +1108,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(list(argv) if argv is not None else None)
     try:
         base = Path(args.root).expanduser().resolve()
+        if not args.repomix:
+            raise ReleaseError("repomix_required_for_release")
         publish_github = bool(args.publish_github)
         git_push = publish_github if args.git_push is None else bool(args.git_push)
         version = read_version(base)
@@ -1026,18 +1117,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.bump != "none":
             bump_report = bump_workspace_version(base, str(args.bump))
             version = str(bump_report["new_version"])
-        repomix_report: dict[str, Any] | None = None
-        if args.repomix:
-            repomix_report = _run_repomix(base)
+        repomix_report = _run_repomix(base)
+        require_all_repomixes(base, version)
         report = build_bundle(
             base,
             version=version,
             verify=True,
+            require_repomixes=True,
         )
         if bump_report is not None:
             report["version_bump"] = bump_report
-        if repomix_report is not None:
-            report["repomix"] = repomix_report
+        report["repomix"] = repomix_report
         if git_push:
             report["git"] = commit_tag_and_push_release(base, version)
         if publish_github:
@@ -1047,6 +1137,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 releases_dir=releases_dir,
                 zip_path=Path(report["zip_path"]),
                 repo=str(args.github_repo or "").strip() or None,
+                require_repomixes=True,
             )
     except ReleaseError as exc:
         print(f"erro: {exc}", file=sys.stderr)

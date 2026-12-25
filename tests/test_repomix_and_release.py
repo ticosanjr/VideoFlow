@@ -781,6 +781,152 @@ def test_bump_workspace_version_updates_manifests_docs_bats_and_configs(
         build_release.bump_workspace_version(root, "patch", version="9.9.10")
 
 
+def test_release_requires_all_repomixes_in_checksums_and_publish(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    root = _write_fake_workspace(tmp_path, "9.9.9")
+    releases = root / "releases"
+    releases.mkdir()
+    expected_names = [
+        "repomix-videoflow-v9.9.9.md",
+        "repomix-videoflow-v9.9.9-src.md",
+        "repomix-videoflow-v9.9.9-src-core-decup.md",
+        "repomix-videoflow-v9.9.9-src-media-vault.md",
+        "repomix-videoflow-v9.9.9-pkg-vf-planner.md",
+    ]
+    assert {
+        path.name
+        for path in build_release.expected_repomix_paths(root, "9.9.9")
+    } == set(expected_names)
+    with pytest.raises(build_release.ReleaseError, match="repomix_missing"):
+        build_release.require_all_repomixes(root, "9.9.9")
+
+    for index, name in enumerate(expected_names[:4]):
+        (releases / name).write_text(
+            f"# repomix {index}\n",
+            encoding="utf-8",
+        )
+    with pytest.raises(build_release.ReleaseError, match="repomix_missing"):
+        build_release.build_bundle(
+            root,
+            run_validation=False,
+            verify=False,
+            require_repomixes=True,
+        )
+
+    (releases / expected_names[-1]).write_text(
+        "# repomix package\n",
+        encoding="utf-8",
+    )
+    report = build_release.build_bundle(
+        root,
+        run_validation=False,
+        verify=False,
+        require_repomixes=True,
+    )
+    assert report["ok"] is True
+    assert {
+        Path(path).name for path in report["repomixes"]
+    } == set(expected_names)
+    checksum_text = Path(report["checksum_path"]).read_text(encoding="utf-8")
+    for name in expected_names:
+        assert f"  {name}" in checksum_text
+    assert f"  {Path(report['zip_path']).name}" in checksum_text
+
+    (releases / expected_names[1]).unlink()
+    with pytest.raises(build_release.ReleaseError, match="repomix_missing"):
+        build_release.publish_github_release(
+            version="9.9.9",
+            releases_dir=releases,
+            zip_path=report["zip_path"],
+            require_repomixes=True,
+            runner=lambda *_args, **_kwargs: pytest.fail(
+                "gh não deveria ser chamado sem todos os repomixes"
+            ),
+        )
+    assert (
+        build_release.main(
+            [
+                "--root",
+                str(root),
+                "--no-repomix",
+                "--no-publish-github",
+                "--no-git-push",
+                "--bump",
+                "none",
+            ]
+        )
+        == 1
+    )
+    assert "repomix_required_for_release" in capsys.readouterr().err
+
+
+def test_release_main_requires_and_publishes_all_repomixes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = _write_fake_workspace(tmp_path, "9.9.9")
+    calls: list[tuple[str, Any]] = []
+
+    def fake_run_repomix(base: Path) -> dict[str, Any]:
+        calls.append(("repomix", str(base)))
+        for index, path in enumerate(
+            build_release.expected_repomix_paths(base, "9.9.9")
+        ):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(f"# repomix {index}\n", encoding="utf-8")
+        return {"ok": True, "version": "9.9.9", "outputs": [], "subproject_outputs": []}
+
+    def fake_build_bundle(
+        base: Path,
+        *,
+        version: str | None = None,
+        verify: bool = True,
+        require_repomixes: bool = False,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        _ = kwargs
+        calls.append(("bundle", (version, verify, require_repomixes)))
+        releases = base / "releases"
+        zip_path = releases / f"videoflow-studio-v{version}-windows.zip"
+        zip_path.parent.mkdir(parents=True, exist_ok=True)
+        zip_path.write_bytes(b"zip")
+        checksum_path = releases / "SHA256SUMS.txt"
+        checksum_path.write_text("checksums\n", encoding="utf-8")
+        return {
+            "ok": True,
+            "version": version,
+            "zip_path": str(zip_path),
+            "checksum_path": str(checksum_path),
+        }
+
+    def fake_publish(**kwargs: Any) -> dict[str, Any]:
+        calls.append(("publish", kwargs.get("require_repomixes")))
+        return {"ok": True, "assets": []}
+
+    monkeypatch.setattr(build_release, "_run_repomix", fake_run_repomix)
+    monkeypatch.setattr(build_release, "build_bundle", fake_build_bundle)
+    monkeypatch.setattr(
+        build_release,
+        "publish_github_release",
+        fake_publish,
+    )
+    rc = build_release.main(
+        [
+            "--root",
+            str(root),
+            "--no-git-push",
+            "--bump",
+            "none",
+        ]
+    )
+    assert rc == 0
+    assert calls[0][0] == "repomix"
+    assert calls[1] == ("bundle", ("9.9.9", True, True))
+    assert calls[2] == ("publish", True)
+
+
 def test_verify_checksums_detects_tampering(tmp_path: Path) -> None:
     releases = tmp_path / "releases"
     releases.mkdir()

@@ -1,36 +1,21 @@
 @echo off
-setlocal enabledelayedexpansion
+setlocal DisableDelayedExpansion
 chcp 65001 >nul
 set "PYTHONUTF8=1"
 set "PYTHONIOENCODING=utf-8:replace"
 cd /d "%~dp0"
 if not defined HF_HUB_DISABLE_SYMLINKS_WARNING set "HF_HUB_DISABLE_SYMLINKS_WARNING=1"
 if not defined UV_LINK_MODE set "UV_LINK_MODE=copy"
-rem Wrapper 1-clique: delega para videoflow.bat prepare %*.
+rem Wrapper 1-clique: delega para videoflow.bat prepare %* (encaminhamento cru, sem reescrever aspas).
 rem Uso: preparar_pasta_videoflow.bat "<pasta>" [--profile all|youtube|shorts|vault|minimal] [--lite] [--no-pause]
 rem Normalizacao de barra final ocorre em videoflow.bat (:strip_slash); nunca toca configs globais.
 set "NO_PAUSE=0"
 if /I "%VF_NO_PAUSE%"=="1" set "NO_PAUSE=1"
 if not "%CI%"=="" set "NO_PAUSE=1"
-set "TARGET="
-set "FORWARD_ARGS="
+if /I "%~1"=="--no-pause" set "NO_PAUSE=1"
 set "INTERACTIVE_PROMPT=0"
-
-:parse_args
-if "%~1"=="" goto :args_done
-if /I "%~1"=="--no-pause" (
-  set "NO_PAUSE=1"
-  shift
-  goto :parse_args
-)
-if not defined TARGET set "TARGET=%~1"
-set "FORWARD_ARGS=!FORWARD_ARGS! "%~1""
-shift
-goto :parse_args
-
-:args_done
-if not defined TARGET goto :prompt_target
-call "%~dp0videoflow.bat" prepare !FORWARD_ARGS!
+if "%~1"=="" goto :prompt_target
+call "%~dp0videoflow.bat" prepare %*
 set "RC=%errorlevel%"
 goto :finish
 
@@ -42,7 +27,7 @@ if not defined TARGET (
   set "RC=1"
   goto :finish
 )
-call "%~dp0videoflow.bat" prepare "!TARGET!"
+call "%~dp0videoflow.bat" prepare "%TARGET%"
 set "RC=%errorlevel%"
 goto :finish
 

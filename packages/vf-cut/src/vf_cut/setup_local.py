@@ -2,38 +2,31 @@
 
 from __future__ import annotations
 
-import argparse
-import json
-import re
 import shutil
 import sys
 from pathlib import Path
 from typing import Any
 
 from vf_core.setup_local import SetupError as _CoreSetupError
-from vf_core.setup_local import default_global_config_dirs, register_mcp_package
+from vf_core.setup_local import (
+    default_global_config_dirs,
+    find_package_guide,
+    find_package_project_root,
+    mcp_setup_cli,
+    register_mcp_package,
+)
 
 from . import __version__
 from .mcp_server import run_self_check
 
 
-class SetupError(RuntimeError):
+class SetupError(_CoreSetupError):
     """Raised when local workspace registration cannot proceed safely."""
 
 
 def _project_root() -> Path | None:
     """Return the source checkout root when vf-cut runs from a project."""
-    for parent in Path(__file__).resolve().parents:
-        pyproject = parent / "pyproject.toml"
-        if not pyproject.is_file():
-            continue
-        try:
-            text = pyproject.read_text(encoding="utf-8")
-        except OSError:
-            continue
-        if re.search(r'^name\s*=\s*"vf-cut"', text, re.MULTILINE):
-            return parent
-    return None
+    return find_package_project_root(__file__, "vf-cut")
 
 
 def _uv_available() -> bool:
@@ -60,13 +53,7 @@ def _mcp_command() -> list[str]:
 
 
 def _guide_source() -> Path:
-    repository_guide = Path(__file__).resolve().parents[2] / "AGENTS.md"
-    if repository_guide.is_file():
-        return repository_guide
-    packaged_guide = Path(__file__).resolve().parent / "AGENTS.md"
-    if packaged_guide.is_file():
-        return packaged_guide
-    raise SetupError("AGENTS.md not found; reinstall vf-cut with its package data")
+    return find_package_guide(__file__)
 
 
 def run(
@@ -83,6 +70,8 @@ def run(
     the vf-cut public contract (``vf_cut_guide`` key, command and
     self-check) intact.
     """
+    if not str(target_dir or "").strip():
+        raise SetupError("invalid_target_dir")
     target = Path(target_dir).expanduser().resolve()
     if not create and not target.exists():
         raise SetupError(
@@ -107,34 +96,11 @@ def run(
         raise SetupError(str(exc)) from exc
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="vf-cut-setup-local")
-    parser.add_argument("target_dir", help="local OpenCode project directory")
-    parser.add_argument(
-        "--create",
-        action="store_true",
-        help="create the target directory if it does not exist",
+    return mcp_setup_cli(
+        argv,
+        prog="vf-cut-setup-local",
+        register_fn=run,
     )
-    parser.add_argument(
-        "--no-self-check",
-        action="store_true",
-        help="skip FFmpeg/CUDA/NVENC self-check",
-    )
-    args = parser.parse_args(argv)
-
-    try:
-        summary = run(
-            args.target_dir,
-            create=args.create,
-            self_check=not args.no_self_check,
-        )
-    except Exception as exc:
-        print(f"vf-cut setup failed: {exc}", file=sys.stderr)
-        return 1
-
-    print(json.dumps(summary, ensure_ascii=False, indent=2))
-    for warning in summary["warnings"]:
-        print(f"WARNING: {warning}", file=sys.stderr)
-    return 0
 
 
 if __name__ == "__main__":

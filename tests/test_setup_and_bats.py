@@ -312,49 +312,42 @@ def test_setup_prunes_broken_legacy_mcp_entries_and_keeps_other_mcps(
     assert "vf-orchestrator" not in payload["mcp"]
 
 
-def test_sync_and_health_commands_cover_all_packages_and_lite() -> None:
+def test_sync_and_health_commands_cover_all_packages_and_lite(
+    tmp_path: Path,
+) -> None:
+    workspace = _fake_workspace(tmp_path, "sync_workspace")
     commands: list[list[str]] = []
     runner = _make_runner(commands)
-    synced = setup.sync_packages(ROOT, runner=runner)
-    checked = setup.health_packages(ROOT, runner=runner)
-    assert len(synced) == 11
+    synced = setup.sync_packages(workspace, runner=runner)
+    checked = setup.health_packages(workspace, runner=runner)
+    assert len(synced) == 1
     assert len(checked) == 11
-    assert len(commands) == 22
-    assert all(command[1] == "sync" for command in synced)
+    assert len(commands) == 12
+    assert synced[0][1] == "sync"
+    assert "--all-packages" in synced[0]
+    assert "--all-extras" in synced[0]
+    assert "--all-groups" in synced[0]
     assert all(command[1] == "run" for command in checked)
-    assert any("packages/vf-cut" in part for command in synced for part in command)
-    assert any("packages/vf-decup" in part for command in synced for part in command)
-    assert any("packages/vf-orchestrator" in part for command in synced for part in command)
-    planner_sync = next(
-        command
-        for command in synced
-        if any("packages/vf-planner" in part for part in command)
+    assert any(
+        "packages/vf-cut" in part for command in checked for part in command
     )
-    assert "sync" in planner_sync
-    cut_sync = next(
-        command
-        for command in synced
-        if any("packages/vf-cut" in part for part in command)
+    assert any(
+        "packages/vf-decup" in part for command in checked for part in command
     )
-    decup_sync = next(
-        command
-        for command in synced
-        if any("packages/vf-decup" in part for part in command)
+    assert any(
+        "packages/vf-orchestrator" in part
+        for command in checked
+        for part in command
     )
-    vault_sync = next(
-        command
-        for command in synced
-        if any("packages/vf-vault" in part for part in command)
+    assert any(
+        "packages/vf-planner" in part for command in checked for part in command
     )
-    mograph_sync = next(
-        command
-        for command in synced
-        if any("packages/vf-mograph" in part for part in command)
+    assert any(
+        "packages/vf-vault" in part for command in checked for part in command
     )
-    assert "align" in cut_sync
-    assert "align" in decup_sync
-    assert "ai" in vault_sync
-    assert "matte" in mograph_sync
+    assert any(
+        "packages/vf-mograph" in part for command in checked for part in command
+    )
     assert any(
         "vf-studio" in part for command in checked for part in command
     )
@@ -367,13 +360,16 @@ def test_sync_and_health_commands_cover_all_packages_and_lite() -> None:
 
     lite_commands: list[list[str]] = []
     lite_synced = setup.sync_packages(
-        ROOT,
+        workspace,
         runner=_make_runner(lite_commands),
         lite=True,
     )
-    assert len(lite_synced) == 11
+    assert len(lite_synced) == 1
+    assert "--all-packages" in lite_synced[0]
+    assert "--all-groups" in lite_synced[0]
+    assert "--all-extras" not in lite_synced[0]
     assert all("--extra" not in command for command in lite_synced)
-    assert len(lite_commands) == 11
+    assert len(lite_commands) == 1
 
 
 def test_install_dry_run_and_quick_test_creation(
@@ -391,7 +387,7 @@ def test_install_dry_run_and_quick_test_creation(
     assert result["ok"] is True
     assert result["dry_run"] is True
     assert result["lite"] is False
-    assert len(result["synced"]) == 11
+    assert len(result["synced"]) == 1
     assert len(result["health"]) == 11
     assert any("playwright" in part for part in result["browser_install"])
     assert commands == []
@@ -442,7 +438,7 @@ def test_install_dry_run_and_quick_test_creation(
         quick_test=True,
     )
     assert installed["ok"] is True
-    assert len(installed["synced"]) == 11
+    assert len(installed["synced"]) == 1
     assert len(installed["health"]) == 11
     assert any("playwright" in part for command in install_commands for part in command)
     assert (workspace / "TesteRapido" / "opencode.json").is_file()
@@ -702,7 +698,7 @@ def test_setup_cli_dry_run_and_health_dry_run(
     output = json.loads(capsys.readouterr().out)
     assert output["ok"] is True
     assert output["dry_run"] is True
-    assert len(output["synced"]) == 11
+    assert len(output["synced"]) == 1
     assert len(output["health"]) == 11
     assert not (workspace / "TesteRapido").exists()
     assert home.is_dir()
@@ -769,21 +765,9 @@ def test_bats_have_cli_contract_and_crlf() -> None:
         "chcp 65001",
         'set "pythonutf8=1"',
         'set "pythonioencoding=utf-8:replace"',
-        "where uv",
-        "astral.sh/uv/install.ps1",
-        "where ffmpeg",
-        "where ffprobe",
-        "winget install gyan.ffmpeg",
-        "taskkill /f /im vf-cut-mcp.exe",
-        "taskkill /f /im vf-decup-mcp.exe",
-        "taskkill /f /im vf-vault-mcp.exe",
-        "taskkill /f /im vf-planner-mcp.exe",
-        "taskkill /f /im vf-mograph-mcp.exe",
-        "taskkill /f /im vf-studio-mcp.exe",
         "scripts\\free_port.py",
         "port 64011",
         "vf_studio_setup.py",
-        " install ",
         "install-lite",
         "--lite",
         " prepare ",
@@ -805,14 +789,11 @@ def test_bats_have_cli_contract_and_crlf() -> None:
         "vf-vault serve",
         "http://127.0.0.1:64011",
         "configure_apis.py",
-        "--import-legacy",
-        "install_health_fail",
         "pack_repomix.py",
         "run_full_showcase.py",
         "showcase_out\\vf_cut\\*_vf_cut_final.kdenlive",
         "showcase_out\\vf_decup\\*_vf_decup_final.kdenlive",
         "showcase_out\\decup_comparison.html",
-        "teste-completo",
         "usage_error",
         "exit /b 2",
         "1>&2",
@@ -821,22 +802,30 @@ def test_bats_have_cli_contract_and_crlf() -> None:
     ):
         assert token in lowered, token
     assert "TesteRapido" in launcher
-    health_invocation = lowered.index(
-        'tools\\vf_studio_setup.py" health'
+    assert 'if /i "%cmd%"=="install" goto :mode_install' in lowered
+    assert 'if /i "%cmd%"=="install-lite" goto :mode_install_lite' in lowered
+    assert 'if /i "%cmd%"=="prepare" goto :mode_prepare' in lowered
+    assert (
+        'call "%~dp0instalar_videoflow.bat" !no_pause_flag! !install_extra!'
+        in lowered
     )
-    health_block = lowered[health_invocation:health_invocation + 260]
-    assert "if errorlevel 1 goto :install_health_fail" in health_block
-    health_fail_start = lowered.index("\n:install_health_fail")
-    health_fail_end = lowered.index("\n:install_uv_fail", health_fail_start)
-    health_fail_block = lowered[health_fail_start:health_fail_end]
-    assert 'set "rc=1"' in health_fail_block
-    assert "instalacao concluida" not in health_fail_block
-    assert "goto :finish" in health_fail_block
-    legacy_invocation = lowered.index('configure_apis.py" --import-legacy')
-    setup_install = lowered.index(
-        'tools\\vf_studio_setup.py" install'
-    )
-    assert legacy_invocation < setup_install
+    assert (
+        'call "%~dp0instalar_videoflow.bat" --lite '
+        "!no_pause_flag! !install_extra!"
+    ) in lowered
+    assert lowered.count('call "%~dp0instalar_videoflow.bat"') == 2
+    for removed in (
+        "where uv",
+        "astral.sh/uv/install.ps1",
+        "where ffmpeg",
+        "where ffprobe",
+        "winget install gyan.ffmpeg",
+        "taskkill /f /im vf-cut-mcp.exe",
+        'tools\\vf_studio_setup.py" install',
+        'tools\\vf_studio_setup.py" health',
+        'configure_apis.py" --import-legacy',
+    ):
+        assert removed not in lowered, removed
     usage_start = lowered.index("\n:usage_error")
     next_label = lowered.index("\n:mode_install", usage_start)
     usage_block = lowered[usage_start:next_label]
@@ -875,20 +864,32 @@ def test_bats_have_cli_contract_and_crlf() -> None:
         "--force",
         "--skip-test",
         "--with-showcase",
+        "--lite",
         "vf_no_pause",
         "no_pause",
         "parse_args",
-        ".venv\\.vf_install_stamp",
-        "pyproject.toml",
-        "packages",
-        "hashlib.sha256",
-        "uv sync",
-        "--all-packages",
-        "playwright",
-        "ms-playwright",
-        "chromium-*",
-        "chrome.exe",
-        "playwright install chromium",
+        "where uv",
+        "astral.sh/uv/install.ps1",
+        "where ffmpeg",
+        "where ffprobe",
+        "winget install gyan.ffmpeg",
+        "where melt",
+        "taskkill /f /im vf-cut-mcp.exe",
+        "taskkill /f /im vf-decup-mcp.exe",
+        "taskkill /f /im vf-vault-mcp.exe",
+        "taskkill /f /im vf-planner-mcp.exe",
+        "taskkill /f /im vf-mograph-mcp.exe",
+        "taskkill /f /im vf-broll-mcp.exe",
+        "taskkill /f /im vf-audio-mcp.exe",
+        "taskkill /f /im vf-captions-mcp.exe",
+        "taskkill /f /im vf-shorts-mcp.exe",
+        "taskkill /f /im vf-studio-mcp.exe",
+        "scripts\\free_port.py",
+        "port 64011",
+        "vf_studio_setup.py",
+        'vf_studio_setup.py" sync',
+        'vf_studio_setup.py" ensure-chromium',
+        'vf_studio_setup.py" quick-test',
         "configure_apis.py",
         "--import-legacy-auto",
         "vf-studio doctor",
@@ -896,36 +897,60 @@ def test_bats_have_cli_contract_and_crlf() -> None:
         "smoke",
         "run_full_showcase.py",
         "--synthetic-only",
+        "teste-completo",
         "maybe_wait",
         "isinputredirected",
         "isoutputredirected",
-        "set \"rc=1\"",
-        "set \"rc=%errorlevel%\"",
-        "if \"%rc%\"==\"0\" set \"rc=1\"",
+        'set "rc=1"',
+        'set "rc=%errorlevel%"',
+        'if "%rc%"=="0" set "rc=1"',
         "exit /b %rc%",
-        "where uv",
-        "where ffmpeg",
-        "where ffprobe",
     ):
         assert token in installer, token
+    for inline in (
+        "hashlib.sha256",
+        "uv sync",
+        "--all-packages",
+        "playwright install chromium",
+        "ms-playwright",
+        "chromium-*",
+        "chrome.exe",
+        ".venv\\.vf_install_stamp",
+        "python -c",
+    ):
+        assert inline not in installer, inline
     assert "if errorlevel 1 goto :fail" in installer
-    assert "if \"%skip_test%\"==\"1\" goto :skip_self_test" in installer
-    assert ".venv\\.vf_install_stamp" in installer
-    stamp_index = installer.index(".venv\\.vf_install_stamp")
-    sync_index = installer.index("uv sync")
-    assert stamp_index < sync_index
-    chromium_cache_index = installer.index("chrome.exe")
-    chromium_download_index = installer.index("playwright install chromium")
-    assert chromium_cache_index < chromium_download_index
+    assert 'if "%skip_test%"=="1" goto :skip_self_test' in installer
+    first_taskkill = installer.index("taskkill /f /im vf-cut-mcp.exe")
+    last_taskkill = installer.index("taskkill /f /im vf-studio-mcp.exe")
+    free_port_index = installer.index('scripts\\free_port.py')
+    sync_index = installer.index('tools\\vf_studio_setup.py" sync')
+    chromium_index = installer.index(
+        'tools\\vf_studio_setup.py" ensure-chromium'
+    )
     legacy_index = installer.index('configure_apis.py" --import-legacy-auto')
+    quick_index = installer.index('tools\\vf_studio_setup.py" quick-test')
     doctor_index = installer.index("vf-studio doctor")
     smoke_index = installer.index("scripts\\run_tests.py")
     showcase_index = installer.index("--synthetic-only")
-    assert legacy_index < doctor_index < smoke_index < showcase_index
+    assert (
+        first_taskkill
+        < last_taskkill
+        < free_port_index
+        < sync_index
+        < chromium_index
+        < legacy_index
+        < quick_index
+        < doctor_index
+        < smoke_index
+        < showcase_index
+    )
     installer_pause_start = installer.index("\n:maybe_wait")
     installer_pause_block = installer[installer_pause_start:]
     assert "pause" in installer_pause_block
     assert 'if "%no_pause%"=="1"' in installer_pause_block
+    assert 'if /i "%vf_no_pause%"=="1"' in installer_pause_block
+    assert 'if not "%ci%"==""' in installer_pause_block
     assert all(
         line.strip() != "pause"
         for line in installer[:installer_pause_start].splitlines()
@@ -941,10 +966,17 @@ def test_bats_have_cli_contract_and_crlf() -> None:
         "vf_no_pause",
         "maybe_wait",
         "isinputredirected",
+        "isoutputredirected",
         "set \"rc=%errorlevel%\"",
         "exit /b %rc%",
     ):
         assert token in preparer, token
+    assert "setlocal enabledelayedexpansion" not in preparer
+    assert "setlocal disabledelayedexpansion" in preparer
+    assert 'call "%~dp0videoflow.bat" prepare %*' in preparer
+    assert (
+        'call "%~dp0videoflow.bat" prepare "%target%"' in preparer
+    )
     preparer_finish_start = preparer.index("\n:finish")
     preparer_pause_start = preparer.index("\n:maybe_wait", preparer_finish_start)
     preparer_finish_block = preparer[preparer_finish_start:preparer_pause_start]
@@ -958,6 +990,31 @@ def test_bats_have_cli_contract_and_crlf() -> None:
     preparer_pause_block = preparer[preparer_pause_start:]
     assert any(line.strip() == "pause" for line in preparer_pause_block.splitlines())
     assert 'if "%no_pause%"=="1"' in preparer_pause_block
+
+
+def test_bat_prepare_forwards_quotes_and_normalizes_trailing_slash() -> None:
+    preparer = (ROOT / "preparar_pasta_videoflow.bat").read_text(
+        encoding="utf-8"
+    ).lower()
+    launcher = (ROOT / "videoflow.bat").read_text(encoding="utf-8").lower()
+    assert "setlocal disabledelayedexpansion" in preparer
+    assert "setlocal enabledelayedexpansion" not in preparer
+    assert 'call "%~dp0videoflow.bat" prepare %*' in preparer
+    assert "forward_args" not in preparer
+    prepare_start = launcher.index("\n:mode_prepare")
+    prepare_end = launcher.index("\n:mode_vault_ui", prepare_start)
+    prepare_block = launcher[prepare_start:prepare_end]
+    assert 'set "target_dir=%~1"' in prepare_block
+    assert 'for /f "delims=" %%a in ("!target_dir!")' in prepare_block
+    assert 'for %%i in ("!target_dir!") do set "target_dir=%%~fi"' in prepare_block
+    backslash = "\\"
+    assert (
+        f'if "!target_dir:~-1!"=="{backslash}" '
+        f'if not "!target_dir:~-2!"==":{backslash}"'
+        in prepare_block
+    )
+    assert 'set "target_dir=%target_dir:"=%"' not in prepare_block
+    assert "if errorlevel 1 goto :prepare_fail" in prepare_block
 
 
 def test_resultados_command_source_and_local_installation(

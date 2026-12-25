@@ -9,13 +9,17 @@ masked forms (``abcd...wxyz``) ever reach stdout/stderr.
 from __future__ import annotations
 
 import argparse
+import inspect
 import json
+import math
 import os
+import re
 import urllib.error
 import urllib.parse
 import urllib.request
 import webbrowser
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -27,6 +31,7 @@ from vf_core.env import (
     upsert_env_key,
     user_env_path,
 )
+from vf_core.workspace import write_text_atomic
 
 HttpGetFn = Callable[..., Any]
 
@@ -210,7 +215,17 @@ def _default_http_get(
         with urllib.request.urlopen(
             request, timeout=float(timeout)
         ) as response:
-            return _Response(int(getattr(response, "status", 200)))
+            geturl = getattr(response, "geturl", None)
+            if callable(geturl):
+                final_url = str(geturl() or "").strip().lower()
+                if final_url and not final_url.startswith(
+                    ("http://", "https://")
+                ):
+                    raise ValueError("non_http_redirect")
+            status_value = getattr(response, "status", None)
+            if status_value is None:
+                status_value = getattr(response, "code", 200)
+            return _Response(int(status_value))
     except urllib.error.HTTPError as exc:
         http_error = exc
         return _Response(int(exc.code))
@@ -221,6 +236,28 @@ def _default_http_get(
                 close_fn()
 
 
+def _safe_open_target(
+    target: str,
+    opener: Callable[[str], Any],
+) -> bool:
+    """Only opens http(s) URLs or existing local files inside docs/."""
+    candidate = str(target or "").strip()
+    if not candidate:
+        return False
+    if candidate.lower().startswith(("http://", "https://")):
+        opener(candidate)
+        return True
+    try:
+        resolved = Path(candidate).expanduser().resolve()
+    except OSError:
+        return False
+    docs_root = (Path(__file__).resolve().parents[1] / "docs").resolve()
+    if not resolved.is_file() or docs_root not in resolved.parents:
+        return False
+    opener(str(resolved))
+    return True
+
+
 def test_provider_key(
     provider_id: str,
     key: str,
@@ -229,9 +266,22 @@ def test_provider_key(
     timeout_sec: float = 10.0,
 ) -> dict[str, Any]:
     """Test one API key; never echoes the key back."""
+    try:
+        timeout_value = float(timeout_sec)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("invalid_timeout_sec") from exc
+    if not math.isfinite(timeout_value) or timeout_value <= 0.0:
+        raise ValueError("invalid_timeout_sec")
     spec = _spec_by_id(provider_id)
     provider = str(spec["id"])
     secret = _normalise_key(str(key or ""))
+    if not secret:
+        return {
+            "ok": False,
+            "provider": provider,
+            "status_code": 0,
+            "message": "chave_vazia",
+        }
     quoted = urllib.parse.quote(secret, safe="")
     url = str(spec["test_url"]).format(key=quoted)
     headers: dict[str, str] = {}
@@ -245,7 +295,7 @@ def test_provider_key(
         headers["Authorization"] = secret
     fetch = http_get_fn or _default_http_get
     try:
-        result = fetch(url, headers=headers, timeout=float(timeout_sec))
+        result = fetch(url, headers=headers, timeout=timeout_value)
     except Exception as exc:  # noqa: BLE001 - mapped to erro_rede
         code = getattr(exc, "code", None)
         if isinstance(code, int) and code > 0:
@@ -329,6 +379,52 @@ def _clear_key(
     if mirror_path.is_file() and _parse_env_file(mirror_path).get(key):
         upsert_env_key(mirror_path, key, "")
 
+_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def _upsert_many_env_keys(
+    env_path: Path | str,
+    updates: Iterable[tuple[str, str]],
+) -> Path:
+    """Apply all ``(key, value)`` updates with one atomic env write."""
+    target = Path(env_path).expanduser()
+    pairs = list(updates.items()) if isinstance(updates, Mapping) else list(updates)
+    normalised: list[tuple[str, str]] = []
+    for key, value in pairs:
+        name = str(key or "").strip()
+        if not _ENV_KEY_RE.match(name):
+            raise ValueError("invalid_env_key")
+        text_value = str(value or "")
+        if "\n" in text_value or "\r" in text_value:
+            raise ValueError("invalid_env_value")
+        normalised.append((name, text_value))
+    if not normalised:
+        return target
+    lines = (
+        target.read_text(encoding="utf-8-sig").splitlines()
+        if target.is_file()
+        else []
+    )
+    for name, text_value in normalised:
+        key_line_re = re.compile(
+            r"^\s*(?:export\s+)?" + re.escape(name) + r"\s*="
+        )
+        replaced = False
+        next_lines: list[str] = []
+        for line in lines:
+            if key_line_re.match(line):
+                if not replaced:
+                    next_lines.append(f"{name}={text_value}")
+                    replaced = True
+                continue
+            next_lines.append(line)
+        if not replaced:
+            next_lines.append(f"{name}={text_value}")
+        lines = next_lines
+    content = "\n".join(lines) + "\n"
+    return write_text_atomic(target, content)
+
+
 def import_legacy_env(
     legacy_path: Path | str,
     *,
@@ -343,21 +439,32 @@ def import_legacy_env(
             "imported": [],
             "skipped_reason": "legacy_env_not_found",
         }
-    legacy_values = _parse_env_file(legacy)
+    try:
+        legacy_values = _parse_env_file(legacy)
+    except OSError:
+        return {
+            "ok": False,
+            "error_code": "legacy_env_read_failed",
+            "imported": [],
+            "legacy_path": str(legacy),
+        }
     existing_values = (
         _parse_env_file(target) if target.is_file() else {}
     )
     imported: list[str] = []
     skipped: list[str] = []
+    updates: list[tuple[str, str]] = []
     for key, value in legacy_values.items():
         if not str(value or "").strip():
             continue
         if str(existing_values.get(key) or "").strip():
             skipped.append(key)
             continue
-        upsert_env_key(target, key, value)
+        updates.append((key, value))
         existing_values[key] = value
         imported.append(key)
+    if updates:
+        _upsert_many_env_keys(target, updates)
     return {
         "ok": True,
         "imported": imported,
@@ -421,6 +528,7 @@ def import_legacy_auto(
     imported_keys: list[str] = []
     skipped_existing_keys: list[str] = []
     sources_checked: list[str] = []
+    updates: list[tuple[str, str]] = []
     for candidate in legacy_env_candidates(root):
         if not candidate.is_file():
             continue
@@ -438,10 +546,12 @@ def import_legacy_auto(
                 if key not in skipped_existing_keys:
                     skipped_existing_keys.append(key)
                 continue
-            upsert_env_key(target, key, value)
+            updates.append((key, value))
             existing[key] = value
             if key not in imported_keys:
                 imported_keys.append(key)
+    if updates:
+        _upsert_many_env_keys(target, updates)
     return {
         "ok": True,
         "imported_keys": imported_keys,
@@ -452,7 +562,173 @@ def import_legacy_auto(
     }
 
 
-def interactive_menu(
+def _invoke_test_provider_key(
+    provider_id: str,
+    value: str,
+    *,
+    http_get_fn: HttpGetFn | None,
+    timeout_sec: float,
+) -> dict[str, Any]:
+    try:
+        parameters = inspect.signature(test_provider_key).parameters
+    except (TypeError, ValueError):
+        parameters = {}
+    supports_timeout = "timeout_sec" in parameters or any(
+        parameter.kind == inspect.Parameter.VAR_KEYWORD
+        for parameter in parameters.values()
+    )
+    if supports_timeout:
+        return test_provider_key(
+            provider_id,
+            value,
+            http_get_fn=http_get_fn,
+            timeout_sec=timeout_sec,
+        )
+    return test_provider_key(
+        provider_id,
+        value,
+        http_get_fn=http_get_fn,
+    )
+
+
+def _test_providers_ordered(
+    providers: Sequence[Mapping[str, Any] | str],
+    values: Mapping[str, str],
+    *,
+    http_get_fn: HttpGetFn | None = None,
+    timeout_sec: float = 10.0,
+) -> list[tuple[Mapping[str, Any], dict[str, Any]]]:
+    configured: list[tuple[Mapping[str, Any], str]] = []
+    for provider in providers:
+        spec: Mapping[str, Any] = (
+            _spec_by_id(provider) if isinstance(provider, str) else provider
+        )
+        value = str(values.get(str(spec["env_key"])) or "")
+        if value:
+            configured.append((spec, value))
+    if not configured:
+        return []
+    if len(configured) == 1:
+        spec, value = configured[0]
+        result = _invoke_test_provider_key(
+            str(spec["id"]),
+            value,
+            http_get_fn=http_get_fn,
+            timeout_sec=timeout_sec,
+        )
+        return [(spec, result)]
+    workers = min(6, len(configured))
+    with ThreadPoolExecutor(max_workers=workers) as executor:
+        futures = [
+            executor.submit(
+                _invoke_test_provider_key,
+                str(spec["id"]),
+                value,
+                http_get_fn=http_get_fn,
+                timeout_sec=timeout_sec,
+            )
+            for spec, value in configured
+        ]
+        return [
+            (spec, future.result())
+            for (spec, _value), future in zip(
+                configured, futures, strict=True
+            )
+        ]
+
+
+def _test_configured_providers(
+    values: Mapping[str, str],
+    *,
+    print_fn: Callable[[str], Any] = print,
+    http_get_fn: HttpGetFn | None = None,
+) -> None:
+    results = _test_providers_ordered(
+        API_SPECS,
+        values,
+        http_get_fn=http_get_fn,
+        timeout_sec=10.0,
+    )
+    for spec, result in results:
+        print_fn(
+            f"{spec['id']}: {result['message']} "
+            f"(HTTP {result['status_code']})"
+        )
+    if not results:
+        print_fn("Nenhuma chave configurada para testar.")
+
+
+def _configure_single_provider(
+    env_path: Path,
+    mirror_path: Path | None,
+    spec: Mapping[str, Any],
+    values: Mapping[str, str],
+    *,
+    input_fn: Callable[[str], str] = input,
+    print_fn: Callable[[str], Any] = print,
+    opener: Callable[[str], Any] | None = None,
+    http_get_fn: HttpGetFn | None = None,
+) -> bool:
+    """Configure one provider; returns False when interactive input hits EOF."""
+    open_target = opener or webbrowser.open
+    print_fn("")
+    print_fn(f"{spec['name']} — {spec['usage']}")
+    print_fn(f"Licença: {spec['license']}")
+    print_fn(f"Limite grátis: {spec['free_limit']}")
+    print_fn(f"Obter chave: {spec['url']}")
+    for step in spec["steps"]:
+        print_fn(f"  - {step}")
+    try:
+        answer = str(
+            input_fn("Abrir a página da API? (s/N): ") or ""
+        ).strip().casefold()
+    except EOFError:
+        return False
+    if answer in {"s", "sim", "y", "yes"}:
+        _safe_open_target(str(spec["url"]), open_target)
+    current = str(values.get(str(spec["env_key"])) or "")
+    print_fn(
+        f"Atual ({spec['env_key']}): "
+        f"{mask_secret(current) if current else '[VAZIA]'}"
+    )
+    try:
+        raw = str(
+            input_fn("Cole a chave (Enter mantém, LIMPAR apaga): ") or ""
+        )
+    except EOFError:
+        return False
+    normalised = _normalise_key(raw)
+    if not raw.strip():
+        print_fn("Valor mantido.")
+        return True
+    if normalised.casefold() == "limpar":
+        _clear_key(env_path, mirror_path, str(spec["env_key"]))
+        print_fn(f"{spec['env_key']} removida.")
+        return True
+    _upsert_both(env_path, mirror_path, str(spec["env_key"]), normalised)
+    print_fn(
+        f"{spec['env_key']} salva: {mask_secret(normalised)}"
+    )
+    try:
+        test_answer = str(
+            input_fn("Testar a chave agora? (s/N): ") or ""
+        ).strip().casefold()
+    except EOFError:
+        return False
+    if test_answer in {"s", "sim", "y", "yes"}:
+        result = test_provider_key(
+            str(spec["id"]),
+            normalised,
+            http_get_fn=http_get_fn,
+        )
+        print_fn(
+            f"{spec['id']}: {result['message']} "
+            f"(HTTP {result['status_code']})"
+        )
+    return True
+
+
+def _interactive_menu_impl(
     env_path: Path,
     *,
     input_fn: Callable[[str], str] = input,
@@ -483,21 +759,11 @@ def interactive_menu(
         if choice in {"", "0"}:
             return 0
         if choice == "t":
-            tested = 0
-            for spec in API_SPECS:
-                value = str(values.get(str(spec["env_key"])) or "")
-                if not value:
-                    continue
-                tested += 1
-                result = test_provider_key(
-                    str(spec["id"]), value, http_get_fn=http_get_fn
-                )
-                print_fn(
-                    f"{spec['id']}: {result['message']} "
-                    f"(HTTP {result['status_code']})"
-                )
-            if not tested:
-                print_fn("Nenhuma chave configurada para testar.")
+            _test_configured_providers(
+                values,
+                print_fn=print_fn,
+                http_get_fn=http_get_fn,
+            )
             continue
         if choice == "g":
             guide = (
@@ -506,78 +772,51 @@ def interactive_menu(
                 / "APIS_E_CHAVES.md"
             )
             print_fn(f"Guia: {guide}")
-            opener(str(guide))
+            _safe_open_target(str(guide), opener)
             continue
         if not choice.isdigit() or not (
             1 <= int(choice) <= len(API_SPECS)
         ):
             print_fn("Opção inválida.")
             continue
-        spec = API_SPECS[int(choice) - 1]
-        print_fn("")
-        print_fn(f"{spec['name']} — {spec['usage']}")
-        print_fn(f"Licença: {spec['license']}")
-        print_fn(f"Limite grátis: {spec['free_limit']}")
-        print_fn(f"Obter chave: {spec['url']}")
-        for step in spec["steps"]:
-            print_fn(f"  - {step}")
-        try:
-            answer = str(
-                input_fn("Abrir a página da API? (s/N): ") or ""
-            ).strip().casefold()
-        except EOFError:
+        if not _configure_single_provider(
+            env_path,
+            mirror_path,
+            API_SPECS[int(choice) - 1],
+            values,
+            input_fn=input_fn,
+            print_fn=print_fn,
+            opener=opener,
+            http_get_fn=http_get_fn,
+        ):
             return 0
-        if answer in {"s", "sim", "y", "yes"}:
-            opener(str(spec["url"]))
-        current = str(values.get(str(spec["env_key"])) or "")
-        print_fn(
-            f"Atual ({spec['env_key']}): "
-            f"{mask_secret(current) if current else '[VAZIA]'}"
-        )
-        try:
-            raw = str(
-                input_fn(
-                    "Cole a chave (Enter mantém, LIMPAR apaga): "
-                )
-                or ""
-            )
-        except EOFError:
-            return 0
-        normalised = _normalise_key(raw)
-        if not raw.strip():
-            print_fn("Valor mantido.")
-            continue
-        if normalised.casefold() == "limpar":
-            _clear_key(env_path, mirror_path, str(spec["env_key"]))
-            print_fn(f"{spec['env_key']} removida.")
-            continue
-        _upsert_both(env_path, mirror_path, str(spec["env_key"]), normalised)
-        print_fn(
-            f"{spec['env_key']} salva: {mask_secret(normalised)}"
-        )
-        try:
-            answer = str(
-                input_fn("Testar a chave agora? (s/N): ") or ""
-            ).strip().casefold()
-        except EOFError:
-            return 0
-        if answer in {"s", "sim", "y", "yes"}:
-            result = test_provider_key(
-                str(spec["id"]),
-                normalised,
-                http_get_fn=http_get_fn,
-            )
-            print_fn(
-                f"{spec['id']}: {result['message']} "
-                f"(HTTP {result['status_code']})"
-            )
 
 
-def main(
-    argv: list[str] | None = None,
+def interactive_menu(
+    env_path: Path,
     *,
+    input_fn: Callable[[str], str] = input,
+    print_fn: Callable[[str], Any] = print,
+    open_fn: Callable[[str], Any] | None = None,
     http_get_fn: HttpGetFn | None = None,
+    mirror_path: Path | None = None,
 ) -> int:
+    try:
+        return _interactive_menu_impl(
+            env_path,
+            input_fn=input_fn,
+            print_fn=print_fn,
+            open_fn=open_fn,
+            http_get_fn=http_get_fn,
+            mirror_path=mirror_path,
+        )
+    except KeyboardInterrupt:
+        return 130
+    except BrokenPipeError:
+        return 0
+
+
+def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="configure_apis",
         description="Configura e testa as chaves de API do VF Studio",
@@ -635,8 +874,12 @@ def main(
             "apenas chaves conhecidas ausentes/vazias"
         ),
     )
-    args = parser.parse_args(argv)
-    load_workspace_env()
+    return parser
+
+
+def _resolve_env_paths(
+    args: argparse.Namespace,
+) -> tuple[Path, Path | None, Path | None]:
     mirror_path: Path | None = None
     fallback_path: Path | None = None
     if args.env_file:
@@ -647,105 +890,170 @@ def main(
         if local_env.is_file() and local_env != env_path:
             mirror_path = local_env
             fallback_path = local_env
+    return env_path, mirror_path, fallback_path
+
+
+def _import_legacy_payload(
+    args: argparse.Namespace,
+    env_path: Path,
+) -> dict[str, Any]:
+    if args.import_legacy == "__default__":
+        legacy_candidate = (
+            Path(__file__).resolve().parents[1]
+            / "Legado"
+            / "VF_Studio"
+            / ".env"
+        )
+    else:
+        legacy_candidate = Path(str(args.import_legacy)).expanduser()
+    return import_legacy_env(legacy_candidate, env_path=env_path)
+
+
+def _run_set_mode(
+    env_path: Path,
+    mirror_path: Path | None,
+    args: argparse.Namespace,
+) -> int:
+    key, separator, value = str(args.set_value).partition("=")
+    spec = _SPEC_BY_ENV_KEY.get(key.strip())
+    if not separator or spec is None:
+        print(
+            "Erro: use --set CHAVE=valor com uma das 6 chaves "
+            "suportadas."
+        )
+        return 1
+    normalised = _normalise_key(value)
+    _upsert_both(env_path, mirror_path, key.strip(), normalised)
+    print(
+        f"{key.strip()} salva em {env_path}: "
+        f"{mask_secret(normalised)}"
+    )
+    return 0
+
+
+def _run_unset_mode(
+    env_path: Path,
+    mirror_path: Path | None,
+    args: argparse.Namespace,
+) -> int:
+    spec = _SPEC_BY_ENV_KEY.get(str(args.unset_key).strip())
+    if spec is None:
+        print("Erro: chave não suportada para --unset.")
+        return 1
+    _clear_key(env_path, mirror_path, str(spec["env_key"]))
+    print(f"{spec['env_key']} removida de {env_path}.")
+    return 0
+
+
+def _run_open_mode(args: argparse.Namespace) -> int:
+    try:
+        spec = _spec_by_id(str(args.open_provider))
+    except ValueError:
+        print(f"Erro: provedor desconhecido: {args.open_provider}")
+        return 1
+    if not _safe_open_target(str(spec["url"]), webbrowser.open):
+        print(
+            f"Erro: URL insegura para abertura: {spec['url']}"
+        )
+        return 1
+    print(f"Abrindo {spec['url']}")
+    return 0
+
+
+def _run_test_mode(
+    env_path: Path,
+    mirror_path: Path | None,
+    args: argparse.Namespace,
+    http_get_fn: HttpGetFn | None,
+) -> int:
+    if args.test == "__all__":
+        selected = list(API_SPECS)
+        explicit = False
+    else:
+        try:
+            selected = [_spec_by_id(str(args.test))]
+        except ValueError:
+            print(f"Erro: provedor desconhecido: {args.test}")
+            return 1
+        explicit = True
+    values = _configured_values(env_path, mirror_path)
+    results = _test_providers_ordered(
+        selected,
+        values,
+        http_get_fn=http_get_fn,
+        timeout_sec=10.0,
+    )
+    result_by_id = {
+        str(spec["id"]): result for spec, result in results
+    }
+    tested_ok = True
+    tested_any = False
+    for spec in selected:
+        value = str(values.get(str(spec["env_key"])) or "")
+        if not value:
+            print(
+                f"{spec['id']}: chave_nao_configurada "
+                f"({spec['env_key']} vazia)"
+            )
+            if explicit:
+                return 1
+            continue
+        tested_any = True
+        result = result_by_id[str(spec["id"])]
+        print(
+            f"{spec['id']}: {result['message']} "
+            f"(HTTP {result['status_code']})"
+        )
+        if not result["ok"]:
+            tested_ok = False
+    return 0 if tested_ok and tested_any else 1
+
+
+def _main_impl(
+    argv: list[str] | None = None,
+    *,
+    http_get_fn: HttpGetFn | None = None,
+) -> int:
+    args = _build_parser().parse_args(argv)
+    load_workspace_env()
+    env_path, mirror_path, fallback_path = _resolve_env_paths(args)
 
     if args.import_legacy_auto:
         payload = import_legacy_auto(env_path=env_path)
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 0
-
     if args.import_legacy is not None:
-        if args.import_legacy == "__default__":
-            legacy_candidate = (
-                Path(__file__).resolve().parents[1]
-                / "Legado"
-                / "VF_Studio"
-                / ".env"
-            )
-        else:
-            legacy_candidate = Path(str(args.import_legacy)).expanduser()
-        payload = import_legacy_env(legacy_candidate, env_path=env_path)
+        payload = _import_legacy_payload(args, env_path)
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 0
 
     if args.set_value:
-        key, separator, value = str(args.set_value).partition("=")
-        spec = _SPEC_BY_ENV_KEY.get(key.strip())
-        if not separator or spec is None:
-            print(
-                "Erro: use --set CHAVE=valor com uma das 6 chaves "
-                "suportadas."
-            )
-            return 1
-        normalised = _normalise_key(value)
-        _upsert_both(env_path, mirror_path, key.strip(), normalised)
-        print(
-            f"{key.strip()} salva em {env_path}: "
-            f"{mask_secret(normalised)}"
-        )
-        return 0
-
+        return _run_set_mode(env_path, mirror_path, args)
     if args.unset_key:
-        spec = _SPEC_BY_ENV_KEY.get(str(args.unset_key).strip())
-        if spec is None:
-            print("Erro: chave não suportada para --unset.")
-            return 1
-        _clear_key(env_path, mirror_path, str(spec["env_key"]))
-        print(f"{spec['env_key']} removida de {env_path}.")
-        return 0
-
+        return _run_unset_mode(env_path, mirror_path, args)
     if args.open_provider:
-        try:
-            spec = _spec_by_id(str(args.open_provider))
-        except ValueError:
-            print(f"Erro: provedor desconhecido: {args.open_provider}")
-            return 1
-        webbrowser.open(str(spec["url"]))
-        print(f"Abrindo {spec['url']}")
-        return 0
-
+        return _run_open_mode(args)
     if args.test is not None:
-        if args.test == "__all__":
-            selected = list(API_SPECS)
-            explicit = False
-        else:
-            try:
-                selected = [_spec_by_id(str(args.test))]
-            except ValueError:
-                print(f"Erro: provedor desconhecido: {args.test}")
-                return 1
-            explicit = True
-        values = _configured_values(env_path, mirror_path)
-        tested_ok = True
-        tested_any = False
-        for spec in selected:
-            value = str(values.get(str(spec["env_key"])) or "")
-            if not value:
-                print(
-                    f"{spec['id']}: chave_nao_configurada "
-                    f"({spec['env_key']} vazia)"
-                )
-                if explicit:
-                    return 1
-                continue
-            tested_any = True
-            result = test_provider_key(
-                str(spec["id"]), value, http_get_fn=http_get_fn
-            )
-            print(
-                f"{spec['id']}: {result['message']} "
-                f"(HTTP {result['status_code']})"
-            )
-            if not result["ok"]:
-                tested_ok = False
-        return 0 if tested_ok and tested_any else 1
-
+        return _run_test_mode(env_path, mirror_path, args, http_get_fn)
     if args.status:
         _print_status_table(env_path, fallback_path)
         return 0
-
     return interactive_menu(
         env_path, http_get_fn=http_get_fn, mirror_path=mirror_path
     )
+
+
+def main(
+    argv: list[str] | None = None,
+    *,
+    http_get_fn: HttpGetFn | None = None,
+) -> int:
+    try:
+        return _main_impl(argv, http_get_fn=http_get_fn)
+    except KeyboardInterrupt:
+        return 130
+    except BrokenPipeError:
+        return 0
 
 
 if __name__ == "__main__":

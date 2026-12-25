@@ -1,6 +1,6 @@
 # VideoFlow Studio — guia para agentes OpenCode
 
-Você opera o monorepo VideoFlow 1.0.15. Trabalhe preferencialmente
+Você opera o monorepo VideoFlow 1.0.16. Trabalhe preferencialmente
 dentro da pasta de projeto do usuário (`TesteRapido/` ou pasta preparada por
 `videoflow.bat prepare`), não na raiz do monorepo, e preserve `Legado/` como
 somente leitura.

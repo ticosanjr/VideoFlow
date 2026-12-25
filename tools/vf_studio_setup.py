@@ -1,4 +1,4 @@
-"""Unified VideoFlow 1.0.15 setup, registry and local OpenCode preparer.
+"""Unified VideoFlow 1.0.16 setup, registry and local OpenCode preparer.
 
 The script is intentionally stdlib-only so it can run directly with
 ``uv run --no-project python tools/vf_studio_setup.py ...`` before the
@@ -12,12 +12,15 @@ and creates ``TesteRapido/`` automatically.
 from __future__ import annotations
 
 import argparse
+import hashlib
+import inspect
 import json
 import os
 import shutil
 import subprocess
 import time
 from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -158,6 +161,47 @@ def _runner(runner: Runner | None) -> Runner:
     return runner or subprocess.run
 
 
+def _accepts_keyword(fn: Callable[..., Any], keyword: str) -> bool:
+    try:
+        signature = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return True
+    parameters = signature.parameters
+    if keyword in parameters:
+        return True
+    return any(
+        parameter.kind == inspect.Parameter.VAR_KEYWORD
+        for parameter in parameters.values()
+    )
+
+
+def _invoke_runner(
+    runner: Runner | None,
+    command: list[str],
+    *,
+    timeout: float | None = None,
+    cwd: Path | None = None,
+) -> Any:
+    callable_obj = _runner(runner)
+    kwargs: dict[str, Any] = {}
+    if _accepts_keyword(callable_obj, "check"):
+        kwargs["check"] = True
+    if timeout is not None and _accepts_keyword(callable_obj, "timeout"):
+        kwargs["timeout"] = timeout
+    if cwd is not None and _accepts_keyword(callable_obj, "cwd"):
+        kwargs["cwd"] = cwd
+    result = callable_obj(command, **kwargs)
+    returncode = getattr(result, "returncode", 0)
+    if isinstance(returncode, int) and returncode != 0:
+        raise subprocess.CalledProcessError(
+            returncode,
+            command,
+            output=getattr(result, "stdout", None),
+            stderr=getattr(result, "stderr", None),
+        )
+    return result
+
+
 def _find_package(registry: Mapping[str, Any], name: str) -> dict[str, Any] | None:
     for package in registry.get("packages", []):
         if isinstance(package, Mapping) and package.get("name") == name:
@@ -165,33 +209,128 @@ def _find_package(registry: Mapping[str, Any], name: str) -> dict[str, Any] | No
     return None
 
 
+def compute_install_stamp(root: Path, *, lite: bool) -> str:
+    """Calcula o hash determinístico do estado de dependências do workspace."""
+    base = Path(root)
+    digest = hashlib.sha256()
+    mode = "lite" if lite else "full"
+    digest.update(f"vf_install_stamp:v2\nmode={mode}\n".encode())
+    pyproject = base / "pyproject.toml"
+    if pyproject.is_file():
+        digest.update(b"pyproject.toml\n")
+        digest.update(pyproject.read_bytes())
+        digest.update(b"\n")
+    for path in sorted((base / "packages").glob("*/pyproject.toml")):
+        relative = path.relative_to(base).as_posix().encode("utf-8")
+        digest.update(relative + b"\n")
+        digest.update(path.read_bytes())
+        digest.update(b"\n")
+    lock = base / "uv.lock"
+    if lock.is_file():
+        digest.update(b"uv.lock\n")
+        digest.update(lock.read_bytes())
+        digest.update(b"\n")
+    return digest.hexdigest()
+
+
+def venv_python_path(root: Path) -> Path:
+    base = Path(root)
+    if os.name == "nt":
+        return base / ".venv" / "Scripts" / "python.exe"
+    return base / ".venv" / "bin" / "python"
+
+
+def is_install_stamp_valid(root: Path, *, lite: bool) -> bool:
+    base = Path(root)
+    stamp_path = base / ".venv" / ".vf_install_stamp"
+    if not venv_python_path(base).is_file() or not stamp_path.is_file():
+        return False
+    try:
+        content = stamp_path.read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeDecodeError):
+        return False
+    return content == compute_install_stamp(base, lite=lite)
+
+
+def write_install_stamp(root: Path, *, lite: bool) -> Path:
+    base = Path(root)
+    stamp_path = base / ".venv" / ".vf_install_stamp"
+    _write_text_atomic(stamp_path, compute_install_stamp(base, lite=lite) + "\n")
+    return stamp_path
+
+
+def sync_workspace(
+    root: Path | None = None,
+    *,
+    runner: Runner | None = None,
+    lite: bool = False,
+    force: bool = False,
+    dry_run: bool = False,
+    timeout_sec: float = 1800.0,
+) -> dict[str, Any]:
+    """Sincroniza o workspace uma única vez com stamp SHA-256 idempotente."""
+    base = Path(root) if root is not None else workspace_root()
+    uv = _uv()
+    if lite:
+        command = [uv, "sync", "--all-packages", "--all-groups"]
+    else:
+        command = [
+            uv,
+            "sync",
+            "--all-packages",
+            "--all-extras",
+            "--all-groups",
+        ]
+    expected_stamp = compute_install_stamp(base, lite=lite)
+    if not force and is_install_stamp_valid(base, lite=lite):
+        return {
+            "skipped": True,
+            "stamp_hit": True,
+            "command": command,
+            "stamp": expected_stamp,
+        }
+    if not dry_run:
+        try:
+            _invoke_runner(
+                runner,
+                command,
+                timeout=timeout_sec,
+                cwd=base,
+            )
+        except (
+            subprocess.CalledProcessError,
+            subprocess.TimeoutExpired,
+            OSError,
+        ) as exc:
+            raise SetupError(f"sync_failed: {exc}") from exc
+        write_install_stamp(base, lite=lite)
+    return {
+        "skipped": False,
+        "stamp_hit": False,
+        "command": command,
+        "stamp": expected_stamp,
+        "dry_run": dry_run,
+    }
+
+
 def sync_packages(
     root: Path | None = None,
     *,
     runner: Runner | None = None,
     lite: bool = False,
+    force: bool = False,
     dry_run: bool = False,
 ) -> list[list[str]]:
-    base = Path(root) if root is not None else workspace_root()
-    registry = load_registry(base)
-    uv = _uv()
-    commands: list[list[str]] = []
-    for package in registry.get("packages", []):
-        if not isinstance(package, Mapping):
-            continue
-        project = _resolve_package_dir(base, str(package["path"]))
-        extras = _effective_extras(package.get("extras", []), lite=lite)
-        command = [
-            uv,
-            "sync",
-            "--project",
-            str(project),
-            *_extras_args(extras),
-        ]
-        commands.append(command)
-        if not dry_run:
-            _runner(runner)(command, check=True)
-    return commands
+    result = sync_workspace(
+        root,
+        runner=runner,
+        lite=lite,
+        force=force,
+        dry_run=dry_run,
+    )
+    if result.get("stamp_hit") and not dry_run:
+        return []
+    return [list(result["command"])]
 
 
 def health_packages(
@@ -201,6 +340,7 @@ def health_packages(
     lite: bool = False,
     dry_run: bool = False,
     strict: bool = True,
+    max_workers: int = 4,
 ) -> list[list[str]]:
     base = Path(root) if root is not None else workspace_root()
     registry = load_registry(base)
@@ -225,18 +365,48 @@ def health_packages(
             *[str(item) for item in health_args],
         ]
         commands.append(command)
-        if dry_run:
-            continue
-        try:
-            _runner(runner)(command, check=True)
-        except Exception:  # noqa: BLE001 - strict/lite mode decide below
-            if strict:
-                raise
+    if dry_run or len(commands) <= 1:
+        if not dry_run:
+            for command in commands:
+                try:
+                    _invoke_runner(runner, command, timeout=60.0)
+                except Exception:  # noqa: BLE001 - strict/lite mode decide below
+                    if strict:
+                        raise
+        return commands
+    workers = min(max(1, int(max_workers)), len(commands))
+    with ThreadPoolExecutor(max_workers=workers) as executor:
+        futures = [
+            executor.submit(
+                _invoke_runner,
+                runner,
+                command,
+                timeout=60.0,
+            )
+            for command in commands
+        ]
+        errors: list[Exception] = []
+        for future in futures:
+            try:
+                future.result()
+            except Exception as exc:  # noqa: BLE001 - strict decides below
+                errors.append(exc)
+        if strict and errors:
+            raise errors[0]
     return commands
 
 
 def playwright_command(root: Path | None = None) -> list[str]:
     base = Path(root) if root is not None else workspace_root()
+    python_path = venv_python_path(base)
+    if python_path.is_file():
+        return [
+            str(python_path),
+            "-m",
+            "playwright",
+            "install",
+            "chromium",
+        ]
     registry = load_registry(base)
     package = _find_package(registry, "vf-mograph")
     if package is None:
@@ -255,26 +425,74 @@ def playwright_command(root: Path | None = None) -> list[str]:
     ]
 
 
+def find_cached_chromium() -> Path | None:
+    """Procura um Chromium já instalado nos caches conhecidos do Playwright."""
+    roots: list[Path] = []
+    browsers_path = os.environ.get("PLAYWRIGHT_BROWSERS_PATH", "").strip()
+    if browsers_path:
+        roots.append(Path(browsers_path).expanduser())
+    local_appdata = os.environ.get("LOCALAPPDATA", "").strip()
+    if local_appdata:
+        roots.append(Path(local_appdata).expanduser() / "ms-playwright")
+    user_profile = os.environ.get("USERPROFILE", "").strip()
+    if user_profile:
+        roots.append(
+            Path(user_profile).expanduser() / "AppData" / "Local" / "ms-playwright"
+        )
+    roots.append(Path.home() / ".cache" / "ms-playwright")
+    patterns = (
+        "chrome-win*/chrome.exe",
+        "chrome-linux*/chrome",
+        "chrome-mac*/**/Chromium",
+        "chrome-mac*/**/Google Chrome for Testing",
+        "chrome-mac*/**/chrome",
+    )
+    for root in roots:
+        if not root.is_dir():
+            continue
+        for chromium in sorted(root.glob("chromium-*")):
+            if not chromium.is_dir():
+                continue
+            for pattern in patterns:
+                for candidate in sorted(chromium.glob(pattern)):
+                    if candidate.is_file():
+                        return candidate
+    return None
+
+
 def install_chromium(
     root: Path | None = None,
     *,
     runner: Runner | None = None,
+    force: bool = False,
     dry_run: bool = False,
+    timeout_sec: float = 600.0,
 ) -> list[str]:
+    if not force and not dry_run and find_cached_chromium() is not None:
+        return []
     command = playwright_command(root)
     if not dry_run:
-        _runner(runner)(command, check=True)
+        try:
+            _invoke_runner(runner, command, timeout=timeout_sec)
+        except (
+            subprocess.CalledProcessError,
+            subprocess.TimeoutExpired,
+            OSError,
+        ) as exc:
+            raise SetupError(f"chromium_install_failed: {exc}") from exc
     return command
 
 
 def _global_config_dirs() -> list[Path]:
     roots: list[Path] = [(Path.home() / ".config" / "opencode").resolve()]
-    xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
-    if xdg:
-        roots.append((Path(xdg).expanduser() / "opencode").resolve())
-    appdata = os.environ.get("APPDATA", "").strip()
-    if appdata:
-        roots.append((Path(appdata).expanduser() / "opencode").resolve())
+    for env_name in (
+        "XDG_CONFIG_HOME",
+        "APPDATA",
+        "LOCALAPPDATA",
+    ):
+        raw = os.environ.get(env_name, "").strip()
+        if raw:
+            roots.append((Path(raw).expanduser() / "opencode").resolve())
     deduped: list[Path] = []
     for root in roots:
         if root not in deduped:
@@ -284,8 +502,12 @@ def _global_config_dirs() -> list[Path]:
 
 def _is_global(target: Path) -> bool:
     resolved = Path(target).expanduser().resolve()
+    resolved_key = os.path.normcase(str(resolved))
     for global_dir in _global_config_dirs():
-        if resolved == global_dir or global_dir in resolved.parents:
+        global_key = os.path.normcase(str(global_dir))
+        if resolved_key == global_key or resolved_key.startswith(
+            global_key + os.sep
+        ):
             return True
     return False
 
@@ -354,6 +576,61 @@ def _prune_stale_workspace_mcps(
             mcp_config.pop(name, None)
 
 
+def _replace_with_retries(temporary: Path, target: Path) -> None:
+    delays = (0.02, 0.05, 0.10, 0.20, 0.40)
+    for attempt in range(len(delays) + 1):
+        try:
+            os.replace(temporary, target)
+            return
+        except PermissionError:
+            if attempt >= len(delays):
+                raise
+            time.sleep(delays[attempt])
+
+
+def _write_text_atomic(
+    path: Path,
+    text: str,
+    *,
+    encoding: str = "utf-8",
+    skip_if_unchanged: bool = True,
+) -> None:
+    target = Path(path)
+    if skip_if_unchanged and target.is_file():
+        try:
+            if target.read_bytes() == text.encode(encoding):
+                return
+        except OSError:
+            pass
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temporary = target.with_name(f".{target.name}.{uuid4().hex}.tmp")
+    try:
+        temporary.write_text(text, encoding=encoding)
+        _replace_with_retries(temporary, target)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _copy_if_changed(source: Path, destination: Path) -> bool:
+    src = Path(source)
+    dst = Path(destination)
+    source_bytes = src.read_bytes()
+    if dst.is_file():
+        try:
+            if dst.read_bytes() == source_bytes:
+                return False
+        except OSError:
+            pass
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    temporary = dst.with_name(f".{dst.name}.{uuid4().hex}.tmp")
+    try:
+        shutil.copy2(src, temporary)
+        _replace_with_retries(temporary, dst)
+    finally:
+        temporary.unlink(missing_ok=True)
+    return True
+
+
 def _write_config(path: Path, payload: dict[str, Any]) -> None:
     target = Path(path)
     had_bom = False
@@ -361,23 +638,11 @@ def _write_config(path: Path, payload: dict[str, Any]) -> None:
         had_bom = target.is_file() and target.read_bytes()[:3] == b"\xef\xbb\xbf"
     except OSError:
         had_bom = False
-    temporary = target.with_name(f".{target.name}.{uuid4().hex}.tmp")
-    try:
-        temporary.write_text(
-            json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8-sig" if had_bom else "utf-8",
-        )
-        delays = (0.02, 0.05, 0.10, 0.20, 0.40)
-        for attempt in range(len(delays) + 1):
-            try:
-                os.replace(temporary, target)
-                break
-            except PermissionError:
-                if attempt >= len(delays):
-                    raise
-                time.sleep(delays[attempt])
-    finally:
-        temporary.unlink(missing_ok=True)
+    _write_text_atomic(
+        target,
+        json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8-sig" if had_bom else "utf-8",
+    )
 
 
 def _mcp_command(
@@ -404,9 +669,9 @@ def _combined_agents(
     recipes: Sequence[Mapping[str, Any]] | None = None,
 ) -> str:
     lines = [
-        "# VideoFlow 1.0.15 — MCPs locais",
+        "# VideoFlow 1.0.16 — MCPs locais",
         "",
-        "Esta pasta reúne os MCPs do workspace VideoFlow 1.0.15:",
+        "Esta pasta reúne os MCPs do workspace VideoFlow 1.0.16:",
         "",
     ]
     for mcp in mcps:
@@ -445,36 +710,27 @@ def _install_resultados_command(
     commands_dir = target / ".opencode" / "commands"
     commands_dir.mkdir(parents=True, exist_ok=True)
     destination = commands_dir / "resultados.md"
-    destination.write_text(body, encoding="utf-8")
+    _write_text_atomic(destination, body)
     mirror_dir = target / ".opencode" / "command"
     mirror_dir.mkdir(parents=True, exist_ok=True)
     mirror = mirror_dir / "resultados.md"
-    mirror.write_text(body, encoding="utf-8")
+    _write_text_atomic(mirror, body)
     return destination.resolve(), mirror.resolve()
 
 
-def register_mcps(
-    target_dir: str | Path,
+def _select_and_validate_mcps(
+    base: Path,
+    registry: Mapping[str, Any],
     *,
-    root: Path | None = None,
-    create: bool = False,
     mcp_names: Sequence[str] | None = None,
     profile: str | None = None,
-    lite: bool = False,
-    dry_run: bool = False,
-) -> dict[str, Any]:
-    base = Path(root) if root is not None else workspace_root()
-    target = Path(target_dir).expanduser().resolve()
-    if _is_global(target):
-        raise SetupError("global_config_forbidden")
-    if target.exists() and not target.is_dir():
-        raise SetupError(f"target is not a directory: {target}")
-    if not target.exists() and not create and not dry_run:
-        raise SetupError(f"target directory does not exist: {target}")
-
-    registry = load_registry(base)
+) -> tuple[list[dict[str, Any]], dict[str, Path], list[str], str]:
     resolved_profile = profile or "all"
-    mcps_raw = [dict(item) for item in registry.get("mcps", []) if isinstance(item, Mapping)]
+    mcps_raw = [
+        dict(item)
+        for item in registry.get("mcps", [])
+        if isinstance(item, Mapping)
+    ]
     names_in_registry = [str(mcp.get("name") or "") for mcp in mcps_raw]
     if mcp_names is not None:
         selected_names: list[str] | None = [str(name) for name in mcp_names]
@@ -513,10 +769,13 @@ def register_mcps(
     expected_names = [str(mcp["name"]) for mcp in selected]
     if {str(mcp["name"]) for mcp in available} != set(expected_names):
         raise SetupError("missing_registered_mcp")
+    return available, project_dirs, expected_names, resolved_profile
 
-    if not target.exists() and not dry_run:
-        target.mkdir(parents=True, exist_ok=True)
 
+def _collect_recipe_entries(
+    base: Path,
+    registry: Mapping[str, Any],
+) -> list[dict[str, str]]:
     recipe_entries: list[dict[str, str]] = []
     for recipe in registry.get("recipes") or []:
         if not isinstance(recipe, Mapping):
@@ -535,53 +794,51 @@ def register_mcps(
                 "description": str(recipe.get("description") or name),
             }
         )
+    return recipe_entries
 
-    config_path = target / "opencode.json"
+
+def _plan_mcp_entries(
+    base: Path,
+    available: Sequence[Mapping[str, Any]],
+    project_dirs: Mapping[str, Path],
+    *,
+    lite: bool,
+) -> dict[str, Any]:
     plan_entries: dict[str, Any] = {}
-    if dry_run:
-        for mcp in available:
-            name = str(mcp["name"])
-            plan_entries[name] = {
-                "type": "local",
-                "command": _mcp_command(
-                    base,
-                    mcp,
-                    project_dir=project_dirs[name],
-                    lite=lite,
-                ),
-                "enabled": True,
-                "environment": {
-                    "PYTHONUTF8": "1",
-                    "PYTHONIOENCODING": "utf-8",
-                },
-            }
-        return {
-            "ok": True,
-            "dry_run": True,
-            "target_dir": str(target),
-            "opencode_json": str(config_path.resolve()),
-            "backup": None,
-            "mcps": expected_names,
-            "profile": resolved_profile,
-            "command_entries": plan_entries,
-            "agents_md": None,
-            "guides": [],
-            "recipes": recipe_entries,
-            "resultados_command": str(
-                (target / ".opencode" / "commands" / "resultados.md").resolve()
+    for mcp in available:
+        name = str(mcp["name"])
+        plan_entries[name] = {
+            "type": "local",
+            "command": _mcp_command(
+                base,
+                mcp,
+                project_dir=project_dirs[name],
+                lite=lite,
             ),
-            "resultados_command_mirror": str(
-                (target / ".opencode" / "command" / "resultados.md").resolve()
-            ),
-            "warnings": [] if available else ["no_mcp_present"],
+            "enabled": True,
+            "environment": {
+                "PYTHONUTF8": "1",
+                "PYTHONIOENCODING": "utf-8",
+            },
         }
+    return plan_entries
 
+
+def _write_opencode_mcps(
+    target: Path,
+    base: Path,
+    registry: Mapping[str, Any],
+    available: Sequence[Mapping[str, Any]],
+    project_dirs: Mapping[str, Path],
+    *,
+    lite: bool,
+) -> str | None:
+    config_path = target / "opencode.json"
     backup_path = target / "opencode.json.bak"
-    backup: str | None = None
+    previous_bytes: bytes | None = None
     if config_path.is_file():
         payload = _read_config(config_path)
-        shutil.copy2(config_path, backup_path)
-        backup = str(backup_path.resolve())
+        previous_bytes = config_path.read_bytes()
     else:
         payload = {
             "$schema": "https://opencode.ai/config.json",
@@ -617,14 +874,42 @@ def register_mcps(
             }
         )
         mcp_config[name] = entry
+    had_bom = (
+        previous_bytes is not None
+        and previous_bytes[:3] == b"\xef\xbb\xbf"
+    )
+    new_bytes = (
+        json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+    ).encode("utf-8-sig" if had_bom else "utf-8")
+    if previous_bytes is not None and new_bytes != previous_bytes:
+        _copy_if_changed(config_path, backup_path)
+    backup = (
+        str(backup_path.resolve())
+        if previous_bytes is not None and backup_path.is_file()
+        else None
+    )
     _write_config(config_path, payload)
     written = _read_config(config_path)
     written_mcp = written.get("mcp")
+    expected_names = [str(mcp["name"]) for mcp in available]
     if not isinstance(written_mcp, dict) or any(
         name not in written_mcp for name in expected_names
     ):
         raise SetupError("missing_registered_mcp")
+    return backup
 
+
+def _install_guides_and_recipes(
+    target: Path,
+    base: Path,
+    available: Sequence[Mapping[str, Any]],
+    project_dirs: Mapping[str, Path],
+    recipe_entries: Sequence[Mapping[str, str]],
+) -> tuple[
+    list[str],
+    list[dict[str, Any]],
+    tuple[Path, Path],
+]:
     guides_dir = target / "MCP_GUIDES"
     guides: list[str] = []
     for mcp in available:
@@ -632,7 +917,7 @@ def register_mcps(
         guide = _guide_source_path(base, mcp, project_dirs[name])
         guides_dir.mkdir(parents=True, exist_ok=True)
         destination = guides_dir / f"{name}-AGENTS.md"
-        shutil.copyfile(guide, destination)
+        _write_text_atomic(destination, guide.read_text(encoding="utf-8"))
         guides.append(str(destination.resolve()))
 
     installed_recipes: list[dict[str, Any]] = []
@@ -641,19 +926,19 @@ def register_mcps(
         source = Path(recipe["source"])
         guides_dir.mkdir(parents=True, exist_ok=True)
         guide_dest = guides_dir / f"{name}.md"
-        shutil.copyfile(source, guide_dest)
+        body = source.read_text(encoding="utf-8")
+        _write_text_atomic(guide_dest, body)
         commands_dir = target / ".opencode" / "commands"
         commands_dir.mkdir(parents=True, exist_ok=True)
         command_dest = commands_dir / f"{name}.md"
-        body = source.read_text(encoding="utf-8")
         command_body = (
             f"---\ndescription: {recipe['description']}\n---\n\n{body}"
         )
-        command_dest.write_text(command_body, encoding="utf-8")
+        _write_text_atomic(command_dest, command_body)
         command_mirror_dir = target / ".opencode" / "command"
         command_mirror_dir.mkdir(parents=True, exist_ok=True)
         command_mirror = command_mirror_dir / f"{name}.md"
-        command_mirror.write_text(command_body, encoding="utf-8")
+        _write_text_atomic(command_mirror, command_body)
         installed_recipes.append(
             {
                 "name": name,
@@ -662,21 +947,101 @@ def register_mcps(
                 "command_mirror": str(command_mirror.resolve()),
             }
         )
-
     resultado_command, resultado_mirror = _install_resultados_command(
         base,
         target,
     )
+    return guides, installed_recipes, (resultado_command, resultado_mirror)
 
+
+def _validate_register_target(
+    target_dir: str | Path,
+    *,
+    root: Path | None,
+    create: bool,
+    dry_run: bool,
+) -> tuple[Path, Path]:
+    base = Path(root) if root is not None else workspace_root()
+    if not str(target_dir or "").strip():
+        raise SetupError("invalid_target_dir")
+    target = Path(target_dir).expanduser().resolve()
+    if _is_global(target):
+        raise SetupError("global_config_forbidden")
+    if target.exists() and not target.is_dir():
+        raise SetupError(f"target is not a directory: {target}")
+    if not target.exists() and not create and not dry_run:
+        raise SetupError(f"target directory does not exist: {target}")
+    return base, target
+
+
+def _dry_run_mcp_summary(
+    base: Path,
+    target: Path,
+    config_path: Path,
+    *,
+    available: Sequence[Mapping[str, Any]],
+    project_dirs: Mapping[str, Path],
+    expected_names: Sequence[str],
+    resolved_profile: str,
+    recipe_entries: Sequence[Mapping[str, str]],
+    lite: bool,
+) -> dict[str, Any]:
+    return {
+        "ok": True,
+        "dry_run": True,
+        "target_dir": str(target),
+        "opencode_json": str(config_path.resolve()),
+        "backup": None,
+        "mcps": expected_names,
+        "profile": resolved_profile,
+        "command_entries": _plan_mcp_entries(
+            base,
+            available,
+            project_dirs,
+            lite=lite,
+        ),
+        "agents_md": None,
+        "guides": [],
+        "recipes": recipe_entries,
+        "resultados_command": str(
+            (target / ".opencode" / "commands" / "resultados.md").resolve()
+        ),
+        "resultados_command_mirror": str(
+            (target / ".opencode" / "command" / "resultados.md").resolve()
+        ),
+        "warnings": [] if available else ["no_mcp_present"],
+    }
+
+
+def _ensure_agents_guide(
+    target: Path,
+    available: Sequence[Mapping[str, Any]],
+    installed_recipes: Sequence[Mapping[str, Any]],
+) -> str | None:
     agents_path = target / "AGENTS.md"
     agents_created: str | None = None
     if available and not agents_path.exists():
-        agents_path.write_text(
+        _write_text_atomic(
+            agents_path,
             _combined_agents(available, installed_recipes),
-            encoding="utf-8",
         )
         agents_created = str(agents_path.resolve())
+    return agents_created
 
+
+def _registered_mcp_summary(
+    target: Path,
+    config_path: Path,
+    *,
+    backup: str | None,
+    expected_names: Sequence[str],
+    resolved_profile: str,
+    agents_created: str | None,
+    guides: Sequence[str],
+    installed_recipes: Sequence[Mapping[str, Any]],
+    resultado_paths: tuple[Path, Path],
+    available: Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
     return {
         "ok": True,
         "dry_run": False,
@@ -688,10 +1053,68 @@ def register_mcps(
         "agents_md": agents_created,
         "guides": guides,
         "recipes": installed_recipes,
-        "resultados_command": str(resultado_command),
-        "resultados_command_mirror": str(resultado_mirror),
+        "resultados_command": str(resultado_paths[0]),
+        "resultados_command_mirror": str(resultado_paths[1]),
         "warnings": [] if available else ["no_mcp_present"],
     }
+
+
+def register_mcps(
+    target_dir: str | Path,
+    *,
+    root: Path | None = None,
+    create: bool = False,
+    mcp_names: Sequence[str] | None = None,
+    profile: str | None = None,
+    lite: bool = False,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    base, target = _validate_register_target(
+        target_dir, root=root, create=create, dry_run=dry_run
+    )
+    registry = load_registry(base)
+    available, project_dirs, expected_names, resolved_profile = (
+        _select_and_validate_mcps(
+            base, registry, mcp_names=mcp_names, profile=profile
+        )
+    )
+    if not target.exists() and not dry_run:
+        target.mkdir(parents=True, exist_ok=True)
+    recipe_entries = _collect_recipe_entries(base, registry)
+    config_path = target / "opencode.json"
+    if dry_run:
+        return _dry_run_mcp_summary(
+            base,
+            target,
+            config_path,
+            available=available,
+            project_dirs=project_dirs,
+            expected_names=expected_names,
+            resolved_profile=resolved_profile,
+            recipe_entries=recipe_entries,
+            lite=lite,
+        )
+    backup = _write_opencode_mcps(
+        target, base, registry, available, project_dirs, lite=lite
+    )
+    guides, installed_recipes, resultado_paths = _install_guides_and_recipes(
+        target, base, available, project_dirs, recipe_entries
+    )
+    agents_created = _ensure_agents_guide(
+        target, available, installed_recipes
+    )
+    return _registered_mcp_summary(
+        target,
+        config_path,
+        backup=backup,
+        expected_names=expected_names,
+        resolved_profile=resolved_profile,
+        agents_created=agents_created,
+        guides=guides,
+        installed_recipes=installed_recipes,
+        resultado_paths=resultado_paths,
+        available=available,
+    )
 
 
 def create_quick_test(
@@ -721,24 +1144,25 @@ def create_quick_test(
     vault_seed.mkdir(parents=True, exist_ok=True)
     seed_readme = vault_seed / "LEIA-ME.txt"
     if not seed_readme.exists():
-        seed_readme.write_text(
+        _write_text_atomic(
+            seed_readme,
             "\n".join(
                 [
-                    "vault_seed do VideoFlow 1.0.15",
+                    "vault_seed do VideoFlow 1.0.16",
                     "",
                     "Coloque aqui assets locais (vídeos, fotos, SFX, músicas)",
                     "para ingerir no vf-vault durante o teste/showcase.",
                     "",
                 ]
             ),
-            encoding="utf-8",
         )
     readme = target / "LEIA-ME.txt"
     if not readme.exists():
-        readme.write_text(
+        _write_text_atomic(
+            readme,
             "\n".join(
                 [
-                    "TesteRapido do VideoFlow 1.0.15",
+                    "TesteRapido do VideoFlow 1.0.16",
                     "",
                     "Abra o OpenCode nesta pasta para testar os MCPs.",
                     "Config local: opencode.json | Guias: MCP_GUIDES/",
@@ -747,8 +1171,8 @@ def create_quick_test(
                     "digite /teste-completo (ou rode `videoflow.bat "
                     "test-quick`).",
                     "Comando instalado: .opencode/commands/teste-completo.md",
-                    "Também disponível: /testar-vf-decupp "
-                    "(.opencode/commands/testar-vf-decupp.md)",
+                    "Também disponível: /testar-vf-decup "
+                    "(.opencode/commands/testar-vf-decup.md)",
                     "Espelho compatível: .opencode/command/*.md",
                     "Seed local do Vault: vault_seed/",
                     "",
@@ -764,7 +1188,6 @@ def create_quick_test(
                     "",
                 ]
             ),
-            encoding="utf-8",
         )
     summary["quick_test_dir"] = str(target.resolve())
     summary["readme"] = str(readme.resolve())
@@ -780,18 +1203,29 @@ def install_all(
     quick_test: bool = True,
     lite: bool = False,
     dry_run: bool = False,
+    force: bool = False,
+    skip_health: bool = False,
 ) -> dict[str, Any]:
     base = Path(root) if root is not None else workspace_root()
-    synced = sync_packages(base, runner=runner, lite=lite, dry_run=dry_run)
-    browser_command = playwright_command(base)
-    if not dry_run:
-        install_chromium(base, runner=runner, dry_run=False)
-    checked = health_packages(
+    synced = sync_packages(
+        base, runner=runner, lite=lite, dry_run=dry_run, force=force
+    )
+    browser_command = install_chromium(
         base,
         runner=runner,
-        lite=lite,
+        force=force,
         dry_run=dry_run,
-        strict=not lite,
+    )
+    checked = (
+        []
+        if skip_health
+        else health_packages(
+            base,
+            runner=runner,
+            lite=lite,
+            dry_run=dry_run,
+            strict=not lite,
+        )
     )
     summary: dict[str, Any] = {
         "ok": True,
@@ -802,6 +1236,8 @@ def install_all(
         "browser_install": browser_command,
         "health": checked,
     }
+    if skip_health:
+        summary["health_skipped"] = True
     if quick_test:
         summary["quick_test"] = create_quick_test(
             base,
@@ -822,13 +1258,22 @@ def prepare_folder(
     profile: str | None = None,
     lite: bool = False,
     dry_run: bool = False,
+    force: bool = False,
 ) -> dict[str, Any]:
     base = Path(root) if root is not None else workspace_root()
+    if not str(target_dir or "").strip():
+        raise SetupError("invalid_target_dir")
     target = Path(target_dir).expanduser().resolve()
     if _is_global(target):
         raise SetupError("global_config_forbidden")
     synced = (
-        sync_packages(base, runner=runner, lite=lite, dry_run=dry_run)
+        sync_packages(
+            base,
+            runner=runner,
+            lite=lite,
+            dry_run=dry_run,
+            force=force,
+        )
         if sync
         else []
     )
@@ -845,14 +1290,11 @@ def prepare_folder(
     return summary
 
 
-def health_dry_run(
-    root: Path | None = None,
-    *,
-    lite: bool = False,
-) -> dict[str, Any]:
-    base = Path(root) if root is not None else workspace_root()
-    registry = load_registry(base)
-    missing: list[str] = []
+def _health_dry_run_packages(
+    base: Path,
+    registry: Mapping[str, Any],
+    missing: list[str],
+) -> list[str]:
     package_names: list[str] = []
     for package in registry.get("packages", []):
         if not isinstance(package, Mapping):
@@ -866,6 +1308,14 @@ def health_dry_run(
             continue
         if not (project / "pyproject.toml").is_file():
             missing.append(f"missing_pyproject:{name}")
+    return package_names
+
+
+def _health_dry_run_mcps(
+    base: Path,
+    registry: Mapping[str, Any],
+    missing: list[str],
+) -> list[str]:
     mcp_names: list[str] = []
     for mcp in registry.get("mcps", []):
         if not isinstance(mcp, Mapping):
@@ -880,6 +1330,15 @@ def health_dry_run(
         guide = _guide_source_path(base, mcp, project)
         if not guide.is_file():
             missing.append(f"missing_guide:{name}")
+    return mcp_names
+
+
+def _health_dry_run_recipes_profiles(
+    base: Path,
+    registry: Mapping[str, Any],
+    mcp_names: Sequence[str],
+    missing: list[str],
+) -> tuple[list[str], dict[str, Any]]:
     recipe_names: list[str] = []
     for recipe in registry.get("recipes") or []:
         if not isinstance(recipe, Mapping):
@@ -899,6 +1358,22 @@ def health_dry_run(
         for name in names:
             if str(name) not in mcp_names:
                 missing.append(f"profile_unknown_mcp:{profile_name}:{name}")
+    return recipe_names, profiles
+
+
+def health_dry_run(
+    root: Path | None = None,
+    *,
+    lite: bool = False,
+) -> dict[str, Any]:
+    base = Path(root) if root is not None else workspace_root()
+    registry = load_registry(base)
+    missing: list[str] = []
+    package_names = _health_dry_run_packages(base, registry, missing)
+    mcp_names = _health_dry_run_mcps(base, registry, missing)
+    recipe_names, profiles = _health_dry_run_recipes_profiles(
+        base, registry, mcp_names, missing
+    )
     try:
         commands = health_packages(
             base,
@@ -932,6 +1407,8 @@ def main(argv: list[str] | None = None) -> int:
     install_parser.add_argument("--no-quick-test", action="store_true")
     install_parser.add_argument("--dry-run", action="store_true")
     install_parser.add_argument("--lite", action="store_true")
+    install_parser.add_argument("--force", action="store_true")
+    install_parser.add_argument("--skip-health", action="store_true")
 
     prepare_parser = subparsers.add_parser("prepare")
     prepare_parser.add_argument("target_dir")
@@ -940,10 +1417,20 @@ def main(argv: list[str] | None = None) -> int:
     prepare_parser.add_argument("--profile", default="all")
     prepare_parser.add_argument("--dry-run", action="store_true")
     prepare_parser.add_argument("--lite", action="store_true")
+    prepare_parser.add_argument("--force", action="store_true")
 
     quick_parser = subparsers.add_parser("quick-test")
     quick_parser.add_argument("--dry-run", action="store_true")
     quick_parser.add_argument("--lite", action="store_true")
+
+    sync_parser = subparsers.add_parser("sync")
+    sync_parser.add_argument("--lite", action="store_true")
+    sync_parser.add_argument("--force", action="store_true")
+    sync_parser.add_argument("--dry-run", action="store_true")
+
+    chromium_parser = subparsers.add_parser("ensure-chromium")
+    chromium_parser.add_argument("--force", action="store_true")
+    chromium_parser.add_argument("--dry-run", action="store_true")
 
     health_parser = subparsers.add_parser("health")
     health_parser.add_argument("--dry-run", action="store_true")
@@ -957,6 +1444,8 @@ def main(argv: list[str] | None = None) -> int:
                 quick_test=not args.no_quick_test,
                 lite=bool(args.lite),
                 dry_run=bool(args.dry_run),
+                force=bool(args.force),
+                skip_health=bool(args.skip_health),
             )
             rc = 0 if summary.get("ok") else 1
         elif args.command == "prepare":
@@ -967,6 +1456,7 @@ def main(argv: list[str] | None = None) -> int:
                 profile=args.profile,
                 lite=bool(args.lite),
                 dry_run=bool(args.dry_run),
+                force=bool(args.force),
             )
             rc = 0 if summary.get("ok") else 1
         elif args.command == "quick-test":
@@ -975,6 +1465,28 @@ def main(argv: list[str] | None = None) -> int:
                 dry_run=bool(args.dry_run),
             )
             rc = 0 if summary.get("ok") else 1
+        elif args.command == "sync":
+            summary = {
+                "ok": True,
+                **sync_workspace(
+                    lite=bool(args.lite),
+                    force=bool(args.force),
+                    dry_run=bool(args.dry_run),
+                ),
+            }
+            rc = 0
+        elif args.command == "ensure-chromium":
+            command = install_chromium(
+                force=bool(args.force),
+                dry_run=bool(args.dry_run),
+            )
+            summary = {
+                "ok": True,
+                "dry_run": bool(args.dry_run),
+                "command": command,
+                "skipped": not command,
+            }
+            rc = 0
         else:
             if args.dry_run:
                 summary = health_dry_run(lite=bool(args.lite))
