@@ -15,12 +15,28 @@ htmlcov/
 Legado/
 TesteRapido/
 releases/
+dist/
+showcase_out/
 data/
+_dados/
+_vf_cache/
+_decup_cache/
+prepared_broll/
 PLANO_*.md
+run_summary.json
+run_metrics.json
+studio_batch_report.json
+studio_short_report.json
+RESULTADOS_AUDITORIA.md
 
 # Segredos (nunca commitar chaves reais)
 .env
+.env.*
 !.env.example
+*.pem
+*.key
+*.db
+*.sqlite
 
 # Mídia pesada
 *.mp4

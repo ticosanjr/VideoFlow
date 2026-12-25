@@ -47,8 +47,16 @@ def clear_fingerprint_cache() -> None:
         _FINGERPRINT_INODE_CACHE.clear()
 
 
+def _video_cache_root_env() -> str:
+    for name in ("VF_STUDIO_VIDEO_CACHE_DIR", "VF_SHARED_CACHE_DIR"):
+        value = os.environ.get(name, "").strip()
+        if value:
+            return value
+    return ""
+
+
 def _fingerprint_cache_path(video_path: Path) -> Path:
-    env_value = os.environ.get("VF_STUDIO_VIDEO_CACHE_DIR", "").strip()
+    env_value = _video_cache_root_env()
     if env_value:
         return Path(env_value).expanduser() / "_fingerprints.json"
     return (
@@ -195,7 +203,7 @@ def resolve_video_cache_dir(video_path: Path) -> Path:
     video = Path(video_path).expanduser()
     fingerprint = compute_video_fingerprint(video)
     name = video_cache_dir_name(video, fingerprint)
-    env_value = os.environ.get("VF_STUDIO_VIDEO_CACHE_DIR", "").strip()
+    env_value = _video_cache_root_env()
     if env_value:
         return Path(env_value).expanduser() / name
     return video.resolve().parent / "_vf_cache" / name
@@ -575,12 +583,24 @@ def shared_asr_cache_path(
     model_name: str,
     language: str,
 ) -> Path:
-    """Return ``<video_cache>/asr_shared/asr_<model>_<lang>.json``."""
+    """Return ``<cache_root>/video_<fp>/asr_shared/asr_<model>_<lang>.json``.
+
+    The path is keyed only by the full SHA-256 video fingerprint, never by
+    the file name, so identical bytes under different names share the cache.
+    """
     video = Path(video_path).expanduser()
     model_part = _safe_asr_cache_component(model_name, "model")
     language_part = _safe_asr_cache_component(language, "auto")
+    fingerprint = compute_video_fingerprint(video)
+    env_value = _video_cache_root_env()
+    root = (
+        Path(env_value).expanduser()
+        if env_value
+        else video.resolve().parent / "_vf_cache"
+    )
     return (
-        resolve_video_cache_dir(video)
+        root
+        / f"video_{fingerprint}"
         / _SHARED_ASR_CACHE_DIR
         / f"asr_{model_part}_{language_part}.json"
     )

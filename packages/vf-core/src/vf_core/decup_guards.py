@@ -10,7 +10,7 @@ import copy
 import math
 import re
 import unicodedata
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -24,6 +24,12 @@ MIN_SUBCLIP_MS = 250
 DEFAULT_MIN_TOKEN_LEN = 3
 UNIQUE_WORD_COVERAGE_THRESHOLD = 0.80
 UNIQUE_WORD_WINDOW_SEC = 45.0
+FRAGMENT_NEXT_KEPT_WINDOW_SEC = 15.0
+FRAGMENT_COVERAGE_THRESHOLD = 0.65
+FRAGMENT_MAX_SUBSTANTIVE_TOKENS = 2
+_PREFIX_MATCH_MIN_TOKEN_LEN = 4
+_TRUNCATED_SUFFIXES = ("...", "…")
+_ABORTED_FLAGS = frozenset({"ABORTED", "RETAKE_CANDIDATE"})
 _UNIQUE_WORD_FLAG_KIND = "unique_word_recall_guard"
 
 _WORD_RE = re.compile(r"[^\W_]+", flags=re.UNICODE)
@@ -1149,6 +1155,136 @@ def _clip_id(clip: Any) -> Any:
     return value
 
 
+def _clip_flag_names(clip: Any) -> set[str]:
+    raw = _first_field(
+        clip,
+        ("flags", "review_flags", "flag_codes"),
+        default=(),
+    )
+    names: set[str] = set()
+    if isinstance(raw, Mapping):
+        for key, value in raw.items():
+            if value:
+                names.add(str(key).strip().upper())
+        return names
+    if isinstance(raw, str):
+        if raw.strip():
+            names.add(raw.strip().upper())
+        return names
+    if not isinstance(raw, Sequence) or isinstance(raw, (bytes, bytearray)):
+        return names
+    for item in raw:
+        if isinstance(item, str):
+            value = item
+        elif isinstance(item, Mapping):
+            value = next(
+                (
+                    str(item.get(key))
+                    for key in ("code", "name", "flag", "kind", "value")
+                    if item.get(key)
+                ),
+                "",
+            )
+        else:
+            value = next(
+                (
+                    str(candidate)
+                    for attr in ("code", "name", "flag", "kind", "value")
+                    if (candidate := getattr(item, attr, None))
+                ),
+                str(item),
+            )
+        normalized = value.strip().upper()
+        if normalized:
+            names.add(normalized)
+    return names
+
+
+def _clip_is_truncated_or_aborted(clip: Any) -> bool:
+    if _clip_flag_names(clip) & _ABORTED_FLAGS:
+        return True
+    for field_name in ("snippet", "text"):
+        raw = _field(clip, field_name)
+        if isinstance(raw, str) and raw.strip().endswith(_TRUNCATED_SUFFIXES):
+            return True
+    return False
+
+
+def _token_is_covered(token: str, reference: Collection[str]) -> bool:
+    if token in reference:
+        return True
+    if len(token) < _PREFIX_MATCH_MIN_TOKEN_LEN:
+        return False
+    for ref in reference:
+        if ref.startswith(token) or token.startswith(ref):
+            return True
+        if len(ref) < _PREFIX_MATCH_MIN_TOKEN_LEN:
+            continue
+        shared = 0
+        for token_char, ref_char in zip(token, ref, strict=False):
+            if token_char != ref_char:
+                break
+            shared += 1
+        if (
+            shared >= _PREFIX_MATCH_MIN_TOKEN_LEN
+            and shared >= min(len(token), len(ref)) - 1
+        ):
+            return True
+    return False
+
+
+def _coverage_against_reference(
+    substantive: Sequence[str],
+    reference: Collection[str],
+) -> tuple[float, list[str]]:
+    if not substantive:
+        return 1.0, []
+    matched = sum(
+        1 for token in substantive if _token_is_covered(token, reference)
+    )
+    missing = sorted(
+        {
+            token
+            for token in substantive
+            if not _token_is_covered(token, reference)
+        }
+    )
+    return matched / len(substantive), missing
+
+
+def _next_kept_clip_tokens(
+    kept_clips: Sequence[Any],
+    *,
+    candidate_start: int,
+    candidate_end: int,
+    candidate_id: Any,
+    min_token_len: int,
+) -> set[str]:
+    window = int(round(FRAGMENT_NEXT_KEPT_WINDOW_SEC * SAMPLE_RATE))
+    next_clip: Any | None = None
+    next_start: int | None = None
+    for clip in kept_clips:
+        other_id = _clip_id(clip)
+        if candidate_id is not None and other_id == candidate_id:
+            continue
+        kind = str(_field(clip, "kind", "speech") or "speech")
+        if kind == "non_speech_audio":
+            continue
+        other_start, _other_end = _clip_window(clip)
+        if other_start < candidate_start:
+            continue
+        if other_start > candidate_end + window:
+            continue
+        if next_start is None or other_start < next_start:
+            next_start = other_start
+            next_clip = clip
+    if next_clip is None:
+        return set()
+    return set(
+        _clip_tokens(next_clip, min_token_len=min_token_len)
+    )
+
+
 def _is_pure_internal_stutter(tokens: Sequence[str]) -> bool:
     if not tokens:
         return True
@@ -1214,21 +1350,30 @@ def guard_unique_word_recall(
     dropped_clips: Sequence[Any],
     *,
     min_token_len: int = DEFAULT_MIN_TOKEN_LEN,
+    bypass_clip_ids: Collection[Any] = (),
 ) -> UniqueWordRecallResult:
     """Revert automatic drops that would lose unique substantive words.
 
     A candidate drop is allowed when it is a pure stutter, silent/non-speech
-    audio without vocal words, contains no substantive tokens, or when at
-    least 80% of its substantive tokens are covered by kept clips within a
-    ±45 s neighborhood.  Every reverted drop is returned as ``keep`` together
-    with a review-flag note suitable for both engine contracts.
+    audio without vocal words, contains no substantive tokens, is explicitly
+    bypassed by the caller, or when at least 80% of its substantive tokens are
+    covered by kept clips within a ±45 s neighborhood (with prefix matching
+    for truncated tokens of 4+ characters).  Short truncated/aborted
+    fragments can also be dropped when their tokens are covered by the next
+    kept take within 15 s.  Every reverted drop is returned as ``keep``
+    together with a review-flag note suitable for both engine contracts.
     """
     kept_list = list(kept_clips)
+    bypass_ids = list(bypass_clip_ids)
     dropped_list: list[Any] = []
     reverted: list[Any] = []
     reverted_ids: list[Any] = []
     review_flags: list[dict[str, Any]] = []
     for clip in dropped_clips:
+        candidate_id = _clip_id(clip)
+        if candidate_id in bypass_ids:
+            dropped_list.append(clip)
+            continue
         tokens = _clip_tokens(clip, min_token_len=min_token_len)
         substantive = _substantive_tokens(
             tokens,
@@ -1242,7 +1387,6 @@ def guard_unique_word_recall(
             dropped_list.append(clip)
             continue
         candidate_start, candidate_end = _clip_window(clip)
-        candidate_id = _clip_id(clip)
         reference = _reference_tokens(
             kept_list,
             candidate_start=candidate_start,
@@ -1250,12 +1394,32 @@ def guard_unique_word_recall(
             candidate_id=candidate_id,
             min_token_len=min_token_len,
         )
-        matched = sum(1 for token in substantive if token in reference)
-        coverage = matched / len(substantive)
+        coverage, missing = _coverage_against_reference(
+            substantive,
+            reference,
+        )
         if coverage + 1e-9 >= UNIQUE_WORD_COVERAGE_THRESHOLD:
             dropped_list.append(clip)
             continue
-        missing = sorted({token for token in substantive if token not in reference})
+        if (
+            len(substantive) <= FRAGMENT_MAX_SUBSTANTIVE_TOKENS
+            and _clip_is_truncated_or_aborted(clip)
+        ):
+            next_reference = _next_kept_clip_tokens(
+                kept_list,
+                candidate_start=candidate_start,
+                candidate_end=candidate_end,
+                candidate_id=candidate_id,
+                min_token_len=min_token_len,
+            )
+            if next_reference:
+                next_coverage, _ = _coverage_against_reference(
+                    substantive,
+                    next_reference,
+                )
+                if next_coverage + 1e-9 >= FRAGMENT_COVERAGE_THRESHOLD:
+                    dropped_list.append(clip)
+                    continue
         reverted.append(clip)
         kept_list.append(clip)
         if candidate_id is not None:

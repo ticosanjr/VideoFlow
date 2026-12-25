@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import gc
+import hashlib
 import inspect
 import re
 import threading
@@ -2872,6 +2873,33 @@ def _restore_cached_clip_transcription(
     )
 
 
+def _shared_asr_prompt_signature(
+    *,
+    initial_prompt: str = "",
+    hotwords: str | None = None,
+    topic: str = "",
+    glossary: Sequence[str] = (),
+) -> str:
+    normalized_terms = "\x1f".join(
+        sorted(
+            {
+                " ".join(str(item).strip().casefold().split())
+                for item in (glossary or ())
+                if str(item or "").strip()
+            }
+        )
+    )
+    raw = "\0".join(
+        (
+            str(initial_prompt or ""),
+            str(hotwords or ""),
+            str(topic or ""),
+            normalized_terms,
+        )
+    )
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
 def transcribe_clips(
     clips: Sequence[AtomicClip],
     audio_16k: np.ndarray,
@@ -2904,6 +2932,12 @@ def transcribe_clips(
     )
     compute_type = "float16" if requested_device == "cuda" else "int8"
     hotwords = build_hotwords(glossary, topic)
+    prompt_signature = _shared_asr_prompt_signature(
+        initial_prompt=initial_prompt,
+        hotwords=hotwords,
+        topic=topic,
+        glossary=glossary,
+    )
 
     if video_path is not None and speech_clips:
         cached_payload = load_shared_asr_cache(
@@ -2912,7 +2946,14 @@ def transcribe_clips(
             language or "",
             glossary=glossary,
         )
-        if cached_payload is not None:
+        stored_prompt = (
+            str(cached_payload.get("prompt_signature") or "")
+            if isinstance(cached_payload, Mapping)
+            else ""
+        )
+        if cached_payload is not None and (
+            not stored_prompt or stored_prompt == prompt_signature
+        ):
             restored = _restore_cached_clip_transcription(
                 clips,
                 cached_payload,
@@ -3000,5 +3041,6 @@ def transcribe_clips(
             language or "",
             _shared_clip_cache_payload(final_result),
             glossary=glossary,
+            prompt_signature=prompt_signature,
         )
     return final_result

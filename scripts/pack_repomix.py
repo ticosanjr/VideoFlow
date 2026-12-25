@@ -37,6 +37,7 @@ _PACKAGE_IGNORE_PATTERNS: tuple[str, ...] = (
     "TesteRapido/**",
     "releases/**",
     "dist/**",
+    "showcase_out/**",
     ".venv/**",
     ".git/**",
     "data/**",

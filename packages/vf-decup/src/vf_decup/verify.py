@@ -584,115 +584,476 @@ def _value(obj: object, name: str, default: object = None) -> object:
     return getattr(obj, name, default)
 
 
+_VERIFY_WINDOW_CACHE_VERSION = "1.0"
+_VERIFY_WINDOW_CACHE_NAME = "verify_window_cache.json"
+_VERIFY_CHUNKS_CACHE_VERSION = "1.0"
+_VERIFY_CHUNKS_CACHE_NAME = "verify_chunks_cache.json"
+_VERIFY_CHUNK_CACHE_ALIAS_NAME = "verify_chunk_cache.json"
+_VERIFY_CHUNKS_CACHE_NAMES = (
+    _VERIFY_CHUNKS_CACHE_NAME,
+    _VERIFY_CHUNK_CACHE_ALIAS_NAME,
+)
+
+
+def _window_asr_key(
+    language: str,
+    model_size: str,
+    hotwords: str | None,
+) -> str:
+    payload = json.dumps(
+        [
+            str(language or ""),
+            str(model_size or ""),
+            str(hotwords or ""),
+        ],
+        ensure_ascii=False,
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _window_audio_sha(window_audio: np.ndarray) -> str:
+    return hashlib.sha256(
+        np.ascontiguousarray(window_audio, dtype=np.float32).tobytes()
+    ).hexdigest()
+
+
+def _window_cache_key(
+    audio_sha_prefix: str,
+    start_sample: int,
+    end_sample: int,
+    model_name: str,
+) -> str:
+    return (
+        f"{audio_sha_prefix}:{int(start_sample)}:"
+        f"{int(end_sample)}:{model_name}"
+    )
+
+
+def _load_verify_window_cache(
+    work: Path,
+) -> tuple[dict[str, Any], bool]:
+    path = work / _VERIFY_WINDOW_CACHE_NAME
+    if not path.is_file():
+        return {}, False
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError, json.JSONDecodeError):
+        return {}, True
+    if not isinstance(payload, dict):
+        return {}, True
+    if not isinstance(payload.get("windows"), dict):
+        return {}, True
+    return payload, False
+
+
+def _load_verify_chunks_cache(work: Path) -> dict[str, Any]:
+    loaded: dict[str, Any] | None = None
+    for name in _VERIFY_CHUNKS_CACHE_NAMES:
+        path = work / name
+        if not path.is_file():
+            continue
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError, json.JSONDecodeError):
+            return {}
+        if not isinstance(payload, dict):
+            return {}
+        if loaded is None:
+            loaded = payload
+        elif payload != loaded:
+            return {}
+    return loaded or {}
+
+
+def _write_verify_window_caches(
+    work: Path,
+    payload: dict[str, Any],
+) -> None:
+    entries = payload.get("windows")
+    encoded = (
+        json.dumps(
+            payload,
+            ensure_ascii=False,
+            indent=2,
+            sort_keys=True,
+        )
+        + "\n"
+    )
+    write_text_atomic(work / _VERIFY_WINDOW_CACHE_NAME, encoded)
+    chunks_payload = {
+        "version": _VERIFY_CHUNKS_CACHE_VERSION,
+        "asr_key": payload.get("asr_key"),
+        "plan_signature": str(payload.get("plan_signature") or ""),
+        "chunks": entries if isinstance(entries, dict) else {},
+    }
+    chunks_encoded = (
+        json.dumps(
+            chunks_payload,
+            ensure_ascii=False,
+            indent=2,
+            sort_keys=True,
+        )
+        + "\n"
+    )
+    for name in _VERIFY_CHUNKS_CACHE_NAMES:
+        write_text_atomic(work / name, chunks_encoded)
+
+
+def _window_cache_entry(
+    entries: dict[str, Any],
+    *,
+    audio_sha_prefix: str,
+    start_sample: int,
+    end_sample: int,
+    model_name: str,
+    asr_key: str,
+) -> dict[str, Any] | None:
+    key = _window_cache_key(
+        audio_sha_prefix,
+        start_sample,
+        end_sample,
+        model_name,
+    )
+    entry = entries.get(key)
+    if not isinstance(entry, dict):
+        return None
+    if entry.get("audio_sha_prefix") != audio_sha_prefix:
+        return None
+    if int(entry.get("start_sample", -1)) != int(start_sample):
+        return None
+    if int(entry.get("end_sample", -1)) != int(end_sample):
+        return None
+    if entry.get("model_name") != model_name:
+        return None
+    if entry.get("asr_key") != asr_key:
+        return None
+    return entry
+
+
+def _cached_window_payload(
+    entry: Any,
+    window_start_sec: float,
+) -> tuple[list[dict[str, object]], list[str]] | None:
+    if not isinstance(entry, dict):
+        return None
+    raw_words = entry.get("words")
+    if not isinstance(raw_words, list):
+        return None
+    words: list[dict[str, object]] = []
+    for raw in raw_words:
+        if not isinstance(raw, dict):
+            continue
+        word = str(raw.get("word") or raw.get("text") or "").strip()
+        if not word:
+            continue
+        try:
+            rel_start = float(raw.get("rel_start_sec", 0.0) or 0.0)
+            rel_end = float(raw.get("rel_end_sec", rel_start) or rel_start)
+        except (TypeError, ValueError):
+            continue
+        if not np.isfinite(rel_start) or not np.isfinite(rel_end):
+            continue
+        words.append(
+            {
+                "word": word,
+                "start_sec": round(window_start_sec + rel_start, 3),
+                "end_sec": round(window_start_sec + rel_end, 3),
+            }
+        )
+    raw_texts = entry.get("texts")
+    if isinstance(raw_texts, list):
+        texts = [str(item) for item in raw_texts if str(item)]
+    else:
+        text = str(entry.get("text") or "")
+        texts = [text] if text else []
+    return words, texts
+
+
 def _transcribe_windows(
     windows: Sequence[tuple[int, int]],
     rendered: np.ndarray,
     *,
-    plan: CutPlan,
+    plan: CutPlan | None,
     language: str,
     model_size: str,
     hotwords: str | None,
     model_factory: Callable[..., Any] | None,
     keep_model_loaded: bool = False,
+    work_dir: Path | None = None,
+    force_verify: bool = False,
+    stats_out: dict[str, int] | None = None,
 ) -> tuple[list[dict[str, object]], list[str]]:
-    del plan
+    if stats_out is not None:
+        stats_out["reused"] = 0
+        stats_out["transcribed"] = 0
     if not windows:
         return [], []
-    requested_device = "cuda" if detect_cuda_available() else "cpu"
-    compute_type = "float16" if requested_device == "cuda" else "int8"
-    model_key = (
-        model_size,
-        requested_device,
-        compute_type,
-        id(model_factory) if model_factory is not None else None,
+    work_path = Path(work_dir) if work_dir is not None else None
+    asr_key = _window_asr_key(language, model_size, hotwords)
+    plan_signature = (
+        compute_plan_signature(plan) if plan is not None else ""
     )
-    model = None
-    if keep_model_loaded:
-        with _VERIFY_MODEL_LOCK:
-            model = _VERIFY_KEPT_MODEL_CACHE.get(model_key)
-    if model is None:
-        model = asr._transcription_model(
-            model_size,
-            device=requested_device,
-            compute_type=compute_type,
-            model_factory=model_factory,
+    window_cache_entries: dict[str, Any] = {}
+    bypass_cache = False
+    if work_path is not None:
+        loaded_windows, window_corrupt = _load_verify_window_cache(work_path)
+        if window_corrupt:
+            bypass_cache = True
+        else:
+            same_cache = (
+                loaded_windows.get("version")
+                == _VERIFY_WINDOW_CACHE_VERSION
+                and loaded_windows.get("asr_key") == asr_key
+                and isinstance(loaded_windows.get("windows"), dict)
+            )
+            if same_cache:
+                window_cache_entries = dict(
+                    loaded_windows.get("windows") or {}
+                )
+                if (
+                    force_verify
+                    and plan_signature
+                    and str(loaded_windows.get("plan_signature") or "")
+                    == plan_signature
+                ):
+                    bypass_cache = True
+            if not bypass_cache and work_path is not None:
+                chunks_present = any(
+                    (work_path / name).is_file()
+                    for name in _VERIFY_CHUNKS_CACHE_NAMES
+                )
+                chunks_cache = _load_verify_chunks_cache(work_path)
+                chunks_valid = (
+                    chunks_cache.get("version")
+                    == _VERIFY_CHUNKS_CACHE_VERSION
+                    and chunks_cache.get("asr_key") == asr_key
+                )
+                if chunks_present and not chunks_valid:
+                    window_cache_entries = {}
+                    bypass_cache = True
+    hashes = [
+        _window_audio_sha(rendered[start:end])
+        for start, end in windows
+    ]
+    per_window: list[
+        tuple[list[dict[str, object]], list[str]] | None
+    ] = [None] * len(windows)
+    dirty: list[int] = []
+    reused = 0
+    for index, (start, end) in enumerate(windows):
+        if bypass_cache:
+            dirty.append(index)
+            continue
+        sha = hashes[index]
+        entry = _window_cache_entry(
+            window_cache_entries,
+            audio_sha_prefix=sha[:16],
+            start_sample=start,
+            end_sample=end,
+            model_name=model_size,
+            asr_key=asr_key,
         )
+        cached = (
+            _cached_window_payload(
+                entry,
+                start / VERIFY_SAMPLE_RATE,
+            )
+            if entry is not None
+            else None
+        )
+        if cached is None:
+            dirty.append(index)
+            continue
+        per_window[index] = cached
+        reused += 1
+    transcribed: dict[
+        int, tuple[list[dict[str, object]], list[str]]
+    ] = {}
+    if dirty:
+        requested_device = "cuda" if detect_cuda_available() else "cpu"
+        compute_type = "float16" if requested_device == "cuda" else "int8"
+        model_key = (
+            model_size,
+            requested_device,
+            compute_type,
+            id(model_factory) if model_factory is not None else None,
+        )
+        model = None
         if keep_model_loaded:
             with _VERIFY_MODEL_LOCK:
-                _VERIFY_KEPT_MODEL_CACHE[model_key] = model
-    heard: list[dict[str, object]] = []
-    texts: list[str] = []
-    for start, end in windows:
-        window_audio = rendered[start:end]
-        if window_audio.size == 0:
-            continue
-        candidates: dict[str, object] = {
-            "language": language or None,
-            "word_timestamps": True,
-            "condition_on_previous_text": False,
-        }
-        if hotwords:
-            candidates["hotwords"] = hotwords
-        kwargs = asr._supported_transcribe_kwargs(model.transcribe, candidates)
-        segments, _info = model.transcribe(window_audio, **kwargs)
-        window_offset_sec = start / VERIFY_SAMPLE_RATE
-        for segment in segments:
-            text = str(_value(segment, "text", "") or "").strip()
-            if text:
-                texts.append(text)
-            seg_start_raw = _value(segment, "start", 0.0) or 0.0
-            try:
-                seg_start = float(seg_start_raw)
-            except (TypeError, ValueError):
-                seg_start = 0.0
-            if not np.isfinite(seg_start):
-                seg_start = 0.0
-            for raw_word in _value(segment, "words", None) or []:
-                word = str(_value(raw_word, "word", "") or "").strip()
-                if not word:
-                    continue
-                raw_word_start = _value(raw_word, "start", seg_start)
-                if not raw_word_start:
-                    word_start = seg_start
-                else:
-                    try:
-                        parsed_word_start = float(raw_word_start)
-                    except (TypeError, ValueError):
-                        parsed_word_start = seg_start
-                    word_start = (
-                        parsed_word_start
-                        if np.isfinite(parsed_word_start)
-                        else seg_start
-                    )
-                raw_word_end = _value(raw_word, "end", word_start)
-                if not raw_word_end:
-                    word_end = word_start
-                else:
-                    try:
-                        parsed_word_end = float(raw_word_end)
-                    except (TypeError, ValueError):
-                        parsed_word_end = word_start
-                    word_end = (
-                        parsed_word_end
-                        if np.isfinite(parsed_word_end)
-                        else word_start
-                    )
-                heard.append(
-                    {
-                        "word": word,
-                        "start_sec": round(window_offset_sec + word_start, 3),
-                        "end_sec": round(window_offset_sec + word_end, 3),
-                    }
+                model = _VERIFY_KEPT_MODEL_CACHE.get(model_key)
+        if model is None:
+            model = asr._transcription_model(
+                model_size,
+                device=requested_device,
+                compute_type=compute_type,
+                model_factory=model_factory,
+            )
+            if keep_model_loaded:
+                with _VERIFY_MODEL_LOCK:
+                    _VERIFY_KEPT_MODEL_CACHE[model_key] = model
+        for index in dirty:
+            start, end = windows[index]
+            window_audio = rendered[start:end]
+            if window_audio.size == 0:
+                transcribed[index] = ([], [])
+                continue
+            candidates: dict[str, object] = {
+                "language": language or None,
+                "word_timestamps": True,
+                "condition_on_previous_text": False,
+            }
+            if hotwords:
+                candidates["hotwords"] = hotwords
+            kwargs = asr._supported_transcribe_kwargs(
+                model.transcribe,
+                candidates,
+            )
+            segments, _info = model.transcribe(window_audio, **kwargs)
+            window_offset_sec = start / VERIFY_SAMPLE_RATE
+            window_heard: list[dict[str, object]] = []
+            window_texts: list[str] = []
+            relative_words: list[dict[str, object]] = []
+            for segment in segments:
+                text = str(_value(segment, "text", "") or "").strip()
+                if text:
+                    window_texts.append(text)
+                seg_start_raw = _value(segment, "start", 0.0) or 0.0
+                try:
+                    seg_start = float(seg_start_raw)
+                except (TypeError, ValueError):
+                    seg_start = 0.0
+                if not np.isfinite(seg_start):
+                    seg_start = 0.0
+                raw_segment_words = (
+                    _value(segment, "words", None) or []
                 )
-            if not (_value(segment, "words", None) or []):
-                for token in _tokens(text):
-                    heard.append(
+                for raw_word in raw_segment_words:
+                    word = str(
+                        _value(raw_word, "word", "") or ""
+                    ).strip()
+                    if not word:
+                        continue
+                    raw_word_start = _value(
+                        raw_word,
+                        "start",
+                        seg_start,
+                    )
+                    if not raw_word_start:
+                        word_start = seg_start
+                    else:
+                        try:
+                            parsed_word_start = float(raw_word_start)
+                        except (TypeError, ValueError):
+                            parsed_word_start = seg_start
+                        word_start = (
+                            parsed_word_start
+                            if np.isfinite(parsed_word_start)
+                            else seg_start
+                        )
+                    raw_word_end = _value(
+                        raw_word,
+                        "end",
+                        word_start,
+                    )
+                    if not raw_word_end:
+                        word_end = word_start
+                    else:
+                        try:
+                            parsed_word_end = float(raw_word_end)
+                        except (TypeError, ValueError):
+                            word_end = word_start
+                        word_end = (
+                            parsed_word_end
+                            if np.isfinite(parsed_word_end)
+                            else word_start
+                        )
+                    window_heard.append(
                         {
-                            "word": token,
-                            "start_sec": round(window_offset_sec + seg_start, 3),
-                            "end_sec": round(window_offset_sec + seg_start, 3),
+                            "word": word,
+                            "start_sec": round(
+                                window_offset_sec + word_start,
+                                3,
+                            ),
+                            "end_sec": round(
+                                window_offset_sec + word_end,
+                                3,
+                            ),
                         }
                     )
+                    relative_words.append(
+                        {
+                            "word": word,
+                            "rel_start_sec": round(word_start, 3),
+                            "rel_end_sec": round(word_end, 3),
+                        }
+                    )
+                if not raw_segment_words:
+                    for token in _tokens(text):
+                        window_heard.append(
+                            {
+                                "word": token,
+                                "start_sec": round(
+                                    window_offset_sec + seg_start,
+                                    3,
+                                ),
+                                "end_sec": round(
+                                    window_offset_sec + seg_start,
+                                    3,
+                                ),
+                            }
+                        )
+                        relative_words.append(
+                            {
+                                "word": token,
+                                "rel_start_sec": round(seg_start, 3),
+                                "rel_end_sec": round(seg_start, 3),
+                            }
+                        )
+            transcribed[index] = (window_heard, window_texts)
+            if work_path is not None:
+                sha = hashes[index]
+                window_cache_entries[
+                    _window_cache_key(
+                        sha[:16],
+                        start,
+                        end,
+                        model_size,
+                    )
+                ] = {
+                    "audio_sha_prefix": sha[:16],
+                    "start_sample": int(start),
+                    "end_sample": int(end),
+                    "model_name": model_size,
+                    "asr_key": asr_key,
+                    "words": relative_words,
+                    "text": " ".join(window_texts),
+                    "texts": list(window_texts),
+                }
+    heard: list[dict[str, object]] = []
+    texts: list[str] = []
+    for index in range(len(windows)):
+        result = per_window[index]
+        if result is None:
+            result = transcribed.get(index, ([], []))
+        window_words, window_texts = result
+        heard.extend(dict(item) for item in window_words)
+        texts.extend(str(item) for item in window_texts)
+    if stats_out is not None:
+        stats_out["reused"] = reused
+        stats_out["transcribed"] = len(dirty)
+    if work_path is not None and (
+        dirty or plan_signature or window_cache_entries
+    ):
+        _write_verify_window_caches(
+            work_path,
+            {
+                "version": _VERIFY_WINDOW_CACHE_VERSION,
+                "asr_key": asr_key,
+                "plan_signature": plan_signature,
+                "windows": window_cache_entries,
+            },
+        )
     return heard, texts
 
 
@@ -917,6 +1278,28 @@ def _edit_sec_to_source_sec(plan: CutPlan, edit_sec: float) -> float:
     return target
 
 
+def _source_range_payload(
+    plan: CutPlan,
+    start_sec: float,
+    end_sec: float,
+) -> dict[str, object]:
+    low = max(0.0, min(float(start_sec), float(end_sec)))
+    high = max(low, max(float(start_sec), float(end_sec)))
+    source_start = _edit_sec_to_source_sec(plan, low)
+    source_end = _edit_sec_to_source_sec(plan, high)
+    if source_end <= source_start:
+        source_end = source_start + max(0.02, high - low)
+    duration = max(0.02, float(plan.media.duration_sec))
+    source_start = max(0.0, min(source_start, duration - 0.001))
+    source_end = max(source_start + 0.001, min(source_end, duration))
+    return {
+        "source_start_sec": round(source_start, 6),
+        "source_end_sec": round(source_end, 6),
+        "source_start_sample": int(round(source_start * SAMPLE_RATE)),
+        "source_end_sample": int(round(source_end * SAMPLE_RATE)),
+    }
+
+
 def _heard_item(
     items: list[dict[str, object]],
     edit_ranges: Sequence[tuple[float, float, str]],
@@ -927,6 +1310,7 @@ def _heard_item(
     start_sec: float,
     end_sec: float,
     *,
+    plan: CutPlan | None = None,
     autocorrection: bool = False,
 ) -> dict[str, object]:
     clip_ids = _active_clip_ids_between(edit_ranges, start_sec, end_sec)
@@ -939,12 +1323,16 @@ def _heard_item(
         "edit_sec": round(edit_sec, 3),
         "start_sec": start_rounded,
         "end_sec": end_rounded,
+        "edited_start_sec": start_rounded,
+        "edited_end_sec": end_rounded,
         "clip_ids": clip_ids,
         "window_id": f"{start_rounded:.3f}..{end_rounded:.3f}",
         "window_key": f"{start_rounded:.3f}..{end_rounded:.3f}",
         "autocorrection": autocorrection,
         "suggested_action": {"inspect_edit_sec": round(edit_sec, 3)},
     }
+    if plan is not None:
+        item.update(_source_range_payload(plan, start_sec, end_sec))
     item["item_id"] = len(items) + 1
     item["status"] = (
         "confirmed"
@@ -984,20 +1372,25 @@ def _append_consecutive_heard_repetitions(
             edit_sec,
             previous_sec,
             max(end_sec, edit_sec),
+            plan=plan,
         )
         first_end = max(previous_end, previous_sec + 0.02)
-        source_start_sec = round(
-            _edit_sec_to_source_sec(plan, previous_sec), 6
+        source_fields = _source_range_payload(
+            plan, previous_sec, first_end
         )
-        source_end_sec = round(
-            _edit_sec_to_source_sec(plan, first_end), 6
-        )
-        if source_end_sec <= source_start_sec:
-            source_end_sec = round(source_start_sec + 0.02, 6)
+        source_start_sec = float(source_fields["source_start_sec"])
+        source_end_sec = float(source_fields["source_end_sec"])
+        item.update(source_fields)
         item["discard_range_suggestion"] = [
             source_start_sec,
             source_end_sec,
         ]
+        item["suggested_action"] = {
+            "action": "discard_range",
+            "reason": "consecutive_word",
+            "safe": True,
+            **source_fields,
+        }
         item["repeated_token"] = token
         item["gap_sec"] = round(max(0.0, edit_sec - previous_end), 3)
         items.append(item)
@@ -1036,6 +1429,12 @@ def _append_ngram_heard_repetitions(
             heard[position].get("start_sec", right_start)
             or right_start
         )
+        left_end = float(
+            heard[position + ngram_size - 1].get(
+                "end_sec", left_start
+            )
+            or left_start
+        )
         phrase = " ".join(
             str(heard[index].get("word", ""))
             for index in range(
@@ -1050,19 +1449,33 @@ def _append_ngram_heard_repetitions(
             len(content) >= 2
             and content[0][:5] == content[-1][:5]
         )
-        items.append(
-            _heard_item(
-                items,
-                edit_ranges,
-                confirmed_values,
-                "ngram_repeat",
-                phrase,
-                right_start,
-                left_start,
-                max(right_end, right_start),
-                autocorrection=autocorrection,
-            )
+        item = _heard_item(
+            items,
+            edit_ranges,
+            confirmed_values,
+            "ngram_repeat",
+            phrase,
+            right_start,
+            left_start,
+            max(right_end, right_start),
+            plan=plan,
+            autocorrection=autocorrection,
         )
+        source_fields = _source_range_payload(
+            plan, left_start, max(left_end, left_start + 0.02)
+        )
+        item.update(source_fields)
+        item["discard_range_suggestion"] = [
+            float(source_fields["source_start_sec"]),
+            float(source_fields["source_end_sec"]),
+        ]
+        item["suggested_action"] = {
+            "action": "discard_range",
+            "reason": "ngram_repeat",
+            "safe": True,
+            **source_fields,
+        }
+        items.append(item)
 
 
 def _heard_repetitions(
@@ -1201,6 +1614,10 @@ def run_read_only_verify(
             seams,
             full_verify=full_verify,
         )
+        transcribe_stats: dict[str, int] = {
+            "reused": 0,
+            "transcribed": len(windows),
+        }
         heard, texts = _transcribe_windows(
             windows,
             rendered,
@@ -1210,6 +1627,9 @@ def run_read_only_verify(
             hotwords=hotwords,
             model_factory=model_factory,
             keep_model_loaded=keep_loaded,
+            work_dir=work,
+            force_verify=force_verify,
+            stats_out=transcribe_stats,
         )
     finally:
         if not keep_loaded:
@@ -1228,8 +1648,14 @@ def run_read_only_verify(
         verify_script_path=str(script_path),
         verify_report_path=str(report_path),
         plan_signature=signature,
-        incremental_chunks_reused=0,
-        incremental_chunks_transcribed=len(windows),
+        incremental_chunks_reused=max(
+            0,
+            int(transcribe_stats.get("reused", 0) or 0),
+        ),
+        incremental_chunks_transcribed=max(
+            0,
+            int(transcribe_stats.get("transcribed", 0) or 0),
+        ),
     )
     write_text_atomic(
         report_path,

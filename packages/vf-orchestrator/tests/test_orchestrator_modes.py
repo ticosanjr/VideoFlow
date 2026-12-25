@@ -1763,10 +1763,11 @@ def test_decup_verify_convergence_exhaustion_reports_warnings(
             decup_engine="vf_cut",
             decup_profile="balanced",
             stages=["decup"],
+            decup_fail_policy="strict_stop",
         )
     )
     assert report.ok is False
-    assert len(fake.decup_requests) == 3
+    assert len(fake.decup_requests) == 4
     assert report.stages_failed == ["decup"]
     assert report.errors[0]["code"] == "decup_needs_review"
     warnings = report.artifacts.get("decup_convergence_warnings")
@@ -1867,6 +1868,7 @@ def test_decup_verify_convergence_stops_early_on_stagnation(
             decup_engine="vf_cut",
             decup_profile="balanced",
             stages=["decup"],
+            decup_fail_policy="strict_stop",
         )
     )
     assert report.ok is False

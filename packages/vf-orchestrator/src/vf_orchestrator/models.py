@@ -34,6 +34,7 @@ StageName = Literal[
     "finalize",
 ]
 PlannerMode = Literal["llm_api", "explicit_plan", "off"]
+DecupFailPolicy = Literal["best_effort_continue", "strict_stop"]
 
 FIXED_STAGE_ORDER: tuple[StageName, ...] = (
     "decup",
@@ -128,6 +129,8 @@ class StudioRunSpec(BaseModel):
     decup_engine: StudioDecupEngine = "vf_cut"
     ab_primary: DecupEngine = "vf_cut"
     decup_profile: DecupProfile = "balanced"
+    decup_fail_policy: DecupFailPolicy = "best_effort_continue"
+    decup_max_attempts: int = Field(default=4, ge=1, le=6)
     inputs: list[MediaInputSpec] = Field(default_factory=list)
     channel_profile: str = "default"
     recipe_slug: str = "youtube"
@@ -139,6 +142,7 @@ class StudioRunSpec(BaseModel):
 
     output_dir: str = ""
     workspace_root: str = ""
+    shared_cache_dir: str = ""
     aspect_preset: AspectPreset = "landscape_16_9"
     auto_approve_clean: bool = False
     ingest_external_to_vault: bool = False
@@ -235,6 +239,15 @@ class StudioRunSpec(BaseModel):
                 return cleaned
         return value
 
+    @field_validator("decup_fail_policy", mode="before")
+    @classmethod
+    def _normalize_decup_fail_policy(cls, value: object) -> object:
+        if isinstance(value, str):
+            cleaned = value.strip().lower().replace("-", "_")
+            if cleaned in {"best_effort_continue", "strict_stop"}:
+                return cleaned
+        return value
+
     @field_validator("planner_mode", mode="before")
     @classmethod
     def _normalize_planner_mode(cls, value: object) -> object:
@@ -246,7 +259,13 @@ class StudioRunSpec(BaseModel):
                 return cleaned
         return value
 
-    @field_validator("recipe_slug", "edit_plan_path", "source_job_state", mode="before")
+    @field_validator(
+        "recipe_slug",
+        "edit_plan_path",
+        "source_job_state",
+        "shared_cache_dir",
+        mode="before",
+    )
     @classmethod
     def _normalize_plan_strings(cls, value: object) -> str:
         if value is None:
@@ -480,6 +499,7 @@ class RunSummary(BaseModel):
 __all__ = [
     "BatchRunReport",
     "DEFAULT_STAGES",
+    "DecupFailPolicy",
     "FIXED_STAGE_ORDER",
     "PlannerMode",
     "RunSummary",

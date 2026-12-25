@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import shutil
 import sys
 import time
 from collections.abc import Mapping, Sequence
@@ -27,13 +28,15 @@ from vf_core.decup_protocol import (
     DecupResult,
 )
 from vf_core.env import configure_clean_cli, load_json_arg
+from vf_core.envelope import canonical_final_kdenlive_path
 from vf_core.kdenlive import validate_kdenlive_file
+from vf_core.workspace import ensure_project_layout
 
 # Suppress third-party import-time warnings (FastMCP/authlib below)
 # before they can reach stderr; main() re-applies the same setup.
 configure_clean_cli()
 
-from . import __version__, asr, verify  # noqa: E402
+from . import __version__, asr, models, nle, planner, verify  # noqa: E402
 from .aligner import unload_aligner_models  # noqa: E402
 from .mcp_server import (  # noqa: E402
     ExportTarget,
@@ -748,6 +751,253 @@ def _protocol_plan_converged(payload: Mapping[str, object]) -> bool:
     return True
 
 
+def _load_work_graph(work: Path) -> models.WordGraph | None:
+    path = work / "word_graph.json"
+    if not path.is_file():
+        return None
+    try:
+        return models.WordGraph.model_validate_json(
+            path.read_text(encoding="utf-8-sig")
+        )
+    except (OSError, ValueError):
+        return None
+
+
+def _remediation_plan(work: Path, plan_payload: object) -> object:
+    if isinstance(plan_payload, Mapping) and "plan" in plan_payload:
+        nested = plan_payload.get("plan")
+        if isinstance(nested, Mapping):
+            plan_payload = nested
+    plan_path = work / "cut_plan.json"
+    if plan_path.is_file():
+        try:
+            loaded = json.loads(plan_path.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            loaded = None
+        if isinstance(loaded, Mapping) and loaded.get("version") is not None:
+            return loaded
+    return plan_payload if isinstance(plan_payload, Mapping) else {}
+
+
+def _protocol_verify_report(
+    work: Path,
+    plan_payload: object,
+    plan_object: object,
+) -> object:
+    if isinstance(plan_payload, Mapping):
+        nested = plan_payload.get("plan")
+        if isinstance(nested, Mapping):
+            plan_payload = nested
+        summary = plan_payload.get("verify_summary")
+        if isinstance(summary, Mapping):
+            report: dict[str, object] = dict(summary)
+            pending = plan_payload.get("pending_heard_repetitions")
+            if isinstance(pending, list):
+                report["heard_repetitions"] = pending
+            return report
+    report_path = work / "verify_report.json"
+    if report_path.is_file():
+        try:
+            loaded = json.loads(
+                report_path.read_text(encoding="utf-8-sig")
+            )
+        except (OSError, ValueError):
+            loaded = None
+        if isinstance(loaded, Mapping):
+            return loaded
+    if isinstance(plan_object, Mapping):
+        summary = plan_object.get("verify_summary")
+        if isinstance(summary, Mapping):
+            return summary
+    if isinstance(plan_object, models.CutPlan):
+        return plan_object.verify_summary
+    return None
+
+
+def apply_verify_remediations(
+    work_dir: str | Path,
+    plan_payload: object | None = None,
+    verify_report: object | None = None,
+) -> dict[str, object]:
+    """Build a deterministic vf_decup remediation merge patch."""
+    work = Path(work_dir).expanduser().resolve()
+    graph = _load_work_graph(work)
+    if graph is None:
+        return {
+            "update_mode": "merge",
+            "add_discard_word_ids": [],
+            "add_discard_clip_ids": [],
+            "add_confirm_drop_clip_ids": [],
+            "confirm_drop_clip_ids": [],
+            "add_trim_clips": [],
+            "discard_ranges": [],
+            "bypass_clip_ids": [],
+            "confirm_verify_clip_ids": [],
+            "warnings": ["word_graph_missing"],
+            "skipped_items": [],
+            "empty_plan_prevented": False,
+            "has_actions": False,
+        }
+    plan_object = _remediation_plan(work, plan_payload)
+    report = (
+        verify_report
+        if verify_report is not None
+        else _protocol_verify_report(work, plan_payload, plan_object)
+    )
+    return planner.build_verify_remediation_patch(
+        plan_object, report, graph
+    )
+
+
+def _patch_action_signature(value: object) -> str:
+    return json.dumps(
+        value, ensure_ascii=False, sort_keys=True, default=str
+    )
+
+
+def _fresh_remediation_patch(
+    patch: Mapping[str, object],
+    seen_actions: set[str],
+) -> dict[str, object]:
+    fresh_words: list[int] = []
+    for raw_id in patch.get("add_discard_word_ids") or []:
+        if not isinstance(raw_id, int) or isinstance(raw_id, bool):
+            continue
+        signature = f"word:{raw_id}"
+        if signature in seen_actions:
+            continue
+        seen_actions.add(signature)
+        fresh_words.append(raw_id)
+    fresh_clips: list[int] = []
+    for raw_id in patch.get("add_discard_clip_ids") or []:
+        if not isinstance(raw_id, int) or isinstance(raw_id, bool):
+            continue
+        signature = f"clip:{raw_id}"
+        if signature in seen_actions:
+            continue
+        seen_actions.add(signature)
+        fresh_clips.append(raw_id)
+    fresh_trims: list[dict[str, object]] = []
+    for item in patch.get("add_trim_clips") or []:
+        if not isinstance(item, Mapping):
+            continue
+        signature = "trim:" + _patch_action_signature(dict(item))
+        if signature in seen_actions:
+            continue
+        seen_actions.add(signature)
+        fresh_trims.append(dict(item))
+    fresh_ranges: list[dict[str, object]] = []
+    for item in patch.get("discard_ranges") or []:
+        if not isinstance(item, Mapping):
+            continue
+        signature = "range:" + _patch_action_signature(dict(item))
+        if signature in seen_actions:
+            continue
+        seen_actions.add(signature)
+        fresh_ranges.append(dict(item))
+    return {
+        "update_mode": "merge",
+        "add_discard_word_ids": fresh_words,
+        "add_discard_clip_ids": fresh_clips,
+        "add_confirm_drop_clip_ids": [
+            int(item)
+            for item in (patch.get("add_confirm_drop_clip_ids") or [])
+            if isinstance(item, int)
+            and not isinstance(item, bool)
+            and int(item) in set(fresh_clips)
+        ],
+        "confirm_drop_clip_ids": [],
+        "add_trim_clips": fresh_trims,
+        "discard_ranges": fresh_ranges,
+        "bypass_clip_ids": list(patch.get("bypass_clip_ids") or []),
+        "warnings": list(patch.get("warnings") or []),
+        "empty_plan_prevented": bool(
+            patch.get("empty_plan_prevented") is True
+        ),
+        "has_actions": bool(
+            fresh_words or fresh_clips or fresh_trims or fresh_ranges
+        ),
+    }
+
+
+def _best_effort_export(
+    work: Path,
+    request: DecupRequest,
+) -> dict[str, object]:
+    plan = _load_plan(work)
+    if not plan.segments:
+        return {
+            "ok": False,
+            "error_code": "empty_plan",
+            "best_effort_export": True,
+        }
+    output = (
+        Path(request.output_dir).expanduser().resolve()
+        if request.output_dir.strip()
+        else work / "exports"
+    )
+    output.mkdir(parents=True, exist_ok=True)
+    layout = ensure_project_layout(output)
+    stem = Path(plan.source_path).stem
+    final_path = canonical_final_kdenlive_path(output, stem)
+    final_path.parent.mkdir(parents=True, exist_ok=True)
+    stage_path = (
+        layout.intermediarios_dir / "stages" / f"{stem}_cut.kdenlive"
+    )
+    stage_path.parent.mkdir(parents=True, exist_ok=True)
+    nle.write_kdenlive(plan, final_path)
+    if stage_path.resolve() != final_path.resolve():
+        shutil.copyfile(final_path, stage_path)
+    try:
+        validation = validate_kdenlive_file(final_path)
+    except (OSError, ValueError) as exc:
+        validation = {"ok": False, "error": str(exc)}
+    valid = validation.get("ok") is True
+    outputs = [
+        {
+            "target": "kdenlive",
+            "path": str(final_path),
+            "ok": valid,
+            "valid": valid,
+            "final_path": str(final_path),
+            "stage_path": str(stage_path),
+            **validation,
+        }
+    ]
+    bridge = _bridge_export_artifacts(
+        work,
+        output,
+        plan,
+        outputs,
+        channel_profile="",
+        text_corrections=None,
+        filename_prefix="",
+    )
+    marker_reasons = list(plan.blocking_reasons)
+    if "decup_exported_best_effort" not in marker_reasons:
+        marker_reasons.append("decup_exported_best_effort")
+    marked_plan = plan.model_copy(
+        update={"blocking_reasons": marker_reasons}
+    )
+    cut_plan_path = work / "cut_plan.json"
+    if cut_plan_path.is_file():
+        write_json_atomic(
+            cut_plan_path, marked_plan.model_dump(mode="json")
+        )
+    return {
+        "ok": valid,
+        "outputs": outputs,
+        "best_effort_export": True,
+        "kdenlive_final_path": str(final_path),
+        "kdenlive_stage_path": str(stage_path),
+        "shared_cache": {
+            "published": False,
+            "reason": "best_effort_export",
+        },
+        **bridge,
+    }
+
+
 def _run_protocol(request: DecupRequest) -> DecupResult:
     verify.set_model_keep_loaded(True)
     try:
@@ -764,11 +1014,13 @@ def _run_protocol_impl(request: DecupRequest) -> DecupResult:
         return _failed_protocol_result("file_not_found")
     started = time.perf_counter()
     preset = DECUP_PROFILE_PRESETS[request.profile]
-    max_passes = 3 if request.auto_approve_clean else 1
+    max_passes = 4 if request.auto_approve_clean else 1
     convergence_passes = 0
     stagnated = False
     previous_signature: str | None = None
     previous_pending = 0
+    remediation_warnings: list[str] = []
+    seen_patch_actions: set[str] = set()
     payload: dict[str, object] = {}
     for pass_index in range(max_passes):
         convergence_passes = pass_index + 1
@@ -792,6 +1044,61 @@ def _run_protocol_impl(request: DecupRequest) -> DecupResult:
             break
         if not request.auto_approve_clean:
             break
+        patch_work = Path(
+            str(payload.get("work_dir") or request.work_dir or ".")
+        ).resolve()
+        patch = apply_verify_remediations(patch_work, payload)
+        raw_warnings = patch.get("warnings")
+        if isinstance(raw_warnings, list):
+            for warning in raw_warnings:
+                if (
+                    isinstance(warning, str)
+                    and warning
+                    and warning != "word_graph_missing"
+                    and warning not in remediation_warnings
+                ):
+                    remediation_warnings.append(warning)
+        fresh_patch = _fresh_remediation_patch(
+            patch, seen_patch_actions
+        )
+        if fresh_patch.get("has_actions") is True:
+            try:
+                applied = _apply_impl(
+                    str(patch_work),
+                    drop_word_ids=list(
+                        fresh_patch.get("add_discard_word_ids") or []
+                    ),
+                    drop_clip_ids=list(
+                        fresh_patch.get("add_discard_clip_ids") or []
+                    ),
+                    confirm_drop_clip_ids=list(
+                        fresh_patch.get("add_confirm_drop_clip_ids") or []
+                    ),
+                    trim_clips=list(
+                        fresh_patch.get("add_trim_clips") or []
+                    ),
+                    discard_ranges=list(
+                        fresh_patch.get("discard_ranges") or []
+                    ),
+                    mode="merge",
+                    auto_clean=True,
+                    verify=False,
+                    full_verify=False,
+                    dry_run=False,
+                )
+            except Exception as exc:  # noqa: BLE001 - audit warning
+                applied = {
+                    "ok": False,
+                    "error_code": "remediation_apply_failed",
+                    "error": f"{type(exc).__name__}: {exc}",
+                }
+            if applied.get("ok") is not True:
+                message = (
+                    f"remediation_apply_failed:"
+                    f"{applied.get('error_code') or 'unknown'}"
+                )
+                if message not in remediation_warnings:
+                    remediation_warnings.append(message)
         signature = _protocol_plan_signature(payload)
         pending = _protocol_pending_count(payload)
         if (
@@ -806,6 +1113,7 @@ def _run_protocol_impl(request: DecupRequest) -> DecupResult:
     convergence_metadata: dict[str, object] = {
         "convergence_passes": convergence_passes,
         "stagnated": stagnated,
+        "remediation_warnings": remediation_warnings,
     }
     work = Path(
         str(payload.get("work_dir") or request.work_dir or ".")
@@ -822,6 +1130,91 @@ def _run_protocol_impl(request: DecupRequest) -> DecupResult:
         work,
     )
     if raw_status == "needs_review":
+        if (
+            request.allow_best_effort_export
+            and plan_payload.get("aligner_error") in (None, "")
+        ):
+            try:
+                best_export = _best_effort_export(work, request)
+            except (OSError, ValueError) as exc:
+                best_export = {
+                    "ok": False,
+                    "error_code": "best_effort_export_failed",
+                    "error": f"{type(exc).__name__}: {exc}",
+                }
+            paths = _paths_from_source(best_export, work)
+            if paths["job_state_path"]:
+                _annotate_job_state(
+                    paths["job_state_path"], work, request
+                )
+            metrics = _build_protocol_metrics(
+                plan_payload,
+                paths["edited_transcript_path"],
+                paths["kdenlive_path"],
+                time.perf_counter() - started,
+                work=work,
+            )
+            best_warnings = list(
+                dict.fromkeys(
+                    [
+                        *blocking_reasons,
+                        *remediation_warnings,
+                        "decup_exported_best_effort",
+                    ]
+                )
+            )
+            best_summary = _review_summary(plan_payload, work)
+            best_summary.update(convergence_metadata)
+            best_summary.update(
+                {
+                    "best_effort_export": True,
+                    "warnings": best_warnings,
+                }
+            )
+            if best_export.get("ok") is not True:
+                best_summary["convergence_status"] = (
+                    "best_effort_export_failed"
+                )
+                return DecupResult(
+                    ok=False,
+                    engine=_ENGINE,
+                    status="failed",
+                    **paths,
+                    metrics=metrics,
+                    error_code=_export_error_code(best_export),
+                    blocking_reasons=blocking_reasons,
+                    plan_path=plan_path,
+                    verify_report_path=verify_report_path,
+                    review_summary=best_summary,
+                    best_effort_export=True,
+                    convergence_status="best_effort_export_failed",
+                )
+            best_summary["convergence_status"] = "best_effort_export"
+            return DecupResult(
+                ok=True,
+                engine=_ENGINE,
+                status="completed",
+                **paths,
+                metrics=metrics,
+                error_code="",
+                blocking_reasons=blocking_reasons,
+                plan_path=plan_path,
+                verify_report_path=verify_report_path,
+                review_summary=best_summary,
+                best_effort_export=True,
+                convergence_status="best_effort_export",
+            )
+        convergence_status = (
+            "stagnated"
+            if stagnated
+            else (
+                "attempts_exhausted"
+                if convergence_passes >= max_passes
+                and request.auto_approve_clean
+                else "needs_review"
+            )
+        )
+        convergence_metadata["convergence_status"] = convergence_status
         paths = _paths_from_source(_review_bridge(work, request.output_dir), work)
         if not paths["job_state_path"]:
             paths["job_state_path"] = _fallback_review_job_state(work, request)
@@ -847,6 +1240,8 @@ def _run_protocol_impl(request: DecupRequest) -> DecupResult:
                 **_review_summary(plan_payload, work),
                 **convergence_metadata,
             },
+            best_effort_export=False,
+            convergence_status=convergence_status,
         )
     if payload.get("ok") is True and raw_status in {
         "ok",
@@ -862,6 +1257,7 @@ def _run_protocol_impl(request: DecupRequest) -> DecupResult:
             time.perf_counter() - started,
             work=work,
         )
+        convergence_metadata["convergence_status"] = "converged"
         return DecupResult(
             ok=True,
             engine=_ENGINE,
@@ -876,6 +1272,8 @@ def _run_protocol_impl(request: DecupRequest) -> DecupResult:
                 **_review_summary(plan_payload, work),
                 **convergence_metadata,
             },
+            best_effort_export=False,
+            convergence_status="converged",
         )
     paths = _paths_from_source(export_payload, work)
     if paths["job_state_path"]:
@@ -897,6 +1295,7 @@ def _run_protocol_impl(request: DecupRequest) -> DecupResult:
             error_code = "planner_error"
         else:
             error_code = "failed"
+    convergence_metadata["convergence_status"] = "failed"
     return DecupResult(
         ok=False,
         engine=_ENGINE,
@@ -911,10 +1310,16 @@ def _run_protocol_impl(request: DecupRequest) -> DecupResult:
             **_review_summary(plan_payload, work),
             **convergence_metadata,
         },
+        best_effort_export=False,
+        convergence_status="failed",
     )
 
 
-def _protocol_run_cli(request_path: str) -> tuple[dict[str, Any], int]:
+def _protocol_run_cli(
+    request_path: str,
+    *,
+    allow_best_effort_export: bool = False,
+) -> tuple[dict[str, Any], int]:
     try:
         text = Path(request_path).read_text(encoding="utf-8-sig")
     except OSError as exc:
@@ -927,6 +1332,10 @@ def _protocol_run_cli(request_path: str) -> tuple[dict[str, Any], int]:
         return _failed_protocol_result("invalid_request").model_dump(mode="json"), 1
     if request.engine != _ENGINE:
         return _failed_protocol_result("engine_mismatch").model_dump(mode="json"), 1
+    if allow_best_effort_export and not request.allow_best_effort_export:
+        request = request.model_copy(
+            update={"allow_best_effort_export": True}
+        )
     try:
         result = _run_protocol(request)
     except FileNotFoundError as exc:
@@ -1248,6 +1657,9 @@ def _build_parser() -> argparse.ArgumentParser:
 
     protocol = subparsers.add_parser("protocol-run")
     protocol.add_argument("--request-json", required=True)
+    protocol.add_argument(
+        "--allow-best-effort-export", action="store_true"
+    )
     return parser
 
 
@@ -1255,7 +1667,12 @@ def main(argv: list[str] | None = None) -> int:
     configure_clean_cli()
     args = _build_parser().parse_args(argv)
     if args.command == "protocol-run":
-        payload, exit_code = _protocol_run_cli(args.request_json)
+        payload, exit_code = _protocol_run_cli(
+            args.request_json,
+            allow_best_effort_export=bool(
+                args.allow_best_effort_export
+            ),
+        )
         print(_json(payload))
         return exit_code
     try:

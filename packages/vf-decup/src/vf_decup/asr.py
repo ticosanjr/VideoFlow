@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import gc
+import hashlib
 import inspect
 import math
 import re
@@ -1527,6 +1528,33 @@ def _restore_shared_decup_result(
     )
 
 
+def _shared_asr_prompt_signature(
+    *,
+    initial_prompt: str = "",
+    hotwords: str | None = None,
+    topic: str = "",
+    glossary: Sequence[str] = (),
+) -> str:
+    normalized_terms = "\x1f".join(
+        sorted(
+            {
+                " ".join(str(item).strip().casefold().split())
+                for item in (glossary or ())
+                if str(item or "").strip()
+            }
+        )
+    )
+    raw = "\0".join(
+        (
+            str(initial_prompt or ""),
+            str(hotwords or ""),
+            str(topic or ""),
+            normalized_terms,
+        )
+    )
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
 def transcribe_audio_batched(
     audio_16k: np.ndarray,
     rms_db_10ms: np.ndarray,
@@ -1549,6 +1577,13 @@ def transcribe_audio_batched(
         raise ValueError("audio_16k must be a one-dimensional array")
     rms = np.asarray(rms_db_10ms, dtype=np.float64)
     duration_sec = audio.size / ASR_SAMPLE_RATE
+    hotwords = build_hotwords(glossary, topic)
+    prompt_signature = _shared_asr_prompt_signature(
+        initial_prompt=initial_prompt,
+        hotwords=hotwords,
+        topic=topic,
+        glossary=glossary,
+    )
     if video_path is not None:
         cached_payload = load_shared_asr_cache(
             Path(str(video_path)),
@@ -1556,7 +1591,14 @@ def transcribe_audio_batched(
             language or "",
             glossary=glossary,
         )
-        if cached_payload is not None:
+        stored_prompt = (
+            str(cached_payload.get("prompt_signature") or "")
+            if isinstance(cached_payload, Mapping)
+            else ""
+        )
+        if cached_payload is not None and (
+            not stored_prompt or stored_prompt == prompt_signature
+        ):
             restored = _restore_shared_decup_result(
                 cached_payload,
                 model_size=model_size,
@@ -1578,7 +1620,6 @@ def transcribe_audio_batched(
     )
     requested_device = "cuda" if detect_cuda_available() else "cpu"
     requested_compute = "float16" if requested_device == "cuda" else "int8"
-    hotwords = build_hotwords(glossary, topic)
 
     if not chunks:
         return AsrTranscriptionResult(
@@ -1654,6 +1695,7 @@ def transcribe_audio_batched(
             language or "",
             _shared_decup_cache_payload(result),
             glossary=glossary,
+            prompt_signature=prompt_signature,
         )
     return result
 

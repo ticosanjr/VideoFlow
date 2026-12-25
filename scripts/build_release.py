@@ -429,7 +429,9 @@ def _is_excluded(relative_path: Path) -> bool:
         return True
     if name.startswith("PLANO_") and name.lower().endswith(".md"):
         return True
-    if name.endswith((".pyc", ".pyo", ".tmp")):
+    if name.lower().endswith(
+        (".pyc", ".pyo", ".tmp", ".pem", ".key", ".db", ".sqlite")
+    ):
         return True
     for part in parts:
         if part in _SKIP_PARTS:

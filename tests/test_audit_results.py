@@ -2484,3 +2484,105 @@ def test_audit_results_flags_decup_stagnant_convergence_warning(
     assert len(items) == 1
     assert warning in items[0]["detail"]
     assert "run_summary.json:warnings[0]=" in items[0]["reference"]
+
+
+def test_audit_results_attributes_vf_cut_run_summary_to_vf_cut(
+    tmp_path: Path,
+) -> None:
+    target = tmp_path / "engine_attribution"
+    _write_json(
+        target / "vf_cut" / "run_summary.json",
+        {"ok": True, "warnings": ["decup_needs_review"]},
+    )
+    _write_json(
+        target / "vf_decup" / "run_summary.json",
+        {"ok": True, "warnings": ["decup_needs_review"]},
+    )
+
+    payload = audit_tool.audit_results(target, write_markdown=False)
+    findings = [
+        item
+        for item in payload["problems_and_warnings"]
+        if str(item.get("reference", "")).endswith(
+            "run_summary.json:warnings[0]=decup_needs_review"
+        )
+    ]
+    cut_findings = [
+        item
+        for item in findings
+        if str(item.get("reference", "")).startswith("vf_cut/")
+    ]
+    decup_findings = [
+        item
+        for item in findings
+        if str(item.get("reference", "")).startswith("vf_decup/")
+    ]
+    assert cut_findings
+    assert all(item["mcp"] == "vf-cut" for item in cut_findings)
+    assert all(item["mcp"] != "vf-decup" for item in cut_findings)
+    assert decup_findings
+    assert all(item["mcp"] == "vf-decup" for item in decup_findings)
+
+
+def test_audit_results_distinguishes_best_effort_warning_from_stage_aborted(
+    tmp_path: Path,
+) -> None:
+    best_effort_target = tmp_path / "best_effort_ok"
+    _write_json(
+        best_effort_target / "showcase_report.json",
+        {
+            "ok": True,
+            "errors": [],
+            "warnings": [
+                "decup_exported_best_effort:vf_cut:stagnated",
+            ],
+        },
+    )
+    _write_json(
+        best_effort_target
+        / "vf_cut"
+        / "_dados"
+        / "intermediarios"
+        / "decup_work"
+        / "cut_plan.json",
+        {
+            "verify_passed": False,
+            "repetition_gate_passed": False,
+            "best_effort_export": True,
+            "verify_summary": {
+                "verify_passed": False,
+                "export_blocked": True,
+            },
+        },
+    )
+    best_effort = audit_tool.audit_results(
+        best_effort_target,
+        write_markdown=False,
+    )
+    assert best_effort["blocking_errors"] == []
+    best_effort_warnings = [
+        item
+        for item in best_effort["problems_and_warnings"]
+        if item.get("code") == "decup_exported_best_effort"
+    ]
+    assert best_effort_warnings
+    assert any(
+        "decup_exported_best_effort" in str(item.get("detail"))
+        for item in best_effort_warnings
+    )
+
+    aborted_target = tmp_path / "stage_aborted"
+    _write_json(
+        aborted_target / "showcase_report.json",
+        {
+            "ok": False,
+            "errors": [],
+            "warnings": [],
+            "stage_aborted": "decup",
+        },
+    )
+    aborted = audit_tool.audit_results(aborted_target, write_markdown=False)
+    assert any(
+        item.get("code") == "stage_aborted"
+        for item in aborted["blocking_errors"]
+    )

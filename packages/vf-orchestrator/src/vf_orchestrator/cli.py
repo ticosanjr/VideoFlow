@@ -177,6 +177,21 @@ def _add_common_options(parser: argparse.ArgumentParser) -> None:
         default=None,
     )
     parser.add_argument(
+        "--decup-fail-policy",
+        choices=("best_effort_continue", "strict_stop"),
+        default=None,
+        help=(
+            "política após esgotar tentativas de convergência da decupagem "
+            "(default: best_effort_continue)"
+        ),
+    )
+    parser.add_argument(
+        "--decup-max-attempts",
+        type=int,
+        default=None,
+        help="tentativas de convergência da decupagem (1..6, default: 4)",
+    )
+    parser.add_argument(
         "--stages",
         default=None,
         help="lista separada por vírgulas (ex.: decup,broll,audio,captions,finalize)",
@@ -414,6 +429,12 @@ def _spec_from_args(args: argparse.Namespace, *, mode: str | None = None) -> Stu
     decup_profile = getattr(args, "decup_profile", None)
     if decup_profile:
         payload["decup_profile"] = decup_profile
+    decup_fail_policy = getattr(args, "decup_fail_policy", None)
+    if decup_fail_policy:
+        payload["decup_fail_policy"] = decup_fail_policy
+    decup_max_attempts = getattr(args, "decup_max_attempts", None)
+    if decup_max_attempts is not None:
+        payload["decup_max_attempts"] = int(decup_max_attempts)
     source_job_state = getattr(args, "source_job_state", "")
     if source_job_state:
         payload["source_job_state"] = str(source_job_state)

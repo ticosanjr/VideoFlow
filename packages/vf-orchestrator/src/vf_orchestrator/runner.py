@@ -11,6 +11,7 @@ import hashlib
 import importlib.util
 import inspect
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -439,7 +440,9 @@ def _normalize_prefixed_warning(text: str) -> str:
     cleaned = str(text or "").strip()
     if not cleaned:
         return ""
-    if cleaned.startswith("decup_convergence_warning:"):
+    if cleaned.startswith(
+        ("decup_convergence_warning:", "decup_best_effort_continued:")
+    ):
         return cleaned
     if cleaned.startswith("pipeline:"):
         remainder = cleaned[len("pipeline:") :].strip()
@@ -1682,10 +1685,87 @@ class StudioRunner:
             env["VF_VAULT_DATA_DIR"] = str(path.resolve())
         return env
 
+    def _resolve_shared_video_cache_dir(
+        self,
+        shared_cache_dir: str | Path | None = None,
+        *,
+        fallback_video: Path | str | None = None,
+    ) -> str:
+        raw = str(shared_cache_dir or "").strip()
+        if not raw:
+            raw = (
+                os.environ.get("VF_STUDIO_VIDEO_CACHE_DIR", "").strip()
+                or os.environ.get("VF_SHARED_CACHE_DIR", "").strip()
+            )
+        if not raw and fallback_video is not None:
+            video = Path(fallback_video).expanduser().resolve()
+            raw = str(video.parent / "_vf_cache")
+        if not raw:
+            return ""
+        path = Path(raw).expanduser()
+        if not path.is_absolute():
+            path = self.workspace_root / path
+        return str(path.resolve())
+
+    def _spec_shared_video_cache_dir(self, spec: StudioRunSpec) -> str:
+        raw = str(getattr(spec, "shared_cache_dir", "") or "").strip()
+        if raw:
+            return self._resolve_shared_video_cache_dir(raw)
+        fallback: Path | None = None
+        for item in spec.inputs:
+            try:
+                candidate = self._abs_input_path(item.path)
+            except (TypeError, ValueError, OSError):
+                continue
+            if candidate.is_file():
+                fallback = candidate
+                break
+        return self._resolve_shared_video_cache_dir(
+            None,
+            fallback_video=fallback,
+        )
+
+    @contextmanager
+    def _decup_cache_env_scope(
+        self,
+        shared_cache_dir: str | Path | None,
+        *,
+        video: Path | str | None = None,
+    ) -> Iterator[str]:
+        previous = self._vault_env_extra
+        env = dict(previous or self._vault_env_for(None))
+        resolved = self._resolve_shared_video_cache_dir(
+            shared_cache_dir,
+            fallback_video=video,
+        )
+        if not resolved and isinstance(previous, Mapping):
+            previous_shared = str(
+                previous.get("VF_STUDIO_VIDEO_CACHE_DIR")
+                or previous.get("VF_SHARED_CACHE_DIR")
+                or ""
+            ).strip()
+            if previous_shared:
+                resolved = self._resolve_shared_video_cache_dir(
+                    previous_shared
+                )
+        if resolved:
+            env["VF_STUDIO_VIDEO_CACHE_DIR"] = resolved
+            env["VF_SHARED_CACHE_DIR"] = resolved
+        self._vault_env_extra = env
+        try:
+            yield resolved
+        finally:
+            self._vault_env_extra = previous
+
     @contextmanager
     def _vault_env_scope(self, spec: StudioRunSpec) -> Iterator[None]:
         previous = self._vault_env_extra
-        self._vault_env_extra = self._vault_env_for(spec.vault_data_dir)
+        env = self._vault_env_for(spec.vault_data_dir)
+        shared_cache_dir = self._spec_shared_video_cache_dir(spec)
+        if shared_cache_dir:
+            env["VF_STUDIO_VIDEO_CACHE_DIR"] = shared_cache_dir
+            env["VF_SHARED_CACHE_DIR"] = shared_cache_dir
+        self._vault_env_extra = env
         try:
             yield
         finally:
@@ -1986,6 +2066,8 @@ class StudioRunner:
         channel_profile: str = "default",
         aspect_preset: str = "landscape_16_9",
         auto_approve_clean: bool = False,
+        decup_max_attempts: int = 4,
+        shared_cache_dir: str | Path | None = None,
         runner: WorkerRunner | None = None,
         golden_json: str | Path | None = None,
     ) -> dict[str, Any]:
@@ -2019,20 +2101,25 @@ class StudioRunner:
             channel_profile = "default"
         glossary = list(profile.default_glossary)
         engines: dict[str, dict[str, Any]] = {}
-        for engine in ("vf_cut", "vf_decup"):
-            folder = "cut" if engine == "vf_cut" else "decup"
-            engine_out = root / folder
-            layout = ensure_project_layout(engine_out)
-            engines[engine] = active._compare_one_engine(
-                engine=engine,
-                video=video,
-                output_dir=engine_out,
-                layout_intermediarios=layout.intermediarios_dir,
-                decup_profile=decup_profile,
-                aspect_preset=aspect_preset,
-                glossary=glossary,
-                auto_approve_clean=auto_approve_clean,
-            )
+        with active._decup_cache_env_scope(
+            shared_cache_dir,
+            video=video,
+        ) as resolved_shared_cache:
+            for engine in ("vf_cut", "vf_decup"):
+                folder = "cut" if engine == "vf_cut" else "decup"
+                engine_out = root / folder
+                layout = ensure_project_layout(engine_out)
+                engines[engine] = active._compare_one_engine(
+                    engine=engine,
+                    video=video,
+                    output_dir=engine_out,
+                    layout_intermediarios=layout.intermediarios_dir,
+                    decup_profile=decup_profile,
+                    aspect_preset=aspect_preset,
+                    glossary=glossary,
+                    auto_approve_clean=auto_approve_clean,
+                    max_attempts=decup_max_attempts,
+                )
         cut = engines["vf_cut"]
         decup = engines["vf_decup"]
         stem = strip_final_suffix(video.stem or "video")
@@ -2083,6 +2170,7 @@ class StudioRunner:
             "decup_profile": decup_profile,
             "channel_profile": channel_profile,
             "aspect_preset": aspect_preset,
+            "shared_cache_dir": resolved_shared_cache,
             "engines": engines,
             "cut": cut,
             "decup": decup,
@@ -3385,10 +3473,10 @@ class StudioRunner:
         glossary: Sequence[str],
         auto_approve_clean: bool,
         request_name: str = "decup_request",
+        max_attempts: int = 4,
     ) -> tuple[DecupResult, list[str], int]:
-        """Run protocol-run with up to 3 safe verify convergence passes."""
-        package, binary = _ENGINE_WORKER[engine]
-        request_path = work_dir / f"{request_name}_{engine}.json"
+        """Run protocol-run with up to ``max_attempts`` convergence passes."""
+        attempts_limit = max(1, min(6, int(max_attempts or 4)))
         last_result: DecupResult | None = None
         warnings: list[str] = []
         attempts = 0
@@ -3396,42 +3484,25 @@ class StudioRunner:
         previous_signature = ""
         previous_reason_count = 0
         previous_residual_count = 0
-        for attempt in range(1, 4):
+        for attempt in range(1, attempts_limit + 1):
             attempts = attempt
-            request = DecupRequest(
+            result = self._request_decup_protocol(
                 engine=engine,
-                video_path=str(video_path),
-                work_dir=str(work_dir),
-                output_dir=str(output_dir),
-                profile=decup_profile,
+                video_path=video_path,
+                work_dir=work_dir,
+                output_dir=output_dir,
+                decup_profile=decup_profile,
                 aspect_preset=aspect_preset,
-                glossary=list(glossary),
-                targets=["kdenlive"],
+                glossary=glossary,
                 auto_approve_clean=request_auto_approve,
-                update_mode="merge",
+                request_name=request_name,
             )
-            write_json_atomic(request_path, request)
-            command = self._worker_command(
-                package,
-                binary,
-                "protocol-run",
-                "--request-json",
-                str(request_path),
-            )
-            payload = self._invoke(command)
-            result = self._decup_result_from_payload(payload, engine)
-            if result.engine != engine:
-                raise StageFailure(
-                    "decup",
-                    "decup_engine_mismatch",
-                    f"requested {engine}, worker returned {result.engine}",
-                )
             last_result = result
             if not result.ok or result.status == "failed":
                 return result, warnings, attempts
             (
                 verify_passed,
-                plan_payload,
+                _plan_payload,
                 reasons,
                 plan_signature,
                 residual_count,
@@ -3491,23 +3562,23 @@ class StudioRunner:
                 str(result.status),
             ):
                 break
-            if attempt >= 3:
+            if attempt >= attempts_limit:
                 detail = (
                     ";".join(reasons)
                     if reasons
                     else "verify_passed_false"
                 )
                 warnings.append(
-                    f"verify_not_converged:{engine}:attempts=3:{detail}"
+                    f"verify_not_converged:{engine}:"
+                    f"attempts={attempts_limit}:{detail}"
                 )
                 break
             previous_signature = current_signature
             previous_reason_count = len(reasons)
             previous_residual_count = residual_count
             # Safe convergence is delegated to the engine planner with
-            # auto_approve_clean=True + merge, which filters suggestions
-            # against destructive_drop_warnings before re-verifying.
-            _ = plan_payload
+            # auto_approve_clean=True + update_mode="merge", which forwards
+            # the verify remediation patch before re-verifying.
             request_auto_approve = True
         if last_result is None:
             raise StageFailure(
@@ -3516,6 +3587,189 @@ class StudioRunner:
                 f"decup engine {engine} produced no result",
             )
         return last_result, warnings, attempts
+
+    def _request_decup_protocol(
+        self,
+        *,
+        engine: DecupEngine,
+        video_path: Path,
+        work_dir: Path,
+        output_dir: Path,
+        decup_profile: DecupProfile,
+        aspect_preset: AspectPreset,
+        glossary: Sequence[str],
+        auto_approve_clean: bool,
+        allow_best_effort_export: bool = False,
+        request_name: str = "decup_request",
+    ) -> DecupResult:
+        package, binary = _ENGINE_WORKER[engine]
+        request_path = work_dir / f"{request_name}_{engine}.json"
+        request = DecupRequest(
+            engine=engine,
+            video_path=str(video_path),
+            work_dir=str(work_dir),
+            output_dir=str(output_dir),
+            profile=decup_profile,
+            aspect_preset=aspect_preset,
+            glossary=list(glossary),
+            targets=["kdenlive"],
+            auto_approve_clean=bool(auto_approve_clean),
+            update_mode="merge",
+            allow_best_effort_export=bool(allow_best_effort_export),
+        )
+        write_json_atomic(request_path, request)
+        command = self._worker_command(
+            package,
+            binary,
+            "protocol-run",
+            "--request-json",
+            str(request_path),
+        )
+        payload = self._invoke(command)
+        result = self._decup_result_from_payload(payload, engine)
+        if result.engine != engine:
+            raise StageFailure(
+                "decup",
+                "decup_engine_mismatch",
+                f"requested {engine}, worker returned {result.engine}",
+            )
+        return result
+
+    @staticmethod
+    def _resolve_decup_export_artifact(
+        raw_path: object,
+        *,
+        work_dir: Path,
+        output_dir: Path,
+    ) -> Path | None:
+        text = str(raw_path or "").strip()
+        if not text:
+            return None
+        candidate = Path(text).expanduser()
+        candidates = (
+            [candidate]
+            if candidate.is_absolute()
+            else [output_dir / candidate, work_dir / candidate]
+        )
+        for item in candidates:
+            if item.is_file():
+                return item.resolve()
+        return None
+
+    @staticmethod
+    def _decup_artifact_duration(path: Path | None) -> float:
+        if path is None or not path.is_file():
+            return 0.0
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError, json.JSONDecodeError):
+            return 0.0
+        if not isinstance(payload, Mapping):
+            return 0.0
+        raw = payload.get("edited_duration_sec")
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+            return 0.0
+        duration = float(raw)
+        if not math.isfinite(duration) or duration <= 0.0:
+            return 0.0
+        return duration
+
+    @staticmethod
+    def _decup_best_effort_reason(result: DecupResult) -> str:
+        reasons = _dedupe_strings(
+            [str(item) for item in (result.blocking_reasons or [])]
+        )
+        if not reasons and isinstance(result.review_summary, Mapping):
+            raw_reasons = result.review_summary.get("blocking_reasons")
+            if isinstance(raw_reasons, list):
+                reasons = _dedupe_strings(
+                    [str(item) for item in raw_reasons]
+                )
+        if not reasons:
+            status = str(result.convergence_status or "").strip()
+            reasons = [status or "decup_needs_review"]
+        return ";".join(reasons)
+
+    def _run_best_effort_decup_export(
+        self,
+        *,
+        engine: DecupEngine,
+        video_path: Path,
+        work_dir: Path,
+        output_dir: Path,
+        decup_profile: DecupProfile,
+        aspect_preset: AspectPreset,
+        glossary: Sequence[str],
+        request_name: str = "decup_best_effort",
+    ) -> tuple[DecupResult, str]:
+        result = self._request_decup_protocol(
+            engine=engine,
+            video_path=video_path,
+            work_dir=work_dir,
+            output_dir=output_dir,
+            decup_profile=decup_profile,
+            aspect_preset=aspect_preset,
+            glossary=glossary,
+            auto_approve_clean=True,
+            allow_best_effort_export=True,
+            request_name=request_name,
+        )
+        if not result.ok or result.status == "failed":
+            code = result.error_code or "decup_failed"
+            raise StageFailure(
+                "decup",
+                code,
+                (
+                    f"decup engine {engine} failed during best-effort "
+                    f"export: {code}"
+                ),
+            )
+        if result.status != "completed":
+            raise StageFailure(
+                "decup",
+                "decup_export_missing_artifacts",
+                (
+                    f"decup engine {engine} did not materialize best-effort "
+                    f"artifacts (status={result.status})"
+                ),
+                details={
+                    "engine": engine,
+                    "status": result.status,
+                    "blocking_reasons": list(result.blocking_reasons),
+                },
+            )
+        base_path = self._resolve_decup_export_artifact(
+            result.base_timeline_path,
+            work_dir=work_dir,
+            output_dir=output_dir,
+        )
+        transcript_path = self._resolve_decup_export_artifact(
+            result.edited_transcript_path,
+            work_dir=work_dir,
+            output_dir=output_dir,
+        )
+        base_duration = self._decup_artifact_duration(base_path)
+        transcript_duration = self._decup_artifact_duration(transcript_path)
+        if base_duration <= 0.0 or transcript_duration <= 0.0:
+            raise StageFailure(
+                "decup",
+                "decup_export_missing_artifacts",
+                (
+                    f"decup engine {engine} best-effort export missing "
+                    "base_timeline.json/edited_transcript.json or "
+                    "duration <= 0"
+                ),
+                details={
+                    "engine": engine,
+                    "base_timeline_path": str(base_path or ""),
+                    "edited_transcript_path": str(transcript_path or ""),
+                    "base_duration_sec": base_duration,
+                    "edited_duration_sec": transcript_duration,
+                },
+            )
+        reason = self._decup_best_effort_reason(result)
+        warning = f"decup_best_effort_continued:{engine}:{reason}"
+        return result, warning
 
     def _run_decup_stage(
         self,
@@ -3540,7 +3794,11 @@ class StudioRunner:
         fingerprint = compute_video_fingerprint(primary)
         combined_fingerprint = self._combined_fingerprint(inputs)
         cache_key = f"{combined_fingerprint}:{engine}:{decup_profile}:{spec.aspect_preset}"
-        cache_base = self._video_cache_base(primary, fingerprint)
+        cache_base = self._video_cache_base(
+            primary,
+            fingerprint,
+            cache_root=self._spec_shared_video_cache_dir(spec),
+        )
         cache_slot = cache_base / f"engine_{engine}" / f"profile_{decup_profile}"
         report.cache_key = cache_key
         report.cache_dir = str(cache_slot.resolve())
@@ -3593,6 +3851,8 @@ class StudioRunner:
         work_dir = layout.intermediarios_dir / "decup_work"
         work_dir.mkdir(parents=True, exist_ok=True)
         started = time.perf_counter()
+        best_effort_export = False
+        best_effort_warning = ""
         result, convergence_warnings, convergence_attempts = (
             self._run_decup_protocol_convergence(
                 engine=engine,
@@ -3603,6 +3863,7 @@ class StudioRunner:
                 aspect_preset=spec.aspect_preset,
                 glossary=profile.default_glossary,
                 auto_approve_clean=bool(spec.auto_approve_clean),
+                max_attempts=spec.decup_max_attempts,
             )
         )
         wall_elapsed = time.perf_counter() - started
@@ -3618,18 +3879,40 @@ class StudioRunner:
             code = result.error_code or "decup_failed"
             raise StageFailure("decup", code, f"decup engine {engine} failed: {code}")
         if result.status == "needs_review":
-            raise StageFailure(
-                "decup",
-                "decup_needs_review",
-                "decupagem precisa de revisão antes de continuar",
-                details={
-                    "job_state_path": result.job_state_path,
-                    "blocking_reasons": list(result.blocking_reasons),
-                    "review_summary": dict(result.review_summary),
-                    "convergence_warnings": list(convergence_warnings),
-                    "convergence_attempts": convergence_attempts,
-                },
+            if spec.decup_fail_policy == "strict_stop":
+                raise StageFailure(
+                    "decup",
+                    "decup_needs_review",
+                    "decupagem precisa de revisão antes de continuar",
+                    details={
+                        "job_state_path": result.job_state_path,
+                        "blocking_reasons": list(result.blocking_reasons),
+                        "review_summary": dict(result.review_summary),
+                        "convergence_warnings": list(convergence_warnings),
+                        "convergence_attempts": convergence_attempts,
+                    },
+                )
+            result, best_effort_warning = (
+                self._run_best_effort_decup_export(
+                    engine=engine,
+                    video_path=primary,
+                    work_dir=work_dir,
+                    output_dir=output_dir,
+                    decup_profile=decup_profile,
+                    aspect_preset=spec.aspect_preset,
+                    glossary=profile.default_glossary,
+                    request_name="decup_best_effort",
+                )
             )
+            best_effort_export = True
+            report.warnings.append(best_effort_warning)
+            report.artifacts["decup_best_effort_continued"] = {
+                "engine": engine,
+                "warning": best_effort_warning,
+                "convergence_attempts": convergence_attempts,
+                "convergence_warnings": list(convergence_warnings),
+                "blocking_reasons": list(result.blocking_reasons),
+            }
         if not result.job_state_path:
             raise StageFailure(
                 "decup",
@@ -3694,6 +3977,9 @@ class StudioRunner:
             "wall_elapsed_sec": round(wall_elapsed, 3),
             "convergence_attempts": convergence_attempts,
             "convergence_warnings": list(convergence_warnings),
+            "convergence_status": result.convergence_status,
+            "best_effort_export": best_effort_export,
+            "best_effort_warning": best_effort_warning,
         }
         if spec.mode == "multi_source":
             report.artifacts["decup"]["multi_source"] = True
@@ -3730,6 +4016,12 @@ class StudioRunner:
                 channel_profile=profile.name,
                 aspect_preset=spec.aspect_preset,
                 auto_approve_clean=bool(spec.auto_approve_clean),
+                decup_max_attempts=spec.decup_max_attempts,
+                shared_cache_dir=(
+                    str(spec.shared_cache_dir)
+                    if str(spec.shared_cache_dir or "").strip()
+                    else None
+                ),
             )
         except Exception as exc:  # noqa: BLE001 - structured benchmark failure
             raise StageFailure(
@@ -3843,25 +4135,55 @@ class StudioRunner:
             result_payload,
             primary_engine,
         )
-        if result.status == "needs_review":
-            raise StageFailure(
-                "decup",
-                "decup_needs_review",
-                "decupagem precisa de revisão antes de continuar",
-                details={"job_state_path": result.job_state_path},
-            )
-        if not result.job_state_path:
-            raise StageFailure(
-                "decup",
-                "job_state_missing",
-                "ab primary result did not include job_state_path",
-            )
         raw_output = str(primary_summary.get("output_dir") or "")
         engine_out = (
             Path(raw_output).expanduser()
             if raw_output
             else ab_root / ("cut" if primary_engine == "vf_cut" else "decup")
         )
+        best_effort_export = False
+        best_effort_warning = ""
+        if result.status == "needs_review":
+            if spec.decup_fail_policy == "strict_stop":
+                raise StageFailure(
+                    "decup",
+                    "decup_needs_review",
+                    "decupagem precisa de revisão antes de continuar",
+                    details={"job_state_path": result.job_state_path},
+                )
+            plan_parent = (
+                Path(result.plan_path).expanduser().parent
+                if result.plan_path
+                else engine_out
+                / "_dados"
+                / "intermediarios"
+                / "decup_work"
+            )
+            result, best_effort_warning = (
+                self._run_best_effort_decup_export(
+                    engine=primary_engine,
+                    video_path=primary,
+                    work_dir=plan_parent,
+                    output_dir=engine_out,
+                    decup_profile=decup_profile,
+                    aspect_preset=spec.aspect_preset,
+                    glossary=profile.default_glossary,
+                    request_name="ab_best_effort",
+                )
+            )
+            best_effort_export = True
+            report.warnings.append(best_effort_warning)
+            report.artifacts["decup_best_effort_continued"] = {
+                "engine": primary_engine,
+                "warning": best_effort_warning,
+                "blocking_reasons": list(result.blocking_reasons),
+            }
+        if not result.job_state_path:
+            raise StageFailure(
+                "decup",
+                "job_state_missing",
+                "ab primary result did not include job_state_path",
+            )
         result_job = Path(result.job_state_path).expanduser()
         if not result_job.is_absolute():
             result_job = engine_out / result_job
@@ -3907,6 +4229,9 @@ class StudioRunner:
             "metrics": dict(result.metrics),
             "wall_elapsed_sec": round(wall_elapsed, 3),
             "ab_benchmark": True,
+            "convergence_status": result.convergence_status,
+            "best_effort_export": best_effort_export,
+            "best_effort_warning": best_effort_warning,
         }
         if spec.mode == "multi_source":
             report.artifacts["decup"]["multi_source"] = True
@@ -8652,6 +8977,7 @@ class StudioRunner:
         aspect_preset: str,
         glossary: list[str],
         auto_approve_clean: bool,
+        max_attempts: int = 4,
     ) -> dict[str, Any]:
         summary: dict[str, Any] = {
             "engine": engine,
@@ -8694,6 +9020,7 @@ class StudioRunner:
                     glossary=glossary,
                     auto_approve_clean=auto_approve_clean,
                     request_name="compare_request",
+                    max_attempts=max_attempts,
                 )
             )
             wall_elapsed = time.perf_counter() - started
@@ -8778,8 +9105,17 @@ class StudioRunner:
     # Cache helpers
     # ------------------------------------------------------------------
     @staticmethod
-    def _video_cache_base(video: Path, fingerprint: str) -> Path:
-        env_value = os.environ.get("VF_STUDIO_VIDEO_CACHE_DIR", "").strip()
+    def _video_cache_base(
+        video: Path,
+        fingerprint: str,
+        *,
+        cache_root: str | Path | None = None,
+    ) -> Path:
+        env_value = (
+            str(cache_root or "").strip()
+            or os.environ.get("VF_STUDIO_VIDEO_CACHE_DIR", "").strip()
+            or os.environ.get("VF_SHARED_CACHE_DIR", "").strip()
+        )
         root = (
             Path(env_value).expanduser()
             if env_value
@@ -9000,6 +9336,10 @@ class StudioRunner:
             "review_summary": payload.get("review_summary")
             if isinstance(payload.get("review_summary"), dict)
             else {},
+            "best_effort_export": payload.get("best_effort_export") is True,
+            "convergence_status": str(
+                payload.get("convergence_status") or ""
+            ),
         }
         try:
             return DecupResult.model_validate(known)
@@ -9831,6 +10171,8 @@ def compare_decup(
     channel_profile: str = "default",
     aspect_preset: str = "landscape_16_9",
     auto_approve_clean: bool = False,
+    decup_max_attempts: int = 4,
+    shared_cache_dir: str | Path | None = None,
     runner: WorkerRunner | None = None,
     workspace_root: Path | str | None = None,
     golden_json: str | Path | None = None,
@@ -9844,6 +10186,8 @@ def compare_decup(
         output_dir,
         decup_profile=decup_profile,
         channel_profile=channel_profile,
+        decup_max_attempts=decup_max_attempts,
+        shared_cache_dir=shared_cache_dir,
         aspect_preset=aspect_preset,
         auto_approve_clean=auto_approve_clean,
         golden_json=golden_json,

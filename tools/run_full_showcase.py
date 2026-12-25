@@ -6013,6 +6013,7 @@ def _validate_long_engine_output(
     height: int,
     edited_duration_sec: float,
     source_duration_sec: float,
+    synthetic_fixture: bool = False,
 ) -> None:
     if width > 0 and height > 0 and width <= height:
         raise ShowcaseError(
@@ -6020,7 +6021,11 @@ def _validate_long_engine_output(
             f"{engine}: saída longa {width}x{height} não é 16:9",
             stage="decup",
         )
-    minimum_duration = max(60.0, max(0.0, float(source_duration_sec)) * 0.25)
+    source_duration = max(0.0, float(source_duration_sec))
+    if synthetic_fixture and source_duration < 60.0:
+        minimum_duration = max(1.0, source_duration * 0.25)
+    else:
+        minimum_duration = max(60.0, source_duration * 0.25)
     if float(edited_duration_sec) < minimum_duration - 1e-6:
         raise ShowcaseError(
             "long_output_duration_too_short",
@@ -6112,10 +6117,10 @@ def _run_engine(
     review_patch: Path | None = None,
     offline: bool = False,
     synthetic_only: bool = False,
+    synthetic_fixture: bool = False,
     style_entry: Mapping[str, str] | None = None,
     vf_cut_job_path: Path | None = None,
 ) -> dict[str, Any]:
-    _ = decup_cache_dir
     from vf_core.contracts import JobState, read_json_model
     from vf_core.validator import validate_final_project
 
@@ -6188,10 +6193,21 @@ def _run_engine(
         and getattr(runner_module, "run_worker_json", None) is _original_bridge
     ):
         studio.worker_runner = _structured_worker_runner
+    shared_cache_value = ""
+    if decup_cache_dir is not None and str(decup_cache_dir).strip():
+        shared_cache_value = str(
+            Path(str(decup_cache_dir)).expanduser().resolve()
+        )
+    else:
+        shared_cache_value = str(
+            os.environ.get("VF_STUDIO_VIDEO_CACHE_DIR", "").strip()
+            or os.environ.get("VF_SHARED_CACHE_DIR", "").strip()
+        )
     base_kwargs: dict[str, Any] = {
         "mode": "single" if no_broll_source else "multi_source",
         "inputs": inputs,
         "output_dir": str(engine_out),
+        "shared_cache_dir": shared_cache_value,
         "channel_profile": "bernardes_ai",
         "recipe_slug": str(recipe_path),
         "decup_engine": engine,
@@ -6200,6 +6216,8 @@ def _run_engine(
         "vault_data_dir": str(vault_data_dir),
         "use_cache": True,
         "auto_approve_clean": bool(auto_approve_clean),
+        "decup_fail_policy": "best_effort_continue",
+        "decup_max_attempts": 4,
         "allow_external_fallback": not (bool(offline) or bool(synthetic_only)),
     }
     installed_pre_revised: Path | None = None
@@ -6294,7 +6312,23 @@ def _run_engine(
     )
     _raw_verify = _plan_verify.get("verify_passed")
     _verify_ok = _raw_verify is True
-    if _raw_verify is False:
+    _decup_report_artifacts = (
+        decup_report.artifacts
+        if isinstance(getattr(decup_report, "artifacts", None), Mapping)
+        else {}
+    )
+    _decup_stage_artifacts = (
+        _decup_report_artifacts.get("decup")
+        if isinstance(_decup_report_artifacts.get("decup"), Mapping)
+        else {}
+    )
+    _decup_best_effort = bool(
+        _decup_stage_artifacts.get("best_effort_export") is True
+    )
+    _decup_best_effort_warning = str(
+        _decup_stage_artifacts.get("best_effort_warning") or ""
+    )
+    if _raw_verify is False and not _decup_best_effort:
         _work_dir = (
             _plan_candidate.parent
             if _plan_candidate is not None
@@ -6312,6 +6346,7 @@ def _run_engine(
                     glossary=[],
                     auto_approve_clean=True,
                     request_name="showcase_converge",
+                    max_attempts=4,
                 )
             )
         except Exception as exc:  # noqa: BLE001 - fail closed on convergence
@@ -6329,31 +6364,71 @@ def _run_engine(
                 or converged_result.blocking_reasons
                 or ["verify_passed_false"]
             )
-            raise ShowcaseError(
-                "verify_not_converged",
-                detail,
-                stage="decup",
-                details={
-                    "convergence_warnings": list(convergence_warnings),
-                    "attempts": convergence_attempts,
-                },
-            )
-        decup_report = decup_report.model_copy(
-            update={
-                "artifacts": {
-                    **dict(decup_report.artifacts or {}),
-                    "decup_convergence_warnings": list(
-                        convergence_warnings
-                    ),
-                    "decup_convergence_attempts": convergence_attempts,
+            if getattr(converged_result, "status", "") != "needs_review":
+                raise ShowcaseError(
+                    "verify_not_converged",
+                    detail,
+                    stage="decup",
+                    details={
+                        "convergence_warnings": list(convergence_warnings),
+                        "attempts": convergence_attempts,
+                    },
+                )
+            try:
+                converged_result, best_effort_warning = (
+                    studio._run_best_effort_decup_export(
+                        engine=engine,  # type: ignore[arg-type]
+                        video_path=engine_input,
+                        work_dir=_work_dir,
+                        output_dir=engine_out,
+                        decup_profile="balanced",
+                        aspect_preset="landscape_16_9",
+                        glossary=[],
+                        request_name="showcase_best_effort",
+                    )
+                )
+            except Exception as exc:  # noqa: BLE001 - fail closed export
+                raise ShowcaseError(
+                    "decup_export_missing_artifacts",
+                    f"{type(exc).__name__}: {exc}",
+                    stage="decup",
+                ) from exc
+            _decup_best_effort = True
+            _decup_best_effort_warning = best_effort_warning
+            decup_report = decup_report.model_copy(
+                update={
+                    "warnings": [
+                        *list(getattr(decup_report, "warnings", []) or []),
+                        best_effort_warning,
+                    ]
                 }
-            }
-        )
-        if converged_result.job_state_path:
-            job_path = Path(converged_result.job_state_path)
-            _ensure_engine_job_inputs(job_path, inputs)
-            job = read_json_model(job_path, JobState)
-        _verify_ok = True
+            )
+            if converged_result.job_state_path:
+                job_path = Path(converged_result.job_state_path)
+                _ensure_engine_job_inputs(job_path, inputs)
+                job = read_json_model(job_path, JobState)
+        if _raw_verify is False and not _decup_best_effort:
+            decup_report = decup_report.model_copy(
+                update={
+                    "artifacts": {
+                        **dict(decup_report.artifacts or {}),
+                        "decup_convergence_warnings": list(
+                            convergence_warnings
+                        ),
+                        "decup_convergence_attempts": convergence_attempts,
+                    }
+                }
+            )
+            if converged_result.job_state_path:
+                job_path = Path(converged_result.job_state_path)
+                _ensure_engine_job_inputs(job_path, inputs)
+                job = read_json_model(job_path, JobState)
+            _verify_ok = True
+    elif _raw_verify is False and _decup_best_effort:
+        if not _decup_best_effort_warning:
+            _decup_best_effort_warning = (
+                f"decup_best_effort_continued:{engine}:decup_needs_review"
+            )
     elif _raw_verify is None:
         _verify_ok = True
     transcript_path = Path(job.edited_transcript_path)
@@ -6372,6 +6447,9 @@ def _run_engine(
         height=height,
         edited_duration_sec=duration,
         source_duration_sec=_probe_duration(a_roll),
+        synthetic_fixture=bool(
+            synthetic_fixture or synthetic_only
+        ),
     )
     scene_map = _ensure_showcase_scene_map(engine_out, job_path, job)
     plan_path: Path | None = None
@@ -6603,6 +6681,13 @@ def _run_engine(
         "kdenlive_valid": True,
         "verify_passed": bool(real_verify_passed),
         "verify_converged": bool(_verify_ok if _raw_verify is not False else real_verify_passed),
+        "decup_best_effort_export": bool(_decup_best_effort),
+        "decup_best_effort_warning": _decup_best_effort_warning,
+        "warnings": (
+            [_decup_best_effort_warning]
+            if _decup_best_effort_warning
+            else []
+        ),
         "decup_convergence_warnings": list(
             (decup_report.artifacts or {}).get(
                 "decup_convergence_warnings", []
@@ -9156,6 +9241,12 @@ def _run_style_long_project(
         recipe_slug=str(recipe_path),
         decup_engine="vf_cut",
         decup_profile="balanced",
+        decup_fail_policy="best_effort_continue",
+        decup_max_attempts=4,
+        shared_cache_dir=str(
+            os.environ.get("VF_STUDIO_VIDEO_CACHE_DIR", "").strip()
+            or os.environ.get("VF_SHARED_CACHE_DIR", "").strip()
+        ),
         aspect_preset="landscape_16_9",
         vault_data_dir=str(vault_data_dir),
         use_cache=True,
@@ -10954,6 +11045,10 @@ def _prefix_warning(text: str, stage_hint: str = "") -> str:
     cleaned = str(text or "").strip()
     if not cleaned:
         return ""
+    if cleaned.startswith(
+        ("decup_convergence_warning:", "decup_best_effort_continued:")
+    ):
+        return cleaned
     lowered = cleaned.casefold()
     for prefix in _WARNING_PREFIXES:
         if lowered.startswith(f"{prefix}:"):
@@ -11352,7 +11447,7 @@ def _write_dashboard(
     )
     content = (
         "<!doctype html>\n<html lang=\"pt-BR\"><head><meta charset=\"utf-8\">"
-        "<title>VideoFlow 1.0.17 — Showcase Dual</title>"
+        "<title>VideoFlow 1.0.18 — Showcase Dual</title>"
         "<style>body{font-family:system-ui,sans-serif;margin:24px;"
         "background:#0f172a;color:#f8fafc;}a{color:#38bdf8;}"
         "ul{line-height:1.9;}.composite-banner{padding:12px 16px;"
@@ -11362,7 +11457,7 @@ def _write_dashboard(
         ".composite-banner.fail{background:#fee2e2;}pre{white-space:pre-wrap;}"
         "</style></head><body>"
         f"{banner}"
-        "<h1>VideoFlow 1.0.17 — Showcase Dual</h1>"
+        "<h1>VideoFlow 1.0.18 — Showcase Dual</h1>"
         f"<p>Status composto: <strong>{_escape(composite_label)}</strong>"
         f" · melt_executed: {_escape(report.get('melt_executed'))}"
         f" · missing_effects: {_escape(report.get('missing_effects'))}</p>"
@@ -12137,6 +12232,7 @@ def _write_final_validation_report(
     golden_failure_reasons: Mapping[str, Any] | None = None,
     retention_pacing: Mapping[str, Any] | None = None,
     verify_passed: Mapping[str, Any] | None = None,
+    decup_best_effort: Mapping[str, Any] | None = None,
     golden_passed: Mapping[str, Any] | None = None,
 ) -> tuple[Path, Path, dict[str, Any]]:
     reports_dir = showcase_out / "_dados" / "relatorios"
@@ -12207,6 +12303,10 @@ def _write_final_validation_report(
             if (
                 isinstance(verify_passed, Mapping)
                 and verify_passed.get(engine_name) is False
+                and not (
+                    isinstance(decup_best_effort, Mapping)
+                    and decup_best_effort.get(engine_name) is True
+                )
             ):
                 reason = f"verify_passed_false:{engine_name}"
                 if reason not in validation_errors:
@@ -12850,6 +12950,7 @@ def run_showcase(
                     review_patch=review_patches.get(engine),
                     offline=bool(offline),
                     synthetic_only=bool(synthetic_only),
+                    synthetic_fixture=bool(use_synthetic),
                 )
             except Exception as exc:  # noqa: BLE001 - per-engine isolation
                 structured = _structured_exception(exc, stage=engine)
@@ -13602,6 +13703,7 @@ def run_showcase(
             if (
                 isinstance(engine_summary, Mapping)
                 and engine_summary.get("verify_passed") is False
+                and engine_summary.get("decup_best_effort_export") is not True
             ):
                 reason = f"verify_passed_false:{engine_name}"
                 if reason not in errors:
@@ -13700,6 +13802,15 @@ def run_showcase(
                 verify_passed={
                     engine_name: (
                         (engines.get(engine_name) or {}).get("verify_passed")
+                    )
+                    for engine_name in ("vf_cut", "vf_decup")
+                },
+                decup_best_effort={
+                    engine_name: bool(
+                        (engines.get(engine_name) or {}).get(
+                            "decup_best_effort_export"
+                        )
+                        is True
                     )
                     for engine_name in ("vf_cut", "vf_decup")
                 },

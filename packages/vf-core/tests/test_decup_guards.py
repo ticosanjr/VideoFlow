@@ -349,3 +349,96 @@ def test_guard_unique_word_recall_blocks_twelve_unique_words() -> None:
     )
     assert result.reverted_clip_ids == [2]
     assert np.isfinite(result.review_flags[0]["coverage_ratio"])
+
+
+def test_guard_unique_word_recall_prefix_match_allows_truncated_retake() -> None:
+    kept = [
+        _clip(
+            64,
+            10.0,
+            13.0,
+            text="Quer ver até onde essa autonomia foi?",
+        )
+    ]
+    truncated = _clip(
+        63,
+        8.0,
+        10.0,
+        text="Quer ver até onde essa autom...",
+    )
+
+    result = guard_unique_word_recall(kept, [truncated])
+
+    assert result.dropped_clips == [truncated]
+    assert result.reverted_clips == []
+    assert result.review_flags == []
+
+
+def test_guard_unique_word_recall_prefix_match_requires_four_chars() -> None:
+    kept = [_clip(1, 0.0, 2.0, text="apimentado tempero")]
+    short_token = _clip(2, 4.0, 5.0, text="api")
+
+    result = guard_unique_word_recall(kept, [short_token])
+
+    assert result.dropped_clips == []
+    assert result.reverted_clip_ids == [2]
+
+
+def test_guard_unique_word_recall_allows_covered_truncated_fragment() -> None:
+    next_take = _clip(
+        74,
+        2.0,
+        4.0,
+        text="O normal aqui continua sendo feito com cuidado",
+    )
+    fragment = _clip(7, 0.0, 1.5, text="O normal aqui...")
+    aborted = {
+        **_clip(8, 5.0, 6.0, text="O normal"),
+        "flags": ["RETAKE_CANDIDATE"],
+    }
+    next_aborted_take = _clip(
+        75,
+        6.5,
+        8.0,
+        text="O normal aqui continua sendo feito",
+    )
+
+    result = guard_unique_word_recall(
+        [next_take, next_aborted_take],
+        [fragment, aborted],
+    )
+
+    assert result.dropped_clips == [fragment, aborted]
+    assert result.reverted_clips == []
+    assert result.review_flags == []
+
+
+def test_guard_unique_word_recall_keeps_uncovered_short_fragment() -> None:
+    fragment = _clip(7, 0.0, 1.5, text="O normal aqui...")
+
+    result = guard_unique_word_recall([], [fragment])
+
+    assert result.dropped_clips == []
+    assert result.reverted_clip_ids == [7]
+    assert result.review_flags[0]["kind"] == "unique_word_recall_guard"
+
+
+def test_guard_unique_word_recall_bypass_clip_ids_allows_explicit_drop() -> None:
+    fragment = _clip(7, 0.0, 1.5, text="O normal aqui...")
+    unique = _clip(
+        74,
+        20.0,
+        22.0,
+        text="palavras exclusivas sem cobertura",
+    )
+
+    bypassed = guard_unique_word_recall(
+        [],
+        [fragment, unique],
+        bypass_clip_ids={7, 74},
+    )
+    normal = guard_unique_word_recall([], [fragment, unique])
+
+    assert bypassed.dropped_clips == [fragment, unique]
+    assert bypassed.reverted_clips == []
+    assert normal.reverted_clip_ids == [7, 74]

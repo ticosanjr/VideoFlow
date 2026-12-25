@@ -178,6 +178,66 @@ def _mcp_for_engine(engine: str) -> str:
     return _MCP_BY_PREFIX.get(key, "vf-orchestrator")
 
 
+def _engine_mcp_from_relative(relative_path: str) -> str:
+    lower = str(relative_path or "").replace("\\", "/").casefold()
+    for part in lower.split("/"):
+        normalized = part.replace("-", "_")
+        if normalized == "vf_cut" or normalized.startswith("vf_cut_"):
+            return "vf-cut"
+        if normalized == "vf_decup" or normalized.startswith("vf_decup_"):
+            return "vf-decup"
+    return ""
+
+
+def _infer_mcp_for_artifact(
+    relative_path: str,
+    text: str,
+    default: str = "vf-orchestrator",
+) -> str:
+    path_mcp = _engine_mcp_from_relative(relative_path)
+    if not path_mcp:
+        return _infer_mcp_from_text(text, default=default)
+    text_mcp = _infer_mcp_from_text(text, default="")
+    if text_mcp in {"", "vf-cut", "vf-decup", "vf-orchestrator"}:
+        return path_mcp
+    return text_mcp
+
+
+_DECUP_BEST_EFFORT_MARKERS: tuple[str, ...] = (
+    "decup_exported_best_effort",
+    "decup_best_effort_continued",
+)
+
+
+def _is_decup_best_effort_text(value: Any) -> bool:
+    if not isinstance(value, str):
+        return False
+    folded = value.casefold()
+    return any(marker in folded for marker in _DECUP_BEST_EFFORT_MARKERS)
+
+
+def _has_decup_best_effort_marker(value: Any) -> bool:
+    if isinstance(value, Mapping):
+        if value.get("best_effort_export") is True:
+            return True
+        return any(
+            _has_decup_best_effort_marker(item)
+            for item in value.values()
+        )
+    if isinstance(value, (list, tuple, set)):
+        return any(
+            _has_decup_best_effort_marker(item)
+            for item in value
+        )
+    return _is_decup_best_effort_text(value)
+
+
+def _warning_code_for_text(text: str, default: str) -> str:
+    if _is_decup_best_effort_text(text):
+        return "decup_exported_best_effort"
+    return default
+
+
 def _iter_artifact_files(target: Path) -> list[tuple[Path, str]]:
     selected: list[tuple[Path, str]] = []
     for path in sorted(target.rglob("*")):
@@ -411,6 +471,8 @@ def _normalize_warning_detail(value: Any) -> str:
     if not cleaned:
         return ""
     if cleaned.startswith("decup_convergence_warning:"):
+        return cleaned
+    if _is_decup_best_effort_text(cleaned):
         return cleaned
     if cleaned.startswith("pipeline:"):
         remainder = cleaned[len("pipeline:") :].strip()
@@ -1131,6 +1193,7 @@ def _check_validation_consistency(
         validation_ok = payload.get("validation_ok")
         if not isinstance(validation_ok, bool):
             continue
+        run_mcp = _infer_mcp_for_artifact(relative, "", default="vf-orchestrator")
         run_dir = _relative_artifact_dir(relative)
         prefix = f"{run_dir}/" if run_dir else ""
         final_candidates = (
@@ -1183,7 +1246,7 @@ def _check_validation_consistency(
             )
             builder.add_improvement(
                 priority="P1",
-                mcp="vf-orchestrator",
+                mcp=run_mcp,
                 recommendation=(
                     "Atualizar run_summary.json após a validação final "
                     "(refresh_run_summary) para refletir validation_ok real."
@@ -1218,9 +1281,14 @@ def _check_validation_consistency(
                 item.startswith("stage_failed_before_finalize:")
                 for item in error_list
             )
+            non_blocking_only = bool(error_list) and all(
+                item.startswith("stage_failed_before_finalize:")
+                or _is_decup_best_effort_text(item)
+                for item in error_list
+            )
             if stage_failed_only:
                 builder.add_warning(
-                    mcp="vf-orchestrator",
+                    mcp=run_mcp,
                     code="validation_skipped_after_stage_failure",
                     detail=(
                         "Validação final não executada após falha de estágio: "
@@ -1229,9 +1297,25 @@ def _check_validation_consistency(
                     reference=f"{relative}:validation_errors={raw_errors}",
                     severity="info",
                 )
+            elif non_blocking_only:
+                for index, item in enumerate(error_list):
+                    if not _is_decup_best_effort_text(item):
+                        continue
+                    builder.add_warning(
+                        mcp=_infer_mcp_for_artifact(
+                            relative,
+                            item,
+                            default="vf-orchestrator",
+                        ),
+                        code="decup_exported_best_effort",
+                        detail=item,
+                        reference=(
+                            f"{relative}:validation_errors[{index}]={item}"
+                        ),
+                    )
             elif not final_oks and not showcase_oks:
                 builder.add_blocking(
-                    mcp="vf-orchestrator",
+                    mcp=run_mcp,
                     code="validation_failed",
                     detail=(
                         "run_summary.validation_ok=False sem relatório de "
@@ -1859,10 +1943,24 @@ def _check_showcase_reports(
                     or ""
                 )
                 stage = str(raw_error.get("stage") or "")
-                mcp = _infer_mcp_from_text(
+                mcp = _infer_mcp_for_artifact(
+                    relative,
                     f"{stage} {code} {message}",
                     default="vf-orchestrator",
                 )
+                if (
+                    _is_decup_best_effort_text(code)
+                    or _is_decup_best_effort_text(message)
+                ):
+                    builder.add_warning(
+                        mcp=mcp,
+                        code="decup_exported_best_effort",
+                        detail=message or f"stage={stage} code={code}",
+                        reference=(
+                            f"{relative}:error_details[{index}].code={code}"
+                        ),
+                    )
+                    continue
                 builder.add_blocking(
                     mcp=mcp,
                     code=code,
@@ -1876,8 +1974,21 @@ def _check_showcase_reports(
             if isinstance(errors, list):
                 for index, raw_error in enumerate(errors):
                     text = str(raw_error)
+                    mcp = _infer_mcp_for_artifact(
+                        relative,
+                        text,
+                        default="vf-orchestrator",
+                    )
+                    if _is_decup_best_effort_text(text):
+                        builder.add_warning(
+                            mcp=mcp,
+                            code="decup_exported_best_effort",
+                            detail=text,
+                            reference=f"{relative}:errors[{index}]={text}",
+                        )
+                        continue
                     builder.add_blocking(
-                        mcp=_infer_mcp_from_text(text),
+                        mcp=mcp,
                         code="showcase_error",
                         detail=text,
                         reference=f"{relative}:errors[{index}]={text}",
@@ -1891,15 +2002,23 @@ def _check_showcase_reports(
                     if text.split(":", 1)[-1].split()
                     else "showcase_warning"
                 )
+                mcp = _infer_mcp_for_artifact(
+                    relative,
+                    text,
+                    default="vf-orchestrator",
+                )
                 builder.add_warning(
-                    mcp=_infer_mcp_from_text(text),
-                    code=code or "showcase_warning",
+                    mcp=mcp,
+                    code=_warning_code_for_text(
+                        text,
+                        code or "showcase_warning",
+                    ),
                     detail=text,
                     reference=f"{relative}:warnings[{index}]={text}",
                 )
                 if _is_stagnant_decup_warning(text):
                     builder.add_warning(
-                        mcp=_infer_mcp_from_text(text),
+                        mcp=mcp,
                         code="decup_stagnant_convergence",
                         detail=f"Convergência de decup estagnada: {text}",
                         reference=f"{relative}:warnings[{index}]={text}",
@@ -1907,7 +2026,11 @@ def _check_showcase_reports(
         stage_aborted = str(payload.get("stage_aborted") or "").strip()
         if stage_aborted:
             builder.add_blocking(
-                mcp=_infer_mcp_from_text(stage_aborted),
+                mcp=_infer_mcp_for_artifact(
+                    relative,
+                    stage_aborted,
+                    default="vf-orchestrator",
+                ),
                 code="stage_aborted",
                 detail=f"Estágio abortado: {stage_aborted}",
                 reference=f"{relative}:stage_aborted={stage_aborted}",
@@ -1944,26 +2067,38 @@ def _check_final_validations(
         mcp = _infer_mcp(relative, default="vf-orchestrator")
         errors = payload.get("errors")
         if payload.get("ok") is False:
-            detail = (
-                "; ".join(
-                    str(item).strip()
-                    for item in errors
-                    if str(item).strip()
-                )
+            error_list = (
+                [str(item).strip() for item in errors if str(item).strip()]
                 if isinstance(errors, list)
-                else ""
+                else []
             )
-            if not detail.strip():
-                detail = (
-                    "ok=False sem errors explícitos "
-                    "(ver warnings/editorial_checks)"
+            if error_list and all(
+                _is_decup_best_effort_text(item) for item in error_list
+            ):
+                for index, item in enumerate(error_list):
+                    builder.add_warning(
+                        mcp=_infer_mcp_for_artifact(
+                            relative,
+                            item,
+                            default=mcp,
+                        ),
+                        code="decup_exported_best_effort",
+                        detail=item,
+                        reference=f"{relative}:errors[{index}]={item}",
+                    )
+            else:
+                detail = "; ".join(error_list)
+                if not detail.strip():
+                    detail = (
+                        "ok=False sem errors explícitos "
+                        "(ver warnings/editorial_checks)"
+                    )
+                builder.add_blocking(
+                    mcp=mcp,
+                    code="final_validation_failed",
+                    detail=detail,
+                    reference=f"{relative}:ok=False",
                 )
-            builder.add_blocking(
-                mcp=mcp,
-                code="final_validation_failed",
-                detail=detail,
-                reference=f"{relative}:ok=False",
-            )
         elif isinstance(errors, list) and errors:
             builder.add_inconsistency(
                 category="validation_errors_with_ok_true",
@@ -1990,8 +2125,15 @@ def _check_final_validations(
             for index, raw_warning in enumerate(warnings):
                 text = str(raw_warning)
                 builder.add_warning(
-                    mcp=_infer_mcp_from_text(text, default=mcp),
-                    code="final_validation_warning",
+                    mcp=_infer_mcp_for_artifact(
+                        relative,
+                        text,
+                        default=mcp,
+                    ),
+                    code=_warning_code_for_text(
+                        text,
+                        "final_validation_warning",
+                    ),
                     detail=text,
                     reference=f"{relative}:warnings[{index}]={text}",
                 )
@@ -2011,7 +2153,11 @@ def _check_final_validations(
                     continue
                 value_text = _fmt_value(value)
                 builder.add_warning(
-                    mcp=_infer_mcp_from_text(key_text, default=mcp),
+                    mcp=_infer_mcp_for_artifact(
+                        relative,
+                        key_text,
+                        default=mcp,
+                    ),
                     code="editorial_check_failed",
                     detail=(
                         f"Editorial check falhou: "
@@ -2058,33 +2204,64 @@ def _check_run_summaries(
     for relative, payload in run_summaries:
         if not isinstance(payload, Mapping):
             continue
+        path_mcp = (
+            _infer_mcp_for_artifact(relative, "", default="vf-orchestrator")
+        )
         if payload.get("ok") is False:
             failed_stage = str(payload.get("failed_stage") or "")
             error_code = str(payload.get("error_code") or "")
-            builder.add_blocking(
-                mcp="vf-orchestrator",
-                code="run_summary_not_ok",
-                detail=(
-                    f"run_summary.ok=False failed_stage={failed_stage} "
-                    f"error_code={error_code}"
-                ),
-                reference=f"{relative}:ok=False",
-            )
+            if (
+                _is_decup_best_effort_text(error_code)
+                or _is_decup_best_effort_text(failed_stage)
+            ):
+                builder.add_warning(
+                    mcp=_infer_mcp_for_artifact(
+                        relative,
+                        f"{failed_stage} {error_code}",
+                        default="vf-orchestrator",
+                    ),
+                    code="decup_exported_best_effort",
+                    detail=(
+                        f"run_summary.ok=False failed_stage={failed_stage} "
+                        f"error_code={error_code}"
+                    ),
+                    reference=(
+                        f"{relative}:error_code={error_code}"
+                        if error_code
+                        else f"{relative}:ok=False"
+                    ),
+                )
+            else:
+                builder.add_blocking(
+                    mcp=path_mcp,
+                    code="run_summary_not_ok",
+                    detail=(
+                        f"run_summary.ok=False failed_stage={failed_stage} "
+                        f"error_code={error_code}"
+                    ),
+                    reference=f"{relative}:ok=False",
+                )
         warnings = payload.get("warnings")
         if isinstance(warnings, list):
             for index, raw_warning in enumerate(warnings):
                 text = str(raw_warning)
+                mcp = _infer_mcp_for_artifact(
+                    relative,
+                    text,
+                    default="vf-orchestrator",
+                )
                 builder.add_warning(
-                    mcp=_infer_mcp_from_text(text, default="vf-orchestrator"),
-                    code="run_summary_warning",
+                    mcp=mcp,
+                    code=_warning_code_for_text(
+                        text,
+                        "run_summary_warning",
+                    ),
                     detail=text,
                     reference=f"{relative}:warnings[{index}]={text}",
                 )
                 if _is_stagnant_decup_warning(text):
                     builder.add_warning(
-                        mcp=_infer_mcp_from_text(
-                            text, default="vf-orchestrator"
-                        ),
+                        mcp=mcp,
                         code="decup_stagnant_convergence",
                         detail=f"Convergência de decup estagnada: {text}",
                         reference=f"{relative}:warnings[{index}]={text}",
@@ -2097,6 +2274,32 @@ def _is_resolved_long_silent_gap(item: Any) -> bool:
     reason = str(item.get("reason") or "").strip().casefold()
     visual_kind = str(item.get("visual_kind") or "").strip().casefold()
     return reason == "discard" and visual_kind != "unchecked"
+
+
+def _add_decup_gate_finding(
+    builder: _AuditBuilder,
+    *,
+    mcp: str,
+    code: str,
+    detail: str,
+    reference: str,
+    best_effort: bool,
+) -> None:
+    if best_effort:
+        builder.add_warning(
+            mcp=mcp,
+            code="decup_exported_best_effort",
+            detail=f"{detail} (decup_exported_best_effort=True)",
+            reference=reference,
+            severity="warn",
+        )
+        return
+    builder.add_blocking(
+        mcp=mcp,
+        code=code,
+        detail=detail,
+        reference=reference,
+    )
 
 
 def _check_decup_artifacts(
@@ -2140,25 +2343,30 @@ def _check_decup_artifacts(
         if not isinstance(payload, Mapping):
             continue
         mcp = _infer_mcp(relative, default="vf-cut")
+        best_effort = _has_decup_best_effort_marker(payload)
         verify_summary = payload.get("verify_summary")
         if isinstance(verify_summary, Mapping):
             if verify_summary.get("export_blocked") is True:
-                builder.add_blocking(
+                _add_decup_gate_finding(
+                    builder,
                     mcp=mcp,
                     code="export_blocked",
                     detail="verify_summary.export_blocked=True",
                     reference=(
                         f"{relative}:verify_summary.export_blocked=True"
                     ),
+                    best_effort=best_effort,
                 )
             if verify_summary.get("verify_passed") is False:
-                builder.add_blocking(
+                _add_decup_gate_finding(
+                    builder,
                     mcp=mcp,
                     code="verify_passed_false",
                     detail="verify_summary.verify_passed=False",
                     reference=(
                         f"{relative}:verify_summary.verify_passed=False"
                     ),
+                    best_effort=best_effort,
                 )
             for key in ("dead_silences_count", "heard_repetitions_count"):
                 value = verify_summary.get(key)
@@ -2176,18 +2384,22 @@ def _check_decup_artifacts(
                         ),
                     )
         if payload.get("verify_passed") is False:
-            builder.add_blocking(
+            _add_decup_gate_finding(
+                builder,
                 mcp=mcp,
                 code="verify_passed_false",
                 detail="cut_plan.verify_passed=False",
                 reference=f"{relative}:verify_passed=False",
+                best_effort=best_effort,
             )
         if payload.get("repetition_gate_passed") is False:
-            builder.add_blocking(
+            _add_decup_gate_finding(
+                builder,
                 mcp=mcp,
                 code="repetition_gate_failed",
                 detail="cut_plan.repetition_gate_passed=False",
                 reference=f"{relative}:repetition_gate_passed=False",
+                best_effort=best_effort,
             )
         for key in (
             "review_flags",

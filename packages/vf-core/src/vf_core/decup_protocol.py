@@ -58,6 +58,7 @@ class DecupRequest(BaseModel):
     targets: list[DecupTarget] = Field(default_factory=lambda: ["kdenlive"])
     auto_approve_clean: bool = False
     update_mode: Literal["merge", "replace"] = "merge"
+    allow_best_effort_export: bool = False
 
 
 class DecupResult(BaseModel):
@@ -80,6 +81,8 @@ class DecupResult(BaseModel):
     plan_path: str = ""
     verify_report_path: str = ""
     review_summary: dict[str, Any] = Field(default_factory=dict)
+    best_effort_export: bool = False
+    convergence_status: str = ""
 
 
 class DecupHealth(BaseModel):

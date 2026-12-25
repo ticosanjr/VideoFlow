@@ -672,7 +672,7 @@ def _cached_chunk_words(
             rel_end = float(raw["rel_end_sec"])
         except (KeyError, TypeError, ValueError):
             continue
-        entry = {
+        word_entry: dict[str, object] = {
             "word": str(raw["word"]),
             "start_sec": round(chunk_start_sec + rel_start, 3),
             "end_sec": round(chunk_start_sec + rel_end, 3),
@@ -682,9 +682,9 @@ def _cached_chunk_words(
             isinstance(probability, (int, float))
             and not isinstance(probability, bool)
         ):
-            entry["probability"] = float(probability)
-            entry["prob"] = float(probability)
-        words.append(entry)
+            word_entry["probability"] = float(probability)
+            word_entry["prob"] = float(probability)
+        words.append(word_entry)
     text = str(entry.get("text") or "")
     return words, text
 

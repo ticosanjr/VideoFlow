@@ -410,11 +410,20 @@ def align_clip_words(
 
 
 def _cache_key(clip: AtomicClip, model_id: str) -> str:
+    payload = {
+        "clip_id": int(clip.clip_id),
+        "start_sample": int(clip.start_sample),
+        "end_sample": int(clip.end_sample),
+        "text": str(clip.text or ""),
+        "words": [str(word.text) for word in clip.words],
+    }
     digest = hashlib.sha256(
-        (
-            f"{clip.text}|{len(clip.words)}|"
-            f"{clip.start_sample}|{clip.end_sample}"
-        ).encode()
+        json.dumps(
+            payload,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
     ).hexdigest()
     return (
         f"{clip.clip_id}:{digest}:{model_id}:"
@@ -571,6 +580,7 @@ def align_clips_for_trims(
 
         for index in missing:
             clip = local_result[index]
+            cache_key = _cache_key(clip, model_id)
             try:
                 words = align_clip_words(
                     clip,
@@ -599,7 +609,7 @@ def align_clips_for_trims(
             ):
                 raise AlignerError("word_identity_mismatch")
             clip.words = words
-            local_entries[_cache_key(clip, model_id)] = [
+            local_entries[cache_key] = [
                 word.model_dump(mode="json") for word in words
             ]
             local_aligned.append(clip.clip_id)

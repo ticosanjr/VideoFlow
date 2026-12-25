@@ -52,13 +52,17 @@ from .models import (
     resolve_profile,
 )
 from .planner_gates import (
+    _asr_fuzzy_retake_similarity,
     _auto_apply_action_safety,
     _broken_continuity_warnings,
     _clip_content_tokens,
     _clip_gate,
     _clip_review_flags,
     _destructive_drop_warnings,
+    _similar_sentence_prefix_count,
     _tokens_match,
+    _unordered_content_coverage,
+    build_pending_heard_action,
 )
 from .planner_reports import JoinDecision, PlanBuild, audit_risky_cuts
 from .planner_trims import (
@@ -212,12 +216,8 @@ def _initial_drafts(
         audio_timeline_in = frame_to_sample(timeline_in, fps_num, fps_den)
         audio_timeline_out = frame_to_sample(timeline_out, fps_num, fps_den)
         audio_source_out = audio_source_in + (audio_timeline_out - audio_timeline_in)
-        first_word = max(
-            audio_source_in, min(frame_span.first_word, audio_source_out)
-        )
-        last_word = max(
-            first_word, min(frame_span.last_word, audio_source_out)
-        )
+        first_word = max(audio_source_in, min(frame_span.first_word, audio_source_out))
+        last_word = max(first_word, min(frame_span.last_word, audio_source_out))
         drafts.append(
             _Draft(
                 clip_id=f"clip-{index:03d}",
@@ -273,9 +273,7 @@ def _apply_offsets(
     clamped_count = 0
     delta_base = cut_offset_ms * 48
     crossfade = crossfade_ms * 48
-    media_samples = frame_to_sample(
-        media.total_frames, media.fps_num, media.fps_den
-    )
+    media_samples = frame_to_sample(media.total_frames, media.fps_num, media.fps_den)
 
     for index in range(len(drafts) - 1):
         left = drafts[index]
@@ -295,12 +293,8 @@ def _apply_offsets(
             )
             continue
 
-        video_source_out = frame_to_sample(
-            left.src_out_frame, media.fps_num, media.fps_den
-        )
-        video_source_in_next = frame_to_sample(
-            right.src_in_frame, media.fps_num, media.fps_den
-        )
+        video_source_out = frame_to_sample(left.src_out_frame, media.fps_num, media.fps_den)
+        video_source_in_next = frame_to_sample(right.src_in_frame, media.fps_num, media.fps_den)
 
         delta = delta_base
         reason = "ok"
@@ -447,6 +441,11 @@ def _removed_segments_for_spans(
         reason = "trim"
         for cut in hard_cuts:
             if cut.start < end_sample and cut.end > start_sample:
+                if cut.reason == "range" and (
+                    cut.start > start_sample + 1
+                    or cut.end < end_sample - 1
+                ):
+                    continue
                 reason = cut.reason
                 break
         removed.append(
@@ -466,9 +465,7 @@ def _long_silent_gaps(
 ) -> list[LongSilentGap]:
     gaps: list[LongSilentGap] = []
     for removed in removed_segments:
-        duration = (
-            removed.source_out_sample - removed.source_in_sample
-        ) / SAMPLE_RATE
+        duration = (removed.source_out_sample - removed.source_in_sample) / SAMPLE_RATE
         if duration < 30.0:
             continue
         edit_samples = 0
@@ -517,10 +514,7 @@ def _load_atomic_clips(
     elif isinstance(raw_transcript, dict):
         payload = raw_transcript.get("clips")
     if payload is None:
-        raise PlannerError(
-            "transcript.json v3.3 requires clips; "
-            "rerun cut_analyze with force=True"
-        )
+        raise PlannerError("transcript.json v3.3 requires clips; rerun cut_analyze with force=True")
     raw_clips = payload.get("clips") if isinstance(payload, dict) else payload
     if not isinstance(raw_clips, list):
         raise PlannerError("clips.json must contain a clips list")
@@ -589,10 +583,7 @@ def _opening_lexical_coverage(
 
 def _opening_has_aborted_marker(opening_clip: AtomicClip) -> bool:
     text = opening_clip.text.strip()
-    return bool(
-        text.endswith(_OPENING_ELLIPSIS_MARKERS)
-        or "ABORTED" in (opening_clip.flags or ())
-    )
+    return bool(text.endswith(_OPENING_ELLIPSIS_MARKERS) or "ABORTED" in (opening_clip.flags or ()))
 
 
 def _opening_prefix_retake(
@@ -600,9 +591,7 @@ def _opening_prefix_retake(
     later_tokens: Sequence[str],
 ) -> bool:
     exact_prefix = 0
-    for opening_token, later_token in zip(
-        opening_tokens, later_tokens, strict=False
-    ):
+    for opening_token, later_token in zip(opening_tokens, later_tokens, strict=False):
         if opening_token != later_token:
             break
         exact_prefix += 1
@@ -611,9 +600,7 @@ def _opening_prefix_retake(
     opening_content = _clip_content_tokens(opening_tokens)
     later_content = _clip_content_tokens(later_tokens)
     content_prefix = 0
-    for opening_token, later_token in zip(
-        opening_content, later_content, strict=False
-    ):
+    for opening_token, later_token in zip(opening_content, later_content, strict=False):
         if opening_token != later_token:
             break
         content_prefix += 1
@@ -630,10 +617,7 @@ def _opening_retake_proven(
     aborted = _opening_has_aborted_marker(opening_clip)
     if aborted:
         return True
-    max_later = (
-        opening_clip.start_sample
-        + int(round(OPENING_RETAKE_WINDOW_SEC * SAMPLE_RATE))
-    )
+    max_later = opening_clip.start_sample + int(round(OPENING_RETAKE_WINDOW_SEC * SAMPLE_RATE))
     for other in sorted(clips, key=lambda item: (item.start_sample, item.clip_id)):
         if other.kind != "speech" or other.clip_id == opening_clip.clip_id:
             continue
@@ -664,11 +648,7 @@ def _opening_action_issue(
     by_id = {clip.clip_id: clip for clip in clips}
     raw_drops = action.get("drop_clip_ids")
     drops = (
-        [
-            int(item)
-            for item in raw_drops
-            if isinstance(item, int) and not isinstance(item, bool)
-        ]
+        [int(item) for item in raw_drops if isinstance(item, int) and not isinstance(item, bool)]
         if isinstance(raw_drops, list)
         else []
     )
@@ -709,44 +689,25 @@ def _clip_ids(
     add_discard_clip_ids: Sequence[int] = (),
     remove_discard_clip_ids: Sequence[int] = (),
     add_confirm_keep_clip_ids: Sequence[int] = (),
+    bypass_clip_ids: Sequence[int] = (),
 ) -> tuple[set[int], set[int], int, int, set[int], list[dict[str, object]]]:
     known = {clip.clip_id for clip in clips}
-    dropped = {
-        clip_id
-        for clip_id in discard_clip_ids
-        if clip_id in known
-    }
-    dropped.update(
-        clip_id for clip_id in add_discard_clip_ids if clip_id in known
-    )
-    dropped.difference_update(
-        clip_id for clip_id in remove_discard_clip_ids if clip_id in known
-    )
-    confirmed = {
-        clip_id
-        for clip_id in confirm_keep_clip_ids
-        if clip_id in known
-    }
-    confirmed.update(
-        clip_id for clip_id in add_confirm_keep_clip_ids if clip_id in known
-    )
+    dropped = {clip_id for clip_id in discard_clip_ids if clip_id in known}
+    dropped.update(clip_id for clip_id in add_discard_clip_ids if clip_id in known)
+    dropped.difference_update(clip_id for clip_id in remove_discard_clip_ids if clip_id in known)
+    confirmed = {clip_id for clip_id in confirm_keep_clip_ids if clip_id in known}
+    confirmed.update(clip_id for clip_id in add_confirm_keep_clip_ids if clip_id in known)
     opening_ids = _opening_block_clip_ids(clips)
     if auto_drop_hallucinations:
         for clip in clips:
             if "HALLUCINATION" in clip.flags and clip.clip_id not in confirmed:
-                if (
-                    clip.clip_id in opening_ids
-                    and not _opening_retake_proven(clip, clips)
-                ):
+                if clip.clip_id in opening_ids and not _opening_retake_proven(clip, clips):
                     continue
                 dropped.add(clip.clip_id)
     for clip in clips:
         if clip.clip_id in confirmed or clip.clip_id in dropped:
             continue
-        if (
-            "FILLER" in clip.flags
-            or _editorial_text_is_filler_only(clip.text)
-        ):
+        if "FILLER" in clip.flags or _editorial_text_is_filler_only(clip.text):
             dropped.add(clip.clip_id)
     auto_retakes = 0
     auto_retake_ids: set[int] = set()
@@ -764,10 +725,7 @@ def _clip_ids(
                     continue
                 if not _safe_retake_drop(clip, keeper):
                     continue
-                if (
-                    clip.clip_id in opening_ids
-                    and not _opening_retake_proven(clip, clips)
-                ):
+                if clip.clip_id in opening_ids and not _opening_retake_proven(clip, clips):
                     continue
                 if clip.clip_id not in dropped:
                     auto_retakes += 1
@@ -775,13 +733,13 @@ def _clip_ids(
                 dropped.add(clip.clip_id)
     dropped.difference_update(confirmed)
     if auto_retake_ids:
-        candidate_clips = [
-            clip for clip in clips if clip.clip_id in auto_retake_ids
-        ]
-        kept_clips = [
-            clip for clip in clips if clip.clip_id not in dropped
-        ]
-        recall_result = guard_unique_word_recall(kept_clips, candidate_clips)
+        candidate_clips = [clip for clip in clips if clip.clip_id in auto_retake_ids]
+        kept_clips = [clip for clip in clips if clip.clip_id not in dropped]
+        recall_result = guard_unique_word_recall(
+            kept_clips,
+            candidate_clips,
+            bypass_clip_ids=bypass_clip_ids,
+        )
         reverted_ids = {
             int(clip_id)
             for clip_id in recall_result.reverted_clip_ids
@@ -827,8 +785,7 @@ def _clip_groups(
             previous_group = groups[-1]
             previous_clip = previous_group[2][-1]  # type: ignore[index]
             between_dropped = any(
-                item.clip_id in dropped
-                for item in ordered[last_kept_index + 1 : index]
+                item.clip_id in dropped for item in ordered[last_kept_index + 1 : index]
             )
             gap = clip.start_sample - previous_clip.end_sample
             if (
@@ -841,9 +798,7 @@ def _clip_groups(
                 previous_group[2].append(clip)  # type: ignore[union-attr]
                 last_kept_index = index
                 continue
-        groups.append(
-            [clip.start_sample, clip.end_sample, [clip], index]
-        )
+        groups.append([clip.start_sample, clip.end_sample, [clip], index])
         last_kept_index = index
     return groups
 
@@ -865,9 +820,7 @@ def _clip_padded_intervals(
     pause_budget = max_pause_ms * SAMPLE_RATE // 1000
     ordered = list(all_clips_ordered or ())
     dropped = set(dropped_ids or ())
-    positions = {
-        clip.clip_id: index for index, clip in enumerate(ordered)
-    }
+    positions = {clip.clip_id: index for index, clip in enumerate(ordered)}
     for index, group in enumerate(groups):
         start = int(group[0])
         end = int(group[1])
@@ -892,11 +845,7 @@ def _clip_padded_intervals(
         elif ordered:
             next_start = media_samples
         else:
-            next_start = (
-                int(groups[index + 1][0])
-                if index + 1 < len(groups)
-                else media_samples
-            )
+            next_start = int(groups[index + 1][0]) if index + 1 < len(groups) else media_samples
         left_gap = max(0, start - previous_end)
         right_gap = max(0, next_start - end)
         if members and members[0].trimmed_left:
@@ -907,9 +856,7 @@ def _clip_padded_intervals(
             left = min(pad_before, left_gap // 2)
         if members and members[-1].trimmed_right:
             right = 0
-        elif next_neighbor is None and (
-            ordered or index + 1 == len(groups)
-        ):
+        elif next_neighbor is None and (ordered or index + 1 == len(groups)):
             right = min(pad_after, media_samples - end)
         else:
             right = min(pad_after, right_gap // 2)
@@ -951,9 +898,7 @@ def _subtract_clip_ranges(
         for cut_start, cut_end in sample_ranges:
             next_fragments: list[tuple[int, int]] = []
             for left, right in fragments:
-                next_fragments.extend(
-                    _subtract_interval(left, right, cut_start, cut_end)
-                )
+                next_fragments.extend(_subtract_interval(left, right, cut_start, cut_end))
             fragments = next_fragments
         for left, right in fragments:
             if right > left:
@@ -977,22 +922,14 @@ def _align_planning_clips(
     aligner_error: str | None = None
     hf_rms = None
     skipped_tokenless: list[int] = []
-    align_ids = {
-        trim.clip_id
-        for trim in base_trims
-        if trim.clip_id not in exclude_clip_ids
-    }
+    align_ids = {trim.clip_id for trim in base_trims if trim.clip_id not in exclude_clip_ids}
     if align_scope == "all_kept" and not dry_run:
         align_ids |= {
             clip.clip_id
             for clip in loaded_clips
             if clip.words
             and clip.clip_id not in exclude_clip_ids
-            and any(
-                character.isalnum()
-                for word in clip.words
-                for character in word.text
-            )
+            and any(character.isalnum() for word in clip.words for character in word.text)
         }
         skipped_tokenless.extend(
             clip.clip_id
@@ -1000,22 +937,15 @@ def _align_planning_clips(
             if clip.words
             and clip.clip_id not in exclude_clip_ids
             and clip.clip_id not in align_ids
-            and not any(
-                character.isalnum()
-                for word in clip.words
-                for character in word.text
-            )
+            and not any(character.isalnum() for word in clip.words for character in word.text)
         )
     _skip_kwargs: dict[str, Any] = {}
     try:
         import inspect as _inspect
 
-        _params = _inspect.signature(
-            aligner.align_clips_for_trims
-        ).parameters
+        _params = _inspect.signature(aligner.align_clips_for_trims).parameters
         if "skipped_out" in _params or any(
-            param.kind is _inspect.Parameter.VAR_KEYWORD
-            for param in _params.values()
+            param.kind is _inspect.Parameter.VAR_KEYWORD for param in _params.values()
         ):
             _skip_kwargs = {"skipped_out": skipped_tokenless}
     except (TypeError, ValueError):
@@ -1039,9 +969,7 @@ def _align_planning_clips(
                 **_skip_kwargs,
             )
         else:
-            aligner_error = (
-                "analysis_16k.wav missing; rerun cut_analyze"
-            )
+            aligner_error = "analysis_16k.wav missing; rerun cut_analyze"
     elif base_trims:
         wav_path = work / "analysis_16k.wav"
         if wav_path.is_file():
@@ -1061,13 +989,9 @@ def _align_planning_clips(
                 **_skip_kwargs,
             )
         else:
-            aligner_error = (
-                "analysis_16k.wav missing; rerun cut_analyze"
-            )
+            aligner_error = "analysis_16k.wav missing; rerun cut_analyze"
     elif dry_run:
-        cache_entries = aligner._read_cache(
-            work / "aligned_words.json"
-        )
+        cache_entries = aligner._read_cache(work / "aligned_words.json")
         if cache_entries:
             model_id = aligner.ALIGNER_MODELS.get(
                 (verify_language or "pt").lower()[:2],
@@ -1076,9 +1000,7 @@ def _align_planning_clips(
             aligned_clip_ids = [
                 clip.clip_id
                 for clip in loaded_clips
-                if clip.words
-                and aligner._cache_key(clip, model_id)
-                in cache_entries
+                if clip.words and aligner._cache_key(clip, model_id) in cache_entries
             ]
     return (
         planning_clips,
@@ -1095,17 +1017,13 @@ def _load_verify_cache(work: Path, plan: CutPlan) -> Any | None:
     if not report_path.is_file():
         return None
     try:
-        payload = json.loads(
-            report_path.read_text(encoding="utf-8-sig")
-        )
+        payload = json.loads(report_path.read_text(encoding="utf-8-sig"))
         summary = VerifySummary.model_validate(payload)
     except Exception:  # noqa: BLE001 - corrupt cache: full verify
         return None
     from . import verify as _verify_module
 
-    if summary.plan_signature != _verify_module.compute_plan_signature(
-        plan
-    ):
+    if summary.plan_signature != _verify_module.compute_plan_signature(plan):
         return None
     return summary
 
@@ -1114,11 +1032,15 @@ def _parse_safe_action(
     action: dict[str, Any],
 ) -> tuple[list[int], ClipTrim | None]:
     """Parse one deterministic suggested action into drops + trim."""
-    drops = [
-        int(item)
-        for item in (action.get("drop_clip_ids") or [])
-        if isinstance(item, int) and not isinstance(item, bool)
+    raw_drops = [
+        *(action.get("drop_clip_ids") or []),
+        *(action.get("discard_clip_ids") or []),
     ]
+    drops = list(
+        dict.fromkeys(
+            int(item) for item in raw_drops if isinstance(item, int) and not isinstance(item, bool)
+        )
+    )
     trim = None
     clip_id = action.get("clip_id")
     if isinstance(clip_id, int) and not isinstance(clip_id, bool):
@@ -1129,17 +1051,11 @@ def _parse_safe_action(
         ]
         trim = ClipTrim(
             clip_id=clip_id,
-            trim_start_at_word_index=action.get(
-                "trim_start_at_word_index"
-            ),
-            trim_end_before_word_index=action.get(
-                "trim_end_before_word_index"
-            ),
+            trim_start_at_word_index=action.get("trim_start_at_word_index"),
+            trim_end_before_word_index=action.get("trim_end_before_word_index"),
             excise_ranges=excisions,
             expected_start_word=action.get("expected_start_word"),
-            expected_end_before_word=action.get(
-                "expected_end_before_word"
-            ),
+            expected_end_before_word=action.get("expected_end_before_word"),
             force=bool(action.get("force", False)),
         )
     return drops, trim
@@ -1148,25 +1064,17 @@ def _parse_safe_action(
 def _remaining_clip_duration_sec(clip: AtomicClip) -> float:
     duration = (clip.end_sample - clip.start_sample) / float(SAMPLE_RATE)
     if clip.words:
-        word_span = (
-            clip.words[-1].end_sample - clip.words[0].start_sample
-        ) / float(SAMPLE_RATE)
+        word_span = (clip.words[-1].end_sample - clip.words[0].start_sample) / float(SAMPLE_RATE)
         duration = min(duration, max(0.0, word_span))
     return duration
 
 
 def _is_trim_stub(clip: AtomicClip) -> bool:
     words = clip.words
-    if len(words) <= 2 and (
-        _remaining_clip_duration_sec(clip) < _STUB_MAX_DURATION_SEC
-    ):
+    if len(words) <= 2 and (_remaining_clip_duration_sec(clip) < _STUB_MAX_DURATION_SEC):
         return True
     if len(words) <= 3:
-        tokens = [
-            token
-            for word in words
-            for token in _clip_text_tokens(word.text)
-        ]
+        tokens = [token for word in words for token in _clip_text_tokens(word.text)]
         if not tokens:
             tokens = _clip_text_tokens(clip.text)
         if tokens and tokens[-1] in _SUSPENDED_STUB_TOKENS:
@@ -1193,10 +1101,7 @@ def _auto_discard_static_long_gaps(
     current_plan = build.plan
     if work is None or not current_plan.long_silent_gaps:
         return build
-    if not any(
-        gap.visual_kind == "unchecked"
-        for gap in current_plan.long_silent_gaps
-    ):
+    if not any(gap.visual_kind == "unchecked" for gap in current_plan.long_silent_gaps):
         return build
     from .planner_cache import _probe_long_silent_gaps
 
@@ -1211,8 +1116,7 @@ def _auto_discard_static_long_gaps(
     static_gaps = [
         gap
         for gap in probed.long_silent_gaps
-        if gap.visual_kind == "static_pause"
-        and float(gap.duration_sec) > 2.0
+        if gap.visual_kind == "static_pause" and float(gap.duration_sec) > 2.0
     ]
     if not static_gaps:
         build.plan = probed
@@ -1220,10 +1124,7 @@ def _auto_discard_static_long_gaps(
     remaining = [
         gap
         for gap in probed.long_silent_gaps
-        if not (
-            gap.visual_kind == "static_pause"
-            and float(gap.duration_sec) > 2.0
-        )
+        if not (gap.visual_kind == "static_pause" and float(gap.duration_sec) > 2.0)
     ]
     actions = list(probed.auto_applied_actions)
     actions.extend(
@@ -1251,9 +1152,7 @@ def _auto_apply_over_prunes(
     trial: Any,
 ) -> bool:
     """Fail closed when auto-discards keep <30% of >=10 original speech clips."""
-    speech_ids = {
-        clip.clip_id for clip in all_clips if clip.kind == "speech"
-    }
+    speech_ids = {clip.clip_id for clip in all_clips if clip.kind == "speech"}
     if len(speech_ids) < 10:
         return False
     dropped = set(int(item) for item in drop_ids)
@@ -1272,18 +1171,13 @@ def _auto_apply_guard_candidates(
     drop_ids: set[int],
     excluded_ids: set[int],
     final_dropped_ids: set[int] | None = None,
+    bypass_clip_ids: set[int] | None = None,
 ) -> tuple[list[AtomicClip], list[AtomicClip]]:
-    candidate_ids = drop_ids - excluded_ids
+    candidate_ids = drop_ids - excluded_ids - set(bypass_clip_ids or ())
     if not candidate_ids:
         return [], []
-    final_dropped = (
-        set(final_dropped_ids)
-        if final_dropped_ids is not None
-        else set(candidate_ids)
-    )
-    kept_clips = [
-        clip for clip in clips if clip.clip_id not in final_dropped
-    ]
+    final_dropped = set(final_dropped_ids) if final_dropped_ids is not None else set(candidate_ids)
+    kept_clips = [clip for clip in clips if clip.clip_id not in final_dropped]
     by_id = {clip.clip_id: clip for clip in clips}
     opening_ids = _opening_block_clip_ids(clips)
     dropped_candidates: list[AtomicClip] = []
@@ -1307,16 +1201,22 @@ def _auto_apply_guard_notes(
     drop_ids: set[int],
     excluded_ids: set[int],
     final_dropped_ids: set[int] | None = None,
+    bypass_clip_ids: set[int] | None = None,
 ) -> list[dict[str, object]]:
     kept_clips, dropped_candidates = _auto_apply_guard_candidates(
         clips=clips,
         drop_ids=drop_ids,
         excluded_ids=excluded_ids,
         final_dropped_ids=final_dropped_ids,
+        bypass_clip_ids=bypass_clip_ids,
     )
     if not dropped_candidates:
         return []
-    result = guard_unique_word_recall(kept_clips, dropped_candidates)
+    result = guard_unique_word_recall(
+        kept_clips,
+        dropped_candidates,
+        bypass_clip_ids=bypass_clip_ids or (),
+    )
     return result.review_flags
 
 
@@ -1326,22 +1226,26 @@ def _auto_apply_preserves_dropped_content(
     clips: Sequence[AtomicClip],
     drop_ids: set[int],
     excluded_ids: set[int],
+    bypass_clip_ids: set[int] | None = None,
 ) -> bool:
-    candidate_ids = drop_ids - excluded_ids
+    candidate_ids = drop_ids - excluded_ids - set(bypass_clip_ids or ())
     if not candidate_ids:
         return True
-    final_dropped = set(
-        getattr(trial.plan, "dropped_clip_ids", ()) or ()
-    ) | set(candidate_ids)
+    final_dropped = set(getattr(trial.plan, "dropped_clip_ids", ()) or ()) | set(candidate_ids)
     kept_clips, dropped_candidates = _auto_apply_guard_candidates(
         clips=clips,
         drop_ids=drop_ids,
         excluded_ids=excluded_ids,
         final_dropped_ids=final_dropped,
+        bypass_clip_ids=bypass_clip_ids,
     )
     if not dropped_candidates:
         return True
-    result = guard_unique_word_recall(kept_clips, dropped_candidates)
+    result = guard_unique_word_recall(
+        kept_clips,
+        dropped_candidates,
+        bypass_clip_ids=bypass_clip_ids or (),
+    )
     return not result.reverted_clips
 
 
@@ -1374,6 +1278,68 @@ def _review_flag_from_dict(note: Mapping[str, object]) -> ReviewFlag:
     )
 
 
+def _remediation_error_reason(exc: BaseException) -> str:
+    message = str(exc)
+    for code in (
+        "trim_word_mismatch",
+        "trim_bounds_conflict",
+        "trim_index_out_of_range",
+        "overlapping_excisions",
+        "excision_removes_clip",
+        "no kept clips after discards",
+        "no video frames remain",
+    ):
+        if code in message:
+            return (
+                "empty_plan_prevented"
+                if code.startswith("no kept clips") or code.startswith("no video frames")
+                else code.replace(" ", "_")
+            )
+    return "apply_conflict"
+
+
+def _action_remediation_source(
+    action: Mapping[str, object],
+) -> str:
+    raw_source = action.get("remediation_source")
+    if isinstance(raw_source, str) and raw_source.strip():
+        return raw_source.strip()
+    if action.get("bypass_unique_word_recall") is True or action.get("remediation") is True:
+        return "remediation"
+    return ""
+
+
+def _action_bypass_clip_ids(
+    action: Mapping[str, object],
+    drops: Sequence[int],
+) -> set[int]:
+    explicit = action.get("bypass_clip_ids")
+    bypass: set[int] = set()
+    if isinstance(explicit, (list, tuple)):
+        bypass.update(
+            int(item) for item in explicit if isinstance(item, int) and not isinstance(item, bool)
+        )
+    if action.get("bypass_unique_word_recall") is True or action.get("remediation") is True:
+        bypass.update(int(item) for item in drops)
+    return bypass
+
+
+def _remediation_item_clip_id(
+    action: Mapping[str, object],
+    drops: Sequence[int],
+    sentence_ids: Sequence[int] = (),
+) -> str:
+    raw_clip = action.get("clip_id")
+    if isinstance(raw_clip, int) and not isinstance(raw_clip, bool):
+        return str(raw_clip)
+    if drops:
+        return str(drops[0])
+    for item in sentence_ids:
+        if isinstance(item, int) and not isinstance(item, bool):
+            return str(item)
+    return "unknown"
+
+
 def _auto_apply_safe_actions(
     build: Any,
     *,
@@ -1382,35 +1348,62 @@ def _auto_apply_safe_actions(
     base_trims: list[Any],
     work: Path | None = None,
     dry_run: bool = False,
+    bypass_clip_ids: Sequence[int] = (),
 ) -> Any:
     """Apply deterministic suggested actions with rollback (<=4 passes).
 
     Each pass first tries the whole batch in a single rebuild;
     only when the batch would introduce new destructive warnings or
     a take-order inversion does it fall back to per-action trials
-    with individual rollback.
+    with individual rollback.  Verified remediation discards carry
+    ``bypass_clip_ids`` so the unique-word guard cannot oscillate
+    them back to keep.
     """
     applied: list[dict[str, Any]] = []
+    skipped_remediation: list[dict[str, Any]] = []
     cur_drop = list(base_drop)
     cur_trims = list(base_trims)
+    cur_confirm_drop = list(
+        dict.fromkeys(
+            [
+                *(
+                    int(item)
+                    for item in (build_kwargs.get("confirm_drop_clip_ids") or ())
+                    if isinstance(item, int) and not isinstance(item, bool)
+                ),
+                *(
+                    int(item)
+                    for item in (getattr(build.plan, "confirm_drop_clip_ids", ()) or ())
+                    if isinstance(item, int) and not isinstance(item, bool)
+                ),
+            ]
+        )
+    )
+    cur_bypass: set[int] = {
+        int(item)
+        for item in (build_kwargs.get("bypass_clip_ids") or ())
+        if isinstance(item, int) and not isinstance(item, bool)
+    }
+    cur_bypass.update(
+        int(item)
+        for item in bypass_clip_ids
+        if isinstance(item, int) and not isinstance(item, bool)
+    )
     all_clips = list(build_kwargs.get("clips") or build.clips or ())
-    baseline_dropped = set(
-        getattr(build.plan, "dropped_clip_ids", ()) or ()
-    ) | set(base_drop)
+    baseline_dropped = set(getattr(build.plan, "dropped_clip_ids", ()) or ()) | set(base_drop)
     baseline_warnings = _destructive_warning_keys(build.plan)
     guard_notes: dict[tuple[object, ...], dict[str, object]] = {}
 
     def _record_guard_notes(
         drop: list[int],
         trial: Any | None,
+        bypass_ids: set[int],
     ) -> None:
         final_dropped = set(drop)
         if trial is not None:
             final_dropped.update(
                 int(item)
-                for item in (
-                    getattr(trial.plan, "dropped_clip_ids", ()) or ()
-                )
+                for item in (getattr(trial.plan, "dropped_clip_ids", ()) or ())
                 if isinstance(item, int) and not isinstance(item, bool)
             )
         notes = _auto_apply_guard_notes(
@@ -1418,6 +1411,7 @@ def _auto_apply_safe_actions(
             drop_ids=set(drop),
             excluded_ids=baseline_dropped,
             final_dropped_ids=final_dropped,
+            bypass_clip_ids=bypass_ids,
         )
         for note in notes:
             raw_ids = note.get("clip_ids")
@@ -1432,41 +1426,124 @@ def _auto_apply_safe_actions(
         trims: list[Any],
         *,
         enforce_content_guard: bool = True,
+        bypass_ids: set[int] | None = None,
+        error_out: list[str] | None = None,
     ) -> Any | None:
+        effective_bypass = set(cur_bypass) | set(bypass_ids or ())
+        trial_kwargs = {
+            **build_kwargs,
+            "discard_clip_ids": drop,
+            "trim_clips": trims,
+            "aligned_clip_ids": build.plan.aligned_clip_ids,
+            "bypass_clip_ids": sorted(effective_bypass),
+            "confirm_drop_clip_ids": list(cur_confirm_drop),
+        }
         try:
-            trial = _build_clip_plan(
-                **{
-                    **build_kwargs,
-                    "discard_clip_ids": drop,
-                    "trim_clips": trims,
-                    "aligned_clip_ids": build.plan.aligned_clip_ids,
-                }
-            )
-        except (PlannerError, ValueError):
+            trial = _build_clip_plan(**trial_kwargs)
+        except (PlannerError, ValueError) as exc:
+            if error_out is not None:
+                error_out.append(_remediation_error_reason(exc))
             return None
         if _destructive_warning_keys(trial.plan) - baseline_warnings:
+            if error_out is not None:
+                error_out.append("destructive_drop_unconfirmed")
             return None
         if enforce_content_guard and not _auto_apply_preserves_dropped_content(
             trial,
             clips=all_clips,
             drop_ids=set(drop),
             excluded_ids=baseline_dropped,
+            bypass_clip_ids=effective_bypass,
         ):
-            _record_guard_notes(drop, trial)
+            _record_guard_notes(drop, trial, effective_bypass)
+            if error_out is not None:
+                error_out.append("unique_word_recall_guard")
             return None
         if _auto_apply_over_prunes(all_clips, drop, trial):
+            if error_out is not None:
+                error_out.append("over_prune_guard")
             return None
-        if any(
-            item.kind == "take_order_inversion"
-            for item in trial.plan.residual_repetitions
-        ):
+        if any(item.kind == "take_order_inversion" for item in trial.plan.residual_repetitions):
+            if error_out is not None:
+                error_out.append("take_order_inversion")
             return None
         return trial
 
+    def _record_skipped(
+        action: Mapping[str, object],
+        drops: Sequence[int],
+        sentence_ids: Sequence[int],
+        reason: str,
+        pass_number: int,
+    ) -> None:
+        if not _action_remediation_source(action):
+            return
+        clip_key = _remediation_item_clip_id(action, drops, sentence_ids)
+        warning = f"remediation_item_skipped:{clip_key}:{reason}"
+        if any(item.get("warning") == warning for item in skipped_remediation):
+            return
+        skipped_remediation.append(
+            {
+                "action": dict(action),
+                "pass": pass_number,
+                "skipped": True,
+                "reason": reason,
+                "warning": warning,
+            }
+        )
+
     for pass_index in range(4):
         parsed: list[
-            tuple[dict[str, Any], list[int], ClipTrim | None]
+            tuple[
+                dict[str, Any],
+                list[int],
+                ClipTrim | None,
+                set[int],
+                set[int],
+                str,
+            ]
         ] = []
+        seen_signatures: set[str] = set()
+        parsed_drop_ids: set[int] = set()
+        for action in _paraphrase_warning_actions(build.plan, all_clips):
+            candidate = dict(action)
+            drops, trim = _parse_safe_action(candidate)
+            if not drops or trim is not None:
+                continue
+            if set(drops) & {
+                int(item)
+                for item in (getattr(build.plan, "dropped_clip_ids", ()) or ())
+                if isinstance(item, int) and not isinstance(item, bool)
+            }:
+                continue
+            if set(drops) <= parsed_drop_ids:
+                continue
+            signature = json.dumps(
+                candidate,
+                ensure_ascii=False,
+                sort_keys=True,
+                default=str,
+            )
+            if signature in seen_signatures:
+                continue
+            seen_signatures.add(signature)
+            bypass = _action_bypass_clip_ids(candidate, drops)
+            confirm = set(drops) if candidate.get("confirm_drop") is True else set()
+            parsed_drop_ids.update(drops)
+            parsed.append(
+                (
+                    candidate,
+                    drops,
+                    None,
+                    bypass,
+                    confirm,
+                    "paraphrase_warning",
+                )
+            )
+        current_dropped = set(getattr(build.plan, "dropped_clip_ids", ()) or ()) | baseline_dropped
+        active_clips = [
+            clip for clip in (build.clips or all_clips) if clip.clip_id not in current_dropped
+        ]
         for residual in build.plan.residual_repetitions:
             if not residual.suggested_action:
                 continue
@@ -1475,7 +1552,7 @@ def _auto_apply_safe_actions(
                 continue
             issue = _auto_apply_action_safety(
                 action,
-                list(build.clips or ()),
+                active_clips,
                 residual_kind=residual.kind,
                 sentence_ids=residual.sentence_ids,
                 similarity=residual.similarity,
@@ -1492,8 +1569,33 @@ def _auto_apply_safe_actions(
             ):
                 continue
             drops, trim = _parse_safe_action(action)
-            if drops or trim is not None:
-                parsed.append((action, drops, trim))
+            if not drops and trim is None:
+                continue
+            signature = json.dumps(
+                action,
+                ensure_ascii=False,
+                sort_keys=True,
+                default=str,
+            )
+            if signature in seen_signatures:
+                continue
+            if drops and set(drops) <= parsed_drop_ids:
+                continue
+            seen_signatures.add(signature)
+            bypass = _action_bypass_clip_ids(action, drops)
+            confirm = set(drops) if action.get("confirm_drop") is True else set()
+            if drops:
+                parsed_drop_ids.update(drops)
+            parsed.append(
+                (
+                    action,
+                    drops,
+                    trim,
+                    bypass,
+                    confirm,
+                    _action_remediation_source(action),
+                )
+            )
         if not parsed:
             break
         batch_drop = list(
@@ -1502,7 +1604,7 @@ def _auto_apply_safe_actions(
                     *cur_drop,
                     *(
                         clip_id
-                        for _action, drops, _trim in parsed
+                        for _action, drops, _trim, _bypass, _confirm, _source in parsed
                         for clip_id in drops
                     ),
                 ]
@@ -1512,57 +1614,105 @@ def _auto_apply_safe_actions(
             *cur_trims,
             *(
                 trim
-                for _action, _drops, trim in parsed
+                for _action, _drops, trim, _bypass, _confirm, _source in parsed
                 if trim is not None
             ),
         ]
-        batch_trial = _trial(batch_drop, batch_trims)
+        batch_bypass = set(cur_bypass).union(
+            *(bypass for *_rest, bypass, _confirm, _source in parsed)
+        )
+        batch_confirm = set(cur_confirm_drop).union(
+            *(confirm for *_rest, confirm, _source in parsed)
+        )
+        saved_confirm = cur_confirm_drop
+        saved_bypass = set(cur_bypass)
+        cur_confirm_drop = list(batch_confirm)
+        batch_trial = _trial(
+            batch_drop,
+            batch_trims,
+            bypass_ids=batch_bypass,
+        )
         batch_has_stub = batch_trial is not None and any(
-            trim is not None
-            and _trial_stub_clip_id(batch_trial, trim) is not None
-            for _action, _drops, trim in parsed
+            trim is not None and _trial_stub_clip_id(batch_trial, trim) is not None
+            for _action, _drops, trim, _bypass, _confirm, _source in parsed
         )
         if batch_trial is not None and not batch_has_stub:
             build = batch_trial
             cur_drop = batch_drop
             cur_trims = batch_trims
+            cur_bypass = batch_bypass
+            cur_confirm_drop = list(batch_confirm)
             baseline_warnings = _destructive_warning_keys(build.plan)
             applied.extend(
                 {"action": action, "pass": pass_index + 1}
-                for action, _drops, _trim in parsed
+                for action, _drops, _trim, _bypass, _confirm, _source in parsed
             )
             continue
+        cur_confirm_drop = saved_confirm
+        cur_bypass = saved_bypass
         progressed = False
-        for action, drops, trim in parsed:
+        for (
+            action,
+            drops,
+            trim,
+            bypass,
+            confirm,
+            _source,
+        ) in parsed:
             trial_drop = list(dict.fromkeys([*cur_drop, *drops]))
             trial_trims = [*cur_trims]
             if trim is not None:
                 trial_trims.append(trim)
-            trial = _trial(trial_drop, trial_trims)
+            trial_confirm = list(dict.fromkeys([*cur_confirm_drop, *sorted(confirm)]))
+            previous_confirm = cur_confirm_drop
+            cur_confirm_drop = trial_confirm
+            errors: list[str] = []
+            trial = _trial(
+                trial_drop,
+                trial_trims,
+                bypass_ids=bypass,
+                error_out=errors,
+            )
             if trial is None:
+                cur_confirm_drop = previous_confirm
+                reason = errors[-1] if errors else "unsafe_or_blocked"
+                _record_skipped(
+                    action,
+                    drops,
+                    [],
+                    reason,
+                    pass_index + 1,
+                )
                 continue
             if trim is not None and _trial_stub_clip_id(trial, trim):
-                dropped_drop = list(
-                    dict.fromkeys([*trial_drop, int(trim.clip_id)])
-                )
+                dropped_drop = list(dict.fromkeys([*trial_drop, int(trim.clip_id)]))
                 dropped_trims = [
-                    item
-                    for item in trial_trims
-                    if getattr(item, "clip_id", None) != trim.clip_id
+                    item for item in trial_trims if getattr(item, "clip_id", None) != trim.clip_id
                 ]
+                dropped_errors: list[str] = []
                 dropped_trial = _trial(
                     dropped_drop,
                     dropped_trims,
                     enforce_content_guard=False,
+                    bypass_ids=bypass,
+                    error_out=dropped_errors,
                 )
                 if dropped_trial is None:
+                    cur_confirm_drop = previous_confirm
+                    _record_skipped(
+                        action,
+                        drops,
+                        [],
+                        dropped_errors[-1] if dropped_errors else "stub_drop_failed",
+                        pass_index + 1,
+                    )
                     continue
                 build = dropped_trial
                 cur_drop = dropped_drop
                 cur_trims = dropped_trims
-                baseline_warnings = _destructive_warning_keys(
-                    build.plan
-                )
+                cur_bypass.update(bypass)
+                cur_bypass.add(int(trim.clip_id))
+                baseline_warnings = _destructive_warning_keys(build.plan)
                 applied.append(
                     {
                         "action": action,
@@ -1575,6 +1725,7 @@ def _auto_apply_safe_actions(
             build = trial
             cur_drop = trial_drop
             cur_trims = trial_trims
+            cur_bypass.update(bypass)
             baseline_warnings = _destructive_warning_keys(build.plan)
             applied.append({"action": action, "pass": pass_index + 1})
             progressed = True
@@ -1582,6 +1733,10 @@ def _auto_apply_safe_actions(
             break
     residuals: list[Any] = []
     annotated_blocked = False
+    final_dropped = set(getattr(build.plan, "dropped_clip_ids", ()) or ())
+    final_active_clips = [
+        clip for clip in (build.clips or all_clips) if clip.clip_id not in final_dropped
+    ]
     for residual in build.plan.residual_repetitions:
         action = residual.suggested_action
         if action:
@@ -1590,7 +1745,7 @@ def _auto_apply_safe_actions(
                 if action.get("safe") is False
                 else _auto_apply_action_safety(
                     dict(action),
-                    list(build.clips or ()),
+                    final_active_clips,
                     residual_kind=residual.kind,
                     sentence_ids=residual.sentence_ids,
                     similarity=residual.similarity,
@@ -1610,28 +1765,24 @@ def _auto_apply_safe_actions(
                 elif raw_issue == "opening_content_protected":
                     updated_action["reason"] = "opening_content_protected"
                 action = updated_action
-                residual = residual.model_copy(
-                    update={"suggested_action": action}
-                )
+                residual = residual.model_copy(update={"suggested_action": action})
                 annotated_blocked = True
         residuals.append(residual)
     if annotated_blocked:
+        build.plan = build.plan.model_copy(update={"residual_repetitions": residuals})
+    if applied or skipped_remediation:
         build.plan = build.plan.model_copy(
-            update={"residual_repetitions": residuals}
-        )
-    if applied:
-        build.plan = build.plan.model_copy(
-            update={"auto_applied_actions": applied}
+            update={
+                "auto_applied_actions": [
+                    *applied,
+                    *skipped_remediation,
+                ]
+            }
         )
     elif annotated_blocked:
-        build.plan = build.plan.model_copy(
-            update={"auto_applied_actions": []}
-        )
+        build.plan = build.plan.model_copy(update={"auto_applied_actions": []})
     if guard_notes:
-        existing_keys = {
-            (tuple(flag.clip_ids), flag.note)
-            for flag in build.plan.review_flags
-        }
+        existing_keys = {(tuple(flag.clip_ids), flag.note) for flag in build.plan.review_flags}
         new_flags = [
             _review_flag_from_dict(note)
             for key, note in guard_notes.items()
@@ -1651,6 +1802,7 @@ def _auto_apply_safe_actions(
         work=work,
         dry_run=dry_run,
     )
+
 
 def _auto_apply_and_realign(
     build: Any,
@@ -1683,8 +1835,7 @@ def _auto_apply_and_realign(
     if dry_run:
         return build
     missing = sorted(
-        {trim.clip_id for trim in build.plan.applied_trims}
-        - set(build.plan.aligned_clip_ids)
+        {trim.clip_id for trim in build.plan.applied_trims} - set(build.plan.aligned_clip_ids)
     )
     wav_path = Path(work) / "analysis_16k.wav"
     if not missing or not wav_path.is_file():
@@ -1700,9 +1851,7 @@ def _auto_apply_and_realign(
         skipped_out=skipped_extra,
     )
     if align_error is not None:
-        build.plan = build.plan.model_copy(
-            update={"aligner_error": align_error}
-        )
+        build.plan = build.plan.model_copy(update={"aligner_error": align_error})
         return build
     if not newly_aligned:
         return build
@@ -1721,9 +1870,7 @@ def _auto_apply_and_realign(
             "clips": new_clips,
             "discard_clip_ids": list(build.plan.dropped_clip_ids),
             "trim_clips": list(build.plan.applied_trims),
-            "aligned_clip_ids": sorted(
-                set(build.plan.aligned_clip_ids) | set(newly_aligned)
-            ),
+            "aligned_clip_ids": sorted(set(build.plan.aligned_clip_ids) | set(newly_aligned)),
         }
     )
     if blocked_keys:
@@ -1744,15 +1891,11 @@ def _auto_apply_and_realign(
                     }
                 )
             residuals.append(residual)
-        rebuilt.plan = rebuilt.plan.model_copy(
-            update={"residual_repetitions": residuals}
-        )
+        rebuilt.plan = rebuilt.plan.model_copy(update={"residual_repetitions": residuals})
     rebuilt.plan = rebuilt.plan.model_copy(
         update={
             "aligner_error": aligner_error,
-            "skipped_tokenless_clip_ids": list(
-                dict.fromkeys([*skipped_tokenless, *skipped_extra])
-            ),
+            "skipped_tokenless_clip_ids": list(dict.fromkeys([*skipped_tokenless, *skipped_extra])),
             "auto_applied_actions": list(build.plan.auto_applied_actions),
         }
     )
@@ -1779,13 +1922,9 @@ _VERIFY_RESIDUAL_KINDS: dict[str, str] = {
 
 def _plan_state_hash(plan: CutPlan) -> str:
     payload = {
-        "segments": [
-            segment.model_dump(mode="json") for segment in plan.segments
-        ],
+        "segments": [segment.model_dump(mode="json") for segment in plan.segments],
         "dropped_clip_ids": sorted(plan.dropped_clip_ids),
-        "applied_trims": [
-            trim.model_dump(mode="json") for trim in plan.applied_trims
-        ],
+        "applied_trims": [trim.model_dump(mode="json") for trim in plan.applied_trims],
         "removed_segments": [
             {
                 "in": item.source_in_sample,
@@ -1810,8 +1949,7 @@ def _verify_action_applyable(action: Mapping[str, object]) -> bool:
         return False
     drops = action.get("drop_clip_ids")
     if isinstance(drops, list) and any(
-        isinstance(item, int) and not isinstance(item, bool)
-        for item in drops
+        isinstance(item, int) and not isinstance(item, bool) for item in drops
     ):
         return True
     clip_id = action.get("clip_id")
@@ -1844,9 +1982,7 @@ def _verify_discard_range(
             return DiscardRange(
                 start_sec=float(raw_start),
                 end_sec=float(raw_end),
-                reason=str(
-                    suggestion.get("reason") or "verify_heard_repetition"
-                ),
+                reason=str(suggestion.get("reason") or "verify_heard_repetition"),
             )
         raw_start = suggestion.get("start_sample")
         raw_end = suggestion.get("end_sample")
@@ -1860,9 +1996,7 @@ def _verify_discard_range(
             return DiscardRange(
                 start_sample=raw_start,
                 end_sample=raw_end,
-                reason=str(
-                    suggestion.get("reason") or "verify_heard_repetition"
-                ),
+                reason=str(suggestion.get("reason") or "verify_heard_repetition"),
             )
         return None
     if isinstance(suggestion, (list, tuple)) and len(suggestion) == 2:
@@ -1912,6 +2046,867 @@ def _verify_discard_range(
     return None
 
 
+_REMEDIATION_DEAD_SILENCE_MARGIN_SEC = 0.05
+_PARAPHRASE_SIMILARITY_RE = re.compile(r"similarity\s*=\s*([0-9]+(?:[.,][0-9]+)?)")
+
+
+def _remediation_field(
+    source: object,
+    name: str,
+    default: object = None,
+) -> object:
+    if isinstance(source, Mapping):
+        return source.get(name, default)
+    return getattr(source, name, default)
+
+
+def _remediation_int_values(raw: object) -> list[int]:
+    if not isinstance(raw, (list, tuple)):
+        return []
+    return [int(item) for item in raw if isinstance(item, int) and not isinstance(item, bool)]
+
+
+def _coerce_remediation_clips(clips: object) -> list[AtomicClip]:
+    if clips is None:
+        return []
+    raw = clips
+    if isinstance(raw, Mapping):
+        nested = raw.get("clips")
+        if isinstance(nested, (list, tuple)):
+            raw = nested
+        else:
+            raw = list(raw.values())
+    if isinstance(raw, (AtomicClip,)) or not isinstance(raw, (list, tuple, Sequence)):
+        raw = [raw]
+    result: list[AtomicClip] = []
+    for item in raw:
+        if isinstance(item, AtomicClip):
+            result.append(item)
+        elif isinstance(item, Mapping):
+            try:
+                result.append(AtomicClip.model_validate(item))
+            except (TypeError, ValueError):
+                continue
+    return result
+
+
+def _paraphrase_warning_similarity(
+    flag: object,
+    left: AtomicClip | None,
+    right: AtomicClip | None,
+) -> float:
+    raw_level = _remediation_field(flag, "similarity")
+    if isinstance(raw_level, (int, float)) and not isinstance(raw_level, bool):
+        return max(0.0, min(1.0, float(raw_level)))
+    note = str(_remediation_field(flag, "note") or "")
+    match = _PARAPHRASE_SIMILARITY_RE.search(note)
+    if match:
+        try:
+            return max(
+                0.0,
+                min(1.0, float(match.group(1).replace(",", "."))),
+            )
+        except ValueError:
+            return 0.0
+    snippet = str(_remediation_field(flag, "snippet") or "")
+    if "|" in snippet:
+        left_text, _sep, right_text = snippet.partition("|")
+        left_tokens = _clip_text_tokens(left_text)
+        right_tokens = _clip_text_tokens(right_text)
+    else:
+        left_tokens = _clip_text_tokens(left.text if left else "")
+        right_tokens = _clip_text_tokens(right.text if right else "")
+    if not left_tokens or not right_tokens:
+        return 0.0
+    base = SequenceMatcher(
+        None,
+        " ".join(left_tokens),
+        " ".join(right_tokens),
+        autojunk=False,
+    ).ratio()
+    fuzzy = _asr_fuzzy_retake_similarity(left_tokens, right_tokens)
+    return max(base, fuzzy)
+
+
+def _paraphrase_warning_action(
+    flag: object,
+    clips_by_id: dict[int, AtomicClip],
+) -> dict[str, object] | None:
+    kind = str(_remediation_field(flag, "kind") or "")
+    if kind != "paraphrase_warning":
+        return None
+    clip_ids = _remediation_int_values(_remediation_field(flag, "clip_ids"))
+    if len(clip_ids) < 2:
+        return None
+    left_id, right_id = clip_ids[0], clip_ids[1]
+    if left_id == right_id:
+        return None
+    left = clips_by_id.get(left_id)
+    right = clips_by_id.get(right_id)
+    similarity = _paraphrase_warning_similarity(flag, left, right)
+    if similarity + 1e-9 < 0.80:
+        return None
+    if left is None or right is None:
+        return None
+    if left.start_sample > right.start_sample:
+        return None
+    left_tokens = _clip_text_tokens(left.text)
+    right_tokens = _clip_text_tokens(right.text)
+    if not left_tokens or not right_tokens:
+        return None
+    prefix = _similar_sentence_prefix_count(left_tokens, right_tokens)
+    left_content = _clip_content_tokens(left_tokens)
+    right_content = _clip_content_tokens(right_tokens)
+    left_coverage = _unordered_content_coverage(left_tokens, right_tokens)
+    right_coverage = _unordered_content_coverage(right_tokens, left_tokens)
+    left_truncated = left.text.strip().endswith(("...", "…")) or bool(
+        set(left.flags or ()) & {"ABORTED", "RETAKE_CANDIDATE"}
+    )
+    qualified = (
+        prefix >= 4
+        or (not left_content and not right_content)
+        or (similarity >= 0.85 and max(left_coverage, right_coverage) >= 0.5)
+        or (left_truncated and prefix >= 2)
+        or (len(right_tokens) >= len(left_tokens) and prefix >= 3 and right_coverage >= 0.4)
+        or (
+            len(right_content) >= max(1, len(left_content) - 1)
+            and left_coverage >= 0.4
+            and similarity >= 0.80
+        )
+    )
+    if not qualified:
+        return None
+    return {
+        "drop_clip_ids": [left_id],
+        "confirm_drop": True,
+        "bypass_unique_word_recall": True,
+        "remediation": True,
+        "remediation_source": "paraphrase_warning",
+        "similarity": round(similarity, 3),
+    }
+
+
+def _paraphrase_warning_actions(
+    plan: object,
+    clips: Sequence[AtomicClip],
+) -> list[dict[str, object]]:
+    clips_by_id = {clip.clip_id: clip for clip in clips}
+    dropped = set(_remediation_int_values(_remediation_field(plan, "dropped_clip_ids", ())))
+    confirmed_keep = set(
+        _remediation_int_values(_remediation_field(plan, "confirmed_keep_clip_ids", ()))
+    )
+    raw_flags = _remediation_field(plan, "review_flags", ())
+    if not isinstance(raw_flags, (list, tuple)):
+        raw_flags = []
+    actions: list[dict[str, object]] = []
+    seen_drops: set[int] = set()
+    for flag in raw_flags:
+        action = _paraphrase_warning_action(flag, clips_by_id)
+        if action is None:
+            continue
+        drops = _remediation_int_values(action.get("drop_clip_ids"))
+        if not drops:
+            continue
+        left_id = drops[0]
+        if left_id in dropped or left_id in confirmed_keep or left_id in seen_drops:
+            continue
+        seen_drops.add(left_id)
+        actions.append(action)
+    return actions
+
+
+def _plan_media_duration_sec(plan: object) -> float:
+    media = _remediation_field(plan, "media")
+    raw_duration = _remediation_field(media, "duration_sec")
+    if (
+        isinstance(raw_duration, (int, float))
+        and not isinstance(raw_duration, bool)
+        and float(raw_duration) > 0.0
+    ):
+        return float(raw_duration)
+    total_frames = _remediation_field(media, "total_frames")
+    fps_num = _remediation_field(media, "fps_num")
+    fps_den = _remediation_field(media, "fps_den")
+    if (
+        isinstance(total_frames, (int, float))
+        and not isinstance(total_frames, bool)
+        and isinstance(fps_num, (int, float))
+        and not isinstance(fps_num, bool)
+        and isinstance(fps_den, (int, float))
+        and not isinstance(fps_den, bool)
+        and float(fps_num) > 0.0
+        and float(fps_den) > 0.0
+    ):
+        return float(total_frames) * float(fps_den) / float(fps_num)
+    return 0.0
+
+
+def _plan_applied_range_keys(plan: object) -> set[tuple[int, int]]:
+    raw_ranges = _remediation_field(plan, "applied_discard_ranges", ())
+    if not isinstance(raw_ranges, (list, tuple)):
+        return set()
+    keys: set[tuple[int, int]] = set()
+    for item in raw_ranges:
+        if not isinstance(item, Mapping):
+            continue
+        raw_start = item.get("start_sample")
+        raw_end = item.get("end_sample")
+        if (
+            isinstance(raw_start, int)
+            and not isinstance(raw_start, bool)
+            and isinstance(raw_end, int)
+            and not isinstance(raw_end, bool)
+        ):
+            keys.add((raw_start, raw_end))
+            continue
+        start_sec = item.get("start_sec")
+        end_sec = item.get("end_sec")
+        if (
+            isinstance(start_sec, (int, float))
+            and not isinstance(start_sec, bool)
+            and isinstance(end_sec, (int, float))
+            and not isinstance(end_sec, bool)
+        ):
+            keys.add(
+                (
+                    int(round(float(start_sec) * SAMPLE_RATE)),
+                    int(round(float(end_sec) * SAMPLE_RATE)),
+                )
+            )
+    return keys
+
+
+def _parse_raw_range_samples(
+    raw: object,
+) -> tuple[int, int] | None:
+    if isinstance(raw, Mapping):
+        for start_key, end_key, scale in (
+            ("start_sec", "end_sec", SAMPLE_RATE),
+            ("start_sample", "end_sample", 1),
+        ):
+            start = raw.get(start_key)
+            end = raw.get(end_key)
+            if (
+                isinstance(start, (int, float))
+                and not isinstance(start, bool)
+                and isinstance(end, (int, float))
+                and not isinstance(end, bool)
+            ):
+                return (
+                    int(round(float(start) * scale)),
+                    int(round(float(end) * scale)),
+                )
+        return None
+    if isinstance(raw, (list, tuple)) and len(raw) == 2:
+        start, end = raw
+        if (
+            isinstance(start, (int, float))
+            and not isinstance(start, bool)
+            and isinstance(end, (int, float))
+            and not isinstance(end, bool)
+        ):
+            return (
+                int(round(float(start) * SAMPLE_RATE)),
+                int(round(float(end) * SAMPLE_RATE)),
+            )
+    return None
+
+
+def _range_error_reason(
+    start_sample: int,
+    end_sample: int,
+    duration_sec: float,
+) -> str:
+    if end_sample <= start_sample:
+        return "discard_range_inverted"
+    if start_sample < 0:
+        return "discard_range_out_of_bounds"
+    if duration_sec > 0.0 and end_sample > int(round(duration_sec * SAMPLE_RATE)) + 1:
+        return "discard_range_out_of_bounds"
+    return ""
+
+
+def _edit_sec_to_source_sec(
+    plan: object,
+    edit_sec: float,
+) -> float | None:
+    raw_segments = _remediation_field(plan, "segments", ())
+    if not isinstance(raw_segments, (list, tuple)):
+        return None
+    for segment in raw_segments:
+        tl_in = _remediation_field(segment, "audio_timeline_in_sample")
+        tl_out = _remediation_field(segment, "audio_timeline_out_sample")
+        src_in = _remediation_field(segment, "audio_source_in_sample")
+        if not all(
+            isinstance(item, int) and not isinstance(item, bool) for item in (tl_in, tl_out, src_in)
+        ):
+            continue
+        assert isinstance(tl_in, int) and isinstance(tl_out, int)
+        assert isinstance(src_in, int)
+        start_sec = tl_in / SAMPLE_RATE
+        end_sec = tl_out / SAMPLE_RATE
+        if start_sec - 1e-9 <= edit_sec <= end_sec + 1e-9:
+            offset = max(0.0, min(edit_sec - start_sec, end_sec - start_sec))
+            return src_in / SAMPLE_RATE + offset
+    return None
+
+
+def _dead_silence_margin_range(
+    start_sec: float,
+    end_sec: float,
+    clips: Sequence[AtomicClip],
+) -> tuple[float, float] | None:
+    start_sample = int(round(start_sec * SAMPLE_RATE))
+    end_sample = int(round(end_sec * SAMPLE_RATE))
+    if end_sample <= start_sample:
+        return None
+    margin = int(round(_REMEDIATION_DEAD_SILENCE_MARGIN_SEC * SAMPLE_RATE))
+    protected: list[tuple[int, int]] = []
+    for clip in clips:
+        for word in clip.words:
+            protect_start = word.start_sample - margin
+            protect_end = word.end_sample + margin
+            if protect_end <= start_sample or protect_start >= end_sample:
+                continue
+            clipped_start = max(start_sample, protect_start)
+            clipped_end = min(end_sample, protect_end)
+            if clipped_end > clipped_start:
+                protected.append((clipped_start, clipped_end))
+    if not protected:
+        return start_sec, end_sec
+    protected.sort()
+    merged: list[tuple[int, int]] = []
+    for item_start, item_end in protected:
+        if not merged or item_start > merged[-1][1]:
+            merged.append((item_start, item_end))
+            continue
+        merged[-1] = (merged[-1][0], max(merged[-1][1], item_end))
+    gaps: list[tuple[int, int]] = [(start_sample, end_sample)]
+    for cut_start, cut_end in merged:
+        updated: list[tuple[int, int]] = []
+        for gap_start, gap_end in gaps:
+            updated.extend(_subtract_interval(gap_start, gap_end, cut_start, cut_end))
+        gaps = updated
+    gaps = [item for item in gaps if item[1] > item[0]]
+    if not gaps:
+        return None
+    center = (start_sample + end_sample) / 2.0
+    best = max(
+        gaps,
+        key=lambda item: (
+            item[1] - item[0],
+            -abs((item[0] + item[1]) / 2.0 - center),
+        ),
+    )
+    if best[1] - best[0] < 2:
+        return None
+    return best[0] / SAMPLE_RATE, best[1] / SAMPLE_RATE
+
+
+def _is_explicit_rhetorical_emphasis(item: Mapping[str, object]) -> bool:
+    if item.get("autocorrection") is True:
+        return False
+    for key in (
+        "rhetorical",
+        "rhetorical_emphasis",
+        "is_rhetorical",
+        "emphasis_confirmed",
+    ):
+        if item.get(key) is True:
+            return True
+    for key in ("reason", "note"):
+        text = str(item.get(key) or "").casefold()
+        if any(
+            marker in text
+            for marker in (
+                "rhetorical",
+                "retorical",
+                "ênfase retórica",
+                "enfase retorica",
+            )
+        ):
+            return True
+    return False
+
+
+def _trim_payload_from_action(
+    action: Mapping[str, object],
+) -> dict[str, object] | None:
+    clip_id = action.get("clip_id")
+    if not isinstance(clip_id, int) or isinstance(clip_id, bool):
+        return None
+    trim: dict[str, object] = {"clip_id": clip_id}
+    for key in (
+        "trim_start_at_word_index",
+        "trim_end_before_word_index",
+        "expected_start_word",
+        "expected_end_before_word",
+        "force",
+    ):
+        if key in action and action.get(key) is not None:
+            trim[key] = action[key]
+    raw_ranges = action.get("excise_ranges")
+    if isinstance(raw_ranges, list) and raw_ranges:
+        trim["excise_ranges"] = [
+            {
+                key: value
+                for key, value in item.items()
+                if key
+                in (
+                    "start_word_index",
+                    "end_before_word_index",
+                    "expected_start_word",
+                    "expected_end_before_word",
+                    "force",
+                )
+            }
+            for item in raw_ranges
+            if isinstance(item, Mapping)
+        ]
+    if not any(
+        key in trim
+        for key in (
+            "trim_start_at_word_index",
+            "trim_end_before_word_index",
+            "excise_ranges",
+        )
+    ):
+        return None
+    return trim
+
+
+def build_verify_remediation_patch(
+    plan: object,
+    verify_report: object,
+    clips: object,
+) -> dict[str, object]:
+    """Build a deterministic merge patch for residual verify issues.
+
+    Returns a ``cut_plan(update_mode="merge")``-compatible dict with
+    ``add_discard_clip_ids``, ``add_confirm_drop_clip_ids`` /
+    ``confirm_drop_clip_ids``, ``add_trim_clips``, ``discard_ranges`` and
+    ``bypass_clip_ids`` plus structured ``warnings``.  Invalid or conflicting
+    items are skipped individually with
+    ``remediation_item_skipped:<clip_id>:<reason>``; if every kept clip would
+    be dropped the last complete take is preserved
+    (``empty_plan_prevented``).
+    """
+    clip_list = _coerce_remediation_clips(clips)
+    clips_by_id = {clip.clip_id: clip for clip in clip_list}
+    duration_sec = _plan_media_duration_sec(plan)
+    applied_range_keys = _plan_applied_range_keys(plan)
+    already_dropped = set(_remediation_int_values(_remediation_field(plan, "dropped_clip_ids", ())))
+    confirmed_keep = set(
+        _remediation_int_values(_remediation_field(plan, "confirmed_keep_clip_ids", ()))
+    )
+    confirm_verify_ids = set(
+        _remediation_int_values(_remediation_field(plan, "confirm_verify_clip_ids", ()))
+    )
+    applied_trim_signatures = {
+        json.dumps(
+            trim.model_dump(mode="json") if hasattr(trim, "model_dump") else trim,
+            ensure_ascii=False,
+            sort_keys=True,
+            default=str,
+        )
+        for trim in (_remediation_field(plan, "applied_trims", ()) or ())
+    }
+
+    report = verify_report
+    if report is None:
+        report = _remediation_field(plan, "verify_summary")
+    if isinstance(report, (str, Path)):
+        try:
+            report = json.loads(Path(report).read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            report = {}
+    if report is None:
+        report = {}
+    if isinstance(report, Mapping):
+        nested = report.get("verify_summary")
+        heard_items = report.get("pending_heard_repetitions")
+        if not isinstance(heard_items, list):
+            heard_items = report.get("heard_repetitions")
+        if not isinstance(heard_items, list) and isinstance(nested, Mapping):
+            heard_items = nested.get("heard_repetitions")
+        dead_items = report.get("dead_silences")
+        if not isinstance(dead_items, list) and isinstance(nested, Mapping):
+            dead_items = nested.get("dead_silences")
+    else:
+        heard_items = _remediation_field(report, "heard_repetitions", ())
+        dead_items = _remediation_field(report, "dead_silences", ())
+    if not isinstance(heard_items, (list, tuple)):
+        heard_items = []
+    if not isinstance(dead_items, (list, tuple)):
+        dead_items = []
+
+    add_discard: list[int] = []
+    confirm_drop: list[int] = []
+    add_trims: list[dict[str, object]] = []
+    discard_ranges: list[dict[str, object]] = []
+    bypass_ids: list[int] = []
+    warnings: list[str] = []
+    skipped_items: list[dict[str, object]] = []
+
+    def _add_unique(target: list[object], value: object) -> None:
+        if value not in target:
+            target.append(value)
+
+    def _skip(
+        clip_key: object,
+        reason: str,
+        *,
+        item: Mapping[str, object] | None = None,
+    ) -> None:
+        clip_text = str(clip_key if clip_key is not None else "unknown")
+        warning = f"remediation_item_skipped:{clip_text}:{reason}"
+        _add_unique(warnings, warning)
+        skipped_items.append(
+            {
+                "clip_id": clip_key,
+                "reason": reason,
+                "warning": warning,
+                "item": dict(item) if item is not None else None,
+            }
+        )
+
+    def _add_range(
+        start_sample: int,
+        end_sample: int,
+        reason_text: str,
+    ) -> bool:
+        key = (start_sample, end_sample)
+        if key in applied_range_keys:
+            return False
+        if any(
+            (
+                int(round(float(item["start_sec"]) * SAMPLE_RATE)),
+                int(round(float(item["end_sec"]) * SAMPLE_RATE)),
+            )
+            == key
+            for item in discard_ranges
+        ):
+            return False
+        payload = {
+            "start_sec": round(start_sample / SAMPLE_RATE, 6),
+            "end_sec": round(end_sample / SAMPLE_RATE, 6),
+            "reason": reason_text,
+        }
+        _add_unique(discard_ranges, payload)
+        applied_range_keys.add(key)
+        return True
+
+    def _apply_action_dict(
+        action: Mapping[str, object],
+        item: Mapping[str, object] | None,
+        clip_key: object,
+    ) -> tuple[list[int], dict[str, object] | None, bool]:
+        """Register normalized action parts; return drops/trim/used."""
+        drops = _remediation_int_values(action.get("drop_clip_ids"))
+        valid_drops = [
+            clip_id
+            for clip_id in drops
+            if clip_id in clips_by_id
+            and clip_id not in already_dropped
+            and clip_id not in confirmed_keep
+        ]
+        trim = _trim_payload_from_action(action)
+        if not valid_drops and trim is None:
+            return [], None, False
+        for clip_id in valid_drops:
+            _add_unique(add_discard, clip_id)
+            if action.get("confirm_drop") is True:
+                _add_unique(confirm_drop, clip_id)
+            if action.get("bypass_unique_word_recall") is True or action.get("remediation") is True:
+                _add_unique(bypass_ids, clip_id)
+        if trim is not None:
+            trim_clip_id = trim.get("clip_id")
+            if trim_clip_id in confirmed_keep:
+                _skip(
+                    clip_key if clip_key is not None else trim_clip_id,
+                    "confirmed_keep_protected",
+                    item=item,
+                )
+                return valid_drops, None, bool(valid_drops)
+            signature = json.dumps(
+                trim,
+                ensure_ascii=False,
+                sort_keys=True,
+                default=str,
+            )
+            if signature not in applied_trim_signatures:
+                _add_unique(add_trims, trim)
+            if action.get("bypass_unique_word_recall") is True or action.get("remediation") is True:
+                _add_unique(bypass_ids, trim_clip_id)
+        return valid_drops, trim, bool(valid_drops or trim is not None)
+
+    def _handle_heard_item(item: Mapping[str, object]) -> None:
+        if item.get("status") == "confirmed":
+            return
+        if _is_explicit_rhetorical_emphasis(item):
+            return
+        clip_ids = _remediation_int_values(item.get("clip_ids"))
+        autocorrection = item.get("autocorrection") is True
+        if (
+            not autocorrection
+            and clip_ids
+            and any(clip_id in confirm_verify_ids for clip_id in clip_ids)
+        ):
+            return
+        clip_key = clip_ids[0] if clip_ids else None
+        raw_suggestion = item.get("discard_range_suggestion")
+        raw_range = _parse_raw_range_samples(raw_suggestion)
+        range_reason = ""
+        if raw_range is not None:
+            range_reason = _range_error_reason(raw_range[0], raw_range[1], duration_sec)
+        elif item.get("source_start_sec") is not None or item.get("source_end_sec") is not None:
+            raw_range = _parse_raw_range_samples(
+                {
+                    "start_sec": item.get("source_start_sec"),
+                    "end_sec": item.get("source_end_sec"),
+                }
+            )
+            if raw_range is not None:
+                range_reason = _range_error_reason(raw_range[0], raw_range[1], duration_sec)
+        action, reason = build_pending_heard_action(item, clips_by_id)
+        if action is None and reason == "no_action":
+            if item.get("drop_clip_ids") or item.get("discard_clip_ids"):
+                action, reason = build_pending_heard_action({"suggested_action": item}, clips_by_id)
+            elif clip_ids:
+                valid_clip_drops = [clip_id for clip_id in clip_ids if clip_id in clips_by_id]
+                if valid_clip_drops:
+                    action = {
+                        "drop_clip_ids": valid_clip_drops,
+                        "bypass_unique_word_recall": True,
+                        "remediation": True,
+                        "remediation_source": "verify_heard_repetition",
+                    }
+                    reason = ""
+        if action is None:
+            if reason == "action_not_safe":
+                return
+            if raw_range is not None and not range_reason:
+                _add_range(
+                    raw_range[0],
+                    raw_range[1],
+                    str(item.get("reason") or "verify_heard_repetition"),
+                )
+                return
+            if range_reason:
+                _skip(clip_key, range_reason, item=item)
+                return
+            if reason != "no_action":
+                _skip(clip_key, reason, item=item)
+            return
+        if raw_range is not None and range_reason:
+            if action.get("drop_clip_ids") and not any(
+                action.get(key)
+                for key in (
+                    "trim_start_at_word_index",
+                    "trim_end_before_word_index",
+                    "excise_ranges",
+                )
+            ):
+                _skip(clip_key, range_reason, item=item)
+                return
+        has_trim = any(
+            action.get(key)
+            for key in (
+                "trim_start_at_word_index",
+                "trim_end_before_word_index",
+                "excise_ranges",
+            )
+        )
+        prefer_range = bool(
+            raw_range is not None
+            and not range_reason
+            and not has_trim
+            and action.get("drop_clip_ids")
+        )
+        if prefer_range or (
+            not has_trim
+            and not action.get("drop_clip_ids")
+            and raw_range is not None
+            and not range_reason
+        ):
+            reason_value = "verify_heard_repetition"
+            candidate_reason = (
+                raw_suggestion.get("reason")
+                if isinstance(raw_suggestion, Mapping)
+                else item.get("reason")
+            )
+            if isinstance(candidate_reason, str) and candidate_reason:
+                reason_value = candidate_reason
+            _add_range(raw_range[0], raw_range[1], reason_value)
+            return
+        used = _apply_action_dict(action, item, clip_key)[2]
+        if not used and reason:
+            _skip(clip_key, reason, item=item)
+        elif not used and raw_range is not None and not range_reason:
+            _add_range(
+                raw_range[0],
+                raw_range[1],
+                str(item.get("reason") or "verify_heard_repetition"),
+            )
+
+    for raw_item in heard_items:
+        if isinstance(raw_item, Mapping):
+            _handle_heard_item(raw_item)
+
+    for raw_item in dead_items:
+        if not isinstance(raw_item, Mapping):
+            continue
+        nearby = _remediation_int_values(raw_item.get("nearby_clip_ids"))
+        clip_key = nearby[0] if nearby else "dead_silence"
+        raw_suggestion = raw_item.get("discard_range_suggestion")
+        raw_range = _parse_raw_range_samples(raw_suggestion)
+        if raw_range is None:
+            start_sec = raw_item.get("source_start_sec")
+            end_sec = raw_item.get("source_end_sec")
+            if not isinstance(start_sec, (int, float)) or isinstance(start_sec, bool):
+                start_sec = raw_item.get("edit_sec")
+                edit_duration = raw_item.get("duration_sec")
+                if isinstance(start_sec, (int, float)) and not isinstance(start_sec, bool):
+                    mapped_start = _edit_sec_to_source_sec(plan, float(start_sec))
+                    mapped_end = _edit_sec_to_source_sec(
+                        plan,
+                        float(start_sec)
+                        + (
+                            float(edit_duration)
+                            if isinstance(edit_duration, (int, float))
+                            and not isinstance(edit_duration, bool)
+                            else 0.0
+                        ),
+                    )
+                    if mapped_start is not None:
+                        start_sec = mapped_start
+                        end_sec = (
+                            mapped_end
+                            if mapped_end is not None
+                            else mapped_start
+                            + (
+                                float(edit_duration)
+                                if isinstance(edit_duration, (int, float))
+                                and not isinstance(edit_duration, bool)
+                                else 0.0
+                            )
+                        )
+            if (
+                isinstance(start_sec, (int, float))
+                and not isinstance(start_sec, bool)
+                and isinstance(end_sec, (int, float))
+                and not isinstance(end_sec, bool)
+            ):
+                raw_range = (
+                    int(round(float(start_sec) * SAMPLE_RATE)),
+                    int(round(float(end_sec) * SAMPLE_RATE)),
+                )
+        if raw_range is None:
+            _skip(clip_key, "dead_silence_without_range", item=raw_item)
+            continue
+        range_error = _range_error_reason(raw_range[0], raw_range[1], duration_sec)
+        if range_error:
+            _skip(clip_key, range_error, item=raw_item)
+            continue
+        safe_range = _dead_silence_margin_range(
+            raw_range[0] / SAMPLE_RATE,
+            raw_range[1] / SAMPLE_RATE,
+            clip_list,
+        )
+        if safe_range is None:
+            _skip(
+                clip_key,
+                "dead_silence_no_safe_room",
+                item=raw_item,
+            )
+            continue
+        safe_start = int(round(safe_range[0] * SAMPLE_RATE))
+        safe_end = int(round(safe_range[1] * SAMPLE_RATE))
+        _add_range(safe_start, safe_end, "dead_silence")
+
+    for action in _paraphrase_warning_actions(plan, clip_list):
+        drops = _remediation_int_values(action.get("drop_clip_ids"))
+        clip_key = drops[0] if drops else None
+        _apply_action_dict(action, None, clip_key)
+
+    raw_residuals = _remediation_field(plan, "residual_repetitions", ())
+    if isinstance(raw_residuals, (list, tuple)):
+        for residual in raw_residuals:
+            if not isinstance(residual, Mapping):
+                continue
+            raw_action = residual.get("suggested_action")
+            if not isinstance(raw_action, Mapping):
+                continue
+            if raw_action.get("safe") is False:
+                continue
+            sentence_ids = _remediation_int_values(residual.get("sentence_ids"))
+            clip_key = sentence_ids[0] if sentence_ids else None
+            action, reason = build_pending_heard_action(
+                {
+                    "suggested_action": raw_action,
+                    "clip_ids": sentence_ids,
+                },
+                clips_by_id,
+            )
+            if action is None:
+                if reason not in {"no_action"}:
+                    _skip(clip_key, reason, item=residual)
+                continue
+            action.setdefault("bypass_unique_word_recall", True)
+            action.setdefault("remediation", True)
+            action.setdefault("remediation_source", "residual_repetition")
+            _apply_action_dict(action, residual, clip_key)
+
+    empty_plan_prevented = False
+    all_known_ids = set(clips_by_id)
+    if all_known_ids and add_discard:
+        remaining = all_known_ids - already_dropped - set(add_discard)
+        if not remaining:
+            candidate_ids = list(add_discard)
+
+            def _clip_complete(clip_id: int) -> bool:
+                clip = clips_by_id.get(clip_id)
+                if clip is None:
+                    return False
+                text = clip.text.strip()
+                return not text.endswith(("...", "…")) and not (
+                    set(clip.flags or ()) & {"ABORTED", "RETAKE_CANDIDATE"}
+                )
+
+            complete_candidates = [clip_id for clip_id in candidate_ids if _clip_complete(clip_id)]
+            pool = complete_candidates or candidate_ids
+            keep_id = max(
+                pool,
+                key=lambda clip_id: (
+                    clips_by_id[clip_id].start_sample if clip_id in clips_by_id else -1,
+                    clip_id,
+                ),
+            )
+            add_discard = [clip_id for clip_id in add_discard if clip_id != keep_id]
+            confirm_drop = [clip_id for clip_id in confirm_drop if clip_id != keep_id]
+            bypass_ids = [clip_id for clip_id in bypass_ids if clip_id != keep_id]
+            empty_plan_prevented = True
+            _add_unique(warnings, "empty_plan_prevented")
+            _skip(keep_id, "empty_plan_prevented")
+
+    confirm_drop_sorted = sorted(dict.fromkeys(confirm_drop))
+    has_actions = bool(add_discard or add_trims or discard_ranges)
+    return {
+        "update_mode": "merge",
+        "add_discard_clip_ids": sorted(dict.fromkeys(add_discard)),
+        "add_confirm_drop_clip_ids": confirm_drop_sorted,
+        "confirm_drop_clip_ids": confirm_drop_sorted,
+        "add_trim_clips": add_trims,
+        "discard_ranges": discard_ranges,
+        "bypass_clip_ids": sorted(dict.fromkeys(bypass_ids)),
+        "confirm_verify_clip_ids": [],
+        "warnings": warnings,
+        "skipped_items": skipped_items,
+        "empty_plan_prevented": empty_plan_prevented,
+        "has_actions": has_actions,
+    }
+
+
 def _verify_keep_last_take_drops(
     action: Mapping[str, object],
     clips: Sequence[AtomicClip],
@@ -1919,27 +2914,20 @@ def _verify_keep_last_take_drops(
     raw_keeper = action.get("keep_last_take_clip_id")
     keeper_ids = (
         [raw_keeper]
-        if isinstance(raw_keeper, int)
-        and not isinstance(raw_keeper, bool)
+        if isinstance(raw_keeper, int) and not isinstance(raw_keeper, bool)
         else list(raw_keeper)
         if isinstance(raw_keeper, (list, tuple))
         else []
     )
     keeper_ids = [
-        int(item)
-        for item in keeper_ids
-        if isinstance(item, int) and not isinstance(item, bool)
+        int(item) for item in keeper_ids if isinstance(item, int) and not isinstance(item, bool)
     ]
     if not keeper_ids:
-        grouped = [
-            clip for clip in clips if clip.retake_group is not None
-        ]
+        grouped = [clip for clip in clips if clip.retake_group is not None]
         if not grouped:
             return []
         group = grouped[0].retake_group
-        members = [
-            clip for clip in grouped if clip.retake_group == group
-        ]
+        members = [clip for clip in grouped if clip.retake_group == group]
         keeper = max(
             members,
             key=lambda clip: (clip.start_sample, clip.clip_id),
@@ -1947,8 +2935,7 @@ def _verify_keep_last_take_drops(
         return sorted(
             clip.clip_id
             for clip in members
-            if clip.clip_id != keeper.clip_id
-            and clip.start_sample < keeper.start_sample
+            if clip.clip_id != keeper.clip_id and clip.start_sample < keeper.start_sample
         )
     for keeper in clips:
         if keeper_ids and keeper.clip_id not in keeper_ids:
@@ -1973,6 +2960,7 @@ def _verify_suggestions(
 ) -> tuple[list[ResidualRepetition], list[DiscardRange]]:
     if summary is None:
         return [], []
+    clips_by_id = {clip.clip_id: clip for clip in clips}
     residuals: list[ResidualRepetition] = []
     ranges: list[DiscardRange] = []
     for item in summary.heard_repetitions:
@@ -1982,45 +2970,66 @@ def _verify_suggestions(
             continue
         if item.get("safe") is False:
             continue
-        clip_ids = [
-            int(value)
-            for value in (item.get("clip_ids") or [])
-            if isinstance(value, int) and not isinstance(value, bool)
-        ]
+        if _is_explicit_rhetorical_emphasis(item):
+            continue
+        clip_ids = _remediation_int_values(item.get("clip_ids"))
         raw_action = item.get("suggested_action")
-        action = dict(raw_action) if isinstance(raw_action, Mapping) else None
-        if action is not None and not action.get("drop_clip_ids"):
-            if (
-                "clip_id" not in action
-                and any(
-                    key in action
-                    for key in (
-                        "trim_start_at_word_index",
-                        "trim_end_before_word_index",
-                        "excise_ranges",
-                    )
+        action: dict[str, object] | None = (
+            dict(raw_action) if isinstance(raw_action, Mapping) else None
+        )
+        if (
+            action is not None
+            and action.get("keep_last_take")
+            and not any(
+                key in action
+                for key in (
+                    "drop_clip_ids",
+                    "discard_clip_ids",
+                    "trim_start_at_word_index",
+                    "trim_end_before_word_index",
+                    "excise_ranges",
                 )
-                and clip_ids
-            ):
-                action["clip_id"] = clip_ids[0]
-        if action is not None and action.get("keep_last_take") and not any(
-            key in action
-            for key in (
-                "drop_clip_ids",
-                "trim_start_at_word_index",
-                "trim_end_before_word_index",
-                "excise_ranges",
             )
         ):
             drop_ids = _verify_keep_last_take_drops(action, clips)
             if drop_ids:
                 action["drop_clip_ids"] = drop_ids
+        conflict_reason = ""
+        if clips_by_id:
+            prepared = dict(item)
+            if action is not None:
+                prepared["suggested_action"] = action
+            normalized, reason = build_pending_heard_action(prepared, clips_by_id)
+            if normalized is None:
+                if reason != "no_action":
+                    conflict_reason = reason
+                action = None
+            else:
+                action = normalized
+        elif action is not None:
+            if not action.get("drop_clip_ids"):
+                if (
+                    "clip_id" not in action
+                    and any(
+                        key in action
+                        for key in (
+                            "trim_start_at_word_index",
+                            "trim_end_before_word_index",
+                            "excise_ranges",
+                        )
+                    )
+                    and clip_ids
+                ):
+                    action["clip_id"] = clip_ids[0]
+        if action is not None:
+            action.setdefault("remediation", True)
+            action.setdefault("remediation_source", "verify_heard_repetition")
+            if action.get("drop_clip_ids"):
+                action.setdefault("bypass_unique_word_recall", True)
         discard_range = _verify_discard_range(item)
-        prefer_range = bool(
-            discard_range is not None
-            and action is not None
-            and action.get("drop_clip_ids")
-            and not any(
+        has_trim = bool(
+            action
+            and any(
                 key in action
                 for key in (
                     "trim_start_at_word_index",
@@ -2029,6 +3038,29 @@ def _verify_suggestions(
                 )
             )
         )
+        prefer_range = bool(
+            discard_range is not None
+            and action is not None
+            and action.get("drop_clip_ids")
+            and not has_trim
+        )
+        if (
+            action is None
+            and not conflict_reason
+            and discard_range is None
+            and clip_ids
+            and clips_by_id
+        ):
+            valid_drops = [clip_id for clip_id in clip_ids if clip_id in clips_by_id]
+            if valid_drops:
+                action = {
+                    "drop_clip_ids": valid_drops,
+                    "bypass_unique_word_recall": True,
+                    "remediation": True,
+                    "remediation_source": "verify_heard_repetition",
+                }
+        if conflict_reason:
+            continue
         if action is not None and not prefer_range and _verify_action_applyable(action):
             kind = _VERIFY_RESIDUAL_KINDS.get(
                 str(item.get("kind") or ""),
@@ -2060,7 +3092,25 @@ def _verify_suggestions(
         if not isinstance(item, Mapping):
             continue
         discard_range = _verify_discard_range(item)
-        if discard_range is not None:
+        if discard_range is None:
+            continue
+        start_sample, end_sample = discard_range.to_samples()
+        if clips:
+            safe_range = _dead_silence_margin_range(
+                start_sample / SAMPLE_RATE,
+                end_sample / SAMPLE_RATE,
+                clips,
+            )
+            if safe_range is None:
+                continue
+            ranges.append(
+                DiscardRange(
+                    start_sec=round(safe_range[0], 6),
+                    end_sec=round(safe_range[1], 6),
+                    reason="dead_silence",
+                )
+            )
+        else:
             ranges.append(discard_range)
     return residuals, ranges
 
@@ -2079,8 +3129,7 @@ def _residual_identity(residual: ResidualRepetition) -> tuple[str, str]:
 
 def _destructive_warning_keys(plan: CutPlan) -> set[tuple[int, str, str]]:
     return {
-        (warning.clip_id, warning.text, warning.note)
-        for warning in plan.destructive_drop_warnings
+        (warning.clip_id, warning.text, warning.note) for warning in plan.destructive_drop_warnings
     }
 
 
@@ -2089,6 +3138,8 @@ def _applied_action_signatures(
 ) -> list[str]:
     signatures: list[str] = []
     for entry in entries:
+        if entry.get("skipped") is True:
+            continue
         action = entry.get("action")
         if isinstance(action, Mapping):
             signatures.append(
@@ -2122,8 +3173,7 @@ def _verify_summary_clean(summary: VerifySummary | None) -> bool:
     if summary.dead_silences_count or summary.dead_silences:
         return False
     return not any(
-        isinstance(item, Mapping)
-        and item.get("status", "pending") != "confirmed"
+        isinstance(item, Mapping) and item.get("status", "pending") != "confirmed"
         for item in summary.heard_repetitions
     )
 
@@ -2146,18 +3196,69 @@ def _converge_verify_actions(
     verify_model_factory: Callable[..., object] | None,
     aligner_error: str | None,
     skipped_tokenless: list[int],
-    max_iterations: int = 3,
+    max_iterations: int = 4,
 ) -> Any:
-    """Apply verify-borne safe actions and re-verify up to 3 times."""
-    base_residuals = [
-        residual.model_copy(deep=True) for residual in base_residuals
-    ]
+    """Apply verify-borne safe actions and re-verify up to 4 times."""
+    base_residuals = [residual.model_copy(deep=True) for residual in base_residuals]
     base_ranges = list(build_kwargs.get("discard_ranges") or ())
     accepted_residuals: list[ResidualRepetition] = []
     accepted_ranges: list[DiscardRange] = []
     attempted_residuals: set[tuple[str, str]] = set()
     attempted_ranges: set[tuple[int, int]] = set()
     seen_hashes = {_plan_state_hash(build.plan)}
+    warning_entries: list[dict[str, object]] = []
+    seen_warnings: set[str] = set()
+
+    def _collect_warnings(
+        source_plan: CutPlan,
+        source_summary: VerifySummary | None,
+        pass_number: int,
+    ) -> None:
+        if source_summary is None:
+            return
+        patch = build_verify_remediation_patch(
+            source_plan,
+            source_summary,
+            build_kwargs.get("clips") or loaded_clips or (),
+        )
+        raw_warnings = patch.get("warnings")
+        if not isinstance(raw_warnings, list):
+            return
+        for warning in raw_warnings:
+            if not isinstance(warning, str):
+                continue
+            if not (
+                warning.startswith("remediation_item_skipped:") or warning == "empty_plan_prevented"
+            ):
+                continue
+            if warning in seen_warnings:
+                continue
+            seen_warnings.add(warning)
+            reason = (
+                warning.rsplit(":", 1)[-1]
+                if warning.startswith("remediation_item_skipped:")
+                else warning
+            )
+            warning_entries.append(
+                {
+                    "action": {},
+                    "pass": pass_number,
+                    "skipped": True,
+                    "reason": reason,
+                    "warning": warning,
+                }
+            )
+
+    def _add_message_warnings(source: Any) -> None:
+        entries = getattr(source.plan, "auto_applied_actions", ()) or ()
+        for entry in entries:
+            if not isinstance(entry, Mapping) or entry.get("skipped") is not True:
+                continue
+            warning = str(entry.get("warning") or "")
+            if not warning or warning in seen_warnings:
+                continue
+            seen_warnings.add(warning)
+            warning_entries.append(dict(entry))
 
     def _run_trial(
         residuals: Sequence[ResidualRepetition],
@@ -2193,6 +3294,7 @@ def _converge_verify_actions(
 
     for iteration in range(1, max_iterations + 1):
         summary = build.plan.verify_summary
+        _collect_warnings(build.plan, summary, iteration)
         candidates, candidate_ranges = _verify_suggestions(
             summary,
             build_kwargs.get("clips") or (),
@@ -2221,28 +3323,21 @@ def _converge_verify_actions(
             [*base_residuals, *accepted_residuals, *fresh_residuals],
             [*accepted_ranges, *fresh_ranges],
         )
-        baseline_warnings = _destructive_warning_keys(
-            baseline_trial.plan
-        )
-        if fresh_ranges and (
-            _destructive_warning_keys(trial.plan) - baseline_warnings
-        ):
+        baseline_warnings = _destructive_warning_keys(baseline_trial.plan)
+        if fresh_ranges and (_destructive_warning_keys(trial.plan) - baseline_warnings):
             fresh_ranges = []
             trial = _run_trial(
                 [*base_residuals, *accepted_residuals, *fresh_residuals],
                 accepted_ranges,
             )
+        _add_message_warnings(trial)
         baseline_hash = _plan_state_hash(baseline_trial.plan)
         trial_hash = _plan_state_hash(trial.plan)
         if trial_hash == baseline_hash:
             break
         new_signatures = _new_applied_signatures(
-            _applied_action_signatures(
-                baseline_trial.plan.auto_applied_actions
-            ),
-            _applied_action_signatures(
-                trial.plan.auto_applied_actions
-            ),
+            _applied_action_signatures(baseline_trial.plan.auto_applied_actions),
+            _applied_action_signatures(trial.plan.auto_applied_actions),
         )
         accepted_count = 0
         for residual in fresh_residuals:
@@ -2257,12 +3352,17 @@ def _converge_verify_actions(
                 accepted_count += 1
         accepted_range_entries: list[dict[str, object]] = []
         if fresh_ranges:
-            warnings_before = _destructive_warning_keys(
-                baseline_trial.plan
-            )
-            if not (
-                _destructive_warning_keys(trial.plan) - warnings_before
-            ):
+            warnings_before = _destructive_warning_keys(baseline_trial.plan)
+            if not (_destructive_warning_keys(trial.plan) - warnings_before):
+                original_ranges = build_kwargs.get("discard_ranges")
+                for discard_range in fresh_ranges:
+                    if isinstance(original_ranges, list):
+                        key = discard_range.to_samples()
+                        if not any(
+                            isinstance(existing, DiscardRange) and existing.to_samples() == key
+                            for existing in original_ranges
+                        ):
+                            original_ranges.append(discard_range)
                 accepted_ranges.extend(fresh_ranges)
                 for discard_range in fresh_ranges:
                     start, end = discard_range.to_samples()
@@ -2270,20 +3370,17 @@ def _converge_verify_actions(
                         {
                             "action": {
                                 "action": "discard_range",
-                                "start_sec": round(
-                                    start / SAMPLE_RATE, 6
-                                ),
-                                "end_sec": round(
-                                    end / SAMPLE_RATE, 6
-                                ),
+                                "start_sec": round(start / SAMPLE_RATE, 6),
+                                "end_sec": round(end / SAMPLE_RATE, 6),
                                 "reason": discard_range.reason,
                             },
                             "pass": iteration,
                         }
                     )
-        if accepted_count == 0 and not accepted_range_entries:
+        if accepted_count == 0 and not accepted_range_entries and not new_signatures:
             break
         if accepted_range_entries:
+            _add_message_warnings(trial)
             trial.plan = trial.plan.model_copy(
                 update={
                     "auto_applied_actions": [
@@ -2309,13 +3406,18 @@ def _converge_verify_actions(
         if new_hash in seen_hashes:
             break
         seen_hashes.add(new_hash)
-        if (
-            not build.plan.residual_repetitions
-            and _verify_summary_clean(build.plan.verify_summary)
-        ):
+        if not build.plan.residual_repetitions and _verify_summary_clean(build.plan.verify_summary):
+            _add_message_warnings(build)
             break
+    if warning_entries:
+        existing = list(build.plan.auto_applied_actions or ())
+        known = {
+            str(entry.get("warning") or "") for entry in existing if isinstance(entry, Mapping)
+        }
+        extra = [entry for entry in warning_entries if str(entry.get("warning") or "") not in known]
+        if extra:
+            build.plan = build.plan.model_copy(update={"auto_applied_actions": [*existing, *extra]})
     return build
-
 
 
 def _verify_and_converge(
@@ -2373,10 +3475,7 @@ def _verify_and_converge(
 
 
 def base_plan_residuals(build: Any) -> list[ResidualRepetition]:
-    return [
-        residual.model_copy(deep=True)
-        for residual in build.plan.residual_repetitions
-    ]
+    return [residual.model_copy(deep=True) for residual in build.plan.residual_repetitions]
 
 
 def _verify_plan_cached(
@@ -2401,16 +3500,10 @@ def _verify_plan_cached(
     )
     from .media import load_wav_16k_float32
 
-    cached = (
-        None
-        if force_verify
-        else _load_verify_cache(work, build.plan)
-    )
+    cached = None if force_verify else _load_verify_cache(work, build.plan)
     if cached is not None:
         build.plan.verify_summary = cached
-        build.plan = build.plan.model_copy(
-            update={"verify_cached": True}
-        )
+        build.plan = build.plan.model_copy(update={"verify_cached": True})
         return build
     wav_path = Path(work) / "analysis_16k.wav"
     audio_16k = load_wav_16k_float32(wav_path)
@@ -2425,9 +3518,7 @@ def _verify_plan_cached(
         hotwords=verify_hotwords,
         force_verify=force_verify,
         source_noise_floor_db=estimate_noise_floor_db(rms),
-        source_hf_floor_db=estimate_hf_noise_floor_db(
-            compute_hf_rms_db_10ms(audio_16k)
-        ),
+        source_hf_floor_db=estimate_hf_noise_floor_db(compute_hf_rms_db_10ms(audio_16k)),
         model_factory=verify_model_factory,
     )
     return build
@@ -2437,19 +3528,11 @@ def _cut_segment_frame_for_sample(
     segment: CutSegment,
     sample: int,
 ) -> int:
-    audio_span = (
-        segment.audio_source_out_sample - segment.audio_source_in_sample
-    )
+    audio_span = segment.audio_source_out_sample - segment.audio_source_in_sample
     frame_span = segment.source_out_frame - segment.source_in_frame
     if audio_span <= 0 or frame_span <= 0:
         return segment.source_in_frame
-    offset = int(
-        round(
-            (int(sample) - segment.audio_source_in_sample)
-            * frame_span
-            / audio_span
-        )
-    )
+    offset = int(round((int(sample) - segment.audio_source_in_sample) * frame_span / audio_span))
     return max(
         segment.source_in_frame,
         min(segment.source_out_frame, segment.source_in_frame + offset),
@@ -2488,9 +3571,7 @@ def _cut_internal_silent_runs(
             run_start = None
     if run_start is not None:
         runs.append((run_start, end_bin))
-    edge_margin = int(
-        round(CUT_DEAD_SILENCE_EDGE_MARGIN_MS * SAMPLE_RATE / 1000.0)
-    )
+    edge_margin = int(round(CUT_DEAD_SILENCE_EDGE_MARGIN_MS * SAMPLE_RATE / 1000.0))
     first_word = int(segment.first_word_start_sample)
     last_word = int(segment.last_word_end_sample)
     internal: list[tuple[int, int]] = []
@@ -2502,10 +3583,7 @@ def _cut_internal_silent_runs(
         if run_start - start < edge_margin or end - run_end < edge_margin:
             continue
         if last_word > first_word:
-            if (
-                run_start <= first_word + edge_margin
-                or run_end >= last_word - edge_margin
-            ):
+            if run_start <= first_word + edge_margin or run_end >= last_word - edge_margin:
                 continue
         internal.append((run_start, run_end))
     return internal
@@ -2513,9 +3591,7 @@ def _cut_internal_silent_runs(
 
 def _editorial_fold(text: str) -> str:
     normalized = unicodedata.normalize("NFKD", str(text or "").casefold())
-    return "".join(
-        char for char in normalized if not unicodedata.combining(char)
-    )
+    return "".join(char for char in normalized if not unicodedata.combining(char))
 
 
 def _editorial_tokens(text: str) -> list[str]:
@@ -2618,9 +3694,7 @@ def _postprocess_editorial_segments(
             frame_to_sample(previous.source_out_frame, fps_num, fps_den),
             frame_to_sample(segment.source_in_frame, fps_num, fps_den),
         )
-        gap_blocked = gap_span[1] > gap_span[0] and _overlaps(
-            gap_span, protected_ranges
-        )
+        gap_blocked = gap_span[1] > gap_span[0] and _overlaps(gap_span, protected_ranges)
         if source_gap_samples > gap_limit_samples or gap_blocked:
             merged.append(segment)
             continue
@@ -2640,9 +3714,7 @@ def _postprocess_editorial_segments(
                     segment.last_word_end_sample,
                 ),
                 "fade_out_samples": (
-                    segment.fade_out_samples
-                    if extends
-                    else previous.fade_out_samples
+                    segment.fade_out_samples if extends else previous.fade_out_samples
                 ),
             }
         )
@@ -2686,45 +3758,30 @@ def _normalize_cut_segments(
     cursor_frame = 0
     previous_audio_out: int | None = None
     for segment in segments:
-        duration_frames = max(
-            1, segment.source_out_frame - segment.source_in_frame
-        )
+        duration_frames = max(1, segment.source_out_frame - segment.source_in_frame)
         timeline_in = cursor_frame
         timeline_out = timeline_in + duration_frames
         cursor_frame = timeline_out
         if preserve_audio_source:
             duration_audio = max(
                 1,
-                int(segment.audio_source_out_sample)
-                - int(segment.audio_source_in_sample),
+                int(segment.audio_source_out_sample) - int(segment.audio_source_in_sample),
             )
-            video_shift = frame_to_sample(
-                timeline_in, fps_num, fps_den
-            ) - frame_to_sample(
+            video_shift = frame_to_sample(timeline_in, fps_num, fps_den) - frame_to_sample(
                 segment.source_in_frame, fps_num, fps_den
             )
-            audio_timeline_in = (
-                0 if previous_audio_out is None else previous_audio_out
-            )
+            audio_timeline_in = 0 if previous_audio_out is None else previous_audio_out
             audio_source_in = max(0, audio_timeline_in - video_shift)
             audio_source_out = audio_source_in + duration_audio
             audio_timeline_out = audio_timeline_in + duration_audio
             previous_audio_out = audio_timeline_out
         else:
-            audio_source_in = frame_to_sample(
-                segment.source_in_frame, fps_num, fps_den
-            )
-            audio_source_out = frame_to_sample(
-                segment.source_out_frame, fps_num, fps_den
-            )
+            audio_source_in = frame_to_sample(segment.source_in_frame, fps_num, fps_den)
+            audio_source_out = frame_to_sample(segment.source_out_frame, fps_num, fps_den)
             if audio_source_out <= audio_source_in:
                 audio_source_out = audio_source_in + 1
-            audio_timeline_in = frame_to_sample(
-                timeline_in, fps_num, fps_den
-            )
-            audio_timeline_out = frame_to_sample(
-                timeline_out, fps_num, fps_den
-            )
+            audio_timeline_in = frame_to_sample(timeline_in, fps_num, fps_den)
+            audio_timeline_out = frame_to_sample(timeline_out, fps_num, fps_den)
         if audio_timeline_out <= audio_timeline_in:
             audio_timeline_out = audio_timeline_in + 1
         duration_audio = audio_source_out - audio_source_in
@@ -2736,12 +3793,8 @@ def _normalize_cut_segments(
             first_word,
             min(segment.last_word_end_sample, audio_source_out),
         )
-        fade_in = min(
-            segment.fade_in_samples, max(0, duration_audio - 1)
-        )
-        fade_out = min(
-            segment.fade_out_samples, max(0, duration_audio - 1 - fade_in)
-        )
+        fade_in = min(segment.fade_in_samples, max(0, duration_audio - 1))
+        fade_out = min(segment.fade_out_samples, max(0, duration_audio - 1 - fade_in))
         normalized.append(
             segment.model_copy(
                 update={
@@ -2796,15 +3849,9 @@ def _split_internal_dead_silences_cut(
     silent_mask = np.isfinite(values) & (values <= threshold)
     if not bool(np.any(silent_mask)):
         return list(segments)
-    max_silence_samples = int(
-        round(max(0.0, float(max_silence_sec)) * SAMPLE_RATE)
-    )
-    edge_margin = int(
-        round(CUT_DEAD_SILENCE_EDGE_MARGIN_MS * SAMPLE_RATE / 1000.0)
-    )
-    fade_samples = int(
-        round(CUT_DEAD_SILENCE_FADE_MS * SAMPLE_RATE / 1000.0)
-    )
+    max_silence_samples = int(round(max(0.0, float(max_silence_sec)) * SAMPLE_RATE))
+    edge_margin = int(round(CUT_DEAD_SILENCE_EDGE_MARGIN_MS * SAMPLE_RATE / 1000.0))
+    fade_samples = int(round(CUT_DEAD_SILENCE_FADE_MS * SAMPLE_RATE / 1000.0))
     ordered = sorted(
         segments,
         key=lambda item: (item.timeline_in_frame, item.source_in_frame),
@@ -2812,11 +3859,10 @@ def _split_internal_dead_silences_cut(
     pieces: list[CutSegment] = []
     changed = False
     for segment in ordered:
-        hard_like = (
-            segment.audio_source_in_sample
-            == frame_to_sample(segment.source_in_frame, fps_num, fps_den)
-            and segment.audio_source_out_sample
-            == frame_to_sample(segment.source_out_frame, fps_num, fps_den)
+        hard_like = segment.audio_source_in_sample == frame_to_sample(
+            segment.source_in_frame, fps_num, fps_den
+        ) and segment.audio_source_out_sample == frame_to_sample(
+            segment.source_out_frame, fps_num, fps_den
         )
         if media is not None and not hard_like:
             # Keep J/L-offset joins untouched to preserve exact lip-sync.
@@ -2917,11 +3963,7 @@ def _split_internal_dead_silences_cut(
                         "fade_out_samples": max(0, fade_out),
                         "first_word_start_sample": max(0, first_word),
                         "last_word_end_sample": max(first_word, last_word),
-                        "applied_join_in": (
-                            segment.applied_join_in
-                            if index == 0
-                            else "hard"
-                        ),
+                        "applied_join_in": (segment.applied_join_in if index == 0 else "hard"),
                     }
                 )
             )
@@ -2995,15 +4037,11 @@ def _trim_cut_segment_boundary_audio(
         return None
     if lead_trim > 0:
         target = min(end, start + max(0, lead_trim))
-        offset = math.ceil(
-            (target - start) * frame_span / audio_span - 1e-12
-        )
+        offset = math.ceil((target - start) * frame_span / audio_span - 1e-12)
         source_in = max(source_in, min(source_in + offset, source_out - 1))
     if trail_trim > 0:
         target = max(start, end - max(0, trail_trim))
-        offset = math.floor(
-            (target - start) * frame_span / audio_span + 1e-12
-        )
+        offset = math.floor((target - start) * frame_span / audio_span + 1e-12)
         source_out = min(
             source_out,
             max(source_in + 1, int(segment.source_in_frame) + offset),
@@ -3096,15 +4134,10 @@ def _trim_boundary_concatenated_silences_cut(
     changed = False
 
     def _hard_like_segment(segment: CutSegment) -> bool:
-        return (
-            int(segment.audio_source_in_sample)
-            == frame_to_sample(
-                int(segment.source_in_frame), fps_num, fps_den
-            )
-            and int(segment.audio_source_out_sample)
-            == frame_to_sample(
-                int(segment.source_out_frame), fps_num, fps_den
-            )
+        return int(segment.audio_source_in_sample) == frame_to_sample(
+            int(segment.source_in_frame), fps_num, fps_den
+        ) and int(segment.audio_source_out_sample) == frame_to_sample(
+            int(segment.source_out_frame), fps_num, fps_den
         )
 
     for index in range(len(working) - 1):
@@ -3182,9 +4215,7 @@ def _silent_non_speech_clip_ids(
     noise_floor = estimate_noise_floor_db(values)
     adaptive = max(-55.0, min(-35.0, float(noise_floor) + 6.0))
     threshold = max(-42.0, adaptive)
-    max_silence_samples = int(
-        round(DEFAULT_MAX_SILENCE_MS * SAMPLE_RATE / 1000.0)
-    )
+    max_silence_samples = int(round(DEFAULT_MAX_SILENCE_MS * SAMPLE_RATE / 1000.0))
     bin_samples = SAMPLE_RATE // 100
     silent_ids: set[int] = set()
     for clip in clips:
@@ -3222,12 +4253,7 @@ def _apply_shared_silence_guard_cut(
         return list(segments)
     if any(segment.applied_join_in != "hard" for segment in segments):
         return list(segments)
-    word_timings = [
-        word
-        for clip in working_clips
-        if clip.kind == "speech"
-        for word in clip.words
-    ]
+    word_timings = [word for clip in working_clips if clip.kind == "speech" for word in clip.words]
     non_speech_ranges = [
         (clip.start_sample, clip.end_sample)
         for clip in working_clips
@@ -3238,8 +4264,7 @@ def _apply_shared_silence_guard_cut(
         start = int(segment.audio_source_in_sample)
         end = int(segment.audio_source_out_sample)
         has_speech_word = any(
-            word.start_sample < end and word.end_sample > start
-            for word in word_timings
+            word.start_sample < end and word.end_sample > start for word in word_timings
         )
         is_non_speech = bool(
             not has_speech_word
@@ -3362,6 +4387,7 @@ def _build_clip_plan(
     confirm_drop_clip_ids: Sequence[int] = (),
     confirm_verify_clip_ids: Sequence[int] = (),
     discard_ranges: Sequence[DiscardRange] = (),
+    bypass_clip_ids: Sequence[int] = (),
     aggressiveness: Aggressiveness = "balanced",
     cut_mode: CutMode = "hard",
     cut_offset_ms: int = 120,
@@ -3384,9 +4410,7 @@ def _build_clip_plan(
     if not 0 <= cut_offset_ms <= 500:
         raise PlannerError("cut_offset_ms must be in 0..500")
     if rms_db_10ms is not None and np.asarray(rms_db_10ms).size:
-        media_samples = frame_to_sample(
-            media.total_frames, media.fps_num, media.fps_den
-        )
+        media_samples = frame_to_sample(media.total_frames, media.fps_num, media.fps_den)
         clamped_clips: list[AtomicClip] = []
         for clip in clips:
             if clip.words:
@@ -3396,9 +4420,7 @@ def _build_clip_plan(
                     media_samples=media_samples,
                 )
                 if clamped_words != list(clip.words):
-                    clip = clip.model_copy(
-                        update={"words": clamped_words}
-                    )
+                    clip = clip.model_copy(update={"words": clamped_words})
             clamped_clips.append(clip)
         clips = clamped_clips
     profile = resolve_profile(
@@ -3425,6 +4447,7 @@ def _build_clip_plan(
         add_discard_clip_ids=add_discard_clip_ids,
         remove_discard_clip_ids=remove_discard_clip_ids,
         add_confirm_keep_clip_ids=add_confirm_keep_clip_ids,
+        bypass_clip_ids=bypass_clip_ids,
     )
     silent_non_speech_ids = _silent_non_speech_clip_ids(
         clips,
@@ -3432,21 +4455,13 @@ def _build_clip_plan(
     )
     if silent_non_speech_ids:
         dropped.update(silent_non_speech_ids - confirmed)
-    kept_ids = {
-        clip.clip_id for clip in clips if clip.clip_id not in dropped
-    }
+    kept_ids = {clip.clip_id for clip in clips if clip.clip_id not in dropped}
     if not kept_ids:
         raise PlannerError("no kept clips after discards")
-    confirm_drop_ids = {
-        clip_id for clip_id in confirm_drop_clip_ids if clip_id in dropped
-    }
+    confirm_drop_ids = {clip_id for clip_id in confirm_drop_clip_ids if clip_id in dropped}
     known_ids = {clip.clip_id for clip in clips}
     confirm_verify_ids = sorted(
-        {
-            clip_id
-            for clip_id in confirm_verify_clip_ids
-            if clip_id in known_ids
-        }
+        {clip_id for clip_id in confirm_verify_clip_ids if clip_id in known_ids}
     )
     manual_drop_ids = {
         clip_id
@@ -3468,18 +4483,14 @@ def _build_clip_plan(
         allowed_ids=kept_ids,
         aligned_clip_ids=set(aligned_clip_ids),
     )
-    working_by_id = {
-        clip.clip_id: clip for clip in working_clips
-    }
+    working_by_id = {clip.clip_id: clip for clip in working_clips}
     forced_cut_samples: set[int] = set()
     for trim in applied_trims:
         clip = working_by_id.get(trim.clip_id)
         if clip is None:
             continue
         if trim.excise_ranges:
-            forced_cut_samples.update(
-                {clip.start_sample, clip.end_sample}
-            )
+            forced_cut_samples.update({clip.start_sample, clip.end_sample})
             continue
         if not trim.force:
             continue
@@ -3490,9 +4501,7 @@ def _build_clip_plan(
     for item in excised_ranges:
         start, end = item.to_samples()
         forced_cut_samples.update({start, end})
-    snapped_discard_ranges, verify_forced = (
-        _snap_verify_discard_ranges(discard_ranges, rms_db_10ms)
-    )
+    snapped_discard_ranges, verify_forced = _snap_verify_discard_ranges(discard_ranges, rms_db_10ms)
     forced_cut_samples.update(verify_forced)
 
     groups = _clip_groups(
@@ -3500,9 +4509,7 @@ def _build_clip_plan(
         dropped,
         min_silence_ms=profile.min_silence_ms,
     )
-    media_samples = frame_to_sample(
-        media.total_frames, media.fps_num, media.fps_den
-    )
+    media_samples = frame_to_sample(media.total_frames, media.fps_num, media.fps_den)
     intervals = _clip_padded_intervals(
         groups,
         media_samples=media_samples,
@@ -3533,12 +4540,8 @@ def _build_clip_plan(
             media.total_frames,
         )
         if src_out - src_in >= min_frames:
-            src_in_sample = frame_to_sample(
-                src_in, media.fps_num, media.fps_den
-            )
-            src_out_sample = frame_to_sample(
-                src_out, media.fps_num, media.fps_den
-            )
+            src_in_sample = frame_to_sample(src_in, media.fps_num, media.fps_den)
+            src_out_sample = frame_to_sample(src_out, media.fps_num, media.fps_den)
             first_content = (
                 members[0].words[0].start_sample
                 if members and members[0].words
@@ -3590,15 +4593,9 @@ def _build_clip_plan(
         duration = draft.audio_tl_out - draft.audio_tl_in
         fade_in_ms = base_crossfade_ms
         fade_out_ms = base_crossfade_ms
-        if any(
-            abs(draft.audio_src_in - sample) <= forced_window
-            for sample in forced_cut_samples
-        ):
+        if any(abs(draft.audio_src_in - sample) <= forced_window for sample in forced_cut_samples):
             fade_in_ms = forced_fade_ms
-        if any(
-            abs(draft.audio_src_out - sample) <= forced_window
-            for sample in forced_cut_samples
-        ):
+        if any(abs(draft.audio_src_out - sample) <= forced_window for sample in forced_cut_samples):
             fade_out_ms = forced_fade_ms
         fade_in = min(
             fade_in_ms * SAMPLE_RATE // 1000,
@@ -3643,10 +4640,7 @@ def _build_clip_plan(
             media,
             working_clips,
         )
-        if (
-            len(guarded_segments) != len(segments)
-            or guarded_segments != segments
-        ):
+        if len(guarded_segments) != len(segments) or guarded_segments != segments:
             segments = guarded_segments
             total_timeline_samples = frame_to_sample(
                 segments[-1].timeline_out_frame,
@@ -3659,12 +4653,8 @@ def _build_clip_plan(
         for clip in working_clips
         if clip.clip_id in dropped
     ]
-    editorial_blocked_ranges.extend(
-        item.to_samples() for item in snapped_discard_ranges
-    )
-    editorial_blocked_ranges.extend(
-        item.to_samples() for item in excised_ranges
-    )
+    editorial_blocked_ranges.extend(item.to_samples() for item in snapped_discard_ranges)
+    editorial_blocked_ranges.extend(item.to_samples() for item in excised_ranges)
     segments = _postprocess_editorial_segments(
         segments,
         media=media,
@@ -3684,15 +4674,11 @@ def _build_clip_plan(
         if clip.clip_id in dropped
     ]
     hard_cuts.extend(
-        _HardCut(item.to_samples()[0], item.to_samples()[1], "range")
-        for item in discard_ranges
+        _HardCut(item.to_samples()[0], item.to_samples()[1], "range") for item in discard_ranges
     )
     removed_segments = _removed_segments_for_spans(
         media,
-        (
-            (segment.source_in_frame, segment.source_out_frame)
-            for segment in segments
-        ),
+        ((segment.source_in_frame, segment.source_out_frame) for segment in segments),
         hard_cuts,
     )
     long_silent_gaps = _long_silent_gaps(
@@ -3705,20 +4691,14 @@ def _build_clip_plan(
         kept_ids,
         confirmed,
         rms_db_10ms=rms_db_10ms,
-        original_clips_by_id={
-            clip.clip_id: clip for clip in clips
-        },
+        original_clips_by_id={clip.clip_id: clip for clip in clips},
     )
     review_flags = [
-        flag.model_copy(
-            update={"note": _LEGACY_REVIEW_NOTE_REPLACEMENTS.get(flag.note, flag.note)}
-        )
+        flag.model_copy(update={"note": _LEGACY_REVIEW_NOTE_REPLACEMENTS.get(flag.note, flag.note)})
         for flag in _clip_review_flags(working_clips, kept_ids)
     ]
     review_flags.extend(warnings)
-    review_flags.extend(
-        _review_flag_from_dict(note) for note in guard_flags
-    )
+    review_flags.extend(_review_flag_from_dict(note) for note in guard_flags)
     destructive_drop_warnings = _destructive_drop_warnings(
         working_clips,
         manual_drop_ids,

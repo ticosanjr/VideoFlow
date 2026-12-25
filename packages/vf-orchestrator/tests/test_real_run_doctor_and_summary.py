@@ -1870,6 +1870,7 @@ def test_run_summary_validation_errors_on_decup_failure_before_finalize(
             decup_engine="vf_cut",
             decup_profile="balanced",
             stages=["decup"],
+            decup_fail_policy="strict_stop",
         )
     )
     assert report.ok is False

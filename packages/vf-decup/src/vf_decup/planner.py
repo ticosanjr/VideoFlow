@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import math
 import re
@@ -16,6 +17,7 @@ import numpy as np
 from vf_core.decup_guards import (
     DEFAULT_MAX_SILENCE_MS,
     DEFAULT_WORD_PAD_MS,
+    SOURCE_WORD_GUARD_MS,
     guard_unique_word_recall,
     split_internal_silences,
 )
@@ -463,6 +465,7 @@ class _PlannerState:
     discard_ranges: list[DiscardRange] = field(default_factory=list)
     dead_silence_ranges: list[DiscardRange] = field(default_factory=list)
     extra_dropped_word_ids: set[int] = field(default_factory=set)
+    bypass_clip_ids: set[int] = field(default_factory=set)
     review_patch_path: str = ""
     revision_origin: str = ""
     guard_notes: list[dict[str, object]] = field(default_factory=list)
@@ -1320,6 +1323,7 @@ def _auto_drop_retakes(
     aggressiveness: str = "tight",
     protected_clip_ids: set[int] | None = None,
     guard_notes: list[dict[str, object]] | None = None,
+    bypass_clip_ids: Sequence[int] = (),
 ) -> int:
     speech_clips = sorted(
         (clip for clip in clips if clip.kind == "speech"),
@@ -1552,6 +1556,7 @@ def _auto_drop_retakes(
         recall_result = guard_unique_word_recall(
             kept_proxies,
             dropped_proxies,
+            bypass_clip_ids=bypass_clip_ids,
         )
         reverted_ids = {
             int(clip_id)
@@ -2817,10 +2822,32 @@ def _postprocess_editorial_segments(
                 ),
             }
         )
+    def _has_content(segment: CutSegment) -> bool:
+        return _overlaps(
+            (
+                frame_to_sample(
+                    segment.source_in_frame, fps_num, fps_den
+                ),
+                frame_to_sample(
+                    segment.source_out_frame, fps_num, fps_den
+                ),
+            ),
+            content_ranges,
+        )
+
+    def _keep_short_edge(
+        segments: Sequence[CutSegment],
+        index: int,
+    ) -> bool:
+        if not _has_content(segments[index]):
+            return False
+        return len(segments) <= 1 or index in {0, len(segments) - 1}
+
     filtered = [
         segment
-        for segment in merged
+        for index, segment in enumerate(merged)
         if segment.source_out_frame - segment.source_in_frame >= min_frames
+        or _keep_short_edge(merged, index)
     ]
     if not filtered:
         return []
@@ -2832,8 +2859,9 @@ def _postprocess_editorial_segments(
     )
     final = [
         segment
-        for segment in normalized
+        for index, segment in enumerate(normalized)
         if segment.source_out_frame - segment.source_in_frame >= min_frames
+        or _keep_short_edge(normalized, index)
     ]
     if not final:
         return []
@@ -4389,6 +4417,7 @@ def _build_once(
                 protected_hallucination_clips | opening_protected_clip_ids
             ),
             guard_notes=retake_guard_notes,
+            bypass_clip_ids=state.bypass_clip_ids,
         )
 
     validated_trims = _validate_and_apply_trims(
@@ -4802,6 +4831,7 @@ def _auto_dropped_words_evaluation(
     *,
     glossary_tokens: set[str],
     media_samples: int,
+    bypass_clip_ids: Sequence[int] = (),
 ) -> tuple[bool, dict[str, object] | None]:
     candidate_ids = set(candidate_word_ids)
     candidate_words = [
@@ -4883,9 +4913,14 @@ def _auto_dropped_words_evaluation(
         and word.acoustic_end_sample >= start_sample - window_samples
         and word.acoustic_start_sample <= end_sample + window_samples
     ]
+    candidate_clip_ids = {word.clip_id for word in candidate_words}
+    effective_bypass = list(bypass_clip_ids)
+    if candidate_clip_ids & set(bypass_clip_ids):
+        effective_bypass.append(str(candidate_proxy["clip_id"]))
     recall_result = guard_unique_word_recall(
         kept_proxies,
         [candidate_proxy],
+        bypass_clip_ids=effective_bypass,
     )
     blocked = bool(recall_result.reverted_clips) or bool(missing_glossary)
     if not blocked:
@@ -4918,14 +4953,1223 @@ def _auto_dropped_words_safe(
     *,
     glossary_tokens: set[str],
     media_samples: int,
+    bypass_clip_ids: Sequence[int] = (),
 ) -> bool:
     safe, _note = _auto_dropped_words_evaluation(
         candidate_word_ids,
         current_words,
         glossary_tokens=glossary_tokens,
         media_samples=media_samples,
+        bypass_clip_ids=bypass_clip_ids,
     )
     return safe
+
+
+def _remediation_field(source: object, name: str, default: object = None) -> object:
+    if isinstance(source, Mapping):
+        return source.get(name, default)
+    return getattr(source, name, default)
+
+
+def _remediation_int_values(raw: object) -> list[int]:
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        return [raw]
+    if not isinstance(raw, (list, tuple)):
+        return []
+    values: list[int] = []
+    for item in raw:
+        if isinstance(item, int) and not isinstance(item, bool):
+            values.append(item)
+    return values
+
+
+def _remediation_word_sources(
+    source: object,
+) -> tuple[list[WordNode], list[AtomicClip], int]:
+    duration_samples = 0
+    if isinstance(source, WordGraph):
+        return (
+            [word.model_copy(deep=True) for word in source.words],
+            [clip.model_copy(deep=True) for clip in source.clips],
+            int(source.duration_samples),
+        )
+    if isinstance(source, Mapping):
+        nested = source.get("word_graph")
+        if nested is not None and nested is not source:
+            return _remediation_word_sources(nested)
+        raw_words = source.get("words")
+        raw_clips = source.get("clips")
+        raw_duration = source.get("duration_samples")
+        if isinstance(raw_duration, int) and not isinstance(raw_duration, bool):
+            duration_samples = max(0, raw_duration)
+    elif isinstance(source, (list, tuple, Sequence)) and not isinstance(
+        source, (str, bytes)
+    ):
+        raw_words = [item for item in source if isinstance(item, WordNode)]
+        raw_clips = [item for item in source if isinstance(item, AtomicClip)]
+        if not raw_words and not raw_clips:
+            raw_words = list(source)
+    else:
+        raw_words, raw_clips = None, None
+    parsed_words: list[WordNode] = []
+    if isinstance(raw_words, (list, tuple)):
+        for item in raw_words:
+            if isinstance(item, WordNode):
+                parsed_words.append(item.model_copy(deep=True))
+            elif isinstance(item, Mapping):
+                try:
+                    parsed_words.append(WordNode.model_validate(item))
+                except (TypeError, ValueError):
+                    continue
+    parsed_clips: list[AtomicClip] = []
+    if isinstance(raw_clips, (list, tuple)):
+        for item in raw_clips:
+            if isinstance(item, AtomicClip):
+                parsed_clips.append(item.model_copy(deep=True))
+            elif isinstance(item, Mapping):
+                try:
+                    parsed_clips.append(AtomicClip.model_validate(item))
+                except (TypeError, ValueError):
+                    continue
+    if not parsed_words and parsed_clips:
+        generated_id = 0
+        for clip in parsed_clips:
+            for index, word in enumerate(clip.words):
+                parsed_words.append(
+                    WordNode(
+                        word_id=generated_id,
+                        clip_id=clip.clip_id,
+                        index_in_clip=index,
+                        text=word.text,
+                        norm_text="".join(_tokens(word.text)),
+                        phonetic_start_sample=word.start_sample,
+                        phonetic_end_sample=word.end_sample,
+                        acoustic_start_sample=word.start_sample,
+                        acoustic_end_sample=word.end_sample,
+                    )
+                )
+                generated_id += 1
+    return parsed_words, parsed_clips, duration_samples
+
+
+def _remediation_media_samples(
+    plan: object,
+    words: Sequence[WordNode],
+    clips: Sequence[AtomicClip],
+    duration_samples: int,
+) -> int:
+    media = _remediation_field(plan, "media")
+    raw_duration = _remediation_field(media, "duration_sec")
+    if isinstance(raw_duration, (int, float)) and not isinstance(raw_duration, bool):
+        if float(raw_duration) > 0.0:
+            return int(round(float(raw_duration) * SAMPLE_RATE))
+    media_samples = _remediation_field(media, "duration_samples")
+    if isinstance(media_samples, int) and not isinstance(media_samples, bool):
+        if media_samples > 0:
+            return media_samples
+    if duration_samples > 0:
+        return duration_samples
+    word_end = max((word.acoustic_end_sample for word in words), default=0)
+    clip_end = max((clip.end_sample for clip in clips), default=0)
+    return max(word_end, clip_end, 1)
+
+
+def _remediation_edit_to_source_sec(plan: object, edit_sec: float) -> float:
+    target = max(0.0, float(edit_sec))
+    segments = _remediation_field(plan, "segments", ())
+    if isinstance(segments, (list, tuple)):
+        for segment in segments:
+            timeline_in = float(
+                int(_remediation_field(segment, "audio_timeline_in_sample", 0) or 0)
+            ) / SAMPLE_RATE
+            timeline_out = float(
+                int(_remediation_field(segment, "audio_timeline_out_sample", 0) or 0)
+            ) / SAMPLE_RATE
+            if timeline_out <= timeline_in:
+                continue
+            if timeline_in - 1e-6 <= target <= timeline_out + 1e-6:
+                local = max(0.0, min(target - timeline_in, timeline_out - timeline_in))
+                source_in = float(
+                    int(_remediation_field(segment, "audio_source_in_sample", 0) or 0)
+                ) / SAMPLE_RATE
+                return source_in + local
+    return target
+
+
+def _remediation_parse_range(
+    raw: object,
+    *,
+    plan: object,
+    media_samples: int,
+) -> tuple[int, int, str]:
+    if raw is None:
+        return 0, 0, "no_range"
+    if isinstance(raw, str) and raw.casefold() in {"none", "null"}:
+        return 0, 0, "no_range"
+    start_sample: int | None = None
+    end_sample: int | None = None
+    if isinstance(raw, Mapping):
+        raw_start = raw.get("source_start_sample", raw.get("start_sample"))
+        raw_end = raw.get("source_end_sample", raw.get("end_sample"))
+        if (
+            isinstance(raw_start, int)
+            and not isinstance(raw_start, bool)
+            and isinstance(raw_end, int)
+            and not isinstance(raw_end, bool)
+        ):
+            start_sample, end_sample = raw_start, raw_end
+        else:
+            raw_start = raw.get(
+                "source_start_sec",
+                raw.get("start_sec", raw.get("start")),
+            )
+            raw_end = raw.get(
+                "source_end_sec",
+                raw.get("end_sec", raw.get("end")),
+            )
+            if (
+                isinstance(raw_start, (int, float))
+                and not isinstance(raw_start, bool)
+                and isinstance(raw_end, (int, float))
+                and not isinstance(raw_end, bool)
+            ):
+                start_sample = int(round(float(raw_start) * SAMPLE_RATE))
+                end_sample = int(round(float(raw_end) * SAMPLE_RATE))
+    elif isinstance(raw, (list, tuple)) and len(raw) == 2:
+        raw_start, raw_end = raw
+        if (
+            isinstance(raw_start, (int, float))
+            and not isinstance(raw_start, bool)
+            and isinstance(raw_end, (int, float))
+            and not isinstance(raw_end, bool)
+        ):
+            start_sample = int(round(float(raw_start) * SAMPLE_RATE))
+            end_sample = int(round(float(raw_end) * SAMPLE_RATE))
+    if start_sample is None or end_sample is None:
+        return 0, 0, "invalid_range"
+    if end_sample <= start_sample:
+        return start_sample, end_sample, "discard_range_inverted"
+    if start_sample < 0 or end_sample > media_samples + 1:
+        return start_sample, end_sample, "discard_range_out_of_bounds"
+    if start_sample < 0:
+        return start_sample, end_sample, "discard_range_out_of_bounds"
+    return start_sample, end_sample, ""
+
+
+def _remediation_edit_range(
+    item: Mapping[str, object],
+    plan: object,
+    media_samples: int,
+) -> tuple[int, int, str]:
+    raw = item.get("discard_range_suggestion")
+    if raw is not None:
+        return _remediation_parse_range(
+            raw, plan=plan, media_samples=media_samples
+        )
+    for keys in (
+        ("source_start_sample", "source_end_sample"),
+        ("source_start_sec", "source_end_sec"),
+    ):
+        raw_start = item.get(keys[0])
+        raw_end = item.get(keys[1])
+        if raw_start is not None or raw_end is not None:
+            parsed = _remediation_parse_range(
+                {keys[0]: raw_start, keys[1]: raw_end},
+                plan=plan,
+                media_samples=media_samples,
+            )
+            if parsed[0] or parsed[1]:
+                return parsed
+    edit_start = item.get("edited_start_sec", item.get("start_sec"))
+    edit_end = item.get("edited_end_sec", item.get("end_sec"))
+    duration = item.get("duration_sec")
+    if isinstance(edit_start, (int, float)) and not isinstance(edit_start, bool):
+        low = float(edit_start)
+        if isinstance(edit_end, (int, float)) and not isinstance(edit_end, bool):
+            high = float(edit_end)
+        elif isinstance(duration, (int, float)) and not isinstance(duration, bool):
+            high = low + float(duration)
+        else:
+            high = low
+        if high <= low:
+            edit_sec = item.get("edit_sec")
+            if isinstance(edit_sec, (int, float)) and not isinstance(edit_sec, bool):
+                low = float(edit_sec)
+            high = low + max(0.02, float(duration or 0.02))
+        src_start = _remediation_edit_to_source_sec(plan, low)
+        src_end = _remediation_edit_to_source_sec(plan, high)
+        parsed = _remediation_parse_range(
+            [src_start, max(src_end, src_start + 0.02)],
+            plan=plan,
+            media_samples=media_samples,
+        )
+        return parsed
+    return 0, 0, "no_range"
+
+
+def _remediation_clip_words(
+    words: Sequence[WordNode],
+) -> dict[int, list[WordNode]]:
+    grouped: dict[int, list[WordNode]] = {}
+    for word in words:
+        grouped.setdefault(word.clip_id, []).append(word)
+    for values in grouped.values():
+        values.sort(key=lambda item: (item.index_in_clip, item.word_id))
+    return grouped
+
+
+def _remediation_trim_entries(
+    action: Mapping[str, object],
+    item: Mapping[str, object],
+) -> list[Mapping[str, object]]:
+    entries: list[Mapping[str, object]] = []
+    for key in ("trim_clips", "add_trim_clips"):
+        raw = action.get(key)
+        if isinstance(raw, Mapping):
+            entries.append(raw)
+        elif isinstance(raw, (list, tuple)):
+            entries.extend(part for part in raw if isinstance(part, Mapping))
+    trim_clip = action.get("trim_clip")
+    if isinstance(trim_clip, Mapping):
+        entries.append(trim_clip)
+    if any(
+        key in action
+        for key in (
+            "trim_start_at_word_index",
+            "trim_end_before_word_index",
+            "excise_ranges",
+        )
+    ) and "clip_id" in action:
+        entries.append(action)
+    if not entries:
+        for key in ("trim_clips", "add_trim_clips"):
+            raw = item.get(key)
+            if isinstance(raw, Mapping):
+                entries.append(raw)
+            elif isinstance(raw, (list, tuple)):
+                entries.extend(part for part in raw if isinstance(part, Mapping))
+        if any(
+            key in item
+            for key in (
+                "trim_start_at_word_index",
+                "trim_end_before_word_index",
+                "excise_ranges",
+            )
+        ) and "clip_id" in item:
+            entries.append(item)
+    return entries
+
+
+def _remediation_normalize_trim(
+    raw: Mapping[str, object],
+    clip_words: dict[int, list[WordNode]],
+    segment_to_clips: Mapping[str, list[int]],
+) -> tuple[dict[str, object] | None, str]:
+    raw_clip_id = raw.get("clip_id")
+    clip_id = (
+        raw_clip_id
+        if isinstance(raw_clip_id, int) and not isinstance(raw_clip_id, bool)
+        else None
+    )
+    if clip_id is None and isinstance(raw_clip_id, str):
+        mapped = segment_to_clips.get(raw_clip_id)
+        if mapped and len(mapped) == 1:
+            clip_id = mapped[0]
+    if clip_id is None or clip_id not in clip_words:
+        return None, "clip_not_found"
+    words = clip_words[clip_id]
+    count = len(words)
+    if count == 0:
+        return None, "clip_has_no_words"
+    start_raw = raw.get("trim_start_at_word_index")
+    end_raw = raw.get("trim_end_before_word_index")
+    normalized: dict[str, object] = {"clip_id": clip_id}
+    start_index: int | None = None
+    end_index: int | None = None
+    if start_raw is not None:
+        if (
+            isinstance(start_raw, bool)
+            or not isinstance(start_raw, int)
+            or start_raw < 0
+            or start_raw >= count
+        ):
+            return None, "trim_index_out_of_range"
+        expected_start = raw.get("expected_start_word")
+        if (
+            isinstance(expected_start, str)
+            and expected_start
+            and not _word_matches_expected(words[start_raw], expected_start)
+        ):
+            return None, "trim_word_mismatch"
+        start_index = start_raw
+        normalized["trim_start_at_word_index"] = start_raw
+        normalized["expected_start_word"] = words[start_raw].text
+    if end_raw is not None:
+        if (
+            isinstance(end_raw, bool)
+            or not isinstance(end_raw, int)
+            or end_raw < 0
+            or end_raw > count
+        ):
+            return None, "trim_index_out_of_range"
+        expected_end = raw.get("expected_end_before_word")
+        if end_raw < count:
+            if (
+                isinstance(expected_end, str)
+                and expected_end
+                and not _word_matches_expected(words[end_raw], expected_end)
+            ):
+                return None, "trim_word_mismatch"
+            end_index = end_raw
+            normalized["trim_end_before_word_index"] = end_raw
+            normalized["expected_end_before_word"] = words[end_raw].text
+        else:
+            if isinstance(expected_end, str) and expected_end:
+                return None, "trim_word_mismatch"
+            return None, "trim_index_out_of_range"
+    if (
+        start_index is not None
+        and end_index is not None
+        and start_index >= end_index
+    ):
+        return None, "trim_bounds_conflict"
+    raw_excisions = raw.get("excise_ranges")
+    if isinstance(raw_excisions, list) and raw_excisions:
+        exclusions: list[dict[str, object]] = []
+        for raw_excision in raw_excisions:
+            if not isinstance(raw_excision, Mapping):
+                return None, "trim_index_out_of_range"
+            start = raw_excision.get("start_word_index")
+            end = raw_excision.get("end_before_word_index")
+            if (
+                isinstance(start, bool)
+                or isinstance(end, bool)
+                or not isinstance(start, int)
+                or not isinstance(end, int)
+                or start < 0
+                or end > count
+                or start >= end
+            ):
+                return None, "trim_index_out_of_range"
+            if start == 0 and end == count:
+                return None, "excision_removes_clip"
+            expected_start = raw_excision.get("expected_start_word")
+            if (
+                isinstance(expected_start, str)
+                and expected_start
+                and not _word_matches_expected(words[start], expected_start)
+            ):
+                return None, "trim_word_mismatch"
+            expected_end = raw_excision.get("expected_end_before_word")
+            if end < count:
+                if (
+                    isinstance(expected_end, str)
+                    and expected_end
+                    and not _word_matches_expected(words[end], expected_end)
+                ):
+                    return None, "trim_word_mismatch"
+            elif isinstance(expected_end, str) and expected_end:
+                return None, "trim_word_mismatch"
+            item: dict[str, object] = {
+                "start_word_index": start,
+                "end_before_word_index": end,
+                "expected_start_word": words[start].text,
+                "force": bool(raw_excision.get("force", True)),
+            }
+            if end < count:
+                item["expected_end_before_word"] = words[end].text
+            exclusions.append(item)
+        exclusions.sort(
+            key=lambda item: (
+                int(item["start_word_index"]),  # type: ignore[arg-type]
+                int(item["end_before_word_index"]),  # type: ignore[arg-type]
+            )
+        )
+        for left, right in zip(exclusions, exclusions[1:], strict=False):
+            if int(right["start_word_index"]) < int(  # type: ignore[arg-type]
+                left["end_before_word_index"]  # type: ignore[arg-type]
+            ):
+                return None, "overlapping_excisions"
+        normalized["excise_ranges"] = exclusions
+    if not any(
+        key in normalized
+        for key in (
+            "trim_start_at_word_index",
+            "trim_end_before_word_index",
+            "excise_ranges",
+        )
+    ):
+        return None, "no_action"
+    if "force" in raw:
+        normalized["force"] = bool(raw.get("force"))
+    return normalized, ""
+
+
+def _remediation_segment_clip_map(
+    plan: object,
+    clips: Sequence[AtomicClip],
+    words: Sequence[WordNode],
+) -> dict[str, list[int]]:
+    known_clip_ids = {clip.clip_id for clip in clips}
+    if not known_clip_ids:
+        known_clip_ids = {word.clip_id for word in words}
+    mapping: dict[str, list[int]] = {}
+    segments = _remediation_field(plan, "segments", ())
+    if isinstance(segments, (list, tuple)):
+        for segment in segments:
+            segment_id = str(_remediation_field(segment, "clip_id", "") or "")
+            if not segment_id:
+                continue
+            src_in = _remediation_field(segment, "audio_source_in_sample")
+            src_out = _remediation_field(segment, "audio_source_out_sample")
+            if not isinstance(src_in, int) or isinstance(src_in, bool):
+                continue
+            if not isinstance(src_out, int) or isinstance(src_out, bool):
+                continue
+            mapping[segment_id] = sorted(
+                clip.clip_id
+                for clip in clips
+                if clip.clip_id in known_clip_ids
+                and clip.start_sample < src_out
+                and clip.end_sample > src_in
+            )
+    return mapping
+
+
+def _remediation_clip_ids_for_refs(
+    raw_ids: Sequence[object],
+    *,
+    known_clip_ids: set[int],
+    segment_to_clips: Mapping[str, list[int]],
+) -> list[int]:
+    result: list[int] = []
+    for raw in raw_ids:
+        if isinstance(raw, int) and not isinstance(raw, bool):
+            if raw in known_clip_ids:
+                result.append(raw)
+            continue
+        if isinstance(raw, str):
+            text = raw.strip()
+            if text in segment_to_clips:
+                result.extend(segment_to_clips[text])
+            elif text.isdigit() and int(text) in known_clip_ids:
+                result.append(int(text))
+    return list(dict.fromkeys(result))
+
+
+def _remediation_ranges_from_action(
+    action: Mapping[str, object],
+    *,
+    plan: object,
+    media_samples: int,
+) -> list[tuple[int, int, str, str]]:
+    entries: list[object] = []
+    for key in ("discard_ranges", "ranges"):
+        raw = action.get(key)
+        if isinstance(raw, Mapping):
+            entries.append(raw)
+        elif isinstance(raw, (list, tuple)):
+            entries.extend(raw)
+    for key in ("discard_range", "range", "discard_range_suggestion"):
+        raw = action.get(key)
+        if raw is not None:
+            entries.append(raw)
+    if any(
+        key in action
+        for key in (
+            "source_start_sample",
+            "source_end_sample",
+            "source_start_sec",
+            "source_end_sec",
+        )
+    ):
+        entries.append(action)
+    result: list[tuple[int, int, str, str]] = []
+    for raw in entries:
+        start, end, reason = _remediation_parse_range(
+            raw, plan=plan, media_samples=media_samples
+        )
+        if reason:
+            result.append((start, end, reason, "invalid_range"))
+            continue
+        range_reason = "verify_heard_repetition"
+        if isinstance(raw, Mapping):
+            candidate = raw.get("reason")
+            if isinstance(candidate, str) and candidate:
+                range_reason = candidate
+        result.append((start, end, "", range_reason))
+    return result
+
+
+def _remediation_phrase_word_ids(
+    phrase: str,
+    words: Sequence[WordNode],
+    *,
+    preferred_text: str = "",
+) -> list[int]:
+    phrase_tokens = _tokens(phrase)
+    if not phrase_tokens:
+        return []
+    del preferred_text
+    kept = sorted(
+        (word for word in words if not word.dropped),
+        key=lambda item: (item.acoustic_start_sample, item.word_id),
+    )
+    word_tokens = [_word_token(word) for word in kept]
+    span = len(phrase_tokens)
+    matches: list[list[WordNode]] = []
+    for index in range(0, len(kept) - span + 1):
+        if word_tokens[index : index + span] == phrase_tokens:
+            matches.append(kept[index : index + span])
+    if not matches:
+        return []
+    selected = matches[0]
+    return [word.word_id for word in selected]
+
+
+def _remediation_dead_range(
+    item: Mapping[str, object],
+    *,
+    plan: object,
+    media_samples: int,
+    words: Sequence[WordNode],
+) -> tuple[int, int, str]:
+    raw = item.get("discard_range_suggestion")
+    if raw is not None:
+        parsed = _remediation_parse_range(
+            raw, plan=plan, media_samples=media_samples
+        )
+    else:
+        parsed = _remediation_edit_range(item, plan, media_samples)
+    start, end, error = parsed
+    if error:
+        return start, end, error
+    spacing = _remediation_field(plan, "spacing")
+    edge_guard_ms = _remediation_field(spacing, "edge_guard_ms", 15)
+    if not isinstance(edge_guard_ms, int) or isinstance(edge_guard_ms, bool):
+        edge_guard_ms = 15
+    guard = int(
+        round(
+            max(
+                edge_guard_ms,
+                SOURCE_WORD_GUARD_MS,
+                AUTO_DEAD_SILENCE_MARGIN_MS,
+            )
+            * SAMPLE_RATE
+            / 1000.0
+        )
+    )
+    protected: list[tuple[int, int]] = []
+    for word in words:
+        if word.dropped:
+            continue
+        protect_start = word.acoustic_start_sample - guard
+        protect_end = word.acoustic_end_sample + guard
+        if protect_end <= start or protect_start >= end:
+            continue
+        clipped_start = max(start, protect_start)
+        clipped_end = min(end, protect_end)
+        if clipped_end > clipped_start:
+            protected.append((clipped_start, clipped_end))
+    if not protected:
+        return start, end, ""
+    protected.sort()
+    merged: list[tuple[int, int]] = []
+    for item_start, item_end in protected:
+        if not merged or item_start > merged[-1][1]:
+            merged.append((item_start, item_end))
+            continue
+        merged[-1] = (merged[-1][0], max(merged[-1][1], item_end))
+    gaps: list[tuple[int, int]] = [(start, end)]
+    for cut_start, cut_end in merged:
+        updated: list[tuple[int, int]] = []
+        for gap_start, gap_end in gaps:
+            if cut_end <= gap_start or cut_start >= gap_end:
+                updated.append((gap_start, gap_end))
+                continue
+            if gap_start < cut_start:
+                updated.append((gap_start, cut_start))
+            if cut_end < gap_end:
+                updated.append((cut_end, gap_end))
+        gaps = updated
+    gaps = [piece for piece in gaps if piece[1] > piece[0]]
+    if not gaps:
+        return start, end, "dead_silence_no_safe_room"
+    center = (start + end) / 2.0
+    best = max(
+        gaps,
+        key=lambda piece: (
+            piece[1] - piece[0],
+            -abs((piece[0] + piece[1]) / 2.0 - center),
+        ),
+    )
+    if best[1] - best[0] < 2:
+        return start, end, "dead_silence_no_safe_room"
+    return best[0], best[1], ""
+
+
+def _is_remediation_rhetorical(item: Mapping[str, object]) -> bool:
+    if item.get("autocorrection") is True:
+        return False
+    for key in (
+        "rhetorical",
+        "rhetorical_emphasis",
+        "is_rhetorical",
+        "emphasis_confirmed",
+    ):
+        if item.get(key) is True:
+            return True
+    for key in ("reason", "note"):
+        text = str(item.get(key) or "").casefold()
+        if any(
+            marker in text
+            for marker in (
+                "rhetorical",
+                "retorical",
+                "ênfase retórica",
+                "enfase retorica",
+            )
+        ):
+            return True
+    return False
+
+
+def build_verify_remediation_patch(
+    plan: object,
+    verify_report: object,
+    graph_or_words: object,
+) -> dict[str, object]:
+    """Deterministic post-verify remediation patch for vf_decup.
+
+    Accepts a ``CutPlan``/plan mapping, a ``VerifySummary``/report mapping and a
+    ``WordGraph``/word list/clip list.  Produces a merge-safe patch with
+    word-atomic drops, clip drops, trims, source-aware discard ranges, explicit
+    bypass ids and granular skip warnings.  Never drops every kept unit silently
+    (``empty_plan_prevented``).
+    """
+    words, clips, duration_samples = _remediation_word_sources(graph_or_words)
+    media_samples = _remediation_media_samples(
+        plan, words, clips, duration_samples
+    )
+    words_by_id = {word.word_id: word for word in words}
+    clip_words = _remediation_clip_words(words)
+    known_clip_ids = {clip.clip_id for clip in clips} or set(clip_words)
+    segment_to_clips = _remediation_segment_clip_map(plan, clips, words)
+    existing_dropped_words = set(
+        _remediation_int_values(_remediation_field(plan, "dropped_word_ids", ()))
+    )
+    existing_dropped_clips = set(
+        _remediation_int_values(_remediation_field(plan, "dropped_clip_ids", ()))
+    )
+    existing_dropped_clips.update(
+        clip_id
+        for clip_id, nodes in clip_words.items()
+        if nodes and all(
+            word.word_id in existing_dropped_words for word in nodes
+        )
+    )
+    confirmed_keep = set(
+        _remediation_int_values(
+            _remediation_field(plan, "confirmed_keep_clip_ids", ())
+        )
+    )
+    confirm_verify_values = list(
+        _remediation_field(plan, "confirm_verify_clip_ids", ()) or ()
+    )
+
+    add_words: list[int] = []
+    add_clips: list[int] = []
+    add_trims: list[dict[str, object]] = []
+    discard_ranges: list[dict[str, object]] = []
+    bypass_clip_ids: set[int] = set()
+    warnings: list[str] = []
+    skipped_items: list[dict[str, object]] = []
+    range_keys: set[tuple[int, int]] = set()
+    trim_signatures: set[str] = set()
+    state_bypass = set(
+        _remediation_int_values(
+            _remediation_field(plan, "bypass_clip_ids", ())
+        )
+    )
+    bypass_clip_ids.update(state_bypass)
+
+    def _add_unique(target: list, value: object) -> None:
+        if value not in target:
+            target.append(value)
+
+    def _skip(clip_key: object, reason: str, item: Mapping[str, object] | None = None) -> None:
+        key_text = str(clip_key if clip_key is not None else "unknown")
+        warning = f"remediation_item_skipped:{key_text}:{reason}"
+        _add_unique(warnings, warning)
+        skipped_items.append(
+            {
+                "clip_id": clip_key,
+                "reason": reason,
+                "warning": warning,
+                "item": dict(item) if item is not None else None,
+            }
+        )
+
+    def _add_range(
+        start: int,
+        end: int,
+        reason: str,
+    ) -> bool:
+        if end <= start:
+            return False
+        if (start, end) in range_keys:
+            return False
+        range_keys.add((start, end))
+        discard_ranges.append(
+            {
+                "start_sample": int(start),
+                "end_sample": int(end),
+                "start_sec": round(start / SAMPLE_RATE, 6),
+                "end_sec": round(end / SAMPLE_RATE, 6),
+                "reason": reason,
+            }
+        )
+        return True
+
+    def _mark_word_drop(word_id: int) -> None:
+        if word_id not in words_by_id:
+            return
+        if word_id in existing_dropped_words:
+            return
+        if words_by_id[word_id].clip_id in confirmed_keep:
+            return
+        _add_unique(add_words, word_id)
+        bypass_clip_ids.add(words_by_id[word_id].clip_id)
+
+    def _mark_clip_drop(clip_id: int) -> None:
+        if clip_id not in known_clip_ids:
+            return
+        if clip_id in existing_dropped_clips or clip_id in confirmed_keep:
+            return
+        _add_unique(add_clips, clip_id)
+        bypass_clip_ids.add(clip_id)
+
+    def _add_trim(trim: Mapping[str, object]) -> None:
+        clip_id = trim.get("clip_id")
+        if isinstance(clip_id, int) and not isinstance(clip_id, bool):
+            bypass_clip_ids.add(clip_id)
+        signature = json.dumps(
+            dict(trim), ensure_ascii=False, sort_keys=True, default=str
+        )
+        if signature in trim_signatures:
+            return
+        trim_signatures.add(signature)
+        add_trims.append(dict(trim))
+
+    def _apply_action(
+        action: Mapping[str, object],
+        item: Mapping[str, object],
+        clip_key: object,
+    ) -> bool:
+        used = False
+        for key in ("word_ids", "drop_word_ids", "discard_word_ids"):
+            for word_id in _remediation_int_values(action.get(key)):
+                if word_id in words_by_id:
+                    _mark_word_drop(word_id)
+                    used = True
+        raw_clip_ids = action.get("drop_clip_ids")
+        if raw_clip_ids is None:
+            raw_clip_ids = action.get("discard_clip_ids")
+        if raw_clip_ids is None and str(action.get("action") or "") in {
+            "drop_clip_ids",
+            "discard_clip_ids",
+            "drop_clips",
+            "discard_clips",
+        }:
+            raw_clip_ids = action.get("clip_ids")
+        if isinstance(raw_clip_ids, (list, tuple)):
+            for clip_id in _remediation_clip_ids_for_refs(
+                list(raw_clip_ids),
+                known_clip_ids=known_clip_ids,
+                segment_to_clips=segment_to_clips,
+            ):
+                _mark_clip_drop(clip_id)
+                used = True
+        for raw_trim in _remediation_trim_entries(action, item):
+            trim, reason = _remediation_normalize_trim(
+                raw_trim, clip_words, segment_to_clips
+            )
+            trim_key = raw_trim.get("clip_id", clip_key)
+            if trim is None:
+                if reason not in {"no_action"}:
+                    _skip(trim_key, reason, item)
+                continue
+            clip_id = trim.get("clip_id")
+            if (
+                isinstance(clip_id, int)
+                and clip_id in confirmed_keep
+            ):
+                _skip(trim_key, "confirmed_keep_protected", item)
+                continue
+            _add_trim(trim)
+            used = True
+        action_ranges = _remediation_ranges_from_action(
+            action, plan=plan, media_samples=media_samples
+        )
+        for start, end, error, reason in action_ranges:
+            if error:
+                if error not in {"no_range", "invalid_range"}:
+                    _skip(clip_key, error, item)
+                continue
+            if _add_range(start, end, reason):
+                used = True
+                for word in words:
+                    if (
+                        not word.dropped
+                        and word.acoustic_start_sample < end
+                        and word.acoustic_end_sample > start
+                    ):
+                        bypass_clip_ids.add(word.clip_id)
+        return used
+
+    def _fallback_range(item: Mapping[str, object], clip_key: object) -> bool:
+        start, end, reason = _remediation_edit_range(
+            item, plan, media_samples
+        )
+        if reason in {"discard_range_inverted", "discard_range_out_of_bounds"}:
+            _skip(clip_key, reason, item)
+            return False
+        if reason:
+            return False
+        reason_value = str(
+            item.get("reason")
+            or item.get("kind")
+            or "verify_heard_repetition"
+        )
+        if _add_range(start, end, reason_value):
+            for word in words:
+                if (
+                    not word.dropped
+                    and word.acoustic_start_sample < end
+                    and word.acoustic_end_sample > start
+                ):
+                    bypass_clip_ids.add(word.clip_id)
+            return True
+        return False
+
+    report = verify_report
+    if report is None:
+        report = _remediation_field(plan, "verify_summary")
+    if isinstance(report, (str, Path)):
+        try:
+            report = json.loads(Path(report).read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            report = {}
+    if isinstance(report, Mapping):
+        nested = report.get("verify_summary")
+        heard_items = report.get("pending_heard_repetitions")
+        if not isinstance(heard_items, list):
+            heard_items = report.get("heard_repetitions")
+        if not isinstance(heard_items, list) and isinstance(nested, Mapping):
+            heard_items = nested.get("heard_repetitions")
+        dead_items = report.get("dead_silences")
+        if not isinstance(dead_items, list) and isinstance(nested, Mapping):
+            dead_items = nested.get("dead_silences")
+    else:
+        heard_items = _remediation_field(report, "heard_repetitions", ())
+        dead_items = _remediation_field(report, "dead_silences", ())
+    if not isinstance(heard_items, (list, tuple)):
+        heard_items = []
+    if not isinstance(dead_items, (list, tuple)):
+        dead_items = []
+
+    if not words:
+        warnings.append("word_graph_empty")
+    for raw_item in heard_items:
+        if not isinstance(raw_item, Mapping):
+            continue
+        if raw_item.get("status") == "confirmed":
+            continue
+        if _is_remediation_rhetorical(raw_item):
+            continue
+        raw_clip_ids = raw_item.get("clip_ids")
+        raw_clip_list = (
+            list(raw_clip_ids)
+            if isinstance(raw_clip_ids, (list, tuple))
+            else []
+        )
+        clip_key: object = raw_clip_list[0] if raw_clip_list else "heard"
+        if (
+            raw_item.get("autocorrection") is not True
+            and raw_clip_list
+            and verify.item_matches_confirmation(
+                dict(raw_item), confirm_verify_values
+            )
+        ):
+            continue
+        raw_action = raw_item.get("suggested_action")
+        action: dict[str, object] = (
+            dict(raw_action) if isinstance(raw_action, Mapping) else {}
+        )
+        if action.get("safe") is False or raw_item.get("safe") is False:
+            continue
+        action_name = str(action.get("action") or "")
+        inspect_only = bool(
+            action_name == "inspect_edit_sec"
+            or set(action) <= {"inspect_edit_sec", "safe"}
+        )
+        used = False
+        if action and not inspect_only:
+            used = _apply_action(action, raw_item, clip_key)
+        if not used:
+            for key in ("word_ids", "drop_word_ids", "discard_word_ids"):
+                for word_id in _remediation_int_values(raw_item.get(key)):
+                    if word_id in words_by_id:
+                        _mark_word_drop(word_id)
+                        used = True
+        if not used:
+            start, end, error = _remediation_parse_range(
+                raw_item.get("discard_range_suggestion"),
+                plan=plan,
+                media_samples=media_samples,
+            )
+            if raw_item.get("discard_range_suggestion") is not None:
+                if error in {"discard_range_inverted", "discard_range_out_of_bounds"}:
+                    _skip(clip_key, error, raw_item)
+                    continue
+                reason_value = str(
+                    raw_item.get("reason")
+                    or raw_item.get("kind")
+                    or "verify_heard_repetition"
+                )
+                if not error and _add_range(start, end, reason_value):
+                    used = True
+                    for word in words:
+                        if (
+                            not word.dropped
+                            and word.acoustic_start_sample < end
+                            and word.acoustic_end_sample > start
+                        ):
+                            bypass_clip_ids.add(word.clip_id)
+        if not used:
+            used = _fallback_range(raw_item, clip_key)
+        if not used:
+            phrase = str(raw_item.get("words") or raw_item.get("snippet") or "")
+            phrase_ids = _remediation_phrase_word_ids(phrase, words)
+            if phrase_ids:
+                for word_id in phrase_ids:
+                    _mark_word_drop(word_id)
+                used = True
+        if not used:
+            continue
+
+    for raw_item in dead_items:
+        if not isinstance(raw_item, Mapping):
+            continue
+        nearby = _remediation_int_values(raw_item.get("nearby_clip_ids"))
+        clip_key = nearby[0] if nearby else raw_item.get("segment_id") or "dead_silence"
+        start, end, reason = _remediation_dead_range(
+            raw_item,
+            plan=plan,
+            media_samples=media_samples,
+            words=words,
+        )
+        if reason in {
+            "discard_range_inverted",
+            "discard_range_out_of_bounds",
+            "dead_silence_no_safe_room",
+        }:
+            _skip(clip_key, reason, raw_item)
+            continue
+        if reason:
+            continue
+        _add_range(start, end, "dead_silence")
+        for word in words:
+            if (
+                not word.dropped
+                and word.acoustic_start_sample < end
+                and word.acoustic_end_sample > start
+            ):
+                bypass_clip_ids.add(word.clip_id)
+
+    raw_residuals = _remediation_field(plan, "residual_repetitions", ())
+    if isinstance(raw_residuals, (list, tuple)):
+        for residual in raw_residuals:
+            raw_action = _remediation_field(
+                residual, "suggested_action"
+            )
+            action = (
+                dict(raw_action) if isinstance(raw_action, Mapping) else {}
+            )
+            if action.get("safe") is False:
+                continue
+            sentence_ids = _remediation_int_values(
+                _remediation_field(residual, "sentence_ids", ())
+            )
+            clip_key = sentence_ids[0] if sentence_ids else "residual"
+            residual_mapping = (
+                residual if isinstance(residual, Mapping) else {}
+            )
+            used = (
+                _apply_action(action, residual_mapping, clip_key)
+                if action
+                else False
+            )
+            if not used:
+                raw_refs = _remediation_field(
+                    residual, "word_refs", ()
+                )
+                if isinstance(raw_refs, (list, tuple)):
+                    for raw_ref in raw_refs:
+                        if not isinstance(raw_ref, Mapping):
+                            continue
+                        word_id = raw_ref.get("word_id")
+                        if (
+                            isinstance(word_id, int)
+                            and word_id in words_by_id
+                        ):
+                            _mark_word_drop(word_id)
+                            used = True
+            if not used:
+                continue
+
+    empty_plan_prevented = False
+    kept_word_ids = {
+        word.word_id
+        for word in words
+        if not word.dropped
+        and word.word_id not in existing_dropped_words
+        and word.clip_id not in existing_dropped_clips
+    }
+    candidate_drop_words = set(add_words)
+    for clip_id in add_clips:
+        candidate_drop_words.update(
+            word.word_id for word in clip_words.get(clip_id, ())
+        )
+    for raw_range in discard_ranges:
+        start = int(raw_range["start_sample"])
+        end = int(raw_range["end_sample"])
+        for word in words:
+            if (
+                word.acoustic_start_sample < end
+                and word.acoustic_end_sample > start
+            ):
+                candidate_drop_words.add(word.word_id)
+    for trim in add_trims:
+        clip_id = trim.get("clip_id")
+        if not isinstance(clip_id, int):
+            continue
+        nodes = clip_words.get(clip_id, ())
+        for word in nodes:
+            if word.word_id in existing_dropped_words:
+                continue
+            pos = next(
+                (
+                    index
+                    for index, candidate in enumerate(nodes)
+                    if candidate.word_id == word.word_id
+                ),
+                None,
+            )
+            if pos is None:
+                continue
+            start_index = trim.get("trim_start_at_word_index")
+            end_index = trim.get("trim_end_before_word_index")
+            dropped = False
+            if isinstance(start_index, int) and pos < start_index:
+                dropped = True
+            if isinstance(end_index, int) and pos >= end_index:
+                dropped = True
+            for excision in trim.get("excise_ranges", ()) or ():
+                if not isinstance(excision, Mapping):
+                    continue
+                exc_start = excision.get("start_word_index")
+                exc_end = excision.get("end_before_word_index")
+                if (
+                    isinstance(exc_start, int)
+                    and isinstance(exc_end, int)
+                    and exc_start <= pos < exc_end
+                ):
+                    dropped = True
+            if dropped:
+                candidate_drop_words.add(word.word_id)
+    if kept_word_ids and not (kept_word_ids - candidate_drop_words):
+        complete_clips: list[int] = []
+        for clip_id, nodes in clip_words.items():
+            kept_nodes = [word for word in nodes if word.word_id in kept_word_ids]
+            if not kept_nodes:
+                continue
+            text = " ".join(word.text for word in kept_nodes).strip()
+            if not text.endswith(("...", "…")):
+                complete_clips.append(clip_id)
+        pool = complete_clips or sorted(clip_words)
+        keep_clip = max(
+            pool,
+            key=lambda clip_id: (
+                min(
+                    (
+                        word.acoustic_start_sample
+                        for word in clip_words.get(clip_id, ())
+                        if word.word_id in kept_word_ids
+                    ),
+                    default=-1,
+                ),
+                clip_id,
+            ),
+        )
+        keep_word_ids = {
+            word.word_id
+            for word in clip_words.get(keep_clip, ())
+            if word.word_id in kept_word_ids
+        }
+        add_clips = [clip_id for clip_id in add_clips if clip_id != keep_clip]
+        if add_words:
+            add_words = [
+                word_id
+                for word_id in add_words
+                if word_id not in keep_word_ids
+            ]
+        if keep_word_ids:
+            keep_start = min(
+                words_by_id[word_id].acoustic_start_sample
+                for word_id in keep_word_ids
+            )
+            keep_end = max(
+                words_by_id[word_id].acoustic_end_sample
+                for word_id in keep_word_ids
+            )
+            discard_ranges = [
+                item
+                for item in discard_ranges
+                if not (
+                    int(item["start_sample"]) < keep_end
+                    and int(item["end_sample"]) > keep_start
+                )
+            ]
+            add_trims = [
+                trim
+                for trim in add_trims
+                if trim.get("clip_id") != keep_clip
+            ]
+        empty_plan_prevented = True
+        warnings.append("empty_plan_prevented")
+        _skip(keep_clip, "empty_plan_prevented")
+
+    has_actions = bool(add_words or add_clips or add_trims or discard_ranges)
+    return {
+        "update_mode": "merge",
+        "add_discard_word_ids": sorted(dict.fromkeys(add_words)),
+        "add_discard_clip_ids": sorted(dict.fromkeys(add_clips)),
+        "add_confirm_drop_clip_ids": [],
+        "confirm_drop_clip_ids": [],
+        "add_trim_clips": add_trims,
+        "discard_ranges": discard_ranges,
+        "bypass_clip_ids": sorted(
+            clip_id
+            for clip_id in bypass_clip_ids
+            if isinstance(clip_id, int) and not isinstance(clip_id, bool)
+        ),
+        "confirm_verify_clip_ids": [],
+        "warnings": warnings,
+        "skipped_items": skipped_items,
+        "empty_plan_prevented": empty_plan_prevented,
+        "has_actions": has_actions,
+    }
 
 
 def _apply_auto_actions(
@@ -5002,6 +6246,7 @@ def _apply_auto_actions(
                     updated_graph.words,
                     glossary_tokens=effective_glossary,
                     media_samples=media_samples,
+                    bypass_clip_ids=state.bypass_clip_ids,
                 )
                 if not safe_words:
                     if word_note is not None:
@@ -5025,6 +6270,7 @@ def _apply_auto_actions(
                     updated_graph.words,
                     glossary_tokens=effective_glossary,
                     media_samples=media_samples,
+                    bypass_clip_ids=state.bypass_clip_ids,
                 )
                 if not safe_range:
                     if range_note is not None:
@@ -5444,121 +6690,352 @@ def build_cut_plan(
             keep_model_loaded
             or getattr(verify, "_MODEL_KEEP_LOADED", False)
         )
-        media_samples = graph.duration_samples or media.duration_samples
         noise_floor_db = (
             graph.noise_floor_db
             if np.isfinite(graph.noise_floor_db)
             else estimate_noise_floor_db(rms)
         )
 
-        def _converge_dead_silences(
+        def _remediation_error_reason(exc: BaseException) -> str:
+            message = str(exc)
+            for code, reason in (
+                ("trim_word_mismatch", "trim_word_mismatch"),
+                ("trim_bounds_conflict", "trim_bounds_conflict"),
+                ("trim_index_out_of_range", "trim_index_out_of_range"),
+                ("overlapping_excisions", "overlapping_excisions"),
+                ("excision_removes_clip", "excision_removes_clip"),
+                ("no kept units after discards", "empty_plan_prevented"),
+                ("no_segments_remain", "empty_plan_prevented"),
+            ):
+                if code in message:
+                    return reason
+            return "apply_conflict"
+
+        def _active_state_words(candidate_graph: WordGraph) -> list[WordNode]:
+            return [
+                word
+                for word in candidate_graph.words
+                if not word.dropped
+                and word.word_id not in state.extra_dropped_word_ids
+                and word.word_id not in state.manual_drop_word_ids
+            ]
+
+        def _restore_state(snapshot: _PlannerState) -> None:
+            state.manual_drop_ids = set(snapshot.manual_drop_ids)
+            state.manual_drop_word_ids = set(snapshot.manual_drop_word_ids)
+            state.keep_clip_ids = set(snapshot.keep_clip_ids)
+            state.confirm_drop_clip_ids = set(
+                snapshot.confirm_drop_clip_ids
+            )
+            state.confirm_verify_clip_ids = set(
+                snapshot.confirm_verify_clip_ids
+            )
+            state.trims = list(snapshot.trims)
+            state.discard_ranges = list(snapshot.discard_ranges)
+            state.dead_silence_ranges = list(
+                snapshot.dead_silence_ranges
+            )
+            state.extra_dropped_word_ids = set(
+                snapshot.extra_dropped_word_ids
+            )
+            state.bypass_clip_ids = set(snapshot.bypass_clip_ids)
+            state.review_patch_path = snapshot.review_patch_path
+            state.revision_origin = snapshot.revision_origin
+            state.guard_notes = list(snapshot.guard_notes)
+
+        def _apply_verify_remediation_cycle(
             current_plan: CutPlan,
             current_graph: WordGraph,
-            current_summary: verify.VerifySummary,
-        ) -> tuple[CutPlan, WordGraph, verify.VerifySummary]:
-            for cycle in range(1, 4):
-                safe_dead = _auto_safe_dead_silence_ranges(
-                    current_summary.dead_silences,
-                    active_words=current_graph.words,
-                    rms=rms,
-                    noise_floor_db=noise_floor_db,
-                    media_samples=media_samples,
-                    already_applied=state.dead_silence_ranges,
+            current_summary: verify.VerifySummary | None,
+            cycle: int,
+        ) -> tuple[CutPlan, WordGraph, verify.VerifySummary | None, bool]:
+            patch = build_verify_remediation_patch(
+                current_plan, current_summary, current_graph
+            )
+            actions = list(current_plan.auto_applied_actions)
+            added_warning = False
+            for warning in patch.get("warnings", ()) or ():
+                if not isinstance(warning, str) or not warning:
+                    continue
+                if any(
+                    isinstance(entry, Mapping)
+                    and entry.get("warning") == warning
+                    for entry in actions
+                ):
+                    continue
+                reason = (
+                    warning.rsplit(":", 1)[-1]
+                    if ":" in warning
+                    else warning
                 )
-                safe_consecutive = _auto_consecutive_word_ranges(
-                    current_summary.heard_repetitions,
-                    active_words=current_graph.words,
-                    media_samples=media_samples,
-                    already_applied=[
-                        *state.dead_silence_ranges,
-                        *state.discard_ranges,
-                    ],
-                    protected_word_ids=_opening_protected_word_ids(
-                        graph,
-                        current_graph.words,
-                    ),
+                actions.append(
+                    {
+                        "pass": cycle,
+                        "skipped": True,
+                        "reason": reason,
+                        "warning": warning,
+                    }
                 )
-                if not safe_dead and not safe_consecutive:
-                    break
-                previous_dead = list(state.dead_silence_ranges)
-                previous_discard = list(state.discard_ranges)
-                next_dead = [*previous_dead]
-                next_discard = [*previous_discard]
-                next_actions = [*current_plan.auto_applied_actions]
-                for start_sample, end_sample in safe_dead:
-                    next_dead.append(
-                        DiscardRange(
-                            start_sample=start_sample,
-                            end_sample=end_sample,
-                            reason="dead_silence",
-                        )
+                added_warning = True
+            operations: list[tuple[str, object]] = []
+            for word_id in patch.get("add_discard_word_ids", ()) or ():
+                if isinstance(word_id, int) and not isinstance(word_id, bool):
+                    operations.append(("word", word_id))
+            for clip_id in patch.get("add_discard_clip_ids", ()) or ():
+                if isinstance(clip_id, int) and not isinstance(clip_id, bool):
+                    operations.append(("clip", clip_id))
+            for trim in patch.get("add_trim_clips", ()) or ():
+                if isinstance(trim, Mapping):
+                    operations.append(("trim", dict(trim)))
+            for raw_range in patch.get("discard_ranges", ()) or ():
+                if isinstance(raw_range, Mapping):
+                    operations.append(("range", dict(raw_range)))
+            for clip_id in patch.get("bypass_clip_ids", ()) or ():
+                if isinstance(clip_id, int) and not isinstance(clip_id, bool):
+                    state.bypass_clip_ids.add(clip_id)
+            if not operations:
+                if added_warning:
+                    current_plan = current_plan.model_copy(
+                        update={"auto_applied_actions": actions}
                     )
-                    next_actions.append(
-                        {
+                return current_plan, current_graph, current_summary, False
+            accepted = 0
+            baseline_warnings = _destructive_warning_signature(
+                current_plan
+            )
+            last_plan = current_plan
+            last_graph = current_graph
+            opening_protected = _opening_protected_word_ids(
+                graph, graph.words
+            )
+            for operation, value in operations:
+                snapshot = copy.deepcopy(state)
+                action_entry: dict[str, object] | None = None
+                failure = ""
+                operation_key: object = "remediation"
+                if operation == "word":
+                    word_id = int(value)
+                    word = next(
+                        (
+                            candidate
+                            for candidate in graph.words
+                            if candidate.word_id == word_id
+                        ),
+                        None,
+                    )
+                    operation_key = (
+                        word.clip_id if word is not None else word_id
+                    )
+                    if word is None:
+                        failure = "word_not_found"
+                    elif word_id in opening_protected:
+                        failure = "opening_content_protected"
+                    else:
+                        state.extra_dropped_word_ids.add(word_id)
+                        state.bypass_clip_ids.add(word.clip_id)
+                        action_entry = {
                             "pass": cycle,
-                            "action": "trim_dead_silence",
-                            "reason": "auto_dead_silence_trim",
-                            "source_start_sample": start_sample,
-                            "source_end_sample": end_sample,
-                            "source_start_sec": round(
-                                start_sample / SAMPLE_RATE, 6
-                            ),
-                            "source_end_sec": round(
-                                end_sample / SAMPLE_RATE, 6
-                            ),
-                            "fade_ms": DEAD_SILENCE_FADE_MS,
+                            "word_id": word_id,
+                            "clip_id": word.clip_id,
+                            "reason": "verify_remediation",
+                            "kind": "remediation",
                         }
-                    )
-                for start_sample, end_sample, token in safe_consecutive:
-                    next_discard.append(
-                        DiscardRange(
-                            start_sample=start_sample,
-                            end_sample=end_sample,
-                            reason="consecutive_word",
+                elif operation == "clip":
+                    clip_id = int(value)
+                    operation_key = clip_id
+                    state.manual_drop_ids.add(clip_id)
+                    state.bypass_clip_ids.add(clip_id)
+                    action_entry = {
+                        "pass": cycle,
+                        "action": "drop_clip",
+                        "clip_id": clip_id,
+                        "reason": "verify_remediation",
+                    }
+                elif operation == "trim":
+                    raw_trim = dict(value)  # type: ignore[arg-type]
+                    operation_key = raw_trim.get("clip_id", "trim")
+                    try:
+                        trim_model = ClipTrim.model_validate(raw_trim)
+                        state.trims = _upsert_trims(
+                            state.trims, [trim_model]
                         )
-                    )
-                    next_actions.append(
-                        {
+                        if isinstance(
+                            trim_model.clip_id, int
+                        ) and not isinstance(trim_model.clip_id, bool):
+                            state.bypass_clip_ids.add(trim_model.clip_id)
+                        action_entry = {
                             "pass": cycle,
-                            "action": "drop_consecutive_word",
-                            "reason": "consecutive_word",
-                            "token": token,
-                            "source_start_sample": start_sample,
-                            "source_end_sample": end_sample,
-                            "source_start_sec": round(
-                                start_sample / SAMPLE_RATE, 6
-                            ),
-                            "source_end_sec": round(
-                                end_sample / SAMPLE_RATE, 6
-                            ),
+                            "action": "trim_clip",
+                            "clip_id": trim_model.clip_id,
+                            "trim": trim_model.model_dump(mode="json"),
+                            "reason": "verify_remediation",
                         }
+                    except (PlannerError, ValueError) as exc:
+                        failure = _remediation_error_reason(exc)
+                else:
+                    raw_range = dict(value)  # type: ignore[arg-type]
+                    range_model: DiscardRange | None = None
+                    try:
+                        range_model = DiscardRange.model_validate(
+                            {
+                                key: raw_range[key]
+                                for key in (
+                                    "start_sec",
+                                    "end_sec",
+                                    "start_sample",
+                                    "end_sample",
+                                    "reason",
+                                )
+                                if key in raw_range
+                            }
+                        )
+                    except (TypeError, ValueError) as exc:
+                        failure = _remediation_error_reason(exc)
+                    if range_model is not None:
+                        start_sample, end_sample = range_model.to_samples(
+                            SAMPLE_RATE
+                        )
+                        overlapping = [
+                            word
+                            for word in _active_state_words(last_graph)
+                            if word.acoustic_start_sample < end_sample
+                            and word.acoustic_end_sample > start_sample
+                        ]
+                        operation_key = (
+                            overlapping[0].clip_id
+                            if overlapping
+                            else f"{start_sample}:{end_sample}"
+                        )
+                        if range_model.reason == "dead_silence":
+                            if overlapping:
+                                failure = "word_overlap"
+                            elif not _rms_range_is_silent(
+                                rms,
+                                start_sample,
+                                end_sample,
+                                noise_floor_db,
+                            ):
+                                failure = "dead_silence_not_silent"
+                            else:
+                                state.dead_silence_ranges.append(
+                                    range_model
+                                )
+                                for word in graph.words:
+                                    if (
+                                        word.acoustic_start_sample
+                                        < end_sample
+                                        and word.acoustic_end_sample
+                                        > start_sample
+                                    ):
+                                        state.bypass_clip_ids.add(
+                                            word.clip_id
+                                        )
+                                action_entry = {
+                                    "pass": cycle,
+                                    "action": "trim_dead_silence",
+                                    "reason": "auto_dead_silence_trim",
+                                    "source_start_sample": start_sample,
+                                    "source_end_sample": end_sample,
+                                    "source_start_sec": round(
+                                        start_sample / SAMPLE_RATE, 6
+                                    ),
+                                    "source_end_sec": round(
+                                        end_sample / SAMPLE_RATE, 6
+                                    ),
+                                }
+                        else:
+                            state.discard_ranges.append(range_model)
+                            for word in graph.words:
+                                if (
+                                    word.acoustic_start_sample < end_sample
+                                    and word.acoustic_end_sample > start_sample
+                                ):
+                                    state.bypass_clip_ids.add(word.clip_id)
+                            action_entry = {
+                                "pass": cycle,
+                                "action": "discard_range",
+                                "reason": range_model.reason,
+                                "source_start_sample": start_sample,
+                                "source_end_sample": end_sample,
+                                "source_start_sec": round(
+                                    start_sample / SAMPLE_RATE, 6
+                                ),
+                                "source_end_sec": round(
+                                    end_sample / SAMPLE_RATE, 6
+                                ),
+                            }
+                if not failure and action_entry is not None:
+                    try:
+                        candidate_plan, candidate_graph = _build_once(
+                            media=media,
+                            graph=graph,
+                            rms=rms,
+                            aggressiveness=aggressiveness,
+                            spacing=spacing,
+                            cut_mode=cut_mode,
+                            cut_offset_ms=cut_offset_ms,
+                            handle_check=handle_check,
+                            auto_drop_hallucinations=auto_drop_hallucinations,
+                            auto_drop_retakes=auto_drop_retakes,
+                            state=state,
+                            inspect_long_gaps=inspect_long_gaps,
+                            dry_run=dry_run,
+                            auto_applied_actions=[*actions, action_entry],
+                            glossary_tokens=work_glossary_tokens,
+                            probe_gap=_probe_gap_cached,
+                        )
+                    except PlannerError as exc:
+                        failure = _remediation_error_reason(exc)
+                    else:
+                        if (
+                            _destructive_warning_signature(candidate_plan)
+                            - baseline_warnings
+                        ):
+                            failure = "destructive_drop_unconfirmed"
+                        else:
+                            accepted += 1
+                            actions.append(action_entry)
+                            baseline_warnings = (
+                                _destructive_warning_signature(
+                                    candidate_plan
+                                )
+                            )
+                            last_plan = candidate_plan
+                            last_graph = candidate_graph
+                if failure:
+                    _restore_state(snapshot)
+                    warning = (
+                        f"remediation_item_skipped:{operation_key}:"
+                        f"{failure}"
                     )
-                state.dead_silence_ranges = next_dead
-                state.discard_ranges = next_discard
-                try:
-                    candidate_plan, candidate_graph = _build_once(
-                        media=media,
-                        graph=graph,
-                        rms=rms,
-                        aggressiveness=aggressiveness,
-                        spacing=spacing,
-                        cut_mode=cut_mode,
-                        cut_offset_ms=cut_offset_ms,
-                        handle_check=handle_check,
-                        auto_drop_hallucinations=auto_drop_hallucinations,
-                        auto_drop_retakes=auto_drop_retakes,
-                        state=state,
-                        inspect_long_gaps=inspect_long_gaps,
-                        dry_run=dry_run,
-                        auto_applied_actions=next_actions,
-                        glossary_tokens=work_glossary_tokens,
-                        probe_gap=_probe_gap_cached,
+                    if not any(
+                        isinstance(entry, Mapping)
+                        and entry.get("warning") == warning
+                        for entry in actions
+                    ):
+                        actions.append(
+                            {
+                                "pass": cycle,
+                                "skipped": True,
+                                "reason": failure,
+                                "warning": warning,
+                            }
+                        )
+            if accepted == 0:
+                if added_warning or len(actions) > len(
+                    current_plan.auto_applied_actions
+                ):
+                    current_plan = current_plan.model_copy(
+                        update={"auto_applied_actions": actions}
                     )
-                except PlannerError:
-                    state.dead_silence_ranges = previous_dead
-                    state.discard_ranges = previous_discard
-                    break
-                candidate_summary = verify.run_read_only_verify(
+                return current_plan, current_graph, current_summary, False
+            candidate_plan = last_plan.model_copy(
+                update={"auto_applied_actions": actions}
+            )
+            candidate_graph = last_graph
+            updated_summary = current_summary
+            if verify_audio and not dry_run:
+                updated_summary = verify.run_read_only_verify(
                     candidate_plan,
                     candidate_graph,
                     audio_16k,
@@ -5571,33 +7048,13 @@ def build_cut_plan(
                     keep_model_loaded=effective_keep_model_loaded,
                     model_factory=verify_model_factory,
                 )
-                current_plan = candidate_plan.model_copy(
+                candidate_plan = candidate_plan.model_copy(
                     update={
-                        "verify_summary": candidate_summary,
+                        "verify_summary": updated_summary,
                         "verify_cached": False,
                     }
                 )
-                current_graph = candidate_graph
-                current_summary = candidate_summary
-                remaining_consecutive = _auto_consecutive_word_ranges(
-                    candidate_summary.heard_repetitions,
-                    active_words=candidate_graph.words,
-                    media_samples=media_samples,
-                    already_applied=[
-                        *state.dead_silence_ranges,
-                        *state.discard_ranges,
-                    ],
-                    protected_word_ids=_opening_protected_word_ids(
-                        graph,
-                        candidate_graph.words,
-                    ),
-                )
-                if (
-                    not candidate_summary.dead_silences
-                    and not remaining_consecutive
-                ):
-                    break
-            return current_plan, current_graph, current_summary
+            return candidate_plan, candidate_graph, updated_summary, True
 
         signature = verify.compute_plan_signature(plan)
         cached_hit = _verify_cached_hit(
@@ -5625,11 +7082,22 @@ def build_cut_plan(
             }
         )
         if auto_apply_safe_actions:
-            plan, updated_graph, _ = _converge_dead_silences(
-                plan,
-                updated_graph,
-                summary,
-            )
+            for remediation_cycle in range(1, AUTO_APPLY_MAX_PASSES + 1):
+                plan, updated_graph, summary, progressed = (
+                    _apply_verify_remediation_cycle(
+                        plan,
+                        updated_graph,
+                        summary,
+                        remediation_cycle,
+                    )
+                )
+                if not progressed:
+                    break
+                if (
+                    _plan_verify_passed(plan)
+                    and not plan.residual_repetitions
+                ):
+                    break
     if not state.revision_origin:
         if any(
             action.get("action") == "trim_dead_silence"
