@@ -1038,3 +1038,283 @@ def test_mograph_pipeline_dedupes_same_spec_file_cache_and_mlt_producer(
         if asset["asset_id"] == "mograph_06"
     )
     assert Path(renamed["path"]) == motion_path
+
+
+def test_youtube_upload_chapters_strict_order_spacing_and_clean_titles(
+    tmp_path: Path,
+) -> None:
+    from vf_core.validator import _collect_attributions, _credits_markdown
+    from vf_core.workspace import (
+        _finalize_chapters,
+        build_project_dashboard_html,
+        build_youtube_upload_md,
+        ensure_project_layout,
+    )
+
+    short_dir = tmp_path / "short_chapters"
+    short_dir.mkdir()
+    short_job = _write_chapter_job(
+        short_dir,
+        [
+            {"edited_start_sec": 0.0, "text": "Abertura oficial do vídeo completo"},
+            {"edited_start_sec": 12.0, "text": "Bloco intermediário do conteúdo"},
+            {"edited_start_sec": 24.0, "text": "Encerramento final do projeto"},
+        ],
+        duration=25.0,
+    )
+    short_chapters = extract_chapters_from_job(short_job)
+    assert short_chapters[0] == ("00:00", "Início")
+    assert len(short_chapters) <= 2
+    short_seconds = []
+    for stamp, title in short_chapters:
+        minutes, seconds = (int(part) for part in stamp.split(":"))
+        value = minutes * 60 + seconds
+        assert 0 <= value < 25.0
+        assert "..." not in title
+        assert "  " not in title
+        assert len(title) <= 64
+        short_seconds.append(value)
+    assert short_seconds == sorted(set(short_seconds))
+    for previous, current in zip(
+        short_seconds,
+        short_seconds[1:],
+        strict=False,
+    ):
+        assert current - previous >= 10.0
+
+    long_dir = tmp_path / "long_chapters"
+    long_dir.mkdir()
+    long_job = _write_chapter_job(
+        long_dir,
+        [
+            {"edited_start_sec": 0.0, "text": "Abertura oficial do vídeo completo"},
+            {
+                "edited_start_sec": 90.0,
+                "text": (
+                    "E...   relatório   final   do   projeto   completo "
+                    "<script>alert(1)</script>"
+                ),
+            },
+            {
+                "edited_start_sec": 180.0,
+                "text": "Estratégia final aprovada para o lançamento",
+            },
+        ],
+        duration=300.0,
+    )
+    upload = build_youtube_upload_md(long_dir, job_state_path=long_job)
+    markdown = upload.read_text(encoding="utf-8")
+    assert markdown.startswith("# Upload — YouTube")
+    assert "- 00:00 Início" in markdown
+    assert "<script>" not in markdown
+    bullet_titles = [
+        line[2:].split(" ", 1)[1]
+        for line in markdown.splitlines()
+        if line.startswith("- ") and ":" in line[:8]
+        and line not in {"- 00:00 Início"}
+    ]
+    for title in bullet_titles:
+        assert len(title) <= 64
+        assert "..." not in title
+        assert "  " not in title
+        assert not title.endswith((".", ",", ";", ":", "!", "?"))
+        assert title[:1].isupper()
+    chapters = extract_chapters_from_job(long_job)
+    parsed = [
+        (
+            int(stamp.split(":")[0]) * 60 + int(stamp.split(":")[1]),
+            title,
+        )
+        for stamp, title in chapters
+    ]
+    assert parsed[0][0] == 0
+    for previous, current in zip(parsed, parsed[1:], strict=False):
+        assert current[0] > previous[0]
+        assert current[0] - previous[0] >= 10.0
+        assert current[0] < 300.0
+
+    filtered = _finalize_chapters(
+        [
+            ("00:00", "Início"),
+            ("00:05", "Muito cedo demais"),
+            ("00:12", "E...   título   limpo   final   agora"),
+            ("00:15", "Outro capítulo colado"),
+            ("05:00", "Além do final do vídeo"),
+        ],
+        300.0,
+    )
+    assert filtered[0] == ("00:00", "Início")
+    assert [stamp for stamp, _title in filtered] == ["00:00", "00:12"]
+    assert "..." not in filtered[1][1]
+    assert "  " not in filtered[1][1]
+    assert len(filtered[1][1]) <= 64
+
+    manifest_assets = [
+        {
+            "asset_id": "cc1",
+            "path": "/tmp/cc1.png",
+            "creator": "Ada <script>x</script>",
+            "license": "CC-BY",
+            "license_version": "4.0",
+            "provider": "openverse",
+            "source_url": "https://example.test/cc1",
+            "meta": {
+                "title": "Foto <script>alert(1)</script>",
+                "attribution_required": True,
+            },
+        },
+        {
+            "asset_id": "cc2",
+            "path": "/tmp/cc2.png",
+            "creator": "Bob",
+            "license": "CC-BY",
+            "license_version": "4.0",
+            "provider": "openverse",
+            "source_url": "https://example.test/cc2",
+            "meta": {
+                "title": "Segunda foto",
+                "attribution_required": True,
+            },
+        },
+    ]
+    entries, incomplete = _collect_attributions(
+        [
+            (
+                "broll",
+                tmp_path / "broll.json",
+                {"assets": manifest_assets},
+            )
+        ]
+    )
+    assert incomplete == []
+    assert all(entry["attribution_required"] is True for entry in entries)
+    credits_markdown = _credits_markdown(entries, "video.kdenlive")
+    assert "<script>" not in credits_markdown
+    for token in (
+        "Ada &lt;script&gt;x&lt;/script&gt;",
+        "Foto &lt;script&gt;alert(1)&lt;/script&gt;",
+        "Segunda foto",
+        "CC-BY",
+        "4.0",
+        "https://example.test/cc1",
+        "https://example.test/cc2",
+    ):
+        assert token in credits_markdown
+    _missing_entries, missing_incomplete = _collect_attributions(
+        [
+            (
+                "broll",
+                tmp_path / "broll_missing.json",
+                {
+                    "assets": [
+                        {
+                            "asset_id": "missing",
+                            "path": "/tmp/missing.png",
+                            "creator": "",
+                            "license": "CC-BY",
+                            "source_url": "",
+                            "meta": {"attribution_required": True},
+                        }
+                    ]
+                },
+            )
+        ]
+    )
+    assert missing_incomplete == ["missing"]
+
+    out = tmp_path / "dash_project"
+    layout = ensure_project_layout(out)
+    reports = layout.relatorios_dir
+    (reports / "qa_metrics.json").write_text(
+        json.dumps(
+            {
+                "black_frames_count": 3,
+                "letterbox_bars_count": 1,
+                "frozen_frames_count": 0,
+                "frames_analyzed": 8,
+                "ok": False,
+            }
+        ),
+        encoding="utf-8",
+    )
+    (reports / "final_validation_report.json").write_text(
+        json.dumps(
+            {
+                "ok": True,
+                "audio_loudness": {
+                    "effective_lufs": -16.4,
+                    "true_peak_dbtp": -1.6,
+                },
+                "spatial_collisions": ["collision-a", "collision-b"],
+                "spatial_collisions_count": 2,
+            }
+        ),
+        encoding="utf-8",
+    )
+    (reports / "qa_contact_sheet.png").write_bytes(b"png")
+    (layout.manifests_dir / "broll.json").write_text(
+        json.dumps(
+            {
+                "assets": [
+                    {
+                        "asset_id": "b1",
+                        "title": "<script>alert(5)</script>",
+                        "approved": True,
+                    },
+                    {
+                        "asset_id": "b2",
+                        "title": "Segundo",
+                        "approved": True,
+                    },
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    (layout.manifests_dir / "motion.json").write_text(
+        json.dumps(
+            {
+                "assets": [
+                    {"asset_id": "m1", "approved": True},
+                    {"asset_id": "m2", "approved": True},
+                    {"asset_id": "m3", "approved": True},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    (out / "short_01").mkdir()
+    job_path = layout.state_dir / "job_state.json"
+    job_path.write_text(
+        json.dumps(
+            {
+                "layout_version": 2,
+                "source_video": "/tmp/source<script>alert(7)</script>.mp4",
+                "completed_stages": ["cut", "broll", "motion", "audio"],
+                "manifests": {
+                    "broll": str(layout.manifests_dir / "broll.json"),
+                    "motion": str(layout.manifests_dir / "motion.json"),
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    dashboard_path = build_project_dashboard_html(
+        out,
+        job_state_path=job_path,
+    )
+    dashboard = dashboard_path.read_text(encoding="utf-8")
+    assert "<script>" not in dashboard
+    assert "black_frames_count" in dashboard
+    assert "letterbox_bars_count" in dashboard
+    assert "spatial_collisions" in dashboard
+    assert "FAIL" in dashboard
+    assert "-16.4" in dashboard
+    assert "B-rolls" in dashboard
+    assert "MoGraphs" in dashboard
+    assert "Shorts" in dashboard
+    import re as _re
+
+    hrefs = _re.findall(r'href="([^"]*qa_contact_sheet\.png)"', dashboard)
+    assert hrefs
+    assert (dashboard_path.parent / hrefs[0]).resolve().is_file()

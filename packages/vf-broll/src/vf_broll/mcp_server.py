@@ -81,6 +81,10 @@ _FIX_HINTS = {
     "vault_unavailable": (
         "Verifique se packages/vf-vault está disponível e se o data-dir do Vault foi inicializado."
     ),
+    "dark_broll_insufficient_real_media": (
+        "Aprove B-rolls no vf-vault ou configure as chaves de API "
+        "com videoflow.bat apis."
+    ),
     "invalid_enum_tag": (
         "Use apenas tags presentes no Enum fechado retornado por vf-vault catalog-enum."
     ),
@@ -447,6 +451,7 @@ def broll_search_impl(
     local_media_dir: str = "",
     providers: list[str] | None = None,
     allow_ai_generated: bool = False,
+    reject_synthetic_media: bool = False,
     use_cache: bool = True,
     shared_cache_dir: str = "",
     source_mode: Literal[
@@ -489,6 +494,7 @@ def broll_search_impl(
         local_media_dir=local_media_dir or None,
         providers=providers,
         allow_ai_generated=allow_ai_generated,
+        reject_synthetic_media=reject_synthetic_media,
         use_cache=use_cache,
         shared_cache_dir=shared_cache_dir or None,
         source_mode=source_mode,
@@ -531,6 +537,7 @@ def broll_search(
     local_media_dir: str = "",
     providers: list[str] | None = None,
     allow_ai_generated: bool = False,
+    reject_synthetic_media: bool = False,
     use_cache: bool = True,
     shared_cache_dir: str = "",
     source_mode: Literal[
@@ -564,6 +571,7 @@ def broll_search(
         local_media_dir=local_media_dir,
         providers=providers,
         allow_ai_generated=allow_ai_generated,
+        reject_synthetic_media=reject_synthetic_media,
         use_cache=use_cache,
         shared_cache_dir=shared_cache_dir,
         source_mode=source_mode,
@@ -597,6 +605,7 @@ def broll_search_batch_impl(
     local_media_dir: str = "",
     providers: list[str] | None = None,
     allow_ai_generated: bool = False,
+    reject_synthetic_media: bool = False,
     use_cache: bool = True,
     shared_cache_dir: str = "",
     source_mode: Literal[
@@ -645,6 +654,7 @@ def broll_search_batch_impl(
         local_media_dir=local_media_dir or None,
         providers=providers,
         allow_ai_generated=allow_ai_generated,
+        reject_synthetic_media=reject_synthetic_media,
         use_cache=use_cache,
         shared_cache_dir=shared_cache_dir or None,
         source_mode=source_mode,
@@ -717,6 +727,7 @@ def broll_search_batch(
     local_media_dir: str = "",
     providers: list[str] | None = None,
     allow_ai_generated: bool = False,
+    reject_synthetic_media: bool = False,
     use_cache: bool = True,
     shared_cache_dir: str = "",
     source_mode: Literal[
@@ -750,6 +761,7 @@ def broll_search_batch(
         local_media_dir=local_media_dir,
         providers=providers,
         allow_ai_generated=allow_ai_generated,
+        reject_synthetic_media=reject_synthetic_media,
         use_cache=use_cache,
         shared_cache_dir=shared_cache_dir,
         source_mode=source_mode,
@@ -790,6 +802,8 @@ def broll_apply_impl(
     forbid_any_source_reuse: bool = False,
     ingest_external_to_vault: bool = False,
     defer_compile: bool = False,
+    vault_data_dir: str = "",
+    reject_synthetic_media: bool = False,
 ) -> dict[str, Any]:
     """Apply approved B-roll placements to a cumulative Kdenlive project."""
     if default_fit_mode not in {"auto", "cover", "blur_bg", "custom_bg"}:
@@ -814,6 +828,8 @@ def broll_apply_impl(
         forbid_any_source_reuse=forbid_any_source_reuse,
         ingest_external_to_vault=ingest_external_to_vault,
         defer_compile=defer_compile,
+        vault_data_dir=vault_data_dir or None,
+        reject_synthetic_media=reject_synthetic_media,
     )
     return {"ok": True, **result.model_dump()}
 
@@ -839,6 +855,8 @@ def broll_apply(
     forbid_any_source_reuse: bool = False,
     ingest_external_to_vault: bool = False,
     defer_compile: bool = False,
+    vault_data_dir: str = "",
+    reject_synthetic_media: bool = False,
 ) -> dict[str, Any]:
     """Apply approved B-roll placements to a cumulative Kdenlive project."""
     return broll_apply_impl(
@@ -861,6 +879,8 @@ def broll_apply(
         forbid_any_source_reuse=forbid_any_source_reuse,
         ingest_external_to_vault=ingest_external_to_vault,
         defer_compile=defer_compile,
+        vault_data_dir=vault_data_dir,
+        reject_synthetic_media=reject_synthetic_media,
     )
 
 

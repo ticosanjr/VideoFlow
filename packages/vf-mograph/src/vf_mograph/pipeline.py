@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import threading
 import time
@@ -318,9 +319,13 @@ def _effective_screen_zone(
             params,
             explicit=explicit_param,
         )
-    dock_zone = _DOCK_SCREEN_ZONES.get(str(resolved_dock or ""))
-    if dock_zone is not None:
-        return dock_zone
+    for raw_dock in (resolved_dock, getattr(placement, "dock", "")):
+        dock_value = str(raw_dock or "").strip().casefold()
+        if not dock_value or dock_value == "auto":
+            continue
+        dock_zone = _DOCK_SCREEN_ZONES.get(dock_value)
+        if dock_zone is not None:
+            return dock_zone
     if placement.kind == "graphic":
         return resolve_motion_screen_zone(
             placement.template or "",
@@ -392,6 +397,303 @@ def _caption_windows(
         if windows:
             return windows
     return []
+
+
+_DOCK_ZONE_RECTS: dict[str, tuple[float, float, float, float]] = {
+    "top_left": (0.06, 0.06, 0.44, 0.34),
+    "top_right": (0.56, 0.06, 0.94, 0.34),
+    "left": (0.04, 0.36, 0.36, 0.78),
+    "right": (0.64, 0.36, 0.96, 0.78),
+    "bottom": (0.10, 0.72, 0.90, 0.94),
+}
+_DOCK_PIP_RECTS: dict[str, tuple[float, float, float, float]] = {
+    "top_left": (0.06, 0.08, 0.32, 0.34),
+    "top_right": (0.68, 0.08, 0.94, 0.34),
+}
+_DOCK_CAPTION_BANDS: dict[str, tuple[float, float, float, float]] = {
+    "bottom": (0.05, 0.80, 0.95, 0.98),
+    "lower_third": (0.05, 0.72, 0.95, 0.88),
+    "center": (0.05, 0.42, 0.95, 0.58),
+}
+
+
+def _dock_rects_collide(
+    left: tuple[float, float, float, float],
+    right: tuple[float, float, float, float],
+    *,
+    threshold: float = 0.15,
+) -> bool:
+    left_x0, left_y0, left_x1, left_y1 = left
+    right_x0, right_y0, right_x1, right_y1 = right
+    ix0 = max(left_x0, right_x0)
+    iy0 = max(left_y0, right_y0)
+    ix1 = min(left_x1, right_x1)
+    iy1 = min(left_y1, right_y1)
+    if ix1 <= ix0 or iy1 <= iy0:
+        return False
+    intersection = (ix1 - ix0) * (iy1 - iy0)
+    left_area = max(0.0, left_x1 - left_x0) * max(
+        0.0, left_y1 - left_y0
+    )
+    right_area = max(0.0, right_x1 - right_x0) * max(
+        0.0, right_y1 - right_y0
+    )
+    if left_area <= 0.0 or right_area <= 0.0:
+        return False
+    union = left_area + right_area - intersection
+    iou = intersection / union if union > 0.0 else 0.0
+    overlap_ratio = intersection / min(left_area, right_area)
+    return max(iou, overlap_ratio) > threshold
+
+
+def _dock_windows_overlap(
+    start_sec: float,
+    end_sec: float,
+    windows: Sequence[tuple[float, float]],
+) -> bool:
+    return any(
+        start_sec < window_end and end_sec > window_start
+        for window_start, window_end in windows
+    )
+
+
+def _pip_windows(
+    job: JobState,
+    job_path: Path,
+    output: Path,
+) -> list[tuple[float, float, str]]:
+    project_root = resolve_project_root(job_path)
+    search_dirs = [
+        output / "_dados" / "manifests",
+        job_path.parent / "_dados" / "manifests",
+        project_root / "_dados" / "manifests",
+        output,
+        job_path.parent,
+        project_root,
+        _resolve_path(job_path.parent, job.project_dir or "."),
+    ]
+    candidates: list[Path] = []
+    seen: set[str] = set()
+    for raw_manifest in (job.manifests or {}).values():
+        if not isinstance(raw_manifest, str) or not raw_manifest.strip():
+            continue
+        candidate = _resolve_path(job_path.parent, raw_manifest.strip())
+        key = str(candidate)
+        if key not in seen:
+            seen.add(key)
+            candidates.append(candidate)
+    for directory in search_dirs:
+        for name in ("broll.json", "shorts.json", "motion.json"):
+            candidate = directory / name
+            key = str(candidate)
+            if key in seen:
+                continue
+            seen.add(key)
+            if candidate.is_file():
+                candidates.append(candidate)
+    windows: list[tuple[float, float, str]] = []
+    for candidate in candidates:
+        if not candidate.is_file():
+            continue
+        try:
+            payload = json.loads(
+                candidate.read_text(encoding="utf-8-sig")
+            )
+        except (OSError, ValueError):
+            continue
+        if not isinstance(payload, dict):
+            continue
+        assets = payload.get("assets")
+        if not isinstance(assets, list):
+            continue
+        for asset in assets:
+            if not isinstance(asset, dict):
+                continue
+            if asset.get("approved") is False:
+                continue
+            meta = asset.get("meta")
+            meta_dict = meta if isinstance(meta, dict) else {}
+            role = str(meta_dict.get("role") or "").strip().casefold()
+            asset_id = str(asset.get("asset_id") or "").casefold()
+            is_pip = bool(
+                meta_dict.get("pip_narrator")
+                or meta_dict.get("face_pip")
+                or meta_dict.get("pip")
+                or role in {"face_pip", "narrator_pip", "pip_narrator"}
+                or "facepip" in asset_id
+                or "face_pip" in asset_id
+            )
+            if not is_pip:
+                continue
+            try:
+                start_sec = float(asset.get("start_sec") or 0.0)
+                end_sec = float(asset.get("end_sec") or 0.0)
+            except (TypeError, ValueError):
+                continue
+            if (
+                not math.isfinite(start_sec)
+                or not math.isfinite(end_sec)
+                or end_sec <= start_sec
+            ):
+                continue
+            corner = str(
+                meta_dict.get("pip_corner")
+                or meta_dict.get("corner")
+                or asset.get("screen_zone")
+                or "top_right"
+            ).strip().casefold().replace("-", "_")
+            if corner == "top":
+                corner = "top_right"
+            if corner not in _DOCK_PIP_RECTS:
+                corner = "top_right"
+            windows.append((start_sec, end_sec, corner))
+    return sorted(set(windows))
+
+
+def _caption_position(
+    job: JobState,
+    job_path: Path,
+    output: Path,
+) -> str:
+    project_root = resolve_project_root(job_path)
+    search_dirs = [
+        output / "_dados" / "legendas",
+        project_root / "_dados" / "legendas",
+        output,
+        job_path.parent,
+        project_root,
+        _resolve_path(job_path.parent, job.project_dir or "."),
+    ]
+    raw_manifest = (job.manifests or {}).get("captions")
+    if raw_manifest:
+        search_dirs.append(
+            _resolve_path(job_path.parent, str(raw_manifest)).parent
+        )
+    for directory in search_dirs:
+        for name in ("captions_plan.json", "caption_plan.json"):
+            candidate = directory / name
+            if not candidate.is_file():
+                continue
+            try:
+                payload = json.loads(
+                    candidate.read_text(encoding="utf-8-sig")
+                )
+            except (OSError, ValueError):
+                continue
+            if not isinstance(payload, dict):
+                continue
+            raw_position = str(
+                payload.get("caption_position") or ""
+            ).strip().casefold()
+            if raw_position in {"lower-third", "lowerthird"}:
+                raw_position = "lower_third"
+            if raw_position in _DOCK_CAPTION_BANDS:
+                return raw_position
+    if raw_manifest:
+        manifest_path = _resolve_path(job_path.parent, str(raw_manifest))
+        if manifest_path.is_file():
+            try:
+                payload = json.loads(
+                    manifest_path.read_text(encoding="utf-8-sig")
+                )
+            except (OSError, ValueError):
+                payload = {}
+            meta = payload.get("meta") if isinstance(payload, dict) else {}
+            replay = meta.get("replay_spec") if isinstance(meta, dict) else {}
+            if isinstance(replay, dict):
+                raw_position = str(
+                    replay.get("caption_position") or ""
+                ).strip().casefold()
+                if raw_position in {"lower-third", "lowerthird"}:
+                    raw_position = "lower_third"
+                if raw_position in _DOCK_CAPTION_BANDS:
+                    return raw_position
+    return "bottom"
+
+
+def _active_pip_corner(
+    pip_windows: Sequence[tuple[float, float, str]],
+    start_sec: float,
+    end_sec: float,
+) -> str:
+    for window_start, window_end, corner in pip_windows:
+        if start_sec < window_end and end_sec > window_start:
+            return corner
+    return ""
+
+
+def _forbidden_dock_zones(
+    placement: MotionPlacement,
+    scene_map: SceneMap | None,
+    *,
+    pip_corner: str = "",
+    pip_windows: Sequence[tuple[float, float, str]] = (),
+    caption_position: str = "",
+    caption_windows: Sequence[tuple[float, float]] = (),
+) -> set[str]:
+    start_sec = float(placement.start_sec)
+    end_sec = float(placement.end_sec)
+    colliders: list[tuple[float, float, float, float]] = []
+    active_corners: set[str] = set()
+    if pip_corner and pip_corner in _DOCK_PIP_RECTS:
+        active_corners.add(pip_corner)
+    for window_start, window_end, corner in pip_windows:
+        if start_sec < window_end and end_sec > window_start:
+            if corner in _DOCK_PIP_RECTS:
+                active_corners.add(corner)
+    for corner in active_corners:
+        colliders.append(_DOCK_PIP_RECTS[corner])
+    if caption_windows:
+        caption_active = _dock_windows_overlap(
+            start_sec,
+            end_sec,
+            caption_windows,
+        )
+    else:
+        caption_active = bool(caption_position)
+    if caption_active:
+        colliders.append(
+            _DOCK_CAPTION_BANDS.get(
+                caption_position,
+                _DOCK_CAPTION_BANDS["bottom"],
+            )
+        )
+    if scene_map is not None:
+        for segment in scene_map.segments:
+            if not bool(getattr(segment, "has_face", False)):
+                continue
+            if bool(getattr(segment, "is_screen_recording", False)):
+                continue
+            if bool(getattr(segment, "in_corner", False)):
+                continue
+            seg_start = float(getattr(segment, "start_sec", 0.0))
+            seg_end = float(getattr(segment, "end_sec", 0.0))
+            if end_sec <= seg_start or start_sec >= seg_end:
+                continue
+            cx = float(getattr(segment, "cx", 0.5))
+            cy = float(getattr(segment, "cy", 0.5))
+            bw = float(getattr(segment, "bw", 0.0) or 0.22)
+            bh = float(getattr(segment, "bh", 0.0) or 0.30)
+            if bw <= 0.0:
+                bw = 0.22
+            if bh <= 0.0:
+                bh = 0.30
+            colliders.append(
+                (
+                    max(0.0, cx - bw / 2.0),
+                    max(0.0, cy - bh / 2.0),
+                    min(1.0, cx + bw / 2.0),
+                    min(1.0, cy + bh / 2.0),
+                )
+            )
+    forbidden: set[str] = set()
+    for zone, rect in _DOCK_ZONE_RECTS.items():
+        if any(
+            _dock_rects_collide(rect, collider)
+            for collider in colliders
+        ):
+            forbidden.add(zone)
+    return forbidden
 
 
 def _opacity_ramp_keyframes(
@@ -967,6 +1269,33 @@ def _scene_segment_at(
     return None
 
 
+def _camera_fx_face_anchor(
+    scene_map: SceneMap | None,
+    at_sec: float,
+) -> dict[str, float] | None:
+    """Return the presenter face pivot for V1 camera FX from scene_map."""
+    segment = _scene_segment_at(scene_map, at_sec)
+    if (
+        segment is not None
+        and bool(getattr(segment, "has_face", False))
+        and not bool(getattr(segment, "is_screen_recording", False))
+        and not bool(getattr(segment, "in_corner", False))
+    ):
+        return {
+            "cx_norm": float(getattr(segment, "cx", 0.5)),
+            "cy_norm": float(getattr(segment, "cy", 0.42)),
+        }
+    if scene_map is not None:
+        raw_x = getattr(scene_map, "dominant_speaker_x", None)
+        raw_y = getattr(scene_map, "dominant_speaker_y", None)
+        if raw_x is not None or raw_y is not None:
+            return {
+                "cx_norm": float(raw_x) if raw_x is not None else 0.5,
+                "cy_norm": float(raw_y) if raw_y is not None else 0.42,
+            }
+    return None
+
+
 _FOOTER_TEMPLATES = {
     "lower_third",
     "timeline_steps",
@@ -990,6 +1319,11 @@ def _resolve_face_safe_dock(
     scene_map: SceneMap | None,
     index: int,
     warnings: list[str] | None = None,
+    *,
+    pip_corner: str = "",
+    pip_windows: Sequence[tuple[float, float, str]] = (),
+    caption_position: str = "",
+    caption_windows: Sequence[tuple[float, float]] = (),
 ) -> str:
     """Resolve the on-screen dock that never covers the presenter's face.
 
@@ -998,7 +1332,10 @@ def _resolve_face_safe_dock(
     (bottom for footer templates, top-left otherwise) without a
     warning; face segments dock on the side opposite the face
     (alternating sides for a centralized presenter). ``center`` is
-    only ever returned when explicitly requested.
+    only ever returned when explicitly requested. When an active PiP
+    corner and/or caption band is supplied, candidate zones are
+    filtered in ``top_left, top_right, left, right, bottom`` order to
+    avoid spatial collisions with PiP, captions and the face box.
     """
     explicit = str(getattr(placement, "dock", "auto") or "auto")
     if explicit != "auto":
@@ -1008,25 +1345,67 @@ def _resolve_face_safe_dock(
     position = str((placement.params or {}).get("position") or "").casefold()
     if position in _POSITION_DOCKS:
         return _POSITION_DOCKS[position]
+    forbidden = _forbidden_dock_zones(
+        placement,
+        scene_map,
+        pip_corner=pip_corner,
+        pip_windows=pip_windows,
+        caption_position=caption_position,
+        caption_windows=caption_windows,
+    )
+    start_sec = float(placement.start_sec)
+    end_sec = float(placement.end_sec)
+    dynamic_collision_context = bool(
+        pip_corner
+        or _dock_windows_overlap(
+            start_sec,
+            end_sec,
+            [
+                (window_start, window_end)
+                for window_start, window_end, _corner in pip_windows
+            ],
+        )
+        or caption_windows
+        and _dock_windows_overlap(
+            start_sec,
+            end_sec,
+            caption_windows,
+        )
+        or (caption_position and not caption_windows)
+    )
+    candidate_order = ("top_left", "top_right", "left", "right", "bottom")
+    if dynamic_collision_context:
+        for zone in candidate_order:
+            if zone not in forbidden:
+                return zone
+        return candidate_order[0]
     segment = _scene_segment_at(scene_map, float(placement.start_sec))
     horizontal = placement.template in _FOOTER_TEMPLATES
     if segment is not None and segment.is_screen_recording:
-        return "bottom" if horizontal else "top_left"
-    if horizontal:
-        return "bottom"
-    if segment is not None and not segment.has_face:
-        return "bottom"
-    if segment is not None and segment.has_face:
-        cx = float(segment.cx)
+        preferred = "bottom" if horizontal else "top_left"
+    elif horizontal:
+        preferred = "bottom"
+    elif segment is not None and not segment.has_face:
+        preferred = "bottom"
     else:
-        # No scene_map (or no segment at start): assume a
-        # centralized presenter — the safe default.
-        cx = 0.5
-    if cx < 0.44:
-        return "right"
-    if cx > 0.56:
-        return "left"
-    return "right" if index % 2 == 0 else "left"
+        if segment is not None and segment.has_face:
+            cx = float(segment.cx)
+        else:
+            # No scene_map (or no segment at start): assume a
+            # centralized presenter — the safe default.
+            cx = 0.5
+        if cx < 0.44:
+            preferred = "right"
+        elif cx > 0.56:
+            preferred = "left"
+        else:
+            preferred = "right" if index % 2 == 0 else "left"
+    if preferred not in forbidden:
+        return preferred
+    for zone in candidate_order:
+        if zone not in forbidden:
+            return zone
+    return candidate_order[0]
 
 
 def _normalize_placements(
@@ -1332,6 +1711,13 @@ def apply_motion_project(
     edited_duration = float(base.edited_duration_sec)
     if edited_duration <= 0:
         edited_duration = float(transcript.edited_duration_sec)
+    min_camera_fx_continuous = max(
+        float(MIN_CAMERA_FX_CLIP_SEC),
+        min(
+            _MIN_CAMERA_FX_CONTINUOUS_SEC,
+            edited_duration / 24.0,
+        ),
+    )
     _profile = resolve_job_profile(job)
     _scene_map = load_scene_map(job)
     try:
@@ -1974,10 +2360,7 @@ def apply_motion_project(
             )
         elif placement.kind == "camera_fx":
             effect = placement.effect or "zoom_in"
-            if duration < max(
-                float(MIN_CAMERA_FX_CLIP_SEC),
-                _MIN_CAMERA_FX_CONTINUOUS_SEC,
-            ) - 1e-9:
+            if duration < min_camera_fx_continuous - 1e-9:
                 warnings.append(f"camera_fx_clip_too_short:{uid}")
             else:
                 duration_frames = max(
@@ -2004,6 +2387,10 @@ def apply_motion_project(
                                         / max(1, profile.fps_den)
                                     )
                                 ),
+                            ),
+                            anchor=_camera_fx_face_anchor(
+                                _scene_map,
+                                float(placement.start_sec),
                             ),
                         ),
                     }
@@ -2249,11 +2636,45 @@ def apply_motion_project(
     render_errors: dict[int, BaseException] = {}
     try:
         caption_windows = _caption_windows(job, job_path, output)
+        caption_position = _caption_position(job, job_path, output)
+        pip_windows = _pip_windows(job, job_path, output)
+        has_face_context = bool(
+            _scene_map is not None
+            and any(
+                bool(getattr(segment, "has_face", False))
+                and not bool(
+                    getattr(segment, "is_screen_recording", False)
+                )
+                and not bool(getattr(segment, "in_corner", False))
+                for segment in _scene_map.segments
+            )
+        )
         _dock_by_index: dict[int, str] = {}
         for _idx, (_placement, _local) in enumerate(resolved):
             if _placement.kind == "graphic" and _local is None:
+                active_pip_corner = _active_pip_corner(
+                    pip_windows,
+                    float(_placement.start_sec),
+                    float(_placement.end_sec),
+                )
+                dock_kwargs: dict[str, Any] = {}
+                if active_pip_corner:
+                    dock_kwargs["pip_corner"] = active_pip_corner
+                if pip_windows and (
+                    active_pip_corner or has_face_context
+                ):
+                    dock_kwargs["pip_windows"] = pip_windows
+                if caption_windows and (
+                    active_pip_corner or has_face_context
+                ):
+                    dock_kwargs["caption_position"] = caption_position
+                    dock_kwargs["caption_windows"] = caption_windows
                 _dock_by_index[_idx] = _resolve_face_safe_dock(
-                    _placement, _scene_map, _idx, warnings
+                    _placement,
+                    _scene_map,
+                    _idx,
+                    warnings,
+                    **dock_kwargs,
                 )
         bottom_safe_by_index: dict[int, int] = {}
         caption_collisions_avoided = 0

@@ -27,6 +27,7 @@ from .ffmpeg import (
 )
 from .kdenlive import validate_kdenlive_file
 from .melt import _run_melt, find_melt
+from .parallel import run_parallel_ordered
 from .workspace import resolve_project_root, uses_dados_layout
 
 
@@ -782,41 +783,36 @@ def generate_qa_contact_sheet(
                 timeout_sec=per_frame_timeout,
                 cancel_event=cancel_event,
             )
+            worker_cap = max(1, min(3, os.cpu_count() or 1))
             if max_workers is None:
-                workers = max(1, min(4, max(1, len(labelled))))
+                workers = max(1, min(worker_cap, len(labelled)))
             else:
-                workers = max(1, min(int(max_workers), len(labelled)))
-            results: dict[int, tuple[int, int, str, str, Path | None]] = {}
-            if workers == 1:
-                for position, (frame, label) in enumerate(labelled):
-                    outcome = _extract_one(
-                        position,
-                        frame,
-                        label,
-                        frames_dir,
-                        fallback_cache,
-                    )
-                    results[position] = outcome
-                    if outcome[3] != "ok":
-                        break
-            else:
-                with ThreadPoolExecutor(max_workers=workers) as executor:
-                    futures = {
-                        executor.submit(
-                            _extract_one,
-                            position,
-                            frame,
-                            label,
-                            frames_dir,
-                            fallback_cache,
-                        ): position
-                        for position, (frame, label) in enumerate(labelled)
-                    }
-                    for future in as_completed(futures):
-                        outcome = future.result()
-                        results[outcome[0]] = outcome
-                        if outcome[3] != "ok":
-                            cancel_event.set()
+                workers = max(
+                    1,
+                    min(int(max_workers), worker_cap, len(labelled)),
+                )
+
+            def _extract_item(
+                item: tuple[int, tuple[int, str]],
+            ) -> tuple[int, int, str, str, Path | None]:
+                position, (frame, label) = item
+                return _extract_one(
+                    position,
+                    frame,
+                    label,
+                    frames_dir,
+                    fallback_cache,
+                )
+
+            outcomes = run_parallel_ordered(
+                list(enumerate(labelled)),
+                _extract_item,
+                max_workers=workers,
+                limit=worker_cap,
+            )
+            results: dict[int, tuple[int, int, str, str, Path | None]] = {
+                outcome[0]: outcome for outcome in outcomes
+            }
             for position in range(len(labelled)):
                 outcome = results.get(position)
                 if outcome is None:
@@ -869,21 +865,60 @@ def generate_qa_contact_sheet(
                     "frame": frame,
                 }
             visual_frames: list[dict[str, Any]] = []
+            static_image_video = _is_static_image_project(
+                _root,
+                job_payload,
+            )
+            previous_luma: Any = None
+            previous_timestamp: float | None = None
             for position, (frame, frame_path, label) in enumerate(extracted):
                 with Image.open(frame_path) as image:
                     image.load()
+                    luma = _luma_array(image)
                     metrics = _visual_frame_metrics(
                         image,
                         frame=frame,
                         fps=fps,
                         label=label,
+                        total_sec=total_sec,
+                        previous_luma=previous_luma,
+                        previous_timestamp=previous_timestamp,
+                        static_image_video=static_image_video,
                     )
                 metrics["position"] = position
                 visual_frames.append(metrics)
+                if not metrics.get("ignored_fade", False):
+                    previous_luma = luma
+                    previous_timestamp = float(
+                        metrics["timestamp_sec"]
+                    )
+            black_frames_count = sum(
+                1 for item in visual_frames if item["is_black"]
+            )
+            letterbox_bars_count = sum(
+                1
+                for item in visual_frames
+                if item["has_letterbox_bars"]
+            )
+            frozen_frames_count = sum(
+                1 for item in visual_frames if item["is_frozen"]
+            )
+            frames_analyzed = sum(
+                1
+                for item in visual_frames
+                if not item.get("ignored_fade", False)
+            )
+            qa_metrics_ok = bool(
+                black_frames_count == 0
+                and letterbox_bars_count == 0
+                and frozen_frames_count == 0
+            )
             visual_qa = {
-                "black_frames_count": sum(
-                    1 for item in visual_frames if item["is_black"]
-                ),
+                "black_frames_count": black_frames_count,
+                "letterbox_bars_count": letterbox_bars_count,
+                "frozen_frames_count": frozen_frames_count,
+                "frames_analyzed": frames_analyzed,
+                "ok": qa_metrics_ok,
                 "low_contrast_frames_count": sum(
                     1
                     for item in visual_frames
@@ -891,6 +926,17 @@ def generate_qa_contact_sheet(
                 ),
                 "frames": visual_frames,
             }
+            qa_metrics = {
+                "black_frames_count": black_frames_count,
+                "letterbox_bars_count": letterbox_bars_count,
+                "frozen_frames_count": frozen_frames_count,
+                "frames_analyzed": frames_analyzed,
+                "ok": qa_metrics_ok,
+            }
+            qa_metrics_path = _write_qa_metrics(
+                reports_dir,
+                qa_metrics,
+            )
             sheet_path = _build_contact_sheet(
                 extracted,
                 fps=fps,
@@ -920,6 +966,8 @@ def generate_qa_contact_sheet(
         "ok": True,
         "qa_sheet_path": str(sheet_path.resolve()),
         "qa_report_path": str(report_path.resolve()),
+        "qa_metrics_path": str(qa_metrics_path.resolve()),
+        "qa_metrics": dict(qa_metrics),
         "frame_count": len(extracted),
         "timestamps_sec": [
             round(frame / fps, 3) if fps > 0 else 0.0 for frame, _path, _label in extracted
@@ -978,27 +1026,186 @@ def _build_contact_sheet(
     return sheet_path
 
 
+def _luma_array(image: Image.Image) -> Any:
+    import numpy as _np
+
+    return _np.asarray(image.convert("L"), dtype=_np.float64)
+
+
+def _is_static_image_project(
+    root: ET.Element | None,
+    job_payload: dict[str, Any] | None,
+) -> bool:
+    image_suffixes = {
+        ".png",
+        ".jpg",
+        ".jpeg",
+        ".webp",
+        ".bmp",
+        ".gif",
+        ".tif",
+        ".tiff",
+    }
+    audio_suffixes = {
+        ".wav",
+        ".mp3",
+        ".ogg",
+        ".flac",
+        ".m4a",
+        ".aac",
+    }
+    resources: list[str] = []
+    if root is not None:
+        for tag in ("chain", "producer"):
+            for element in root.findall(f".//{tag}"):
+                for prop in element.findall("property"):
+                    if prop.get("name") != "resource":
+                        continue
+                    raw = str(prop.text or "").strip()
+                    if raw and not raw.startswith("color:"):
+                        resources.append(raw)
+    visual_resources = [
+        raw
+        for raw in resources
+        if Path(raw).suffix.casefold() not in audio_suffixes
+        and raw.casefold() not in {"black", "white", "transparent"}
+    ]
+    if visual_resources:
+        return all(
+            Path(raw).suffix.casefold() in image_suffixes
+            for raw in visual_resources
+        )
+    payload = job_payload if isinstance(job_payload, dict) else {}
+    manifests = payload.get("manifests")
+    if isinstance(manifests, dict):
+        kinds: list[str] = []
+        for raw_path in manifests.values():
+            if not isinstance(raw_path, str):
+                continue
+            candidate = Path(raw_path)
+            if not candidate.is_file():
+                continue
+            try:
+                manifest = json.loads(
+                    candidate.read_text(encoding="utf-8-sig")
+                )
+            except (OSError, ValueError):
+                continue
+            if not isinstance(manifest, dict):
+                continue
+            for asset in manifest.get("assets") or []:
+                if isinstance(asset, dict):
+                    kinds.append(str(asset.get("kind") or ""))
+        media_kinds = [kind for kind in kinds if kind in {"video", "image"}]
+        if media_kinds:
+            return all(kind == "image" for kind in media_kinds)
+    return False
+
+
+def _has_letterbox_bars(luma: Any) -> tuple[bool, float]:
+    import numpy as _np
+
+    array = _np.asarray(luma, dtype=_np.float64)
+    if array.ndim != 2 or array.shape[0] < 4 or array.shape[1] < 4:
+        return False, 0.0
+    height, width = array.shape
+    band_h = max(1, min(height // 2, int(round(height * 0.06))))
+    band_w = max(1, min(width // 2, int(round(width * 0.06))))
+    top = array[:band_h, :]
+    bottom = array[height - band_h :, :]
+    left = array[:, :band_w]
+    right = array[:, width - band_w :]
+    center = array[band_h : height - band_h, band_w : width - band_w]
+    if center.size == 0:
+        return False, 0.0
+    center_std = float(center.std())
+    if center_std <= 12.0:
+        return False, center_std
+
+    def _dark_band(band: Any) -> bool:
+        if band.size == 0:
+            return False
+        return bool(float(band.mean()) < 6.0 and float(band.std()) < 3.0)
+
+    vertical = _dark_band(top) and _dark_band(bottom)
+    horizontal = _dark_band(left) and _dark_band(right)
+    return bool(vertical or horizontal), center_std
+
+
 def _visual_frame_metrics(
     image: Image.Image,
     *,
     frame: int,
     fps: float,
     label: str,
+    total_sec: float | None = None,
+    previous_luma: Any = None,
+    previous_timestamp: float | None = None,
+    static_image_video: bool = False,
 ) -> dict[str, Any]:
     import numpy as _np
 
-    luma = _np.asarray(image.convert("L"), dtype=_np.float64)
+    luma = _luma_array(image)
     mean_luma = float(luma.mean()) if luma.size else 0.0
     std_luma = float(luma.std()) if luma.size else 0.0
+    timestamp = round(frame / fps, 3) if fps > 0 else 0.0
+    ignored_fade = bool(
+        total_sec is not None
+        and total_sec >= 3.0
+        and (timestamp < 0.5 or timestamp > float(total_sec) - 0.5)
+    )
+    letterbox_bars, center_std = _has_letterbox_bars(luma)
+    frame_diff: float | None = None
+    is_frozen = False
+    if (
+        previous_luma is not None
+        and previous_timestamp is not None
+        and not static_image_video
+        and timestamp - float(previous_timestamp) >= 3.0 - 1e-9
+    ):
+        prev_array = _np.asarray(previous_luma, dtype=_np.float64)
+        if prev_array.shape == luma.shape and luma.size:
+            frame_diff = float(_np.abs(luma - prev_array).mean())
+            is_frozen = bool(frame_diff < 0.5)
+    if ignored_fade:
+        is_frozen = False
+        letterbox_bars = False
     return {
         "frame": int(frame),
-        "timestamp_sec": round(frame / fps, 3) if fps > 0 else 0.0,
+        "timestamp_sec": timestamp,
         "label": label,
         "mean_luma": round(mean_luma, 3),
         "std_luma": round(std_luma, 3),
-        "is_black": bool(mean_luma < 8.0 and std_luma < 5.0),
+        "center_std": round(center_std, 3),
+        "is_black": bool(
+            not ignored_fade and mean_luma < 8.0 and std_luma < 4.0
+        ),
+        "has_letterbox_bars": bool(letterbox_bars),
+        "is_frozen": bool(is_frozen),
+        "frame_diff_mean": (
+            round(frame_diff, 4) if frame_diff is not None else None
+        ),
+        "ignored_fade": ignored_fade,
         "is_low_contrast": bool(std_luma < 10.0),
     }
+
+
+def _write_qa_metrics(
+    output_dir: Path,
+    metrics: dict[str, Any],
+) -> Path:
+    path = output_dir / "qa_metrics.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(f".{path.name}.{uuid4().hex}.tmp")
+    try:
+        temporary.write_text(
+            json.dumps(metrics, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+    return path
 
 
 def _write_qa_report(

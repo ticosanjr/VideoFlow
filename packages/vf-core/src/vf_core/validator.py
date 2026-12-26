@@ -15,13 +15,14 @@ import math
 import os
 import re
 import xml.etree.ElementTree as ET
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlparse
 
 from .contracts import write_json_atomic
 from .ffmpeg import probe_media, probe_webm_has_alpha
-from .kdenlive import validate_kdenlive_file
+from .kdenlive import load_kdenlive_asset_metadata, validate_kdenlive_file
 from .scene_map import load_scene_map
 from .workspace import resolve_project_root, uses_dados_layout, write_text_atomic
 
@@ -240,9 +241,17 @@ def _load_catalogs(
                     payload = _load_json_object(path.resolve())
                 except (OSError, ValueError, json.JSONDecodeError):
                     continue
-                for entry in payload.values():
+                for key, entry in payload.items():
                     if not isinstance(entry, dict):
                         continue
+                    candidate_id = str(
+                        entry.get("candidate_id") or key or ""
+                    ).strip()
+                    if candidate_id:
+                        catalogs.setdefault(
+                            f"id:{candidate_id}",
+                            entry,
+                        )
                     local = str(entry.get("local_path") or "")
                     if not local:
                         continue
@@ -273,53 +282,105 @@ def _collect_attributions(
     manifests: list[tuple[str, Path, dict[str, Any]]],
     catalogs: dict[str, dict[str, Any]] | None = None,
     catalog_bases: list[Path] | None = None,
-) -> tuple[list[dict[str, str]], list[str]]:
-    attributions: list[dict[str, str]] = []
+) -> tuple[list[dict[str, Any]], list[str]]:
+    attributions: list[dict[str, Any]] = []
     incomplete: list[str] = []
-    for stage, _path, manifest in manifests:
+    for stage, manifest_path, manifest in manifests:
         assets = manifest.get("assets")
         if not isinstance(assets, list):
             continue
         for asset in assets:
             if not isinstance(asset, dict):
                 continue
-            entry = {
+            meta = asset.get("meta")
+            meta_map = meta if isinstance(meta, dict) else {}
+            entry: dict[str, Any] = {
                 "asset_id": str(asset.get("asset_id") or ""),
                 "kind": str(asset.get("kind") or ""),
                 "stage": stage,
                 "path": str(asset.get("path") or ""),
+                "title": str(
+                    asset.get("title")
+                    or meta_map.get("title")
+                    or ""
+                ),
                 "creator": str(asset.get("creator") or ""),
                 "license": str(asset.get("license") or ""),
                 "license_version": str(asset.get("license_version") or ""),
                 "provider": str(asset.get("provider") or ""),
                 "source_url": str(asset.get("source_url") or ""),
             }
-            if not entry["creator"] and catalogs:
+            explicit_required: bool | None = None
+            if isinstance(asset.get("attribution_required"), bool):
+                explicit_required = bool(asset["attribution_required"])
+            elif isinstance(meta_map.get("attribution_required"), bool):
+                explicit_required = bool(meta_map["attribution_required"])
+            catalog_entry: dict[str, Any] | None = None
+            if catalogs:
                 catalog_entry = _catalog_lookup(
                     entry["path"],
                     catalogs,
-                    catalog_bases or [_path.parent],
+                    catalog_bases or [manifest_path.parent],
                 )
-                if catalog_entry is not None:
-                    entry["creator"] = str(catalog_entry.get("creator") or entry["creator"])
-                    if entry["license"] in {"", "unknown"}:
-                        entry["license"] = str(catalog_entry.get("license") or entry["license"])
-                    entry["license_version"] = entry["license_version"] or str(
-                        catalog_entry.get("license_version") or ""
+                if catalog_entry is None:
+                    candidate_id = str(
+                        meta_map.get("candidate_id")
+                        or asset.get("candidate_id")
+                        or ""
+                    ).strip()
+                    if candidate_id:
+                        catalog_entry = catalogs.get(
+                            f"id:{candidate_id}"
+                        )
+            if isinstance(catalog_entry, dict):
+                entry["title"] = entry["title"] or str(
+                    catalog_entry.get("title") or ""
+                )
+                entry["creator"] = entry["creator"] or str(
+                    catalog_entry.get("creator") or ""
+                )
+                if entry["license"] in {"", "unknown"}:
+                    entry["license"] = str(
+                        catalog_entry.get("license") or entry["license"]
                     )
-                    entry["provider"] = str(catalog_entry.get("provider") or entry["provider"])
-                    entry["source_url"] = entry["source_url"] or str(
-                        catalog_entry.get("source_url") or ""
+                entry["license_version"] = entry["license_version"] or str(
+                    catalog_entry.get("license_version") or ""
+                )
+                entry["provider"] = entry["provider"] or str(
+                    catalog_entry.get("provider") or ""
+                )
+                entry["source_url"] = entry["source_url"] or str(
+                    catalog_entry.get("source_url") or ""
+                )
+                if explicit_required is None and isinstance(
+                    catalog_entry.get("attribution_required"),
+                    bool,
+                ):
+                    explicit_required = bool(
+                        catalog_entry["attribution_required"]
                     )
+            if not entry["title"] and entry["path"]:
+                entry["title"] = Path(entry["path"]).stem
+            license_requires = _license_requires_attribution(
+                entry["license"]
+            )
+            entry["attribution_required"] = bool(
+                license_requires
+                if explicit_required is None
+                else explicit_required
+            )
             attributions.append(entry)
             generated_exempt = (
                 stage in {"captions", "motion"}
                 and entry["license"].strip().casefold() == "generated"
             ) or (
-                entry["kind"].strip().casefold() in {"captions", "subtitle", "subtitles"}
+                entry["kind"].strip().casefold()
+                in {"captions", "subtitle", "subtitles"}
                 or entry["asset_id"] == "captions_ass"
-                or entry["provider"].strip().casefold() in {"generated", "vf-captions", "vf-motion"}
-                or entry["license"].strip().casefold() in {"generated", "local_curated"}
+                or entry["provider"].strip().casefold()
+                in {"generated", "vf-captions", "vf-motion"}
+                or entry["license"].strip().casefold()
+                in {"generated", "local_curated"}
             )
             provider_exempt = entry["provider"].strip().casefold() in {
                 "local",
@@ -331,18 +392,40 @@ def _collect_attributions(
                 "",
                 "unknown",
             }
-            if (not generated_exempt and not provider_exempt and unknown_license) or (
-                _license_requires_attribution(entry["license"])
-                and not entry["creator"]
-                and not provider_exempt
-                and not generated_exempt
+            explicit_missing = bool(
+                explicit_required is True
+                and (
+                    not entry["title"]
+                    or not entry["creator"]
+                    or unknown_license
+                    or not entry["source_url"]
+                )
+            )
+            if (
+                explicit_missing
+                or (not generated_exempt and not provider_exempt and unknown_license)
+                or (
+                    license_requires
+                    and not entry["creator"]
+                    and not provider_exempt
+                    and not generated_exempt
+                )
             ):
                 incomplete.append(entry["asset_id"] or entry["path"])
     return attributions, incomplete
 
 
-def _md_cell(value: str) -> str:
-    return value.replace("|", "/").strip() or "—"
+def _md_cell(value: Any) -> str:
+    text = (
+        str(value or "")
+        .replace("\r", " ")
+        .replace("\n", " ")
+        .replace("|", "/")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .strip()
+    )
+    return text or "—"
 
 
 def _credits_markdown(
@@ -362,29 +445,44 @@ def _credits_markdown(
         return "\n".join(lines)
     lines.extend(
         [
-            "| Arquivo | Asset | Criador | Licença | Versão | Provedor | Fonte |",
-            "|---|---|---|---|---|---|---|",
+            "| Arquivo | Título | Asset | Criador | Licença | Versão | Provedor | Fonte |",
+            "|---|---|---|---|---|---|---|---|",
         ]
     )
-    seen_credits: set[tuple[str, str, str]] = set()
+    seen_credits: set[tuple[str, ...]] = set()
     for entry in attributions:
         resolved_key = str(Path(entry["path"]).expanduser().resolve()) if entry["path"] else ""
+        title_value = str(entry.get("title") or "")
         credit_key = (
             resolved_key,
-            entry["license"],
-            entry["creator"],
+            str(entry["license"]),
+            str(entry["creator"]),
+            title_value,
+            str(entry["asset_id"]) if entry.get("attribution_required") is True else "",
         )
         if credit_key in seen_credits:
             continue
         seen_credits.add(credit_key)
         filename = Path(entry["path"]).name or entry["path"]
-        source = entry["source_url"]
-        source_cell = f"[{_md_cell(source)}]({source})" if source else "—"
+        source = str(entry["source_url"] or "")
+        safe_source_text = _md_cell(source)
+        safe_source_href = (
+            source.replace(" ", "%20")
+            .replace(")", "%29")
+            .replace("<", "%3C")
+            .replace(">", "%3E")
+        )
+        source_cell = (
+            f"[{safe_source_text}]({safe_source_href})"
+            if source
+            else "—"
+        )
         lines.append(
             "| "
             + " | ".join(
                 [
                     f"`{_md_cell(filename)}`",
+                    _md_cell(title_value),
                     _md_cell(entry["asset_id"]),
                     _md_cell(entry["creator"]),
                     _md_cell(entry["license"]),
@@ -461,6 +559,297 @@ def _producer_resources(root: ET.Element) -> dict[str, str]:
     return resources
 
 
+def _profile_fps(root: ET.Element | None) -> float:
+    if root is None:
+        return 30.0
+    profile = root.find("profile")
+    if profile is None:
+        return 30.0
+    try:
+        fps_num = float(profile.get("frame_rate_num") or 30.0)
+        fps_den = float(profile.get("frame_rate_den") or 1.0)
+    except (TypeError, ValueError):
+        return 30.0
+    if not math.isfinite(fps_num) or not math.isfinite(fps_den):
+        return 30.0
+    if fps_num <= 0.0 or fps_den <= 0.0:
+        return 30.0
+    return fps_num / fps_den
+
+
+def _parse_mlt_timecode_frames(raw: str, fps: float) -> int | None:
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    sign = 1
+    if text[0] in "+-":
+        sign = -1 if text[0] == "-" else 1
+        text = text[1:].strip()
+    parts = text.replace(",", ".").split(":")
+    try:
+        if len(parts) == 3:
+            hours = int(parts[0])
+            minutes = int(parts[1])
+            seconds = float(parts[2])
+        elif len(parts) == 2:
+            hours = 0
+            minutes = int(parts[0])
+            seconds = float(parts[1])
+        else:
+            return None
+    except (TypeError, ValueError):
+        return None
+    if (
+        hours < 0
+        or minutes < 0
+        or not math.isfinite(seconds)
+        or seconds < 0.0
+    ):
+        return None
+    total = hours * 3600.0 + minutes * 60.0 + seconds
+    return int(round(sign * total * fps))
+
+
+def _producer_length_frames(
+    element: ET.Element,
+    fps: float,
+) -> int | None:
+    length_raw = ""
+    duration_raw = ""
+    for prop in element.findall("property"):
+        name = str(prop.get("name") or "")
+        if name == "length":
+            length_raw = str(prop.text or "").strip()
+        elif name == "kdenlive:duration":
+            duration_raw = str(prop.text or "").strip()
+    if length_raw:
+        if length_raw.lstrip("+-").isdigit():
+            value = int(length_raw)
+            return value if value > 0 else None
+        parsed = _parse_mlt_timecode_frames(length_raw, fps)
+        return parsed if parsed is not None and parsed > 0 else None
+    if duration_raw:
+        parsed = _parse_mlt_timecode_frames(duration_raw, fps)
+        if parsed is not None and parsed > 0:
+            return parsed
+    out_frames = _parse_mlt_timecode_frames(
+        str(element.get("out") or ""),
+        fps,
+    )
+    if out_frames is not None and out_frames >= 0:
+        in_raw = str(element.get("in") or "").strip()
+        in_frames = (
+            _parse_mlt_timecode_frames(in_raw, fps)
+            if in_raw
+            else 0
+        )
+        if in_frames is not None and in_frames >= 0:
+            return out_frames + 1
+    return None
+
+
+def _xml_resource_integrity_errors(
+    root: ET.Element | None,
+    kdenlive_dir: Path,
+) -> list[str]:
+    if root is None:
+        return []
+    fps = _profile_fps(root)
+    producer_map: dict[str, ET.Element] = {}
+    for tag in ("chain", "producer"):
+        for element in root.findall(f".//{tag}"):
+            element_id = str(element.get("id") or "")
+            if element_id and element_id not in producer_map:
+                producer_map[element_id] = element
+    if not producer_map:
+        return []
+    virtual_services = {
+        "color",
+        "colour",
+        "tone",
+        "noise",
+        "blipflash",
+        "pango",
+        "qtext",
+        "kdenlivetitle",
+        "placeholder",
+        "count",
+        "countdown",
+    }
+    errors: set[str] = set()
+    referenced_ids: set[str] = set()
+    entries_by_playlist: list[tuple[str, ET.Element]] = []
+    for playlist in root.findall(".//playlist"):
+        playlist_id = str(playlist.get("id") or "")
+        for child in list(playlist):
+            if child.tag != "entry":
+                continue
+            producer_id = str(child.get("producer") or "")
+            if not producer_id:
+                continue
+            entries_by_playlist.append((playlist_id, child))
+            if producer_id in producer_map:
+                referenced_ids.add(producer_id)
+    checked_paths: set[str] = set()
+    for producer_id in sorted(referenced_ids):
+        element = producer_map[producer_id]
+        service = _property_text(element, "mlt_service").strip().casefold()
+        raw_resource = _property_text(element, "resource").strip()
+        if not raw_resource or service in virtual_services:
+            continue
+        if raw_resource.casefold().startswith("color:"):
+            continue
+        if raw_resource.casefold() in {
+            "black",
+            "white",
+            "transparent",
+            "blank",
+        }:
+            continue
+        if not _looks_like_file(raw_resource):
+            continue
+        local = _resource_local_path(raw_resource, kdenlive_dir)
+        if local is None:
+            continue
+        try:
+            resolved_key = os.path.normcase(str(local.resolve()))
+        except OSError:
+            resolved_key = os.path.normcase(str(local))
+        if resolved_key in checked_paths:
+            continue
+        checked_paths.add(resolved_key)
+        try:
+            valid = local.is_file() and local.stat().st_size > 0
+        except OSError:
+            valid = False
+        if not valid:
+            errors.add(f"missing_or_empty_resource:{local}")
+    lengths = {
+        producer_id: _producer_length_frames(element, fps)
+        for producer_id, element in producer_map.items()
+    }
+    for playlist_id, entry in entries_by_playlist:
+        producer_id = str(entry.get("producer") or "")
+        length = lengths.get(producer_id)
+        if length is None:
+            continue
+        in_raw = str(entry.get("in") or "").strip()
+        out_raw = str(entry.get("out") or "").strip()
+        if not out_raw:
+            continue
+        in_frames = (
+            _parse_mlt_timecode_frames(in_raw, fps)
+            if in_raw
+            else 0
+        )
+        out_frames = _parse_mlt_timecode_frames(out_raw, fps)
+        if in_frames is None or out_frames is None:
+            continue
+        if in_frames < 0 or out_frames < in_frames or out_frames >= length:
+            errors.add(
+                "entry_out_of_producer_bounds:"
+                f"{playlist_id}:{producer_id}:"
+                f"in={in_frames}:out={out_frames}:length={length}"
+            )
+    return sorted(errors)
+
+
+def _playlist_duration_frames(
+    playlist: ET.Element,
+    fps: float,
+) -> int:
+    total = 0
+    for child in list(playlist):
+        if child.tag == "blank":
+            length = _parse_mlt_timecode_frames(
+                str(child.get("length") or ""),
+                fps,
+            )
+            if length is not None and length > 0:
+                total += length
+            continue
+        if child.tag != "entry":
+            continue
+        in_raw = str(child.get("in") or "").strip()
+        out_raw = str(child.get("out") or "").strip()
+        if not in_raw or not out_raw:
+            continue
+        in_frames = _parse_mlt_timecode_frames(in_raw, fps)
+        out_frames = _parse_mlt_timecode_frames(out_raw, fps)
+        if in_frames is None or out_frames is None:
+            continue
+        if out_frames >= in_frames:
+            total += out_frames - in_frames + 1
+    return total
+
+
+def _timeline_track_durations_frames(
+    root: ET.Element | None,
+) -> tuple[int | None, int | None]:
+    if root is None:
+        return None, None
+    fps = _profile_fps(root)
+    playlists = {
+        str(playlist.get("id") or ""): playlist
+        for playlist in root.findall("playlist")
+    }
+    a1_frames: int | None = None
+    v1_frames: int | None = None
+    fallback_audio: int | None = None
+    fallback_video: int | None = None
+    for tractor in root.findall("tractor"):
+        if _property_text(tractor, "kdenlive:projectTractor") == "1":
+            continue
+        if _property_text(tractor, "kdenlive:uuid").strip():
+            continue
+        track_elems = tractor.findall("track")
+        if not track_elems:
+            continue
+        playlist: ET.Element | None = None
+        for track in track_elems:
+            candidate = playlists.get(str(track.get("producer") or ""))
+            if candidate is not None:
+                playlist = candidate
+                break
+        if playlist is None:
+            continue
+        frames = _playlist_duration_frames(playlist, fps)
+        if frames <= 0:
+            continue
+        name = _property_text(tractor, "kdenlive:track_name").strip().casefold()
+        is_audio = _property_text(tractor, "kdenlive:audio_track") == "1"
+        if name.startswith("a1"):
+            if a1_frames is None:
+                a1_frames = frames
+        elif is_audio:
+            if fallback_audio is None:
+                fallback_audio = frames
+        if name.startswith("v1"):
+            if v1_frames is None:
+                v1_frames = frames
+        elif not is_audio:
+            if fallback_video is None:
+                fallback_video = frames
+    return (
+        v1_frames if v1_frames is not None else fallback_video,
+        a1_frames if a1_frames is not None else fallback_audio,
+    )
+
+
+def _av_duration_drift_errors(root: ET.Element | None) -> list[str]:
+    v1_frames, a1_frames = _timeline_track_durations_frames(root)
+    if v1_frames is None or a1_frames is None:
+        return []
+    if v1_frames <= 0 or a1_frames <= 0:
+        return []
+    if abs(v1_frames - a1_frames) <= 1:
+        return []
+    return [
+        f"av_duration_drift:v1_frames={v1_frames}:"
+        f"a1_frames={a1_frames}"
+    ]
+
+
 def _video_track_clip_counts(root: ET.Element | None) -> list[int]:
     """Per-video-track clip counts in the order tracks appear in XML."""
     if root is None:
@@ -524,6 +913,605 @@ def _load_scene_segments(
     return []
 
 
+_SPATIAL_ZONE_RECTS: dict[str, tuple[float, float, float, float]] = {
+    "top_left": (0.06, 0.06, 0.44, 0.34),
+    "top_right": (0.56, 0.06, 0.94, 0.34),
+    "left": (0.04, 0.36, 0.36, 0.78),
+    "right": (0.64, 0.36, 0.96, 0.78),
+    "bottom": (0.10, 0.72, 0.90, 0.94),
+    "top": (0.06, 0.06, 0.94, 0.34),
+    "center": (0.30, 0.32, 0.70, 0.68),
+    "fullscreen": (0.0, 0.0, 1.0, 1.0),
+}
+_SPATIAL_PIP_RECTS: dict[str, tuple[float, float, float, float]] = {
+    "top_left": (0.06, 0.08, 0.32, 0.34),
+    "top_right": (0.68, 0.08, 0.94, 0.34),
+}
+_SPATIAL_CAPTION_BANDS: dict[str, tuple[float, float, float, float]] = {
+    "bottom": (0.05, 0.80, 0.95, 0.98),
+    "lower_third": (0.05, 0.72, 0.95, 0.88),
+    "center": (0.05, 0.42, 0.95, 0.58),
+}
+
+
+def _normalized_spatial_rect(
+    x0: float,
+    y0: float,
+    x1: float,
+    y1: float,
+) -> tuple[float, float, float, float]:
+    left = min(1.0, max(0.0, min(float(x0), float(x1))))
+    right = min(1.0, max(0.0, max(float(x0), float(x1))))
+    top = min(1.0, max(0.0, min(float(y0), float(y1))))
+    bottom = min(1.0, max(0.0, max(float(y0), float(y1))))
+    return (left, top, right, bottom)
+
+
+def _rect_areas(rect: tuple[float, float, float, float]) -> float:
+    x0, y0, x1, y1 = rect
+    return max(0.0, x1 - x0) * max(0.0, y1 - y0)
+
+
+def _spatial_rects_collide(
+    left: tuple[float, float, float, float],
+    right: tuple[float, float, float, float],
+    *,
+    threshold: float = 0.15,
+) -> bool:
+    left_x0, left_y0, left_x1, left_y1 = left
+    right_x0, right_y0, right_x1, right_y1 = right
+    ix0 = max(left_x0, right_x0)
+    iy0 = max(left_y0, right_y0)
+    ix1 = min(left_x1, right_x1)
+    iy1 = min(left_y1, right_y1)
+    if ix1 <= ix0 or iy1 <= iy0:
+        return False
+    intersection = (ix1 - ix0) * (iy1 - iy0)
+    left_area = _rect_areas(left)
+    right_area = _rect_areas(right)
+    if left_area <= 0.0 or right_area <= 0.0:
+        return False
+    union = left_area + right_area - intersection
+    iou = intersection / union if union > 0.0 else 0.0
+    overlap_ratio = intersection / min(left_area, right_area)
+    return max(iou, overlap_ratio) > threshold
+
+
+def _finite_window(
+    raw_start: Any,
+    raw_end: Any,
+) -> tuple[float, float] | None:
+    if isinstance(raw_start, bool) or isinstance(raw_end, bool):
+        return None
+    try:
+        start = float(raw_start)
+        end = float(raw_end)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(start) or not math.isfinite(end) or end <= start:
+        return None
+    return max(0.0, start), max(0.0, end)
+
+
+def _spatial_job_payload(
+    job_state: Any,
+) -> tuple[dict[str, Any], Path | None]:
+    if hasattr(job_state, "model_dump"):
+        try:
+            payload = job_state.model_dump(mode="json")
+        except TypeError:
+            payload = job_state.model_dump()
+        if isinstance(payload, dict):
+            return payload, None
+    if isinstance(job_state, dict):
+        return dict(job_state), None
+    if isinstance(job_state, (str, Path)):
+        candidate = Path(job_state).expanduser()
+        if candidate.is_file():
+            try:
+                payload = _load_json_object(candidate)
+            except (OSError, ValueError, json.JSONDecodeError):
+                payload = {}
+            return payload, candidate.resolve()
+    return {}, None
+
+
+def _spatial_root(
+    kdenlive_root: Any,
+) -> tuple[ET.Element | None, Path | None]:
+    if isinstance(kdenlive_root, ET.Element):
+        return kdenlive_root, None
+    if isinstance(kdenlive_root, (str, Path)):
+        candidate = Path(kdenlive_root).expanduser()
+        if candidate.is_file():
+            try:
+                return ET.parse(candidate).getroot(), candidate.resolve()
+            except (ET.ParseError, OSError):
+                return None, candidate.resolve()
+    return None, None
+
+
+def _spatial_resolve_bases(
+    job: dict[str, Any],
+    job_path: Path | None,
+    kdenlive_path: Path | None,
+) -> list[Path]:
+    bases: list[Path] = []
+    if job_path is not None:
+        bases.extend([resolve_project_root(job_path), job_path.parent])
+    raw_project_dir = str(job.get("project_dir") or "").strip()
+    if raw_project_dir:
+        candidate = Path(raw_project_dir).expanduser()
+        if not candidate.is_absolute() and job_path is not None:
+            candidate = job_path.parent / candidate
+        bases.append(candidate.resolve())
+    if kdenlive_path is not None:
+        bases.append(kdenlive_path.parent)
+    if not bases:
+        bases.append(Path.cwd())
+    unique: list[Path] = []
+    seen: set[str] = set()
+    for base in bases:
+        try:
+            key = os.path.normcase(str(base.resolve()))
+        except OSError:
+            key = os.path.normcase(str(base))
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(base)
+    return unique
+
+
+def _spatial_manifests_payload(
+    job: dict[str, Any],
+    job_path: Path | None,
+    bases: list[Path],
+    manifests: Sequence[tuple[str, Path, dict[str, Any]]] | None,
+) -> list[tuple[str, Path, dict[str, Any]]]:
+    if manifests is not None:
+        return [
+            (
+                str(stage),
+                Path(manifest_path),
+                dict(payload),
+            )
+            for stage, manifest_path, payload in manifests
+            if isinstance(payload, dict)
+        ]
+    raw_map = job.get("manifests")
+    if not isinstance(raw_map, dict):
+        return []
+    loaded: list[tuple[str, Path, dict[str, Any]]] = []
+    fallback_base = job_path.parent if job_path is not None else bases[0]
+    for stage, raw_value in raw_map.items():
+        if isinstance(raw_value, dict):
+            loaded.append(
+                (
+                    str(stage),
+                    fallback_base / f"{stage}.json",
+                    dict(raw_value),
+                )
+            )
+            continue
+        if not isinstance(raw_value, (str, Path)):
+            continue
+        text = str(raw_value).strip()
+        if not text:
+            continue
+        manifest_path = _resolve(text, bases)
+        if not manifest_path.is_file():
+            continue
+        try:
+            payload = _load_json_object(manifest_path)
+        except (OSError, ValueError, json.JSONDecodeError):
+            continue
+        loaded.append((str(stage), manifest_path, payload))
+    return loaded
+
+
+def _spatial_caption_position(
+    job: dict[str, Any],
+    manifests: Sequence[tuple[str, Path, dict[str, Any]]],
+    bases: list[Path],
+    explicit: str | None,
+) -> tuple[str, list[tuple[float, float]]]:
+    position = str(explicit or "").strip().casefold()
+    if not position:
+        for key in ("caption_position", "captions_position"):
+            raw = job.get(key)
+            if isinstance(raw, str) and raw.strip():
+                position = raw.strip().casefold()
+                break
+    windows: list[tuple[float, float]] = []
+    search_dirs: list[Path] = []
+    for base in bases:
+        search_dirs.extend(
+            [
+                base / "_dados" / "legendas",
+                base / "legendas",
+                base / "_dados",
+                base,
+            ]
+        )
+    for stage, manifest_path, _payload in manifests:
+        if stage == "captions":
+            search_dirs.append(manifest_path.parent)
+    seen_dirs: set[str] = set()
+    for directory in search_dirs:
+        try:
+            key = os.path.normcase(str(directory.resolve()))
+        except OSError:
+            key = os.path.normcase(str(directory))
+        if key in seen_dirs:
+            continue
+        seen_dirs.add(key)
+        for name in ("captions_plan.json", "caption_plan.json"):
+            candidate = directory / name
+            if not candidate.is_file():
+                continue
+            try:
+                payload = _load_json_object(candidate)
+            except (OSError, ValueError, json.JSONDecodeError):
+                continue
+            if not position:
+                raw_position = payload.get("caption_position")
+                if isinstance(raw_position, str) and raw_position.strip():
+                    position = raw_position.strip().casefold()
+            if not windows:
+                for key_name in ("chunks", "selected_moments"):
+                    items = payload.get(key_name)
+                    if not isinstance(items, list):
+                        continue
+                    for item in items:
+                        if not isinstance(item, dict):
+                            continue
+                        if item.get("avoid_bottom_overlap") is True:
+                            continue
+                        window = _finite_window(
+                            item.get("start_sec"),
+                            item.get("end_sec"),
+                        )
+                        if window is not None:
+                            windows.append(window)
+            if windows and position:
+                break
+        if windows and position:
+            break
+    if not position:
+        for stage, _manifest_path, payload in manifests:
+            if stage != "captions":
+                continue
+            meta = payload.get("meta")
+            if not isinstance(meta, dict):
+                continue
+            replay = meta.get("replay_spec")
+            if isinstance(replay, dict):
+                raw_position = replay.get("caption_position")
+                if isinstance(raw_position, str) and raw_position.strip():
+                    position = raw_position.strip().casefold()
+                    break
+    if not windows:
+        for stage, _manifest_path, payload in manifests:
+            if stage != "captions":
+                continue
+            assets = payload.get("assets")
+            if not isinstance(assets, list):
+                continue
+            for asset in assets:
+                if not isinstance(asset, dict):
+                    continue
+                if asset.get("approved") is False:
+                    continue
+                window = _finite_window(
+                    asset.get("start_sec"),
+                    asset.get("end_sec"),
+                )
+                if window is not None:
+                    windows.append(window)
+    if position in {"lower-third", "lowerthird", "lower_third"}:
+        position = "lower_third"
+    elif position in {"middle", "center", "centre"}:
+        position = "center"
+    elif position != "bottom":
+        position = "bottom"
+    return position, sorted(set(windows))
+
+
+def _spatial_zone_for_mograph(
+    asset: dict[str, Any],
+) -> str:
+    meta = asset.get("meta")
+    meta_dict = meta if isinstance(meta, dict) else {}
+    candidates = (
+        asset.get("screen_zone"),
+        meta_dict.get("screen_zone"),
+        meta_dict.get("dock"),
+        meta_dict.get("position"),
+    )
+    for raw in candidates:
+        zone = str(raw or "").strip().casefold().replace("-", "_")
+        if zone in _SPATIAL_ZONE_RECTS:
+            return zone
+    template = str(meta_dict.get("template") or "").strip().casefold()
+    if template in {
+        "lower_third",
+        "timeline_steps",
+        "architecture_flow",
+        "comparison_table",
+        "lower_third_card",
+    }:
+        return "bottom"
+    if template in {"callout_box", "headline_card", "chapter_title"}:
+        return "top"
+    if template in {"bullet_checklist"}:
+        return "right"
+    return "center"
+
+
+def _spatial_subtract_windows(
+    window: tuple[float, float],
+    blocked: Sequence[tuple[float, float]],
+) -> list[tuple[float, float]]:
+    remaining = [window]
+    for block_start, block_end in blocked:
+        next_remaining: list[tuple[float, float]] = []
+        for start, end in remaining:
+            if block_end <= start or block_start >= end:
+                next_remaining.append((start, end))
+                continue
+            if start < block_start:
+                next_remaining.append((start, min(end, block_start)))
+            if end > block_end:
+                next_remaining.append((max(start, block_end), end))
+        remaining = next_remaining
+    return [
+        (start, end)
+        for start, end in remaining
+        if end - start > 1e-6
+    ]
+
+
+def _spatial_broll_coverage_windows(
+    manifests: Sequence[tuple[str, Path, dict[str, Any]]],
+) -> list[tuple[float, float]]:
+    windows: list[tuple[float, float]] = []
+    for stage, _manifest_path, payload in manifests:
+        if stage != "broll":
+            continue
+        assets = payload.get("assets")
+        if not isinstance(assets, list):
+            continue
+        for asset in assets:
+            if not isinstance(asset, dict):
+                continue
+            if asset.get("approved") is False:
+                continue
+            window = _finite_window(
+                asset.get("start_sec"),
+                asset.get("end_sec"),
+            )
+            if window is None:
+                continue
+            meta = asset.get("meta")
+            meta_dict = meta if isinstance(meta, dict) else {}
+            screen_zone = str(
+                asset.get("screen_zone")
+                or meta_dict.get("screen_zone")
+                or ""
+            ).strip().casefold()
+            covers_v1 = bool(
+                screen_zone == "fullscreen"
+                or meta_dict.get("pip_narrator")
+                or meta_dict.get("fullscreen")
+            )
+            if covers_v1:
+                windows.append(window)
+    return windows
+
+
+def _spatial_items(
+    manifests: Sequence[tuple[str, Path, dict[str, Any]]],
+    segments: Sequence[Any],
+    caption_position: str,
+    caption_windows: Sequence[tuple[float, float]],
+    *,
+    hide_v1: bool = False,
+) -> list[tuple[str, float, float, tuple[float, float, float, float]]]:
+    items: list[tuple[str, float, float, tuple[float, float, float, float]]] = []
+    caption_rect = _SPATIAL_CAPTION_BANDS.get(
+        caption_position,
+        _SPATIAL_CAPTION_BANDS["bottom"],
+    )
+    for start, end in caption_windows:
+        items.append(("caption", start, end, caption_rect))
+    coverage_windows = _spatial_broll_coverage_windows(manifests)
+    for stage, _manifest_path, payload in manifests:
+        if stage not in {"broll", "shorts", "motion"}:
+            continue
+        assets = payload.get("assets")
+        if not isinstance(assets, list):
+            continue
+        for asset in assets:
+            if not isinstance(asset, dict):
+                continue
+            if asset.get("approved") is False:
+                continue
+            window = _finite_window(
+                asset.get("start_sec"),
+                asset.get("end_sec"),
+            )
+            if window is None:
+                continue
+            meta = asset.get("meta")
+            meta_dict = meta if isinstance(meta, dict) else {}
+            role = str(meta_dict.get("role") or "").strip().casefold()
+            asset_id = str(asset.get("asset_id") or "").casefold()
+            is_pip = bool(
+                meta_dict.get("pip_narrator")
+                or meta_dict.get("face_pip")
+                or meta_dict.get("pip")
+                or role in {"face_pip", "narrator_pip", "pip_narrator"}
+                or "facepip" in asset_id
+                or "face_pip" in asset_id
+            )
+            if is_pip:
+                corner = str(
+                    meta_dict.get("pip_corner")
+                    or meta_dict.get("corner")
+                    or asset.get("screen_zone")
+                    or "top_right"
+                ).strip().casefold().replace("-", "_")
+                if corner == "top":
+                    corner = "top_right"
+                if corner not in _SPATIAL_PIP_RECTS:
+                    corner = "top_right"
+                items.append(
+                    (
+                        "pip",
+                        window[0],
+                        window[1],
+                        _SPATIAL_PIP_RECTS[corner],
+                    )
+                )
+                continue
+            if stage != "motion":
+                continue
+            zone = _spatial_zone_for_mograph(asset)
+            if zone not in _SPATIAL_ZONE_RECTS:
+                zone = "center"
+            items.append(
+                (
+                    "mograph",
+                    window[0],
+                    window[1],
+                    _SPATIAL_ZONE_RECTS[zone],
+                )
+            )
+    for segment in segments:
+        if isinstance(segment, dict):
+            has_face = bool(segment.get("has_face"))
+            is_screen = bool(segment.get("is_screen_recording"))
+            in_corner = bool(segment.get("in_corner"))
+            raw_start = segment.get("start_sec")
+            raw_end = segment.get("end_sec")
+            cx = segment.get("cx", 0.5)
+            cy = segment.get("cy", 0.5)
+            bw = segment.get("bw", 0.22)
+            bh = segment.get("bh", 0.30)
+        else:
+            has_face = bool(getattr(segment, "has_face", False))
+            is_screen = bool(
+                getattr(segment, "is_screen_recording", False)
+            )
+            in_corner = bool(getattr(segment, "in_corner", False))
+            raw_start = getattr(segment, "start_sec", None)
+            raw_end = getattr(segment, "end_sec", None)
+            cx = getattr(segment, "cx", 0.5)
+            cy = getattr(segment, "cy", 0.5)
+            bw = getattr(segment, "bw", 0.22)
+            bh = getattr(segment, "bh", 0.30)
+        if not has_face or is_screen or in_corner or hide_v1:
+            continue
+        window = _finite_window(raw_start, raw_end)
+        if window is None:
+            continue
+        face_windows = _spatial_subtract_windows(
+            window,
+            coverage_windows,
+        )
+        if not face_windows:
+            continue
+        try:
+            center_x = float(cx)
+            center_y = float(cy)
+            box_w = float(bw)
+            box_h = float(bh)
+        except (TypeError, ValueError):
+            continue
+        if not all(
+            math.isfinite(value)
+            for value in (center_x, center_y, box_w, box_h)
+        ):
+            continue
+        if box_w <= 0.0:
+            box_w = 0.22
+        if box_h <= 0.0:
+            box_h = 0.30
+        face_rect = _normalized_spatial_rect(
+            center_x - box_w / 2.0,
+            center_y - box_h / 2.0,
+            center_x + box_w / 2.0,
+            center_y + box_h / 2.0,
+        )
+        for face_start, face_end in face_windows:
+            items.append(("face", face_start, face_end, face_rect))
+    return items
+
+
+def check_spatial_collisions(
+    job_state: Any,
+    kdenlive_root: Any,
+    *,
+    manifests: Sequence[tuple[str, Path, dict[str, Any]]] | None = None,
+    bases: Sequence[Path] | None = None,
+    caption_position: str | None = None,
+) -> list[str]:
+    """Return deterministic ``spatial_collision:*`` codes for a project."""
+    root, kdenlive_path = _spatial_root(kdenlive_root)
+    if root is None:
+        return []
+    job, job_path = _spatial_job_payload(job_state)
+    resolved_bases = (
+        [Path(base).expanduser().resolve() for base in bases]
+        if bases is not None
+        else _spatial_resolve_bases(job, job_path, kdenlive_path)
+    )
+    loaded_manifests = _spatial_manifests_payload(
+        job,
+        job_path,
+        resolved_bases,
+        manifests,
+    )
+    scene_job_path = (
+        job_path
+        if job_path is not None
+        else resolved_bases[0] / "job_state.json"
+    )
+    segments = _load_scene_segments(job, scene_job_path, resolved_bases)
+    resolved_position, caption_windows = _spatial_caption_position(
+        job,
+        loaded_manifests,
+        resolved_bases,
+        caption_position,
+    )
+    items = _spatial_items(
+        loaded_manifests,
+        segments,
+        resolved_position,
+        caption_windows,
+        hide_v1=bool(job.get("hide_v1")),
+    )
+    collisions: set[str] = set()
+    for index, left in enumerate(items):
+        left_kind, left_start, left_end, left_rect = left
+        for right in items[index + 1 :]:
+            right_kind, right_start, right_end, right_rect = right
+            if left_kind == right_kind:
+                continue
+            overlap_start = max(left_start, right_start)
+            overlap_end = min(left_end, right_end)
+            if overlap_end - overlap_start <= 1e-6:
+                continue
+            if not _spatial_rects_collide(left_rect, right_rect):
+                continue
+            collisions.add(
+                f"spatial_collision:{left_kind}:{right_kind}:"
+                f"{overlap_start:.3f}"
+            )
+    return sorted(collisions)
+
+
 def _short_framing_checks(
     root: ET.Element | None,
     *,
@@ -537,7 +1525,8 @@ def _short_framing_checks(
     cover qtblend wide enough (``rect_w >= canvas_h * src_w /
     src_h * 0.90``) -- partial-height cover rects (legitimate
     split-screen presenter) never trigger it. Double crop:
-    ``>= 2`` simultaneous qtblends or ``rect_w > 4 * canvas_w``.
+    ``>= 2`` simultaneous qtblends or an oversized cover combined
+    with ``avfilter.crop`` (``rect_w > 4 * canvas_w``).
     """
     if root is None:
         return False, False
@@ -573,8 +1562,9 @@ def _short_framing_checks(
             probed[key] = None
             if kdenlive_dir is not None and local.is_file():
                 try:
-                    probe = probe_media(local)
-                    probed[key] = (int(probe.width), int(probe.height))
+                    _size, _hash, probe = load_kdenlive_asset_metadata(local)
+                    if probe is not None:
+                        probed[key] = (int(probe.width), int(probe.height))
                 except Exception:  # noqa: BLE001 - dims are best-effort
                     probed[key] = None
         return probed[key]
@@ -592,7 +1582,13 @@ def _short_framing_checks(
                 parsed = _rect_values(_xml_filter_property(item, "rect"))
                 if parsed is not None:
                     rects.append(parsed)
-        if len(rects) >= 2 or any(rect_w > 4.0 * canvas_w for _x, _y, rect_w, _h in rects):
+        if len(rects) >= 2 or (
+            has_crop
+            and any(
+                rect_w > 4.0 * canvas_w
+                for _x, _y, rect_w, _h in rects
+            )
+        ):
             double_crop = True
         if not has_crop:
             continue
@@ -704,11 +1700,12 @@ def _dark_channel_stats(
     covered = sum(end - start for start, end in merged)
     gaps = 0
     cursor = 0.0
+    gap_tolerance = 1e-4
     for start, end in merged:
-        if start > cursor + 1e-9:
+        if start > cursor + gap_tolerance:
             gaps += 1
         cursor = max(cursor, end)
-    if cursor < span - 1e-9:
+    if cursor < span - gap_tolerance:
         gaps += 1
     return covered / span * 100.0, gaps
 
@@ -1469,7 +2466,10 @@ def _unplanned_v2_overlay_at_zero(
     allowed_paths: set[str] = set()
     shorts_stage_has_assets = False
     for stage, manifest_path, payload in manifests:
-        if stage not in {"broll", "shorts"} or not isinstance(payload, dict):
+        if (
+            stage not in {"broll", "shorts", "motion"}
+            or not isinstance(payload, dict)
+        ):
             continue
         assets = payload.get("assets")
         if not isinstance(assets, list):
@@ -1817,6 +2817,15 @@ def validate_final_project(
             "user_filters_with_internal_added_237: "
             f"{bad_filters if bad_filters >= 0 else 'unparseable'}"
         )
+    producer_integrity_errors = _xml_resource_integrity_errors(
+        root,
+        kdenlive.parent,
+    )
+    resource_integrity_ok = not producer_integrity_errors
+    errors.extend(producer_integrity_errors)
+    av_duration_errors = _av_duration_drift_errors(root)
+    av_sync_ok = not av_duration_errors
+    errors.extend(av_duration_errors)
 
     subtitle_file = ""
     if kdenlive_report is not None:
@@ -1922,6 +2931,7 @@ def validate_final_project(
                 continue
             if rel_parts[:1] in {
                 ("broll_pool",),
+                ("broll_source_slices",),
                 ("audio_pool",),
                 ("cache",),
             } or rel_parts[:2] in {
@@ -2041,11 +3051,22 @@ def validate_final_project(
     )
     errors.extend(subtitle_checks["errors"])
     warnings.extend(subtitle_checks["warnings"])
+    scene_segments = _load_scene_segments(job, job_path, _editorial_bases)
     editorial_checks = _editorial_checks(
         manifests,
         _editorial_bases,
-        scene_segments=_load_scene_segments(job, job_path, _editorial_bases),
+        scene_segments=scene_segments,
     )
+    spatial_collisions = check_spatial_collisions(
+        job,
+        root,
+        manifests=manifests,
+        bases=_editorial_bases,
+    )
+    editorial_checks["spatial_collisions"] = list(spatial_collisions)
+    if spatial_collisions:
+        warnings.extend(spatial_collisions)
+        errors.extend(spatial_collisions)
     if editorial_checks["motion_missing_alpha"]:
         warnings.append("motion_webm_missing_alpha")
     if editorial_checks.get("cross_stage_duplicate_sources"):
@@ -2079,11 +3100,14 @@ def validate_final_project(
         job_ok
         and kdenlive_ok
         and internal_added_ok
+        and resource_integrity_ok
+        and av_sync_ok
         and files_ok
         and mp4_ok
         and not editorial_checks["short_double_crop_detected"]
         and not editorial_checks["short_letterbox_crop_detected"]
         and not _dark_blocked
+        and not spatial_collisions
         and not timeline_sync["sync_errors"]
         and not subtitle_checks["errors"]
         and not (strict_editorial and editorial_checks["motion_missing_alpha"])
@@ -2107,6 +3131,12 @@ def validate_final_project(
         "kdenlive_validation": kdenlive_report,
         "internal_added_user_filters": bad_filters,
         "internal_added_ok": internal_added_ok,
+        "producer_integrity_errors": producer_integrity_errors,
+        "resource_integrity_ok": resource_integrity_ok,
+        "av_duration_errors": av_duration_errors,
+        "av_sync_ok": av_sync_ok,
+        "spatial_collisions": spatial_collisions,
+        "spatial_collisions_count": len(spatial_collisions),
         "referenced_files_checked": checked,
         "missing_files": missing,
         "missing_files_count": len(missing),
@@ -2196,6 +3226,11 @@ def build_validation_summary(result: dict[str, Any]) -> dict[str, Any]:
         "dark_channel_coverage_pct": checks.get("dark_channel_coverage_pct"),
         "dark_channel_black_gaps": checks.get("dark_channel_black_gaps"),
         "short_double_crop_detected": checks.get("short_double_crop_detected"),
+        "spatial_collisions": result.get("spatial_collisions", []),
+        "spatial_collisions_count": result.get(
+            "spatial_collisions_count",
+            len(result.get("spatial_collisions") or []),
+        ),
         "report_path": result.get("report_path"),
         "credits_path": result.get("credits_path"),
     }

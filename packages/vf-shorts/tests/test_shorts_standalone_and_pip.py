@@ -397,8 +397,8 @@ def test_broll_with_face_pip_uses_v2_broll_and_v4_face_fallback(
     assert rect["width"] < 1080 and rect["height"] < 1920
     assert tracks["V2"]["clips"][0]["transform_keyframes"][0]["height"] == 1920
     raw = Path(result.kdenlive_path).read_text(encoding="utf-8")
-    assert "V4 Motion" in raw
-    assert "V3 PiP" not in raw
+    assert "V4 PiP" in raw
+    assert "V3 Motion" not in raw
     short_job = read_json_model(Path(result.job_state_path), JobState)
     manifest = read_json_model(
         Path(short_job.manifests["shorts"]),
@@ -1604,7 +1604,7 @@ def test_short_output_dir_collides_with_parent_job_is_rejected(
     assert sorted(path.name for path in parent.iterdir()) == before
 
 
-def test_screen_speaker_split_without_screen_segments_keeps_v2_crop(
+def test_screen_speaker_split_without_screen_segments_degrades_to_full_face(
     tmp_path: Path,
 ) -> None:
     from vf_core.scene_map import SceneMap, SceneSegment
@@ -1665,7 +1665,16 @@ def test_screen_speaker_split_without_screen_segments_keeps_v2_crop(
         track_face=False,
         short_name="short_no_screen",
     )
-    assert "screen_speaker_split_no_screen_segments_used_screen_crop" in result.warnings
+    assert result.layout == "full_face"
+    assert result.effective_layout == "full_face"
+    assert (
+        "screen_speaker_split_no_screen_segments_used_screen_crop"
+        not in result.warnings
+    )
+    assert (
+        "screen_speaker_split_degraded_to_full_face"
+        in result.layout_notes
+    )
     payload = json.loads(
         Path(result.base_timeline_path).read_text(encoding="utf-8")
     )
@@ -1674,39 +1683,17 @@ def test_screen_speaker_split_without_screen_segments_keeps_v2_crop(
         for track in payload["tracks"]
         if track["kind"] == "video"
     }
+    assert "V2" not in tracks
     v1 = tracks["V1"]["clips"]
-    v2 = tracks["V2"]["clips"]
     assert v1
-    assert v2
     for clip in v1:
-        assert clip.get("crop") is not None
-        rect = clip["transform_keyframes"][0]
-        assert (
-            rect["x"],
-            rect["y"],
-            rect["width"],
-            rect["height"],
-        ) == (0, 0, 1080, 960)
-    for clip in v2:
         assert clip.get("crop") is None
         rect = clip["transform_keyframes"][0]
-        assert (
-            rect["x"],
-            rect["y"],
-            rect["width"],
-            rect["height"],
-        ) == (0, 960, 1080, 960)
+        assert rect["width"] >= 1080
+        assert rect["height"] == 1920
     assert validate_kdenlive_file(Path(result.kdenlive_path))["ok"] is True
     raw = Path(result.kdenlive_path).read_text(encoding="utf-8")
-    assert "avfilter.crop" in raw
-    assert "=0 0 1080 960" in raw
-    from vf_core.results_audit import audit_kdenlive_xml
-
-    xml_codes = {
-        str(item.get("code") or "")
-        for item in audit_kdenlive_xml(Path(result.kdenlive_path))
-    }
-    assert "split_screen_missing_crop" not in xml_codes
+    assert "avfilter.crop" not in raw
 
 
 def test_broll_with_face_pip_uses_closer_centered_crop_and_drawbox_border(

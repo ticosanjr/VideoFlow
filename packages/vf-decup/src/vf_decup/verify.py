@@ -9,11 +9,13 @@ import threading
 import time
 from bisect import bisect_left
 from collections.abc import Callable, Sequence
+from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 from vf_core.ctc_utils import fold_text_for_ctc
+from vf_core.decup_guards import is_cough_or_vocal_noise_clip
 from vf_core.workspace import write_text_atomic
 
 from . import asr, models
@@ -24,6 +26,9 @@ from .acoustic import (
     estimate_noise_floor_db,
     find_true_runs,
 )
+from .graph import _VOCAL_NOISE_TOKENS as _GRAPH_VOCAL_NOISE_TOKENS
+from .graph import STOPWORDS as _GRAPH_STOPWORDS
+from .graph import _is_enumeration_pair
 from .models import (
     SAMPLE_RATE,
     CutPlan,
@@ -1478,9 +1483,383 @@ def _append_ngram_heard_repetitions(
         items.append(item)
 
 
+_PARAPHRASE_STOPWORDS = (
+    _GRAPH_STOPWORDS
+    | _STUTTER_STOPWORDS
+    | frozenset(
+        {
+            "pra",
+            "pro",
+            "ai",
+            "ne",
+            "ta",
+            "vai",
+            "vao",
+            "foi",
+            "sao",
+            "ser",
+            "estar",
+            "ter",
+            "tem",
+            "fazer",
+            "pode",
+            "quer",
+            "voce",
+            "voces",
+            "aqui",
+            "ali",
+            "la",
+            "nao",
+            "sim",
+            "um",
+            "uma",
+            "uns",
+            "umas",
+            "seu",
+            "sua",
+            "seus",
+            "suas",
+            "meu",
+            "minha",
+            "nosso",
+            "nossa",
+            "pelo",
+            "pela",
+            "pelos",
+            "pelas",
+            "para",
+            "por",
+            "com",
+            "sem",
+            "que",
+            "como",
+            "quando",
+            "onde",
+            "porque",
+            "entao",
+            "tambem",
+            "ja",
+            "so",
+            "mais",
+            "muito",
+            "bem",
+            "tudo",
+            "nada",
+            "isso",
+            "esse",
+            "essa",
+            "este",
+            "esta",
+            "eu",
+            "ele",
+            "ela",
+            "gente",
+            "tipo",
+            "coisa",
+            "coisas",
+        }
+    )
+)
+_PARAPHRASE_CONTRASTS = (
+    (("de", "um", "lado"), ("de", "outro")),
+    (("por", "um", "lado"), ("por", "outro")),
+    (("nao", "so"), ("mas", "tambem")),
+    (("nao", "apenas"), ("mas", "tambem")),
+)
+
+
+def _paraphrase_token_match(left: str, right: str) -> bool:
+    if left == right:
+        return True
+    if len(left) >= 4 and len(right) >= 4:
+        if left[:5] == right[:5] and min(len(left), len(right)) >= 5:
+            return True
+        if SequenceMatcher(None, left, right).ratio() >= 0.78:
+            return True
+    return False
+
+
+def _paraphrase_content_tokens(tokens: Sequence[str]) -> list[str]:
+    return [
+        token
+        for token in tokens
+        if len(token) >= 2
+        and token not in _PARAPHRASE_STOPWORDS
+        and token not in _GRAPH_VOCAL_NOISE_TOKENS
+    ]
+
+
+def _paraphrase_excluded(
+    left_tokens: Sequence[str],
+    right_tokens: Sequence[str],
+) -> bool:
+    if _is_enumeration_pair(list(left_tokens), list(right_tokens)):
+        return True
+    joined = " " + " ".join([*left_tokens, *right_tokens]) + " "
+    for left_pattern, right_pattern in _PARAPHRASE_CONTRASTS:
+        left_text = " " + " ".join(left_pattern) + " "
+        right_text = " " + " ".join(right_pattern) + " "
+        if left_text in joined and right_text in joined:
+            return True
+    return False
+
+
+def _paraphrase_score(
+    left_tokens: Sequence[str],
+    right_tokens: Sequence[str],
+    left_content: Sequence[str],
+    right_content: Sequence[str],
+) -> float:
+    if not left_content or not right_content:
+        return 0.0
+    matched_left = sum(
+        1
+        for token in left_content
+        if any(_paraphrase_token_match(token, other) for other in right_content)
+    )
+    matched_right = sum(
+        1
+        for token in right_content
+        if any(_paraphrase_token_match(token, other) for other in left_content)
+    )
+    if min(matched_left, matched_right) < 2:
+        return 0.0
+    exact_ratio = SequenceMatcher(
+        None,
+        " ".join(left_tokens),
+        " ".join(right_tokens),
+        autojunk=False,
+    ).ratio()
+    overlap_ratio = (
+        2.0
+        * min(matched_left, matched_right)
+        / max(1, len(left_content) + len(right_content))
+    )
+    min_overlap = min(matched_left, matched_right) / max(
+        1, min(len(left_content), len(right_content))
+    )
+    return max(exact_ratio, overlap_ratio, min_overlap)
+
+
+def _append_paraphrase_heard_repetitions(
+    items: list[dict[str, object]],
+    heard: Sequence[dict[str, object]],
+    flat_tokens: Sequence[str],
+    plan: CutPlan,
+    edit_ranges: Sequence[tuple[float, float, str]],
+    confirmed_values: Sequence[object],
+) -> None:
+    total = len(flat_tokens)
+    if total < 6:
+        return
+    starts = [
+        float(item.get("start_sec", 0.0) or 0.0)
+        for item in heard
+    ]
+    ends = [
+        float(
+            item.get(
+                "end_sec",
+                item.get("start_sec", 0.0) or 0.0,
+            )
+            or item.get("start_sec", 0.0)
+            or 0.0
+        )
+        for item in heard
+    ]
+    used: set[int] = set()
+    for left_start_index in range(total):
+        if left_start_index in used:
+            continue
+        if not flat_tokens[left_start_index]:
+            continue
+        best: tuple[float, int, int, int, int] | None = None
+        max_left_len = min(10, total - left_start_index)
+        for left_len in range(3, max_left_len + 1):
+            left_slice = flat_tokens[
+                left_start_index : left_start_index + left_len
+            ]
+            if any(not token for token in left_slice):
+                continue
+            left_content = _paraphrase_content_tokens(left_slice)
+            if len(left_content) < 2:
+                continue
+            left_time = starts[left_start_index]
+            for right_start_index in range(
+                left_start_index + left_len,
+                total,
+            ):
+                if starts[right_start_index] - left_time > 20.0:
+                    break
+                if right_start_index in used:
+                    continue
+                max_right_len = min(10, total - right_start_index)
+                for right_len in range(3, max_right_len + 1):
+                    right_slice = flat_tokens[
+                        right_start_index : right_start_index + right_len
+                    ]
+                    if any(not token for token in right_slice):
+                        continue
+                    if left_slice == right_slice:
+                        continue
+                    right_content = _paraphrase_content_tokens(right_slice)
+                    if len(right_content) < 2:
+                        continue
+                    if _paraphrase_excluded(left_slice, right_slice):
+                        continue
+                    score = _paraphrase_score(
+                        left_slice,
+                        right_slice,
+                        left_content,
+                        right_content,
+                    )
+                    if score + 1e-9 < 0.65:
+                        continue
+                    candidate = (
+                        score,
+                        left_len,
+                        right_start_index,
+                        right_len,
+                        left_start_index,
+                    )
+                    if best is None or candidate[0] > best[0]:
+                        best = candidate
+                        break
+        if best is None:
+            continue
+        score, left_len, right_start_index, right_len, _ = best
+        left_end_index = left_start_index + left_len - 1
+        right_end_index = right_start_index + right_len - 1
+        left_phrase = " ".join(
+            str(heard[index].get("word", ""))
+            for index in range(left_start_index, left_end_index + 1)
+        )
+        right_phrase = " ".join(
+            str(heard[index].get("word", ""))
+            for index in range(right_start_index, right_end_index + 1)
+        )
+        right_start = starts[right_start_index]
+        right_end = max(ends[right_end_index], right_start)
+        left_start = starts[left_start_index]
+        left_end = max(ends[left_end_index], left_start + 0.02)
+        item = _heard_item(
+            items,
+            edit_ranges,
+            confirmed_values,
+            "paraphrase_repeat",
+            right_phrase,
+            right_start,
+            right_start,
+            right_end,
+            plan=plan,
+        )
+        source_fields = _source_range_payload(plan, left_start, left_end)
+        item.update(source_fields)
+        item["discard_range_suggestion"] = [
+            float(source_fields["source_start_sec"]),
+            float(source_fields["source_end_sec"]),
+        ]
+        item["suggested_action"] = {
+            "action": "discard_range",
+            "reason": "paraphrase_repeat",
+            "safe": True,
+            **source_fields,
+        }
+        item["similarity"] = round(float(score), 3)
+        item["left_words"] = left_phrase
+        item["right_words"] = right_phrase
+        item["snippet"] = f"{left_phrase} | {right_phrase}"
+        items.append(item)
+        used.update(range(left_start_index, left_end_index + 1))
+        used.update(range(right_start_index, right_end_index + 1))
+
+
+def _append_transient_heard_items(
+    items: list[dict[str, object]],
+    plan: CutPlan,
+    graph: WordGraph,
+    edit_ranges: Sequence[tuple[float, float, str]],
+    confirmed_values: Sequence[object],
+) -> None:
+    dropped_clips = set(plan.dropped_clip_ids)
+    dropped_words = set(plan.dropped_word_ids)
+    words_by_clip: dict[int, list[Any]] = {}
+    for word in graph.words:
+        words_by_clip.setdefault(int(word.clip_id), []).append(word)
+    for clip in graph.clips:
+        if clip.clip_id in dropped_clips:
+            continue
+        clip_nodes = words_by_clip.get(int(clip.clip_id), [])
+        if clip.kind == "speech" and clip_nodes and all(
+            word.word_id in dropped_words or word.dropped
+            for word in clip_nodes
+        ):
+            continue
+        if not is_cough_or_vocal_noise_clip(clip, None):
+            continue
+        overlapping_segment = next(
+            (
+                segment
+                for segment in plan.segments
+                if segment.audio_source_in_sample < clip.end_sample
+                and segment.audio_source_out_sample > clip.start_sample
+            ),
+            None,
+        )
+        if overlapping_segment is None:
+            continue
+        overlap_start = max(
+            clip.start_sample,
+            overlapping_segment.audio_source_in_sample,
+        )
+        overlap_end = min(
+            clip.end_sample,
+            overlapping_segment.audio_source_out_sample,
+        )
+        if overlap_end <= overlap_start:
+            continue
+        edit_start = (
+            overlapping_segment.audio_timeline_in_sample / SAMPLE_RATE
+            + (overlap_start - overlapping_segment.audio_source_in_sample)
+            / SAMPLE_RATE
+        )
+        edit_end = edit_start + (overlap_end - overlap_start) / SAMPLE_RATE
+        total_edit = sum(max(0.0, end - start) for start, end, _ in edit_ranges)
+        if total_edit <= 0.0 or total_edit - (edit_end - edit_start) <= 1e-6:
+            # Never propose discarding the only remaining timeline content.
+            continue
+        phrase = clip.text.strip() or "[transiente não verbal]"
+        item = _heard_item(
+            items,
+            edit_ranges,
+            confirmed_values,
+            "non_verbal_transient",
+            phrase,
+            edit_start,
+            edit_start,
+            edit_end,
+            plan=plan,
+        )
+        source_fields = _source_range_payload(plan, edit_start, edit_end)
+        item.update(source_fields)
+        item["discard_range_suggestion"] = [
+            float(source_fields["source_start_sec"]),
+            float(source_fields["source_end_sec"]),
+        ]
+        item["suggested_action"] = {
+            "action": "discard_range",
+            "reason": "non_verbal_transient",
+            "safe": True,
+            **source_fields,
+        }
+        items.append(item)
+
+
 def _heard_repetitions(
     heard: Sequence[dict[str, object]],
     plan: CutPlan,
+    *,
+    graph: WordGraph | None = None,
 ) -> list[dict[str, object]]:
     items: list[dict[str, object]] = []
     tokens = [_tokens(str(item.get("word", ""))) for item in heard]
@@ -1504,6 +1883,22 @@ def _heard_repetitions(
             edit_ranges,
             confirmed_values,
             ngram_size,
+        )
+    _append_paraphrase_heard_repetitions(
+        items,
+        heard,
+        flat_tokens,
+        plan,
+        edit_ranges,
+        confirmed_values,
+    )
+    if graph is not None:
+        _append_transient_heard_items(
+            items,
+            plan,
+            graph,
+            edit_ranges,
+            confirmed_values,
         )
     return items
 
@@ -1634,7 +2029,7 @@ def run_read_only_verify(
     finally:
         if not keep_loaded:
             asr.unload_asr_models()
-    repetitions = _heard_repetitions(heard, plan)
+    repetitions = _heard_repetitions(heard, plan, graph=graph)
     elapsed = time.perf_counter() - started
 
     report_path = work / "verify_report.json"

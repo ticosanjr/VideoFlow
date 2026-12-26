@@ -743,8 +743,8 @@ def test_video_z_order_pip_below_motion_and_transitions_follow_order(
     assert video_order == [
         "V1 Principal",
         "V2 B-Roll",
-        "V3 PiP",
-        "V4 Motion",
+        "V3 Motion",
+        "V4 PiP",
     ]
     transitions = sequence.findall("transition")
     b_by_track: dict[str, int] = {}
@@ -757,8 +757,8 @@ def test_video_z_order_pip_below_motion_and_transitions_follow_order(
     assert (
         b_by_track["V1 Principal"]
         < b_by_track["V2 B-Roll"]
-        < b_by_track["V3 PiP"]
-        < b_by_track["V4 Motion"]
+        < b_by_track["V3 Motion"]
+        < b_by_track["V4 PiP"]
     )
 
 
@@ -859,8 +859,8 @@ def test_full_broll_pip_hides_v1_and_keeps_continuous_pip_with_dwell(
     assert v1_playlist is not None
     assert v1_playlist.findall("entry") == []
 
-    assert "V3 PiP" in names
-    pip_tractor = names["V3 PiP"]
+    assert "V4 PiP" in names
+    pip_tractor = names["V4 PiP"]
     pip_playlist_id = pip_tractor.find("track").get("producer")
     pip_playlist = root.find(f"playlist[@id='{pip_playlist_id}']")
     assert pip_playlist is not None
@@ -1327,3 +1327,349 @@ def test_audio_pipeline_tiled_music_segments_have_local_ducking(
         values = [float(part.split("=", 1)[1]) for part in parts]
         assert min(values) <= -27.9
         assert any(value > -27.9 for value in values)
+
+
+# ---------------------------------------------------------------------------
+# 8. Strict producer integrity, A/V drift and spatial anti-collision
+# ---------------------------------------------------------------------------
+
+
+def test_validator_rejects_missing_resource_bounds_and_av_drift(
+    tmp_path: Path,
+) -> None:
+    from vf_core.validator import validate_final_project
+
+    base, base_path = _base_timeline(tmp_path, duration_sec=6.0)
+    source = Path(base.source_video)
+    _job, job_path = _create_job(
+        tmp_path,
+        base_path=base_path,
+        source=source,
+        manifests={},
+    )
+    output = tmp_path / "valid.kdenlive"
+    compile_envelope_kdenlive(job_path, output)
+    valid = validate_final_project(output, job_path, write_reports=False)
+    assert valid["ok"] is True, valid["errors"]
+    assert valid["resource_integrity_ok"] is True
+    assert valid["av_sync_ok"] is True
+
+    root = ET.parse(output).getroot()
+    chain = root.find(".//chain")
+    assert chain is not None
+    chain_id = str(chain.get("id") or "")
+    resource_prop = next(
+        prop
+        for prop in chain.findall("property")
+        if prop.get("name") == "resource"
+    )
+    empty = tmp_path / "empty_asset.mp4"
+    empty.write_bytes(b"")
+    resource_prop.text = str(empty)
+    entry = root.find(f".//playlist/entry[@producer='{chain_id}']")
+    assert entry is not None
+    entry.set("out", "00:00:59.000")
+    audio_tractor = next(
+        tractor
+        for tractor in root.findall("tractor")
+        if _props(tractor).get("kdenlive:audio_track") == "1"
+    )
+    audio_track = audio_tractor.find("track")
+    assert audio_track is not None
+    audio_playlist = root.find(
+        f"playlist[@id='{audio_track.get('producer')}']"
+    )
+    assert audio_playlist is not None
+    audio_entry = audio_playlist.find("entry")
+    assert audio_entry is not None
+    audio_entry.set("out", "00:00:01.000")
+    broken = tmp_path / "broken_integrity.kdenlive"
+    ET.ElementTree(root).write(broken, encoding="utf-8", xml_declaration=True)
+
+    result = validate_final_project(broken, job_path, write_reports=False)
+    assert result["ok"] is False
+    errors = result["errors"]
+    assert any("missing_or_empty_resource" in item for item in errors)
+    assert any("entry_out_of_producer_bounds" in item for item in errors)
+    assert any("av_duration_drift" in item for item in errors)
+
+
+def test_validator_spatial_collisions_detect_caption_mograph_pip_and_face(
+    tmp_path: Path,
+) -> None:
+    from vf_core.validator import check_spatial_collisions
+
+    motion_file = tmp_path / "card.webm"
+    motion_file.write_bytes(b"card")
+    pip_file = tmp_path / "facepip.mp4"
+    pip_file.write_bytes(b"pip")
+    caption_file = tmp_path / "captions.ass"
+    caption_file.write_text("", encoding="utf-8")
+    motion_manifest = _manifest(
+        stage="motion",
+        source=motion_file,
+        assets=[
+            AssetEntry(
+                asset_id="card_bottom",
+                stage="motion",
+                kind="video",
+                path=str(motion_file),
+                start_sec=1.0,
+                end_sec=3.0,
+                duration_sec=2.0,
+                z_hint=20,
+                screen_zone="bottom",
+                meta={"template": "lower_third"},
+            ),
+            AssetEntry(
+                asset_id="card_top_right",
+                stage="motion",
+                kind="video",
+                path=str(motion_file),
+                start_sec=1.0,
+                end_sec=3.0,
+                duration_sec=2.0,
+                z_hint=20,
+                meta={"template": "quote_card", "dock": "top_right"},
+            ),
+        ],
+    )
+    broll_manifest = _manifest(
+        stage="broll",
+        source=pip_file,
+        assets=[
+            AssetEntry(
+                asset_id="face_pip",
+                stage="broll",
+                kind="video",
+                path=str(pip_file),
+                start_sec=1.0,
+                end_sec=3.0,
+                duration_sec=2.0,
+                z_hint=35,
+                meta={"role": "face_pip", "pip_corner": "top_right"},
+            )
+        ],
+    )
+    captions_manifest = _manifest(
+        stage="captions",
+        source=caption_file,
+        assets=[
+            AssetEntry(
+                asset_id="captions_ass",
+                stage="captions",
+                kind="subtitle",
+                path=str(caption_file),
+                start_sec=1.0,
+                end_sec=3.0,
+                duration_sec=2.0,
+                z_hint=40,
+            )
+        ],
+    )
+    motion_path = _write_manifest(
+        tmp_path,
+        "motion.json",
+        motion_manifest,
+    )
+    broll_path = _write_manifest(
+        tmp_path,
+        "broll.json",
+        broll_manifest,
+    )
+    captions_path = _write_manifest(
+        tmp_path,
+        "captions.json",
+        captions_manifest,
+    )
+    scene_path = tmp_path / "_dados" / "state" / "scene_map.json"
+    scene_path.parent.mkdir(parents=True, exist_ok=True)
+    scene_path.write_text(
+        json.dumps(
+            {
+                "segments": [
+                    {
+                        "start_sec": 1.0,
+                        "end_sec": 3.0,
+                        "cx": 0.5,
+                        "cy": 0.86,
+                        "bw": 0.3,
+                        "bh": 0.2,
+                        "has_face": True,
+                        "is_screen_recording": False,
+                        "in_corner": False,
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    root = ET.fromstring(
+        '<mlt><profile frame_rate_num="30" frame_rate_den="1" '
+        'width="1280" height="720"/></mlt>'
+    )
+    job = {
+        "project_dir": str(tmp_path),
+        "caption_position": "bottom",
+        "manifests": {
+            "motion": str(motion_path),
+            "broll": str(broll_path),
+            "captions": str(captions_path),
+        },
+    }
+    collisions = check_spatial_collisions(job, root)
+    assert any(
+        "caption" in item and "mograph" in item
+        for item in collisions
+    )
+    assert any(
+        "pip" in item and "mograph" in item
+        for item in collisions
+    )
+    assert any("face" in item for item in collisions)
+    assert all(item.startswith("spatial_collision:") for item in collisions)
+
+
+# ---------------------------------------------------------------------------
+# 9. QA real pixel metrics (black/letterbox/frozen) and qa_metrics.json
+# ---------------------------------------------------------------------------
+
+
+def _qa_fake_project(tmp_path: Path) -> Path:
+    project = tmp_path / "project.kdenlive"
+    project.write_text("<mlt/>", encoding="utf-8")
+    return project
+
+
+def _qa_letterbox_array():
+    import numpy as _np
+
+    arr = _np.full((120, 200, 3), 120, dtype=_np.uint8)
+    arr[:10, :, :] = 0
+    arr[-10:, :, :] = 0
+    arr[10:-10, :, 0] = _np.linspace(
+        20,
+        220,
+        200,
+        dtype=_np.uint8,
+    )
+    return arr
+
+
+def _qa_textured_array():
+    import numpy as _np
+
+    arr = _np.zeros((120, 200, 3), dtype=_np.uint8)
+    arr[:, :, 0] = _np.linspace(20, 230, 200, dtype=_np.uint8)
+    arr[:, :, 1] = 110
+    arr[:, :, 2] = 170
+    return arr
+
+
+def test_qa_sheet_metrics_detect_black_fade_and_letterbox(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from PIL import Image as _Image
+
+    from vf_core import qa_sheet as qa_module
+
+    project = _qa_fake_project(tmp_path)
+    monkeypatch.setattr(qa_module, "find_melt", lambda: Path("/fake/melt"))
+    monkeypatch.setattr(
+        qa_module,
+        "_parse_project_timing",
+        lambda _project: (
+            ET.fromstring("<mlt/>"),
+            30,
+            1,
+            300,
+        ),
+    )
+
+    def fake_extract(_melt, _project, frame, dest_png, **_kwargs):
+        if frame in {3, 60}:
+            _Image.new("RGB", (200, 120), (0, 0, 0)).save(dest_png)
+        else:
+            _Image.fromarray(_qa_letterbox_array()).save(dest_png)
+        return True
+
+    monkeypatch.setattr(qa_module, "_extract_frame_png", fake_extract)
+    result = qa_module.generate_qa_contact_sheet(
+        project,
+        tmp_path / "qa-out",
+        timestamps_sec=[0.1, 2.0, 5.0],
+        timeout_sec=0.0,
+        max_workers=1,
+    )
+    assert result["ok"] is True, result
+    metrics = result["qa_metrics"]
+    assert metrics["black_frames_count"] == 1
+    assert metrics["letterbox_bars_count"] == 1
+    assert metrics["frozen_frames_count"] == 0
+    assert metrics["frames_analyzed"] == 2
+    assert metrics["ok"] is False
+    metrics_path = Path(result["qa_metrics_path"])
+    assert metrics_path == tmp_path / "qa-out" / "qa_metrics.json"
+    assert json.loads(metrics_path.read_text(encoding="utf-8")) == metrics
+
+
+def test_qa_sheet_metrics_detect_frozen_pair_and_skip_static_image(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from PIL import Image as _Image
+
+    from vf_core import qa_sheet as qa_module
+
+    project = _qa_fake_project(tmp_path)
+    monkeypatch.setattr(qa_module, "find_melt", lambda: Path("/fake/melt"))
+    pattern = _qa_textured_array()
+
+    def fake_extract(_melt, _project, frame, dest_png, **_kwargs):
+        _ = frame
+        _Image.fromarray(pattern).save(dest_png)
+        return True
+
+    monkeypatch.setattr(qa_module, "_extract_frame_png", fake_extract)
+    monkeypatch.setattr(
+        qa_module,
+        "_parse_project_timing",
+        lambda _project: (
+            ET.fromstring("<mlt/>"),
+            30,
+            1,
+            300,
+        ),
+    )
+    result = qa_module.generate_qa_contact_sheet(
+        project,
+        tmp_path / "qa-frozen",
+        timestamps_sec=[1.0, 5.0],
+        timeout_sec=0.0,
+        max_workers=1,
+    )
+    assert result["ok"] is True, result
+    assert result["qa_metrics"]["frozen_frames_count"] == 1
+    assert result["qa_metrics"]["ok"] is False
+
+    still = tmp_path / "still.png"
+    still.write_bytes(b"png")
+    still_root = ET.fromstring(
+        f'<mlt><chain id="img"><property name="resource">'
+        f"{still}</property></chain></mlt>"
+    )
+    monkeypatch.setattr(
+        qa_module,
+        "_parse_project_timing",
+        lambda _project: (still_root, 30, 1, 300),
+    )
+    static_result = qa_module.generate_qa_contact_sheet(
+        project,
+        tmp_path / "qa-static",
+        timestamps_sec=[1.0, 5.0],
+        timeout_sec=0.0,
+        max_workers=1,
+    )
+    assert static_result["ok"] is True, static_result
+    assert static_result["qa_metrics"]["frozen_frames_count"] == 0

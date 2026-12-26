@@ -1,4 +1,4 @@
-"""Unified VideoFlow 1.0.19 setup, registry and local OpenCode preparer.
+"""Unified VideoFlow Studio setup, registry and local OpenCode preparer.
 
 The script is intentionally stdlib-only so it can run directly with
 ``uv run --no-project python tools/vf_studio_setup.py ...`` before the
@@ -64,6 +64,45 @@ def load_registry(root: Path | None = None) -> dict[str, Any]:
     if not isinstance(payload.get("mcps"), list):
         raise SetupError("mcp_registry.json mcps must be a list")
     return payload
+
+
+def _pyproject_version(base: Path) -> str:
+    path = base / "pyproject.toml"
+    try:
+        text = path.read_text(encoding="utf-8-sig")
+    except OSError:
+        return ""
+    in_project = False
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("["):
+            in_project = stripped == "[project]"
+            continue
+        if not in_project:
+            continue
+        key, separator, value = stripped.partition("=")
+        if not separator or key.strip() != "version":
+            continue
+        return value.strip().strip('"').strip("'")
+    return ""
+
+
+def workspace_version(root: Path | None = None) -> str:
+    """Read the canonical workspace version from registry or pyproject."""
+    base = Path(root) if root is not None else workspace_root()
+    registry_path = base / "mcp_registry.json"
+    try:
+        payload = json.loads(registry_path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError, json.JSONDecodeError):
+        payload = None
+    if isinstance(payload, Mapping):
+        value = str(payload.get("workspace_version") or "").strip()
+        if value:
+            return value
+    value = _pyproject_version(base)
+    if value:
+        return value
+    return "0.0.0"
 
 
 def _version_key(suffix: str) -> tuple[int, ...]:
@@ -667,11 +706,14 @@ def _mcp_command(
 def _combined_agents(
     mcps: Sequence[Mapping[str, Any]],
     recipes: Sequence[Mapping[str, Any]] | None = None,
+    *,
+    version: str = "",
 ) -> str:
+    resolved_version = str(version or workspace_version()).strip() or "0.0.0"
     lines = [
-        "# VideoFlow 1.0.19 — MCPs locais",
+        f"# VideoFlow {resolved_version} — MCPs locais",
         "",
-        "Esta pasta reúne os MCPs do workspace VideoFlow 1.0.19:",
+        f"Esta pasta reúne os MCPs do workspace VideoFlow {resolved_version}:",
         "",
     ]
     for mcp in mcps:
@@ -1017,13 +1059,19 @@ def _ensure_agents_guide(
     target: Path,
     available: Sequence[Mapping[str, Any]],
     installed_recipes: Sequence[Mapping[str, Any]],
+    *,
+    version: str = "",
 ) -> str | None:
     agents_path = target / "AGENTS.md"
     agents_created: str | None = None
     if available and not agents_path.exists():
         _write_text_atomic(
             agents_path,
-            _combined_agents(available, installed_recipes),
+            _combined_agents(
+                available,
+                installed_recipes,
+                version=version,
+            ),
         )
         agents_created = str(agents_path.resolve())
     return agents_created
@@ -1072,6 +1120,7 @@ def register_mcps(
     base, target = _validate_register_target(
         target_dir, root=root, create=create, dry_run=dry_run
     )
+    version = workspace_version(base)
     registry = load_registry(base)
     available, project_dirs, expected_names, resolved_profile = (
         _select_and_validate_mcps(
@@ -1101,7 +1150,10 @@ def register_mcps(
         target, base, available, project_dirs, recipe_entries
     )
     agents_created = _ensure_agents_guide(
-        target, available, installed_recipes
+        target,
+        available,
+        installed_recipes,
+        version=version,
     )
     return _registered_mcp_summary(
         target,
@@ -1124,6 +1176,7 @@ def create_quick_test(
     dry_run: bool = False,
 ) -> dict[str, Any]:
     base = Path(root) if root is not None else workspace_root()
+    version = workspace_version(base)
     target = base / "TesteRapido"
     if dry_run:
         return {
@@ -1148,7 +1201,7 @@ def create_quick_test(
             seed_readme,
             "\n".join(
                 [
-                    "vault_seed do VideoFlow 1.0.19",
+                    f"vault_seed do VideoFlow {version}",
                     "",
                     "Coloque aqui assets locais (vídeos, fotos, SFX, músicas)",
                     "para ingerir no vf-vault durante o teste/showcase.",
@@ -1162,7 +1215,7 @@ def create_quick_test(
             readme,
             "\n".join(
                 [
-                    "TesteRapido do VideoFlow 1.0.19",
+                    f"TesteRapido do VideoFlow {version}",
                     "",
                     "Abra o OpenCode nesta pasta para testar os MCPs.",
                     "Config local: opencode.json | Guias: MCP_GUIDES/",

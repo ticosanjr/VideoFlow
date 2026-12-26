@@ -18,7 +18,9 @@ import numpy as np
 from vf_core.decup_guards import (
     DEFAULT_MAX_SILENCE_MS,
     DEFAULT_WORD_PAD_MS,
+    excise_unaligned_acoustic_bursts,
     guard_unique_word_recall,
+    is_cough_or_vocal_noise_clip,
     split_internal_silences,
 )
 
@@ -652,8 +654,14 @@ def _opening_action_issue(
         if isinstance(raw_drops, list)
         else []
     )
+    phrase_retake = (
+        action.get("remediation_source") == "phrase_repetition"
+        and action.get("keep_last_take") is True
+    )
     for clip_id in drops:
         if clip_id not in opening_ids:
+            continue
+        if phrase_retake:
             continue
         clip = by_id.get(clip_id)
         if clip is not None and not _opening_retake_proven(clip, clips):
@@ -690,6 +698,7 @@ def _clip_ids(
     remove_discard_clip_ids: Sequence[int] = (),
     add_confirm_keep_clip_ids: Sequence[int] = (),
     bypass_clip_ids: Sequence[int] = (),
+    rms_db_10ms: np.ndarray | None = None,
 ) -> tuple[set[int], set[int], int, int, set[int], list[dict[str, object]]]:
     known = {clip.clip_id for clip in clips}
     dropped = {clip_id for clip_id in discard_clip_ids if clip_id in known}
@@ -709,6 +718,20 @@ def _clip_ids(
             continue
         if "FILLER" in clip.flags or _editorial_text_is_filler_only(clip.text):
             dropped.add(clip.clip_id)
+    cough_ids: set[int] = set()
+    for clip in clips:
+        if clip.clip_id in confirmed or clip.clip_id in dropped:
+            continue
+        if not is_cough_or_vocal_noise_clip(clip, rms_db_10ms):
+            continue
+        if clip.clip_id in opening_ids and not _opening_retake_proven(clip, clips):
+            continue
+        if len(dropped) + 1 >= len(known):
+            # Fail-closed: automatic cough/noise filtering must never
+            # produce an empty plan when no clip remains to keep.
+            continue
+        dropped.add(clip.clip_id)
+        cough_ids.add(clip.clip_id)
     auto_retakes = 0
     auto_retake_ids: set[int] = set()
     guard_flags: list[dict[str, object]] = []
@@ -738,7 +761,9 @@ def _clip_ids(
         recall_result = guard_unique_word_recall(
             kept_clips,
             candidate_clips,
-            bypass_clip_ids=bypass_clip_ids,
+            bypass_clip_ids=tuple(
+                dict.fromkeys([*bypass_clip_ids, *cough_ids])
+            ),
         )
         reverted_ids = {
             int(clip_id)
@@ -2403,6 +2428,14 @@ def _dead_silence_margin_range(
     return best[0] / SAMPLE_RATE, best[1] / SAMPLE_RATE
 
 
+def _clip_is_pure_repetition(clip: AtomicClip) -> bool:
+    text = str(clip.text or "").strip()
+    if not text and clip.words:
+        text = " ".join(str(word.text) for word in clip.words)
+    tokens = [token for token in _clip_text_tokens(text) if token]
+    return len(tokens) >= 2 and len(set(tokens)) == 1
+
+
 def _is_explicit_rhetorical_emphasis(item: Mapping[str, object]) -> bool:
     if item.get("autocorrection") is True:
         return False
@@ -2654,6 +2687,17 @@ def build_verify_remediation_patch(
         ):
             return
         clip_key = clip_ids[0] if clip_ids else None
+        pure_repetition_ids = [
+            clip_id
+            for clip_id in clip_ids
+            if clip_id in clips_by_id
+            and _clip_is_pure_repetition(clips_by_id[clip_id])
+        ]
+        if clip_ids and len(pure_repetition_ids) == len(clip_ids):
+            for clip_id in pure_repetition_ids:
+                _add_unique(add_discard, clip_id)
+                _add_unique(bypass_ids, clip_id)
+            return
         raw_suggestion = item.get("discard_range_suggestion")
         raw_range = _parse_raw_range_samples(raw_suggestion)
         range_reason = ""
@@ -4374,6 +4418,157 @@ def _apply_shared_silence_guard_cut(
     )
 
 
+def _apply_unaligned_acoustic_burst_guard_cut(
+    segments: Sequence[CutSegment],
+    rms_db_10ms: np.ndarray,
+    media: MediaInfo,
+    working_clips: Sequence[AtomicClip],
+) -> list[CutSegment]:
+    if not segments or not np.asarray(rms_db_10ms).size:
+        return list(segments)
+    if any(segment.applied_join_in != "hard" for segment in segments):
+        return list(segments)
+    speech_words = [
+        word
+        for clip in working_clips
+        if clip.kind == "speech"
+        for word in clip.words
+    ]
+    proxies: list[dict[str, Any]] = []
+    for index, segment in enumerate(segments):
+        start = int(segment.audio_source_in_sample)
+        end = int(segment.audio_source_out_sample)
+        segment_words = [
+            word
+            for word in speech_words
+            if word.end_sample > start and word.start_sample < end
+        ]
+        proxies.append(
+            {
+                "clip_id": segment.clip_id,
+                "kind": "speech",
+                "start_sample": start,
+                "end_sample": end,
+                "words": list(segment_words),
+                "first_word_start_sample": segment.first_word_start_sample,
+                "last_word_end_sample": segment.last_word_end_sample,
+                "_segment": segment,
+                "_orig_index": index,
+            }
+        )
+    pieces = excise_unaligned_acoustic_bursts(
+        proxies,
+        rms_db_10ms,
+        word_pad_ms=DEFAULT_WORD_PAD_MS,
+        min_gap_ms=220,
+        min_valley_ms=50,
+    )
+    if not pieces:
+        return list(segments)
+    min_cut_fade = int(round(15 * SAMPLE_RATE / 1000.0))
+    mapped: list[CutSegment] = []
+    for piece in pieces:
+        if not isinstance(piece, dict):
+            continue
+        original = piece.get("_segment")
+        if not isinstance(original, CutSegment):
+            continue
+        orig_start = int(original.audio_source_in_sample)
+        orig_end = int(original.audio_source_out_sample)
+        start = max(
+            orig_start,
+            min(int(piece.get("start_sample", orig_start)), orig_end - 1),
+        )
+        end = max(start + 1, min(int(piece.get("end_sample", orig_end)), orig_end))
+        if start == orig_start and end == orig_end:
+            mapped.append(original)
+            continue
+        source_in = original.source_in_frame
+        source_out = original.source_out_frame
+        if start > orig_start:
+            source_in = max(
+                original.source_in_frame,
+                min(
+                    _floor_frame(start, media.fps_num, media.fps_den),
+                    original.source_out_frame - 1,
+                ),
+            )
+        if end < orig_end:
+            source_out = min(
+                original.source_out_frame,
+                max(
+                    _ceil_frame(end, media.fps_num, media.fps_den),
+                    source_in + 1,
+                ),
+            )
+        if source_out <= source_in:
+            continue
+        audio_in = frame_to_sample(source_in, media.fps_num, media.fps_den)
+        audio_out = frame_to_sample(source_out, media.fps_num, media.fps_den)
+        duration_audio = max(1, audio_out - audio_in)
+        piece_words = [
+            word
+            for word in speech_words
+            if word.end_sample > audio_in and word.start_sample < audio_out
+        ]
+        first_word = (
+            max(
+                audio_in,
+                min(
+                    min(int(word.start_sample) for word in piece_words),
+                    audio_out,
+                ),
+            )
+            if piece_words
+            else max(audio_in, min(int(original.first_word_start_sample), audio_out))
+        )
+        last_word = (
+            max(
+                first_word,
+                min(
+                    max(int(word.end_sample) for word in piece_words),
+                    audio_out,
+                ),
+            )
+            if piece_words
+            else max(first_word, min(int(original.last_word_end_sample), audio_out))
+        )
+        fade_in = original.fade_in_samples
+        fade_out = original.fade_out_samples
+        if start > orig_start:
+            fade_in = max(fade_in, min_cut_fade)
+        if end < orig_end:
+            fade_out = max(fade_out, min_cut_fade)
+        fade_in = min(fade_in, max(0, duration_audio - 1))
+        fade_out = min(fade_out, max(0, duration_audio - 1 - fade_in))
+        mapped.append(
+            original.model_copy(
+                update={
+                    "source_in_frame": source_in,
+                    "source_out_frame": source_out,
+                    "timeline_in_frame": 0,
+                    "timeline_out_frame": max(1, source_out - source_in),
+                    "audio_source_in_sample": audio_in,
+                    "audio_source_out_sample": audio_out,
+                    "audio_timeline_in_sample": 0,
+                    "audio_timeline_out_sample": duration_audio,
+                    "fade_in_samples": max(0, fade_in),
+                    "fade_out_samples": max(0, fade_out),
+                    "first_word_start_sample": max(0, first_word),
+                    "last_word_end_sample": max(first_word, last_word),
+                    "applied_join_in": "hard",
+                }
+            )
+        )
+    if not mapped:
+        return list(segments)
+    return _normalize_cut_segments(
+        mapped,
+        fps_num=media.fps_num,
+        fps_den=media.fps_den,
+    )
+
+
 def _build_clip_plan(
     *,
     media: MediaInfo,
@@ -4448,6 +4643,7 @@ def _build_clip_plan(
         remove_discard_clip_ids=remove_discard_clip_ids,
         add_confirm_keep_clip_ids=add_confirm_keep_clip_ids,
         bypass_clip_ids=bypass_clip_ids,
+        rms_db_10ms=rms_db_10ms,
     )
     silent_non_speech_ids = _silent_non_speech_clip_ids(
         clips,
@@ -4634,8 +4830,14 @@ def _build_clip_plan(
             rms_db_10ms,
             media=media,
         )
-        guarded_segments = _apply_shared_silence_guard_cut(
+        burst_segments = _apply_unaligned_acoustic_burst_guard_cut(
             boundary_segments,
+            rms_db_10ms,
+            media,
+            working_clips,
+        )
+        guarded_segments = _apply_shared_silence_guard_cut(
+            burst_segments,
             rms_db_10ms,
             media,
             working_clips,
@@ -4663,6 +4865,21 @@ def _build_clip_plan(
     )
     if not segments:
         raise PlannerError("no_video_frames_remain_after_editorial_postprocess")
+    if rms_db_10ms is not None and np.asarray(rms_db_10ms).size:
+        final_burst_segments = _apply_unaligned_acoustic_burst_guard_cut(
+            segments,
+            rms_db_10ms,
+            media,
+            working_clips,
+        )
+        final_guarded_segments = _apply_shared_silence_guard_cut(
+            final_burst_segments,
+            rms_db_10ms,
+            media,
+            working_clips,
+        )
+        if final_guarded_segments:
+            segments = final_guarded_segments
     total_timeline_samples = frame_to_sample(
         segments[-1].timeline_out_frame,
         media.fps_num,

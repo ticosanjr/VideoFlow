@@ -307,33 +307,126 @@ def _standalone_job(
     return job, job_path
 
 
+_CUT_ALIGNED_FILENAMES = ("aligned_words.json", "mms_aligned_words.json")
+
+
+def _cut_alignment_search_dirs(
+    job_path: Path,
+    extra_dirs: Sequence[Path],
+    job: JobState | None,
+) -> list[Path]:
+    bases: list[Path] = [job_path.parent, *extra_dirs]
+    if job is not None and str(job.project_dir or "").strip():
+        bases.append(Path(job.project_dir))
+    expanded: list[Path] = []
+    for base in bases:
+        candidate = Path(base).expanduser()
+        for ancestor in [candidate, *candidate.parents[:3]]:
+            if ancestor == ancestor.parent:
+                continue
+            expanded.extend(
+                [
+                    ancestor,
+                    ancestor / "decup_work",
+                    ancestor / "state",
+                    ancestor / "_dados" / "state",
+                    ancestor / "_dados" / "intermediarios" / "decup_work",
+                    ancestor / "work",
+                    ancestor / "cut_work",
+                ]
+            )
+    seen: set[Path] = set()
+    ordered: list[Path] = []
+    for directory in expanded:
+        try:
+            resolved = directory.resolve()
+        except OSError:
+            resolved = directory
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        ordered.append(directory)
+    return ordered
+
+
 def _find_cut_aligned_words(
     job_path: Path,
     extra_dirs: Sequence[Path] = (),
     *,
     job: JobState | None = None,
 ) -> Path | None:
-    """Locate vf-cut's ``aligned_words.json`` near the job state."""
-    candidates: list[Path] = []
+    """Locate vf-cut/vf-decoup aligned words near the job state.
+
+    Resolution order: explicit ``JobState.cut_aligned_words_path`` first,
+    then ``aligned_words.json``/``mms_aligned_words.json`` under the
+    job's ``decup_work``/``state`` directories.
+    """
     if job is not None and job.cut_aligned_words_path:
-        candidates.append(_resolve_path(job_path.parent, job.cut_aligned_words_path))
-    for base in [job_path.parent, *extra_dirs]:
-        candidates.extend(
-            [
-                base / "aligned_words.json",
-                base / "work" / "aligned_words.json",
-                base.parent / "work" / "aligned_words.json",
-            ]
-        )
-    seen: set[Path] = set()
-    for candidate in candidates:
-        resolved = candidate.resolve()
-        if resolved in seen:
-            continue
-        seen.add(resolved)
-        if resolved.is_file():
-            return resolved
+        explicit = _resolve_path(job_path.parent, job.cut_aligned_words_path)
+        if explicit.is_file():
+            return explicit
+    for directory in _cut_alignment_search_dirs(job_path, extra_dirs, job):
+        for filename in _CUT_ALIGNED_FILENAMES:
+            candidate = directory / filename
+            if candidate.is_file():
+                return candidate.resolve()
     return None
+
+
+def _read_text_corrections_payload(payload: Any) -> dict[str, str]:
+    if not isinstance(payload, Mapping):
+        return {}
+    raw = payload.get("text_corrections")
+    if not isinstance(raw, Mapping):
+        meta = payload.get("meta")
+        raw = meta.get("text_corrections") if isinstance(meta, Mapping) else None
+    if not isinstance(raw, Mapping):
+        return {}
+    result: dict[str, str] = {}
+    for key, value in raw.items():
+        cleaned_key = str(key).strip()
+        cleaned_value = str(value).strip()
+        if cleaned_key and cleaned_value:
+            result[cleaned_key] = cleaned_value
+    return result
+
+
+def _read_text_corrections_file(path: Path) -> dict[str, str]:
+    if not path.is_file():
+        return {}
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return {}
+    return _read_text_corrections_payload(payload)
+
+
+def _cut_manifest_text_corrections(
+    job: JobState,
+    job_path: Path,
+) -> dict[str, str]:
+    corrections: dict[str, str] = {}
+    manifests = getattr(job, "manifests", None) or {}
+    for stage in ("decup", "cut"):
+        raw = manifests.get(stage) if isinstance(manifests, Mapping) else ""
+        if not isinstance(raw, str) or not raw.strip():
+            continue
+        manifest_path = _resolve_path(job_path.parent, raw)
+        corrections.update(_read_text_corrections_file(manifest_path))
+        if manifest_path.parent.name:
+            corrections.update(
+                _read_text_corrections_file(manifest_path.parent / "base_meta.json")
+            )
+    search_dirs = _cut_alignment_search_dirs(job_path, (), job)
+    for directory in search_dirs:
+        corrections.update(_read_text_corrections_file(directory / "manifest.json"))
+        corrections.update(_read_text_corrections_file(directory / "base_meta.json"))
+    if job.cut_aligned_words_path:
+        aligned = _resolve_path(job_path.parent, job.cut_aligned_words_path)
+        parent = aligned.parent
+        corrections.update(_read_text_corrections_file(parent / "base_meta.json"))
+        corrections.update(_read_text_corrections_file(parent / "manifest.json"))
+    return corrections
 
 
 def _range_presets(
@@ -810,7 +903,9 @@ def _resolve_job_and_transcript(
         if str(term).strip()
     )
     job_corrections = dict(getattr(job, "text_corrections", {}) or {})
+    inherited_corrections = _cut_manifest_text_corrections(job, job_path)
     effective_text_corrections: dict[str, str] = {
+        **inherited_corrections,
         **job_corrections,
         **dict(text_corrections or {}),
     }
@@ -822,7 +917,7 @@ def _resolve_job_and_transcript(
             ]
         )
     )
-    if job_glossary or job_corrections:
+    if effective_glossary or effective_text_corrections:
         transcript = sanitize_transcript_text(
             transcript,
             glossary=effective_glossary,
@@ -1286,6 +1381,35 @@ def _apply_audio_clamp_and_collisions(
     state.collision_shifts = collision_shifts
 
 
+_STAGE_MANIFEST_KEYS = frozenset({"captions", "broll", "motion", "audio", "shorts"})
+
+
+def _compile_envelope_for_state(
+    job_state_path: Path,
+    kdenlive_path: Path,
+) -> None:
+    job = read_json_model(job_state_path, JobState)
+    filtered = {
+        key: value
+        for key, value in (job.manifests or {}).items()
+        if key in _STAGE_MANIFEST_KEYS
+    }
+    if len(filtered) == len(job.manifests or {}):
+        compile_envelope_kdenlive(job_state_path, kdenlive_path)
+        return
+    temporary = job_state_path.with_name(
+        f".{job_state_path.stem}.compile.{time.time_ns()}.json"
+    )
+    try:
+        write_json_atomic(
+            temporary,
+            job.model_copy(update={"manifests": filtered}),
+        )
+        compile_envelope_kdenlive(temporary, kdenlive_path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
 def _write_outputs_and_manifest(
     state: _CaptionGenerationState,
     *,
@@ -1471,7 +1595,7 @@ def _write_outputs_and_manifest(
         manifest_path,
         kdenlive_path=kdenlive_path,
     )
-    compile_envelope_kdenlive(
+    _compile_envelope_for_state(
         state.job_path,
         kdenlive_path,
     )

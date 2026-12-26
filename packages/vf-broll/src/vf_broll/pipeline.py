@@ -12,7 +12,6 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import UTC, datetime
 from functools import lru_cache
 from pathlib import Path
@@ -22,6 +21,11 @@ from uuid import uuid4
 import numpy as np
 from PIL import Image, ImageEnhance, ImageFilter, ImageOps, UnidentifiedImageError
 from vf_core import cli_bridge as _cli_bridge
+from vf_core.artifact_cache import (
+    artifact_cache_path,
+    compute_artifact_key,
+    get_or_build_artifact,
+)
 from vf_core.contracts import (
     AspectPreset,
     AssetEntry,
@@ -53,6 +57,7 @@ from vf_core.mcp_common import resolve_job_profile
 from vf_core.melt import MeltRenderResult, render_kdenlive_mp4
 from vf_core.multi_source import choose_safe_pip_corner
 from vf_core.nvenc import nvenc_args, probe_nvenc
+from vf_core.parallel import run_parallel_ordered
 from vf_core.progress import TaskProgress
 from vf_core.review import build_review_html
 from vf_core.scene_map import SceneMap, load_scene_map
@@ -77,7 +82,11 @@ from vf_core.workspace import (
 
 from . import vault_adapter
 from .models import BrollApplyResult, BrollCandidate, BrollPlacement
-from .motion import build_ken_burns_keyframes
+from .motion import (
+    build_ken_burns_keyframes,
+    next_broll_transition,
+    next_ken_burns_motion,
+)
 from .slot_selector import (
     DEFAULT_ANCHOR_LEAD_SEC,
     MAX_ANCHOR_LEAD_SEC,
@@ -86,6 +95,81 @@ from .slot_selector import (
     enforce_broll_spacing,
     select_broll_pool_sequence,
 )
+
+DARK_BROLL_INSUFFICIENT_ERROR_CODE = "dark_broll_insufficient_real_media"
+DARK_BROLL_INSUFFICIENT_FIX_HINT = (
+    "Aprove B-rolls no vf-vault ou configure as chaves de API "
+    "com videoflow.bat apis."
+)
+
+
+class DarkBrollInsufficientRealMediaError(ValueError):
+    """Fail-closed error when Dark B-roll cannot be covered by real media."""
+
+    code = DARK_BROLL_INSUFFICIENT_ERROR_CODE
+    error_code = DARK_BROLL_INSUFFICIENT_ERROR_CODE
+    fix_hint = DARK_BROLL_INSUFFICIENT_FIX_HINT
+
+    def __init__(self, detail: str = "") -> None:
+        self.detail = str(detail or "").strip()
+        message = f"{self.code}: {self.detail}" if self.detail else self.code
+        super().__init__(message)
+
+
+def _timeline_coverage_ratio(
+    placements: Sequence[BrollPlacement],
+    duration_sec: float,
+) -> float:
+    duration = max(0.0, float(duration_sec or 0.0))
+    if duration <= 0.0:
+        return 1.0
+    intervals = sorted(
+        (
+            max(0.0, min(duration, float(item.start_sec))),
+            max(0.0, min(duration, float(item.end_sec))),
+        )
+        for item in placements
+        if float(item.end_sec) > float(item.start_sec)
+    )
+    covered = 0.0
+    cursor = 0.0
+    for start, end in intervals:
+        if end <= cursor:
+            continue
+        if start > cursor:
+            cursor = start
+        if end > cursor:
+            covered += end - cursor
+            cursor = end
+    return max(0.0, min(1.0, covered / duration))
+
+
+def _hidden_v1_source_paths(
+    job: JobState,
+    job_path: Path,
+    base: BaseTimeline | None = None,
+) -> set[str]:
+    candidates: list[Path] = []
+    for raw in (
+        job.source_video,
+        job.base_video,
+        getattr(base, "source_video", "") if base is not None else "",
+    ):
+        text = str(raw or "").strip()
+        if text:
+            candidates.append(_resolve_path(job_path.parent, text))
+    for item in job.inputs or ():
+        if str(getattr(item, "role", "") or "") == "a_roll":
+            text = str(getattr(item, "path", "") or "").strip()
+            if text:
+                candidates.append(_resolve_path(job_path.parent, text))
+    resolved: set[str] = set()
+    for path in candidates:
+        try:
+            resolved.add(str(path.expanduser().resolve()))
+        except OSError:
+            resolved.add(str(path))
+    return resolved
 
 
 def _clean_source_url(value: str) -> str:
@@ -276,27 +360,21 @@ def _prepared_broll_cache_path(
         cache_dir = _prepared_broll_cache_dir(shared_cache_dir)
     except OSError:
         return None
-    params = {
-        "version": "v1",
-        "operation": operation,
-        "content_hash": content_hash,
-        "width": int(profile.width),
-        "height": int(profile.height),
-        "fps_num": int(profile.fps_num),
-        "fps_den": int(profile.fps_den),
-        "source_in_sec": round(float(source_in_sec), 6),
-        "duration_sec": round(float(duration_sec), 6),
-        "fit_mode": str(fit_mode),
-    }
-    serialized = json.dumps(
-        params,
-        sort_keys=True,
-        separators=(",", ":"),
+    key = compute_artifact_key(
+        content_hash,
+        {
+            "operation": operation,
+            "width": int(profile.width),
+            "height": int(profile.height),
+            "fps_num": int(profile.fps_num),
+            "fps_den": int(profile.fps_den),
+            "source_in_sec": round(float(source_in_sec), 6),
+            "duration_sec": round(float(duration_sec), 6),
+            "fit_mode": str(fit_mode),
+        },
+        version="prepared_broll_v1",
     )
-    key = hashlib.sha256(
-        f"{content_hash}|{serialized}".encode()
-    ).hexdigest()
-    return cache_dir / f"{key}{suffix}"
+    return artifact_cache_path(cache_dir, key, suffix=suffix)
 
 
 def _restore_prepared_broll_cache(
@@ -335,6 +413,37 @@ def _store_prepared_broll_cache(
                 temporary.unlink(missing_ok=True)
     except OSError:
         return
+
+
+def _prepared_broll_file_valid(path: Path) -> bool:
+    try:
+        return path.is_file() and path.stat().st_size > 0
+    except OSError:
+        return False
+
+
+def _prepare_cached_broll_artifact(
+    cache_path: Path | None,
+    destination: Path,
+    *,
+    suffix: str,
+    build_fn: Callable[[Path], Path],
+) -> Path:
+    """Build a prepared B-roll artifact through the shared artifact cache."""
+    dest = Path(destination)
+    if cache_path is None or is_shared_cache_disabled():
+        return Path(build_fn(dest)).resolve()
+    cache_dir = cache_path.parent
+    key = cache_path.stem
+    return get_or_build_artifact(
+        cache_dir,
+        key,
+        lambda staging: build_fn(Path(staging)),
+        suffix=suffix,
+        validator=_prepared_broll_file_valid,
+        materialize_to=dest,
+        copy_fallback=True,
+    )
 
 
 PreparedAssetKey = tuple[object, ...]
@@ -400,13 +509,7 @@ def _prepare_deduplicated_asset(
         event.set()
 
 
-_VAULT_RECORD_PROVIDERS = frozenset({"vf_vault", "vault"})
-
-
 def _vault_id_from_placement(placement: BrollPlacement) -> int:
-    provider = str(placement.provider or "").strip().casefold()
-    if provider not in _VAULT_RECORD_PROVIDERS:
-        return 0
     try:
         vault_asset_id = int(placement.vault_asset_id)
     except (TypeError, ValueError):
@@ -755,6 +858,82 @@ def _normalize_image_placement_motion(
     )  # type: ignore[arg-type]
 
 
+def _apply_sequence_diversity(
+    placements: Sequence[BrollPlacement],
+) -> list[BrollPlacement]:
+    """Vary auto motion/transition so adjacent items never repeat."""
+    if not placements:
+        return []
+    updated = list(placements)
+    order = sorted(
+        range(len(updated)),
+        key=lambda index: (float(updated[index].start_sec), index),
+    )
+    previous_motion: str | None = None
+    previous_transition: str | None = None
+    previous_transition_in: str | None = None
+    previous_transition_out: str | None = None
+    for position, index in enumerate(order):
+        placement = updated[index]
+        fields = placement.model_fields_set
+        explicit_motion = str(placement.motion or "").strip()
+        motion_fixed = (
+            "motion" in fields
+            and explicit_motion not in {"", "auto"}
+        )
+        if motion_fixed:
+            motion = placement.motion
+        else:
+            motion = next_ken_burns_motion(
+                previous_motion,
+                fallback_index=position,
+            )
+        explicit_transition = str(placement.transition or "").strip().lower()
+        transition_fixed = (
+            "transition" in fields
+            and explicit_transition not in {"", "auto"}
+        )
+        if transition_fixed:
+            transition = placement.transition
+        else:
+            transition = next_broll_transition(previous_transition)
+        transition_in_fixed = (
+            "transition_in" in fields
+            and str(placement.transition_in or "").strip() != ""
+        )
+        transition_in = (
+            placement.transition_in
+            if transition_in_fixed
+            else next_broll_transition(previous_transition_in)
+        )
+        transition_out_fixed = (
+            "transition_out" in fields
+            and str(placement.transition_out or "").strip() != ""
+        )
+        transition_out = (
+            placement.transition_out
+            if transition_out_fixed
+            else next_broll_transition(previous_transition_out)
+        )
+        updates: dict[str, object] = {}
+        if motion != placement.motion:
+            updates["motion"] = motion
+        if transition != placement.transition:
+            updates["transition"] = transition
+        if transition_in != placement.transition_in:
+            updates["transition_in"] = transition_in
+        if transition_out != placement.transition_out:
+            updates["transition_out"] = transition_out
+        if updates:
+            placement = placement.model_copy(update=updates)
+            updated[index] = placement
+        previous_motion = str(motion)
+        previous_transition = str(transition)
+        previous_transition_in = str(transition_in)
+        previous_transition_out = str(transition_out)
+    return updated
+
+
 def _build_image_motion_keyframes(
     motion: str,
     *,
@@ -790,35 +969,43 @@ def _prepare_cover_image(
         suffix=".png",
         shared_cache_dir=shared_cache_dir,
     )
-    if _restore_prepared_broll_cache(cache_path, dest):
-        return dest.resolve()
-    dest.parent.mkdir(parents=True, exist_ok=True)
     target_size = (
         int(profile.width),
         int(profile.height),
     )
-    temporary = dest.with_name(f"{dest.stem}.tmp.{uuid4().hex}.png")
-    try:
-        with Image.open(source) as image:
-            image.load()
-            fitted = ImageOps.fit(
-                ImageOps.exif_transpose(image).convert("RGB"),
-                target_size,
-                method=Image.LANCZOS,
-            )
-            fitted.save(temporary, format="PNG")
-        _require_valid_prepared_png(
-            temporary,
-            expected_width=target_size[0],
-            expected_height=target_size[1],
+
+    def _build(target: Path) -> Path:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        temporary = target.with_name(
+            f"{target.stem}.tmp.{uuid4().hex}.png"
         )
-        temporary.replace(dest)
-    except (UnidentifiedImageError, OSError) as exc:
-        raise ValueError("invalid_image_asset") from exc
-    finally:
-        temporary.unlink(missing_ok=True)
-    _store_prepared_broll_cache(cache_path, dest)
-    return dest.resolve()
+        try:
+            with Image.open(source) as image:
+                image.load()
+                fitted = ImageOps.fit(
+                    ImageOps.exif_transpose(image).convert("RGB"),
+                    target_size,
+                    method=Image.LANCZOS,
+                )
+                fitted.save(temporary, format="PNG")
+            _require_valid_prepared_png(
+                temporary,
+                expected_width=target_size[0],
+                expected_height=target_size[1],
+            )
+            temporary.replace(target)
+        except (UnidentifiedImageError, OSError) as exc:
+            raise ValueError("invalid_image_asset") from exc
+        finally:
+            temporary.unlink(missing_ok=True)
+        return target.resolve()
+
+    return _prepare_cached_broll_artifact(
+        cache_path,
+        dest,
+        suffix=".png",
+        build_fn=_build,
+    )
 
 
 _IMAGE_SIZE_CACHE: dict[tuple[str, int, int], tuple[int, int]] = {}
@@ -888,29 +1075,48 @@ def _prepare_blur_bg_image(
         suffix=".png",
         shared_cache_dir=shared_cache_dir,
     )
-    if _restore_prepared_broll_cache(cache_path, dest):
-        return dest.resolve()
-    target_size = _prepared_image_dimensions(profile)
-    with Image.open(source) as image:
-        rgb = ImageOps.exif_transpose(image).convert("RGB")
-        background = ImageOps.fit(rgb, target_size, method=Image.LANCZOS)
-        background = background.filter(ImageFilter.GaussianBlur(24))
-        background = ImageEnhance.Brightness(background).enhance(0.65)
-        foreground = ImageOps.contain(rgb, target_size, method=Image.LANCZOS)
-        canvas = background.convert("RGBA")
-        offset = (
-            (target_size[0] - foreground.width) // 2,
-            (target_size[1] - foreground.height) // 2,
+
+    def _build(target: Path) -> Path:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target_size = _prepared_image_dimensions(profile)
+        with Image.open(source) as image:
+            rgb = ImageOps.exif_transpose(image).convert("RGB")
+            background = ImageOps.fit(
+                rgb,
+                target_size,
+                method=Image.LANCZOS,
+            )
+            background = background.filter(
+                ImageFilter.GaussianBlur(24)
+            )
+            background = ImageEnhance.Brightness(background).enhance(
+                0.65
+            )
+            foreground = ImageOps.contain(
+                rgb,
+                target_size,
+                method=Image.LANCZOS,
+            )
+            canvas = background.convert("RGBA")
+            offset = (
+                (target_size[0] - foreground.width) // 2,
+                (target_size[1] - foreground.height) // 2,
+            )
+            canvas.paste(foreground, offset)
+        saved = _save_png_atomic(canvas.convert("RGB"), target)
+        _require_valid_prepared_png(
+            saved,
+            expected_width=target_size[0],
+            expected_height=target_size[1],
         )
-        canvas.paste(foreground, offset)
-    saved = _save_png_atomic(canvas.convert("RGB"), dest)
-    _require_valid_prepared_png(
-        saved,
-        expected_width=target_size[0],
-        expected_height=target_size[1],
+        return saved
+
+    return _prepare_cached_broll_artifact(
+        cache_path,
+        dest,
+        suffix=".png",
+        build_fn=_build,
     )
-    _store_prepared_broll_cache(cache_path, saved)
-    return dest.resolve()
 
 
 def _prepare_contain_rgba(
@@ -928,26 +1134,37 @@ def _prepare_contain_rgba(
         suffix=".png",
         shared_cache_dir=shared_cache_dir,
     )
-    if _restore_prepared_broll_cache(cache_path, dest):
-        return dest.resolve()
-    target_size = _prepared_image_dimensions(profile)
-    with Image.open(source) as image:
-        rgba = ImageOps.exif_transpose(image).convert("RGBA")
-        foreground = ImageOps.contain(rgba, target_size, method=Image.LANCZOS)
-        canvas = Image.new("RGBA", target_size, (0, 0, 0, 0))
-        offset = (
-            (target_size[0] - foreground.width) // 2,
-            (target_size[1] - foreground.height) // 2,
+
+    def _build(target: Path) -> Path:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target_size = _prepared_image_dimensions(profile)
+        with Image.open(source) as image:
+            rgba = ImageOps.exif_transpose(image).convert("RGBA")
+            foreground = ImageOps.contain(
+                rgba,
+                target_size,
+                method=Image.LANCZOS,
+            )
+            canvas = Image.new("RGBA", target_size, (0, 0, 0, 0))
+            offset = (
+                (target_size[0] - foreground.width) // 2,
+                (target_size[1] - foreground.height) // 2,
+            )
+            canvas.paste(foreground, offset, foreground)
+        saved = _save_png_atomic(canvas, target)
+        _require_valid_prepared_png(
+            saved,
+            expected_width=target_size[0],
+            expected_height=target_size[1],
         )
-        canvas.paste(foreground, offset, foreground)
-    saved = _save_png_atomic(canvas, dest)
-    _require_valid_prepared_png(
-        saved,
-        expected_width=target_size[0],
-        expected_height=target_size[1],
+        return saved
+
+    return _prepare_cached_broll_artifact(
+        cache_path,
+        dest,
+        suffix=".png",
+        build_fn=_build,
     )
-    _store_prepared_broll_cache(cache_path, saved)
-    return dest.resolve()
 
 
 def _prepare_video_clip(
@@ -977,48 +1194,58 @@ def _prepare_video_clip(
         duration_sec=duration_sec,
         shared_cache_dir=shared_cache_dir,
     )
-    if _restore_prepared_broll_cache(cache_path, dest):
-        return dest.resolve()
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    temporary = dest.with_name(f"{dest.stem}.tmp.{uuid4().hex}{dest.suffix}")
     width = int(profile.width)
     height = int(profile.height)
-    fps_value = max(1, int(round(profile.fps_num / max(1, profile.fps_den))))
+    fps_value = max(
+        1, int(round(profile.fps_num / max(1, profile.fps_den)))
+    )
     graph = (
         f"scale={width}:{height}:force_original_aspect_ratio=increase,"
         f"crop={width}:{height},setsar=1,fps={fps_value},format=yuv420p"
     )
     available_sec = float(probe.duration_sec) - float(source_in_sec)
     prepare_sec = float(duration_sec) + 0.12
-    args: list[str] = [find_ffmpeg(), "-y"]
-    if available_sec < float(duration_sec) + 0.15:
-        args += ["-stream_loop", "-1"]
-    args += [
-        "-ss",
-        f"{max(0.0, float(source_in_sec)):.6f}",
-        "-i",
-        str(source),
-        "-vf",
-        graph,
-        "-an",
-        "-t",
-        f"{prepare_sec:.6f}",
-        *_preview_video_encoder_args(),
-        "-metadata:s:v:0",
-        "rotate=0",
-        str(temporary),
-    ]
-    try:
-        run_ffmpeg_safe(
-            args,
-            timeout=360.0,
-            stage="broll_prepare_video_clip",
+
+    def _build(target: Path) -> Path:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        temporary = target.with_name(
+            f"{target.stem}.tmp.{uuid4().hex}{target.suffix}"
         )
-        temporary.replace(dest)
-    finally:
-        temporary.unlink(missing_ok=True)
-    _store_prepared_broll_cache(cache_path, dest)
-    return dest.resolve()
+        args: list[str] = [find_ffmpeg(), "-y"]
+        if available_sec < float(duration_sec) + 0.15:
+            args += ["-stream_loop", "-1"]
+        args += [
+            "-ss",
+            f"{max(0.0, float(source_in_sec)):.6f}",
+            "-i",
+            str(source),
+            "-vf",
+            graph,
+            "-an",
+            "-t",
+            f"{prepare_sec:.6f}",
+            *_preview_video_encoder_args(),
+            "-metadata:s:v:0",
+            "rotate=0",
+            str(temporary),
+        ]
+        try:
+            run_ffmpeg_safe(
+                args,
+                timeout=360.0,
+                stage="broll_prepare_video_clip",
+            )
+            temporary.replace(target)
+        finally:
+            temporary.unlink(missing_ok=True)
+        return target.resolve()
+
+    return _prepare_cached_broll_artifact(
+        cache_path,
+        dest,
+        suffix=".mkv",
+        build_fn=_build,
+    )
 
 
 def _prepare_blur_bg_video(
@@ -1041,10 +1268,6 @@ def _prepare_blur_bg_video(
         duration_sec=duration_sec,
         shared_cache_dir=shared_cache_dir,
     )
-    if _restore_prepared_broll_cache(cache_path, dest):
-        return dest.resolve()
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    temporary = dest.with_name(f"{dest.stem}.tmp.{uuid4().hex}{dest.suffix}")
     width = int(profile.width)
     height = int(profile.height)
     graph = (
@@ -1056,37 +1279,49 @@ def _prepare_blur_bg_video(
         "setsar=1[fg];"
         "[bg][fg]overlay=(W-w)/2:(H-h)/2,setsar=1,format=yuv420p[v]"
     )
-    args: list[str] = [find_ffmpeg(), "-y"]
-    if float(probe.duration_sec) < source_in_sec + duration_sec:
-        args += ["-stream_loop", "-1"]
-    args += [
-        "-ss",
-        f"{max(0.0, float(source_in_sec)):.6f}",
-        "-t",
-        f"{float(duration_sec):.6f}",
-        "-i",
-        str(source),
-        "-filter_complex",
-        graph,
-        "-map",
-        "[v]",
-        "-an",
-        *_preview_video_encoder_args(),
-        "-metadata:s:v:0",
-        "rotate=0",
-        str(temporary),
-    ]
-    try:
-        run_ffmpeg_safe(
-            args,
-            timeout=360.0,
-            stage="broll_prepare_blur_bg_video",
+
+    def _build(target: Path) -> Path:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        temporary = target.with_name(
+            f"{target.stem}.tmp.{uuid4().hex}{target.suffix}"
         )
-        temporary.replace(dest)
-    finally:
-        temporary.unlink(missing_ok=True)
-    _store_prepared_broll_cache(cache_path, dest)
-    return dest.resolve()
+        args: list[str] = [find_ffmpeg(), "-y"]
+        if float(probe.duration_sec) < source_in_sec + duration_sec:
+            args += ["-stream_loop", "-1"]
+        args += [
+            "-ss",
+            f"{max(0.0, float(source_in_sec)):.6f}",
+            "-t",
+            f"{float(duration_sec):.6f}",
+            "-i",
+            str(source),
+            "-filter_complex",
+            graph,
+            "-map",
+            "[v]",
+            "-an",
+            *_preview_video_encoder_args(),
+            "-metadata:s:v:0",
+            "rotate=0",
+            str(temporary),
+        ]
+        try:
+            run_ffmpeg_safe(
+                args,
+                timeout=360.0,
+                stage="broll_prepare_blur_bg_video",
+            )
+            temporary.replace(target)
+        finally:
+            temporary.unlink(missing_ok=True)
+        return target.resolve()
+
+    return _prepare_cached_broll_artifact(
+        cache_path,
+        dest,
+        suffix=".mkv",
+        build_fn=_build,
+    )
 
 
 def _prepare_custom_fg_video(
@@ -1109,64 +1344,75 @@ def _prepare_custom_fg_video(
         duration_sec=duration_sec,
         shared_cache_dir=shared_cache_dir,
     )
-    if _restore_prepared_broll_cache(cache_path, dest):
-        return dest.resolve()
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    temporary = dest.with_name(f"{dest.stem}.tmp.{uuid4().hex}{dest.suffix}")
     width = int(profile.width)
     height = int(profile.height)
-    fps_value = max(1, int(round(profile.fps_num / max(1, profile.fps_den))))
+    fps_value = max(
+        1, int(round(profile.fps_num / max(1, profile.fps_den)))
+    )
     graph = (
         "[0:v]format=yuva420p,geq=r='0':g='0':b='0':a='0'[bg];"
         f"[1:v]scale={width}:{height}:force_original_aspect_ratio=decrease,"
         "setsar=1,format=yuva420p,setpts=PTS-STARTPTS[fg];"
         "[bg][fg]overlay=(W-w)/2:(H-h)/2,setsar=1,format=yuva420p[v]"
     )
-    args: list[str] = [
-        find_ffmpeg(),
-        "-y",
-        "-f",
-        "lavfi",
-        "-i",
-        f"color=c=black@0.0:s={width}x{height}:d={float(duration_sec):.6f}:r={fps_value}",
-    ]
-    if float(probe.duration_sec) < source_in_sec + duration_sec:
-        args += ["-stream_loop", "-1"]
-    args += [
-        "-ss",
-        f"{max(0.0, float(source_in_sec)):.6f}",
-        "-t",
-        f"{float(duration_sec):.6f}",
-        "-i",
-        str(source),
-        "-filter_complex",
-        graph,
-        "-map",
-        "[v]",
-        "-an",
-        "-c:v",
-        "libvpx-vp9",
-        "-pix_fmt",
-        "yuva420p",
-        "-auto-alt-ref",
-        "0",
-        "-b:v",
-        "0",
-        "-crf",
-        "30",
-        str(temporary),
-    ]
-    try:
-        run_ffmpeg_safe(
-            args,
-            timeout=360.0,
-            stage="broll_prepare_custom_fg_video",
+
+    def _build(target: Path) -> Path:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        temporary = target.with_name(
+            f"{target.stem}.tmp.{uuid4().hex}{target.suffix}"
         )
-        temporary.replace(dest)
-    finally:
-        temporary.unlink(missing_ok=True)
-    _store_prepared_broll_cache(cache_path, dest)
-    return dest.resolve()
+        args: list[str] = [
+            find_ffmpeg(),
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            f"color=c=black@0.0:s={width}x{height}:"
+            f"d={float(duration_sec):.6f}:r={fps_value}",
+        ]
+        if float(probe.duration_sec) < source_in_sec + duration_sec:
+            args += ["-stream_loop", "-1"]
+        args += [
+            "-ss",
+            f"{max(0.0, float(source_in_sec)):.6f}",
+            "-t",
+            f"{float(duration_sec):.6f}",
+            "-i",
+            str(source),
+            "-filter_complex",
+            graph,
+            "-map",
+            "[v]",
+            "-an",
+            "-c:v",
+            "libvpx-vp9",
+            "-pix_fmt",
+            "yuva420p",
+            "-auto-alt-ref",
+            "0",
+            "-b:v",
+            "0",
+            "-crf",
+            "30",
+            str(temporary),
+        ]
+        try:
+            run_ffmpeg_safe(
+                args,
+                timeout=360.0,
+                stage="broll_prepare_custom_fg_video",
+            )
+            temporary.replace(target)
+        finally:
+            temporary.unlink(missing_ok=True)
+        return target.resolve()
+
+    return _prepare_cached_broll_artifact(
+        cache_path,
+        dest,
+        suffix=".webm",
+        build_fn=_build,
+    )
 
 
 def _background_asset_entry(
@@ -1306,6 +1552,7 @@ def _asset_from_placement(
         )
     )
     meta: dict[str, object] = {
+        "title": str(placement.title or ""),
         "motion": placement.motion,
         "fit_mode": str(fit_mode),
         "candidate_id": str(placement.candidate_id or ""),
@@ -1687,6 +1934,30 @@ def _prepare_single_placement(
         probe_cache=probe_cache,
         probe_lock=probe_lock,
     )
+    if (
+        placement.kind == "video"
+        and fit_mode == "cover"
+        and profile.width > profile.height
+    ):
+        try:
+            probed = _probe_cached(local, probe_cache, probe_lock)
+            source_width = int(
+                getattr(probed, "display_width", 0) or probed.width
+            )
+            source_height = int(
+                getattr(probed, "display_height", 0) or probed.height
+            )
+        except (CoreMediaError, OSError, ValueError):
+            source_width = 0
+            source_height = 0
+        if (
+            source_width > 0
+            and source_height > source_width * 1.15
+        ):
+            raise ValueError(
+                "broll_portrait_video_cover_rejected:"
+                f"{placement.asset_id or placement.candidate_id or local.name}"
+            )
     bg_path = (
         _resolve_background_path(
             placement,
@@ -2705,7 +2976,7 @@ def _asset_descriptors_from_source_slices(
         slice_root.mkdir(parents=True, exist_ok=True)
     except OSError:
         return []
-    max_clips = max(12, min(48, max(12, int(max_slots))))
+    max_clips = max(12, min(128, max(48, int(max_slots) * 2)))
     descriptors: list[dict[str, Any]] = []
     for source in source_paths:
         if not source.is_file():
@@ -2741,7 +3012,7 @@ def _asset_descriptors_from_source_slices(
                     creator="",
                     license_name="local_curated",
                     license_version="local_source",
-                    source_url=str(source.resolve()),
+                    source_url="",
                     title=candidate.title,
                     query=candidate.query or "full_cover",
                     has_alpha=False,
@@ -2781,9 +3052,42 @@ def _rebalance_full_cover_placements(
     vault_data_dir: str | Path | None,
     warnings_out: list[str] | None = None,
     force_balance: bool = False,
+    reject_synthetic_media: bool = False,
+    forbidden_source_paths: Sequence[str] = (),
 ) -> list[BrollPlacement]:
     if not placements:
         return placements
+    forbidden_sources: set[str] = set()
+    for raw in forbidden_source_paths:
+        try:
+            forbidden_sources.add(str(Path(str(raw)).expanduser().resolve()))
+        except OSError:
+            forbidden_sources.add(str(raw))
+    if reject_synthetic_media:
+        from .providers import is_synthetic_media_metadata
+
+        def _descriptor_allowed(descriptor: Mapping[str, Any]) -> bool:
+            raw_local = str(descriptor.get("local_path") or "")
+            local = _resolved_broll_local(raw_local, output)
+            resolved_local = str(local.resolve()) if local is not None else raw_local
+            if resolved_local and resolved_local in forbidden_sources:
+                return False
+            raw_tags = descriptor.get("tags")
+            tags = raw_tags if isinstance(raw_tags, list) else []
+            return not is_synthetic_media_metadata(
+                paths=[raw_local, resolved_local],
+                tags=tags,
+                title=descriptor.get("title") or "",
+            )
+    else:
+
+        def _descriptor_allowed(descriptor: Mapping[str, Any]) -> bool:
+            raw_local = str(descriptor.get("local_path") or "")
+            local = _resolved_broll_local(raw_local, output)
+            resolved_local = str(local.resolve()) if local is not None else raw_local
+            return not (
+                resolved_local and resolved_local in forbidden_sources
+            )
     current_keys = [
         str(_resolved_broll_local(item.local_path, output) or item.local_path)
         for item in placements
@@ -2805,11 +3109,56 @@ def _rebalance_full_cover_placements(
             vault_data_dir=vault_data_dir,
         )
     )
+    candidates = [
+        descriptor
+        for descriptor in candidates
+        if _descriptor_allowed(descriptor)
+    ]
+    slice_sources: list[Path] = []
+    seen_sources: set[str] = set()
+    for raw_source in source_paths:
+        source = Path(raw_source).expanduser()
+        if not source.is_file():
+            continue
+        resolved_source = str(source.resolve())
+        if reject_synthetic_media:
+            from .providers import is_synthetic_media_metadata
+
+            if is_synthetic_media_metadata(paths=[source, resolved_source]):
+                continue
+        if resolved_source in forbidden_sources:
+            continue
+        if resolved_source in seen_sources:
+            continue
+        seen_sources.add(resolved_source)
+        slice_sources.append(source)
+    for descriptor in candidates:
+        if str(descriptor.get("kind") or "") != "video":
+            continue
+        local = _resolved_broll_local(
+            str(descriptor.get("local_path") or ""),
+            output,
+        )
+        if local is None:
+            continue
+        resolved_local = str(local.resolve())
+        if resolved_local in forbidden_sources:
+            continue
+        if resolved_local in seen_sources:
+            continue
+        try:
+            probe = probe_media(local)
+        except (CoreMediaError, OSError):
+            continue
+        if not probe.has_video or float(probe.duration_sec or 0.0) < 8.0:
+            continue
+        seen_sources.add(resolved_local)
+        slice_sources.append(local)
     candidates.extend(
         _asset_descriptors_from_source_slices(
             output,
-            source_paths,
-            max_slots=len(placements),
+            slice_sources,
+            max_slots=max(12, len(placements) * 2),
             warnings_out=warnings_out,
         )
     )
@@ -2834,6 +3183,9 @@ def _rebalance_full_cover_placements(
         slot_count,
         warnings_out=warnings_out,
         seed=slot_count,
+        slot_kinds=[
+            str(template.kind or "") for template in placements
+        ],
     )
     if not assignment:
         return placements
@@ -2973,6 +3325,7 @@ def apply_broll_project(
     defer_compile: bool = False,
     shared_cache_dir: str | Path | None = None,
     forbid_any_source_reuse: bool = False,
+    reject_synthetic_media: bool = False,
 ) -> BrollApplyResult:
     """Compile B-roll placements into a cumulative Kdenlive project."""
     _apply_started = time.perf_counter()
@@ -3000,6 +3353,10 @@ def apply_broll_project(
             placement = placement.model_copy(update={"pip_corner": "auto"})
         parsed.append(placement)
     if not parsed:
+        if reject_synthetic_media:
+            raise DarkBrollInsufficientRealMediaError(
+                "nenhum placement real disponível para a timeline Dark"
+            )
         raise ValueError("empty_broll_placements")
     if normalized_pip_mode == "none":
         parsed = [
@@ -3071,11 +3428,30 @@ def apply_broll_project(
     )
     base = _load_base_timeline(job, job_path)
     profile = base.profile
+    hidden_v1_paths = (
+        _hidden_v1_source_paths(job, job_path, base)
+        if reject_synthetic_media
+        else set()
+    )
     project_duration = (
         float(transcript.edited_duration_sec)
         if transcript is not None
         else float(base.edited_duration_sec or 0.0)
     )
+    if (
+        reject_synthetic_media
+        and is_full_cover
+        and project_duration > 0.0
+    ):
+        raw_coverage_ratio = _timeline_coverage_ratio(
+            parsed,
+            project_duration,
+        )
+        if raw_coverage_ratio < 0.99:
+            raise DarkBrollInsufficientRealMediaError(
+                "cobertura real insuficiente antes do fechamento: "
+                f"{raw_coverage_ratio:.1%} < 99%"
+            )
     if project_duration > 0.0:
         parsed = enforce_broll_spacing(
             parsed,
@@ -3143,6 +3519,53 @@ def apply_broll_project(
             resolved_pip.append(placement)
         parsed = resolved_pip
     catalog = _load_broll_catalogs(output, job_path)
+    if reject_synthetic_media:
+        from .providers import is_synthetic_media_metadata
+
+        for placement in parsed:
+            local = _resolved_broll_local(placement.local_path, output)
+            local_resolved = (
+                str(local.resolve())
+                if local is not None
+                else str(placement.local_path or "")
+            )
+            catalog_entry = (
+                catalog.get(placement.candidate_id)
+                if placement.candidate_id
+                else None
+            )
+            catalog_paths: list[object] = []
+            catalog_tags: list[object] = []
+            catalog_title = ""
+            if isinstance(catalog_entry, Mapping):
+                catalog_paths.append(catalog_entry.get("local_path"))
+                raw_catalog_tags = catalog_entry.get("tags")
+                if isinstance(raw_catalog_tags, list):
+                    catalog_tags = raw_catalog_tags
+                catalog_title = str(catalog_entry.get("title") or "")
+            if is_synthetic_media_metadata(
+                paths=[
+                    placement.local_path,
+                    placement.background_image_path,
+                    placement.source_url,
+                    *catalog_paths,
+                ],
+                tags=[*placement.tags, *catalog_tags],
+                title=placement.title or catalog_title,
+            ):
+                raise DarkBrollInsufficientRealMediaError(
+                    "mídia sintética/fixture bloqueada em timeline Dark: "
+                    f"{placement.asset_id or placement.candidate_id}"
+                )
+            if (
+                bool(job.hide_v1)
+                and local_resolved
+                and local_resolved in hidden_v1_paths
+            ):
+                raise DarkBrollInsufficientRealMediaError(
+                    "V1 oculta não pode ser usada como B-roll: "
+                    f"{placement.asset_id or placement.candidate_id}"
+                )
     current_broll_keys = [
         str(
             _resolved_broll_local(item.local_path, output)
@@ -3150,10 +3573,16 @@ def apply_broll_project(
         )
         for item in parsed
     ]
-    should_rebalance = is_full_cover or (
-        not reject_duplicates
-        and not forbid_any_source_reuse
-        and _broll_cooldown_violation(current_broll_keys)
+    duplicate_resource = len(set(current_broll_keys)) < len(current_broll_keys)
+    cooldown_violation = _broll_cooldown_violation(current_broll_keys)
+    should_rebalance = (
+        is_full_cover
+        or duplicate_resource
+        or (
+            not reject_duplicates
+            and not forbid_any_source_reuse
+            and cooldown_violation
+        )
     )
     if should_rebalance:
         parsed = _rebalance_full_cover_placements(
@@ -3164,8 +3593,18 @@ def apply_broll_project(
             source_paths=source_broll_paths_from_job_state(job),
             vault_data_dir=vault_data_dir,
             warnings_out=_overlap_warnings,
-            force_balance=is_full_cover,
+            force_balance=is_full_cover or duplicate_resource,
+            reject_synthetic_media=reject_synthetic_media,
+            forbidden_source_paths=(
+                sorted(hidden_v1_paths) if hidden_v1_paths else ()
+            ),
         )
+    if reject_synthetic_media and is_full_cover and project_duration > 0.0:
+        coverage_ratio = _timeline_coverage_ratio(parsed, project_duration)
+        if coverage_ratio < 0.99:
+            raise DarkBrollInsufficientRealMediaError(
+                f"cobertura real insuficiente: {coverage_ratio:.1%} < 99%"
+            )
     resolved: list[tuple[BrollPlacement, Path]] = []
     image_promotion_warnings: list[str] = []
     used_image_candidate_ids: set[str] = set()
@@ -3209,6 +3648,31 @@ def apply_broll_project(
         if not local.is_file():
             raise FileNotFoundError("broll_asset_missing")
         local = local.resolve()
+        if reject_synthetic_media:
+            from .providers import is_synthetic_media_metadata
+
+            if is_synthetic_media_metadata(
+                paths=[
+                    local,
+                    placement.local_path,
+                    placement.background_image_path,
+                    placement.source_url,
+                ],
+                tags=placement.tags,
+                title=placement.title,
+            ):
+                raise DarkBrollInsufficientRealMediaError(
+                    "mídia sintética/fixture bloqueada em timeline Dark: "
+                    f"{placement.asset_id or placement.candidate_id}"
+                )
+            if (
+                bool(job.hide_v1)
+                and str(local) in hidden_v1_paths
+            ):
+                raise DarkBrollInsufficientRealMediaError(
+                    "V1 oculta não pode ser usada como B-roll: "
+                    f"{placement.asset_id or placement.candidate_id}"
+                )
         placement, local, promotion_warning = _promote_valid_image_placement(
             placement,
             local,
@@ -3224,6 +3688,18 @@ def apply_broll_project(
                 used_image_candidate_ids.add(placement.candidate_id)
             used_image_paths.add(str(local))
         resolved.append((placement, local))
+    if resolved:
+        diversified = _apply_sequence_diversity(
+            [placement for placement, _local in resolved]
+        )
+        resolved = [
+            (placement, local)
+            for placement, (_old, local) in zip(
+                diversified,
+                resolved,
+                strict=True,
+            )
+        ]
     _layout2 = int(getattr(job, "layout_version", 1) or 1) >= 2
     _layout = ensure_project_layout(output) if _layout2 else None
     prepared_dir = _layout.broll_dir if _layout is not None else output / "assets" / "broll"
@@ -3330,48 +3806,31 @@ def apply_broll_project(
             shared_cache_dir=shared_cache_dir,
         )
 
-    if len(tasks) <= 1:
-        for task_index, (placement, local, asset_id) in enumerate(tasks):
-            prepared[task_index] = _run_one(task_index, placement, local, asset_id)
-    else:
-        errors: dict[int, BaseException] = {}
-        with ThreadPoolExecutor(
-            max_workers=min(
-                4,
-                os.cpu_count() or 1,
-                len(tasks),
+    indexed_tasks = list(enumerate(tasks))
+    if len(indexed_tasks) <= 1:
+        for task_index, (placement, local, asset_id) in indexed_tasks:
+            prepared[task_index] = _run_one(
+                task_index,
+                placement,
+                local,
+                asset_id,
             )
-        ) as executor:
-            futures = {
-                executor.submit(
-                    _run_one,
-                    task_index,
-                    placement,
-                    local,
-                    asset_id,
-                ): task_index
-                for task_index, (placement, local, asset_id) in enumerate(tasks)
-            }
-            for future in as_completed(futures):
-                task_index = futures[future]
-                if future.cancelled():
-                    continue
-                try:
-                    prepared[task_index] = future.result()
-                except RuntimeError as exc:
-                    if str(exc) == "broll_prepare_cancelled":
-                        continue
-                    errors[task_index] = exc
-                    cancel_event.set()
-                    for pending in futures:
-                        pending.cancel()
-                except BaseException as exc:  # noqa: BLE001 - re-raised below
-                    errors[task_index] = exc
-                    cancel_event.set()
-                    for pending in futures:
-                        pending.cancel()
-        if errors:
-            raise errors[min(errors)]
+    else:
+        def _run_indexed(
+            item: tuple[int, tuple[BrollPlacement, Path, str]],
+        ) -> tuple[int, tuple[AssetEntry, AssetEntry | None, str | None]]:
+            task_index, (placement, local, asset_id) = item
+            return (
+                task_index,
+                _run_one(task_index, placement, local, asset_id),
+            )
+
+        for task_index, result in run_parallel_ordered(
+            indexed_tasks,
+            _run_indexed,
+            limit=3,
+        ):
+            prepared[task_index] = result
     progress.done("broll_apply_done")
     for task_index, (placement, local, asset_id) in enumerate(tasks):
         entry, bg_entry, upscaled_warning = prepared[task_index]
@@ -3553,10 +4012,18 @@ def apply_broll_project(
                 copy_kdenlive_with_sidecar(kdenlive_path, stage_path)
     vault_asset_ids: list[int] = []
     vault_media_types: dict[int, str] = {}
-    for placement, _resolved_local in resolved:
-        vault_id = _vault_id_from_placement(placement)
+    for asset in assets:
+        if not asset.approved:
+            continue
+        try:
+            vault_id = int(asset.meta.get("vault_asset_id") or 0)
+        except (TypeError, ValueError):
+            vault_id = 0
         if vault_id > 0:
-            vault_media_types.setdefault(vault_id, placement.kind)
+            media_type = (
+                asset.kind if asset.kind in {"video", "image"} else "image"
+            )
+            vault_media_types.setdefault(vault_id, media_type)
             if vault_id not in vault_asset_ids:
                 vault_asset_ids.append(vault_id)
     if record_vault_use and vault_asset_ids:
@@ -3572,21 +4039,16 @@ def apply_broll_project(
             or _catalog_vault_data_dir_candidates(catalog)
         )
         if _vault_dir_configured:
-            valid_vault_ids, missing_vault_ids = _filter_active_vault_ids(
+            valid_vault_ids, _missing_vault_ids = _filter_active_vault_ids(
                 vault_asset_ids,
                 resolved_vault_data_dir,
             )
         else:
-            valid_vault_ids, missing_vault_ids = list(vault_asset_ids), []
+            valid_vault_ids = list(vault_asset_ids)
         diagnostics = (
             f"vault_data_dir={resolved_vault_data_dir}; "
             f"asset_ids={vault_asset_ids}"
         )
-        if missing_vault_ids:
-            warnings.append(
-                "vault_record_use_failed: asset_not_found "
-                f"({diagnostics})"
-            )
         if valid_vault_ids:
             try:
                 vault_adapter.record_use(
@@ -3595,9 +4057,13 @@ def apply_broll_project(
                     data_dir=resolved_vault_data_dir,
                     runner=vault_runner,  # type: ignore[arg-type]
                 )
-            except vault_adapter.VaultAdapterError as exc:
+            except Exception as exc:  # noqa: BLE001 - best-effort Vault warning
+                code = str(
+                    getattr(exc, "code", "")
+                    or type(exc).__name__
+                )
                 warnings.append(
-                    f"vault_record_use_failed: {exc.code} "
+                    f"vault_record_use_failed: {code} "
                     f"({diagnostics})"
                 )
     if ingest_external_to_vault:

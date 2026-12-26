@@ -16,6 +16,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
+from vf_core.decup_guards import is_cough_or_vocal_noise_clip
 from vf_core.video_cache import (
     load_shared_asr_cache,
     save_shared_asr_cache,
@@ -1202,6 +1203,7 @@ def _mark_clip_flags(
     clips: list[AtomicClip],
     *,
     hotwords: str | None = None,
+    rms_db_10ms: np.ndarray | None = None,
 ) -> None:
     ordered = sorted(clips, key=lambda item: item.start_sample)
     previous_by_id = {
@@ -1230,6 +1232,11 @@ def _mark_clip_flags(
         text = clip.text.strip()
         tokens = _normalize_tokens(text)
         duration = (clip.end_sample - clip.start_sample) / SAMPLE_RATE
+        if (
+            "COUGH_OR_VOCAL_NOISE" not in flags
+            and is_cough_or_vocal_noise_clip(clip, rms_db_10ms)
+        ):
+            flags.append("COUGH_OR_VOCAL_NOISE")
         if clip.kind == "non_speech_audio":
             if "NON_SPEECH_AUDIO" not in flags:
                 flags.append("NON_SPEECH_AUDIO")
@@ -1711,7 +1718,11 @@ def _transcribe_isolated_clips(
         use_hotwords=use_hotwords,
         asr_backend=asr_backend,
     )
-    _mark_clip_flags(copies, hotwords=hotwords)
+    _mark_clip_flags(
+        copies,
+        hotwords=hotwords,
+        rms_db_10ms=_rms_db_10ms(audio),
+    )
 
     counts = _flag_counts(copies)
     info = first_info
@@ -1851,7 +1862,11 @@ def _transcribe_batches(
         use_hotwords=use_hotwords,
         asr_backend=asr_backend,
     )
-    _mark_clip_flags(copies, hotwords=hotwords)
+    _mark_clip_flags(
+        copies,
+        hotwords=hotwords,
+        rms_db_10ms=_rms_db_10ms(audio_16k),
+    )
 
     counts = _flag_counts(copies)
     info = first_info

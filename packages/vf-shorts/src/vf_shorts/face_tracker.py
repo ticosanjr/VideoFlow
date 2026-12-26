@@ -53,6 +53,7 @@ TRACKING_UPPERBODY = "haar_upperbody"
 TRACKING_MOTION = "motion_centroid"
 TRACKING_MANUAL = "manual_hint"
 TRACKING_SKIN = "skin_region"
+TRACKING_SCENE_MAP = "scene_map"
 TRACKING_SCENE_MAP_HINT = "scene_map_hint"
 TRACKING_CENTERED = "centered_fallback"
 TRACKING_NATIVE_PORTRAIT = "native_portrait"
@@ -90,6 +91,7 @@ _TRACKING_COUNT_KEYS = (
     TRACKING_UPPERBODY,
     TRACKING_MOTION,
     TRACKING_SKIN,
+    TRACKING_SCENE_MAP,
     TRACKING_SCENE_MAP_HINT,
     TRACKING_MANUAL,
 )
@@ -459,6 +461,14 @@ def _static_saliency_centroid(gray: Any) -> tuple[float, float] | None:
             np.diff(array, axis=0, prepend=array[:1, :])
         )
         weights = (grad_x + grad_y).astype(np.float32)
+    row_start = max(0, min(height - 1, int(round(height * 0.10))))
+    row_end = max(
+        row_start + 1,
+        min(height, int(round(height * 0.65)) + 1),
+    )
+    weights = weights.copy()
+    weights[:row_start, :] = 0.0
+    weights[row_end:, :] = 0.0
     total = float(weights.sum())
     if not np.isfinite(total) or total <= 0.0:
         return None
@@ -621,6 +631,13 @@ def _saliency_centroid(
         motion * (1.0 + 2.0 * edge_weight),
         0.0,
     )
+    row_start = max(0, min(height - 1, int(round(height * 0.10))))
+    row_end = max(
+        row_start + 1,
+        min(height, int(round(height * 0.65)) + 1),
+    )
+    weights[:row_start, :] = 0.0
+    weights[row_end:, :] = 0.0
     total = float(weights.sum())
     if not np.isfinite(total) or total <= 0.0:
         return None
@@ -764,39 +781,23 @@ def _read_frames_cv2_attempt(
         if capture is None or not capture.isOpened():
             return frames
         fps = _capture_fps(capture, source, sample_fps, probe=probe)
-        start_frame = max(0, int(round(float(source_start_sec) * fps)))
-        if seek_mode == "frames":
-            capture.set(cv2.CAP_PROP_POS_FRAMES, float(start_frame))
-            positioned = int(capture.get(cv2.CAP_PROP_POS_FRAMES) or 0)
-            current = positioned if positioned >= 0 else start_frame
-            base_frame = start_frame
-        else:
-            capture.set(
-                cv2.CAP_PROP_POS_MSEC,
-                max(0.0, float(source_start_sec)) * 1000.0,
-            )
-            positioned = int(capture.get(cv2.CAP_PROP_POS_FRAMES) or 0)
-            current = (
-                positioned - start_frame
-                if positioned >= start_frame
-                else 0
-            )
-            base_frame = 0
+        base_sec = max(0.0, float(source_start_sec))
         for index in range(expected):
             if deadline is not None and time.monotonic() > deadline:
                 break
-            target = base_frame + int(round(index * fps / float(sample_fps)))
-            while current < target:
-                if deadline is not None and time.monotonic() > deadline:
-                    return frames
-                ok, _discard = capture.read()
-                if not ok:
-                    return frames
-                current += 1
+            target_sec = base_sec + index / float(sample_fps)
+            if seek_mode == "frames":
+                capture.set(
+                    cv2.CAP_PROP_POS_FRAMES,
+                    float(round(target_sec * fps)),
+                )
+            else:
+                capture.set(cv2.CAP_PROP_POS_MSEC, target_sec * 1000.0)
             ok, frame = capture.read()
             if not ok or frame is None:
-                break
-            current += 1
+                if not frames:
+                    break
+                continue
             height, width = frame.shape[:2]
             if width != 960:
                 scaled_h = max(1, int(round(height * 960 / width)))
@@ -928,12 +929,16 @@ def _segment_reason(method: str, stats: dict[str, Any]) -> str:
         return "no_frames_decoded"
     if method == TRACKING_NATIVE_PORTRAIT:
         return "native_portrait_preserved"
+    if method == TRACKING_SCENE_MAP:
+        return "scene_map_reuse"
     if method == TRACKING_MOTION:
         return "saliency_fallback"
     if method == TRACKING_SCENE_MAP_HINT:
         return SCENE_MAP_HINT_REASON
     if method == TRACKING_MANUAL:
         return "manual_hint"
+    if str(stats.get("decode_backend") or "") == "scene_map":
+        return "scene_map_reuse"
     if float(stats.get("mean_luma") or 0.0) < 12.0:
         return "dark_frame"
     if method == TRACKING_SKIN:
@@ -951,6 +956,8 @@ def tracking_reason_for_method(
     data = stats or {}
     if method == TRACKING_NATIVE_PORTRAIT:
         return "native_portrait_preserved"
+    if method == TRACKING_SCENE_MAP:
+        return "haar_frontal"
     if method == TRACKING_FACE:
         profile_hits = int(data.get("profile_hits") or 0)
         frontal_hits = int(data.get("frontal_hits") or 0)
@@ -1301,6 +1308,7 @@ def _apply_hint_fallback(
         counts.get(TRACKING_FACE, 0)
         + counts.get(TRACKING_CORNER, 0)
         + counts.get(TRACKING_UPPERBODY, 0)
+        + counts.get(TRACKING_SCENE_MAP, 0)
     )
     if native_portrait:
         for key in counts:
@@ -1337,6 +1345,220 @@ def _apply_hint_fallback(
             else:
                 stats["profile_hint_hits"] = len(hint_points)
     return points, counts
+
+
+def _scene_map_field(segment: Any, name: str) -> Any:
+    if isinstance(segment, dict):
+        return segment.get(name)
+    return getattr(segment, name, None)
+
+
+def _scene_map_number(
+    segment: Any,
+    names: tuple[str, ...],
+    default: float,
+) -> float:
+    for name in names:
+        value = _scene_map_field(segment, name)
+        if value is None:
+            continue
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(number):
+            return number
+    return default
+
+
+def _scene_map_segment_values(scene_map: Any) -> list[dict[str, Any]]:
+    if scene_map is None:
+        return []
+    raw_segments: Any
+    if isinstance(scene_map, dict):
+        raw_segments = scene_map.get("segments")
+    else:
+        raw_segments = getattr(scene_map, "segments", None)
+        if (
+            raw_segments is None
+            and isinstance(scene_map, Sequence)
+            and not isinstance(scene_map, (str, bytes))
+        ):
+            raw_segments = scene_map
+    if not isinstance(raw_segments, Sequence) or isinstance(
+        raw_segments, (str, bytes)
+    ):
+        return []
+    values: list[dict[str, Any]] = []
+    for raw in raw_segments:
+        item = _scene_map_segment_value(raw)
+        if item is not None:
+            values.append(item)
+    return values
+
+
+def _scene_map_segment_value(raw: Any) -> dict[str, Any] | None:
+    try:
+        start = float(_scene_map_field(raw, "start_sec"))
+        end = float(_scene_map_field(raw, "end_sec"))
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(start) or not math.isfinite(end) or end <= start:
+        return None
+    source_start: float | None = None
+    source_end: float | None = None
+    raw_source_start = _scene_map_field(raw, "source_start_sec")
+    raw_source_end = _scene_map_field(raw, "source_end_sec")
+    if raw_source_start is not None and raw_source_end is not None:
+        try:
+            source_start_value = float(raw_source_start)
+            source_end_value = float(raw_source_end)
+        except (TypeError, ValueError):
+            source_start_value = 0.0
+            source_end_value = 0.0
+        if (
+            math.isfinite(source_start_value)
+            and math.isfinite(source_end_value)
+            and source_end_value > source_start_value + 1e-9
+        ):
+            source_start = source_start_value
+            source_end = source_end_value
+    raw_has_face = _scene_map_field(raw, "has_face")
+    if isinstance(raw_has_face, str):
+        has_face = raw_has_face.strip().casefold() in {"1", "true", "yes"}
+    else:
+        has_face = bool(raw_has_face)
+    return {
+        "start_sec": start,
+        "end_sec": end,
+        "source_start_sec": source_start,
+        "source_end_sec": source_end,
+        "has_face": has_face,
+        "cx": min(1.0, max(0.0, _scene_map_number(raw, ("cx", "face_cx"), 0.5))),
+        "cy": min(1.0, max(0.0, _scene_map_number(raw, ("cy", "face_cy"), 0.5))),
+        "bw": min(1.0, max(0.0, _scene_map_number(raw, ("bw", "face_bw"), 0.0))),
+        "bh": min(1.0, max(0.0, _scene_map_number(raw, ("bh", "face_bh"), 0.0))),
+        "in_corner": bool(_scene_map_field(raw, "in_corner")),
+    }
+
+
+def _scene_intervals_cover(
+    intervals: list[tuple[float, float]],
+    start: float,
+    end: float,
+    *,
+    tolerance: float = 1e-4,
+) -> bool:
+    if end <= start:
+        return False
+    clipped = sorted(
+        (max(start, left), min(end, right))
+        for left, right in intervals
+        if min(end, right) > max(start, left) + 1e-9
+    )
+    cursor = start
+    for left, right in clipped:
+        if left > cursor + tolerance:
+            return False
+        cursor = max(cursor, right)
+        if cursor >= end - tolerance:
+            return True
+    return cursor >= end - tolerance
+
+
+def _scene_map_segment_result(
+    task: tuple[int, float, float, float, float],
+    scene_segments: list[dict[str, Any]],
+    *,
+    sample_fps: float,
+    scene_map_speaker_x: float | None,
+    profile_speaker_x: float | None,
+    native_portrait: bool,
+) -> tuple[list[FaceTrackPoint], dict[str, int], dict[str, Any]] | None:
+    _seg_index, seg_start, seg_end, edited_start, seg_duration = task
+    if not scene_segments or seg_duration <= 0:
+        return None
+    use_source = all(
+        segment["source_start_sec"] is not None
+        and segment["source_end_sec"] is not None
+        for segment in scene_segments
+    )
+    if use_source:
+        task_start = float(seg_start)
+        task_end = float(seg_end)
+        intervals = [
+            (
+                float(segment["source_start_sec"]),
+                float(segment["source_end_sec"]),
+            )
+            for segment in scene_segments
+        ]
+    else:
+        task_start = float(edited_start)
+        task_end = float(edited_start) + float(seg_duration)
+        intervals = [
+            (float(segment["start_sec"]), float(segment["end_sec"]))
+            for segment in scene_segments
+        ]
+    if task_end <= task_start or not _scene_intervals_cover(
+        intervals,
+        task_start,
+        task_end,
+    ):
+        return None
+    effective_fps = max(
+        float(sample_fps),
+        min(10.0, 3.0 / max(1e-9, task_end - task_start)),
+    )
+    expected = max(1, int(round(float(seg_duration) * effective_fps)))
+    points: list[FaceTrackPoint] = []
+    for index in range(expected):
+        offset = min(float(seg_duration), index / effective_fps)
+        coordinate = task_start + offset
+        matched: dict[str, Any] | None = None
+        for segment in scene_segments:
+            if use_source:
+                left = float(segment["source_start_sec"])
+                right = float(segment["source_end_sec"])
+            else:
+                left = float(segment["start_sec"])
+                right = float(segment["end_sec"])
+            if left - 1e-6 <= coordinate <= right + 1e-6:
+                matched = segment
+                break
+        if matched is None or not matched["has_face"]:
+            continue
+        points.append(
+            FaceTrackPoint(
+                time_sec=float(edited_start) + offset,
+                cx=float(matched["cx"]),
+                cy=float(matched["cy"]),
+                bw=float(matched["bw"]),
+                bh=float(matched["bh"]),
+                in_corner=bool(matched["in_corner"]),
+                detected=True,
+            )
+        )
+    counts = {key: 0 for key in _TRACKING_COUNT_KEYS}
+    if points:
+        counts[TRACKING_SCENE_MAP] = len(points)
+    stats = dict(_TRACKING_STATS_DEFAULTS)
+    stats["frames_decoded"] = expected
+    stats["decode_backend"] = "scene_map"
+    stats["fallback_used"] = False
+    points, counts = _apply_hint_fallback(
+        points,
+        counts,
+        stats,
+        native_portrait=native_portrait,
+        scene_map_speaker_x=scene_map_speaker_x,
+        profile_speaker_x=profile_speaker_x,
+        source_start_sec=float(seg_start),
+        source_end_sec=float(seg_end),
+        edited_start_sec=float(edited_start),
+        sample_fps=effective_fps,
+    )
+    return points, counts, stats
 
 
 def _track_points_in_range(
@@ -1383,6 +1605,7 @@ def _track_points_in_range(
             raise CoreMediaError("media_decode_failed", code="media_decode_failed")
         previous_gray: Any = None
         luma_total = 0.0
+        point_stages: list[str] = []
         for index, image in frames:
             if time.monotonic() > deadline:
                 raise TimeoutError("face_tracking_timeout")
@@ -1397,6 +1620,7 @@ def _track_points_in_range(
             gray = clahe.apply(raw_gray) if clahe is not None else raw_gray
             variance = _frame_saliency_variance(gray)
             stats["variance"] = max(float(stats.get("variance") or 0.0), variance)
+            counts_before = dict(counts)
             point = _detect_frame_point(
                 image, gray, previous_gray, detectors, index,
                 edited_start_sec, sample_fps, variance,
@@ -1404,9 +1628,47 @@ def _track_points_in_range(
             )
             previous_gray = gray
             if point is not None:
+                point_stage = next(
+                    (
+                        key
+                        for key in _TRACKING_COUNT_KEYS
+                        if int(counts.get(key, 0))
+                        > int(counts_before.get(key, 0))
+                    ),
+                    "",
+                )
                 points.append(point)
+                point_stages.append(point_stage)
         if not stats["frames_decoded"]:
             raise CoreMediaError("media_decode_failed", code="media_decode_failed")
+        face_like_stages = {
+            TRACKING_FACE,
+            TRACKING_CORNER,
+            TRACKING_UPPERBODY,
+            TRACKING_SCENE_MAP,
+        }
+        if any(stage in face_like_stages for stage in point_stages):
+            kept_points: list[FaceTrackPoint] = []
+            for point, point_stage in zip(points, point_stages, strict=True):
+                if point_stage in face_like_stages:
+                    kept_points.append(point)
+                    continue
+                if point_stage in counts:
+                    counts[point_stage] = max(
+                        0,
+                        int(counts.get(point_stage, 0)) - 1,
+                    )
+                if point_stage == TRACKING_MOTION:
+                    stats["motion_hits"] = max(
+                        0,
+                        int(stats.get("motion_hits") or 0) - 1,
+                    )
+                elif point_stage == TRACKING_SKIN:
+                    stats["skin_hits"] = max(
+                        0,
+                        int(stats.get("skin_hits") or 0) - 1,
+                    )
+            points = kept_points
         stats["mean_luma"] = round(luma_total / int(stats["frames_decoded"]), 6)
         points, counts = _apply_hint_fallback(
             points, counts, stats, native_portrait=native_portrait,
@@ -1421,6 +1683,8 @@ def _track_points_in_range(
 def _method_from_counts(counts: dict[str, int]) -> str:
     if counts.get(TRACKING_NATIVE_PORTRAIT, 0) > 0:
         return TRACKING_NATIVE_PORTRAIT
+    if counts.get(TRACKING_SCENE_MAP, 0) > 0:
+        return TRACKING_SCENE_MAP
     if counts.get(TRACKING_FACE, 0) > 0:
         return TRACKING_FACE
     if counts.get(TRACKING_CORNER, 0) > 0:
@@ -1446,6 +1710,7 @@ def track_speaker(
     sample_fps: float = 2.0,
     speaker_x_hint: float | None = None,
     scene_map_speaker_x: float | None = None,
+    scene_map: Any | None = None,
     timeout_sec: float | None = None,
     progress_dir: Path | None = None,
     probe: MediaProbe | None = None,
@@ -1481,6 +1746,25 @@ def track_speaker(
                 TRACKING_MANUAL,
             )
         return [], TRACKING_CENTERED
+    scene_segments = _scene_map_segment_values(scene_map)
+    if scene_segments:
+        reused = _scene_map_segment_result(
+            (
+                0,
+                float(start_sec),
+                float(end_sec),
+                float(start_sec),
+                float(end_sec - start_sec),
+            ),
+            scene_segments,
+            sample_fps=float(sample_fps),
+            scene_map_speaker_x=scene_hint,
+            profile_speaker_x=hint,
+            native_portrait=native_portrait,
+        )
+        if reused is not None:
+            reused_points, reused_counts, _stats = reused
+            return reused_points, _method_from_counts(reused_counts)
     loaded = _load_detectors()
     if loaded is None:
         if hint is not None:
@@ -1523,6 +1807,7 @@ def track_speaker_centers(
     sample_fps: float = 2.0,
     speaker_x_hint: float | None = None,
     scene_map_speaker_x: float | None = None,
+    scene_map: Any | None = None,
     probe: MediaProbe | None = None,
 ) -> list[FaceTrackPoint]:
     """Detect the largest speaker anchor per sampled frame (2 fps)."""
@@ -1533,6 +1818,7 @@ def track_speaker_centers(
         sample_fps=sample_fps,
         speaker_x_hint=speaker_x_hint,
         scene_map_speaker_x=scene_map_speaker_x,
+        scene_map=scene_map,
         probe=probe,
     )
     return points
@@ -1631,7 +1917,8 @@ def _apply_global_face_median_to_fallbacks(
 def track_speaker_from_segments_detailed(
     video_path: Path, source_segments: Sequence[Any], *,
     sample_fps: float = 2.0, speaker_x_hint: float | None = None,
-    scene_map_speaker_x: float | None = None, timeout_sec: float | None = None,
+    scene_map_speaker_x: float | None = None, scene_map: Any | None = None,
+    timeout_sec: float | None = None,
     progress_dir: Path | None = None, probe: MediaProbe | None = None,
     native_portrait: bool = False, decode_only: bool = False,
 ) -> tuple[list[FaceTrackPoint], str, list[dict[str, Any]]]:
@@ -1649,18 +1936,6 @@ def track_speaker_from_segments_detailed(
         if hint is not None:
             return _manual_segment_tracking(segments, hint, float(sample_fps))
         return [], TRACKING_CENTERED, _fallback_segment_tracking(segments, reason="video_missing")
-    loaded = _load_detectors()
-    if loaded is None:
-        if hint is not None:
-            return _manual_segment_tracking(segments, hint, float(sample_fps))
-        return [], TRACKING_CENTERED, _fallback_segment_tracking(
-            segments, reason="detectors_unavailable"
-        )
-    detectors, ffmpeg = loaded
-    resolved_probe = probe
-    if resolved_probe is None:
-        with contextlib.suppress(CoreMediaError, OSError, ValueError):
-            resolved_probe = probe_media(source)
     points: list[FaceTrackPoint] = []
     total_counts = {key: 0 for key in _TRACKING_COUNT_KEYS}
     segment_tracking: list[dict[str, Any]] = []
@@ -1681,22 +1956,113 @@ def track_speaker_from_segments_detailed(
     if progress_dir is not None:
         shared_progress = TaskProgress(progress_dir, "face_tracking", total_expected_frames)
 
-    def _track_segment(task: tuple[int, float, float, float, float]):
-        seg_index, seg_start, seg_end, edited_start, seg_duration = task
-        seg_points, seg_counts, seg_stats = _track_points_in_range(
-            source, detectors, ffmpeg, source_start_sec=seg_start, source_end_sec=seg_end,
-            sample_fps=float(sample_fps), edited_start_sec=edited_start, timeout_sec=timeout_sec,
-            progress_dir=progress_dir, shared_progress=shared_progress,
-            scene_map_speaker_x=scene_hint, profile_speaker_x=hint, probe=resolved_probe,
-            native_portrait=native_portrait, decode_only=decode_only,
+    scene_segments = _scene_map_segment_values(scene_map)
+    segment_results: list[
+        tuple[int, float, float, list[FaceTrackPoint], dict[str, int], dict[str, Any]]
+    ] = []
+    pending_tasks: list[tuple[int, float, float, float, float]] = []
+    for task in tasks:
+        reused = _scene_map_segment_result(
+            task,
+            scene_segments,
+            sample_fps=float(sample_fps),
+            scene_map_speaker_x=scene_hint,
+            profile_speaker_x=hint,
+            native_portrait=native_portrait,
+        ) if scene_segments else None
+        if reused is None:
+            pending_tasks.append(task)
+            continue
+        seg_points, seg_counts, seg_stats = reused
+        segment_results.append(
+            (task[0], task[3], task[4], seg_points, seg_counts, seg_stats)
         )
+
+    def _manual_task_result(
+        task: tuple[int, float, float, float, float],
+    ) -> tuple[int, float, float, list[FaceTrackPoint], dict[str, int], dict[str, Any]]:
+        seg_index, seg_start, seg_end, edited_start, seg_duration = task
+        seg_points = _hint_points(
+            source_start_sec=seg_start,
+            source_end_sec=seg_end,
+            edited_start_sec=edited_start,
+            sample_fps=float(sample_fps),
+            hint=float(hint),  # type: ignore[arg-type]
+        )
+        seg_counts = {key: 0 for key in _TRACKING_COUNT_KEYS}
+        seg_counts[TRACKING_MANUAL] = len(seg_points)
+        seg_stats = dict(_TRACKING_STATS_DEFAULTS)
+        seg_stats["frames_decoded"] = len(seg_points)
         return seg_index, edited_start, seg_duration, seg_points, seg_counts, seg_stats
 
-    if len(tasks) <= 1:
-        segment_results = [_track_segment(task) for task in tasks]
-    else:
-        with ThreadPoolExecutor(max_workers=min(4, os.cpu_count() or 2, len(tasks))) as executor:
-            segment_results = list(executor.map(_track_segment, tasks))
+    if pending_tasks:
+        loaded = _load_detectors()
+        if loaded is None:
+            if hint is not None:
+                segment_results.extend(
+                    _manual_task_result(task) for task in pending_tasks
+                )
+            elif not segment_results:
+                return [], TRACKING_CENTERED, _fallback_segment_tracking(
+                    segments, reason="detectors_unavailable"
+                )
+            else:
+                for task in pending_tasks:
+                    seg_index, _s, _e, edited_start, seg_duration = task
+                    seg_counts = {key: 0 for key in _TRACKING_COUNT_KEYS}
+                    seg_stats = dict(_TRACKING_STATS_DEFAULTS)
+                    seg_stats["decode_error"] = "detectors_unavailable"
+                    seg_stats["fallback_used"] = True
+                    segment_results.append(
+                        (
+                            seg_index,
+                            edited_start,
+                            seg_duration,
+                            [],
+                            seg_counts,
+                            seg_stats,
+                        )
+                    )
+        else:
+            detectors, ffmpeg = loaded
+            resolved_probe = probe
+            if resolved_probe is None:
+                with contextlib.suppress(CoreMediaError, OSError, ValueError):
+                    resolved_probe = probe_media(source)
+
+            def _track_segment(task: tuple[int, float, float, float, float]):
+                seg_index, seg_start, seg_end, edited_start, seg_duration = task
+                seg_points, seg_counts, seg_stats = _track_points_in_range(
+                    source,
+                    detectors,
+                    ffmpeg,
+                    source_start_sec=seg_start,
+                    source_end_sec=seg_end,
+                    sample_fps=float(sample_fps),
+                    edited_start_sec=edited_start,
+                    timeout_sec=timeout_sec,
+                    progress_dir=progress_dir,
+                    shared_progress=shared_progress,
+                    scene_map_speaker_x=scene_hint,
+                    profile_speaker_x=hint,
+                    probe=resolved_probe,
+                    native_portrait=native_portrait,
+                    decode_only=decode_only,
+                )
+                return seg_index, edited_start, seg_duration, seg_points, seg_counts, seg_stats
+
+            if len(pending_tasks) <= 1:
+                segment_results.extend(_track_segment(task) for task in pending_tasks)
+            else:
+                with ThreadPoolExecutor(
+                    max_workers=min(4, os.cpu_count() or 2, len(pending_tasks))
+                ) as executor:
+                    segment_results.extend(
+                        executor.map(_track_segment, pending_tasks)
+                    )
+    elif shared_progress is not None:
+        shared_progress.update(total_expected_frames, "face_tracking_scene_map")
+        shared_progress.done("face_tracking_done")
     segment_results.sort(key=lambda item: item[0])
     for seg_index, edited_start, seg_duration, seg_points, seg_counts, seg_stats in segment_results:
         points.extend(seg_points)
@@ -1717,6 +2083,7 @@ def track_speaker_from_segments(
     sample_fps: float = 2.0,
     speaker_x_hint: float | None = None,
     scene_map_speaker_x: float | None = None,
+    scene_map: Any | None = None,
     timeout_sec: float | None = None,
     progress_dir: Path | None = None,
     probe: MediaProbe | None = None,
@@ -1738,6 +2105,7 @@ def track_speaker_from_segments(
         sample_fps=sample_fps,
         speaker_x_hint=speaker_x_hint,
         scene_map_speaker_x=scene_map_speaker_x,
+        scene_map=scene_map,
         timeout_sec=timeout_sec,
         progress_dir=progress_dir,
         probe=probe,
@@ -1754,6 +2122,7 @@ def track_speaker_centers_from_segments(
     sample_fps: float = 2.0,
     speaker_x_hint: float | None = None,
     scene_map_speaker_x: float | None = None,
+    scene_map: Any | None = None,
     probe: MediaProbe | None = None,
 ) -> list[FaceTrackPoint]:
     """Track faces over real source segments, in edited (Short) time."""
@@ -1763,6 +2132,7 @@ def track_speaker_centers_from_segments(
         sample_fps=sample_fps,
         speaker_x_hint=speaker_x_hint,
         scene_map_speaker_x=scene_map_speaker_x,
+        scene_map=scene_map,
         probe=probe,
     )
     return points
@@ -1866,7 +2236,7 @@ def _cover_rect(
         int(target_width),
         int(target_height),
         anchor,
-        target_eye_y_ratio=0.5,
+        target_eye_y_ratio=0.40,
     )
     return {
         "x": int(x),

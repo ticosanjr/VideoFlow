@@ -50,7 +50,7 @@ goto :usage_error
 :menu
 set "INTERACTIVE=1"
 set "CMD="
-echo ==== VideoFlow 1.0.19 - videoflow.bat ====
+echo ==== VideoFlow 1.0.20 - videoflow.bat ====
 echo Pasta: %ROOT%
 echo [1] Instalar completo (extras + Playwright Chromium + TesteRapido)
 echo [2] Instalar leve (--lite, sem extras CUDA/SigLIP pesados)

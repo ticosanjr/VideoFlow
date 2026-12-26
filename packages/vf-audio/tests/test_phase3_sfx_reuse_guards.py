@@ -9,6 +9,7 @@ from pathlib import Path
 from vf_audio.models import SfxPlacement
 from vf_audio.pipeline import (
     MAX_SFX_REUSES,
+    _ensure_sfx_pitch_variant,
     _rotate_sfx_placements,
     _sfx_repeated_file_warnings,
 )
@@ -195,3 +196,175 @@ def test_sfx_repeated_file_warning_requires_more_than_three_uses() -> None:
         and warning.endswith(":4x")
         for warning in warnings
     )
+
+def test_rotate_sfx_12_explicit_local_path_single_file_max_three_uses(
+    tmp_path: Path,
+) -> None:
+    output = tmp_path / "out"
+    click = _tone_wav(tmp_path / "pool" / "sfx_click.wav", freq=700.0)
+    placements = [
+        (
+            SfxPlacement(
+                asset_id=f"click_{index}",
+                local_path=str(click),
+                at_sec=0.5 + index * 0.75,
+                max_duration_sec=0.25,
+                category="click",
+            ),
+            click,
+        )
+        for index in range(12)
+    ]
+    rotated = _rotate_sfx_placements(
+        placements,
+        catalog={},
+        output=output,
+        shared_cache_dir=tmp_path / "shared_cache",
+    )
+    selected = Counter(
+        Path(local).resolve() for _placement, local in rotated
+    )
+    max_uses_per_sfx_file = max(selected.values())
+    assert max_uses_per_sfx_file <= MAX_SFX_REUSES
+    assert len(selected) >= math.ceil(12 / MAX_SFX_REUSES)
+    variants = [path for path in selected if path != click.resolve()]
+    assert variants
+    for variant in variants:
+        assert "__vf_" in variant.name
+        with wave.open(str(variant), "rb") as reader:
+            assert reader.getnchannels() == 2
+            assert reader.getsampwidth() == 2
+            assert reader.getframerate() == 48000
+            assert reader.getnframes() > 0
+    assert (
+        _sfx_repeated_file_warnings(
+            rotated,
+            catalog={},
+            output=output,
+            bases=(),
+            edited_duration=60.0,
+        )
+        == []
+    )
+
+
+def test_rotate_sfx_cross_category_shared_pool_global_cap_three(
+    tmp_path: Path,
+) -> None:
+    output = tmp_path / "out"
+    click = _tone_wav(tmp_path / "pool" / "sfx_click.wav", freq=700.0)
+    pop = _tone_wav(tmp_path / "pool" / "sfx_pop_2.wav", freq=1100.0)
+    catalog = {
+        "click": {
+            "candidate_id": "click",
+            "kind": "sfx",
+            "provider": "local",
+            "title": "Click",
+            "license": "local_curated",
+            "local_path": str(click.resolve()),
+            "tags": ["sfx:click"],
+        },
+        "pop": {
+            "candidate_id": "pop",
+            "kind": "sfx",
+            "provider": "local",
+            "title": "Pop",
+            "license": "local_curated",
+            "local_path": str(pop.resolve()),
+            "tags": ["sfx:pop"],
+        },
+    }
+    placements = [
+        *[
+            (
+                SfxPlacement(
+                    asset_id=f"click_{index}",
+                    candidate_id="click",
+                    local_path=str(click.resolve()),
+                    at_sec=0.5 + index * 0.5,
+                    max_duration_sec=0.25,
+                    category="click",
+                ),
+                click.resolve(),
+            )
+            for index in range(10)
+        ],
+        *[
+            (
+                SfxPlacement(
+                    asset_id=f"pop_{index}",
+                    candidate_id="pop",
+                    local_path=str(pop.resolve()),
+                    at_sec=7.0 + index * 0.5,
+                    max_duration_sec=0.25,
+                    category="pop",
+                ),
+                pop.resolve(),
+            )
+            for index in range(10)
+        ],
+    ]
+    rotated = _rotate_sfx_placements(
+        placements,
+        catalog=catalog,
+        output=output,
+        shared_cache_dir=tmp_path / "shared_cache",
+    )
+    selected = Counter(
+        Path(local).resolve() for _placement, local in rotated
+    )
+    assert max(selected.values()) <= MAX_SFX_REUSES
+    assert len(selected) >= math.ceil(20 / MAX_SFX_REUSES)
+    assert (
+        _sfx_repeated_file_warnings(
+            rotated,
+            catalog=catalog,
+            output=output,
+            bases=(),
+            edited_duration=120.0,
+        )
+        == []
+    )
+
+
+def test_sfx_variant_corrupted_or_empty_cache_is_regenerated_atomically(
+    tmp_path: Path,
+) -> None:
+    output = tmp_path / "out"
+    source = _tone_wav(tmp_path / "pool" / "sfx_click.wav", freq=700.0)
+    shared_cache = tmp_path / "shared_cache"
+    first = _ensure_sfx_pitch_variant(
+        source,
+        1,
+        output=output,
+        shared_cache_dir=shared_cache,
+    )
+    assert first is not None
+    assert first.is_file()
+    first.write_bytes(b"")
+    regenerated_zero = _ensure_sfx_pitch_variant(
+        source,
+        1,
+        output=output,
+        shared_cache_dir=shared_cache,
+    )
+    assert regenerated_zero == first.resolve()
+    assert first.stat().st_size > 44
+    with wave.open(str(first), "rb") as reader:
+        assert reader.getnchannels() == 2
+        assert reader.getframerate() == 48000
+        assert reader.getnframes() > 0
+    first.write_bytes(b"corrupted-cache-payload-not-a-wav" * 4)
+    regenerated_corrupt = _ensure_sfx_pitch_variant(
+        source,
+        1,
+        output=output,
+        shared_cache_dir=shared_cache,
+    )
+    assert regenerated_corrupt == first.resolve()
+    assert first.stat().st_size > 44
+    with wave.open(str(first), "rb") as reader:
+        assert reader.getnchannels() == 2
+        assert reader.getsampwidth() == 2
+        assert reader.getframerate() == 48000
+        assert reader.getnframes() > 0

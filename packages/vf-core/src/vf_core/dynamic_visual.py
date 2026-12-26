@@ -311,9 +311,11 @@ def _modality_counts(count: int) -> dict[str, int]:
         return {}
     if count == 1:
         return {"a_roll_fx": 1, "broll_video": 0, "broll_image": 0}
+    if count == 2:
+        return {"a_roll_fx": 1, "broll_video": 1, "broll_image": 0}
     if count < 6:
         return {
-            "a_roll_fx": max(0, count - 2),
+            "a_roll_fx": max(1, count - 2),
             "broll_video": 1,
             "broll_image": 1,
         }
@@ -382,6 +384,12 @@ def _plan_modalities(
                     for modality in modalities
                     if remaining.get(modality, 0) > 0
                 ]
+            if not sequence:
+                candidates = [
+                    modality
+                    for modality in candidates
+                    if modality == "a_roll_fx"
+                ] or candidates
             weights = [
                 max(0.05, float(remaining[modality]))
                 * (0.55 + rng.random())
@@ -424,22 +432,25 @@ def _plan_modalities(
         for _ in range(int(counts.get(modality, 0)))
     ]
     while pool:
-        choice = next(
-            (
-                modality
-                for modality in pool
-                if not ordered
-                or (
-                    modality != ordered[-1]
-                    and (
-                        modality != "broll_image"
-                        or len(ordered) < 2
-                        or ordered[-2] != "broll_image"
+        if not ordered and "a_roll_fx" in pool:
+            choice = "a_roll_fx"
+        else:
+            choice = next(
+                (
+                    modality
+                    for modality in pool
+                    if not ordered
+                    or (
+                        modality != ordered[-1]
+                        and (
+                            modality != "broll_image"
+                            or len(ordered) < 2
+                            or ordered[-2] != "broll_image"
+                        )
                     )
-                )
-            ),
-            pool[0],
-        )
+                ),
+                pool[0],
+            )
         ordered.append(choice)
         pool.remove(choice)
     return ordered
@@ -507,6 +518,7 @@ def _place_mographs(
     template_sequence = _shuffle_template_cycle(rng, max(1, len(blocks)))
     template_index = 0
     first = blocks[0]
+    total_duration = float(blocks[-1]["end_sec"])
     first_duration = min(
         DYNAMIC_MOGRAPH_MAX_DURATION_SEC,
         first["duration_sec"],
@@ -514,7 +526,10 @@ def _place_mographs(
     if first_duration >= DYNAMIC_MOGRAPH_MIN_DURATION_SEC - _EPS:
         chosen_duration = (
             DYNAMIC_MOGRAPH_MIN_DURATION_SEC
-            if first_duration <= DYNAMIC_MOGRAPH_MIN_DURATION_SEC + _EPS
+            if (
+                total_duration < 20.0
+                or first_duration <= DYNAMIC_MOGRAPH_MIN_DURATION_SEC + _EPS
+            )
             else round(
                 rng.uniform(DYNAMIC_MOGRAPH_MIN_DURATION_SEC, first_duration),
                 3,
@@ -625,6 +640,47 @@ def _assign_pip(
         blocks[index]["pip_corner"] = corners[position % len(corners)]
 
 
+def _align_short_dynamic_durations(
+    durations: list[float],
+    *,
+    total: float,
+    speech: Sequence[tuple[float, float, str]],
+    low: float,
+    high: float,
+) -> list[float]:
+    """Keep a captionable speech window in tiny 2-block dynamic plans."""
+    if len(durations) != 2 or total >= 20.0 or not speech:
+        return durations
+    boundaries = sorted(
+        {
+            round(float(value), 6)
+            for _start, end, _text in speech
+            for value in (_start, end)
+            if low - 1e-4 <= float(value) <= high + 1e-4
+        }
+    )
+    for boundary in boundaries:
+        first = round(boundary, 6)
+        second = round(total - boundary, 6)
+        if (
+            first < low - 1e-4
+            or first > high + 1e-4
+            or second < low - 1e-4
+            or second > high + 1e-4
+            or abs(first - second) < 0.6 - 1e-4
+        ):
+            continue
+        if not any(
+            float(start) >= DYNAMIC_MOGRAPH_MIN_DURATION_SEC + 0.05
+            and float(end) <= boundary - 0.05
+            and float(end) - float(start) >= 2.2
+            for start, end, _text in speech
+        ):
+            continue
+        return [first, second]
+    return durations
+
+
 def plan_dynamic_visual_blocks(
     total_duration: float,
     speech_segments: Sequence[Any] = (),
@@ -651,9 +707,16 @@ def plan_dynamic_visual_blocks(
             f"(got {total:.3f}s)"
         )
     rng = random.Random(int(seed))
-    durations = _plan_durations(total, low, high, rng)
-    modalities = _plan_modalities(len(durations), rng)
     speech = _normalize_speech_segments(speech_segments)
+    durations = _plan_durations(total, low, high, rng)
+    durations = _align_short_dynamic_durations(
+        durations,
+        total=total,
+        speech=speech,
+        low=low,
+        high=high,
+    )
+    modalities = _plan_modalities(len(durations), rng)
 
     blocks: list[dict[str, Any]] = []
     cursor = 0.0
@@ -843,6 +906,8 @@ def validate_dynamic_visual_blocks(
         return issues
     if abs(float(blocks[0].start_sec)) > _EPS:
         issues.append("first_block_not_zero")
+    if str(blocks[0].modality) != "a_roll_fx":
+        issues.append("first_block_not_a_roll_fx")
     if abs(float(blocks[-1].end_sec) - total) > 1e-4:
         issues.append("last_block_end_mismatch")
     previous_end = 0.0

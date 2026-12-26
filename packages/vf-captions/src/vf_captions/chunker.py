@@ -24,7 +24,7 @@ from .presets import (
     resolve_preset,
 )
 
-MIN_WORD_SEC = 0.06
+MIN_WORD_SEC = 0.12
 MIN_WORD_CS_SEC = 0.01
 MAX_LAST_WORD_EXTENSION_SEC = 0.45
 CHUNK_TAIL_EPS_SEC = 0.02
@@ -614,6 +614,112 @@ def _hygiene_chunk(chunk: CaptionChunk) -> CaptionChunk:
     return chunk.model_copy(update={"words": new_words})
 
 
+_ORPHAN_MAX_VISIBLE_CHARS = 2
+_ORPHAN_STRIP_CHARS = ".,;:!?…\"'()[]{}"
+
+
+def _visible_word_chars(text: str) -> int:
+    return len(text.strip().strip(_ORPHAN_STRIP_CHARS))
+
+
+def _line_is_orphan(
+    indices: Sequence[int],
+    words: Sequence[CaptionWordTiming],
+) -> bool:
+    if not indices:
+        return False
+    visible = sum(_visible_word_chars(words[index].text) for index in indices)
+    return 0 < visible <= _ORPHAN_MAX_VISIBLE_CHARS
+
+
+def _line_fits(
+    indices: Sequence[int],
+    words: Sequence[CaptionWordTiming],
+    max_chars: int,
+) -> bool:
+    if not indices:
+        return False
+    length = sum(len(words[index].text) for index in indices) + len(indices) - 1
+    return length <= max_chars
+
+
+def _rebalance_orphan_lines(chunk: CaptionChunk) -> CaptionChunk:
+    """Rebalance short isolated lines with the adjacent line when it fits."""
+    groups: dict[int, list[int]] = {}
+    for index, word in enumerate(chunk.words):
+        groups.setdefault(word.line_index, []).append(index)
+    lines = [groups[key] for key in sorted(groups)]
+    if len(lines) <= 1 or not chunk.words:
+        return chunk
+    max_chars = max(1, int(chunk.preset.max_chars_per_line))
+    words = chunk.words
+    for _ in range(len(words) + 2):
+        changed = False
+        for line_index in range(len(lines) - 1, -1, -1):
+            if line_index >= len(lines):
+                continue
+            current = lines[line_index]
+            if not _line_is_orphan(current, words):
+                continue
+            if line_index > 0:
+                previous = lines[line_index - 1]
+                if len(previous) > 1:
+                    moved = previous[-1]
+                    new_previous = previous[:-1]
+                    new_current = [moved, *current]
+                    if _line_fits(new_previous, words, max_chars) and _line_fits(
+                        new_current, words, max_chars
+                    ):
+                        lines[line_index - 1] = new_previous
+                        lines[line_index] = new_current
+                        changed = True
+                        break
+                merged = [*previous, *current]
+                if _line_fits(merged, words, max_chars):
+                    lines[line_index - 1] = merged
+                    del lines[line_index]
+                    changed = True
+                    break
+            elif line_index + 1 < len(lines):
+                following = lines[line_index + 1]
+                if len(following) > 1:
+                    moved = following[0]
+                    new_current = [*current, moved]
+                    new_following = following[1:]
+                    if _line_fits(new_current, words, max_chars) and _line_fits(
+                        new_following, words, max_chars
+                    ):
+                        lines[line_index] = new_current
+                        lines[line_index + 1] = new_following
+                        changed = True
+                        break
+                merged = [*current, *following]
+                if _line_fits(merged, words, max_chars):
+                    lines[line_index] = merged
+                    del lines[line_index + 1]
+                    changed = True
+                    break
+        if not changed:
+            break
+    line_of_word: dict[int, int] = {}
+    for new_line_index, indices in enumerate(lines):
+        for word_index in indices:
+            line_of_word[word_index] = new_line_index
+    if all(
+        word.line_index == line_of_word[index]
+        for index, word in enumerate(chunk.words)
+    ):
+        return chunk
+    return chunk.model_copy(
+        update={
+            "words": [
+                word.model_copy(update={"line_index": line_of_word[index]})
+                for index, word in enumerate(chunk.words)
+            ]
+        }
+    )
+
+
 def build_caption_chunks(
     transcript: EditedTranscript,
     ranges: Sequence[CaptionRange | dict[str, Any]] = (),
@@ -758,6 +864,7 @@ def build_caption_chunks(
     _apply_last_word_ceiling(chunks)
     if smart_hygiene:
         chunks = [_hygiene_chunk(chunk) for chunk in chunks]
+    chunks = [_rebalance_orphan_lines(chunk) for chunk in chunks]
     capped_by_max = effective_tail_linger_sec < requested_tail_linger_sec
     if gap_clamped or capped_by_max:
         if warnings_out is not None and ("tail_linger_clamped" not in warnings_out):

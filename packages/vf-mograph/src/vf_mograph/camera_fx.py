@@ -48,6 +48,65 @@ _MIN_SEMANTIC_SCORE = 2.5
 
 
 
+DEFAULT_CAMERA_FX_PIVOT: tuple[float, float] = (0.5, 0.42)
+
+
+def _resolve_camera_fx_pivot(
+    anchor: Any = None,
+    face_anchor: Any = None,
+    anchor_cx: float | None = None,
+    anchor_cy: float | None = None,
+) -> tuple[float, float]:
+    """Resolve a face pivot ``(cx, cy)`` with safe fallback ``(0.5, 0.42)``."""
+    source = anchor if anchor is not None else face_anchor
+    cx: float | None = None
+    cy: float | None = None
+    if source is not None:
+        if isinstance(source, dict):
+            raw_cx = source.get("cx_norm", source.get("cx"))
+            raw_cy = source.get("cy_norm", source.get("cy"))
+        elif isinstance(source, (tuple, list)):
+            if len(source) >= 2:
+                raw_cx, raw_cy = source[0], source[1]
+            else:
+                raw_cx = raw_cy = None
+        else:
+            raw_cx = getattr(source, "cx_norm", getattr(source, "cx", None))
+            raw_cy = getattr(source, "cy_norm", getattr(source, "cy", None))
+        try:
+            if raw_cx is not None:
+                cx = float(raw_cx)
+            if raw_cy is not None:
+                cy = float(raw_cy)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("invalid_camera_fx_anchor") from exc
+    if anchor_cx is not None:
+        try:
+            cx = float(anchor_cx)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("invalid_camera_fx_anchor") from exc
+    if anchor_cy is not None:
+        try:
+            cy = float(anchor_cy)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("invalid_camera_fx_anchor") from exc
+    if cx is not None and not math.isfinite(cx):
+        raise ValueError("invalid_camera_fx_anchor")
+    if cy is not None and not math.isfinite(cy):
+        raise ValueError("invalid_camera_fx_anchor")
+    resolved_cx = (
+        min(1.0, max(0.0, cx))
+        if cx is not None
+        else DEFAULT_CAMERA_FX_PIVOT[0]
+    )
+    resolved_cy = (
+        min(1.0, max(0.0, cy))
+        if cy is not None
+        else DEFAULT_CAMERA_FX_PIVOT[1]
+    )
+    return resolved_cx, resolved_cy
+
+
 def _rect_keyframe(
     frame_offset: int,
     *,
@@ -57,13 +116,23 @@ def _rect_keyframe(
     x_shift: float = 0.0,
     y_shift: float = 0.0,
     rotation: float = 0.0,
+    pivot: tuple[float, float] = DEFAULT_CAMERA_FX_PIVOT,
 ) -> dict[str, Any]:
     rect_w = max(2, int(round(width * scale)))
     rect_h = max(2, int(round(height * scale)))
+    pivot_x, pivot_y = pivot
+    desired_x = int(
+        round(pivot_x * float(width - rect_w) + float(x_shift))
+    )
+    desired_y = int(
+        round(pivot_y * float(height - rect_h) + float(y_shift))
+    )
+    x = max(int(width) - rect_w, min(0, desired_x))
+    y = max(int(height) - rect_h, min(0, desired_y))
     return {
         "frame_offset": int(frame_offset),
-        "x": int(round((width - rect_w) / 2.0 + x_shift)),
-        "y": int(round((height - rect_h) / 2.0 + y_shift)),
+        "x": int(x),
+        "y": int(y),
         "width": rect_w,
         "height": rect_h,
         "opacity": 1.0,
@@ -102,12 +171,14 @@ def _identity_keyframe(
     *,
     width: int,
     height: int,
+    pivot: tuple[float, float] = DEFAULT_CAMERA_FX_PIVOT,
 ) -> dict[str, Any]:
     return _rect_keyframe(
         offset,
         width=width,
         height=height,
         scale=1.0,
+        pivot=pivot,
     )
 
 
@@ -119,24 +190,26 @@ def _pulse_keyframes(
     height: int,
     fps: int,
     max_ramp_sec: float = 0.30,
+    pivot: tuple[float, float] = DEFAULT_CAMERA_FX_PIVOT,
 ) -> list[dict[str, Any]]:
     last = duration - 1
     if last <= 0:
-        return [_identity_keyframe(0, width=width, height=height)]
+        return [_identity_keyframe(0, width=width, height=height, pivot=pivot)]
     if duration == 2:
         return [
-            _identity_keyframe(0, width=width, height=height),
-            _identity_keyframe(last, width=width, height=height),
+            _identity_keyframe(0, width=width, height=height, pivot=pivot),
+            _identity_keyframe(last, width=width, height=height, pivot=pivot),
         ]
     ramp = _ramp_frames(duration, fps, max_sec=max_ramp_sec)
     peak = max(1.0, float(peak_scale))
     points = [
-        _identity_keyframe(0, width=width, height=height),
+        _identity_keyframe(0, width=width, height=height, pivot=pivot),
         _rect_keyframe(
             ramp,
             width=width,
             height=height,
             scale=peak,
+            pivot=pivot,
         ),
     ]
     hold_end = last - ramp
@@ -147,9 +220,10 @@ def _pulse_keyframes(
                 width=width,
                 height=height,
                 scale=peak,
+                pivot=pivot,
             )
         )
-    points.append(_identity_keyframe(last, width=width, height=height))
+    points.append(_identity_keyframe(last, width=width, height=height, pivot=pivot))
     return _dedupe_sorted(points)
 
 
@@ -180,14 +254,15 @@ def _pan_keyframes(
     width: int,
     height: int,
     fps: int,
+    pivot: tuple[float, float] = DEFAULT_CAMERA_FX_PIVOT,
 ) -> list[dict[str, Any]]:
     last = duration - 1
     if last <= 0:
-        return [_identity_keyframe(0, width=width, height=height)]
+        return [_identity_keyframe(0, width=width, height=height, pivot=pivot)]
     if duration == 2:
         return [
-            _identity_keyframe(0, width=width, height=height),
-            _identity_keyframe(last, width=width, height=height),
+            _identity_keyframe(0, width=width, height=height, pivot=pivot),
+            _identity_keyframe(last, width=width, height=height, pivot=pivot),
         ]
     ramp = _ramp_frames(duration, fps, max_sec=0.30)
     offsets = {0, ramp, last - ramp, last}
@@ -199,7 +274,7 @@ def _pan_keyframes(
     for offset in sorted(offsets):
         if offset <= 0 or offset >= last:
             points.append(
-                _identity_keyframe(offset, width=width, height=height)
+                _identity_keyframe(offset, width=width, height=height, pivot=pivot)
             )
             continue
         envelope = _edge_envelope(offset, last=last, ramp=ramp)
@@ -217,6 +292,7 @@ def _pan_keyframes(
                 height=height,
                 scale=1.0 + (DRIFT_PAN_SCALE - 1.0) * envelope,
                 x_shift=shift * envelope,
+                pivot=pivot,
             )
         )
     return _dedupe_sorted(points)
@@ -228,14 +304,15 @@ def _micro_drift_keyframes(
     width: int,
     height: int,
     fps: int,
+    pivot: tuple[float, float] = DEFAULT_CAMERA_FX_PIVOT,
 ) -> list[dict[str, Any]]:
     last = duration - 1
     if last <= 0:
-        return [_identity_keyframe(0, width=width, height=height)]
+        return [_identity_keyframe(0, width=width, height=height, pivot=pivot)]
     if duration == 2:
         return [
-            _identity_keyframe(0, width=width, height=height),
-            _identity_keyframe(last, width=width, height=height),
+            _identity_keyframe(0, width=width, height=height, pivot=pivot),
+            _identity_keyframe(last, width=width, height=height, pivot=pivot),
         ]
     ramp = _ramp_frames(duration, fps, max_sec=0.30)
     offsets = {0, ramp, last - ramp, last}
@@ -247,7 +324,7 @@ def _micro_drift_keyframes(
     for offset in sorted(offsets):
         if offset <= 0 or offset >= last:
             points.append(
-                _identity_keyframe(offset, width=width, height=height)
+                _identity_keyframe(offset, width=width, height=height, pivot=pivot)
             )
             continue
         envelope = _edge_envelope(offset, last=last, ramp=ramp)
@@ -265,6 +342,7 @@ def _micro_drift_keyframes(
                     * math.sin(2 * math.pi * frac + math.pi / 2.0)
                     * envelope
                 ),
+                pivot=pivot,
             )
         )
     return _dedupe_sorted(points)
@@ -286,18 +364,19 @@ def _curve_keyframes(
     height: int,
     peak: float,
     samples: Sequence[tuple[int, float, float, float, float]],
+    pivot: tuple[float, float] = DEFAULT_CAMERA_FX_PIVOT,
 ) -> list[dict[str, Any]]:
     if duration <= 1:
-        return [_identity_keyframe(0, width=width, height=height)]
+        return [_identity_keyframe(0, width=width, height=height, pivot=pivot)]
     if duration == 2:
         return [
-            _identity_keyframe(0, width=width, height=height),
-            _identity_keyframe(1, width=width, height=height),
+            _identity_keyframe(0, width=width, height=height, pivot=pivot),
+            _identity_keyframe(1, width=width, height=height, pivot=pivot),
         ]
     last = duration - 1
     points: dict[int, dict[str, Any]] = {
-        0: _identity_keyframe(0, width=width, height=height),
-        last: _identity_keyframe(last, width=width, height=height),
+        0: _identity_keyframe(0, width=width, height=height, pivot=pivot),
+        last: _identity_keyframe(last, width=width, height=height, pivot=pivot),
     }
     for offset, target_scale, x_shift, y_shift, rotation in samples:
         if offset <= 0 or offset >= last:
@@ -311,6 +390,7 @@ def _curve_keyframes(
             x_shift=float(x_shift),
             y_shift=float(y_shift),
             rotation=float(rotation),
+            pivot=pivot,
         )
     return _dedupe_sorted(list(points.values()))
 
@@ -322,14 +402,15 @@ def _drift_pan_keyframes(
     height: int,
     fps: int,
     peak: float,
+    pivot: tuple[float, float] = DEFAULT_CAMERA_FX_PIVOT,
 ) -> list[dict[str, Any]]:
     last = duration - 1
     if last <= 0:
-        return [_identity_keyframe(0, width=width, height=height)]
+        return [_identity_keyframe(0, width=width, height=height, pivot=pivot)]
     if duration == 2:
         return [
-            _identity_keyframe(0, width=width, height=height),
-            _identity_keyframe(1, width=width, height=height),
+            _identity_keyframe(0, width=width, height=height, pivot=pivot),
+            _identity_keyframe(1, width=width, height=height, pivot=pivot),
         ]
     ramp = _ramp_frames(duration, fps, max_sec=0.30)
     offsets = {0, ramp, last - ramp, last}
@@ -346,7 +427,7 @@ def _drift_pan_keyframes(
     for offset in sorted(offsets):
         if offset <= 0 or offset >= last:
             points.append(
-                _identity_keyframe(offset, width=width, height=height)
+                _identity_keyframe(offset, width=width, height=height, pivot=pivot)
             )
             continue
         envelope = _edge_envelope(offset, last=last, ramp=ramp)
@@ -361,6 +442,7 @@ def _drift_pan_keyframes(
                 scale=1.0 + (scale - 1.0) * envelope,
                 x_shift=x_shift,
                 y_shift=y_shift,
+                pivot=pivot,
             )
         )
     return _dedupe_sorted(points)
@@ -374,9 +456,10 @@ def _style_keyframes(
     height: int,
     fps: int,
     peak: float,
+    pivot: tuple[float, float] = DEFAULT_CAMERA_FX_PIVOT,
 ) -> list[dict[str, Any]]:
     if duration <= 1:
-        return [_identity_keyframe(0, width=width, height=height)]
+        return [_identity_keyframe(0, width=width, height=height, pivot=pivot)]
     last = duration - 1
     samples: list[tuple[int, float, float, float, float]] = []
 
@@ -527,6 +610,7 @@ def _style_keyframes(
         height=height,
         peak=peak,
         samples=samples,
+        pivot=pivot,
     )
 
 
@@ -579,6 +663,46 @@ def camera_fx_effect_sequence(
     return result
 
 
+def _pivot_from_scene_map_or_job(
+    scene_map: Any = None,
+    job_state: Any = None,
+) -> tuple[float, float] | None:
+    source = scene_map
+    if source is None and job_state is not None:
+        if isinstance(job_state, dict):
+            raw_values = (
+                job_state.get("dominant_speaker_x"),
+                job_state.get("dominant_speaker_y"),
+            )
+        else:
+            raw_values = (
+                getattr(job_state, "dominant_speaker_x", None),
+                getattr(job_state, "dominant_speaker_y", None),
+            )
+        if raw_values[0] is not None or raw_values[1] is not None:
+            return _resolve_camera_fx_pivot(
+                anchor=None,
+                anchor_cx=raw_values[0],
+                anchor_cy=raw_values[1],
+            )
+        return None
+    if source is None:
+        return None
+    if isinstance(source, dict):
+        raw_cx = source.get("dominant_speaker_x")
+        raw_cy = source.get("dominant_speaker_y")
+    else:
+        raw_cx = getattr(source, "dominant_speaker_x", None)
+        raw_cy = getattr(source, "dominant_speaker_y", None)
+    if raw_cx is None and raw_cy is None:
+        return None
+    return _resolve_camera_fx_pivot(
+        anchor=None,
+        anchor_cx=raw_cx,
+        anchor_cy=raw_cy,
+    )
+
+
 def build_camera_fx_keyframes(
     effect: CameraFxKind,
     *,
@@ -587,12 +711,20 @@ def build_camera_fx_keyframes(
     height: int,
     intensity: float = PUNCH_IN_INTENSITY,
     fps: int = 30,
+    anchor: Any = None,
+    face_anchor: Any = None,
+    anchor_cx: float | None = None,
+    anchor_cy: float | None = None,
+    scene_map: Any = None,
+    job_state: Any = None,
 ) -> list[dict[str, Any]]:
     """Build scale keyframes (offsets relative to the fx window start).
 
     Standalone effects always leave and return to the identity frame
     (``0 0 W H``, rotation 0) with smooth ramps so adjacent clips never
-    jump-cut. Windows are capped at ``5.0 s``.
+    jump-cut. Zoom/pan motion pivots on the supplied face anchor
+    (falling back to ``(0.5, 0.42)``) and is clamped to full canvas
+    coverage (zero black bars). Windows are capped at ``5.0 s``.
     """
     fps_value = max(1, int(fps))
     duration = max(
@@ -600,6 +732,21 @@ def build_camera_fx_keyframes(
         min(int(duration_frames), _max_camera_fx_frames(fps_value)),
     )
     peak = max(1.0, float(intensity))
+    pivot = _resolve_camera_fx_pivot(
+        anchor=anchor,
+        face_anchor=face_anchor,
+        anchor_cx=anchor_cx,
+        anchor_cy=anchor_cy,
+    )
+    if (
+        anchor is None
+        and face_anchor is None
+        and anchor_cx is None
+        and anchor_cy is None
+    ):
+        fallback_pivot = _pivot_from_scene_map_or_job(scene_map, job_state)
+        if fallback_pivot is not None:
+            pivot = fallback_pivot
     if effect in {"pan_left", "pan_right"}:
         return _pan_keyframes(
             effect,
@@ -607,6 +754,7 @@ def build_camera_fx_keyframes(
             width=width,
             height=height,
             fps=fps_value,
+            pivot=pivot,
         )
     if effect == "drift_pan":
         return _drift_pan_keyframes(
@@ -615,6 +763,7 @@ def build_camera_fx_keyframes(
             height=height,
             fps=fps_value,
             peak=peak,
+            pivot=pivot,
         )
     if effect == "micro_drift":
         return _micro_drift_keyframes(
@@ -622,6 +771,7 @@ def build_camera_fx_keyframes(
             width=width,
             height=height,
             fps=fps_value,
+            pivot=pivot,
         )
     return _style_keyframes(
         effect,
@@ -630,6 +780,7 @@ def build_camera_fx_keyframes(
         height=height,
         fps=fps_value,
         peak=peak,
+        pivot=pivot,
     )
 
 _fold = fold_text

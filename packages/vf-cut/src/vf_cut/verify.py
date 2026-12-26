@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+from vf_core.decup_guards import detect_phrase_repetitions
 from vf_core.workspace import write_text_atomic
 
 from . import asr
@@ -1459,8 +1460,87 @@ def _is_false_echo_repetition(
     )
 
 
+_VERIFY_TRIM_ACTION_KEYS = (
+    "trim_start_at_word_index",
+    "trim_end_before_word_index",
+    "excise_ranges",
+)
+
+
+def _verify_suggested_action_is_actionable(item: Mapping[str, object]) -> bool:
+    action = item.get("suggested_action")
+    if not isinstance(action, Mapping):
+        return False
+    raw_drops = action.get("drop_clip_ids") or action.get("discard_clip_ids")
+    if isinstance(raw_drops, (list, tuple)) and any(
+        isinstance(value, int) and not isinstance(value, bool)
+        for value in raw_drops
+    ):
+        return True
+    if not any(
+        action.get(key) not in (None, (), [])
+        for key in _VERIFY_TRIM_ACTION_KEYS
+    ):
+        return False
+    clip_id = action.get("clip_id")
+    if isinstance(clip_id, int) and not isinstance(clip_id, bool):
+        return True
+    clip_ids = item.get("clip_ids")
+    return isinstance(clip_ids, (list, tuple)) and any(
+        isinstance(value, int) and not isinstance(value, bool)
+        for value in clip_ids
+    )
+
+
+def _ensure_actionable_verify_item(
+    item: dict[str, object],
+    mapping: Sequence[dict[str, object]] | None,
+) -> None:
+    if _verify_suggested_action_is_actionable(item):
+        return
+    if _discard_range_seconds(item.get("discard_range_suggestion")) is not None:
+        return
+    raw_clip_ids = item.get("clip_ids")
+    clip_ids = [
+        value
+        for value in raw_clip_ids
+        if isinstance(value, int) and not isinstance(value, bool)
+    ] if isinstance(raw_clip_ids, (list, tuple)) else []
+    if clip_ids:
+        raw_action = item.get("suggested_action")
+        action = dict(raw_action) if isinstance(raw_action, Mapping) else {}
+        action["drop_clip_ids"] = clip_ids
+        item["suggested_action"] = action
+        return
+    if not mapping:
+        return
+    raw_edit_sec = item.get("edit_sec")
+    if isinstance(raw_edit_sec, bool) or not isinstance(
+        raw_edit_sec, (int, float)
+    ):
+        return
+    edit_sec = float(raw_edit_sec)
+    located = _edit_sec_to_source(mapping, edit_sec)
+    if located is None:
+        return
+    suggestion = _discard_range_suggestion(
+        mapping,
+        edit_sec,
+        edit_sec + 0.05,
+    )
+    if suggestion is None:
+        start_sec = round(located[0], 3)
+        suggestion = {
+            "start_sec": start_sec,
+            "end_sec": round(start_sec + 0.05, 3),
+            "reason": "verify_heard_repetition",
+        }
+    item["discard_range_suggestion"] = suggestion
+
+
 def _finalize_verify_repetition(
     item: dict[str, object],
+    mapping: Sequence[dict[str, object]] | None = None,
 ) -> dict[str, object]:
     item["safe"] = True
     action = item.get("suggested_action")
@@ -1468,7 +1548,58 @@ def _finalize_verify_repetition(
         safe_action = dict(action)
         safe_action.setdefault("safe", True)
         item["suggested_action"] = safe_action
+    _ensure_actionable_verify_item(item, mapping)
     return item
+
+
+def _clip_is_pure_token_repetition(clip: AtomicClip, token: str) -> bool:
+    raw = str(getattr(clip, "text", "") or "")
+    if not raw.strip() and getattr(clip, "words", None):
+        raw = " ".join(str(word.text) for word in clip.words)
+    clip_tokens = asr._normalize_tokens(raw)
+    token_tokens = asr._normalize_tokens(token)
+    if not token_tokens or len(clip_tokens) < 2:
+        return False
+    expected = token_tokens[0]
+    return all(item == expected for item in clip_tokens)
+
+
+def _stutter_chain_action(
+    *,
+    heard: Sequence[dict[str, object]],
+    tokens: Sequence[str],
+    mapping: Sequence[dict[str, object]],
+    clips_by_id: dict[int, AtomicClip],
+    start_index: int,
+    end_index: int,
+) -> tuple[dict[str, object], bool, float, float]:
+    start_sec, _end_sec = _heard_interval_sec(heard[start_index])
+    edit_sec = float(heard[start_index + 1].get("start_sec", start_sec) or start_sec)
+    clip_ids = _clip_ids_at(mapping, edit_sec)
+    token = tokens[start_index]
+    pure_clip = bool(
+        clip_ids
+        and all(
+            clip_id in clips_by_id
+            and _clip_is_pure_token_repetition(clips_by_id[clip_id], token)
+            for clip_id in clip_ids
+        )
+    )
+    last_start, _last_end = _heard_interval_sec(heard[end_index - 1])
+    if pure_clip:
+        action: dict[str, object] = {"drop_clip_ids": list(clip_ids)}
+    else:
+        boundary_action = None
+        if len(clip_ids) == 2 or start_index < end_index:
+            boundary_action = _boundary_heard_tail_action(
+                mapping,
+                clips_by_id,
+                first_sec=start_sec,
+                second_sec=edit_sec,
+                phrase_tokens=[token],
+            )
+        action = boundary_action or _repetition_action(mapping, edit_sec)
+    return action, pure_clip, start_sec, last_start
 
 
 def _heard_repetitions(
@@ -1525,8 +1656,68 @@ def _heard_repetitions(
         for item in heard
     ]
     decimal_fragments = _decimal_fragment_indices(heard)
+    chain_indices: set[int] = set()
+    chain_start = 0
+    while chain_start < len(tokens):
+        token = tokens[chain_start]
+        if not token or token.isdigit():
+            chain_start += 1
+            continue
+        chain_end = chain_start + 1
+        while chain_end < len(tokens) and tokens[chain_end] == token:
+            if _is_chunk_boundary(chain_end):
+                break
+            chain_end += 1
+        if chain_end - chain_start < 3:
+            chain_start += 1
+            continue
+        chain_positions = range(chain_start, chain_end)
+        if any(position in decimal_fragments for position in chain_positions):
+            chain_start = chain_end
+            continue
+        action, pure_clip, first_chain_sec, last_chain_start = _stutter_chain_action(
+            heard=heard,
+            tokens=tokens,
+            mapping=mapping,
+            clips_by_id=clips_by_id,
+            start_index=chain_start,
+            end_index=chain_end,
+        )
+        edit_sec = float(
+            heard[chain_start + 1].get("start_sec", first_chain_sec)
+            or first_chain_sec
+        )
+        clip_ids = _clip_ids_at(mapping, edit_sec)
+        phrase = " ".join(
+            str(heard[position].get("word", ""))
+            for position in chain_positions
+        )
+        item: dict[str, object] = {
+            "kind": "consecutive_word",
+            "words": phrase,
+            "snippet": phrase,
+            "edit_sec": round(edit_sec, 3),
+            "clip_ids": clip_ids,
+            "numbered_words": _numbered_words_for_ids(
+                clip_ids,
+                clips_by_id,
+            ),
+            "suggested_action": action,
+        }
+        if not pure_clip:
+            _attach_discard_suggestion(
+                item,
+                mapping,
+                first_chain_sec,
+                last_chain_start,
+            )
+        repetitions.append(_finalize_verify_repetition(item, mapping))
+        chain_indices.update(chain_positions)
+        chain_start = chain_end
     for index in range(1, len(heard)):
         token = tokens[index]
+        if index in chain_indices:
+            continue
         if _is_isolated_terminal_echo(heard, tokens, index):
             continue
         if _is_chunk_boundary(index):
@@ -1589,7 +1780,7 @@ def _heard_repetitions(
                 previous_sec,
                 edit_sec,
             )
-            repetitions.append(_finalize_verify_repetition(item))
+            repetitions.append(_finalize_verify_repetition(item, mapping))
 
     content_positions: list[
         tuple[tuple[str, ...], float, str, int]
@@ -1714,7 +1905,7 @@ def _heard_repetitions(
                 right_index + len(gram),
             ):
                 item["autocorrection"] = True
-            repetitions.append(_finalize_verify_repetition(item))
+            repetitions.append(_finalize_verify_repetition(item, mapping))
             break
 
     starts = [
@@ -1816,8 +2007,67 @@ def _heard_repetitions(
                 second + 1,
             ):
                 item["autocorrection"] = True
-            repetitions.append(_finalize_verify_repetition(item))
+            repetitions.append(_finalize_verify_repetition(item, mapping))
             break
+    if clips:
+        for finding in detect_phrase_repetitions(
+            list(clips),
+            max_clip_distance=4,
+            max_window_sec=20.0,
+            min_similarity=0.65,
+        ):
+            left_id = finding.get("left_clip_id")
+            right_id = finding.get("right_clip_id")
+            if not isinstance(left_id, int) or isinstance(left_id, bool):
+                continue
+            if not isinstance(right_id, int) or isinstance(right_id, bool):
+                continue
+            if any(
+                left_id in existing_ids and right_id in existing_ids
+                for existing_ids in (
+                    {
+                        int(value)
+                        for value in (item.get("clip_ids") or [])
+                        if isinstance(value, int) and not isinstance(value, bool)
+                    }
+                    for item in repetitions
+                )
+            ):
+                continue
+            raw_clip_ids = finding.get("clip_ids") or []
+            clip_ids = [
+                int(value)
+                for value in raw_clip_ids
+                if isinstance(value, int) and not isinstance(value, bool)
+            ]
+            if left_id not in clip_ids:
+                clip_ids.append(left_id)
+            if right_id not in clip_ids:
+                clip_ids.append(right_id)
+            right_clip = clips_by_id.get(right_id)
+            edit_sec = (
+                right_clip.start_sample / float(SAMPLE_RATE)
+                if right_clip is not None
+                else 0.0
+            )
+            suggested_action = finding.get("suggested_action")
+            if not isinstance(suggested_action, dict):
+                continue
+            item = {
+                "kind": "similar_sentence",
+                "words": str(finding.get("snippet") or ""),
+                "snippet": str(finding.get("snippet") or ""),
+                "edit_sec": round(edit_sec, 3),
+                "clip_ids": clip_ids,
+                "numbered_words": _numbered_words_for_ids(
+                    clip_ids,
+                    clips_by_id,
+                ),
+                "suggested_action": dict(suggested_action),
+            }
+            repetitions.append(
+                _finalize_verify_repetition(item, mapping)
+            )
     all_applied_ranges: list[object] = [
         *discard_ranges,
         *applied_discard_ranges,
@@ -1936,6 +2186,7 @@ def _boundary_prev_tail_trim_action(
         "clip_id": left_clip.clip_id,
         "trim_end_before_word_index": cut_word.index,
         "expected_end_before_word": cut_word.text,
+        "force": True,
     }
 
 

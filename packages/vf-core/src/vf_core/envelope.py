@@ -5,7 +5,6 @@ from __future__ import annotations
 import math
 import os
 import re
-import statistics
 import warnings
 import xml.etree.ElementTree as ET
 from collections.abc import Sequence
@@ -1788,20 +1787,20 @@ def _is_semantic_pip_entry(entry: AssetEntry) -> bool:
 
 def _semantic_video_band(entry: AssetEntry) -> str:
     if _is_semantic_pip_entry(entry):
-        return "V3"
+        return "V4"
     z_hint = int(entry.z_hint)
     stage = str(entry.stage or "").strip().casefold()
     if z_hint >= 30:
-        return "V3"
-    if stage == "motion":
         return "V4"
+    if stage == "motion":
+        return "V3"
     if stage == "broll":
         return "V2"
     if 15 <= z_hint <= 25:
-        return "V4"
+        return "V3"
     if z_hint <= 14:
         return "V2"
-    return "V4"
+    return "V3"
 
 
 def _broll_guide_comment(provider: str, query: str) -> str:
@@ -1881,13 +1880,13 @@ _READABLE_TRACK_NAMES = {
     "A3": "A3 Música",
     "V1": "V1 Principal",
     "V2": "V2 B-Roll",
-    "V3": "V3 PiP",
-    "V4": "V4 Motion",
+    "V3": "V3 Motion",
+    "V4": "V4 PiP",
 }
 _READABLE_VIDEO_SUFFIX_LABELS = {
     "V2": "B-Roll",
-    "V3": "PiP",
-    "V4": "Motion",
+    "V3": "Motion",
+    "V4": "PiP",
 }
 
 
@@ -2325,60 +2324,96 @@ def _entry_face_anchor(entry: AssetEntry) -> FaceAnchor | None:
     return None
 
 
+def _pip_face_segment_anchor(
+    entry: AssetEntry,
+    scene_map: Any,
+) -> tuple[FaceAnchor, list[FaceAnchor]]:
+    """Return stabilized per-segment anchor + segment anchors for entry."""
+    prior = _scene_map_prior_anchor(scene_map)
+    segments = getattr(scene_map, "segments", None)
+    if not (
+        isinstance(segments, Sequence)
+        and not isinstance(segments, (str, bytes))
+    ):
+        return prior, []
+    entry_start = float(entry.start_sec)
+    entry_end = float(entry.end_sec)
+    weighted: list[tuple[float, FaceAnchor, Any]] = []
+    for segment in segments:
+        if not bool(getattr(segment, "has_face", False)):
+            continue
+        seg_start = float(getattr(segment, "start_sec", 0.0))
+        seg_end = float(getattr(segment, "end_sec", 0.0))
+        if entry_end > entry_start:
+            overlap = max(
+                0.0,
+                min(entry_end, seg_end) - max(entry_start, seg_start),
+            )
+        elif seg_start <= entry_start < seg_end:
+            overlap = max(0.0, seg_end - seg_start)
+        else:
+            overlap = 0.0
+        if overlap <= 0.0:
+            continue
+        cx = float(getattr(segment, "cx", 0.5))
+        cy = float(getattr(segment, "cy", 0.5))
+        bw = float(getattr(segment, "bw", 0.0) or 0.0)
+        bh = float(getattr(segment, "bh", 0.0) or 0.0)
+        sample = face_anchor_from_box(
+            cx,
+            cy,
+            bw if bw > 0.0 else 0.22,
+            bh if bh > 0.0 else 0.30,
+            confidence=min(
+                1.0,
+                max(0.5, overlap / max(1e-6, seg_end - seg_start)),
+            ),
+            sample_count=1,
+        )
+        if is_plausible_face_anchor(sample):
+            weighted.append((overlap, sample, segment))
+    if not weighted:
+        return prior, []
+    preferred = [
+        item
+        for item in weighted
+        if not bool(getattr(item[2], "is_screen_recording", False))
+        and not bool(getattr(item[2], "in_corner", False))
+    ]
+    chosen = preferred or weighted
+    has_dominant = scene_map is not None and (
+        getattr(scene_map, "dominant_speaker_x", None) is not None
+        or getattr(scene_map, "dominant_speaker_y", None) is not None
+    )
+    entry_anchor = _entry_face_anchor(entry)
+    effective_prior = (
+        prior
+        if has_dominant
+        else entry_anchor
+        if entry_anchor is not None
+        else None
+    )
+    stable = stabilize_face_anchors(
+        [sample for _overlap, sample, _segment in chosen],
+        effective_prior,
+    )
+    if not stable:
+        return prior, []
+    best_index = max(
+        range(len(chosen)),
+        key=lambda index: chosen[index][0],
+    )
+    candidate = stable[min(best_index, len(stable) - 1)]
+    if is_plausible_face_anchor(candidate):
+        return candidate, stable
+    return prior, stable
+
+
 def _pip_anchor_for_entry(entry: AssetEntry, scene_map: Any) -> FaceAnchor:
     prior = _scene_map_prior_anchor(scene_map)
-    samples: list[FaceAnchor] = []
-    segments = getattr(scene_map, "segments", None)
-    if isinstance(segments, Sequence) and not isinstance(segments, (str, bytes)):
-        entry_start = float(entry.start_sec)
-        entry_end = float(entry.end_sec)
-        for segment in segments:
-            if not bool(getattr(segment, "has_face", False)):
-                continue
-            seg_start = float(getattr(segment, "start_sec", 0.0))
-            seg_end = float(getattr(segment, "end_sec", 0.0))
-            if entry_end > entry_start:
-                overlap = max(
-                    0.0,
-                    min(entry_end, seg_end) - max(entry_start, seg_start),
-                )
-            elif seg_start <= entry_start < seg_end:
-                overlap = max(0.0, seg_end - seg_start)
-            else:
-                overlap = 0.0
-            if overlap <= 0.0:
-                continue
-            cx = float(getattr(segment, "cx", 0.5))
-            cy = float(getattr(segment, "cy", 0.5))
-            bw = float(getattr(segment, "bw", 0.0) or 0.0)
-            bh = float(getattr(segment, "bh", 0.0) or 0.0)
-            sample = face_anchor_from_box(
-                cx,
-                cy,
-                bw if bw > 0.0 else 0.22,
-                bh if bh > 0.0 else 0.30,
-                confidence=min(
-                    1.0,
-                    max(0.5, overlap / max(1e-6, seg_end - seg_start)),
-                ),
-                sample_count=1,
-            )
-            if is_plausible_face_anchor(sample):
-                samples.append(sample)
-    if samples:
-        stable = stabilize_face_anchors(samples, prior)
-        if stable:
-            combined = FaceAnchor(
-                cx_norm=statistics.median(item.cx_norm for item in stable),
-                cy_norm=statistics.median(item.cy_norm for item in stable),
-                box_w_norm=statistics.median(item.box_w_norm for item in stable),
-                box_h_norm=statistics.median(item.box_h_norm for item in stable),
-                confidence=statistics.median(item.confidence for item in stable),
-                sample_count=sum(max(1, item.sample_count) for item in stable),
-                used_fallback=False,
-            )
-            if is_plausible_face_anchor(combined):
-                return combined
+    anchor, stable = _pip_face_segment_anchor(entry, scene_map)
+    if stable and is_plausible_face_anchor(anchor):
+        return anchor
     has_dominant = scene_map is not None and (
         getattr(scene_map, "dominant_speaker_x", None) is not None
         or getattr(scene_map, "dominant_speaker_y", None) is not None
@@ -2399,15 +2434,21 @@ def _apply_pip_scene_crop(
         return entry
     src_w = max(2, _meta_int(meta, "width", 0) or profile.width)
     src_h = max(2, _meta_int(meta, "height", 0) or profile.height)
-    anchor = _pip_anchor_for_entry(entry, scene_map)
+    face_anchor, face_segments = _pip_face_segment_anchor(entry, scene_map)
+    anchor = (
+        face_anchor
+        if face_segments
+        else _pip_anchor_for_entry(entry, scene_map)
+    )
     zoom = _pip_crop_zoom(src_w, src_h, profile)
+    eye_ratio = 0.40 if face_segments else 0.42
     av_x, av_y, crop_w, crop_h = compute_cover_crop_box(
         int(src_w),
         int(src_h),
         int(profile.width),
         int(profile.height),
         anchor,
-        target_eye_y_ratio=0.42,
+        target_eye_y_ratio=eye_ratio,
         zoom=zoom,
     )
     meta["crop"] = {

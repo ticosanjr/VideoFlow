@@ -76,7 +76,10 @@ from vf_core.multi_source import (
 )
 from vf_core.parallel import bounded_worker_count, run_parallel_ordered
 from vf_core.profiles import ChannelProfile, load_channel_profile
-from vf_core.qa_sheet import generate_qa_contact_sheet
+from vf_core.qa_sheet import (
+    extract_thumbnail_candidates,
+    generate_qa_contact_sheet,
+)
 from vf_core.recipe_spec import RecipeSpec, RecipeSpecError, load_recipe_spec
 from vf_core.scene_map import build_scene_map_cached
 from vf_core.validator import validate_final_project
@@ -106,6 +109,7 @@ from .models import (
 from .plan_translator import (
     _KEYS_DOCK,
     _KEYS_SFX_CATEGORY,
+    is_dark_broll_recipe,
     recipe_full_broll_coverage,
     resolve_mograph_template,
     to_audio_payload,
@@ -269,6 +273,22 @@ _DECUP_ENGINE_FIX_HINT = (
     "Verifique o pacote do motor e rode `uv run --project packages/vf-orchestrator "
     "vf-studio doctor` para os detalhes."
 )
+_DISK_FREE_MIN_GB = 5.0
+_DISK_SPACE_FIX_HINT = "Libere espaço ou execute videoflow.bat clean"
+_BROLL_API_PROVIDERS = ("pexels", "pixabay", "unsplash", "coverr")
+_BROLL_API_NAMES = (
+    "pexels",
+    "pixabay",
+    "unsplash",
+    "coverr",
+    "freesound",
+    "jamendo",
+)
+_BROLL_SOURCES_FIX_HINT = (
+    "Adicione vídeos/imagens aprovados no vf-vault (videoflow.bat vault-ui) "
+    "ou configure PEXELS_API_KEY, PIXABAY_API_KEY, UNSPLASH_ACCESS_KEY ou "
+    "COVERR_API_KEY."
+)
 
 
 def _default_worker_runner(
@@ -355,6 +375,128 @@ def default_workspace_root() -> Path:
     if (cwd / "packages" / "vf-core").is_dir():
         return cwd
     return here.parents[4]
+
+
+DARK_BROLL_INSUFFICIENT_ERROR_CODE = "dark_broll_insufficient_real_media"
+DARK_BROLL_INSUFFICIENT_FIX_HINT = (
+    "Aprove B-rolls no vf-vault ou configure as chaves de API "
+    "com videoflow.bat apis."
+)
+_SYNTHETIC_BROLL_PATH_MARKERS = (
+    "synthetic_fixtures",
+    "showcase_fixtures",
+    "generated_broll",
+    "seed_broll_",
+    "vault_clip_",
+    "broll_photo_",
+    "/seed_media/",
+)
+_SYNTHETIC_BROLL_TAG_VALUES = frozenset(
+    {"synthetic", "generated", "fixture", "placeholder"}
+)
+_SYNTHETIC_BROLL_SOURCE_TYPES = frozenset(
+    {"synthetic", "generated", "fixture", "placeholder"}
+)
+
+
+def _is_synthetic_broll_path(raw: object) -> bool:
+    text = str(raw or "").strip().replace("\\", "/")
+    if not text:
+        return False
+    lowered = f"/{text.casefold().lstrip('/')}"
+    return any(marker in lowered for marker in _SYNTHETIC_BROLL_PATH_MARKERS)
+
+
+def _is_synthetic_broll_payload(payload: Mapping[str, Any]) -> bool:
+    source_type = (
+        str(payload.get("source_type") or payload.get("origin") or "")
+        .strip()
+        .casefold()
+    )
+    if source_type in _SYNTHETIC_BROLL_SOURCE_TYPES:
+        return True
+    for key in (
+        "is_synthetic",
+        "synthetic",
+        "is_generated",
+        "generated",
+        "is_fixture",
+        "fixture",
+    ):
+        if payload.get(key) is True:
+            return True
+    raw_tags = payload.get("tags")
+    tags = (
+        list(raw_tags)
+        if isinstance(raw_tags, (list, tuple))
+        else ([raw_tags] if raw_tags else [])
+    )
+    for tag in tags:
+        normalized = str(tag or "").strip().casefold()
+        if normalized in {"tipo:synthetic", "source:synthetic"}:
+            return True
+        if normalized.split(":", 1)[-1].strip() in _SYNTHETIC_BROLL_TAG_VALUES:
+            return True
+    for key in (
+        "local_path",
+        "download_url",
+        "source_url",
+        "file_path",
+        "path",
+    ):
+        if _is_synthetic_broll_path(payload.get(key)):
+            return True
+    title = (
+        str(payload.get("title") or payload.get("name") or "")
+        .strip()
+        .casefold()
+    )
+    if title.startswith(("showcase seed ", "vault showcase ", "testsrc")):
+        return True
+    return "testsrc" in title or "test pattern" in title
+
+
+def _broll_placements_coverage_ratio(
+    placements: Sequence[Mapping[str, Any]],
+    duration_sec: float,
+) -> float:
+    duration = max(0.0, float(duration_sec or 0.0))
+    if duration <= 0.0:
+        return 1.0
+    intervals: list[tuple[float, float]] = []
+    for item in placements:
+        try:
+            start = max(0.0, min(duration, float(item.get("start_sec") or 0.0)))
+            end = max(0.0, min(duration, float(item.get("end_sec") or 0.0)))
+        except (TypeError, ValueError):
+            continue
+        if end > start:
+            intervals.append((start, end))
+    intervals.sort()
+    covered = 0.0
+    cursor = 0.0
+    for start, end in intervals:
+        if end <= cursor:
+            continue
+        if start > cursor:
+            cursor = start
+        if end > cursor:
+            covered += end - cursor
+            cursor = end
+    return max(0.0, min(1.0, covered / duration))
+
+
+def _dark_broll_insufficient_failure(detail: str = "") -> StageFailure:
+    message = detail or (
+        "mídia real insuficiente para B-roll Dark; aprove assets no Vault "
+        "ou configure APIs de B-roll"
+    )
+    return StageFailure(
+        "broll",
+        DARK_BROLL_INSUFFICIENT_ERROR_CODE,
+        message,
+        details={"fix_hint": DARK_BROLL_INSUFFICIENT_FIX_HINT},
+    )
 
 
 class StageFailure(RuntimeError):
@@ -615,6 +757,145 @@ def _sha256_file_cached(path: Path | str, cache: dict[str, str]) -> str:
     return digest
 
 
+_BROLL_FALLBACK_QUERIES: tuple[str, ...] = (
+    "person working modern desk laptop",
+    "hands typing keyboard monitor",
+    "minimalist workspace computer screen",
+    "office desk notebook coffee laptop",
+    "server rack data center lights",
+    "city skyline traffic evening",
+    "developer coding dual monitor",
+    "team collaboration meeting office",
+)
+
+
+def _broll_query_fallbacks(query: str) -> list[str]:
+    base = " ".join(str(query or "").split()).strip()
+    tokens = [
+        token
+        for token in "".join(
+            character if character.isalnum() else " "
+            for character in base.casefold()
+        ).split()
+        if len(token) >= 3 and token not in {"dynamic", "visual", "video", "image"}
+    ]
+    variants: list[str] = []
+    if len(tokens) >= 2:
+        variants.append(" ".join(tokens[:4]))
+    seed = sum(ord(character) for character in base) if base else 0
+    for offset in range(3):
+        candidate = _BROLL_FALLBACK_QUERIES[
+            (seed + offset) % len(_BROLL_FALLBACK_QUERIES)
+        ]
+        if candidate == base or candidate in variants:
+            continue
+        variants.append(candidate)
+    return variants[:4]
+
+
+def _subtract_ranges(
+    start: float,
+    end: float,
+    blocked: Sequence[tuple[float, float]],
+) -> list[tuple[float, float]]:
+    free: list[tuple[float, float]] = []
+    cursor = float(start)
+    for raw_start, raw_end in sorted(blocked, key=lambda item: (item[0], item[1])):
+        block_start = max(float(start), float(raw_start))
+        block_end = min(float(end), float(raw_end))
+        if block_end <= cursor:
+            continue
+        if block_start > cursor:
+            free.append((cursor, min(block_start, float(end))))
+        cursor = max(cursor, block_end)
+        if cursor >= float(end):
+            break
+    if cursor < float(end):
+        free.append((cursor, float(end)))
+    return [(left, right) for left, right in free if right > left + 1e-9]
+
+
+def _broll_gap_fill_windows(
+    placements: Sequence[Mapping[str, Any]],
+    duration_sec: float,
+    *,
+    max_gap_sec: float = 35.0,
+    min_gap_sec: float = 3.0,
+    fill_duration_sec: float = 4.0,
+    blocked_ranges: Sequence[tuple[float, float]] = (),
+) -> list[tuple[float, float]]:
+    duration = max(0.0, float(duration_sec))
+    if duration <= 0.0 or not placements:
+        return []
+    ordered = sorted(
+        (
+            max(0.0, float(item.get("start_sec") or 0.0)),
+            min(duration, float(item.get("end_sec") or 0.0)),
+        )
+        for item in placements
+        if float(item.get("end_sec") or 0.0) > float(item.get("start_sec") or 0.0)
+    )
+    if not ordered:
+        return []
+    gaps: list[tuple[float, float]] = []
+    if ordered[0][0] > max_gap_sec + 1e-9:
+        gaps.append((0.0, ordered[0][0]))
+    for previous, current in zip(ordered, ordered[1:], strict=False):
+        if current[0] - previous[1] > max_gap_sec + 1e-9:
+            gaps.append((previous[1], current[0]))
+    if duration - ordered[-1][1] > max_gap_sec + 1e-9:
+        gaps.append((ordered[-1][1], duration))
+    windows: list[tuple[float, float]] = []
+    for gap_start, gap_end in gaps:
+        for free_start, free_end in _subtract_ranges(
+            gap_start,
+            gap_end,
+            blocked_ranges,
+        ):
+            span = free_end - free_start
+            if span <= max_gap_sec + 1e-9:
+                continue
+            insert_duration = min(
+                float(fill_duration_sec),
+                max(1.0, span / 2.0),
+            )
+            needed = max(
+                1,
+                int(
+                    math.ceil(
+                        (span - max_gap_sec)
+                        / (max_gap_sec + insert_duration)
+                        - 1e-9
+                    )
+                ),
+            )
+            while (
+                needed > 1
+                and needed * insert_duration
+                + (needed + 1) * min_gap_sec
+                > span + 1e-9
+            ):
+                needed -= 1
+            spacing = (span - needed * insert_duration) / float(needed + 1)
+            if spacing < min_gap_sec - 1e-9:
+                insert_duration = max(
+                    0.5,
+                    (span - (needed + 1) * min_gap_sec) / max(1, needed),
+                )
+                spacing = (span - needed * insert_duration) / float(needed + 1)
+            if spacing > max_gap_sec + 1e-9:
+                spacing = max_gap_sec
+            cursor = free_start + max(0.0, spacing)
+            for _ in range(needed):
+                inserted_end = min(free_end, cursor + insert_duration)
+                if inserted_end - cursor >= 1.0:
+                    windows.append(
+                        (round(cursor, 6), round(inserted_end, 6))
+                    )
+                cursor = inserted_end + max(0.0, spacing)
+    return windows
+
+
 def _broll_candidate_kind(
     candidate: Mapping[str, Any],
     default_kind: str = "any",
@@ -633,6 +914,7 @@ class _BrollCandidateSelection:
     def __init__(self) -> None:
         self.used_candidate_ids: set[str] = set()
         self.used_source_keys: set[str] = set()
+        self.usage_counts: dict[str, int] = {}
         self.hash_cache: dict[str, str] = {}
         self._pool: list[
             tuple[dict[str, Any], str, str, frozenset[str]]
@@ -753,6 +1035,18 @@ class _BrollCandidateSelection:
                 (candidate, kind, candidate_id, source_keys)
             )
 
+    def _usage_key(
+        self,
+        candidate: Mapping[str, Any],
+        candidate_id: str,
+    ) -> str:
+        if candidate_id:
+            return f"id:{candidate_id}"
+        raw_path = candidate.get("local_path")
+        if raw_path:
+            return f"path:{self._resolve_local_path(str(raw_path))}"
+        return ""
+
     def _consume_with_identity(
         self,
         candidate: Mapping[str, Any],
@@ -763,6 +1057,9 @@ class _BrollCandidateSelection:
         if candidate_id:
             self.used_candidate_ids.add(candidate_id)
         self.used_source_keys.update(source_keys)
+        usage_key = self._usage_key(candidate, candidate_id)
+        if usage_key:
+            self.usage_counts[usage_key] = self.usage_counts.get(usage_key, 0) + 1
         return selected
 
     def choose(
@@ -829,12 +1126,50 @@ class _BrollCandidateSelection:
             )
         return None
 
+    def choose_allow_reuse(
+        self,
+        candidates: Sequence[Mapping[str, Any]],
+        *,
+        expected_kind: str = "any",
+    ) -> dict[str, Any] | None:
+        usable: list[tuple[int, int, Mapping[str, Any], str, frozenset[str]]] = []
+        for index, raw in enumerate(candidates):
+            if not isinstance(raw, Mapping):
+                continue
+            if not (raw.get("local_path") or raw.get("candidate_id")):
+                continue
+            kind = _broll_candidate_kind(raw, expected_kind)
+            if expected_kind in {"video", "image"} and kind != expected_kind:
+                continue
+            candidate_id, source_keys = self._identity_frozen(raw)
+            usage = self.usage_counts.get(
+                self._usage_key(raw, candidate_id),
+                0,
+            )
+            usable.append((usage, index, raw, candidate_id, source_keys))
+        if not usable:
+            return None
+        usable.sort(key=lambda item: (item[0], item[1]))
+        _usage, _index, raw, candidate_id, source_keys = usable[0]
+        return self._consume_with_identity(raw, candidate_id, source_keys)
+
     def choose_from_pool(
         self,
         *,
         expected_kind: str = "any",
     ) -> dict[str, Any] | None:
         return self.choose((), expected_kind=expected_kind)
+
+    def choose_from_pool_allow_reuse(
+        self,
+        *,
+        expected_kind: str = "any",
+    ) -> dict[str, Any] | None:
+        pool_candidates = [item[0] for item in self._pool]
+        return self.choose_allow_reuse(
+            pool_candidates,
+            expected_kind=expected_kind,
+        )
 
     def excluded_candidate_ids(self) -> list[str]:
         return sorted(self.used_candidate_ids)
@@ -1019,6 +1354,183 @@ def _inspect_decup_plan_verify(
         reasons.append("verify_passed_false")
     deduped = list(dict.fromkeys(reasons))
     return verify_passed, payload, deduped, plan_signature, residual_count
+
+
+def _decup_plan_has_best_effort_marker(payload: Mapping[str, Any]) -> bool:
+    if payload.get("best_effort_export") is True:
+        return True
+    blocking = payload.get("blocking_reasons")
+    return isinstance(blocking, list) and any(
+        "decup_exported_best_effort" in str(item)
+        for item in blocking
+    )
+
+
+def _decup_plan_path_for_resume(layout: Any, job_path: Path) -> Path | None:
+    candidates: list[Path] = []
+    intermediarios = getattr(layout, "intermediarios_dir", None)
+    if intermediarios is not None:
+        candidates.append(
+            Path(intermediarios) / "decup_work" / "cut_plan.json"
+        )
+    candidates.extend(
+        [
+            Path(job_path).parent / "decup_work" / "cut_plan.json",
+            Path(job_path).parent / "cut_plan.json",
+        ]
+    )
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _decup_saved_plan_allows_reuse(layout: Any, job_path: Path) -> bool:
+    plan_path = _decup_plan_path_for_resume(layout, job_path)
+    if plan_path is None:
+        return True
+    try:
+        payload = json.loads(plan_path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError, json.JSONDecodeError):
+        return False
+    if not isinstance(payload, dict):
+        return False
+    if payload.get("verify_passed") is not True:
+        return False
+    if payload.get("repetition_gate_passed") is not True:
+        return False
+    if payload.get("export_blocked") is True:
+        return False
+    if _decup_plan_has_best_effort_marker(payload):
+        return False
+    verify_summary = payload.get("verify_summary")
+    if isinstance(verify_summary, Mapping):
+        if verify_summary.get("verify_passed") is False:
+            return False
+        if verify_summary.get("export_blocked") is True:
+            return False
+    return True
+
+
+def _decup_cache_metadata_clean(cache_slot: Path) -> bool:
+    entry_path = Path(cache_slot) / "cache_entry.json"
+    if not entry_path.is_file():
+        return False
+    try:
+        payload = json.loads(entry_path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError, json.JSONDecodeError):
+        return False
+    if not isinstance(payload, dict):
+        return False
+    return (
+        payload.get("verify_passed") is True
+        and payload.get("repetition_gate_passed") is True
+        and payload.get("best_effort_export") is not True
+    )
+
+
+def _comparison_artifact_path(
+    raw: object,
+    summary: Mapping[str, Any],
+) -> Path | None:
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    path = Path(text).expanduser()
+    if path.is_absolute():
+        return path.resolve() if path.is_file() else None
+    bases: list[Path] = []
+    for key in ("output_dir", "project_dir"):
+        raw_dir = str(summary.get(key) or "").strip()
+        if raw_dir:
+            bases.append(Path(raw_dir).expanduser())
+    bases.append(Path.cwd())
+    for base in bases:
+        candidate = base / path
+        if candidate.is_file():
+            return candidate.resolve()
+    return None
+
+
+def _comparison_artifact_duration(path: Path) -> float | None:
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError, json.JSONDecodeError):
+        return None
+    if not isinstance(payload, Mapping):
+        return None
+    raw = payload.get("edited_duration_sec")
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return None
+    duration = float(raw)
+    if not math.isfinite(duration) or duration <= 0.0:
+        return None
+    return duration
+
+
+def _comparison_kdenlive_ok(path: Path) -> bool:
+    try:
+        root = ET.parse(path).getroot()
+    except (ET.ParseError, OSError):
+        return False
+    return str(root.tag or "").split("}")[-1].casefold() == "mlt"
+
+
+def _comparison_engine_structural_errors(
+    engine: str,
+    summary: object,
+) -> list[str]:
+    if not isinstance(summary, Mapping):
+        return [f"{engine}:engine_summary_missing"]
+    errors: list[str] = []
+    if summary.get("ok") is not True:
+        errors.append(f"{engine}:engine_not_ok")
+    status = str(summary.get("status") or "").strip().casefold()
+    if status in {"failed", "error", "aborted"}:
+        errors.append(f"{engine}:engine_status={status}")
+    validation = summary.get("validation")
+    if isinstance(validation, Mapping) and validation.get("ok") is not True:
+        errors.append(f"{engine}:validation_ok=False")
+    if summary.get("kdenlive_valid") is False:
+        errors.append(f"{engine}:kdenlive_invalid")
+    raw_duration = summary.get("edited_duration_sec")
+    if raw_duration is not None:
+        if (
+            isinstance(raw_duration, bool)
+            or not isinstance(raw_duration, (int, float))
+            or not math.isfinite(float(raw_duration))
+            or float(raw_duration) <= 0.0
+        ):
+            errors.append(f"{engine}:edited_duration_sec<=0")
+    for key, label in (
+        ("kdenlive_path", "kdenlive"),
+        ("base_timeline_path", "base_timeline"),
+        ("edited_transcript_path", "edited_transcript"),
+    ):
+        path = _comparison_artifact_path(summary.get(key), summary)
+        if path is None:
+            errors.append(f"{engine}:{label}_missing")
+            continue
+        if label == "kdenlive":
+            if not _comparison_kdenlive_ok(path):
+                errors.append(f"{engine}:kdenlive_invalid")
+        elif _comparison_artifact_duration(path) is None:
+            errors.append(f"{engine}:{label}_invalid")
+    return list(dict.fromkeys(errors))
+
+
+def _comparison_engine_best_effort(summary: object) -> bool:
+    if not isinstance(summary, Mapping):
+        return False
+    if summary.get("decup_best_effort_export") is True:
+        return True
+    if summary.get("best_effort_export") is True:
+        return True
+    warning = str(summary.get("decup_best_effort_warning") or "")
+    if "decup_best_effort_continued" in warning:
+        return True
+    status = str(summary.get("convergence_status") or "").casefold()
+    return status.startswith("best_effort")
 
 
 def _verify_failure_is_convergeable(
@@ -1482,6 +1994,16 @@ class StudioRunner:
         self._job_inputs_guard: dict[str, list[MediaInputSpec]] = {}
 
     @property
+    def _active_shared_cache_dir(self) -> str:
+        return str(
+            getattr(self._run_local, "shared_cache_dir", "") or ""
+        )
+
+    @_active_shared_cache_dir.setter
+    def _active_shared_cache_dir(self, value: str) -> None:
+        self._run_local.shared_cache_dir = str(value or "")
+
+    @property
     def _vault_env_extra(self) -> dict[str, str] | None:
         return getattr(self._run_local, "vault_env_extra", None)
 
@@ -1760,16 +2282,29 @@ class StudioRunner:
     @contextmanager
     def _vault_env_scope(self, spec: StudioRunSpec) -> Iterator[None]:
         previous = self._vault_env_extra
+        previous_shared = self._active_shared_cache_dir
         env = self._vault_env_for(spec.vault_data_dir)
+        explicit_shared = str(
+            getattr(spec, "shared_cache_dir", "") or ""
+        ).strip()
         shared_cache_dir = self._spec_shared_video_cache_dir(spec)
         if shared_cache_dir:
             env["VF_STUDIO_VIDEO_CACHE_DIR"] = shared_cache_dir
             env["VF_SHARED_CACHE_DIR"] = shared_cache_dir
+        if explicit_shared:
+            resolved_explicit = self._resolve_shared_video_cache_dir(
+                explicit_shared
+            )
+            env["VF_STUDIO_CACHE_DIR"] = resolved_explicit
+            self._active_shared_cache_dir = resolved_explicit
+        else:
+            self._active_shared_cache_dir = ""
         self._vault_env_extra = env
         try:
             yield
         finally:
             self._vault_env_extra = previous
+            self._active_shared_cache_dir = previous_shared
 
     # ------------------------------------------------------------------
     # Public API
@@ -2162,9 +2697,28 @@ class StudioRunner:
             root / "decup_comparison.html",
             video_stem=stem,
         )
+        comparison_errors: list[str] = []
+        for engine_name in ("vf_cut", "vf_decup"):
+            summary = report_engines.get(engine_name)
+            comparison_errors.extend(
+                _comparison_engine_structural_errors(
+                    engine_name,
+                    summary if isinstance(summary, Mapping) else {},
+                )
+            )
+        degraded_engines = [
+            engine_name
+            for engine_name in ("vf_cut", "vf_decup")
+            if _comparison_engine_best_effort(
+                report_engines.get(engine_name)
+            )
+        ]
         payload: dict[str, Any] = {
             "schema_version": 1,
-            "ok": bool(cut.get("ok")) and bool(decup.get("ok")),
+            "ok": not comparison_errors,
+            "errors": list(comparison_errors),
+            "comparison_errors": list(comparison_errors),
+            "degraded_engines": list(degraded_engines),
             "video": str(video),
             "output_dir": str(root),
             "decup_profile": decup_profile,
@@ -2614,20 +3168,77 @@ class StudioRunner:
             "legacy_env_detected": any(path.is_file() for path in legacy_paths),
         }
 
+    def _doctor_disk_free_gb(self) -> float:
+        try:
+            usage = shutil.disk_usage(self.workspace_root)
+        except OSError:
+            try:
+                usage = shutil.disk_usage(Path.cwd())
+            except OSError:
+                return 0.0
+        free = getattr(usage, "free", None)
+        if free is None:
+            try:
+                free = usage[2]
+            except (TypeError, IndexError):
+                free = 0
+        try:
+            return round(float(free) / (1024.0**3), 2)
+        except (TypeError, ValueError):
+            return 0.0
+
+    @staticmethod
+    def _doctor_approved_counts(vault_info: Mapping[str, Any]) -> dict[str, int]:
+        raw = vault_info.get("approved_counts")
+        source = raw if isinstance(raw, Mapping) else {}
+        counts: dict[str, int] = {}
+        for media_type in ("video", "image", "sfx", "music"):
+            value = source.get(media_type, 0)
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                counts[media_type] = 0
+                continue
+            counts[media_type] = max(0, int(value))
+        return counts
+
+    @staticmethod
+    def _doctor_apis(
+        media_apis: Mapping[str, Any],
+    ) -> tuple[dict[str, bool], bool]:
+        apis = {
+            name: bool(media_apis.get(name))
+            for name in _BROLL_API_NAMES
+        }
+        any_broll = any(apis.get(name) for name in _BROLL_API_PROVIDERS)
+        return apis, bool(any_broll)
+
     @staticmethod
     def _broll_ingest_external_requested(spec: StudioRunSpec) -> bool:
         return bool(getattr(spec, "ingest_external_to_vault", False))
 
-    @staticmethod
-    def _broll_shared_cache_dir() -> str:
+    def _stage_shared_cache_root(self) -> str:
+        raw = str(self._active_shared_cache_dir or "").strip()
+        if not raw:
+            raw = os.environ.get("VF_STUDIO_CACHE_DIR", "").strip()
+        if raw:
+            return str(Path(raw).expanduser().resolve())
+        return ""
+
+    def _broll_shared_cache_dir(self) -> str:
+        shared = self._stage_shared_cache_root()
+        if shared:
+            return shared
         return str(resolve_shared_media_pool("broll"))
 
-    @staticmethod
-    def _audio_shared_cache_dir() -> str:
+    def _audio_shared_cache_dir(self) -> str:
+        shared = self._stage_shared_cache_root()
+        if shared:
+            return shared
         return str(resolve_shared_media_pool("audio"))
 
-    @staticmethod
-    def _probe_cache_dir() -> str:
+    def _probe_cache_dir(self) -> str:
+        shared = self._stage_shared_cache_root()
+        if shared:
+            return str(Path(shared) / "probe_cache")
         return str(resolve_shared_media_pool("audio") / "probe_cache")
 
     def doctor(self, *, data_dir: str = "") -> dict[str, Any]:
@@ -2642,8 +3253,12 @@ class StudioRunner:
             else False
         )
         playwright_ok = _playwright_available()
+        disk_free_gb = self._doctor_disk_free_gb()
         warnings: list[str] = []
         fix_hints: dict[str, str] = {}
+        if disk_free_gb < _DISK_FREE_MIN_GB:
+            warnings.append("disk_space_low")
+            fix_hints["disk_space_low"] = _DISK_SPACE_FIX_HINT
         if not ffmpeg_ok:
             warnings.append("ffmpeg_not_found")
             fix_hints["ffmpeg_not_found"] = _FFMPEG_FIX_HINT
@@ -2688,6 +3303,21 @@ class StudioRunner:
                 fix_hints[warning] = _DECUP_ENGINE_FIX_HINT
         warnings.extend(vault_warnings)
         fix_hints.update(vault_hints)
+        media_apis = self._doctor_media_apis()
+        apis, any_broll_api_configured = self._doctor_apis(media_apis)
+        approved_counts = self._doctor_approved_counts(vault_info)
+        vault_inventory = {
+            "available": vault_info.get("available") is True,
+            "approved_counts": approved_counts,
+        }
+        if (
+            approved_counts["video"] + approved_counts["image"] == 0
+            and not any_broll_api_configured
+        ):
+            warnings.append("vault_no_broll_assets_and_no_broll_api")
+            fix_hints["vault_no_broll_assets_and_no_broll_api"] = (
+                _BROLL_SOURCES_FIX_HINT
+            )
         engines_ok = all(
             payload.get("ok") is True for payload in engines.values()
         )
@@ -2708,10 +3338,14 @@ class StudioRunner:
             "melt_ok": melt_ok,
             "nvenc_available": nvenc_available,
             "playwright_ok": playwright_ok,
+            "disk_free_gb": disk_free_gb,
             "llm": self._doctor_llm_info(),
-            "media_apis": self._doctor_media_apis(),
+            "media_apis": media_apis,
+            "apis": apis,
+            "any_broll_api_configured": any_broll_api_configured,
             "decup_engines": engines,
             "vault": vault_info,
+            "vault_inventory": vault_inventory,
             "warnings": _dedupe_strings(warnings),
             "fix_hints": fix_hints,
         }
@@ -3071,6 +3705,20 @@ class StudioRunner:
                                 stage,
                                 layout,
                             )
+                    decup_saved_plan_unclean = bool(
+                        stage == "decup"
+                        and current_job_path is not None
+                        and not _decup_saved_plan_allows_reuse(
+                            layout,
+                            current_job_path,
+                        )
+                    )
+                    if (
+                        reusable
+                        and stage == "decup"
+                        and decup_saved_plan_unclean
+                    ):
+                        reusable = False
                     if reusable:
                         report.stages_skipped.append(stage)
                         report.stages_completed.append(stage)
@@ -3235,6 +3883,9 @@ class StudioRunner:
                                     engine=engine,
                                     decup_profile=decup_profile,
                                     report=report,
+                                    force_convergence=(
+                                        decup_saved_plan_unclean
+                                    ),
                                 )
                             job = read_json_model(current_job_path, JobState)
                             self._register_job_inputs(
@@ -3784,6 +4435,7 @@ class StudioRunner:
         engine: DecupEngine,
         decup_profile: DecupProfile,
         report: StudioRunReport,
+        force_convergence: bool = False,
     ) -> Path:
         if not primary.is_file():
             raise StageFailure(
@@ -3803,7 +4455,11 @@ class StudioRunner:
         report.cache_key = cache_key
         report.cache_dir = str(cache_slot.resolve())
         cache_enabled = bool(spec.use_cache) and not is_shared_cache_disabled()
-        if cache_enabled:
+        if (
+            cache_enabled
+            and not force_convergence
+            and _decup_cache_metadata_clean(cache_slot)
+        ):
             cached = self._cache_load(
                 cache_slot=cache_slot,
                 expected={
@@ -3941,7 +4597,17 @@ class StudioRunner:
             fingerprint=fingerprint,
         )
         write_json_atomic(job_path, updated)
-        if cache_enabled:
+        plan_verify_passed, plan_payload, _, _, _ = (
+            _inspect_decup_plan_verify(work_dir, result.plan_path)
+        )
+        plan_best_effort = _decup_plan_has_best_effort_marker(plan_payload)
+        cache_clean = bool(
+            not best_effort_export
+            and not plan_best_effort
+            and plan_verify_passed is not False
+            and plan_payload.get("repetition_gate_passed") is not False
+        )
+        if cache_enabled and cache_clean:
             self._cache_save(
                 cache_slot=cache_slot,
                 metadata={
@@ -3951,6 +4617,9 @@ class StudioRunner:
                     "decup_profile": decup_profile,
                     "aspect_preset": spec.aspect_preset,
                     "cache_key": cache_key,
+                    "verify_passed": True,
+                    "repetition_gate_passed": True,
+                    "best_effort_export": False,
                 },
                 job_path=job_path,
                 job=updated,
@@ -5602,6 +6271,21 @@ class StudioRunner:
             return
         placements: list[dict[str, Any]] = []
         shared_cache_dir = self._broll_shared_cache_dir()
+        recipe_meta: RecipeSpec | None
+        try:
+            recipe_meta = self._load_recipe_for_spec(spec, stage="broll")
+        except StageFailure:
+            recipe_meta = None
+        dark_broll = bool(
+            is_dark_broll_recipe(recipe_meta, profile)
+            or bool(getattr(job, "hide_v1", False))
+        )
+        allow_synthetic_broll = bool(
+            getattr(spec, "allow_synthetic_broll", False)
+        )
+        reject_synthetic_media = bool(
+            dark_broll and not allow_synthetic_broll
+        )
         if spec.broll_items:
             placements.extend(
                 self._prepare_broll_slot_metadata(
@@ -5610,6 +6294,8 @@ class StudioRunner:
                     items=[dict(item) for item in spec.broll_items],
                     profile=profile,
                     report=report,
+                    reject_synthetic_media=reject_synthetic_media,
+                    job=job,
                 )
             )
         elif profile.broll_coverage_mode != "off":
@@ -5638,7 +6324,12 @@ class StudioRunner:
             if not isinstance(slots, list):
                 slots = []
             cap = int(spec.max_broll_slots) if spec.max_broll_slots > 0 else 6
-            pool_dir = self._broll_pool_dir(spec, inputs)
+            pool_dir = self._broll_pool_dir(
+                spec,
+                inputs,
+                reject_synthetic_media=reject_synthetic_media,
+                job=job,
+            )
             orientation = (
                 "portrait" if spec.aspect_preset == "portrait_9_16" else "landscape"
             )
@@ -5694,6 +6385,8 @@ class StudioRunner:
                     search_cmd.extend(
                         ["--vault-data-dir", spec.vault_data_dir]
                     )
+                if reject_synthetic_media:
+                    search_cmd.append("--reject-synthetic-media")
                 search_cmd.append(
                     "--allow-external-fallback"
                     if spec.allow_external_fallback
@@ -5727,7 +6420,17 @@ class StudioRunner:
                         str(candidate.get("local_path") or "")
                         or str(candidate.get("candidate_id") or "")
                     )
+                    and not (
+                        reject_synthetic_media
+                        and _is_synthetic_broll_payload(candidate)
+                    )
                 ]
+                if reject_synthetic_media and len(valid) < len(candidates):
+                    warning = (
+                        f"broll_synthetic_media_blocked:{slot_index}"
+                    )
+                    if warning not in report.warnings:
+                        report.warnings.append(warning)
                 selection.remember(
                     valid,
                     default_kind=(
@@ -5738,10 +6441,122 @@ class StudioRunner:
                 )
                 return valid
 
+            slot_templates: list[dict[str, Any]] = []
+
+            def _choose_auto_candidate(
+                candidates: Sequence[Mapping[str, Any]],
+                expected_kind: str,
+            ) -> dict[str, Any] | None:
+                if not candidates:
+                    return None
+                chosen = selection.choose(
+                    candidates,
+                    expected_kind=expected_kind,
+                )
+                if chosen is not None:
+                    return chosen
+                if expected_kind in {"video", "image"}:
+                    chosen = selection.choose(candidates, expected_kind="any")
+                    if chosen is not None:
+                        return chosen
+                chosen = selection.choose_from_pool(
+                    expected_kind=expected_kind
+                )
+                if chosen is not None:
+                    return chosen
+                if expected_kind in {"video", "image"}:
+                    chosen = selection.choose_from_pool(expected_kind="any")
+                return chosen
+
+            def _auto_candidate_for_slot(
+                slot: Mapping[str, Any],
+                slot_index: int,
+                query_text: str,
+                requested_kind: str,
+            ) -> dict[str, Any] | None:
+                primary = _search_auto_slot(
+                    slot,
+                    slot_index,
+                    query_text,
+                    requested_kind,
+                )
+                chosen = _choose_auto_candidate(primary, requested_kind)
+                if chosen is not None:
+                    return chosen
+                complement_kind = (
+                    "image"
+                    if requested_kind == "video"
+                    else "video"
+                    if requested_kind == "image"
+                    else None
+                )
+                attempts: list[tuple[str, str]] = [
+                    (query_text, requested_kind),
+                    (f"{query_text} alternate view".strip(), requested_kind),
+                    *(
+                        (fallback_query, requested_kind)
+                        for fallback_query in _broll_query_fallbacks(
+                            query_text
+                        )[:2]
+                    ),
+                ]
+                if complement_kind is not None:
+                    attempts.append((query_text, complement_kind))
+                    attempts.extend(
+                        (fallback_query, complement_kind)
+                        for fallback_query in _broll_query_fallbacks(
+                            query_text
+                        )[:2]
+                    )
+                seen_attempts: set[tuple[str, str]] = set()
+                for attempt_query, attempt_kind in attempts:
+                    attempt_key = (
+                        attempt_query.casefold(),
+                        attempt_kind,
+                    )
+                    if attempt_key in seen_attempts:
+                        continue
+                    seen_attempts.add(attempt_key)
+                    supplemental = _search_auto_slot(
+                        slot,
+                        slot_index,
+                        attempt_query,
+                        attempt_kind,
+                        exclude_ids=selection.excluded_candidate_ids(),
+                    )
+                    chosen = _choose_auto_candidate(
+                        supplemental,
+                        attempt_kind,
+                    )
+                    if chosen is not None:
+                        return chosen
+                if spec.broll_allow_source_reuse:
+                    reused = selection.choose_from_pool_allow_reuse(
+                        expected_kind=requested_kind
+                    )
+                    if reused is None and complement_kind is not None:
+                        reused = selection.choose_from_pool_allow_reuse(
+                            expected_kind=complement_kind
+                        )
+                    if reused is None:
+                        reused = selection.choose_from_pool_allow_reuse(
+                            expected_kind="any"
+                        )
+                    if reused is not None:
+                        warning = (
+                            f"broll_pool_reuse_fallback:{slot_index}"
+                        )
+                        if warning not in report.warnings:
+                            report.warnings.append(warning)
+                        return reused
+                return None
+
+            unfilled_auto_slots: list[tuple[int, float, float]] = []
             for slot_index, raw_slot in enumerate(slots[:cap]):
                 if not isinstance(raw_slot, Mapping):
                     continue
                 slot = dict(raw_slot)
+                slot_templates.append(dict(slot))
                 queries = slot.get("suggested_queries")
                 query = (
                     str(queries[0])
@@ -5751,62 +6566,129 @@ class StudioRunner:
                 kind = str(slot.get("recommended_kind") or "video")
                 if kind not in {"video", "image", "any"}:
                     kind = "video"
-                candidates = _search_auto_slot(
+                candidate = _auto_candidate_for_slot(
                     slot,
                     slot_index,
                     query,
                     kind,
                 )
-                if not candidates:
-                    report.warnings.append(
-                        f"broll_slot_unfilled:{slot_index}"
-                    )
-                    continue
-                candidate = selection.choose(
-                    candidates,
-                    expected_kind=kind,
-                )
                 if candidate is None:
-                    candidate = selection.choose_from_pool(
-                        expected_kind=kind
-                    )
-                if candidate is None:
-                    for attempt in range(2):
-                        alternative_query = (
-                            query
-                            if attempt == 0
-                            else f"{query} alternate view".strip()
-                        )
-                        supplemental = _search_auto_slot(
-                            slot,
+                    unfilled_auto_slots.append(
+                        (
                             slot_index,
-                            alternative_query,
-                            kind,
-                            exclude_ids=selection.excluded_candidate_ids(),
+                            float(slot.get("start_sec") or 0.0),
+                            float(slot.get("end_sec") or 0.0),
                         )
-                        candidate = selection.choose(
-                            supplemental,
-                            expected_kind=kind,
-                        )
-                        if candidate is None:
-                            candidate = selection.choose_from_pool(
-                                expected_kind=kind
-                            )
-                        if candidate is not None:
-                            break
-                if candidate is None:
-                    report.warnings.append(
-                        f"broll_slot_unfilled:{slot_index}"
                     )
                     continue
                 placement = self._build_broll_placement(
                     slot=slot,
                     candidate=dict(candidate),
                     query=query,
-                    kind=kind,
+                    kind=str(candidate.get("kind") or kind),
                 )
                 if placement is not None:
                     placements.append(placement)
+            if placements and slot_templates:
+                base_timeline = self._load_base_timeline(job, job_path)
+                project_duration = max(
+                    float(
+                        self._job_duration(
+                            job,
+                            job_path,
+                            base_timeline,
+                        )
+                    ),
+                    max(
+                        float(item.get("end_sec") or 0.0)
+                        for item in placements
+                    ),
+                )
+                blocked = (
+                    []
+                    if profile.hide_v1
+                    or profile.broll_coverage_mode == "full_cover"
+                    else self._job_screen_blocked_ranges(job, job_path)
+                )
+
+                def _make_gap_auto(
+                    item: Mapping[str, Any],
+                    start_sec: float,
+                    end_sec: float,
+                    index: int,
+                ) -> dict[str, Any] | None:
+                    del start_sec, end_sec
+                    queries = item.get("suggested_queries")
+                    gap_query = (
+                        str(queries[0])
+                        if isinstance(queries, list) and queries
+                        else str(item.get("anchor_word") or "b-roll")
+                    )
+                    gap_kind = str(
+                        item.get("recommended_kind") or "video"
+                    )
+                    if gap_kind not in {"video", "image", "any"}:
+                        gap_kind = "video"
+                    gap_candidate = _auto_candidate_for_slot(
+                        item,
+                        len(slot_templates) + index,
+                        gap_query,
+                        gap_kind,
+                    )
+                    if gap_candidate is None:
+                        return None
+                    return self._build_broll_placement(
+                        slot=item,
+                        candidate=dict(gap_candidate),
+                        query=gap_query,
+                        kind=str(
+                            gap_candidate.get("kind") or gap_kind
+                        ),
+                    )
+
+                placements = self._close_broll_placement_gaps(
+                    placements=placements,
+                    duration_sec=project_duration,
+                    blocked_ranges=blocked,
+                    template_items=slot_templates,
+                    make_placement=_make_gap_auto,
+                )
+            for slot_index, slot_start, slot_end in unfilled_auto_slots:
+                covered = any(
+                    float(placement.get("start_sec") or 0.0)
+                    < slot_end - 1e-6
+                    and float(placement.get("end_sec") or 0.0)
+                    > slot_start + 1e-6
+                    for placement in placements
+                )
+                if covered:
+                    continue
+                report.warnings.append(f"broll_slot_unfilled:{slot_index}")
+            if reject_synthetic_media and not placements:
+                raise _dark_broll_insufficient_failure(
+                    "nenhuma mídia real encontrada para os slots Dark"
+                )
+            if reject_synthetic_media:
+                unresolved_slots = [
+                    slot_index
+                    for slot_index, slot_start, slot_end in unfilled_auto_slots
+                    if not any(
+                        float(placement.get("start_sec") or 0.0)
+                        < slot_end - 1e-6
+                        and float(placement.get("end_sec") or 0.0)
+                        > slot_start + 1e-6
+                        for placement in placements
+                    )
+                ]
+                if unresolved_slots:
+                    raise _dark_broll_insufficient_failure(
+                        "slots Dark sem mídia real: "
+                        + ",".join(str(item) for item in unresolved_slots[:8])
+                    )
+        elif reject_synthetic_media:
+            raise _dark_broll_insufficient_failure(
+                "nenhum slot Dark pôde ser preenchido com mídia real"
+            )
         if placements:
             items_path = layout.state_dir / "broll_items.json"
             write_json_atomic(items_path, placements)
@@ -5827,8 +6709,12 @@ class StudioRunner:
                 shared_cache_dir,
                 "--forbid-any-source-reuse",
             )
+            if spec.vault_data_dir:
+                apply_cmd.extend(["--vault-data-dir", spec.vault_data_dir])
             if profile.hide_v1 or profile.broll_coverage_mode == "full_cover":
                 apply_cmd.append("--full-cover")
+            if reject_synthetic_media:
+                apply_cmd.append("--reject-synthetic-media")
             if self._broll_ingest_external_requested(spec):
                 apply_cmd.append("--ingest-external-to-vault")
             apply_payload = self._invoke(apply_cmd)
@@ -5908,13 +6794,27 @@ class StudioRunner:
         recipe: RecipeSpec,
         defer_compile: bool = False,
     ) -> None:
-        _ = job
         if not recipe.broll_enabled:
             if not defer_compile:
                 self._mark_stage_skipped(job_path, "broll")
             report.warnings.append("broll_disabled_by_recipe")
             return
-        payload = to_broll_payload(plan, recipe=recipe, profile=profile)
+        dark_broll = bool(
+            is_dark_broll_recipe(recipe, profile)
+            or bool(getattr(job, "hide_v1", False))
+        )
+        allow_synthetic_broll = bool(
+            getattr(spec, "allow_synthetic_broll", False)
+        )
+        reject_synthetic_media = bool(
+            dark_broll and not allow_synthetic_broll
+        )
+        payload = to_broll_payload(
+            plan,
+            recipe=recipe,
+            profile=profile,
+            allow_synthetic_broll=allow_synthetic_broll,
+        )
         planned = payload.get("placements")
         planned_items = (
             [item for item in planned if isinstance(item, Mapping)]
@@ -5922,6 +6822,10 @@ class StudioRunner:
             else []
         )
         if not planned_items:
+            if reject_synthetic_media:
+                raise _dark_broll_insufficient_failure(
+                    "plano Dark sem placements de B-roll real"
+                )
             if not defer_compile:
                 self._mark_stage_skipped(job_path, "broll")
             report.warnings.append("broll_plan_empty")
@@ -5932,8 +6836,15 @@ class StudioRunner:
             items=planned_items,
             profile=profile,
             report=report,
+            reject_synthetic_media=reject_synthetic_media,
+            job=job,
         )
-        pool_dir = self._broll_pool_dir(spec, inputs)
+        pool_dir = self._broll_pool_dir(
+            spec,
+            inputs,
+            reject_synthetic_media=reject_synthetic_media,
+            job=job,
+        )
         orientation = self._plan_orientation(plan.aspect_preset)
         placements: list[dict[str, Any]] = []
         selection = _BrollCandidateSelection()
@@ -5942,6 +6853,16 @@ class StudioRunner:
             or recipe_full_broll_coverage(recipe, profile)
             or spec.broll_allow_source_reuse
         )
+        distinct_media_required = bool(
+            payload.get("distinct_media_required")
+        ) or str(getattr(recipe, "slug", "") or "") == "long_dynamic_ready_16x9"
+        planned_search_limit = max(1, int(spec.broll_limit))
+        if distinct_media_required or len(planned_items) >= 8:
+            planned_search_limit = max(
+                planned_search_limit,
+                min(50, len(planned_items)),
+            )
+        unfilled_slots: list[tuple[str, float, float]] = []
         for raw_item in planned_items:
             item = dict(raw_item)
             slot_label = str(item.get("slot_id") or "")
@@ -5957,14 +6878,123 @@ class StudioRunner:
                 orientation=orientation,
                 selection=selection,
                 allow_reuse=allow_source_reuse,
+                search_limit=planned_search_limit,
+                reject_synthetic_media=reject_synthetic_media,
             )
             if candidate is None:
-                report.warnings.append(f"broll_slot_unfilled:{slot_label}")
+                unfilled_slots.append(
+                    (
+                        slot_label,
+                        float(item.get("start_sec") or 0.0),
+                        float(item.get("end_sec") or 0.0),
+                    )
+                )
                 continue
             placement = self._build_planned_broll_placement(item, candidate)
             if placement is not None:
                 placements.append(placement)
+        if placements:
+            base_timeline = self._load_base_timeline(job, job_path)
+            project_duration = max(
+                float(
+                    self._job_duration(
+                        job,
+                        job_path,
+                        base_timeline,
+                    )
+                ),
+                max(
+                    float(item.get("end_sec") or 0.0)
+                    for item in placements
+                ),
+            )
+            full_cover_for_gaps = bool(
+                payload.get("full_cover")
+            ) or recipe_full_broll_coverage(recipe, profile)
+            blocked = (
+                []
+                if full_cover_for_gaps
+                else self._job_screen_blocked_ranges(job, job_path)
+            )
+
+            def _make_gap_planned(
+                gap_item: Mapping[str, Any],
+                start_sec: float,
+                end_sec: float,
+                index: int,
+            ) -> dict[str, Any] | None:
+                del start_sec, end_sec, index
+                gap_candidate = self._search_planned_broll(
+                    spec=spec,
+                    item=gap_item,
+                    job_path=job_path,
+                    job=job,
+                    output_dir=output_dir,
+                    profile=profile,
+                    report=report,
+                    pool_dir=pool_dir,
+                    orientation=orientation,
+                    selection=selection,
+                    allow_reuse=allow_source_reuse,
+                    search_limit=planned_search_limit,
+                    reject_synthetic_media=reject_synthetic_media,
+                )
+                if gap_candidate is None:
+                    return None
+                return self._build_planned_broll_placement(
+                    gap_item,
+                    gap_candidate,
+                )
+
+            placements = self._close_broll_placement_gaps(
+                placements=placements,
+                duration_sec=project_duration,
+                blocked_ranges=blocked,
+                template_items=planned_items,
+                make_placement=_make_gap_planned,
+            )
+            if reject_synthetic_media:
+                unresolved_slots = [
+                    slot_label
+                    for slot_label, slot_start, slot_end in unfilled_slots
+                    if not any(
+                        float(placement.get("start_sec") or 0.0)
+                        < slot_end - 1e-6
+                        and float(placement.get("end_sec") or 0.0)
+                        > slot_start + 1e-6
+                        for placement in placements
+                    )
+                ]
+                if unresolved_slots:
+                    raise _dark_broll_insufficient_failure(
+                        "slots Dark sem mídia real: "
+                        + ",".join(unresolved_slots[:8])
+                    )
+                coverage_ratio = _broll_placements_coverage_ratio(
+                    placements,
+                    project_duration,
+                )
+                if coverage_ratio < 0.99:
+                    raise _dark_broll_insufficient_failure(
+                        f"cobertura real Dark insuficiente: "
+                        f"{coverage_ratio:.1%} < 99%"
+                    )
+        for slot_label, slot_start, slot_end in unfilled_slots:
+            covered = any(
+                float(placement.get("start_sec") or 0.0)
+                < slot_end - 1e-6
+                and float(placement.get("end_sec") or 0.0)
+                > slot_start + 1e-6
+                for placement in placements
+            )
+            if covered:
+                continue
+            report.warnings.append(f"broll_slot_unfilled:{slot_label}")
         if not placements:
+            if reject_synthetic_media:
+                raise _dark_broll_insufficient_failure(
+                    "nenhuma mídia real disponível para o plano Dark"
+                )
             report.warnings.append("broll_no_placements")
             if not defer_compile:
                 self._mark_stage_skipped(job_path, "broll")
@@ -5992,11 +7022,15 @@ class StudioRunner:
                 "--shared-cache-dir",
                 self._broll_shared_cache_dir(),
             )
+            if spec.vault_data_dir:
+                apply_cmd.extend(["--vault-data-dir", spec.vault_data_dir])
             if not full_cover and not bool(spec.broll_allow_source_reuse):
                 apply_cmd.append("--forbid-any-source-reuse")
             if full_cover or profile.hide_v1 or profile.broll_coverage_mode == "full_cover":
                 apply_cmd.append("--full-cover")
                 apply_cmd.extend(["--no-avoid-screen-recording", "--allow-duplicates"])
+            if reject_synthetic_media:
+                apply_cmd.append("--reject-synthetic-media")
             if pip_mode in {"none", "always"}:
                 apply_cmd.extend(["--pip-mode", pip_mode])
             if self._broll_ingest_external_requested(spec):
@@ -6070,14 +7104,59 @@ class StudioRunner:
         *,
         inputs: Sequence[MediaInputSpec],
         report: StudioRunReport,
+        reject_synthetic_media: bool = False,
+        job: JobState | None = None,
     ) -> list[tuple[float, float]]:
         """Probe ``b_roll_source`` inputs and return usable edited windows."""
+        if reject_synthetic_media:
+            return []
         windows: list[tuple[float, float]] = []
+        v1_paths: set[str] = set()
+        if job is not None:
+            job_base = Path(job.project_dir).expanduser() if job.project_dir else Path.cwd()
+            for raw in (job.source_video, job.base_video):
+                text = str(raw or "").strip()
+                if not text:
+                    continue
+                candidate = Path(text).expanduser()
+                if not candidate.is_absolute():
+                    candidate = job_base / candidate
+                try:
+                    v1_paths.add(str(candidate.resolve()))
+                except OSError:
+                    v1_paths.add(str(candidate))
+            for source_item in job.inputs or ():
+                if str(getattr(source_item, "role", "") or "") == "a_roll":
+                    text = str(getattr(source_item, "path", "") or "").strip()
+                    if not text:
+                        continue
+                    candidate = Path(text).expanduser()
+                    if not candidate.is_absolute():
+                        candidate = job_base / candidate
+                    try:
+                        v1_paths.add(str(candidate.resolve()))
+                    except OSError:
+                        v1_paths.add(str(candidate))
         for item in inputs:
             if item.role != "b_roll_source":
                 continue
             path = self._abs_input_path(item.path)
             label = str(item.label or path.stem or "b_roll_source")
+            if reject_synthetic_media:
+                try:
+                    resolved_path = str(path.expanduser().resolve())
+                except OSError:
+                    resolved_path = str(path)
+                if _is_synthetic_broll_path(path):
+                    warning = f"broll_source_synthetic_blocked:{label}"
+                    if warning not in report.warnings:
+                        report.warnings.append(warning)
+                    continue
+                if job is not None and bool(job.hide_v1) and resolved_path in v1_paths:
+                    warning = f"broll_source_hidden_v1_blocked:{label}"
+                    if warning not in report.warnings:
+                        report.warnings.append(warning)
+                    continue
             if not path.is_file():
                 report.warnings.append(f"broll_source_missing:{label}")
                 continue
@@ -6170,12 +7249,16 @@ class StudioRunner:
         items: list[dict[str, Any]],
         profile: ChannelProfile,
         report: StudioRunReport,
+        reject_synthetic_media: bool = False,
+        job: JobState | None = None,
     ) -> list[dict[str, Any]]:
         """Apply distinct b_roll_source offsets and narrator PiP metadata."""
         prepared = [dict(item) for item in items]
         windows = self._broll_source_windows(
             inputs=inputs,
             report=report,
+            reject_synthetic_media=reject_synthetic_media,
+            job=job,
         )
         source_indexes = [
             index
@@ -6229,6 +7312,88 @@ class StudioRunner:
                 item["pip_face_box"] = list(pip_face_box)
         return prepared
 
+    def _close_broll_placement_gaps(
+        self,
+        *,
+        placements: Sequence[Mapping[str, Any]],
+        duration_sec: float,
+        blocked_ranges: Sequence[tuple[float, float]],
+        template_items: Sequence[Mapping[str, Any]],
+        make_placement: Any,
+    ) -> list[dict[str, Any]]:
+        if not placements or not template_items:
+            return [dict(item) for item in placements]
+        windows = _broll_gap_fill_windows(
+            placements,
+            duration_sec,
+            blocked_ranges=blocked_ranges,
+        )
+        if not windows:
+            return [dict(item) for item in placements]
+        result = [dict(item) for item in placements]
+        for index, (start_sec, end_sec) in enumerate(windows):
+            template = min(
+                template_items,
+                key=lambda item: abs(
+                    float(item.get("start_sec") or 0.0) - start_sec
+                ),
+            )
+            item = dict(template)
+            slot_id = f"gap_fill_{len(result) + 1:03d}_{index:02d}"
+            item["slot_id"] = slot_id
+            item["asset_id"] = slot_id
+            item["start_sec"] = round(start_sec, 6)
+            item["end_sec"] = round(end_sec, 6)
+            if "vault_asset_id" in item:
+                item["vault_asset_id"] = None
+            if "candidate_id" in item:
+                item["candidate_id"] = ""
+            if "use_vault_broll" in item:
+                item["use_vault_broll"] = False
+            placement = make_placement(item, start_sec, end_sec, index)
+            if placement is not None:
+                result.append(dict(placement))
+        return sorted(
+            result,
+            key=lambda item: (
+                float(item.get("start_sec") or 0.0),
+                float(item.get("end_sec") or 0.0),
+            ),
+        )
+
+    def _job_screen_blocked_ranges(
+        self,
+        job: JobState,
+        job_path: Path,
+    ) -> list[tuple[float, float]]:
+        raw = str(getattr(job, "scene_map_path", "") or "").strip()
+        if not raw:
+            return []
+        resolved = self._resolve_job_file(job_path, raw)
+        if resolved is None or not resolved.is_file():
+            return []
+        try:
+            payload = json.loads(resolved.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError, json.JSONDecodeError):
+            return []
+        segments = payload.get("segments") if isinstance(payload, dict) else None
+        if not isinstance(segments, list):
+            return []
+        ranges: list[tuple[float, float]] = []
+        for segment in segments:
+            if not isinstance(segment, Mapping):
+                continue
+            if segment.get("is_screen_recording") is not True:
+                continue
+            try:
+                start = float(segment.get("start_sec"))
+                end = float(segment.get("end_sec"))
+            except (TypeError, ValueError):
+                continue
+            if end > start:
+                ranges.append((start, end))
+        return ranges
+
     def _search_planned_broll(
         self,
         *,
@@ -6243,6 +7408,8 @@ class StudioRunner:
         orientation: str,
         selection: _BrollCandidateSelection | None = None,
         allow_reuse: bool = False,
+        search_limit: int | None = None,
+        reject_synthetic_media: bool = False,
     ) -> dict[str, Any] | None:
         _ = job
         state = selection or _BrollCandidateSelection()
@@ -6259,14 +7426,25 @@ class StudioRunner:
         requested_kind = str(item.get("kind") or "any").strip().lower()
         if requested_kind not in {"video", "image"}:
             requested_kind = "any"
-        search_kind = requested_kind if requested_kind in {"video", "image"} else "any"
-        search_limit = max(1, int(spec.broll_limit))
+        effective_search_limit = max(
+            1,
+            int(
+                search_limit
+                if search_limit is not None
+                else spec.broll_limit
+            ),
+        )
 
         def _run_search(
             query_text: str,
             *,
+            kind_value: str | None = None,
             exclude_ids: Sequence[str] = (),
+            include_vault_id: bool = True,
         ) -> list[Mapping[str, Any]]:
+            effective_kind = kind_value or requested_kind
+            if effective_kind not in {"video", "image", "any"}:
+                effective_kind = "any"
             command = self._worker_command(
                 "vf-broll",
                 "vf-broll",
@@ -6276,11 +7454,11 @@ class StudioRunner:
                 "--output-dir",
                 str(output_dir),
                 "--kind",
-                search_kind,
+                effective_kind,
                 "--orientation",
                 orientation,
                 "--limit",
-                str(search_limit),
+                str(effective_search_limit),
                 "--source-mode",
                 source_mode,
                 "--shared-cache-dir",
@@ -6288,7 +7466,7 @@ class StudioRunner:
                 "--job-state",
                 str(job_path),
             )
-            if vault_id > 0:
+            if include_vault_id and vault_id > 0:
                 command.extend(["--asset-id", str(vault_id)])
             for tag in tags:
                 command.extend(["--required-tag", tag])
@@ -6300,6 +7478,8 @@ class StudioRunner:
                 command.extend(["--approved-dir", profile.local_broll_dir])
             if spec.vault_data_dir:
                 command.extend(["--vault-data-dir", spec.vault_data_dir])
+            if reject_synthetic_media:
+                command.append("--reject-synthetic-media")
             command.append(
                 "--allow-external-fallback"
                 if allow_fallback
@@ -6330,85 +7510,125 @@ class StudioRunner:
                     str(candidate.get("local_path") or "")
                     or str(candidate.get("candidate_id") or "")
                 )
+                and not (
+                    reject_synthetic_media
+                    and _is_synthetic_broll_payload(candidate)
+                )
             ]
+            if reject_synthetic_media and len(valid) < len(candidates):
+                warning = f"broll_synthetic_media_blocked:{slot_label}"
+                if warning not in report.warnings:
+                    report.warnings.append(warning)
             state.remember(
                 valid,
                 default_kind=(
-                    requested_kind
-                    if requested_kind in {"video", "image"}
+                    effective_kind
+                    if effective_kind in {"video", "image"}
                     else "any"
                 ),
             )
             return valid
 
+        def _choose_unique(
+            candidates: Sequence[Mapping[str, Any]],
+            expected_kind: str,
+        ) -> dict[str, Any] | None:
+            if not candidates:
+                return None
+            selected = state.choose(candidates, expected_kind=expected_kind)
+            if selected is not None:
+                return selected
+            if expected_kind in {"video", "image"}:
+                selected = state.choose(candidates, expected_kind="any")
+                if selected is not None:
+                    return selected
+            selected = state.choose_from_pool(expected_kind=expected_kind)
+            if selected is not None:
+                return selected
+            if expected_kind in {"video", "image"}:
+                selected = state.choose_from_pool(expected_kind="any")
+            return selected
+
         valid_candidates = _run_search(query)
-        if not valid_candidates:
-            return None
-        if vault_id > 0:
+        if vault_id > 0 and valid_candidates:
             matches = [
                 candidate
                 for candidate in valid_candidates
                 if self._candidate_asset_id(candidate) == vault_id
             ]
             if matches:
-                if allow_reuse:
-                    return dict(matches[0])
-                return state.choose(
-                    matches,
-                    expected_kind=requested_kind,
-                )
-            mismatched = [
-                candidate
-                for candidate in valid_candidates
-                if self._candidate_asset_id(candidate) not in {0, vault_id}
-            ]
-            if mismatched:
-                return None
-            selected = state.choose(
-                valid_candidates,
-                expected_kind=requested_kind,
-            )
-            return selected
-        if allow_reuse and valid_candidates:
-            return dict(valid_candidates[0])
-        selected = state.choose(
-            valid_candidates,
-            expected_kind=requested_kind,
-        )
-        if selected is not None:
-            return selected
-        selected = state.choose_from_pool(expected_kind=requested_kind)
-        if selected is not None:
-            return selected
-        for attempt in range(2):
-            exclude_ids = state.excluded_candidate_ids()
-            alternative_query = (
-                query
-                if attempt == 0
-                else f"{query} alternate view".strip()
-            )
-            supplementary = _run_search(
-                alternative_query,
-                exclude_ids=exclude_ids,
-            )
-            state.remember(
-                supplementary,
-                default_kind=(
-                    requested_kind
-                    if requested_kind in {"video", "image"}
-                    else "any"
-                ),
-            )
-            selected = state.choose(
-                supplementary,
-                expected_kind=requested_kind,
-            )
-            if selected is None:
-                selected = state.choose_from_pool(
-                    expected_kind=requested_kind
-                )
+                selected = _choose_unique(matches, requested_kind)
+                if selected is not None:
+                    return selected
+        else:
+            selected = _choose_unique(valid_candidates, requested_kind)
             if selected is not None:
                 return selected
+        if valid_candidates and vault_id <= 0:
+            selected = _choose_unique(valid_candidates, requested_kind)
+            if selected is not None:
+                return selected
+
+        if vault_id > 0:
+            broad_candidates = _run_search(
+                query,
+                kind_value=requested_kind,
+                exclude_ids=state.excluded_candidate_ids(),
+                include_vault_id=False,
+            )
+            selected = _choose_unique(broad_candidates, requested_kind)
+            if selected is not None:
+                return selected
+
+        complement_kind = (
+            "image"
+            if requested_kind == "video"
+            else "video"
+            if requested_kind == "image"
+            else None
+        )
+        attempts: list[tuple[str, str]] = [
+            (fallback_query, requested_kind)
+            for fallback_query in _broll_query_fallbacks(query)
+        ]
+        if complement_kind is not None:
+            attempts.append((query, complement_kind))
+            attempts.extend(
+                (fallback_query, complement_kind)
+                for fallback_query in _broll_query_fallbacks(query)[:2]
+            )
+        seen_attempts: set[tuple[str, str]] = set()
+        for attempt_query, attempt_kind in attempts:
+            attempt_key = (attempt_query.casefold(), attempt_kind)
+            if attempt_key in seen_attempts:
+                continue
+            seen_attempts.add(attempt_key)
+            candidates = _run_search(
+                attempt_query,
+                kind_value=attempt_kind,
+                exclude_ids=state.excluded_candidate_ids(),
+                include_vault_id=False,
+            )
+            selected = _choose_unique(candidates, attempt_kind)
+            if selected is not None:
+                return selected
+        if allow_reuse:
+            pool_choice = state.choose_from_pool_allow_reuse(
+                expected_kind=requested_kind
+            )
+            if pool_choice is None and complement_kind is not None:
+                pool_choice = state.choose_from_pool_allow_reuse(
+                    expected_kind=complement_kind
+                )
+            if pool_choice is None:
+                pool_choice = state.choose_from_pool_allow_reuse(
+                    expected_kind="any"
+                )
+            if pool_choice is not None:
+                warning = f"broll_pool_reuse_fallback:{slot_label}"
+                if warning not in report.warnings:
+                    report.warnings.append(warning)
+                return pool_choice
         return None
 
     @staticmethod
@@ -6522,7 +7742,12 @@ class StudioRunner:
         self,
         spec: StudioRunSpec,
         inputs: Sequence[MediaInputSpec],
+        *,
+        reject_synthetic_media: bool = False,
+        job: JobState | None = None,
     ) -> str:
+        if reject_synthetic_media:
+            return ""
         raw_paths: list[Path] = []
         explicit_source = spec.b_roll_source or spec.broll_source
         if explicit_source:
@@ -6530,7 +7755,38 @@ class StudioRunner:
         for item in inputs:
             if item.role == "b_roll_source":
                 raw_paths.append(self._abs_input_path(item.path))
+        v1_paths: set[str] = set()
+        if reject_synthetic_media and job is not None:
+            job_base = (
+                Path(job.project_dir).expanduser()
+                if job.project_dir
+                else Path.cwd()
+            )
+            for raw in (job.source_video, job.base_video):
+                text = str(raw or "").strip()
+                if not text:
+                    continue
+                candidate = Path(text).expanduser()
+                if not candidate.is_absolute():
+                    candidate = job_base / candidate
+                try:
+                    v1_paths.add(str(candidate.resolve()))
+                except OSError:
+                    v1_paths.add(str(candidate))
         for path in raw_paths:
+            if reject_synthetic_media:
+                if _is_synthetic_broll_path(path):
+                    continue
+                try:
+                    resolved_path = str(path.expanduser().resolve())
+                except OSError:
+                    resolved_path = str(path)
+                if (
+                    job is not None
+                    and bool(job.hide_v1)
+                    and resolved_path in v1_paths
+                ):
+                    continue
             if path.is_dir():
                 return str(path)
             if path.parent.is_dir():
@@ -6868,14 +8124,23 @@ class StudioRunner:
             report.warnings.extend(item_warnings)
             template = str(item.get("template") or "").strip()
             route_kind, canonical_template = resolve_mograph_template(template)
+            item_start = float(item.get("start_sec") or 0.0)
+            item_end = float(item.get("end_sec") or 0.0)
+            overlaps_planned_broll = any(
+                item_start < float(broll.end_sec) - 1e-9
+                and item_end > float(broll.start_sec) + 1e-9
+                for broll in plan.brolls
+            )
             worker_item: dict[str, Any] = {
                 "kind": "graphic",
                 "asset_id": str(item.get("asset_id") or "graphic"),
-                "start_sec": float(item.get("start_sec") or 0.0),
-                "end_sec": float(item.get("end_sec") or 0.0),
+                "start_sec": item_start,
+                "end_sec": item_end,
                 "local_path": rendered_path,
                 "approved": True,
-                "allow_broll_overlap": bool(allow_broll_overlap),
+                "allow_broll_overlap": bool(
+                    allow_broll_overlap or overlaps_planned_broll
+                ),
                 "peak_frame_ms": max(0, int(peak_frame_ms)),
             }
             dock = str(item.get("dock") or "auto")
@@ -8059,6 +9324,8 @@ class StudioRunner:
         allow_over_broll = bool(
             profile.captions_allow_over_broll
             or recipe_full_broll_coverage(recipe, profile)
+            or str(getattr(recipe, "slug", "") or "")
+            == "long_dynamic_ready_16x9"
         )
         command = self._worker_command(
             "vf-captions",
@@ -8837,8 +10104,7 @@ class StudioRunner:
                     "message": str(exc),
                 }
 
-        with ThreadPoolExecutor(max_workers=2) as executor:
-            qa_future = executor.submit(_run_qa_contact_sheet)
+        def _run_validation() -> dict[str, Any]:
             validate_kwargs: dict[str, Any] = {
                 "output_dir": output_dir,
                 "require_zero_mp4": True,
@@ -8866,12 +10132,74 @@ class StudioRunner:
                 validate_kwargs["precomputed_kdenlive_report"] = (
                     kdenlive_report
                 )
-            validation = validate_final_project(
+            return validate_final_project(
                 final_path,
                 job_path,
                 **validate_kwargs,
             )
-            qa_result = qa_future.result()
+
+        def _run_thumbnails() -> dict[str, Any]:
+            try:
+                result = extract_thumbnail_candidates(
+                    final_path,
+                    output_dir,
+                    job_state_path=job_path,
+                    count=5,
+                )
+            except Exception as exc:  # noqa: BLE001 - best effort
+                return {
+                    "ok": False,
+                    "error_code": str(
+                        getattr(exc, "code", "") or type(exc).__name__
+                    ),
+                    "message": str(exc),
+                    "thumbnails": [],
+                    "sheet_path": "",
+                }
+            if isinstance(result, Mapping):
+                return dict(result)
+            return {
+                "ok": False,
+                "error_code": "thumbnail_failed",
+                "thumbnails": [],
+                "sheet_path": "",
+            }
+
+        def _run_dashboard() -> Path:
+            return build_project_dashboard_html(
+                output_dir,
+                job_state_path=job_path,
+            )
+
+        def _run_youtube_upload() -> Path:
+            return build_youtube_upload_md(
+                output_dir,
+                job_state_path=job_path,
+            )
+
+        finalize_tasks: list[tuple[str, Callable[[], Any]]] = [
+            ("qa_sheet", _run_qa_contact_sheet),
+            ("validation", _run_validation),
+            ("thumbnails", _run_thumbnails),
+            ("dashboard", _run_dashboard),
+            ("youtube_upload", _run_youtube_upload),
+        ]
+        finalize_results_list = run_parallel_ordered(
+            finalize_tasks,
+            lambda item: item[1](),
+            limit=3,
+        )
+        finalize_results = {
+            key: value
+            for (key, _task_fn), value in zip(
+                finalize_tasks,
+                finalize_results_list,
+                strict=True,
+            )
+        }
+        validation = finalize_results["validation"]
+        qa_result = finalize_results["qa_sheet"]
+        thumbnail_result = finalize_results["thumbnails"]
         validation, validation_changed = _normalize_validation_payload(
             validation
         )
@@ -8928,14 +10256,27 @@ class StudioRunner:
                 report.warnings.append("qa_sheet_skipped_melt_missing")
             else:
                 report.warnings.append(f"qa_sheet_failed:{qa_code}")
-        dashboard = build_project_dashboard_html(
-            output_dir,
-            job_state_path=job_path,
-        )
-        youtube = build_youtube_upload_md(
-            output_dir,
-            job_state_path=job_path,
-        )
+        report.artifacts["thumbnails"] = thumbnail_result
+        if thumbnail_result.get("ok") is True:
+            thumbnail_sheet = str(
+                thumbnail_result.get("sheet_path") or ""
+            ).strip()
+            if thumbnail_sheet:
+                report.artifacts["thumbnails_sheet"] = str(
+                    Path(thumbnail_sheet).resolve()
+                )
+        else:
+            thumb_code = str(
+                thumbnail_result.get("error_code") or "unknown"
+            )
+            if thumb_code not in {
+                "melt_not_found",
+                "thumbnail_no_frames",
+                "thumbnail_source_not_found",
+            }:
+                report.warnings.append(f"thumbnails_failed:{thumb_code}")
+        dashboard = finalize_results["dashboard"]
+        youtube = finalize_results["youtube_upload"]
         report.dashboard_path = str(Path(dashboard).resolve())
         report.youtube_upload_path = str(Path(youtube).resolve())
         report.artifacts["dashboard"] = report.dashboard_path
@@ -9097,6 +10438,13 @@ class StudioRunner:
         summary["kdenlive_valid"] = kdenlive_valid
         summary["convergence_attempts"] = convergence_attempts
         summary["convergence_warnings"] = list(convergence_warnings)
+        summary["best_effort_export"] = bool(result.best_effort_export)
+        summary["decup_best_effort_export"] = bool(
+            result.best_effort_export
+        )
+        summary["convergence_status"] = str(
+            result.convergence_status or ""
+        )
         if not result.ok:
             summary["message"] = result.error_code or "decup_failed"
         return summary
@@ -9306,7 +10654,13 @@ class StudioRunner:
                 or payload.get("message")
                 or code
             )
-            raise StageFailure(stage, code, message, details={"worker_payload": payload})
+            details: dict[str, Any] = {"worker_payload": payload}
+            fix_hint = str(payload.get("fix_hint") or "")
+            if fix_hint:
+                details["fix_hint"] = fix_hint
+            elif code == DARK_BROLL_INSUFFICIENT_ERROR_CODE:
+                details["fix_hint"] = DARK_BROLL_INSUFFICIENT_FIX_HINT
+            raise StageFailure(stage, code, message, details=details)
 
     @staticmethod
     def _decup_result_from_payload(
@@ -10054,6 +11408,9 @@ class StudioRunner:
             }
             if exc.details:
                 error["details"] = exc.details
+                fix_hint = str(exc.details.get("fix_hint") or "")
+                if fix_hint:
+                    error["fix_hint"] = fix_hint
             return error
         if isinstance(exc, _cli_bridge.WorkerBridgeError):
             code = str(getattr(exc, "code", "") or "worker_failed")

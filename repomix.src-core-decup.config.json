@@ -4,7 +4,7 @@
     "maxFileSize": 1048576
   },
   "output": {
-    "filePath": "releases/repomix-videoflow-v1.0.19-src-core-decup.md",
+    "filePath": "releases/repomix-videoflow-v1.0.20-src-core-decup.md",
     "style": "markdown",
     "compress": false,
     "headerText": "# VideoFlow Studio — repomix core + decup engines + orchestrator (sem Legado/)",
@@ -52,6 +52,11 @@
       "**/*.pyc",
       "repomix-legado.md",
       "PLANO_*.md",
+      "**/RESULTADOS_AUDITORIA.md",
+      "**/qa_metrics.json",
+      "**/*.part",
+      "**/*.tmp",
+      "docs/repomix-*.md",
       "uv.lock",
       ".env",
       "**/.env",
@@ -61,6 +66,7 @@
       "**/_dados/**",
       "**/_vf_cache/**",
       "**/_decup_cache/**",
+      "**/_cache/**",
       "**/prepared_broll/**",
       "**/_catalog_enum_cache.json",
       "**/*.db",

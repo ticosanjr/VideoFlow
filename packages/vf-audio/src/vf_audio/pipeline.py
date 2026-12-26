@@ -11,7 +11,6 @@ import threading
 import time
 import wave
 from collections.abc import Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -44,6 +43,7 @@ from vf_core.ffmpeg import CoreMediaError, find_ffmpeg, probe_media, run_ffmpeg_
 from vf_core.kdenlive import KdenliveProfile
 from vf_core.mcp_common import resolve_job_profile
 from vf_core.melt import MeltRenderResult, render_kdenlive_mp4
+from vf_core.parallel import run_parallel_ordered
 from vf_core.review import build_review_html
 from vf_core.transcript import resolve_transcript
 from vf_core.video_cache import is_shared_cache_disabled
@@ -61,7 +61,11 @@ from vf_core.workspace import (
 
 from . import vault_adapter
 from .cues import MAX_SFX_REUSES, suggest_audio_cues
-from .dialogue import build_normalized_dialogue_wav, measure_dialogue_gain_db
+from .dialogue import (
+    _loudness_and_peak_fast,
+    build_normalized_dialogue_wav,
+    measure_dialogue_gain_db,
+)
 from .ducking import (
     analyze_sfx_envelope,
     build_audio_envelope_from_wav,
@@ -78,6 +82,17 @@ from .models import (
     VoicePolishPreset,
 )
 from .providers import prepare_audio_wav, read_prepared_audio_envelope
+
+_DIALOGUE_LUFS_MIN = -18.0
+_DIALOGUE_LUFS_MAX = -14.0
+_DIALOGUE_TRUE_PEAK_MAX = -1.0
+_DIALOGUE_SILENCE_LUFS = -60.0
+_DIALOGUE_SAFE_GAIN_MAX_DB = 18.0
+_DIALOGUE_SAFE_GAIN_MIN_DB = -24.0
+_DIALOGUE_GUARD_LIMITER_DB = -1.5
+_MUSIC_AUTO_ROTATION_MIN_SEC = 300.0
+_MUSIC_ROTATION_BLOCK_SEC = 210.0
+_MUSIC_ROTATION_MIN_TAIL_SEC = 60.0
 
 
 def _clean_source_url(value: str) -> str:
@@ -792,6 +807,399 @@ def _resolve_sfx_candidate(
     return placement.model_copy(update=_catalog_credit_update(placement, entry))
 
 
+def _dialogue_loudness_conforms(
+    effective_lufs: float | None,
+    true_peak_dbtp: float | None,
+) -> bool:
+    if effective_lufs is None or not math.isfinite(float(effective_lufs)):
+        return False
+    if true_peak_dbtp is None or not math.isfinite(float(true_peak_dbtp)):
+        return False
+    if not (_DIALOGUE_LUFS_MIN <= float(effective_lufs) <= _DIALOGUE_LUFS_MAX):
+        return False
+    return float(true_peak_dbtp) <= _DIALOGUE_TRUE_PEAK_MAX
+
+
+def _dialogue_is_silent(lufs: float | None) -> bool:
+    return (
+        lufs is None
+        or not math.isfinite(float(lufs))
+        or float(lufs) <= _DIALOGUE_SILENCE_LUFS
+    )
+
+
+def _measure_dialogue_wav_fast(
+    path: Path,
+) -> tuple[float | None, float | None]:
+    try:
+        lufs, true_peak = _loudness_and_peak_fast(path)
+    except (OSError, ValueError, wave.Error):
+        return None, None
+    return (
+        round(float(lufs), 2) if math.isfinite(float(lufs)) else None,
+        round(float(true_peak), 2) if math.isfinite(float(true_peak)) else None,
+    )
+
+
+def _adjust_dialogue_wav_loudness(
+    path: Path,
+    *,
+    measured_lufs: float | None,
+    target_lufs: float,
+) -> tuple[float | None, float | None]:
+    """One deterministic gain+limiter correction pass for dialogue WAV."""
+    if not path.is_file():
+        return None, None
+    gain_db = 0.0
+    if measured_lufs is not None and math.isfinite(float(measured_lufs)):
+        gain_db = float(target_lufs) - float(measured_lufs)
+        gain_db = max(
+            _DIALOGUE_SAFE_GAIN_MIN_DB,
+            min(_DIALOGUE_SAFE_GAIN_MAX_DB, gain_db),
+        )
+    gain_db = round(gain_db, 3)
+    temporary = path.with_name(f"{path.stem}.guard.{uuid4().hex}.wav")
+    try:
+        run_ffmpeg_safe(
+            [
+                find_ffmpeg(),
+                "-y",
+                "-i",
+                str(path),
+                "-af",
+                (
+                    f"volume={gain_db:.3f}dB,"
+                    f"alimiter=limit={_DIALOGUE_GUARD_LIMITER_DB:.3f}dB:"
+                    "level=false:latency=true,aresample=48000"
+                ),
+                "-c:a",
+                "pcm_s16le",
+                "-ar",
+                "48000",
+                str(temporary),
+            ],
+            timeout=600.0,
+            stage="vf_audio_dialogue_loudness_guard",
+        )
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+    return _measure_dialogue_wav_fast(path)
+
+
+def _resolve_music_asset_path(
+    raw: str,
+    *,
+    output: Path,
+    bases: Sequence[Path],
+) -> Path | None:
+    if not str(raw or "").strip():
+        return None
+    candidate = Path(str(raw)).expanduser()
+    options = (
+        [candidate]
+        if candidate.is_absolute()
+        else [output / candidate, *(base / candidate for base in bases), Path.cwd() / candidate]
+    )
+    for option in options:
+        try:
+            if option.is_file() and option.stat().st_size > 0:
+                return option.resolve()
+        except OSError:
+            continue
+    return None
+
+
+def _valid_music_candidate_file(path: Path) -> bool:
+    try:
+        if not path.is_file() or path.stat().st_size <= 44:
+            return False
+        probe = probe_media(path)
+    except (OSError, CoreMediaError):
+        return False
+    return bool(probe.has_audio and float(probe.duration_sec) > 0.0)
+
+
+def _music_placement_from_entry(
+    entry: Mapping[str, Any],
+    *,
+    fallback_id: str,
+    local_path: Path,
+    provider_default: str,
+) -> MusicPlacement:
+    raw_asset_id = entry.get("asset_id")
+    try:
+        vault_asset_id = max(0, int(raw_asset_id or 0))
+    except (TypeError, ValueError):
+        vault_asset_id = 0
+    raw_jitter = entry.get("gain_jitter_db")
+    try:
+        jitter = max(-2.0, min(2.0, float(raw_jitter))) if raw_jitter is not None else 0.0
+    except (TypeError, ValueError):
+        jitter = 0.0
+    return MusicPlacement(
+        candidate_id=str(entry.get("candidate_id") or fallback_id),
+        local_path=str(local_path),
+        start_sec=0.0,
+        end_sec=0.0,
+        loop=True,
+        approved=True,
+        title=str(entry.get("title") or local_path.stem),
+        provider=str(entry.get("provider") or provider_default),
+        creator=str(entry.get("creator") or ""),
+        license=str(entry.get("license") or "local_curated"),
+        license_version=str(entry.get("license_version") or ""),
+        source_url=_clean_source_url(str(entry.get("source_url") or "")),
+        vault_asset_id=vault_asset_id,
+        gain_jitter_db=jitter,
+    )
+
+
+def _catalog_music_candidates(
+    catalog: Mapping[str, Mapping[str, Any]],
+    *,
+    output: Path,
+    bases: Sequence[Path],
+) -> list[MusicPlacement]:
+    candidates: list[MusicPlacement] = []
+    seen_paths: set[str] = set()
+    for key in sorted(catalog):
+        entry = catalog[key]
+        if not isinstance(entry, Mapping):
+            continue
+        kind = str(entry.get("kind") or "music").lower()
+        if kind != "music":
+            continue
+        if entry.get("approved") is False or entry.get("license_safe") is False:
+            continue
+        resolved = _resolve_music_asset_path(
+            str(
+                entry.get("local_path")
+                or entry.get("file_path")
+                or entry.get("download_url")
+                or ""
+            ),
+            output=output,
+            bases=bases,
+        )
+        if resolved is None or not _valid_music_candidate_file(resolved):
+            continue
+        path_key = os.path.normcase(str(resolved))
+        if path_key in seen_paths:
+            continue
+        seen_paths.add(path_key)
+        candidates.append(
+            _music_placement_from_entry(
+                {**dict(entry), "candidate_id": entry.get("candidate_id") or key},
+                fallback_id=key,
+                local_path=resolved,
+                provider_default="local",
+            )
+        )
+    return candidates
+
+
+def _vault_music_candidates(
+    *,
+    vault_data_dir: str | Path | None,
+    vault_runner: object | None,
+    output: Path,
+    bases: Sequence[Path],
+) -> list[MusicPlacement]:
+    try:
+        catalog_payload = vault_adapter.catalog_enum_payload(
+            data_dir=vault_data_dir,
+            runner=vault_runner,  # type: ignore[arg-type]
+        )
+    except (vault_adapter.VaultAdapterError, OSError, ValueError):
+        catalog_payload = {}
+    raw_ids: list[int | str] = []
+    audio_ids = catalog_payload.get("audio_ids") if isinstance(catalog_payload, Mapping) else None
+    music_entries = audio_ids.get("music") if isinstance(audio_ids, Mapping) else None
+    if isinstance(music_entries, list):
+        for entry in music_entries:
+            if isinstance(entry, int) and not isinstance(entry, bool):
+                raw_ids.append(entry)
+            elif isinstance(entry, str) and entry.strip():
+                head = entry.split(":", 1)[0].strip()
+                raw_ids.append(int(head) if head.isdigit() else entry.strip())
+    try:
+        if raw_ids:
+            payload = vault_adapter.query_vault(
+                "music",
+                "music",
+                asset_ids=raw_ids,
+                limit=max(10, len(raw_ids)),
+                strict_enum=True,
+                no_embed=True,
+                data_dir=vault_data_dir,
+                runner=vault_runner,  # type: ignore[arg-type]
+            )
+        else:
+            payload = vault_adapter.query_vault(
+                "music",
+                "music",
+                limit=20,
+                strict_enum=True,
+                no_embed=True,
+                data_dir=vault_data_dir,
+                runner=vault_runner,  # type: ignore[arg-type]
+            )
+    except (vault_adapter.VaultAdapterError, OSError, ValueError):
+        return []
+    raw_items = (
+        payload.get("results") or payload.get("items") or payload.get("assets") or []
+        if isinstance(payload, Mapping)
+        else []
+    )
+    if not isinstance(raw_items, list):
+        return []
+    candidates: list[MusicPlacement] = []
+    seen_paths: set[str] = set()
+    for item in raw_items:
+        if not isinstance(item, Mapping):
+            continue
+        media_type = str(item.get("media_type") or "music").lower()
+        if media_type != "music":
+            continue
+        if item.get("approved") is False:
+            continue
+        status = str(item.get("status") or "approved").lower()
+        if status != "approved":
+            continue
+        resolved = _resolve_music_asset_path(
+            str(
+                item.get("file_path")
+                or item.get("local_path")
+                or item.get("download_url")
+                or ""
+            ),
+            output=output,
+            bases=bases,
+        )
+        if resolved is None or not _valid_music_candidate_file(resolved):
+            continue
+        path_key = os.path.normcase(str(resolved))
+        if path_key in seen_paths:
+            continue
+        seen_paths.add(path_key)
+        raw_asset_id = item.get("asset_id")
+        try:
+            asset_id = max(0, int(raw_asset_id or 0))
+        except (TypeError, ValueError):
+            asset_id = 0
+        fallback_id = f"vault-{asset_id}" if asset_id > 0 else f"vault-{resolved.stem}"
+        entry = {
+            **dict(item),
+            "asset_id": asset_id,
+            "provider": item.get("provider") or "vf_vault",
+            "candidate_id": item.get("candidate_id") or fallback_id,
+        }
+        candidates.append(
+            _music_placement_from_entry(
+                entry,
+                fallback_id=fallback_id,
+                local_path=resolved,
+                provider_default="vf_vault",
+            )
+        )
+    return candidates
+
+
+def _music_rotation_boundaries(edited_duration: float) -> list[float]:
+    boundaries = [0.0]
+    position = _MUSIC_ROTATION_BLOCK_SEC
+    while position < edited_duration - 1e-9:
+        first_boundary = len(boundaries) == 1
+        if first_boundary or edited_duration - position >= _MUSIC_ROTATION_MIN_TAIL_SEC:
+            boundaries.append(position)
+        position += _MUSIC_ROTATION_BLOCK_SEC
+    boundaries.append(float(edited_duration))
+    return boundaries
+
+
+def _auto_rotated_music_placements(
+    candidates: Sequence[MusicPlacement],
+    *,
+    edited_duration: float,
+    crossfade_sec: float,
+) -> list[MusicPlacement]:
+    if not candidates:
+        return []
+    crossfade = max(0.0, float(crossfade_sec))
+    if not math.isfinite(crossfade):
+        raise ValueError("invalid_crossfade_sec")
+    if len(candidates) == 1:
+        single = candidates[0]
+        base_id = (
+            single.asset_id
+            or single.candidate_id
+            or Path(single.local_path).stem
+            or "music_01"
+        )
+        base_id = re.sub(r"[^A-Za-z0-9_-]", "-", base_id).strip("-_")[:64] or "music_01"
+        return [
+            single.model_copy(
+                update={
+                    "asset_id": base_id,
+                    "start_sec": 0.0,
+                    "end_sec": float(edited_duration),
+                    "loop": True,
+                }
+            )
+        ]
+    boundaries = _music_rotation_boundaries(float(edited_duration))
+    blocks = len(boundaries) - 1
+    rotated: list[MusicPlacement] = []
+    for block_index in range(blocks):
+        candidate = candidates[block_index % len(candidates)]
+        block_start = boundaries[block_index]
+        block_end = boundaries[block_index + 1]
+        span_start = (
+            0.0
+            if block_index == 0
+            else max(0.0, block_start - crossfade / 2.0)
+        )
+        span_end = (
+            float(edited_duration)
+            if block_index == blocks - 1
+            else min(float(edited_duration), block_end + crossfade / 2.0)
+        )
+        base_id = (
+            candidate.asset_id
+            or candidate.candidate_id
+            or Path(candidate.local_path).stem
+            or f"music_{block_index + 1:02d}"
+        )
+        base_id = re.sub(r"[^A-Za-z0-9_-]", "-", base_id).strip("-_")[:58] or (
+            f"music_{block_index + 1:02d}"
+        )
+        asset_id = f"{base_id}_b{block_index + 1:02d}"[:64]
+        fade_in = (
+            candidate.fade_in_sec
+            if block_index == 0
+            else min(5.0, crossfade)
+        )
+        fade_out = (
+            candidate.fade_out_sec
+            if block_index == blocks - 1
+            else min(8.0, crossfade)
+        )
+        rotated.append(
+            candidate.model_copy(
+                update={
+                    "asset_id": asset_id,
+                    "start_sec": round(span_start, 6),
+                    "end_sec": round(span_end, 6),
+                    "loop": True,
+                    "fade_in_sec": round(max(0.0, fade_in), 6),
+                    "fade_out_sec": round(max(0.0, fade_out), 6),
+                }
+            )
+        )
+    return rotated
+
+
 def _derive_music_asset_id(
     placement: MusicPlacement,
     index: int,
@@ -831,7 +1239,8 @@ def _explicit_music_block_spans(
     if spans[-1][1] < float(edited_duration) - 0.15:
         return None
     for previous, current in zip(spans, spans[1:], strict=False):
-        if abs(current[0] - previous[1]) > 0.15:
+        gap = current[0] - previous[1]
+        if gap > 0.15 or gap < -5.0:
             return None
     return {index: span for index, span in enumerate(spans)}
 
@@ -925,37 +1334,34 @@ _SFX_COMPATIBLE_CATEGORIES: dict[str, tuple[str, ...]] = {
     "ambience": ("ambience", "riser"),
 }
 _SFX_PITCH_OFFSETS_PCT: tuple[float, ...] = (
-    1.5,
-    -1.5,
-    2.5,
-    -2.5,
-    3.5,
-    -3.5,
-    0.75,
-    -0.75,
-    4.0,
-    -4.0,
-    1.0,
-    -1.0,
-    2.0,
-    -2.0,
     3.0,
     -3.0,
-    0.5,
-    -0.5,
-    1.25,
-    -1.25,
-    1.75,
-    -1.75,
-    2.25,
-    -2.25,
-    2.75,
-    -2.75,
+    4.5,
+    -4.5,
+    6.0,
+    -6.0,
+    3.5,
+    -3.5,
+    5.0,
+    -5.0,
+    4.0,
+    -4.0,
+    5.5,
+    -5.5,
     3.25,
     -3.25,
+    4.25,
+    -4.25,
+    5.25,
+    -5.25,
     3.75,
     -3.75,
+    4.75,
+    -4.75,
+    5.75,
+    -5.75,
 )
+_SFX_VARIANT_EQ_FREQUENCIES_HZ: tuple[int, ...] = (1400, 2100, 3200, 4600)
 _SFX_VARIANT_CACHE_LOCK = threading.Lock()
 _SFX_VARIANT_DIGEST_CACHE: dict[tuple[str, int, int], str] = {}
 _SFX_CATEGORY_ALIASES: dict[str, str] = {
@@ -1221,11 +1627,25 @@ def _sfx_pitch_offset_pct(variant_index: int) -> float:
     index = max(1, int(variant_index))
     if index <= len(_SFX_PITCH_OFFSETS_PCT):
         return float(_SFX_PITCH_OFFSETS_PCT[index - 1])
-    return float(
-        ((index * 7) % 33 - 16) * 0.25
-        if ((index * 7) % 33 - 16) != 0
-        else 0.25
-    )
+    magnitude = round(3.0 + ((index * 7) % 61) * 0.05, 2)
+    sign = 1.0 if index % 2 else -1.0
+    return sign * magnitude
+
+
+def _sfx_variant_is_valid(path: Path) -> bool:
+    """Return True only for a complete 48 kHz stereo 16-bit WAV."""
+    try:
+        if not path.is_file() or path.stat().st_size <= 44:
+            return False
+        with wave.open(str(path), "rb") as reader:
+            return (
+                reader.getnchannels() == 2
+                and reader.getsampwidth() == 2
+                and reader.getframerate() == 48000
+                and reader.getnframes() > 0
+            )
+    except (OSError, wave.Error, EOFError):
+        return False
 
 
 def _ensure_sfx_pitch_variant(
@@ -1235,7 +1655,7 @@ def _ensure_sfx_pitch_variant(
     output: Path,
     shared_cache_dir: str | Path | None,
 ) -> Path | None:
-    """Create/reuse a deterministic pitch-shifted SFX variant WAV."""
+    """Create/reuse a deterministic pitch/tempo + subtle EQ SFX WAV."""
     base = Path(source).expanduser()
     if not base.is_file():
         return None
@@ -1253,9 +1673,24 @@ def _ensure_sfx_pitch_variant(
     destination = cache_dir / (
         f"{stem}__vf_{pitch_tag}_v{variant_index:02d}_{digest[:8]}.wav"
     )
-    if destination.is_file() and destination.stat().st_size > 44:
+    if _sfx_variant_is_valid(destination):
         return destination.resolve()
     factor = 1.0 + pitch_pct / 100.0
+    eq_frequencies = _SFX_VARIANT_EQ_FREQUENCIES_HZ
+    eq_frequency = eq_frequencies[
+        (max(1, int(variant_index)) - 1) % len(eq_frequencies)
+    ]
+    eq_sign = 1.0 if int(variant_index) % 2 else -1.0
+    eq_gain = round(
+        eq_sign * (0.55 + 0.10 * ((max(1, int(variant_index)) - 1) % 4)),
+        2,
+    )
+    audio_filter = (
+        "aresample=48000,"
+        f"asetrate={48000.0 * factor:.6f},"
+        "aresample=48000,"
+        f"equalizer=f={eq_frequency}:t=q:w=0.9:g={eq_gain:.2f}"
+    )
     temporary = destination.with_name(
         f".{destination.name}.{uuid4().hex}.tmp.wav"
     )
@@ -1267,11 +1702,7 @@ def _ensure_sfx_pitch_variant(
                 "-i",
                 str(base),
                 "-af",
-                (
-                    "aresample=48000,"
-                    f"asetrate={48000.0 * factor:.6f},"
-                    "aresample=48000"
-                ),
+                audio_filter,
                 "-vn",
                 "-ac",
                 "2",
@@ -1284,7 +1715,7 @@ def _ensure_sfx_pitch_variant(
             timeout=120.0,
             stage="vf_audio_sfx_pitch_variant",
         )
-        if not temporary.is_file() or temporary.stat().st_size <= 44:
+        if not _sfx_variant_is_valid(temporary):
             return None
         os.replace(temporary, destination)
         return destination.resolve()
@@ -1328,13 +1759,14 @@ def _rotate_sfx_placements(
     bases: Sequence[Path] = (),
     shared_cache_dir: str | Path | None = None,
 ) -> list[tuple[SfxPlacement, Path]]:
-    """Rotate SFX files per category with strict reuse <= ``MAX_SFX_REUSES``.
+    """Rotate SFX with a strict global reuse cap ``<= MAX_SFX_REUSES``.
 
-    Uses every distinct same-category candidate in fair round-robin order,
-    expands to compatible SFX categories when the primary pool is small,
-    and finally creates deterministic pitch-varied WAV derivatives
-    (``asetrate`` +/-4% + ``aresample=48000``) in cache so no physical
-    source file is selected more than three times.
+    A single physical file is never selected more than three times across
+    the entire project, including when placements carry an explicit
+    ``local_path`` or when different categories share compatible files.
+    Rotation first uses same-category catalog/pool alternatives, then
+    compatible categories, and finally deterministic pitch/tempo + subtle
+    EQ WAV variants in the shared cache.
     """
     if not resolved_sfx:
         return []
@@ -1360,19 +1792,95 @@ def _rotate_sfx_placements(
     for entries in alternatives.values():
         for entry in entries:
             key = os.path.normcase(
-                str(Path(str(entry.get("_resolved_local") or entry["local_path"])).resolve())
+                str(
+                    Path(
+                        str(
+                            entry.get("_resolved_local")
+                            or entry["local_path"]
+                        )
+                    ).resolve()
+                )
             )
             catalog_by_resolved.setdefault(key, entry)
+
+    global_counts: dict[str, int] = {}
+    global_last_used: dict[str, int] = {}
+    reserved_variant_keys: set[str] = set()
+    sequence_counter = 0
+
+    def _remaining_capacity(key: str) -> int:
+        return max(0, MAX_SFX_REUSES - global_counts.get(key, 0))
+
+    def _group_capacity(
+        candidates: Sequence[tuple[str, Path, dict[str, Any]]],
+    ) -> int:
+        return sum(
+            _remaining_capacity(key) for key, _path, _entry in candidates
+        )
+
+    def _append_variant_candidate(
+        base_files: list[tuple[str, Path, dict[str, Any]]],
+        variant_counts: dict[str, int],
+        attempts_state: dict[str, int],
+        files: list[tuple[str, Path, dict[str, Any]]],
+        seen_files: set[str],
+    ) -> bool:
+        if not base_files:
+            return False
+        for _ in range(max(8, len(base_files) * 4)):
+            attempt_index = attempts_state.get("attempts", 0)
+            base_key, base_path, base_entry = base_files[
+                attempt_index % len(base_files)
+            ]
+            attempts_state["attempts"] = attempt_index + 1
+            next_index = variant_counts.get(base_key, 0) + 1
+            for _ in range(32):
+                variant_counts[base_key] = next_index
+                candidate = _make_sfx_variant_candidate(
+                    base_entry,
+                    base_path,
+                    next_index,
+                    output=output,
+                    shared_cache_dir=shared_cache_dir,
+                )
+                next_index += 1
+                if candidate is None:
+                    break
+                variant_key, variant_path, variant_entry = candidate
+                if (
+                    variant_key in seen_files
+                    or variant_key in reserved_variant_keys
+                ):
+                    continue
+                reserved_variant_keys.add(variant_key)
+                seen_files.add(variant_key)
+                files.append((variant_key, variant_path, variant_entry))
+                return True
+        return False
+
     for category, indexes in category_indexes.items():
         files: list[tuple[str, Path, dict[str, Any]]] = []
         seen_files: set[str] = set()
+
+        def _add_candidate(
+            key: str,
+            path: Path,
+            entry: dict[str, Any],
+            *,
+            seen: set[str] = seen_files,
+            target: list[tuple[str, Path, dict[str, Any]]] = files,
+        ) -> None:
+            if key in seen:
+                return
+            seen.add(key)
+            target.append((key, path, entry))
+
         for index in indexes:
             placement, local = resolved_sfx[index]
             resolved = local.resolve()
             key = os.path.normcase(str(resolved))
             if key in seen_files:
                 continue
-            seen_files.add(key)
             entry = catalog_by_resolved.get(key)
             if entry is None:
                 raw_local_path = str(placement.local_path or resolved)
@@ -1390,20 +1898,17 @@ def _rotate_sfx_placements(
                     "gain_jitter_db": placement.gain_jitter_db,
                     "_resolved_local": str(resolved),
                 }
-            files.append((key, resolved, entry))
+            _add_candidate(key, resolved, entry)
         for entry in alternatives.get(category, []):
             resolved = Path(
                 str(entry.get("_resolved_local") or entry["local_path"])
             ).resolve()
-            key = os.path.normcase(str(resolved))
-            if key in seen_files:
-                continue
-            seen_files.add(key)
-            files.append((key, resolved, entry))
-        required_candidates = max(
-            1, math.ceil(len(indexes) / MAX_SFX_REUSES)
-        )
-        if len(files) < required_candidates:
+            _add_candidate(
+                os.path.normcase(str(resolved)),
+                resolved,
+                entry,
+            )
+        if _group_capacity(files) < len(indexes):
             for compat_category in _SFX_COMPATIBLE_CATEGORIES.get(
                 category, ()
             ):
@@ -1416,83 +1921,88 @@ def _rotate_sfx_placements(
                             or entry["local_path"]
                         )
                     ).resolve()
-                    key = os.path.normcase(str(resolved))
-                    if key in seen_files:
-                        continue
-                    seen_files.add(key)
                     compat_entry = dict(entry)
                     compat_entry["_sfx_category"] = compat_category
-                    files.append((key, resolved, compat_entry))
-                if len(files) >= required_candidates:
+                    _add_candidate(
+                        os.path.normcase(str(resolved)),
+                        resolved,
+                        compat_entry,
+                    )
+                if _group_capacity(files) >= len(indexes):
                     break
-        if len(files) < required_candidates and files:
-            base_files = list(files)
-            variant_counts: dict[str, int] = {}
-            attempts = 0
-            max_attempts = max(
-                required_candidates * 2,
-                len(base_files) * 2,
-            )
-            while (
-                len(files) < required_candidates
-                and attempts < max_attempts
+        base_files = list(files)
+        variant_counts: dict[str, int] = {}
+        attempts_state: dict[str, int] = {"attempts": 0}
+        growth_steps = 0
+        growth_budget = max(8, len(indexes) * 2)
+        while (
+            _group_capacity(files) < len(indexes)
+            and growth_steps < growth_budget
+        ):
+            growth_steps += 1
+            if not _append_variant_candidate(
+                base_files,
+                variant_counts,
+                attempts_state,
+                files,
+                seen_files,
             ):
-                base_key, base_path, base_entry = base_files[
-                    attempts % len(base_files)
-                ]
-                attempts += 1
-                variant_index = variant_counts.get(base_key, 0) + 1
-                variant_counts[base_key] = variant_index
-                candidate = _make_sfx_variant_candidate(
-                    base_entry,
-                    base_path,
-                    variant_index,
-                    output=output,
-                    shared_cache_dir=shared_cache_dir,
-                )
-                if candidate is None:
-                    continue
-                variant_key, variant_path, variant_entry = candidate
-                if variant_key in seen_files:
-                    continue
-                seen_files.add(variant_key)
-                files.append(
-                    (variant_key, variant_path, variant_entry)
-                )
+                break
         if not files:
             continue
-        counts = {key: 0 for key, _path, _entry in files}
-        last_used: dict[str, int] = {}
         order_index = {
             key: idx for idx, (key, _path, _entry) in enumerate(files)
         }
-        for sequence_index, resolved_index in enumerate(indexes):
+        for resolved_index in indexes:
             placement, original_local = resolved_sfx[resolved_index]
             original_key = os.path.normcase(str(original_local.resolve()))
             available = [
                 item
                 for item in files
-                if counts.get(item[0], 0) < MAX_SFX_REUSES
-            ] or list(files)
+                if _remaining_capacity(item[0]) > 0
+            ]
+            retries = 0
+            while not available and retries < 4:
+                if not _append_variant_candidate(
+                    base_files,
+                    variant_counts,
+                    attempts_state,
+                    files,
+                    seen_files,
+                ):
+                    break
+                retries += 1
+                available = [
+                    item
+                    for item in files
+                    if _remaining_capacity(item[0]) > 0
+                ]
+            if not available:
+                available = list(files)
             chosen = available[0]
             best_score: tuple[int, int, int, int] | None = None
             for item in available:
                 item_key = item[0]
-                distance = sequence_index - last_used.get(item_key, -999)
+                count = global_counts.get(item_key, 0)
+                last = global_last_used.get(item_key, -9999)
+                distance = sequence_counter - last
                 recent_penalty = 0 if distance >= 3 else 1
                 original_penalty = 0 if item_key == original_key else 1
                 score = (
-                    counts.get(item_key, 0),
+                    count,
                     recent_penalty,
                     original_penalty,
-                    order_index[item_key],
+                    order_index.get(item_key, 0),
                 )
                 if best_score is None or score < best_score:
                     best_score = score
                     chosen = item
             chosen_key, chosen_path, chosen_entry = chosen
-            counts[chosen_key] = counts.get(chosen_key, 0) + 1
-            last_used[chosen_key] = sequence_index
+            global_counts[chosen_key] = (
+                global_counts.get(chosen_key, 0) + 1
+            )
+            global_last_used[chosen_key] = sequence_counter
+            sequence_counter += 1
             chosen_category = _normalize_sfx_category(
                 chosen_entry.get("_sfx_category")
                 or chosen_entry.get("category")
@@ -1562,7 +2072,6 @@ def _rotate_sfx_placements(
             updated = placement.model_copy(update=update)
             result[resolved_index] = (updated, chosen_path)
     return result
-
 
 def _sfx_repeated_file_warnings(
     resolved_sfx: Sequence[tuple[SfxPlacement, Path]],
@@ -1651,19 +2160,7 @@ def apply_audio_project(
         item if isinstance(item, SfxPlacement) else SfxPlacement.model_validate(item)
         for item in sfx
     ]
-    _pre_profile = resolve_job_profile(job_state_path) if job_state_path is not None else None
-    _voice_only = (
-        _pre_profile is not None and not _pre_profile.music_enabled and not _pre_profile.sfx_enabled
-    )
-    if (
-        not parsed_music
-        and not parsed_sfx
-        and not normalize_dialogue
-        and dialogue_gain_db_override is None
-        and dialogue_mode != "normalized_wav"
-        and not _voice_only
-    ):
-        raise ValueError("empty_audio_plan")
+    explicit_music_tracks = music_tracks is not None
     output = Path(output_dir)
     for placement in [*parsed_music, *parsed_sfx]:
         if not placement.local_path:
@@ -1712,6 +2209,79 @@ def apply_audio_project(
         for index, placement in enumerate(parsed_music)
     ]
     parsed_sfx = [_resolve_sfx_candidate(placement, catalog, output) for placement in parsed_sfx]
+    base = _load_base_timeline(job, job_path)
+    profile = base.profile
+    edited_duration = float(transcript.edited_duration_sec)
+    if edited_duration <= 0:
+        edited_duration = float(base.edited_duration_sec)
+    auto_music_rotation = False
+    auto_eligible = (
+        not explicit_music_tracks
+        and channel_profile.music_enabled
+        and edited_duration >= _MUSIC_AUTO_ROTATION_MIN_SEC
+        and (
+            not parsed_music
+            or (len(parsed_music) == 1 and parsed_music[0].approved)
+        )
+    )
+    if auto_eligible:
+        pool: list[MusicPlacement] = []
+        seen_music_paths: set[str] = set()
+
+        def _append_music_candidate(candidate: MusicPlacement) -> None:
+            if not candidate.approved:
+                return
+            local = _resolve_music_asset_path(
+                candidate.local_path,
+                output=output,
+                bases=catalog_bases,
+            )
+            if local is None or not _valid_music_candidate_file(local):
+                return
+            path_key = os.path.normcase(str(local))
+            if path_key in seen_music_paths:
+                return
+            seen_music_paths.add(path_key)
+            pool.append(candidate.model_copy(update={"local_path": str(local)}))
+
+        for placement in parsed_music:
+            _append_music_candidate(placement)
+        for candidate in _catalog_music_candidates(
+            catalog,
+            output=output,
+            bases=catalog_bases,
+        ):
+            _append_music_candidate(candidate)
+        if len(pool) < 2:
+            for candidate in _vault_music_candidates(
+                vault_data_dir=vault_data_dir,
+                vault_runner=vault_runner,
+                output=output,
+                bases=catalog_bases,
+            ):
+                _append_music_candidate(candidate)
+        if len(pool) >= 2:
+            parsed_music = _auto_rotated_music_placements(
+                pool,
+                edited_duration=edited_duration,
+                crossfade_sec=float(crossfade_sec),
+            )
+            auto_music_rotation = True
+        elif len(pool) == 1 and not parsed_music:
+            parsed_music = _auto_rotated_music_placements(
+                pool,
+                edited_duration=edited_duration,
+                crossfade_sec=float(crossfade_sec),
+            )
+    if (
+        not parsed_music
+        and not parsed_sfx
+        and not normalize_dialogue
+        and dialogue_gain_db_override is None
+        and dialogue_mode != "normalized_wav"
+        and not _voice_only_profile
+    ):
+        raise ValueError("empty_audio_plan")
     resolved_music = [
         (placement, _resolve_local(placement.local_path, output)) for placement in parsed_music
     ]
@@ -1726,11 +2296,6 @@ def apply_audio_project(
         shared_cache_dir=shared_cache_dir,
     )
     parsed_sfx = [placement for placement, _local in resolved_sfx]
-    base = _load_base_timeline(job, job_path)
-    profile = base.profile
-    edited_duration = float(transcript.edited_duration_sec)
-    if edited_duration <= 0:
-        edited_duration = float(base.edited_duration_sec)
 
     visual_events = _load_visual_events(job, job_path)
     measured_lufs: float | None = None
@@ -1813,6 +2378,35 @@ def apply_audio_project(
             shared_cache_dir=shared_cache_dir,
         )
         dialogue_wav_path_str = str(dialogue_dest.resolve())
+        raw_measured = built.get("measured_lufs")
+        if raw_measured is not None:
+            measured_lufs = float(raw_measured)
+        raw_peak = built.get("true_peak_dbtp")
+        if raw_peak is not None:
+            true_peak_dbtp = float(raw_peak)
+        dialogue_gain_db = 0.0
+        if (
+            measured_lufs is None
+            or not math.isfinite(float(measured_lufs))
+            or true_peak_dbtp is None
+            or not math.isfinite(float(true_peak_dbtp))
+        ):
+            fast_lufs, fast_peak = _measure_dialogue_wav_fast(dialogue_dest)
+            if fast_lufs is not None:
+                measured_lufs = fast_lufs
+            if fast_peak is not None:
+                true_peak_dbtp = fast_peak
+        if normalize_dialogue and not _dialogue_is_silent(measured_lufs):
+            if not _dialogue_loudness_conforms(measured_lufs, true_peak_dbtp):
+                adjusted_lufs, adjusted_peak = _adjust_dialogue_wav_loudness(
+                    dialogue_dest,
+                    measured_lufs=measured_lufs,
+                    target_lufs=dialogue_target_lufs,
+                )
+                if adjusted_lufs is not None:
+                    measured_lufs = adjusted_lufs
+                if adjusted_peak is not None:
+                    true_peak_dbtp = adjusted_peak
         try:
             normalized_envelope = build_audio_envelope_from_wav(dialogue_dest)
         except (OSError, ValueError, wave.Error):
@@ -1833,13 +2427,6 @@ def apply_audio_project(
                 }
             )
             write_json_atomic(job_path, job)
-        raw_measured = built.get("measured_lufs")
-        if raw_measured is not None:
-            measured_lufs = float(raw_measured)
-        raw_peak = built.get("true_peak_dbtp")
-        if raw_peak is not None:
-            true_peak_dbtp = float(raw_peak)
-        dialogue_gain_db = 0.0
     dialogue_sec = round(time.perf_counter() - _dialogue_started, 3)
     speech_intervals = build_speech_intervals(
         transcript,
@@ -1853,10 +2440,61 @@ def apply_audio_project(
         effective_lufs = round(measured_lufs + dialogue_gain_db, 2)
     else:
         effective_lufs = None
-    if not normalize_dialogue or effective_lufs is None:
-        target_reached = True
-    else:
-        target_reached = abs(effective_lufs - dialogue_target_lufs) <= 1.5
+    target_reached = True
+    if normalize_dialogue and dialogue_gain_db_override is None:
+        if use_normalized_wav or measured_lufs is not None:
+            if _dialogue_is_silent(measured_lufs):
+                if not use_normalized_wav and measured_lufs is not None:
+                    dialogue_gain_db = 0.0
+                    effective_lufs = round(float(measured_lufs), 2)
+                target_reached = False
+            elif not use_normalized_wav:
+                projected_peak = (
+                    round(true_peak_dbtp + dialogue_gain_db, 2)
+                    if true_peak_dbtp is not None
+                    and math.isfinite(float(true_peak_dbtp))
+                    else None
+                )
+                if not _dialogue_loudness_conforms(effective_lufs, projected_peak):
+                    target_gain = dialogue_target_lufs - measured_lufs
+                    peak_cap = (
+                        -1.5 - true_peak_dbtp
+                        if true_peak_dbtp is not None
+                        and math.isfinite(float(true_peak_dbtp))
+                        else _DIALOGUE_SAFE_GAIN_MAX_DB
+                    )
+                    adjusted_gain = round(
+                        max(
+                            _DIALOGUE_SAFE_GAIN_MIN_DB,
+                            min(
+                                _DIALOGUE_SAFE_GAIN_MAX_DB,
+                                target_gain,
+                                peak_cap,
+                            ),
+                        ),
+                        2,
+                    )
+                    dialogue_gain_db = adjusted_gain
+                    effective_lufs = round(measured_lufs + dialogue_gain_db, 2)
+                    projected_peak = (
+                        round(true_peak_dbtp + dialogue_gain_db, 2)
+                        if true_peak_dbtp is not None
+                        and math.isfinite(float(true_peak_dbtp))
+                        else None
+                    )
+                if projected_peak is not None:
+                    true_peak_dbtp = projected_peak
+                target_reached = _dialogue_loudness_conforms(
+                    effective_lufs,
+                    true_peak_dbtp,
+                )
+            else:
+                target_reached = _dialogue_loudness_conforms(
+                    effective_lufs,
+                    true_peak_dbtp,
+                )
+        elif dialogue_mode_used != "off":
+            target_reached = False
     warnings: list[str] = []
     if not target_reached:
         warnings.append("dialogue_lufs_target_not_reached")
@@ -1879,32 +2517,52 @@ def apply_audio_project(
         len(resolved_music) >= 2
         and (
             music_tracks is not None
+            or auto_music_rotation
             or _music_spans_contiguous(resolved_music, edited_duration)
         )
     )
     if _multi_track_playlist:
-        explicit_spans = _explicit_music_block_spans(
-            resolved_music,
-            edited_duration,
-        )
-        if explicit_spans is not None:
-            music_block_spans = explicit_spans
-        else:
-            _total_start = min(float(pl.start_sec) for pl, _loc in resolved_music)
-            _total_end = max(
-                float(pl.end_sec) if pl.end_sec != 0.0 else edited_duration
-                for pl, _loc in resolved_music
-            )
-            _total_end = min(_total_end, edited_duration)
-            _track_span = max(0.0, _total_end - _total_start) / len(resolved_music)
-            for _idx in range(len(resolved_music)):
-                _span_start = _total_start + _idx * _track_span
+        if auto_music_rotation:
+            for _idx, (placement, _loc) in enumerate(resolved_music):
+                _span_start = max(0.0, float(placement.start_sec))
                 _span_end = (
-                    _total_end
-                    if _idx == len(resolved_music) - 1
-                    else _span_start + _track_span
+                    float(placement.end_sec)
+                    if placement.end_sec != 0.0
+                    else edited_duration
                 )
-                music_block_spans[_idx] = (_span_start, _span_end)
+                music_block_spans[_idx] = (
+                    _span_start,
+                    min(edited_duration, _span_end),
+                )
+        else:
+            explicit_spans = _explicit_music_block_spans(
+                resolved_music,
+                edited_duration,
+            )
+            if explicit_spans is not None:
+                music_block_spans = explicit_spans
+            else:
+                _total_start = min(float(pl.start_sec) for pl, _loc in resolved_music)
+                _total_end = max(
+                    float(pl.end_sec) if pl.end_sec != 0.0 else edited_duration
+                    for pl, _loc in resolved_music
+                )
+                _total_end = min(_total_end, edited_duration)
+                _track_span = max(0.0, _total_end - _total_start) / len(resolved_music)
+                for _idx in range(len(resolved_music)):
+                    _span_start = _total_start + _idx * _track_span
+                    _span_end = (
+                        _total_end
+                        if _idx == len(resolved_music) - 1
+                        else _span_start + _track_span
+                    )
+                    music_block_spans[_idx] = (_span_start, _span_end)
+    overlapping_music_spans = any(
+        float(resolved_music[index - 1][0].end_sec) > 0.0
+        and float(resolved_music[index][0].start_sec)
+        < float(resolved_music[index - 1][0].end_sec) - 0.05
+        for index in range(1, len(resolved_music))
+    )
     _music_started = time.perf_counter()
     music_uids = [
         _unique_id(placement.asset_id, used_ids)
@@ -1937,36 +2595,13 @@ def apply_audio_project(
             music_index, music_path, music_probe = _prepare_music_job(item)
             music_prepared[music_index] = (music_path, music_probe)
     elif music_jobs:
-        music_errors: dict[int, BaseException] = {}
-        with ThreadPoolExecutor(
-            max_workers=min(4, os.cpu_count() or 1, len(music_jobs))
-        ) as executor:
-            futures = {
-                executor.submit(_prepare_music_job, item): item[0]
-                for item in music_jobs
-            }
-            for future in as_completed(futures):
-                music_index = futures[future]
-                if future.cancelled():
-                    continue
-                try:
-                    _idx, music_path, music_probe = future.result()
-                    music_prepared[_idx] = (music_path, music_probe)
-                except RuntimeError as exc:
-                    if str(exc) == "music_prepare_cancelled":
-                        continue
-                    music_errors[music_index] = exc
-                    music_cancel.set()
-                    for pending in futures:
-                        pending.cancel()
-                except BaseException as exc:  # noqa: BLE001
-                    music_errors[music_index] = exc
-                    music_cancel.set()
-                    for pending in futures:
-                        pending.cancel()
-        if music_errors:
-            first_index = min(music_errors)
-            raise music_errors[first_index]
+        music_results = run_parallel_ordered(
+            music_jobs,
+            _prepare_music_job,
+            limit=3,
+        )
+        for music_index, music_path, music_probe in music_results:
+            music_prepared[int(music_index)] = (music_path, music_probe)
 
     global_duck_cache: dict[tuple[float, float], list[dict[str, object]]] = {}
 
@@ -2035,7 +2670,10 @@ def apply_audio_project(
             block_duration = max(0.0, end_sec - start_sec)
         if block_duration <= 0.0:
             continue
-        if _multi_track_playlist:
+        if auto_music_rotation or overlapping_music_spans:
+            fade_in_sec = placement.fade_in_sec
+            fade_out_sec = placement.fade_out_sec
+        elif _multi_track_playlist:
             switch_fade = min(
                 0.35,
                 max(0.0, float(crossfade_sec)) / 2.0,
@@ -2253,38 +2891,22 @@ def apply_audio_project(
         )
 
     sfx_prepared: dict[tuple[str, bool], tuple[Path, Any, float, float]] = {}
-    if len(sfx_jobs) <= 1:
-        for item in sfx_jobs.items():
+    sfx_job_items = list(sfx_jobs.items())
+    if len(sfx_job_items) <= 1:
+        for item in sfx_job_items:
             sfx_prepared[item[0]] = _prepare_sfx_job(item)
-    else:
-        sfx_errors: dict[tuple[str, bool], BaseException] = {}
-        with ThreadPoolExecutor(
-            max_workers=min(4, os.cpu_count() or 1, len(sfx_jobs))
-        ) as executor:
-            futures = {
-                executor.submit(_prepare_sfx_job, item): item[0] for item in sfx_jobs.items()
-            }
-            for fut in as_completed(futures):
-                job_key = futures[fut]
-                if fut.cancelled():
-                    continue
-                try:
-                    sfx_prepared[job_key] = fut.result()
-                except RuntimeError as exc:
-                    if str(exc) == "sfx_prepare_cancelled":
-                        continue
-                    sfx_errors[job_key] = exc
-                    sfx_cancel.set()
-                    for pending in futures:
-                        pending.cancel()
-                except BaseException as exc:  # noqa: BLE001
-                    sfx_errors[job_key] = exc
-                    sfx_cancel.set()
-                    for pending in futures:
-                        pending.cancel()
-        if sfx_errors:
-            first_key = next(key for key in sfx_jobs if key in sfx_errors)
-            raise sfx_errors[first_key]
+    elif sfx_job_items:
+        sfx_results = run_parallel_ordered(
+            sfx_job_items,
+            _prepare_sfx_job,
+            limit=3,
+        )
+        for item, prepared_result in zip(
+            sfx_job_items,
+            sfx_results,
+            strict=True,
+        ):
+            sfx_prepared[item[0]] = prepared_result
     sfx_occurrence_by_key: dict[str, int] = {}
     _is_short_output = (
         str(getattr(job, "aspect_preset", "") or "") == "portrait_9_16"
@@ -2670,7 +3292,7 @@ def apply_audio_project(
                 "music": [item.model_dump(mode="json") for item in parsed_music],
                 "music_tracks": (
                     [item.model_dump(mode="json") for item in parsed_music]
-                    if music_tracks is not None
+                    if music_tracks is not None or auto_music_rotation
                     else None
                 ),
                 "sfx": [item.model_dump(mode="json") for item in parsed_sfx],

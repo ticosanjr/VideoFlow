@@ -1,4 +1,4 @@
-# VideoFlow 1.0.19
+# VideoFlow 1.0.20
 
 Monorepo modular para edição editorial automatizada com Kdenlive-first
 (`2b`, sem MP4 intermediário por padrão): decupagem por dois motores
@@ -11,7 +11,7 @@ retenção (4–8 s, sem buracos > 12 s), auditoria XML de `.kdenlive` no
 
 ### Correções críticas e novidades desta versão
 
-- **Auditoria v1.0.19 (Fases 1–5):** convergência sem perda de palavras no
+- **Auditoria v1.0.20 (Fases 1–5):** convergência sem perda de palavras no
   Golden (`lost_words`/anti-drop `>= 0,85` de cobertura em `±45 s`, retakes
   `balanced` com `>= 0,85`/`>= 0,90x` em `±35 s`), trim de silêncios
   concatenados de fronteira `<= 520 ms` (respiro mínimo `60 ms`),
@@ -275,7 +275,7 @@ retenção (4–8 s, sem buracos > 12 s), auditoria XML de `.kdenlive` no
 
 ## Instalação rápida (Windows)
 
-1. Extraia o ZIP de release (`releases/videoflow-studio-v1.0.19-windows.zip`).
+1. Extraia o ZIP de release (`releases/videoflow-studio-v1.0.20-windows.zip`).
 2. Execute `instalar_videoflow.bat` (duplo clique) na raiz extraída. O instalador otimizado:
    - faz pré-check fail-fast de `uv`, `ffmpeg` e `ffprobe`;
    - importa chaves legadas de `Legado/VF_Studio/.env` e `Legado/BRolling/.env` para `~/.vf-studio/.env` sem sobrescrever chaves existentes (`configure_apis.py --import-legacy-auto`);
@@ -337,7 +337,7 @@ videoflow.bat run "C:\Edicao\video.mp4" --output-dir "C:\Edicao\saida"
 | `videoflow.bat vault-stop` | Libera a porta `64011` |
 | `videoflow.bat repomix` | Gera os Repomix versionados em `releases/` (consolidados + um por subprojeto) |
 | `videoflow.bat release [--verify-zip]` | Gera o ZIP Windows + `releases/SHA256SUMS.txt` |
-| `videoflow.bat clean [args]` | Higiene de disco fail-closed (`tools/clean_workspace.py`): dry-run por padrão com MB por área; `--apply`, `--max-age-days`, `--max-gb` e `--include-showcase` |
+| `videoflow.bat clean [args]` | Higiene de disco fail-closed (`tools/clean_workspace.py`): dry-run por padrão com MB por área; `--apply`, `--max-age-days`, `--max-cache-gb` (`--max-gb` alias) e `--include-showcase` |
 
 `--no-pause` é aceito em qualquer posição em `videoflow.bat` e
 `preparar_pasta_videoflow.bat` (ou via `VF_NO_PAUSE=1`) e é removido antes de
@@ -1024,16 +1024,17 @@ para exibir acentos PT-BR (`Inversão`, `revisão`, etc.) sem mojibake.
   `.kdenlive`.
 
 `videoflow.bat clean` executa `tools/clean_workspace.py` em dry-run por padrão
-e reporta o uso em MB por área (`_vf_cache/`, pool `~/.vf-studio/pool/`,
-`data/tmp/`, `_decup_cache/`, `progress_json` e
+e reporta o uso em MB por área (`_vf_cache/`, `_cache/prepared_media/`, pool
+`~/.vf-studio/pool/`, `data/tmp/`, `_decup_cache/`, `progress_json` e
 `TesteRapido/showcase_out/`). Use `--apply` para remover apenas
-caches/temporários elegíveis (via `prune_video_cache`/`prune_media_pool`),
-incluindo diretórios `_decup_cache/` em pastas de saída/showcase e
-`progress*.json` concluídos dentro das áreas limpas, `--include-showcase` para
-incluir o showcase (preservando `.kdenlive` finais e sidecars `.ass`) e
-`--max-age-days`/`--max-gb` para ajustar os limites. `Legado/`, `.git/`,
-`packages/`, `data/*.db`, mídia aprovada e `.env` são protegidos e nunca
-removidos.
+caches/temporários elegíveis (via `prune_video_cache`/`prune_media_pool`,
+`_cache/prepared_media/` e `*.tmp` órfãos), incluindo diretórios `_decup_cache/`
+em pastas de saída/showcase e `progress*.json` concluídos dentro das áreas
+limpas, `--include-showcase` para incluir o showcase e
+`--max-age-days`/`--max-cache-gb` (`--max-gb` alias) para ajustar os limites.
+`Legado/`, `.git/`, `packages/`, `data/broll.db`, `data/*.db`, `data/media/**`,
+mídia aprovada em `~/.vf-studio/approved/**`, `.env` e `.kdenlive` são
+protegidos e nunca removidos.
 
 ### Portabilidade Windows ↔ Linux (`vf-core export-portable`)
 
@@ -1151,20 +1152,20 @@ releases existentes nunca são reutilizados; cada release sobe a versão. Em
 falha de validação, `git`, `repomix` ou `gh`, o comando retorna exit code `1`
 fail-closed.
 
-Os arquivos gerados usam a versão de `pyproject.toml` (`1.0.19`):
+Os arquivos gerados usam a versão de `pyproject.toml` (`1.0.20`):
 
-- `releases/repomix-videoflow-v1.0.19.md` (consolidado);
-- `releases/repomix-videoflow-v1.0.19-src.md` (src/docs/contratos);
-- `releases/repomix-videoflow-v1.0.19-src-core-decup.md` (inclui `vf-planner`);
-- `releases/repomix-videoflow-v1.0.19-src-media-vault.md`;
-- `releases/repomix-videoflow-v1.0.19-interfaces-apis-mcps.md` (Interfaces,
+- `releases/repomix-videoflow-v1.0.20.md` (consolidado);
+- `releases/repomix-videoflow-v1.0.20-src.md` (src/docs/contratos);
+- `releases/repomix-videoflow-v1.0.20-src-core-decup.md` (inclui `vf-planner`);
+- `releases/repomix-videoflow-v1.0.20-src-media-vault.md`;
+- `releases/repomix-videoflow-v1.0.20-interfaces-apis-mcps.md` (Interfaces,
   CLIs, APIs externas/locais, Web/UI do Vault, MCPs, contratos, comandos
   OpenCode, receitas, canais, temas e guias de comunicação/uso);
-- `releases/repomix-videoflow-v1.0.19-pkg-<subprojeto>.md` (um para cada
+- `releases/repomix-videoflow-v1.0.20-pkg-<subprojeto>.md` (um para cada
   subprojeto em `packages/*/pyproject.toml`: `vf-core`, `vf-cut`, `vf-decup`,
   `vf-vault`, `vf-planner`, `vf-mograph`, `vf-broll`, `vf-audio`,
   `vf-captions`, `vf-shorts`, `vf-orchestrator`);
-- `releases/videoflow-studio-v1.0.19-windows.zip`;
+- `releases/videoflow-studio-v1.0.20-windows.zip`;
 - `releases/SHA256SUMS.txt`.
 
 `Legado/`, `.venv/`, `.git/`, caches, `.env` real, `TesteRapido/`, artefatos de

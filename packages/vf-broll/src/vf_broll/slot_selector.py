@@ -3169,6 +3169,7 @@ def select_broll_pool_sequence(
     warnings_out: list[str] | None = None,
     seed: int = 0,
     max_cooldown_window: int = 8,
+    slot_kinds: Sequence[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Deterministic pool rotation honoring adaptive anti-repetition cooldown.
 
@@ -3217,6 +3218,10 @@ def select_broll_pool_sequence(
         str(item.get("local_path") or item.get("candidate_id") or ""): 0
         for item in pool
     }
+    requested_kinds = [
+        str(item or "").strip().casefold()
+        for item in (slot_kinds or ())
+    ]
     result: list[dict[str, Any]] = []
     while len(result) < total:
         recent_set = set(recent[-cooldown:]) if cooldown > 0 else set()
@@ -3228,6 +3233,41 @@ def select_broll_pool_sequence(
         ]
         if not candidates:
             candidates = list(cycle)
+        if requested_kinds:
+            desired = requested_kinds[
+                min(len(result), len(requested_kinds) - 1)
+            ]
+            unused = [
+                item
+                for item in candidates
+                if usage.get(
+                    str(
+                        item.get("local_path")
+                        or item.get("candidate_id")
+                        or ""
+                    ),
+                    0,
+                )
+                == 0
+            ]
+            matching = [
+                item
+                for item in unused
+                if str(item.get("kind") or "video").casefold()
+                == desired
+            ]
+            if not matching and desired in {"video", "image"}:
+                complement = "image" if desired == "video" else "video"
+                matching = [
+                    item
+                    for item in unused
+                    if str(item.get("kind") or "video").casefold()
+                    == complement
+                ]
+            if not matching:
+                matching = unused
+            if matching:
+                candidates = matching
         seed_payload = hashlib.sha256(
             f"{int(seed)}:{len(result)}:{pool_size}".encode()
         ).hexdigest()
@@ -3255,6 +3295,15 @@ def select_broll_pool_sequence(
         recent.append(chosen_key)
         if len(recent) > max(cooldown, 1) * 2:
             recent = recent[-max(cooldown, 1) * 2 :]
+    if warnings_out is not None and usage:
+        max_uses = max(usage.values())
+        if max_uses > 2 and total > pool_size * 2:
+            warning = (
+                f"broll_pool_reuse_cap_exceeded:pool={pool_size}:"
+                f"slots={total}:max_uses={max_uses}"
+            )
+            if warning not in warnings_out:
+                warnings_out.append(warning)
     return result
 
 def enforce_broll_spacing(
@@ -3492,6 +3541,79 @@ def enforce_broll_spacing(
                 insertion_index += 1
         result.append(slot)
     result.sort(key=lambda item: float(item.start_sec))
+
+    def _fill_standard_gap(
+        gap_start: float,
+        gap_end: float,
+        donor: Any,
+    ) -> list[Any]:
+        nonlocal insertion_index
+        span = float(gap_end) - float(gap_start)
+        if span <= max_gap + 1e-9:
+            return []
+        insert_duration = min(fill_duration, max(1.0, span / 2.0))
+        needed = max(
+            1,
+            int(
+                math.ceil(
+                    (span - max_gap) / (max_gap + insert_duration) - 1e-9
+                )
+            ),
+        )
+        while (
+            needed > 1
+            and needed * insert_duration + (needed + 1) * min_gap
+            > span + 1e-9
+        ):
+            needed -= 1
+        spacing = (span - needed * insert_duration) / float(needed + 1)
+        if spacing < min_gap - 1e-9:
+            insert_duration = max(
+                0.5,
+                (span - (needed + 1) * min_gap) / max(1, needed),
+            )
+            spacing = (span - needed * insert_duration) / float(needed + 1)
+        spacing = min(max_gap, max(0.0, spacing))
+        placements: list[tuple[float, float]] = []
+        cursor = float(gap_start) + spacing
+        for _ in range(needed):
+            end = min(float(gap_end), cursor + insert_duration)
+            if end > cursor + 1e-6:
+                placements.append((cursor, end))
+            cursor = end + spacing
+        if blocked_ranges and any(
+            _overlaps_blocked(left, right) for left, right in placements
+        ):
+            placements = _place_fills_in_free_ranges(
+                gap_start=float(gap_start),
+                gap_end=float(gap_end),
+                needed=needed,
+                fill_duration=insert_duration,
+                min_gap=min_gap,
+                max_gap=max_gap,
+                blocked_ranges=blocked_ranges,
+            )
+        filled_slots: list[Any] = []
+        for inserted_start, inserted_end in placements:
+            filled_slots.append(
+                _spacing_fill_slot(
+                    donor,
+                    inserted_start,
+                    inserted_end,
+                    insertion_index,
+                    coverage_mode=normalized_mode,
+                )
+            )
+            insertion_index += 1
+        return filled_slots
+
+    if result:
+        leading_gap = float(result[0].start_sec)
+        if leading_gap > max_gap + 1e-9:
+            leading_fills = _fill_standard_gap(0.0, leading_gap, result[0])
+            if leading_fills:
+                result = [*leading_fills, *result]
+        result.sort(key=lambda item: float(item.start_sec))
     # Re-absorb any tiny gaps introduced by rounding/insertions.
     final: list[Any] = []
     for slot in result:
@@ -3641,13 +3763,16 @@ def _dense_coverage_slots(
     dense_slots = _drop_occupancy_slots(dense_slots, occupancy)
     dense_slots = _filter_min_slot_duration(dense_slots, duration)
     dense_slots = _truncate_balanced(dense_slots, max_slots)
+    blocked_ranges = list(_occupancy_blocked_ranges(occupancy))
+    if avoid_screen_recording:
+        blocked_ranges.extend(_screen_windows(scene_map))
     return enforce_broll_spacing(
         dense_slots,
         duration,
         max_gap_sec=35.0,
         min_gap_sec=max(3.0, float(min_gap_sec)),
         coverage_mode="standard",
-        blocked_ranges=_occupancy_blocked_ranges(occupancy),
+        blocked_ranges=blocked_ranges or None,
     )
 
 
@@ -3720,13 +3845,16 @@ def _paired_coverage_slots(
         min_gap_sec=min_gap_sec,
     )
     slots = _truncate_balanced(slots, max_slots)
+    blocked_ranges = list(_occupancy_blocked_ranges(occupancy))
+    if avoid_screen_recording:
+        blocked_ranges.extend(_screen_windows(scene_map))
     return enforce_broll_spacing(
         slots,
         duration,
         max_gap_sec=35.0,
         min_gap_sec=max(3.0, float(min_gap_sec)),
         coverage_mode="standard",
-        blocked_ranges=_occupancy_blocked_ranges(occupancy),
+        blocked_ranges=blocked_ranges or None,
     )
 
 
@@ -3768,13 +3896,16 @@ def _legacy_coverage_slots(
     )
     legacy = _drop_occupancy_slots(legacy, occupancy)
     legacy = _filter_min_slot_duration(legacy, duration)
+    blocked_ranges = list(_occupancy_blocked_ranges(occupancy))
+    if avoid_screen_recording:
+        blocked_ranges.extend(_screen_windows(scene_map))
     return enforce_broll_spacing(
         legacy,
         duration,
         max_gap_sec=35.0,
         min_gap_sec=max(3.0, float(min_gap_sec)),
         coverage_mode="standard",
-        blocked_ranges=_occupancy_blocked_ranges(occupancy),
+        blocked_ranges=blocked_ranges or None,
     )
 
 

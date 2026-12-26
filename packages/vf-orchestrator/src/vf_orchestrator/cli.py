@@ -529,7 +529,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     doctor_parser = subparsers.add_parser(
         "doctor",
-        help="diagnóstico consolidado de ambiente, Vault e motores de decupagem",
+        help=(
+            "preflight consolidado de ambiente, disco, APIs mascaradas, "
+            "Vault e motores de decupagem"
+        ),
     )
     doctor_parser.add_argument("--workspace-root", default=None)
     doctor_parser.add_argument(

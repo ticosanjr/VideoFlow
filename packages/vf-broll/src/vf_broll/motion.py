@@ -11,6 +11,46 @@ from vf_core.kdenlive import (
 
 from .models import KenBurnsMotion
 
+KEN_BURNS_MOTION_CYCLE: tuple[KenBurnsMotion, ...] = (
+    "zoom_in",
+    "zoom_out",
+    "pan_left",
+    "pan_right",
+    "diagonal_kb",
+    "tilt_up",
+    "tilt_down",
+)
+
+_TRANSITION_CYCLE: tuple[str, ...] = ("fade", "cut")
+
+
+def next_ken_burns_motion(
+    previous: str | None,
+    *,
+    fallback_index: int = 0,
+) -> KenBurnsMotion:
+    """Return the next cycle motion, never equal to ``previous``."""
+    previous_value = str(previous or "").strip()
+    if previous_value in KEN_BURNS_MOTION_CYCLE:
+        index = KEN_BURNS_MOTION_CYCLE.index(
+            previous_value  # type: ignore[arg-type]
+        )
+        return KEN_BURNS_MOTION_CYCLE[
+            (index + 1) % len(KEN_BURNS_MOTION_CYCLE)
+        ]
+    return KEN_BURNS_MOTION_CYCLE[
+        max(0, int(fallback_index)) % len(KEN_BURNS_MOTION_CYCLE)
+    ]
+
+
+def next_broll_transition(previous: str | None) -> str:
+    """Alternate transitions so consecutive placements never repeat one."""
+    previous_value = str(previous or "").strip().lower()
+    if previous_value in _TRANSITION_CYCLE:
+        index = _TRANSITION_CYCLE.index(previous_value)
+        return _TRANSITION_CYCLE[(index + 1) % len(_TRANSITION_CYCLE)]
+    return _TRANSITION_CYCLE[0]
+
 
 def build_slot_ken_burns_keyframes(
     motion: KenBurnsMotion | str,

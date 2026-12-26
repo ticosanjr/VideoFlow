@@ -77,20 +77,38 @@ def _line_groups(
 def _quantize_events(
     events: list[tuple[float, float, str, str]],
 ) -> list[tuple[float, float, str, str]]:
-    """Snap event edges to whole centiseconds, strictly monotonic.
+    """Snap event edges to whole centiseconds with zero overlap.
 
-    Guarantees ``start_cs >= prev_end_cs`` and
-    ``end_cs >= start_cs + 1`` for every consecutive pair, so no
-    zero-length or overlapping Dialogue survives float rounding.
+    Events are sorted strictly by ``start_sec``. Every event keeps
+    ``end_cs >= start_cs + 1`` and ``prev.end_cs <= next.start_cs``,
+    clamping overlaps at the next start without creating zero-length
+    Dialogue entries.
     """
-    quantized: list[tuple[float, float, str, str]] = []
-    prev_end_cs = 0
-    for start, end, style, text in events:
-        start_cs = max(int(round(start * 100)), prev_end_cs)
-        end_cs = max(int(round(end * 100)), start_cs + 1)
-        quantized.append((start_cs / 100, end_cs / 100, style, text))
-        prev_end_cs = end_cs
-    return quantized
+    ordered = sorted(
+        events,
+        key=lambda item: (float(item[0]), float(item[1])),
+    )
+    quantized_cs: list[list[object]] = []
+    for start, end, style, text in ordered:
+        start_cs = max(0, int(round(float(start) * 100.0)))
+        end_cs = max(int(round(float(end) * 100.0)), start_cs + 1)
+        quantized_cs.append([start_cs, end_cs, style, text])
+    for index in range(1, len(quantized_cs)):
+        previous_start = int(quantized_cs[index - 1][0])
+        start_cs = int(quantized_cs[index][0])
+        if start_cs <= previous_start:
+            start_cs = previous_start + 1
+            quantized_cs[index][0] = start_cs
+            quantized_cs[index][1] = max(int(quantized_cs[index][1]), start_cs + 1)
+    for index in range(len(quantized_cs) - 1):
+        current = quantized_cs[index]
+        following_start = int(quantized_cs[index + 1][0])
+        if int(current[1]) > following_start:
+            current[1] = following_start
+    return [
+        (int(item[0]) / 100.0, int(item[1]) / 100.0, str(item[2]), str(item[3]))
+        for item in quantized_cs
+    ]
 
 
 def _bridge_chunk_ranges(

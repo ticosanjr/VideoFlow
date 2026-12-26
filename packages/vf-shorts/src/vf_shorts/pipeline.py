@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -11,7 +12,6 @@ import threading
 import time
 import xml.etree.ElementTree as ET
 from collections.abc import Sequence
-from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from functools import lru_cache
 from math import ceil, gcd
@@ -22,6 +22,11 @@ from uuid import uuid4
 import numpy as np
 from PIL import Image, ImageEnhance, ImageFilter, ImageOps, UnidentifiedImageError
 from pydantic import ValidationError
+from vf_core.artifact_cache import (
+    artifact_cache_path,
+    compute_artifact_key,
+    get_or_build_artifact,
+)
 from vf_core.audio import read_wav_mono_float32
 from vf_core.contracts import (
     AssetEntry,
@@ -74,12 +79,14 @@ from vf_core.kdenlive import (
 from vf_core.mcp_common import resolve_job_profile
 from vf_core.melt import MeltRenderResult, render_kdenlive_mp4
 from vf_core.nvenc import nvenc_args, probe_nvenc
+from vf_core.parallel import run_parallel_ordered
 from vf_core.qa_sheet import generate_qa_contact_sheet
 from vf_core.scene_map import SceneMap, load_scene_map
 from vf_core.transcript import resolve_transcript
 from vf_core.video_cache import (
     clone_cached_base_job,
     compute_video_fingerprint,
+    is_shared_cache_disabled,
 )
 from vf_core.workspace import (
     ensure_project_layout,
@@ -101,7 +108,7 @@ from .face_tracker import (
     track_speaker_from_segments_detailed,
     tracking_mode_for_method,
 )
-from .hook_selector import suggest_short_hooks
+from .hook_selector import has_real_screen_recording, suggest_short_hooks
 from .models import (
     FaceTrackPoint,
     ShortCreateResult,
@@ -118,6 +125,83 @@ _TRACKING_WINDOW_CACHE: dict[
     tuple[object, ...],
     tuple[list[FaceTrackPoint], str, list[dict[str, Any]]],
 ] = {}
+
+
+def _shorts_prepared_broll_cache_dir(
+    shared_cache_dir: str | Path | None = None,
+) -> Path | None:
+    if is_shared_cache_disabled():
+        return None
+    if shared_cache_dir is not None and str(shared_cache_dir).strip():
+        return Path(shared_cache_dir).expanduser() / "prepared_broll"
+    env_cache = os.environ.get("VF_STUDIO_CACHE_DIR", "").strip()
+    if env_cache:
+        return Path(env_cache).expanduser() / "prepared_broll"
+    env_pool = os.environ.get("VF_STUDIO_MEDIA_POOL_DIR", "").strip()
+    if env_pool:
+        return Path(env_pool).expanduser() / "broll" / "prepared_broll"
+    return None
+
+
+def _short_artifact_digest(path: Path) -> str:
+    try:
+        digest = hashlib.sha256()
+        with Path(path).open("rb") as handle:
+            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                digest.update(chunk)
+        return digest.hexdigest()
+    except OSError:
+        return ""
+
+
+def _short_prepared_cache_path(
+    source: Path,
+    *,
+    operation: str,
+    suffix: str,
+    params: dict[str, Any],
+    shared_cache_dir: str | Path | None = None,
+) -> Path | None:
+    cache_dir = _shorts_prepared_broll_cache_dir(shared_cache_dir)
+    if cache_dir is None:
+        return None
+    digest = _short_artifact_digest(source)
+    if not digest:
+        return None
+    key = compute_artifact_key(
+        digest,
+        {"operation": operation, **params},
+        version="short_prepared_broll_v1",
+    )
+    return artifact_cache_path(cache_dir, key, suffix=suffix)
+
+
+def _short_prepared_file_valid(path: Path) -> bool:
+    try:
+        return path.is_file() and path.stat().st_size > 0
+    except OSError:
+        return False
+
+
+def _prepare_cached_short_artifact(
+    cache_path: Path | None,
+    destination: Path,
+    *,
+    suffix: str,
+    build_fn: Any,
+) -> Path:
+    dest = Path(destination)
+    if cache_path is None or is_shared_cache_disabled():
+        return Path(build_fn(dest)).resolve()
+    return get_or_build_artifact(
+        cache_path.parent,
+        cache_path.stem,
+        lambda staging: build_fn(Path(staging)),
+        suffix=suffix,
+        validator=_short_prepared_file_valid,
+        materialize_to=dest,
+        copy_fallback=True,
+    )
 
 
 def _tracking_cache_key(
@@ -1323,6 +1407,9 @@ def _cover_area_rect(
     origin_y: int = 0,
     center_x_frac: float = 0.5,
     center_y_frac: float = 0.5,
+    box_w_frac: float = FALLBACK_BOX_W_NORM,
+    box_h_frac: float = FALLBACK_BOX_H_NORM,
+    target_eye_y_ratio: float = 0.5,
 ) -> dict[str, Any]:
     """Full-frame cover rect inside an area, for use with ``avfilter.crop``.
 
@@ -1335,8 +1422,8 @@ def _cover_area_rect(
     anchor = face_anchor_from_box(
         center_x_frac,
         center_y_frac,
-        FALLBACK_BOX_W_NORM,
-        FALLBACK_BOX_H_NORM,
+        box_w_frac,
+        box_h_frac,
     )
     rect_x, rect_y, rect_w, rect_h = compute_qtblend_cover_rect(
         int(source_width),
@@ -1344,7 +1431,7 @@ def _cover_area_rect(
         int(area_width),
         int(area_height),
         anchor,
-        target_eye_y_ratio=0.5,
+        target_eye_y_ratio=target_eye_y_ratio,
     )
     return _static_rect(
         int(origin_x) + int(rect_x),
@@ -1431,7 +1518,7 @@ def _vertical_scale_mult(
     anchor: FaceAnchor,
     target_eye_y_ratio: float = 0.40,
 ) -> float:
-    _, _, _rect_w, rect_h = compute_qtblend_cover_rect(
+    base_x, base_y, _base_w, rect_h = compute_qtblend_cover_rect(
         int(source_width),
         int(source_height),
         int(canvas_width),
@@ -1439,7 +1526,10 @@ def _vertical_scale_mult(
         anchor,
         target_eye_y_ratio=target_eye_y_ratio,
     )
+    _ = base_x, base_y
     if rect_h <= 0 or anchor.cy_norm <= 0.0:
+        return 1.0
+    if anchor.box_h_norm >= 0.60:
         return 1.0
     desired_y = (
         float(canvas_height) * target_eye_y_ratio
@@ -1468,7 +1558,50 @@ def _vertical_scale_mult(
         )
     if needed <= 1.005:
         return 1.0
-    return max(1.05, min(1.50, needed))
+    max_scale = 2.20
+    if anchor.box_h_norm > 0.0:
+        face_scale_limit = min(
+            2.0 * float(target_eye_y_ratio) / float(anchor.box_h_norm),
+            2.0 * (1.0 - float(target_eye_y_ratio)) / float(anchor.box_h_norm),
+        )
+        if face_scale_limit > 1.0:
+            max_scale = min(max_scale, face_scale_limit)
+        else:
+            return 1.0
+    candidate = max(1.05, min(max_scale, needed))
+    while candidate > 1.0:
+        fx, fy, fw, fh = compute_qtblend_cover_rect(
+            int(source_width),
+            int(source_height),
+            int(canvas_width),
+            int(canvas_height),
+            anchor,
+            scale_mult=candidate,
+            target_eye_y_ratio=target_eye_y_ratio,
+        )
+        face_left = fx + (
+            float(anchor.cx_norm) - 0.5 * float(anchor.box_w_norm)
+        ) * float(fw)
+        face_right = fx + (
+            float(anchor.cx_norm) + 0.5 * float(anchor.box_w_norm)
+        ) * float(fw)
+        face_top = fy + (
+            float(anchor.cy_norm) - 0.5 * float(anchor.box_h_norm)
+        ) * float(fh)
+        face_bottom = fy + (
+            float(anchor.cy_norm) + 0.5 * float(anchor.box_h_norm)
+        ) * float(fh)
+        if (
+            face_left >= -0.5
+            and face_right <= float(canvas_width) + 0.5
+            and face_top >= -0.5
+            and face_bottom <= float(canvas_height) + 0.5
+        ):
+            return candidate
+        candidate = 1.0 + (candidate - 1.0) * 0.85
+        if candidate <= 1.005:
+            return 1.0
+    return 1.0
 
 
 def _zoom_cover_rect(
@@ -1915,6 +2048,61 @@ def _prepare_screen_split_clip(
     border_thickness: int = 0,
     border_outer_color: str = "",
     border_outer_thickness: int = 0,
+    shared_cache_dir: str | Path | None = None,
+) -> Path:
+    cache_path = _short_prepared_cache_path(
+        source_video,
+        operation="screen_split_clip",
+        suffix=".mkv",
+        params={
+            "source_in_sec": round(float(source_in_sec), 6),
+            "duration_sec": round(float(duration_sec), 6),
+            "crop_rect": [int(value) for value in crop_rect],
+            "target_width": int(target_width),
+            "bottom_h": int(bottom_h),
+            "fps": round(float(fps), 6),
+            "border_color": str(border_color),
+            "border_thickness": int(border_thickness),
+            "border_outer_color": str(border_outer_color),
+            "border_outer_thickness": int(border_outer_thickness),
+        },
+        shared_cache_dir=shared_cache_dir,
+    )
+    return _prepare_cached_short_artifact(
+        cache_path,
+        dest_mkv,
+        suffix=".mkv",
+        build_fn=lambda target: _build_screen_split_clip(
+            source_video,
+            Path(target),
+            source_in_sec=source_in_sec,
+            duration_sec=duration_sec,
+            crop_rect=crop_rect,
+            target_width=target_width,
+            bottom_h=bottom_h,
+            fps=fps,
+            border_color=border_color,
+            border_thickness=border_thickness,
+            border_outer_color=border_outer_color,
+            border_outer_thickness=border_outer_thickness,
+        ),
+    )
+
+
+def _build_screen_split_clip(
+    source_video: Path,
+    dest_mkv: Path,
+    *,
+    source_in_sec: float,
+    duration_sec: float,
+    crop_rect: tuple[int, int, int, int],
+    target_width: int,
+    bottom_h: int,
+    fps: float,
+    border_color: str = "",
+    border_thickness: int = 0,
+    border_outer_color: str = "",
+    border_outer_thickness: int = 0,
 ) -> Path:
     """Extract a cropped clip and verify integrity with precise-seek retry."""
     dest_mkv.parent.mkdir(parents=True, exist_ok=True)
@@ -2015,6 +2203,54 @@ def _even_ceil(value: float) -> int:
 
 
 def _prepare_bottom_cover_clip(
+    source_media: Path,
+    dest_mkv: Path,
+    *,
+    target_width: int,
+    target_height: int,
+    duration_sec: float,
+    fps: float,
+    motion_index: int,
+    source_in_sec: float = 0.0,
+    max_loops: int | None = None,
+    shared_cache_dir: str | Path | None = None,
+) -> Path:
+    cache_path = _short_prepared_cache_path(
+        source_media,
+        operation="bottom_cover_clip",
+        suffix=".mkv",
+        params={
+            "target_width": int(target_width),
+            "target_height": int(target_height),
+            "duration_sec": round(float(duration_sec), 6),
+            "fps": round(float(fps), 6),
+            "motion_index": int(motion_index),
+            "source_in_sec": round(float(source_in_sec), 6),
+            "max_loops": (
+                None if max_loops is None else int(max_loops)
+            ),
+        },
+        shared_cache_dir=shared_cache_dir,
+    )
+    return _prepare_cached_short_artifact(
+        cache_path,
+        dest_mkv,
+        suffix=".mkv",
+        build_fn=lambda target: _build_bottom_cover_clip(
+            source_media,
+            Path(target),
+            target_width=target_width,
+            target_height=target_height,
+            duration_sec=duration_sec,
+            fps=fps,
+            motion_index=motion_index,
+            source_in_sec=source_in_sec,
+            max_loops=max_loops,
+        ),
+    )
+
+
+def _build_bottom_cover_clip(
     source_media: Path,
     dest_mkv: Path,
     *,
@@ -2381,6 +2617,8 @@ def _closer_split_presenter_crop(
     top_h: int,
     cx: float,
     cy: float,
+    bw: float = FALLBACK_BOX_W_NORM,
+    bh: float = FALLBACK_BOX_H_NORM,
 ) -> KdenliveCropSpec:
     """Closer presenter crop (1080:960) centered on the face point."""
     sw = max(2, int(source_width))
@@ -2401,8 +2639,8 @@ def _closer_split_presenter_crop(
     anchor = face_anchor_from_box(
         center_x,
         center_y,
-        FALLBACK_BOX_W_NORM,
-        FALLBACK_BOX_H_NORM,
+        float(bw) if math.isfinite(float(bw)) and float(bw) > 0 else FALLBACK_BOX_W_NORM,
+        float(bh) if math.isfinite(float(bh)) and float(bh) > 0 else FALLBACK_BOX_H_NORM,
     )
     _x0, _y0, _cover_w, cover_h = compute_cover_crop_box(
         sw,
@@ -2736,6 +2974,34 @@ def _prepare_bottom_image_blurbg(
     *,
     width: int,
     height: int,
+    shared_cache_dir: str | Path | None = None,
+) -> Path:
+    cache_path = _short_prepared_cache_path(
+        source,
+        operation="bottom_image_blurbg",
+        suffix=".png",
+        params={"width": int(width), "height": int(height)},
+        shared_cache_dir=shared_cache_dir,
+    )
+    return _prepare_cached_short_artifact(
+        cache_path,
+        dest,
+        suffix=".png",
+        build_fn=lambda target: _build_bottom_image_blurbg(
+            source,
+            Path(target),
+            width=width,
+            height=height,
+        ),
+    )
+
+
+def _build_bottom_image_blurbg(
+    source: Path,
+    dest: Path,
+    *,
+    width: int,
+    height: int,
 ) -> Path:
     dest.parent.mkdir(parents=True, exist_ok=True)
     temporary = dest.with_name(f"{dest.stem}.tmp.{uuid4().hex}.png")
@@ -2766,6 +3032,45 @@ def _prepare_bottom_image_blurbg(
 
 
 def _prepare_bottom_video_blurbg(
+    source: Path,
+    dest: Path,
+    *,
+    width: int,
+    height: int,
+    start_sec: float,
+    duration_sec: float,
+    probe: Any,
+    shared_cache_dir: str | Path | None = None,
+) -> Path:
+    cache_path = _short_prepared_cache_path(
+        source,
+        operation="bottom_video_blurbg",
+        suffix=".mkv",
+        params={
+            "width": int(width),
+            "height": int(height),
+            "start_sec": round(float(start_sec), 6),
+            "duration_sec": round(float(duration_sec), 6),
+        },
+        shared_cache_dir=shared_cache_dir,
+    )
+    return _prepare_cached_short_artifact(
+        cache_path,
+        dest,
+        suffix=".mkv",
+        build_fn=lambda target: _build_bottom_video_blurbg(
+            source,
+            Path(target),
+            width=width,
+            height=height,
+            start_sec=start_sec,
+            duration_sec=duration_sec,
+            probe=probe,
+        ),
+    )
+
+
+def _build_bottom_video_blurbg(
     source: Path,
     dest: Path,
     *,
@@ -3233,6 +3538,7 @@ def _rotating_bottom_clips(
     bottom_media_start_sec: float,
     warnings_out: list[str] | None = None,
     source_paths_out: dict[str, Path] | None = None,
+    shared_cache_dir: str | Path | None = None,
 ) -> tuple[list[Any], list[KdenliveClipItem], list[Path]]:
     """Rotate bottom media items round-robin with at most 3 loops each.
 
@@ -3285,20 +3591,21 @@ def _rotating_bottom_clips(
             short_frames=short_frames,
             duration_sec=window_frames / max(1e-6, fps),
             warnings_out=local_warnings,
+            shared_cache_dir=shared_cache_dir,
         )
         return path, entry, local_warnings
 
-    if len(paths) <= 1:
-        prepared_results = [_prepare_path((0, paths[0]))] if paths else []
+    indexed_paths = list(enumerate(paths))
+    if len(indexed_paths) <= 1:
+        prepared_results = (
+            [_prepare_path(indexed_paths[0])] if indexed_paths else []
+        )
     else:
-        workers = min(4, os.cpu_count() or 1, len(paths))
-        with ThreadPoolExecutor(max_workers=workers) as executor:
-            prepared_results = list(
-                executor.map(
-                    _prepare_path,
-                    list(enumerate(paths)),
-                )
-            )
+        prepared_results = run_parallel_ordered(
+            indexed_paths,
+            _prepare_path,
+            limit=3,
+        )
     for path, entry, local_warnings in prepared_results:
         prepared[path] = entry
         if source_paths_out is not None:
@@ -3367,6 +3674,7 @@ def _rotating_bottom_clips(
                 / max(1e-6, fps),
                 warnings_out=warnings_out,
                 max_loops=3,
+                shared_cache_dir=shared_cache_dir,
             )
             extension_assets.append(extension_entry["asset"])
             if source_paths_out is not None:
@@ -3568,6 +3876,7 @@ def _prepare_rotating_asset(
     duration_sec: float,
     warnings_out: list[str] | None = None,
     max_loops: int | None = None,
+    shared_cache_dir: str | Path | None = None,
 ) -> dict[str, Any]:
     """Prepare one rotating bottom item (cover MKV or blur proxy)."""
     asset_id = f"{clean_name}_bottom{index}"
@@ -3616,6 +3925,7 @@ def _prepare_rotating_asset(
             fps=fps,
             motion_index=int(index),
             max_loops=prepare_loops,
+            shared_cache_dir=shared_cache_dir,
         )
         try:
             prepared_probe = probe_media(prepared)
@@ -3671,6 +3981,7 @@ def _prepare_rotating_asset(
             broll_dir / f"{clean_name}_bottom{index}.png",
             width=int(target_width),
             height=int(bottom_h),
+            shared_cache_dir=shared_cache_dir,
         )
         asset = KdenliveAsset(
             asset_id=asset_id,
@@ -3716,6 +4027,7 @@ def _prepare_rotating_asset(
         start_sec=0.0,
         duration_sec=float(probe.duration_sec),
         probe=probe,
+        shared_cache_dir=shared_cache_dir,
     )
     try:
         prepared_probe = probe_media(prepared)
@@ -3768,6 +4080,7 @@ def _prepare_single_bottom_cover(
     fps: float,
     warnings_out: list[str] | None = None,
     source_in_sec: float = 0.0,
+    shared_cache_dir: str | Path | None = None,
 ) -> tuple[KdenliveAsset, list[KdenliveClipItem]]:
     """Prepare one bottom media as cover+Ken Burns MKV placed in V2."""
     suffix = bottom_path.suffix.casefold()
@@ -3815,6 +4128,7 @@ def _prepare_single_bottom_cover(
         motion_index=0,
         source_in_sec=(float(source_in_sec) if source_in_sec else 0.0),
         max_loops=3 if suffix in _VIDEO_EXTENSIONS else None,
+        shared_cache_dir=shared_cache_dir,
     )
     try:
         prepared_probe = probe_media(prepared)
@@ -4090,10 +4404,12 @@ def create_short_project(
     source_mode: ShortSourceMode = "from_long_job",
     pip_corner: str = "bottom_right",
     exclude_windows: Sequence[tuple[float, float]] = (),
+    shared_cache_dir: str | Path | None = None,
 ) -> ShortCreateResult:
     """Create a 9:16 Short envelope project without generating MP4."""
     _create_started = time.perf_counter()
     configure_clean_cli()
+    requested_layout = layout
     if (
         not short_name
         or "/" in short_name
@@ -4149,6 +4465,7 @@ def create_short_project(
     _raw_bottoms = list(bottom_media_paths or [])
     if not _raw_bottoms and bottom_media_path:
         _raw_bottoms = [bottom_media_path]
+    explicit_bottom_media = bool(_raw_bottoms)
     subtitle_path: Path | None = None
     if subtitle_ass_path:
         subtitle_path = Path(subtitle_ass_path).expanduser()
@@ -4413,12 +4730,18 @@ def create_short_project(
                 float(start_sec),
                 float(end_sec),
             )
+            scene_decode_only = bool(
+                not track_face
+                and not native_portrait_requested
+                and speaker_x_hint is None
+            )
             points, tracking_method, segment_tracking = _track_segments_cached(
                 source_video,
                 source_segments,
                 scene_map_speaker_x=scene_map_speaker_x,
                 progress_dir=output / clean_name_early / "work",
                 native_portrait=native_portrait_requested,
+                decode_only=scene_decode_only,
             )
     elif (
         native_portrait_requested
@@ -4586,6 +4909,92 @@ def create_short_project(
         layout_notes.append(
             "pip_corner_face_detected_consider_screen_speaker_split"
         )
+    effective_layout = layout
+    if (
+        requested_layout == "screen_speaker_split"
+        and layout == "screen_speaker_split"
+        and scene_map_obj is not None
+        and not explicit_bottom_media
+    ):
+        _fps_fallback = sliced_base.profile.fps_num / max(
+            1, sliced_base.profile.fps_den
+        )
+        _has_screen_clip = False
+        for _track_fallback in sliced_base.tracks:
+            if _track_fallback.kind != "video":
+                continue
+            for _clip_fallback in _track_fallback.clips:
+                _fallback_start = float(start_sec) + (
+                    _clip_fallback.timeline_in_frame / _fps_fallback
+                )
+                _fallback_end = _fallback_start + (
+                    _clip_fallback.duration_frames / _fps_fallback
+                )
+                if _clip_scene_flags(
+                    scene_map_obj,
+                    start_sec=_fallback_start,
+                    end_sec=_fallback_end,
+                )[0]:
+                    _has_screen_clip = True
+                    break
+            if _has_screen_clip:
+                break
+        _has_screen_overlap = has_real_screen_recording(
+            scene_map_obj,
+            float(start_sec),
+            float(end_sec),
+        )
+        if not _has_screen_clip or not _has_screen_overlap:
+            _fallback_bottoms: list[str] = []
+            if original_job is not None and original_job_path is not None:
+                _fallback_bottoms = _discover_job_broll_media(
+                    original_job_path,
+                    original_job,
+                )
+            if _fallback_bottoms:
+                layout = "split_screen"
+                effective_layout = "split_screen"
+                bottom_paths = [
+                    Path(_raw_bottom).expanduser().resolve()
+                    for _raw_bottom in _fallback_bottoms
+                ]
+                bottom_path = bottom_paths[0]
+                _fallback_unique_duration = 0.0
+                for _fallback_bottom in bottom_paths:
+                    if _fallback_bottom.suffix.lower() in _VIDEO_EXTENSIONS:
+                        try:
+                            _fallback_unique_duration += float(
+                                probe_media(_fallback_bottom).duration_sec
+                            )
+                        except CoreMediaError:
+                            _fallback_unique_duration += 0.0
+                if _fallback_unique_duration > 0.0:
+                    bottom_media_repeat_factor = round(
+                        short_duration
+                        / max(0.1, _fallback_unique_duration),
+                        2,
+                    )
+                    if bottom_media_repeat_factor > 3.0:
+                        if (
+                            max_loop_repeats is not None
+                            and bottom_media_repeat_factor
+                            > float(max_loop_repeats)
+                        ):
+                            raise ValueError(
+                                "short_bottom_media_loop_exceeded"
+                            )
+                        short_warnings.append(
+                            "short_bottom_media_excessive_loop"
+                        )
+                layout_notes.append(
+                    "screen_speaker_split_degraded_to_split_screen"
+                )
+            else:
+                layout = "full_face"
+                effective_layout = "full_face"
+                layout_notes.append(
+                    "screen_speaker_split_degraded_to_full_face"
+                )
     if tracking_mode == TRACKING_MODE_CENTER:
         short_warnings.append("face_tracking_fallback_centered")
     pip_face_box: tuple[float, float, float, float] = (
@@ -4626,6 +5035,7 @@ def create_short_project(
             fit_mode=bottom_fit_mode,
             bottom_media_start_sec=float(bottom_media_start_sec),
             source_paths_out=bottom_source_by_asset,
+            shared_cache_dir=shared_cache_dir,
         )
         _append_bottom_asset_entries(
             derived_asset_entries,
@@ -4675,6 +5085,7 @@ def create_short_project(
                 bottom_media_start_sec=float(bottom_media_start_sec),
                 warnings_out=short_warnings,
                 source_paths_out=bottom_source_by_asset,
+                shared_cache_dir=shared_cache_dir,
             )
         except (CoreMediaError, ValueError):
             _assets = []
@@ -4945,6 +5356,10 @@ def create_short_project(
                     continue
                 else:
                     anchor = stable_anchor
+                    _has_measured_box = any(
+                        float(point.bw) > 0.0 and float(point.bh) > 0.0
+                        for point in _seg_points
+                    )
                     scale_mult = (
                         _vertical_scale_mult(
                             source_width=source_width,
@@ -4952,9 +5367,10 @@ def create_short_project(
                             canvas_width=int(target_width),
                             canvas_height=int(target_height),
                             anchor=anchor,
-                            target_eye_y_ratio=0.40,
+                            target_eye_y_ratio=0.36,
                         )
                         if tracking_mode == TRACKING_MODE_FACE
+                        and _has_measured_box
                         else 1.0
                     )
                 rect_x, rect_y, rect_w, rect_h = compute_qtblend_cover_rect(
@@ -4964,7 +5380,7 @@ def create_short_project(
                     int(target_height),
                     anchor,
                     scale_mult=scale_mult,
-                    target_eye_y_ratio=0.40,
+                    target_eye_y_ratio=0.36,
                 )
                 _rect = _static_rect(rect_x, rect_y, rect_w, rect_h)
                 if not preserve_native_framing and _is_corner_face(
@@ -5075,6 +5491,7 @@ def create_short_project(
                 new_tracks.append(track)
                 continue
             clip_samples: list[FaceAnchor] = []
+            clip_has_box: list[bool] = []
             for clip in track.clips:
                 _clip_start = clip.timeline_in_frame / _fps
                 _clip_end = _clip_start + (clip.duration_frames / _fps)
@@ -5084,8 +5501,16 @@ def create_short_project(
                     if _clip_start <= float(point.time_sec) < _clip_end
                 ]
                 if points and tracking_mode != TRACKING_MODE_CENTER:
+                    sample_points = clip_points or points
+                    clip_has_box.append(
+                        any(
+                            float(point.bw) > 0.0
+                            and float(point.bh) > 0.0
+                            for point in sample_points
+                        )
+                    )
                     clip_samples.append(
-                        _anchor_from_face_points(clip_points or points)
+                        _anchor_from_face_points(sample_points)
                     )
                 elif is_speaker_split and scene_map_obj is not None and not points:
                     _seg_cx = _scene_map_segment_cx(
@@ -5094,15 +5519,31 @@ def create_short_project(
                         end_sec=float(start_sec) + _clip_end,
                         fallback=center_x,
                     )
+                    _seg_bw = FALLBACK_BOX_W_NORM
+                    _seg_bh = FALLBACK_BOX_H_NORM
+                    for _segment in scene_map_obj.segments:
+                        if (
+                            min(float(start_sec) + _clip_end, float(_segment.end_sec))
+                            > max(float(start_sec) + _clip_start, float(_segment.start_sec))
+                        ):
+                            if float(getattr(_segment, "bw", 0.0) or 0.0) > 0.0:
+                                _seg_bw = float(_segment.bw)
+                            if float(getattr(_segment, "bh", 0.0) or 0.0) > 0.0:
+                                _seg_bh = float(_segment.bh)
+                    clip_has_box.append(
+                        _seg_bw != FALLBACK_BOX_W_NORM
+                        or _seg_bh != FALLBACK_BOX_H_NORM
+                    )
                     clip_samples.append(
                         face_anchor_from_box(
                             _seg_cx,
                             center_y,
-                            FALLBACK_BOX_W_NORM,
-                            FALLBACK_BOX_H_NORM,
+                            _seg_bw,
+                            _seg_bh,
                         )
                     )
                 else:
+                    clip_has_box.append(False)
                     clip_samples.append(
                         face_anchor_from_box(
                             center_x,
@@ -5121,9 +5562,10 @@ def create_short_project(
                 max_drift_y=_split_drift,
             )
             clips = []
-            for clip, anchor in zip(
+            for clip, anchor, has_measured_box in zip(
                 track.clips,
                 stable_split_anchors,
+                clip_has_box,
                 strict=True,
             ):
                 _seg_crop: KdenliveCropSpec | None = None
@@ -5133,17 +5575,33 @@ def create_short_project(
                         clip.timeline_in_frame,
                         clip.duration_frames,
                     ) in _seg_non_screen and not _force_screen_crop_fallback:
-                        _seg_crop = None
-                        _seg_rect = _cover_area_rect(
-                            source_width=source_width,
-                            source_height=source_height,
-                            area_width=int(target_width),
-                            area_height=int(target_height),
-                            origin_x=0,
-                            origin_y=0,
-                            center_x_frac=anchor.cx_norm,
-                            center_y_frac=anchor.cy_norm,
-                        )
+                        if has_measured_box:
+                            _seg_crop = _closer_split_presenter_crop(
+                                source_width=source_width,
+                                source_height=source_height,
+                                target_width=int(target_width),
+                                top_h=top_h,
+                                cx=anchor.cx_norm,
+                                cy=anchor.cy_norm,
+                                bw=anchor.box_w_norm,
+                                bh=anchor.box_h_norm,
+                            )
+                            _seg_rect = _static_rect(
+                                0, 0, int(target_width), top_h
+                            )
+                        else:
+                            _seg_crop = None
+                            _seg_rect = _cover_area_rect(
+                                source_width=source_width,
+                                source_height=source_height,
+                                area_width=int(target_width),
+                                area_height=int(target_height),
+                                origin_x=0,
+                                origin_y=0,
+                                center_x_frac=anchor.cx_norm,
+                                center_y_frac=anchor.cy_norm,
+                                target_eye_y_ratio=0.5,
+                            )
                     else:
                         _seg_crop = _closer_split_presenter_crop(
                             source_width=source_width,
@@ -5152,6 +5610,8 @@ def create_short_project(
                             top_h=top_h,
                             cx=anchor.cx_norm,
                             cy=anchor.cy_norm,
+                            bw=anchor.box_w_norm,
+                            bh=anchor.box_h_norm,
                         )
                         _seg_rect = _static_rect(
                             0, 0, int(target_width), top_h
@@ -5164,6 +5624,8 @@ def create_short_project(
                         top_h=top_h,
                         cx=anchor.cx_norm,
                         cy=anchor.cy_norm,
+                        bw=anchor.box_w_norm,
+                        bh=anchor.box_h_norm,
                     )
                 clips.append(
                     clip.model_copy(
@@ -5194,6 +5656,7 @@ def create_short_project(
                 bottom_media_start_sec=float(bottom_media_start_sec),
                 warnings_out=short_warnings,
                 source_paths_out=bottom_source_by_asset,
+                shared_cache_dir=shared_cache_dir,
             )
             if _unused2:
                 short_warnings.append(
@@ -5231,6 +5694,7 @@ def create_short_project(
                     short_frames=short_frames,
                     fps=_fps,
                     warnings_out=short_warnings,
+                    shared_cache_dir=shared_cache_dir,
                 )
             elif bottom_path.suffix.lower() in _IMAGE_EXTENSIONS:
                 prepared_bottom = _prepare_bottom_image_blurbg(
@@ -5243,6 +5707,7 @@ def create_short_project(
                     / f"{clean_name}_bottom.png",
                     width=int(target_width),
                     height=bottom_h,
+                    shared_cache_dir=shared_cache_dir,
                 )
                 bottom_asset = KdenliveAsset(
                     asset_id=f"{clean_name}_bottom",
@@ -5308,6 +5773,7 @@ def create_short_project(
                     start_sec=float(bottom_media_start_sec),
                     duration_sec=short_duration,
                     probe=probe,
+                    shared_cache_dir=shared_cache_dir,
                 )
                 try:
                     prepared_probe = probe_media(prepared_bottom_video)
@@ -5454,6 +5920,7 @@ def create_short_project(
                         target_width=int(target_width),
                         bottom_h=bottom_h,
                         fps=_fps,
+                        shared_cache_dir=shared_cache_dir,
                     )
                     try:
                         _screen_probe = probe_media(_screen_path)
@@ -5540,6 +6007,7 @@ def create_short_project(
                     source_in_sec=(
                         first_clip.source_in_frame / _fps if first_clip else float(start_sec)
                     ),
+                    shared_cache_dir=shared_cache_dir,
                 )
                 new_bottom_assets.append(fallback_asset)
                 derived_asset_entries.append(
@@ -5610,6 +6078,8 @@ def create_short_project(
         created_at_utc=datetime.now(UTC).isoformat(),
         meta={
             "layout": layout,
+            "requested_layout": requested_layout,
+            "effective_layout": effective_layout,
             "layout_notes": layout_notes,
             "source_mode": source_mode,
             "tracking_method": tracking_method,
@@ -5749,6 +6219,7 @@ def create_short_project(
         base_timeline_path=str(base_path.resolve()),
         edited_transcript_path=str(transcript_out.resolve()),
         layout=layout,
+        effective_layout=effective_layout,
         source_mode=source_mode,
         safe_area=safe_area_for("portrait_9_16").model_dump(mode="json"),
         start_sec=float(start_sec),

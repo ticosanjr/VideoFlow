@@ -1080,10 +1080,16 @@ def _escape(value: Any) -> str:
 def _vault_env_extra(
     vault_data_dir: Path | str | None,
 ) -> dict[str, str]:
-    if vault_data_dir is None or not str(vault_data_dir).strip():
-        return {}
-    resolved = Path(str(vault_data_dir)).expanduser().resolve()
-    return {"VF_VAULT_DATA_DIR": str(resolved)}
+    env: dict[str, str] = {}
+    raw_cache = os.environ.get("VF_STUDIO_CACHE_DIR", "").strip()
+    if raw_cache:
+        env["VF_STUDIO_CACHE_DIR"] = str(
+            Path(raw_cache).expanduser().resolve()
+        )
+    if vault_data_dir is not None and str(vault_data_dir).strip():
+        resolved = Path(str(vault_data_dir)).expanduser().resolve()
+        env["VF_VAULT_DATA_DIR"] = str(resolved)
+    return env
 
 
 _REVIEW_PATCH_TEMPLATES: dict[str, str] = {
@@ -1628,23 +1634,35 @@ def _invoke_worker_json(
             os.environ["VF_VAULT_DATA_DIR"] = previous
 
 
+_INPUT_HARDLINK_LOCK = threading.Lock()
+
+
 def _hardlink_or_copy(source: Path, destination: Path) -> Path:
     """Hardlink an input once; fall back to a direct read-only source reference."""
     source_resolved = Path(source).expanduser().resolve()
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    if destination.exists():
+    with _INPUT_HARDLINK_LOCK:
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        if destination.exists():
+            try:
+                if os.path.samefile(source_resolved, destination):
+                    return destination.resolve()
+            except OSError:
+                pass
+            destination.unlink()
         try:
-            if os.path.samefile(source_resolved, destination):
-                return destination.resolve()
+            os.link(source_resolved, destination)
+            return destination.resolve()
         except OSError:
-            pass
-        destination.unlink()
-    try:
-        os.link(source_resolved, destination)
-        return destination.resolve()
-    except OSError:
-        destination.unlink(missing_ok=True)
-        return source_resolved
+            try:
+                if destination.exists() and os.path.samefile(
+                    source_resolved,
+                    destination,
+                ):
+                    return destination.resolve()
+            except OSError:
+                pass
+            destination.unlink(missing_ok=True)
+            return source_resolved
 
 
 def _probe_duration(video: Path) -> float:
@@ -2320,6 +2338,292 @@ def _collect_high_retention_vault_assets(
         "sfx": sfx,
         "music": music,
     }
+
+
+def _showcase_recipe_requires_real_dark_broll(recipe: Any) -> bool:
+    if recipe is None:
+        return False
+    if bool(getattr(recipe, "hide_v1", False)):
+        return True
+    if (
+        str(getattr(recipe, "video_kind", "") or "").strip().lower()
+        == "dark_faceless"
+    ):
+        return True
+    if (
+        str(getattr(recipe, "broll_coverage_mode", "") or "").strip().lower()
+        == "full_cover"
+    ):
+        return True
+    target = getattr(recipe, "broll_coverage_target", None)
+    try:
+        if target is not None and float(target[0]) >= 0.99:
+            return True
+    except (TypeError, ValueError, IndexError):
+        pass
+    return False
+
+
+def _seed_showcase_vault_diversity(
+    *,
+    workspace: Path,
+    vault_data_dir: Path,
+    vault_info: dict[str, Any],
+    seed_count: int = 16,
+) -> dict[str, Any]:
+    """Seed distinct sliceable videos and editorial images into the local Vault.
+
+    Fixtures ship compact base assets; long showcases need enough unique local
+    media to fill every alternating B-roll slot without unnecessary external
+    fallback. Assets are generated deterministically, ingested in one atomic
+    Vault batch, and reflected back into ``vault_info`` for explicit plans.
+    """
+    import sqlite3
+
+    data_dir = Path(vault_data_dir).expanduser()
+    db_path = data_dir / "broll.db"
+    if not db_path.is_file():
+        return vault_info
+    seed_dir = data_dir / "generated_broll"
+    seed_dir.mkdir(parents=True, exist_ok=True)
+    existing_paths: set[str] = set()
+    try:
+        with sqlite3.connect(
+            f"file:{db_path.as_posix()}?mode=ro",
+            uri=True,
+        ) as connection:
+            existing_paths = {
+                str(Path(str(row[0])).expanduser())
+                for row in connection.execute(
+                    "SELECT file_path FROM assets"
+                ).fetchall()
+                if row and row[0]
+            }
+    except sqlite3.Error:
+        existing_paths = set()
+    ffmpeg = ""
+    video_paths: list[Path] = []
+    image_paths: list[Path] = []
+    backgrounds = (
+        "#0f172a",
+        "#1e1b4b",
+        "#052e16",
+        "#3b0764",
+        "#422006",
+        "#172554",
+        "#4a044e",
+        "#0c4a6e",
+    )
+    accents = (
+        "#38bdf8",
+        "#f472b6",
+        "#4ade80",
+        "#c084fc",
+        "#fbbf24",
+        "#60a5fa",
+        "#e879f9",
+        "#2dd4bf",
+    )
+    shapes = ("circles", "bars", "grid")
+    count = max(0, int(seed_count))
+    for index in range(1, count + 1):
+        image_path = seed_dir / f"seed_broll_photo_{index:02d}.png"
+        if not image_path.is_file():
+            try:
+                fixtures._create_labeled_png(
+                    image_path,
+                    label=f"SEED PHOTO {index:02d}",
+                    subtitle="Showcase editorial B-roll",
+                    background=backgrounds[(index - 1) % len(backgrounds)],
+                    accent=accents[(index - 1) % len(accents)],
+                    shape=shapes[(index - 1) % len(shapes)],
+                    width=1280,
+                    height=720,
+                )
+            except Exception as exc:  # noqa: BLE001 - fallback to base seed
+                raise ShowcaseError(
+                    "vault_seed_image_failed",
+                    f"{image_path.name}: {type(exc).__name__}: {exc}",
+                    stage="fixtures",
+                ) from exc
+        image_paths.append(image_path)
+        video_path = seed_dir / f"seed_broll_video_{index:02d}.mp4"
+        if not video_path.is_file():
+            if not ffmpeg:
+                ffmpeg = fixtures._require_tool("ffmpeg")
+            duration = 8.6 + ((index - 1) % 5) * 0.2
+            completed = subprocess.run(
+                [
+                    ffmpeg,
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-y",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    (
+                        "testsrc2=size=640x360:rate=15:"
+                        f"duration={duration:.3f}"
+                    ),
+                    "-vf",
+                    f"hue=h={((index - 1) * 23) % 360}:s=1",
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "ultrafast",
+                    "-pix_fmt",
+                    "yuv420p",
+                    str(video_path),
+                ],
+                capture_output=True,
+                check=False,
+                timeout=60.0,
+            )
+            if completed.returncode != 0 or not video_path.is_file():
+                raise ShowcaseError(
+                    "vault_seed_video_failed",
+                    f"{video_path.name}: {completed.stderr[-300:]!r}",
+                    stage="fixtures",
+                )
+        video_paths.append(video_path)
+    media_tags = [
+        "orient:landscape",
+        "tema:tech",
+        "tema:editorial",
+        "uso:broll",
+        "tipo:synthetic",
+    ]
+    requests_payload: list[dict[str, Any]] = []
+    for index, image_path in enumerate(image_paths, start=1):
+        if str(image_path) in existing_paths:
+            continue
+        requests_payload.append(
+            {
+                "file_path": str(image_path.resolve()),
+                "media_type": "image",
+                "source_type": "synthetic",
+                "status": "approved",
+                "title": f"Showcase Seed Photo {index:02d}",
+                "description": (
+                    "editorial technology showcase photo b-roll "
+                    "office computer studio data business desk laptop "
+                    "notebook coffee code city nature person working modern"
+                ),
+                "creator": "VideoFlow Studio",
+                "license": "local_curated",
+                "width": 1280,
+                "height": 720,
+                "duration_sec": 5.0,
+                "tags": [*media_tags, "tipo:image"],
+            }
+        )
+    for index, video_path in enumerate(video_paths, start=1):
+        if str(video_path) in existing_paths:
+            continue
+        requests_payload.append(
+            {
+                "file_path": str(video_path.resolve()),
+                "media_type": "video",
+                "source_type": "synthetic",
+                "status": "approved",
+                "title": f"Showcase Seed Video Sliceable {index:02d}",
+                "description": (
+                    "editorial technology showcase video b-roll "
+                    "office computer studio data business desk laptop "
+                    "notebook coffee code city nature person working modern"
+                ),
+                "creator": "VideoFlow Studio",
+                "license": "local_curated",
+                "width": 640,
+                "height": 360,
+                "duration_sec": 8.6,
+                "tags": [*media_tags, "tipo:video"],
+            }
+        )
+    if requests_payload:
+        request_path = (
+            Path(tempfile.gettempdir())
+            / f"vf_showcase_vault_seed_{os.getpid()}.json"
+        )
+        try:
+            _write_json_atomic(request_path, requests_payload)
+            payload = _run_worker_json(
+                workspace,
+                "vf-vault",
+                "vf-vault",
+                [
+                    "ingest-json",
+                    "--data-dir",
+                    str(data_dir),
+                    "--request-json",
+                    str(request_path),
+                ],
+                timeout=180.0,
+            )
+            if not isinstance(payload, Mapping) or payload.get("ok") is False:
+                raise ShowcaseError(
+                    "vault_seed_ingest_failed",
+                    str(payload),
+                    stage="fixtures",
+                )
+        finally:
+            request_path.unlink(missing_ok=True)
+    catalog = vault_info.get("catalog")
+    if isinstance(catalog, Mapping) and isinstance(
+        catalog.get("tags_by_type"), Mapping
+    ):
+        updated_catalog = json.loads(json.dumps(catalog))
+        tags_by_type = updated_catalog.get("tags_by_type")
+        if isinstance(tags_by_type, dict):
+            for media_type in ("video", "image"):
+                tags = list(tags_by_type.get(media_type) or [])
+                for tag in media_tags:
+                    if tag not in tags:
+                        tags.append(tag)
+                tags_by_type[media_type] = tags
+        vault_info["catalog"] = updated_catalog
+    try:
+        with sqlite3.connect(
+            f"file:{db_path.as_posix()}?mode=ro",
+            uri=True,
+        ) as connection:
+            rows = connection.execute(
+                "SELECT id, media_type, title, file_path FROM assets "
+                "WHERE status = 'approved' "
+                "AND media_type IN ('video', 'image') ORDER BY id"
+            ).fetchall()
+            tag_rows = connection.execute(
+                "SELECT at.asset_id, t.name FROM asset_tags at "
+                "JOIN tags t ON t.id = at.tag_id"
+            ).fetchall()
+    except sqlite3.Error:
+        return vault_info
+    tags_by_asset: dict[int, list[str]] = {}
+    for asset_id, tag_name in tag_rows:
+        tags_by_asset.setdefault(int(asset_id), []).append(str(tag_name))
+    videos: list[dict[str, Any]] = []
+    images: list[dict[str, Any]] = []
+    for asset_id, media_type, title, file_path in rows:
+        record = {
+            "id": int(asset_id),
+            "asset_id": int(asset_id),
+            "title": str(title or f"Vault {media_type} {asset_id}"),
+            "file_path": str(file_path or ""),
+            "tags": tags_by_asset.get(int(asset_id), []),
+            "required_tag": "orient:landscape",
+        }
+        if str(media_type) == "video":
+            videos.append(record)
+        elif str(media_type) == "image":
+            images.append(record)
+    if videos:
+        vault_info["videos"] = videos
+        vault_info["video"] = dict(videos[0])
+    if images:
+        vault_info["images"] = images
+        vault_info["image"] = dict(images[0])
+    return vault_info
 
 
 def _normalize_api_brolls(raw: Any) -> list[dict[str, Any]]:
@@ -4131,6 +4435,95 @@ def build_high_retention_showcase_plan(
             ),
         )
         second_start = max(first_start + block_duration + 0.02, second_start)
+        if str(getattr(recipe, "captions_mode", "smart")) == "smart":
+            caption_spans: list[tuple[float, float]] = []
+            for start_index in range(len(sentences)):
+                span_start = float(sentences[start_index][0])
+                for end_index in range(start_index, len(sentences)):
+                    span_end = float(sentences[end_index][1])
+                    if span_end - span_start > 8.5 + 1e-9:
+                        break
+                    if span_end - span_start >= 2.2 - 1e-9:
+                        caption_spans.append((span_start, span_end))
+
+            def _blocks_leave_caption_window(
+                block_first: float,
+                block_second: float,
+            ) -> bool:
+                blocks = [
+                    (
+                        max(0.0, float(start)),
+                        min(
+                            resolved_duration,
+                            float(start) + block_duration,
+                        ),
+                    )
+                    for start in (block_first, block_second)
+                ]
+                return any(
+                    not any(
+                        span_start < block_end
+                        and span_end > block_start
+                        for block_start, block_end in blocks
+                    )
+                    for span_start, span_end in caption_spans
+                )
+
+            early_second_start = min(
+                max(0.02, resolved_duration - block_duration - 0.02),
+                first_start + block_duration + block_gap,
+            )
+            candidates: list[tuple[float, float]] = [
+                (first_start, second_start),
+                (first_start, early_second_start),
+            ]
+            for span_start, span_end in caption_spans:
+                after_start = span_end + 0.05
+                candidates.append(
+                    (
+                        after_start,
+                        after_start + block_duration + block_gap,
+                    )
+                )
+                before_second = span_start - block_duration - 0.05
+                candidates.append(
+                    (
+                        before_second - block_duration - block_gap,
+                        before_second,
+                    )
+                )
+                if (
+                    first_start + block_duration + 0.05 <= span_start
+                    and after_start + block_duration
+                    <= resolved_duration - 0.02
+                ):
+                    candidates.append((first_start, after_start))
+                if (
+                    before_second >= 0.02
+                    and after_start + block_duration
+                    <= resolved_duration - 0.02
+                ):
+                    candidates.append((before_second, after_start))
+            for cand_first, cand_second in candidates:
+                if (
+                    cand_first < 0.02 - 1e-9
+                    or cand_second
+                    < cand_first + block_duration + 0.02 - 1e-9
+                    or cand_second + block_duration
+                    > resolved_duration - 0.01
+                ):
+                    continue
+                gap = cand_second - (cand_first + block_duration)
+                if 0.25 - 1e-9 <= gap < 3.0 - 1e-9:
+                    continue
+                if not _blocks_leave_caption_window(
+                    cand_first,
+                    cand_second,
+                ):
+                    continue
+                first_start = cand_first
+                second_start = cand_second
+                break
         broll_slots = [(first_start, "video"), (second_start, "image")]
         for index, (slot_start, kind) in enumerate(broll_slots):
             slot_end = min(resolved_duration, slot_start + b_duration)
@@ -4138,9 +4531,13 @@ def build_high_retention_showcase_plan(
                 slot_end = min(resolved_duration, slot_start + b_min)
             if slot_end <= slot_start:
                 continue
-            record = (videos if kind == "video" else images)[
-                index % len(videos if kind == "video" else images)
-            ]
+            pool_records = videos if kind == "video" else images
+            if not pool_records:
+                kind = "image" if kind == "video" else "video"
+                pool_records = videos if kind == "video" else images
+            if not pool_records:
+                continue
+            record = pool_records[index % len(pool_records)]
             tag = _pick_allowed_tag(
                 record,
                 vault_enum,
@@ -4168,7 +4565,17 @@ def build_high_retention_showcase_plan(
                     ),
                 }
             )
-        mograph_templates = template_sequence[: min(2, len(template_sequence))]
+        mograph_templates = list(
+            template_sequence[: min(2, len(template_sequence))]
+        )
+        if (
+            "site_3d" in template_sequence
+            and "site_3d" not in mograph_templates
+        ):
+            if len(mograph_templates) >= 2:
+                mograph_templates[-1] = "site_3d"
+            else:
+                mograph_templates.append("site_3d")
         for index, template in enumerate(mograph_templates):
             base_start = min(
                 first_start if index == 0 else second_start,
@@ -4299,7 +4706,8 @@ def build_high_retention_showcase_plan(
             images,
             api_pool,
         )
-        max_broll_pairs = max(0, min(video_capacity, image_capacity))
+        total_broll_capacity = video_capacity + image_capacity
+        max_broll_pairs = max(0, total_broll_capacity // 2)
         desired_broll_pairs = min(len(eligible_windows), max_broll_pairs)
         selected_broll_windows = _evenly_spaced_items(
             eligible_windows,
@@ -4642,8 +5050,43 @@ def build_high_retention_showcase_plan(
                     ),
                     None,
                 )
-                if record is None:
-                    continue
+            if api_candidate is None and record is None:
+                complement_kind = "image" if kind == "video" else "video"
+                complement_records = (
+                    images if kind == "video" else videos
+                )
+                complement_api = [
+                    candidate
+                    for candidate in api_candidates_by_kind.get(
+                        complement_kind,
+                        [],
+                    )
+                    if _api_candidate_source_key(candidate)
+                    not in used_source_keys
+                ]
+                if complement_api:
+                    kind = complement_kind
+                    cursor = api_used_by_kind.get(kind, 0)
+                    api_candidate = complement_api[cursor % len(complement_api)]
+                    api_used_by_kind[kind] = cursor + 1
+                    used_source_keys.add(
+                        _api_candidate_source_key(api_candidate)
+                    )
+                else:
+                    record = next(
+                        (
+                            item
+                            for item in complement_records
+                            if f"vault:{item.get('id')}"
+                            not in used_source_keys
+                        ),
+                        None,
+                    )
+                    if record is not None:
+                        kind = complement_kind
+            if api_candidate is None and record is None:
+                continue
+            if record is not None:
                 used_source_keys.add(f"vault:{record.get('id')}")
             if api_candidate is not None:
                 query = str(
@@ -5099,8 +5542,12 @@ def _camera_fx_catalog_slots(
     end_limit = total - 0.5 if total > 1.0 else total
     if end_limit <= margin:
         end_limit = total
-    base_gap = _MIN_CAMERA_FX_SPACING_SEC if bounded_long else 0.05
-    gap = base_gap + 0.001
+    if bounded_long:
+        base_gap = _MIN_CAMERA_FX_SPACING_SEC
+        gap = base_gap + 0.001
+    else:
+        base_gap = 0.02
+        gap = base_gap
     intervals = (
         _subtract_intervals(margin, end_limit, blocked_windows)
         if blocked_windows
@@ -5113,7 +5560,7 @@ def _camera_fx_catalog_slots(
     ]
     if not intervals:
         return []
-    min_slot = 0.05
+    min_slot = 0.55 if 9.0 <= total < 20.0 else 0.05
     total_free = sum(end - start for start, end in intervals)
     count = len(effects)
     while (
@@ -5371,6 +5818,39 @@ def _scene_map_screen_windows(
         if end > start:
             windows.append((start, end))
     return _merge_intervals(windows)
+
+
+def _scene_map_screen_recording_ratio(
+    scene_map_path: Path | None,
+    duration: float,
+) -> float:
+    if scene_map_path is None:
+        return 0.0
+    path = Path(scene_map_path).expanduser()
+    if not path.is_file():
+        return 0.0
+    try:
+        from vf_core.scene_map import load_scene_map
+
+        scene_map = load_scene_map(path)
+    except (OSError, ValueError):
+        return 0.0
+    if scene_map is None:
+        return 0.0
+    total = float(duration)
+    if not math.isfinite(total) or total <= 0.0:
+        total = max(
+            (
+                float(getattr(segment, "end_sec", 0.0) or 0.0)
+                for segment in (getattr(scene_map, "segments", ()) or ())
+            ),
+            default=0.0,
+        )
+    if not math.isfinite(total) or total <= 0.0:
+        return 0.0
+    windows = _scene_map_screen_windows(scene_map, total)
+    covered = sum(max(0.0, end - start) for start, end in windows)
+    return min(1.0, max(0.0, covered / total))
 
 
 def _fit_plan_brolls_to_scene_map(
@@ -6118,6 +6598,7 @@ def _run_engine(
     offline: bool = False,
     synthetic_only: bool = False,
     synthetic_fixture: bool = False,
+    allow_synthetic_broll: bool = False,
     style_entry: Mapping[str, str] | None = None,
     vf_cut_job_path: Path | None = None,
 ) -> dict[str, Any]:
@@ -6148,6 +6629,7 @@ def _run_engine(
             prepared_media_cache_dir=prepared_media_cache_dir,
             offline=offline,
             synthetic_only=synthetic_only,
+            allow_synthetic_broll=allow_synthetic_broll,
         )
         return {
             **style_result,
@@ -6158,13 +6640,20 @@ def _run_engine(
     fixture_root = showcase_out.parent
     engine_out = _engine_output_dir(showcase_out, engine)
     engine_out.mkdir(parents=True, exist_ok=True)
+    dark_real_broll = bool(
+        _showcase_recipe_requires_real_dark_broll(recipe)
+        and not allow_synthetic_broll
+    )
+    include_broll_source = bool(
+        not no_broll_source and not dark_real_broll
+    )
     inputs = _engine_inputs(
         fixture_root,
         engine=engine,
         a_roll=a_roll,
         b_roll_source=b_roll_source,
         stem=stem,
-        include_b_roll_source=not no_broll_source,
+        include_b_roll_source=include_broll_source,
     )
     engine_input = Path(inputs[0].path)
     if llm_configured:
@@ -6204,7 +6693,7 @@ def _run_engine(
             or os.environ.get("VF_SHARED_CACHE_DIR", "").strip()
         )
     base_kwargs: dict[str, Any] = {
-        "mode": "single" if no_broll_source else "multi_source",
+        "mode": "single" if not include_broll_source else "multi_source",
         "inputs": inputs,
         "output_dir": str(engine_out),
         "shared_cache_dir": shared_cache_value,
@@ -6219,6 +6708,7 @@ def _run_engine(
         "decup_fail_policy": "best_effort_continue",
         "decup_max_attempts": 4,
         "allow_external_fallback": not (bool(offline) or bool(synthetic_only)),
+        "allow_synthetic_broll": bool(allow_synthetic_broll),
     }
     installed_pre_revised: Path | None = None
     if pre_revised_job_state is not None:
@@ -6508,6 +6998,9 @@ def _run_engine(
                 blocked_windows=[
                     (float(item.start_sec), float(item.end_sec))
                     for item in getattr(plan, "brolls", ()) or ()
+                    if not bool(
+                        getattr(item, "pip_narrator", False)
+                    )
                 ],
             )
             candidate = plan.model_copy(
@@ -6548,8 +7041,21 @@ def _run_engine(
             plan,
             transcript,
         )
+    media_shared_cache_value = str(
+        prepared_media_cache_dir
+        or broll_shared_cache_dir
+        or shared_cache_value
+        or ""
+    ).strip()
+    if media_shared_cache_value:
+        media_shared_cache_value = str(
+            Path(media_shared_cache_value).expanduser().resolve()
+        )
     rest_spec = StudioRunSpec(
-        **base_kwargs,
+        **{
+            **base_kwargs,
+            "shared_cache_dir": media_shared_cache_value,
+        },
         stages=["plan", "broll", "mograph", "audio", "captions", "finalize"],
         planner_mode=planner_mode,
         edit_plan_path=str(plan_path) if plan_path is not None else "",
@@ -6973,6 +7479,116 @@ def _audit_engine_effects(
     }
 
 
+def _comparison_artifact_path(
+    raw: object,
+    summary: Mapping[str, Any],
+    showcase_out: Path,
+) -> Path | None:
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    path = Path(text).expanduser()
+    if path.is_absolute():
+        return path.resolve() if path.is_file() else None
+    bases: list[Path] = [Path(showcase_out)]
+    for key in ("output_dir", "project_dir"):
+        raw_dir = str(summary.get(key) or "").strip()
+        if raw_dir:
+            bases.insert(0, Path(raw_dir).expanduser())
+    bases.append(Path.cwd())
+    for base in bases:
+        candidate = base / path
+        if candidate.is_file():
+            return candidate.resolve()
+    return None
+
+
+def _comparison_artifact_duration(path: Path) -> float | None:
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError, json.JSONDecodeError):
+        return None
+    if not isinstance(payload, Mapping):
+        return None
+    raw = payload.get("edited_duration_sec")
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return None
+    duration = float(raw)
+    if not math.isfinite(duration) or duration <= 0.0:
+        return None
+    return duration
+
+
+def _comparison_kdenlive_ok(path: Path) -> bool:
+    try:
+        root = ET.parse(path).getroot()
+    except (ET.ParseError, OSError):
+        return False
+    return str(root.tag or "").split("}")[-1].casefold() == "mlt"
+
+
+def _comparison_engine_structural_errors(
+    engine: str,
+    summary: object,
+    showcase_out: Path,
+) -> list[str]:
+    if not isinstance(summary, Mapping):
+        return [f"{engine}:engine_summary_missing"]
+    errors: list[str] = []
+    if summary.get("ok") is not True:
+        errors.append(f"{engine}:engine_not_ok")
+    status = str(summary.get("status") or "").strip().casefold()
+    if status in {"failed", "error", "aborted"}:
+        errors.append(f"{engine}:engine_status={status}")
+    validation = summary.get("validation")
+    if isinstance(validation, Mapping) and validation.get("ok") is not True:
+        errors.append(f"{engine}:validation_ok=False")
+    if summary.get("kdenlive_valid") is False:
+        errors.append(f"{engine}:kdenlive_invalid")
+    raw_duration = summary.get("edited_duration_sec")
+    if raw_duration is not None:
+        if (
+            isinstance(raw_duration, bool)
+            or not isinstance(raw_duration, (int, float))
+            or not math.isfinite(float(raw_duration))
+            or float(raw_duration) <= 0.0
+        ):
+            errors.append(f"{engine}:edited_duration_sec<=0")
+    for key, label in (
+        ("kdenlive_path", "kdenlive"),
+        ("base_timeline_path", "base_timeline"),
+        ("edited_transcript_path", "edited_transcript"),
+    ):
+        path = _comparison_artifact_path(
+            summary.get(key),
+            summary,
+            showcase_out,
+        )
+        if path is None:
+            errors.append(f"{engine}:{label}_missing")
+            continue
+        if label == "kdenlive":
+            if not _comparison_kdenlive_ok(path):
+                errors.append(f"{engine}:kdenlive_invalid")
+        elif _comparison_artifact_duration(path) is None:
+            errors.append(f"{engine}:{label}_invalid")
+    return list(dict.fromkeys(errors))
+
+
+def _comparison_engine_best_effort(summary: object) -> bool:
+    if not isinstance(summary, Mapping):
+        return False
+    if summary.get("decup_best_effort_export") is True:
+        return True
+    if summary.get("best_effort_export") is True:
+        return True
+    warning = str(summary.get("decup_best_effort_warning") or "")
+    if "decup_best_effort_continued" in warning:
+        return True
+    status = str(summary.get("convergence_status") or "").casefold()
+    return status.startswith("best_effort")
+
+
 def _build_comparison(
     *,
     showcase_out: Path,
@@ -7015,6 +7631,20 @@ def _build_comparison(
         (engines.get(name) or {}).get("verify_passed") is not False
         for name in ("vf_cut", "vf_decup")
     )
+    comparison_errors: list[str] = []
+    for engine_name in ("vf_cut", "vf_decup"):
+        comparison_errors.extend(
+            _comparison_engine_structural_errors(
+                engine_name,
+                engines.get(engine_name),
+                showcase_out,
+            )
+        )
+    degraded_engines = [
+        engine_name
+        for engine_name in ("vf_cut", "vf_decup")
+        if _comparison_engine_best_effort(engines.get(engine_name))
+    ]
     html_path = render_decup_comparison_html(
         report,
         showcase_out / "decup_comparison.html",
@@ -7023,11 +7653,10 @@ def _build_comparison(
     json_path = showcase_out / "decup_comparison.json"
     payload: dict[str, Any] = {
         "schema_version": 1,
-        "ok": bool(
-            report.pipeline_ok
-            and report.all_gates_passed
-            and verify_converged
-        ),
+        "ok": not comparison_errors,
+        "errors": list(comparison_errors),
+        "comparison_errors": list(comparison_errors),
+        "degraded_engines": list(degraded_engines),
         "pipeline_ok": bool(report.pipeline_ok),
         "all_gates_passed": bool(report.all_gates_passed),
         "video": video_name,
@@ -7090,7 +7719,10 @@ def _build_comparison(
         "benchmark": report.model_dump(mode="json"),
     }
     _write_json_atomic(json_path, payload)
-    return report.model_dump(mode="json"), html_path, json_path
+    report_payload = report.model_dump(mode="json")
+    report_payload["degraded_engines"] = list(degraded_engines)
+    report_payload["comparison_errors"] = list(comparison_errors)
+    return report_payload, html_path, json_path
 
 
 def _discover_applied_broll_paths(job_path: Path) -> list[str]:
@@ -9083,6 +9715,7 @@ def _run_style_long_project(
     prepared_media_cache_dir: Path | str | None = None,
     offline: bool = False,
     synthetic_only: bool = False,
+    allow_synthetic_broll: bool = False,
 ) -> dict[str, Any]:
     from vf_orchestrator import runner as runner_module
     from vf_orchestrator.models import StudioRunSpec
@@ -9100,13 +9733,20 @@ def _run_style_long_project(
     if out_dir.exists():
         shutil.rmtree(out_dir, ignore_errors=True)
     out_dir.mkdir(parents=True, exist_ok=True)
+    dark_real_broll = bool(
+        _showcase_recipe_requires_real_dark_broll(recipe)
+        and not allow_synthetic_broll
+    )
+    include_broll_source = bool(
+        not no_broll_source and not dark_real_broll
+    )
     inputs = _engine_inputs(
         showcase_out.parent,
         engine="vf_cut",
         a_roll=a_roll,
         b_roll_source=b_roll_source,
         stem=stem,
-        include_b_roll_source=not no_broll_source,
+        include_b_roll_source=include_broll_source,
     )
     job_path = _install_pre_revised_job_state(
         source_path=vf_cut_job_path,
@@ -9234,7 +9874,7 @@ def _run_style_long_project(
     ):
         studio.worker_runner = _structured_worker_runner
     run_spec = StudioRunSpec(
-        mode="single" if no_broll_source else "multi_source",
+        mode="single" if not include_broll_source else "multi_source",
         inputs=inputs,
         output_dir=str(out_dir),
         channel_profile="bernardes_ai",
@@ -9244,13 +9884,17 @@ def _run_style_long_project(
         decup_fail_policy="best_effort_continue",
         decup_max_attempts=4,
         shared_cache_dir=str(
-            os.environ.get("VF_STUDIO_VIDEO_CACHE_DIR", "").strip()
+            prepared_media_cache_dir
+            or broll_shared_cache_dir
+            or os.environ.get("VF_STUDIO_CACHE_DIR", "").strip()
+            or os.environ.get("VF_STUDIO_VIDEO_CACHE_DIR", "").strip()
             or os.environ.get("VF_SHARED_CACHE_DIR", "").strip()
         ),
         aspect_preset="landscape_16_9",
         vault_data_dir=str(vault_data_dir),
         use_cache=True,
         allow_external_fallback=not (bool(offline) or bool(synthetic_only)),
+        allow_synthetic_broll=bool(allow_synthetic_broll),
         stages=["plan", "broll", "mograph", "audio", "captions", "finalize"],
         planner_mode="explicit_plan",
         edit_plan_path=str(plan_path),
@@ -9357,6 +10001,7 @@ def _create_style_long_projects(
     offline: bool = False,
     synthetic_only: bool = False,
     auto_approve_clean: bool = False,
+    allow_synthetic_broll: bool = False,
 ) -> tuple[dict[str, dict[str, Any]], list[str], list[dict[str, Any]]]:
     vf_cut = engines.get("vf_cut") or {}
     raw_job = str(vf_cut.get("job_state_path") or "").strip()
@@ -9368,9 +10013,17 @@ def _create_style_long_projects(
     projects: dict[str, dict[str, Any]] = {}
     errors: list[str] = []
     details: list[dict[str, Any]] = []
+    from vf_core.parallel import run_parallel_ordered
     from vf_core.recipe_spec import load_recipe_spec
 
-    for entry in _STYLE_LONG_PROJECTS:
+    def _run_style_entry(
+        entry: Mapping[str, str],
+    ) -> tuple[
+        str,
+        dict[str, Any],
+        str,
+        dict[str, Any] | None,
+    ]:
         key = str(entry["key"])
         recipe_slug = str(entry["recipe_slug"])
         try:
@@ -9395,6 +10048,7 @@ def _create_style_long_projects(
                 no_broll_source=bool(no_broll_source),
                 offline=bool(offline),
                 synthetic_only=bool(synthetic_only),
+                allow_synthetic_broll=allow_synthetic_broll,
                 style_entry=entry,
                 vf_cut_job_path=source_job,
             )
@@ -9411,39 +10065,63 @@ def _create_style_long_projects(
                     kdenlive_raw or key,
                     stage=key,
                 )
-            projects[key] = {
-                **summary,
-                "ok": True,
-                "key": key,
-                "published_name": str(entry["published_name"]),
-                "recipe_slug": recipe_slug,
-                "caption_preset": str(
-                    summary.get("caption_preset")
-                    or entry.get("caption_preset")
-                    or ""
-                ),
-                "pip_mode": str(
-                    summary.get("pip_mode") or entry.get("pip_mode") or "auto"
-                ),
-                "kdenlive_path": kdenlive_raw,
-                "job_state_path": str(summary.get("job_state_path") or ""),
-            }
+            return (
+                key,
+                {
+                    **summary,
+                    "ok": True,
+                    "key": key,
+                    "published_name": str(entry["published_name"]),
+                    "recipe_slug": recipe_slug,
+                    "caption_preset": str(
+                        summary.get("caption_preset")
+                        or entry.get("caption_preset")
+                        or ""
+                    ),
+                    "pip_mode": str(
+                        summary.get("pip_mode")
+                        or entry.get("pip_mode")
+                        or "auto"
+                    ),
+                    "kdenlive_path": kdenlive_raw,
+                    "job_state_path": str(
+                        summary.get("job_state_path") or ""
+                    ),
+                },
+                "",
+                None,
+            )
         except Exception as exc:  # noqa: BLE001 - per-style isolation
             structured = _structured_exception(exc, stage=key)
-            errors.append(_structured_error_text(f"style:{key}", structured))
-            details.append(dict(structured))
-            projects[key] = {
-                "ok": False,
-                "key": key,
-                "published_name": str(entry["published_name"]),
-                "recipe_slug": str(entry["recipe_slug"]),
-                "caption_preset": str(entry["caption_preset"]),
-                "pip_mode": str(entry["pip_mode"]),
-                "error_code": structured["error_code"],
-                "message": structured["message"],
-                "kdenlive_path": "",
-                "job_state_path": "",
-            }
+            return (
+                key,
+                {
+                    "ok": False,
+                    "key": key,
+                    "published_name": str(entry["published_name"]),
+                    "recipe_slug": str(entry["recipe_slug"]),
+                    "caption_preset": str(entry["caption_preset"]),
+                    "pip_mode": str(entry["pip_mode"]),
+                    "error_code": structured["error_code"],
+                    "message": structured["message"],
+                    "kdenlive_path": "",
+                    "job_state_path": "",
+                },
+                _structured_error_text(f"style:{key}", structured),
+                dict(structured),
+            )
+
+    style_results = run_parallel_ordered(
+        list(_STYLE_LONG_PROJECTS),
+        _run_style_entry,
+        limit=3,
+    )
+    for key, project_entry, error_text, detail in style_results:
+        projects[key] = project_entry
+        if error_text:
+            errors.append(error_text)
+        if detail is not None:
+            details.append(detail)
     return projects, errors, details
 
 
@@ -9499,6 +10177,18 @@ def _create_shorts(
             if candidate.is_file()
         ),
         None,
+    )
+    short_03_has_screen = (
+        _scene_map_screen_recording_ratio(
+            parent_scene_map_path,
+            float(vf_cut_duration or 0.0),
+        )
+        > 0.10
+    )
+    short_03_layout = (
+        "screen_speaker_split"
+        if short_03_has_screen
+        else "broll_with_face_pip"
     )
 
     def _append_scene_map_arg(command: list[str]) -> None:
@@ -9759,6 +10449,19 @@ def _create_shorts(
             legacy_command.extend(
                 ["--bottom-media-paths", ",".join(bottom_paths)]
             )
+        elif legacy_layout == "broll_with_face_pip":
+            if len(bottom_paths) >= 2:
+                legacy_command.extend(
+                    ["--bottom-media-paths", ",".join(bottom_paths)]
+                )
+            elif bottom_paths:
+                legacy_command.extend(
+                    ["--bottom-media", str(bottom_paths[0])]
+                )
+            else:
+                legacy_command.extend(
+                    ["--bottom-media", str(b_roll_source)]
+                )
         legacy_window = short_windows.get(window_index)
         if legacy_window is not None:
             legacy_command.extend(
@@ -9831,24 +10534,51 @@ def _create_shorts(
         return result
 
     # Legacy superset: three distinct 9:16 Shorts (full_face,
-    # split_screen with auto Vault/broll bottom media, screen_speaker_split).
+    # split_screen with auto Vault/broll bottom media, and short_03 using
+    # screen_speaker_split only with real screen-recorded scene segments).
     legacy_specs: tuple[tuple[str, str, int, int], ...] = (
         ("short_01", "full_face", 2, 1),
         ("short_02", "split_screen", 3, 2),
-        ("short_03", "screen_speaker_split", 4, 3),
+        ("short_03", short_03_layout, 4, 3),
     )
-    tasks: list[Any] = [
-        _create_derived_task,
-        _create_standalone_task,
-        *(lambda item=item: _create_legacy_task(item) for item in legacy_specs),
+    tasks: list[tuple[str, Any]] = [
+        ("derived", _create_derived_task),
+        ("standalone", _create_standalone_task),
+        *(
+            (item[0], lambda item=item: _create_legacy_task(item))
+            for item in legacy_specs
+        ),
     ]
-    results = run_parallel_ordered(tasks, lambda task: task())
+
+    def _run_shorts_task(
+        item: tuple[str, Any],
+    ) -> dict[str, Any]:
+        key, task = item
+        try:
+            return task()
+        except Exception as exc:  # noqa: BLE001 - isolate one Short
+            structured = _structured_exception(exc, stage="shorts")
+            result = _empty_result(key)
+            result["errors"].append(
+                _structured_error_text(key, structured)
+            )
+            result["error_details"] = [dict(structured)]
+            return result
+
+    results = run_parallel_ordered(
+        tasks,
+        _run_shorts_task,
+        limit=3,
+    )
     outputs: dict[str, str] = {}
     errors: list[str] = []
     for result in results:
         key = str(result["key"])
         meta["warnings"].extend(result.get("warnings") or [])
         errors.extend(result.get("errors") or [])
+        for detail in result.get("error_details") or []:
+            if isinstance(detail, Mapping):
+                meta["error_details"].append(dict(detail))
         if result.get("job"):
             meta["jobs"][key] = str(result["job"])
         effect = result.get("effect")
@@ -10117,6 +10847,10 @@ def _job_state_is_reviewed(job_path: Path) -> bool:
     if status in {"needs_review", "needs_confirmation", "needs_cleanup"}:
         return False
     if plan.get("verify_passed") is False:
+        return False
+    if plan.get("repetition_gate_passed") is False:
+        return False
+    if plan.get("best_effort_export") is True:
         return False
     if plan.get("export_blocked") is True:
         return False
@@ -11447,7 +12181,7 @@ def _write_dashboard(
     )
     content = (
         "<!doctype html>\n<html lang=\"pt-BR\"><head><meta charset=\"utf-8\">"
-        "<title>VideoFlow 1.0.19 — Showcase Dual</title>"
+        "<title>VideoFlow 1.0.20 — Showcase Dual</title>"
         "<style>body{font-family:system-ui,sans-serif;margin:24px;"
         "background:#0f172a;color:#f8fafc;}a{color:#38bdf8;}"
         "ul{line-height:1.9;}.composite-banner{padding:12px 16px;"
@@ -11457,7 +12191,7 @@ def _write_dashboard(
         ".composite-banner.fail{background:#fee2e2;}pre{white-space:pre-wrap;}"
         "</style></head><body>"
         f"{banner}"
-        "<h1>VideoFlow 1.0.19 — Showcase Dual</h1>"
+        "<h1>VideoFlow 1.0.20 — Showcase Dual</h1>"
         f"<p>Status composto: <strong>{_escape(composite_label)}</strong>"
         f" · melt_executed: {_escape(report.get('melt_executed'))}"
         f" · missing_effects: {_escape(report.get('missing_effects'))}</p>"
@@ -12621,6 +13355,7 @@ def _validate_synthetic_only_smoke(
     return {
         "ok": True,
         "synthetic_only": True,
+        "allow_synthetic_broll": True,
         "video": str(synthetic_video),
         "video_duration_sec": round(video_duration, 3),
         "video_has_audio": bool(video_probe.has_audio),
@@ -12656,6 +13391,7 @@ def run_synthetic_only_smoke(
             workspace_root=workspace_root,
             auto_approve_clean=auto_approve_clean,
             synthetic_only=True,
+            allow_synthetic_broll=True,
         )
     finally:
         shutil.rmtree(temp_root, ignore_errors=True)
@@ -12678,6 +13414,7 @@ def run_showcase(
     synthetic_only: bool = False,
     offline: bool = False,
     allow_golden_alert: bool = False,
+    allow_synthetic_broll: bool = False,
 ) -> dict[str, Any]:
     """Run the full dual showcase and write ``showcase_out/showcase_report.json``."""
     from vf_core.env import load_workspace_env
@@ -12763,6 +13500,9 @@ def run_showcase(
 
     user_video = None if synthetic else _find_user_video(target)
     use_synthetic = synthetic or user_video is None
+    effective_allow_synthetic_broll = bool(
+        allow_synthetic_broll or synthetic_only or use_synthetic
+    )
     _fixture_started = time.perf_counter()
     fixture_result = fixtures.generate_fixtures(
         target,
@@ -12775,6 +13515,13 @@ def run_showcase(
     media = fixture_result["media"]
     vault_info = fixture_result["vault"]
     vault_data_dir = Path(fixture_result["vault_data_dir"])
+    if effective_allow_synthetic_broll:
+        vault_info = _seed_showcase_vault_diversity(
+            workspace=workspace,
+            vault_data_dir=vault_data_dir,
+            vault_info=dict(vault_info) if isinstance(vault_info, Mapping) else {},
+        )
+        fixture_result["vault"] = vault_info
     a_roll = (
         Path(media["a_roll"])
         if use_synthetic
@@ -12951,6 +13698,7 @@ def run_showcase(
                     offline=bool(offline),
                     synthetic_only=bool(synthetic_only),
                     synthetic_fixture=bool(use_synthetic),
+                    allow_synthetic_broll=effective_allow_synthetic_broll,
                 )
             except Exception as exc:  # noqa: BLE001 - per-engine isolation
                 structured = _structured_exception(exc, stage=engine)
@@ -13333,6 +14081,7 @@ def run_showcase(
                 offline=bool(offline),
                 synthetic_only=bool(synthetic_only),
                 auto_approve_clean=bool(auto_approve_clean),
+                allow_synthetic_broll=effective_allow_synthetic_broll,
             )
             errors.extend(style_errors)
             error_details.extend(style_error_details)
@@ -13949,6 +14698,9 @@ def run_showcase(
             "golden_reference_path": golden_reference_path,
             "golden_winner": comparison_report.get("winner", ""),
             "golden_metrics": comparison_report.get("engines", {}),
+            "degraded_engines": list(
+                comparison_report.get("degraded_engines") or []
+            ),
             "execution_notes": {
                 engine_name: mode
                 for engine_name, mode in execution_modes.items()

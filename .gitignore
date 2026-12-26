@@ -21,8 +21,12 @@ data/
 _dados/
 _vf_cache/
 _decup_cache/
+_cache/
 prepared_broll/
 PLANO_*.md
+docs/repomix-*.md
+*.tmp
+*.part
 run_summary.json
 run_metrics.json
 studio_batch_report.json

@@ -429,12 +429,13 @@ def test_apply_audio_cumulative_envelope_no_mp4(
     assert manifest.meta["target_lufs"] == -16.0
     music_entries = [asset for asset in manifest.assets if asset.kind == "music"]
     sfx_entries = [asset for asset in manifest.assets if asset.kind == "sfx"]
-    assert len(music_entries) == 2
+    assert len(music_entries) == 1
     assert len(sfx_entries) == 1
     for entry in music_entries:
         assert Path(entry.path).is_file()
+        assert Path(entry.path).name.endswith("_tiled.wav")
         assert entry.meta["volume_keyframes"]
-        assert entry.meta["asset_duration_frames"] == 90
+        assert entry.meta["asset_duration_frames"] >= 180
     assert sfx_entries[0].meta["gain_db"] == -10.0
     for entry in music_entries:
         prepared_lufs, _tp = measure_loudness(Path(entry.path))

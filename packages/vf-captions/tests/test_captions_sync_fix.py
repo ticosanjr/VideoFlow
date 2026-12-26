@@ -2275,3 +2275,367 @@ def test_aligner_cache_key_isolates_different_source_videos(tmp_path: Path) -> N
         cache_dir=cache_dir,
     )
     assert calls["align"] == 2
+
+
+def _caption_job_fixture(
+    tmp_path: Path,
+    transcript: EditedTranscript,
+    *,
+    name: str,
+    cut_aligned_words_path: str = "",
+    manifests: dict[str, str] | None = None,
+) -> tuple[Path, Path]:
+    from vf_core.contracts import JobState, write_json_atomic
+    from vf_core.envelope import BaseTimeline
+    from vf_core.kdenlive import (
+        KdenliveAsset,
+        KdenliveClipItem,
+        KdenliveProfile,
+        KdenliveTrackSpec,
+    )
+
+    work = tmp_path / name
+    work.mkdir(parents=True, exist_ok=True)
+    video = work / "source.mp4"
+    video.write_bytes(b"fake video for captions pipeline")
+    frames = max(1, int(round(transcript.edited_duration_sec * 30)))
+    profile = KdenliveProfile(
+        width=transcript.width,
+        height=transcript.height,
+        fps_num=30,
+        fps_den=1,
+    )
+    clip = KdenliveClipItem(
+        asset_id="source",
+        timeline_in_frame=0,
+        source_in_frame=0,
+        duration_frames=frames,
+        av_group_key="cut-1",
+    )
+    base = BaseTimeline(
+        source_video=str(video.resolve()),
+        edited_duration_sec=transcript.edited_duration_sec,
+        profile=profile,
+        assets=[
+            KdenliveAsset(
+                asset_id="source",
+                path=str(video.resolve()),
+                kind="video",
+                duration_frames=frames,
+                width=transcript.width,
+                height=transcript.height,
+                fps_num=30,
+                fps_den=1,
+            )
+        ],
+        tracks=[
+            KdenliveTrackSpec(name="A1", kind="audio", clips=[clip]),
+            KdenliveTrackSpec(name="V1", kind="video", clips=[clip]),
+        ],
+    )
+    base_path = work / "base_timeline.json"
+    write_json_atomic(base_path, base)
+    transcript = transcript.model_copy(
+        update={"source_video": str(video.resolve())}
+    )
+    transcript_path = work / "edited_transcript.json"
+    write_json_atomic(transcript_path, transcript)
+    job = JobState(
+        job_id=name,
+        project_dir=str(work),
+        source_video=str(video.resolve()),
+        base_video="",
+        base_timeline_path=str(base_path.resolve()),
+        edited_transcript_path=str(transcript_path.resolve()),
+        cut_aligned_words_path=cut_aligned_words_path,
+        completed_stages=["cut"],
+        manifests=dict(manifests or {}),
+    )
+    job_path = work / "job_state.json"
+    write_json_atomic(job_path, job)
+    return work, job_path
+
+
+@pytest.mark.parametrize("subdir", ["decup_work", "state"])
+def test_pipeline_reuses_mms_aligned_words_without_ctc(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    subdir: str,
+) -> None:
+    from vf_captions import aligner as aligner_module
+    from vf_captions.pipeline import generate_captions_project
+
+    transcript = _transcript(
+        [("um", 1.0, 1.2), ("dois", 1.2, 1.4)],
+        sentence_start=1.0,
+        sentence_end=1.6,
+        duration=2.0,
+    )
+    work, job_path = _caption_job_fixture(
+        tmp_path,
+        transcript,
+        name=f"mms-{subdir}",
+    )
+    decup_dir = work / subdir
+    decup_dir.mkdir(parents=True, exist_ok=True)
+    (decup_dir / "mms_aligned_words.json").write_text(
+        json.dumps(
+            {
+                "version": "6.0",
+                "backend": "mms_fa",
+                "signature": "sig-test",
+                "words": [
+                    {
+                        "word_id": 0,
+                        "clip_id": 0,
+                        "index_in_clip": 0,
+                        "text": "um",
+                        "norm_text": "um",
+                        "phonetic_start_sample": 48000,
+                        "phonetic_end_sample": 57600,
+                        "acoustic_start_sample": 48000,
+                        "acoustic_end_sample": 57600,
+                    },
+                    {
+                        "word_id": 1,
+                        "clip_id": 0,
+                        "index_in_clip": 1,
+                        "text": "dois",
+                        "norm_text": "dois",
+                        "phonetic_start_sample": 57600,
+                        "phonetic_end_sample": 67200,
+                        "acoustic_start_sample": 57600,
+                        "acoustic_end_sample": 67200,
+                    },
+                ],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    def exploding_loader(*_args: object, **_kwargs: object) -> object:
+        raise AssertionError("CTC model must not load for mms_aligned_words reuse")
+
+    monkeypatch.setattr(
+        aligner_module,
+        "_load_default_aligner",
+        exploding_loader,
+    )
+    result = generate_captions_project(
+        output_dir=tmp_path / f"mms-out-{subdir}",
+        job_state_path=job_path,
+        caption_mode="full",
+        align_words="auto",
+    )
+    assert result.alignment_applied is True
+    assert result.reused_cut_alignments >= 1
+    assert result.reuse_reason == "ok"
+    assert result.reused_cut_words_count == 2
+
+
+def test_pipeline_inherits_text_corrections_from_cut_manifest(
+    tmp_path: Path,
+) -> None:
+    from vf_core.contracts import JobState, read_json_model, write_json_atomic
+
+    from vf_captions.pipeline import generate_captions_project
+
+    transcript = _transcript(
+        [("Semaltman", 0.0, 0.5), ("apresentou", 0.5, 1.0)],
+        sentence_start=0.0,
+        sentence_end=1.2,
+        duration=2.0,
+    )
+    work, job_path = _caption_job_fixture(
+        tmp_path,
+        transcript,
+        name="manifest-cut-corrections",
+    )
+    manifest_path = work / "manifests" / "cut.json"
+    manifest_path.parent.mkdir(parents=True, exist_ok=True)
+    manifest_path.write_text(
+        json.dumps(
+            {"text_corrections": {"Semaltman": "Sam Altman"}},
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    job = read_json_model(job_path, JobState).model_copy(
+        update={"manifests": {"cut": str(manifest_path.resolve())}}
+    )
+    write_json_atomic(job_path, job)
+    result = generate_captions_project(
+        output_dir=tmp_path / "manifest-cut-out",
+        job_state_path=job_path,
+        caption_mode="full",
+        align_words="off",
+    )
+    ass_text = Path(result.ass_path).read_text(encoding="utf-8")
+    cleaned = __import__("re").sub(r"\{[^}]*\}", "", ass_text)
+    assert "Sam Altman" in cleaned
+    assert "Semaltman" not in cleaned
+
+
+def test_quantize_and_render_ass_have_zero_overlap_and_positive_duration() -> None:
+    from vf_captions.ass_writer import _quantize_events
+    from vf_captions.models import CaptionChunk, CaptionWordTiming
+    from vf_captions.presets import resolve_preset
+
+    quantized = _quantize_events(
+        [
+            (0.80, 1.55, "style", "b"),
+            (0.50, 1.20, "style", "a"),
+            (0.50, 1.26, "style", "c"),
+        ]
+    )
+    rows = [(int(round(start * 100)), int(round(end * 100))) for start, end, _s, _t in quantized]
+    assert rows == sorted(rows, key=lambda item: item[0])
+    for start_cs, end_cs in rows:
+        assert end_cs > start_cs
+    for (_prev_start, prev_end), (start, _end) in zip(
+        rows,
+        rows[1:],
+        strict=False,
+    ):
+        assert prev_end <= start
+
+    preset = resolve_preset("editorial_gold", 1920, 1080)
+    chunks = [
+        CaptionChunk(
+            words=[
+                CaptionWordTiming(
+                    text="um",
+                    start_sec=0.5,
+                    end_sec=1.20,
+                    line_index=0,
+                )
+            ],
+            start_sec=0.5,
+            end_sec=1.20,
+            preset=preset,
+        ),
+        CaptionChunk(
+            words=[
+                CaptionWordTiming(
+                    text="dois",
+                    start_sec=1.19,
+                    end_sec=1.80,
+                    line_index=0,
+                )
+            ],
+            start_sec=1.19,
+            end_sec=1.80,
+            preset=preset,
+        ),
+    ]
+    rows = _ass_times_cs(render_ass(chunks))
+    assert len(rows) >= 2
+    assert rows == sorted(rows, key=lambda item: item[0])
+    for start_cs, end_cs in rows:
+        assert end_cs > start_cs
+    for (_prev_start, prev_end), (start, _end) in zip(
+        rows,
+        rows[1:],
+        strict=False,
+    ):
+        assert prev_end <= start
+
+
+def test_chunker_rebalances_orphan_short_line_with_previous_line() -> None:
+    transcript = _transcript(
+        [
+            ("primeira", 0.0, 0.4),
+            ("palavra", 0.4, 0.8),
+            ("de", 0.8, 1.0),
+        ],
+        sentence_start=0.0,
+        sentence_end=1.0,
+        duration=1.5,
+    )
+    chunks = build_caption_chunks(
+        transcript,
+        [{"start_sec": 0.0, "end_sec": 1.5}],
+        preset="yt_clean",
+        max_words_per_line=2,
+        max_lines=2,
+        tail_linger_sec=0.0,
+    )
+    assert chunks
+    for chunk in chunks:
+        lines: dict[int, list[str]] = {}
+        for word in chunk.words:
+            lines.setdefault(word.line_index, []).append(word.text)
+        for texts in lines.values():
+            joined = " ".join(texts)
+            visible = joined.strip(".,;:!?…\"'()[]{}")
+            assert len(visible) > 2, f"orphan line: {joined!r}"
+            assert len(joined) <= 42
+
+    single_previous_transcript = _transcript(
+        [
+            ("texto", 0.0, 0.4),
+            ("e", 0.4, 0.6),
+        ],
+        sentence_start=0.0,
+        sentence_end=0.6,
+        duration=1.0,
+    )
+    merged_chunks = build_caption_chunks(
+        single_previous_transcript,
+        [{"start_sec": 0.0, "end_sec": 1.0}],
+        preset="yt_clean",
+        max_words_per_line=1,
+        max_lines=2,
+        tail_linger_sec=0.0,
+    )
+    merged_lines = {
+        word.line_index
+        for chunk in merged_chunks
+        for word in chunk.words
+    }
+    assert len(merged_lines) == 1
+
+
+def test_chunker_enforces_min_word_duration_without_overlapping_next() -> None:
+    transcript = _transcript(
+        [
+            ("a", 0.0, 0.01),
+            ("b", 0.30, 0.32),
+        ],
+        sentence_start=0.0,
+        sentence_end=0.32,
+        duration=0.6,
+    )
+    chunks = build_caption_chunks(
+        transcript,
+        [{"start_sec": 0.0, "end_sec": 0.6}],
+        preset="yt_clean",
+        tail_linger_sec=0.0,
+    )
+    words = [word for chunk in chunks for word in chunk.words]
+    assert len(words) == 2
+    first, second = words
+    assert first.end_sec - first.start_sec >= 0.12 - 1e-6
+    assert first.end_sec <= second.start_sec
+    assert second.end_sec - second.start_sec >= 0.12 - 1e-6
+
+    tight_transcript = _transcript(
+        [
+            ("a", 0.0, 0.01),
+            ("b", 0.05, 0.06),
+        ],
+        sentence_start=0.0,
+        sentence_end=0.06,
+        duration=0.3,
+    )
+    tight_chunks = build_caption_chunks(
+        tight_transcript,
+        [{"start_sec": 0.0, "end_sec": 0.3}],
+        preset="yt_clean",
+        tail_linger_sec=0.0,
+    )
+    tight_words = [word for chunk in tight_chunks for word in chunk.words]
+    assert len(tight_words) == 2
+    assert tight_words[0].end_sec <= tight_words[1].start_sec
+    assert tight_words[1].end_sec > tight_words[1].start_sec

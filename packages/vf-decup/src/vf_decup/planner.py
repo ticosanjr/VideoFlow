@@ -18,7 +18,10 @@ from vf_core.decup_guards import (
     DEFAULT_MAX_SILENCE_MS,
     DEFAULT_WORD_PAD_MS,
     SOURCE_WORD_GUARD_MS,
+    detect_phrase_repetitions,
+    excise_unaligned_acoustic_bursts,
     guard_unique_word_recall,
+    is_cough_or_vocal_noise_clip,
     split_internal_silences,
 )
 from vf_core.video_cache import compute_video_fingerprint
@@ -46,8 +49,10 @@ from .graph import (
     _ordinals_match,
     _tokens,
     _word_token,
+    clip_has_active_internal_stutter,
     opening_retake_is_proven,
     retake_content_preserved,
+    sanitize_internal_stutter_flags,
     should_protect_content_node,
 )
 from .media import load_wav_16k_float32, probe_gap_visual_motion
@@ -76,7 +81,8 @@ from .models import (
 )
 
 FRAME_THIRTY_MS_SAMPLES = 30 * (SAMPLE_RATE // 1000)
-COARTICULATION_FADE_MIN_MS = 10
+COARTICULATION_FADE_MIN_MS = 15
+BOUNDARY_ECHO_FADE_MIN_MS = 15
 DEAD_TAIL_FADE_MS = 15
 DEAD_SILENCE_FADE_MS = 15
 DEAD_SILENCE_EDGE_MARGIN_MS = 80
@@ -590,6 +596,7 @@ def _load_work(work: Path) -> tuple[MediaInfo, WordGraph, np.ndarray, np.ndarray
         graph = WordGraph.model_validate_json(
             graph_path.read_text(encoding="utf-8-sig")
         )
+        sanitize_internal_stutter_flags(graph.words, graph.clips)
     except (OSError, ValueError) as exc:
         raise PlannerError(f"invalid work directory metadata: {exc}") from exc
 
@@ -1172,6 +1179,94 @@ def _apply_dead_silence_fades(
                 )
 
 
+def _apply_boundary_echo_fades(
+    segments: Sequence[CutSegment],
+    word_nodes: Sequence[WordNode],
+    auto_applied_actions: Sequence[Mapping[str, object]],
+) -> list[CutSegment]:
+    if not segments:
+        return list(segments)
+    echo_word_ids: set[int] = set()
+    for entry in auto_applied_actions:
+        if not isinstance(entry, Mapping):
+            continue
+        if entry.get("kind") != "short_boundary_echo":
+            continue
+        word_id = entry.get("word_id")
+        if isinstance(word_id, int) and not isinstance(word_id, bool):
+            echo_word_ids.add(word_id)
+    if not echo_word_ids:
+        return list(segments)
+    words_by_id = {int(word.word_id): word for word in word_nodes}
+    minimum_fade = _ms_to_samples(BOUNDARY_ECHO_FADE_MIN_MS)
+    updated = list(segments)
+    for word_id in sorted(echo_word_ids):
+        word = words_by_id.get(word_id)
+        if word is None or not word.dropped:
+            continue
+        start = int(word.acoustic_start_sample)
+        end = int(word.acoustic_end_sample)
+        before = [
+            (index, segment)
+            for index, segment in enumerate(updated)
+            if segment.audio_source_out_sample <= start
+        ]
+        if before:
+            index, segment = max(
+                before,
+                key=lambda pair: pair[1].audio_source_out_sample,
+            )
+            duration = (
+                segment.audio_source_out_sample
+                - segment.audio_source_in_sample
+            )
+            limit = max(0, duration - 1 - segment.fade_in_samples)
+            fade_out = min(
+                max(segment.fade_out_samples, minimum_fade),
+                limit,
+            )
+            if (
+                fade_out != segment.fade_out_samples
+                or not segment.force_fade_out
+            ):
+                updated[index] = segment.model_copy(
+                    update={
+                        "fade_out_samples": fade_out,
+                        "force_fade_out": True,
+                    }
+                )
+        after = [
+            (index, segment)
+            for index, segment in enumerate(updated)
+            if segment.audio_source_in_sample >= end
+        ]
+        if after:
+            index, segment = min(
+                after,
+                key=lambda pair: pair[1].audio_source_in_sample,
+            )
+            duration = (
+                segment.audio_source_out_sample
+                - segment.audio_source_in_sample
+            )
+            limit = max(0, duration - 1 - segment.fade_out_samples)
+            fade_in = min(
+                max(segment.fade_in_samples, minimum_fade),
+                limit,
+            )
+            if (
+                fade_in != segment.fade_in_samples
+                or not segment.force_fade_in
+            ):
+                updated[index] = segment.model_copy(
+                    update={
+                        "fade_in_samples": fade_in,
+                        "force_fade_in": True,
+                    }
+                )
+    return updated
+
+
 def _clip_words(
     word_nodes: Sequence[WordNode],
 ) -> dict[int, list[WordNode]]:
@@ -1329,6 +1424,26 @@ def _auto_drop_retakes(
         (clip for clip in clips if clip.kind == "speech"),
         key=lambda item: item.start_sample,
     )
+    phrase_keep_by_drop: dict[int, set[int]] = {}
+    for finding in detect_phrase_repetitions(
+        speech_clips,
+        max_clip_distance=4,
+        max_window_sec=45.0,
+        min_similarity=0.65,
+    ):
+        if finding.get("action_type") != "drop":
+            continue
+        if max(
+            float(finding.get("similarity") or 0.0),
+            float(finding.get("containment") or 0.0),
+        ) < 0.65:
+            continue
+        keep_id = finding.get("keep_clip_id")
+        if not isinstance(keep_id, int) or isinstance(keep_id, bool):
+            continue
+        for raw_drop in finding.get("drop_clip_ids") or []:
+            if isinstance(raw_drop, int) and not isinstance(raw_drop, bool):
+                phrase_keep_by_drop.setdefault(raw_drop, set()).add(keep_id)
     tokens_by_clip: dict[int, list[str]] = {}
     for clip in speech_clips:
         tokens_by_clip[clip.clip_id] = [
@@ -1379,6 +1494,7 @@ def _auto_drop_retakes(
         if clip.retake_group is not None:
             groups.setdefault(clip.retake_group, []).append(clip)
     dropped_clips = 0
+    phrase_bypass_ids: set[int] = set()
     pending_word_ids: dict[int, list[int]] = {}
     pending_clips: dict[int, AtomicClip] = {}
     for group_clips in groups.values():
@@ -1393,16 +1509,20 @@ def _auto_drop_retakes(
             for word_id in last_word_ids
             for token in _word_text_tokens(word_nodes[word_id])
         ]
-        if len(last_tokens) < 5:
-            continue
         for clip in group_clips[:-1]:
             if clip.clip_id in keep_clip_ids or clip.clip_id in protected:
+                continue
+            phrase_proven = last_clip.clip_id in phrase_keep_by_drop.get(
+                clip.clip_id,
+                set(),
+            )
+            if not phrase_proven and len(last_tokens) < 5:
                 continue
             is_opening_clip = (
                 opening_clip_id is not None
                 and clip.clip_id == opening_clip_id
             )
-            if is_opening_clip:
+            if is_opening_clip and not phrase_proven:
                 if not opening_retake_is_proven(
                     opening_tokens,
                     last_tokens,
@@ -1420,10 +1540,13 @@ def _auto_drop_retakes(
                 for word_id in clip_word_ids
                 for token in _word_text_tokens(word_nodes[word_id])
             ]
-            if len(clip_tokens) < 5:
+            if not phrase_proven and len(clip_tokens) < 5:
                 continue
-            if not (
-                aggressiveness == "balanced" and is_opening_clip
+            if (
+                not phrase_proven
+                and not (
+                    aggressiveness == "balanced" and is_opening_clip
+                )
             ):
                 ratio = SequenceMatcher(
                     None,
@@ -1495,6 +1618,8 @@ def _auto_drop_retakes(
                     dropped_word_ids.append(word_id)
             pending_word_ids[clip.clip_id] = dropped_word_ids
             pending_clips[clip.clip_id] = clip
+            if phrase_proven:
+                phrase_bypass_ids.add(clip.clip_id)
             dropped_clips += 1
     if pending_clips:
 
@@ -1556,7 +1681,11 @@ def _auto_drop_retakes(
         recall_result = guard_unique_word_recall(
             kept_proxies,
             dropped_proxies,
-            bypass_clip_ids=bypass_clip_ids,
+            bypass_clip_ids=tuple(
+                dict.fromkeys(
+                    [*bypass_clip_ids, *sorted(phrase_bypass_ids)]
+                )
+            ),
         )
         reverted_ids = {
             int(clip_id)
@@ -3306,10 +3435,143 @@ def _span_has_single_clip(words: Sequence[WordNode]) -> bool:
     return len(set(clip_ids)) == 1
 
 
-def _detect_residual_repetitions(
+def _removed_tokens_covered_by_remaining(
+    removed_words: Sequence[WordNode],
+    all_words: Sequence[WordNode],
+) -> bool:
+    removed_tokens = [
+        token
+        for word in removed_words
+        for token in [_word_token(word)]
+        if token
+    ]
+    if not removed_tokens:
+        return False
+    removed_ids = {int(word.word_id) for word in removed_words}
+    reference_tokens = {
+        token
+        for word in all_words
+        if not word.dropped and int(word.word_id) not in removed_ids
+        for token in [_word_token(word)]
+        if token
+    }
+    return all(token in reference_tokens for token in removed_tokens)
+
+
+def _detect_boundary_echo_residuals(
     kept_words: Sequence[WordNode],
 ) -> list[ResidualRepetition]:
+    groups: dict[int, list[WordNode]] = {}
+    for word in kept_words:
+        groups.setdefault(int(word.clip_id), []).append(word)
+    ordered_groups = sorted(
+        groups.items(),
+        key=lambda item: (
+            min(word.acoustic_start_sample for word in item[1]),
+            item[0],
+        ),
+    )
     residuals: list[ResidualRepetition] = []
+    for index in range(len(ordered_groups) - 1):
+        left_id, left_words = ordered_groups[index]
+        right_id, right_words = ordered_groups[index + 1]
+        if left_id == right_id or not left_words or not right_words:
+            continue
+        right_start = min(word.acoustic_start_sample for word in right_words)
+        left_end = max(word.acoustic_end_sample for word in left_words)
+        if right_start - left_end > 8 * SAMPLE_RATE:
+            continue
+        left_tokens = [_word_token(word) for word in left_words]
+        right_tokens = [_word_token(word) for word in right_words]
+        max_span = min(len(left_tokens), len(right_tokens), 8)
+        matched = 0
+        for span in range(max_span, 0, -1):
+            if left_tokens[-span:] == right_tokens[:span]:
+                matched = span
+                break
+        if matched <= 0 or matched >= len(right_tokens):
+            continue
+        if matched == len(left_tokens) and matched == len(right_tokens):
+            continue
+        left_span_tokens = left_tokens[-matched:]
+        short_truncated_fragment = bool(
+            len(left_tokens) <= 2
+            and matched == len(left_tokens)
+            and matched < len(right_tokens)
+            and right_start - left_end <= 3 * SAMPLE_RATE
+        )
+        if not short_truncated_fragment:
+            if not any(
+                token and token not in STOPWORDS and len(token) >= 3
+                for token in left_span_tokens
+            ):
+                continue
+            if matched == 1 and (
+                left_span_tokens[0] in STOPWORDS
+                or len(left_span_tokens[0]) < 3
+            ):
+                continue
+        left_span_words = left_words[-matched:]
+        removed_ids = {int(word.word_id) for word in left_span_words}
+        covered = _removed_tokens_covered_by_remaining(
+            left_span_words,
+            kept_words,
+        )
+        action: dict[str, object] = {
+            "action": "drop_words",
+            "word_ids": sorted(removed_ids),
+            "reason": "short_boundary_echo",
+            "force_fade_ms": BOUNDARY_ECHO_FADE_MIN_MS,
+        }
+        if covered:
+            action["bypass_unique_word_recall"] = True
+            action["bypass_clip_ids"] = [left_id]
+        residuals.append(
+            ResidualRepetition(
+                kind="short_boundary_echo",
+                sentence_ids=sorted({left_id, right_id}),
+                word_refs=[_word_ref(word) for word in left_span_words],
+                snippet=_snippet(left_span_words),
+                similarity=1.0,
+                suggested_action=action,
+            )
+        )
+    return residuals
+
+
+def _with_covered_bypass(
+    action: dict[str, object],
+    removed_words: Sequence[WordNode],
+    kept_words: Sequence[WordNode],
+) -> dict[str, object]:
+    if not removed_words:
+        return action
+    if not _removed_tokens_covered_by_remaining(removed_words, kept_words):
+        return action
+    action = dict(action)
+    action["bypass_unique_word_recall"] = True
+    action["bypass_clip_ids"] = sorted(
+        {int(word.clip_id) for word in removed_words}
+    )
+    return action
+
+
+def _detect_residual_repetitions(
+    kept_words: Sequence[WordNode],
+    clips: Sequence[AtomicClip] | None = None,
+) -> list[ResidualRepetition]:
+    residuals: list[ResidualRepetition] = []
+    boundary_echoes = _detect_boundary_echo_residuals(kept_words)
+    echo_pairs = {
+        tuple(sorted(residual.sentence_ids))
+        for residual in boundary_echoes
+    }
+    boundary_echo_word_ids = {
+        int(word_id)
+        for residual in boundary_echoes
+        for word_id in ((residual.suggested_action or {}).get("word_ids") or [])
+        if isinstance(word_id, int) and not isinstance(word_id, bool)
+    }
     if len(kept_words) >= 2:
         for left, right in zip(kept_words, kept_words[1:], strict=False):
             left_token = _word_token(left)
@@ -3318,6 +3580,11 @@ def _detect_residual_repetitions(
                 continue
             if left_token in STUTTER_STOPLIST:
                 continue
+            echo_pair = tuple(sorted({left.clip_id, right.clip_id}))
+            if left.clip_id != right.clip_id and echo_pair in echo_pairs:
+                continue
+            if int(right.word_id) in boundary_echo_word_ids:
+                continue
             residuals.append(
                 ResidualRepetition(
                     kind="consecutive_word",
@@ -3325,11 +3592,15 @@ def _detect_residual_repetitions(
                     word_refs=[_word_ref(left), _word_ref(right)],
                     snippet=_snippet([left, right]),
                     similarity=1.0,
-                    suggested_action={
-                        "action": "drop_words",
-                        "word_ids": [right.word_id],
-                        "reason": "consecutive_stutter",
-                    },
+                    suggested_action=_with_covered_bypass(
+                        {
+                            "action": "drop_words",
+                            "word_ids": [right.word_id],
+                            "reason": "consecutive_stutter",
+                        },
+                        [right],
+                        kept_words,
+                    ),
                 )
             )
 
@@ -3367,11 +3638,15 @@ def _detect_residual_repetitions(
                     word_refs=[_word_ref(word) for word in right_words],
                     snippet=_snippet(right_words),
                     similarity=1.0,
-                    suggested_action={
-                        "action": "drop_words",
-                        "word_ids": [word.word_id for word in right_words],
-                        "reason": "ngram_repeat",
-                    },
+                    suggested_action=_with_covered_bypass(
+                        {
+                            "action": "drop_words",
+                            "word_ids": [word.word_id for word in right_words],
+                            "reason": "ngram_repeat",
+                        },
+                        right_words,
+                        kept_words,
+                    ),
                 )
             )
 
@@ -3425,11 +3700,15 @@ def _detect_residual_repetitions(
                     ],
                     snippet=_snippet(right_words),
                     similarity=1.0,
-                    suggested_action={
-                        "action": "drop_words",
-                        "word_ids": [word.word_id for word in left_words],
-                        "reason": "internal_restart",
-                    },
+                    suggested_action=_with_covered_bypass(
+                        {
+                            "action": "drop_words",
+                            "word_ids": [word.word_id for word in left_words],
+                            "reason": "internal_restart",
+                        },
+                        left_words,
+                        kept_words,
+                    ),
                 )
             )
             break
@@ -3457,6 +3736,11 @@ def _detect_residual_repetitions(
                 > max_time
             ):
                 break
+            if (
+                tuple(sorted({left_words[0].clip_id, right_words[0].clip_id}))
+                in echo_pairs
+            ):
+                continue
             right_tokens = [
                 token
                 for word in right_words
@@ -3490,14 +3774,102 @@ def _detect_residual_repetitions(
                     ],
                     snippet=_snippet(right_words),
                     similarity=round(float(ratio), 4),
-                    suggested_action={
-                        "action": "drop_words",
-                        "word_ids": [word.word_id for word in left_words],
-                        "reason": "similar_sentence",
-                    },
+                    suggested_action=_with_covered_bypass(
+                        {
+                            "action": "drop_words",
+                            "word_ids": [word.word_id for word in left_words],
+                            "reason": "similar_sentence",
+                        },
+                        left_words,
+                        kept_words,
+                    ),
                 )
             )
             break
+    if clips:
+        kept_by_clip: dict[int, list[WordNode]] = {}
+        for word in kept_words:
+            kept_by_clip.setdefault(int(word.clip_id), []).append(word)
+        clip_proxies: list[dict[str, object]] = []
+        for clip in clips:
+            if clip.kind != "speech":
+                continue
+            clip_kept_words = kept_by_clip.get(int(clip.clip_id))
+            if not clip_kept_words:
+                continue
+            text = " ".join(word.text for word in clip_kept_words).strip()
+            if not text:
+                text = clip.text.strip()
+            clip_proxies.append(
+                {
+                    "clip_id": int(clip.clip_id),
+                    "kind": "speech",
+                    "start_sample": min(
+                        word.acoustic_start_sample for word in clip_kept_words
+                    ),
+                    "end_sample": max(
+                        word.acoustic_end_sample for word in clip_kept_words
+                    ),
+                    "text": text,
+                    "flags": list(clip.flags),
+                    "vad_speech_prob": float(clip.vad_speech_prob),
+                    "words": list(clip_kept_words),
+                }
+            )
+        for finding in detect_phrase_repetitions(
+            clip_proxies,
+            max_clip_distance=4,
+            max_window_sec=45.0,
+            min_similarity=0.65,
+        ):
+            if finding.get("action_type") != "drop":
+                continue
+            if max(
+                float(finding.get("similarity") or 0.0),
+                float(finding.get("containment") or 0.0),
+            ) < 0.65:
+                continue
+            keep_id = finding.get("keep_clip_id")
+            if not isinstance(keep_id, int) or isinstance(keep_id, bool):
+                continue
+            drop_clip_ids = {
+                value
+                for value in (finding.get("drop_clip_ids") or [])
+                if isinstance(value, int) and not isinstance(value, bool)
+            }
+            if not drop_clip_ids:
+                continue
+            if any(
+                keep_id in residual.sentence_ids
+                and bool(set(residual.sentence_ids) & drop_clip_ids)
+                for residual in residuals
+            ):
+                continue
+            drop_words = [
+                word for word in kept_words if int(word.clip_id) in drop_clip_ids
+            ]
+            if not drop_words:
+                continue
+            residuals.append(
+                ResidualRepetition(
+                    kind="similar_sentence",
+                    sentence_ids=sorted(drop_clip_ids | {keep_id}),
+                    word_refs=[_word_ref(word) for word in drop_words],
+                    snippet=str(finding.get("snippet") or ""),
+                    similarity=float(finding.get("similarity") or 0.0),
+                    suggested_action={
+                        "action": "drop_words",
+                        "word_ids": [word.word_id for word in drop_words],
+                        "reason": "phrase_repetition",
+                        "bypass_unique_word_recall": True,
+                        "bypass_clip_ids": sorted(drop_clip_ids),
+                        "remediation_source": "phrase_repetition",
+                        "keep_last_take": True,
+                        "keep_last_take_clip_id": keep_id,
+                    },
+                )
+            )
+    residuals.extend(boundary_echoes)
     return residuals
 
 
@@ -3992,6 +4364,160 @@ def _apply_shared_silence_guard_decup(
     return _normalize_split_segments(mapped)
 
 
+def _apply_unaligned_acoustic_burst_guard_decup(
+    segments: Sequence[CutSegment],
+    rms_db_10ms: np.ndarray,
+    media: MediaInfo,
+    graph: WordGraph,
+    word_nodes: Sequence[WordNode],
+) -> list[CutSegment]:
+    if not segments or not np.asarray(rms_db_10ms).size:
+        return list(segments)
+    if any(segment.applied_join_in != "hard" for segment in segments):
+        return list(segments)
+    word_timings = [word for word in word_nodes if not word.dropped]
+    proxies: list[dict[str, Any]] = []
+    for index, segment in enumerate(segments):
+        start = int(segment.audio_source_in_sample)
+        end = int(segment.audio_source_out_sample)
+        segment_words = [
+            word
+            for word in word_timings
+            if word.acoustic_start_sample < end
+            and word.acoustic_end_sample > start
+        ]
+        proxies.append(
+            {
+                "clip_id": segment.clip_id,
+                "kind": "speech",
+                "start_sample": start,
+                "end_sample": end,
+                "words": list(segment_words),
+                "first_word_start_sample": segment.first_word_start_sample,
+                "last_word_end_sample": segment.last_word_end_sample,
+                "_segment": segment,
+                "_orig_index": index,
+            }
+        )
+    pieces = excise_unaligned_acoustic_bursts(
+        proxies,
+        rms_db_10ms,
+        word_pad_ms=max(DEFAULT_WORD_PAD_MS, SOURCE_WORD_GUARD_MS),
+        min_gap_ms=220,
+        min_valley_ms=50,
+    )
+    if not pieces:
+        return list(segments)
+    min_fade = _ms_to_samples(COARTICULATION_FADE_MIN_MS)
+    mapped: list[CutSegment] = []
+    for piece in pieces:
+        if not isinstance(piece, dict):
+            continue
+        original = piece.get("_segment")
+        if not isinstance(original, CutSegment):
+            continue
+        orig_start = int(original.audio_source_in_sample)
+        orig_end = int(original.audio_source_out_sample)
+        start = max(
+            orig_start,
+            min(int(piece.get("start_sample", orig_start)), orig_end - 1),
+        )
+        end = max(start + 1, min(int(piece.get("end_sample", orig_end)), orig_end))
+        if start == orig_start and end == orig_end:
+            mapped.append(original)
+            continue
+        source_in = (
+            original.source_in_frame
+            if start == orig_start
+            else _segment_frame_for_sample(original, start)
+        )
+        source_out = (
+            original.source_out_frame
+            if end == orig_end
+            else _segment_frame_for_sample(original, end)
+        )
+        source_in = max(
+            original.source_in_frame,
+            min(source_in, original.source_out_frame - 1),
+        )
+        source_out = min(
+            original.source_out_frame,
+            max(source_out, source_in + 1),
+        )
+        if source_out <= source_in:
+            continue
+        duration_audio = max(1, end - start)
+        fade_in = original.fade_in_samples
+        fade_out = original.fade_out_samples
+        if start > orig_start:
+            fade_in = max(fade_in, min_fade)
+        if end < orig_end:
+            fade_out = max(fade_out, min_fade)
+        fade_in = min(fade_in, max(0, duration_audio - 1))
+        fade_out = min(fade_out, max(0, duration_audio - 1 - fade_in))
+        piece_words = [
+            word
+            for word in word_timings
+            if word.acoustic_start_sample < end
+            and word.acoustic_end_sample > start
+        ]
+        if piece_words:
+            first_word = max(
+                start,
+                min(min(word.acoustic_start_sample for word in piece_words), end),
+            )
+            last_word = max(
+                first_word,
+                min(max(word.acoustic_end_sample for word in piece_words), end),
+            )
+        else:
+            first_word = max(
+                start,
+                min(int(original.first_word_start_sample), end),
+            )
+            last_word = max(
+                first_word,
+                min(int(original.last_word_end_sample), end),
+            )
+        mapped.append(
+            original.model_copy(
+                update={
+                    "source_in_frame": source_in,
+                    "source_out_frame": source_out,
+                    "timeline_in_frame": 0,
+                    "timeline_out_frame": max(1, source_out - source_in),
+                    "audio_source_in_sample": start,
+                    "audio_source_out_sample": end,
+                    "audio_timeline_in_sample": 0,
+                    "audio_timeline_out_sample": duration_audio,
+                    "fade_in_samples": max(0, fade_in),
+                    "fade_out_samples": max(0, fade_out),
+                    "first_word_start_sample": max(0, first_word),
+                    "last_word_end_sample": max(first_word, last_word),
+                    "applied_join_in": (
+                        original.applied_join_in
+                        if start == orig_start
+                        else "hard"
+                    ),
+                    "force_fade_in": bool(
+                        original.force_fade_in or start > orig_start
+                    ),
+                    "force_fade_out": bool(
+                        original.force_fade_out or end < orig_end
+                    ),
+                }
+            )
+        )
+    if not mapped:
+        return list(segments)
+    return _normalize_split_segments(
+        mapped,
+        fps_num=media.fps_num,
+        fps_den=media.fps_den,
+        media_samples=media.duration_samples,
+    )
+
+
 def _review_flag_from_guard_note(note: Mapping[str, object]) -> ReviewFlag:
     raw_ids = note.get("clip_ids")
     clip_ids: list[int] = []
@@ -4062,6 +4588,12 @@ def _review_flags(
         end = max(start + 1e-6, clip.end_sample / SAMPLE_RATE)
         for clip_flag, review_kind in REVIEW_FLAG_BY_CLIP_FLAG.items():
             if clip_flag not in clip.flags:
+                continue
+            if (
+                clip_flag == "INTERNAL_STUTTER"
+                and len(clip_words) >= 2
+                and not clip_has_active_internal_stutter(clip, word_nodes)
+            ):
                 continue
             flags.append(
                 ReviewFlag(
@@ -4343,6 +4875,13 @@ def _build_once(
         if unit.clip_id in effective_manual_drop_ids:
             unit.dropped = True
             unit.drop_reason = "discard"
+    for unit in non_speech_units:
+        if unit.dropped or unit.clip_id in state.keep_clip_ids:
+            continue
+        clip = clip_by_id.get(unit.clip_id)
+        if clip is not None and "FILLER" in clip.flags:
+            unit.dropped = True
+            unit.drop_reason = "filler"
 
     auto_hallucination_clips: set[int] = set()
     effective_glossary = glossary_tokens or set()
@@ -4402,7 +4941,10 @@ def _build_once(
         if word.dropped or word.clip_id in state.keep_clip_ids:
             continue
         clip = clip_by_id.get(word.clip_id)
-        if clip is not None and "FILLER" in clip.flags:
+        if clip is not None and (
+            "FILLER" in clip.flags
+            or is_cough_or_vocal_noise_clip(clip, rms)
+        ):
             word.dropped = True
             word.drop_reason = "filler"
     auto_retake_clips = 0
@@ -4532,6 +5074,13 @@ def _build_once(
     segments = _split_internal_dead_silences(segments, rms)
     segments = _trim_boundary_concatenated_silences(segments, rms)
     if cut_mode == "hard" and segments:
+        segments = _apply_unaligned_acoustic_burst_guard_decup(
+            segments,
+            rms,
+            media,
+            graph,
+            word_nodes,
+        )
         guarded_segments = _apply_shared_silence_guard_decup(
             segments,
             rms,
@@ -4553,8 +5102,36 @@ def _build_once(
     )
     if not segments:
         raise PlannerError("no_segments_remain_after_editorial_postprocess")
+    if cut_mode == "hard" and segments:
+        final_trimmed = _trim_boundary_concatenated_silences(segments, rms)
+        final_burst_guarded = _apply_unaligned_acoustic_burst_guard_decup(
+            final_trimmed,
+            rms,
+            media,
+            graph,
+            word_nodes,
+        )
+        final_guarded = _apply_shared_silence_guard_decup(
+            final_burst_guarded,
+            rms,
+            media,
+            graph,
+            word_nodes,
+            non_speech_ranges=[
+                (unit.start_sample, unit.end_sample)
+                for unit in non_speech_units
+                if not unit.dropped
+            ],
+        )
+        if final_guarded:
+            segments = final_guarded
     stats = stats.model_copy(update={"segment_count": len(segments)})
     _apply_dead_silence_fades(segments, state.dead_silence_ranges)
+    segments = _apply_boundary_echo_fades(
+        segments,
+        word_nodes,
+        auto_applied_actions,
+    )
     total_timeline_samples = frame_to_sample(
         segments[-1].timeline_out_frame,
         media.fps_num,
@@ -4655,7 +5232,8 @@ def _build_once(
         clips=graph.clips,
     )
     residual = _detect_residual_repetitions(
-        [word for word in word_nodes if not word.dropped]
+        [word for word in word_nodes if not word.dropped],
+        graph.clips,
     )
     destructive = _destructive_drop_warnings(
         graph,
@@ -5988,6 +6566,7 @@ def build_verify_remediation_patch(
                 bypass_clip_ids.add(word.clip_id)
 
     raw_residuals = _remediation_field(plan, "residual_repetitions", ())
+    prior_residual_tokens: set[str] = set()
     if isinstance(raw_residuals, (list, tuple)):
         for residual in raw_residuals:
             raw_action = _remediation_field(
@@ -5998,6 +6577,33 @@ def build_verify_remediation_patch(
             )
             if action.get("safe") is False:
                 continue
+            candidate_ids: list[int] = []
+            for key in ("word_ids", "drop_word_ids", "discard_word_ids"):
+                candidate_ids.extend(
+                    _remediation_int_values(action.get(key))
+                )
+            if candidate_ids and prior_residual_tokens:
+                candidate_set = set(candidate_ids)
+                candidate_tokens = {
+                    _word_token(words_by_id[word_id])
+                    for word_id in candidate_set
+                    if word_id in words_by_id
+                }
+                remaining_tokens = {
+                    _word_token(word)
+                    for word in words
+                    if not word.dropped
+                    and word.word_id not in existing_dropped_words
+                    and word.word_id not in add_words
+                    and word.word_id not in candidate_set
+                }
+                conflicts = {
+                    token
+                    for token in candidate_tokens & prior_residual_tokens
+                    if token and token not in remaining_tokens
+                }
+                if conflicts:
+                    continue
             sentence_ids = _remediation_int_values(
                 _remediation_field(residual, "sentence_ids", ())
             )
@@ -6005,11 +6611,17 @@ def build_verify_remediation_patch(
             residual_mapping = (
                 residual if isinstance(residual, Mapping) else {}
             )
+            before_added_words = set(add_words)
             used = (
                 _apply_action(action, residual_mapping, clip_key)
                 if action
                 else False
             )
+            for word_id in set(add_words) - before_added_words:
+                if word_id in words_by_id:
+                    token = _word_token(words_by_id[word_id])
+                    if token:
+                        prior_residual_tokens.add(token)
             if not used:
                 raw_refs = _remediation_field(
                     residual, "word_refs", ()
@@ -6224,12 +6836,27 @@ def _apply_auto_actions(
             action = residual.suggested_action or {}
             if action.get("safe") is False:
                 continue
+            action_bypass_ids = {
+                value
+                for value in (action.get("bypass_clip_ids") or [])
+                if isinstance(value, int) and not isinstance(value, bool)
+            }
+            phrase_retake = bool(
+                action.get("remediation_source") == "phrase_repetition"
+                and action.get("keep_last_take") is True
+            )
+            forced_action_bypass_ids = (
+                action_bypass_ids if phrase_retake else set()
+            )
+            blocked_opening_ids = (
+                set() if phrase_retake else opening_protected_word_ids
+            )
             word_ids = [
                 word_id
                 for word_id in _auto_action_word_ids(
                     residual, updated_graph.words
                 )
-                if word_id not in opening_protected_word_ids
+                if word_id not in blocked_opening_ids
                 and word_id not in state.extra_dropped_word_ids
                 and any(
                     word.word_id == word_id and not word.dropped
@@ -6240,13 +6867,40 @@ def _apply_auto_actions(
             ranges = _auto_action_ranges(residual, media_samples)
             if not word_ids and not ranges:
                 continue
+            covered_bypass_ids: set[int] = set()
+            declared_bypass = bool(
+                action.get("bypass_unique_word_recall")
+                or action.get("bypass_clip_ids")
+            ) or residual.kind in {
+                "internal_restart",
+                "short_boundary_echo",
+                "cross_cut_echo",
+                "boundary_overlap",
+            }
             if word_ids:
+                candidate_set = set(word_ids)
+                candidate_words = [
+                    word
+                    for word in updated_graph.words
+                    if word.word_id in candidate_set
+                ]
+                if declared_bypass and _removed_tokens_covered_by_remaining(
+                    candidate_words,
+                    updated_graph.words,
+                ):
+                    covered_bypass_ids.update(
+                        int(word.clip_id) for word in candidate_words
+                    )
                 safe_words, word_note = _auto_dropped_words_evaluation(
                     word_ids,
                     updated_graph.words,
                     glossary_tokens=effective_glossary,
                     media_samples=media_samples,
-                    bypass_clip_ids=state.bypass_clip_ids,
+                    bypass_clip_ids=[
+                        *state.bypass_clip_ids,
+                        *sorted(forced_action_bypass_ids),
+                        *sorted(covered_bypass_ids),
+                    ],
                 )
                 if not safe_words:
                     if word_note is not None:
@@ -6265,12 +6919,29 @@ def _apply_auto_actions(
                 )
             ]
             if range_word_ids:
+                candidate_set = set(range_word_ids)
+                range_candidate_words = [
+                    word
+                    for word in updated_graph.words
+                    if word.word_id in candidate_set
+                ]
+                if declared_bypass and _removed_tokens_covered_by_remaining(
+                    range_candidate_words,
+                    updated_graph.words,
+                ):
+                    covered_bypass_ids.update(
+                        int(word.clip_id) for word in range_candidate_words
+                    )
                 safe_range, range_note = _auto_dropped_words_evaluation(
                     range_word_ids,
                     updated_graph.words,
                     glossary_tokens=effective_glossary,
                     media_samples=media_samples,
-                    bypass_clip_ids=state.bypass_clip_ids,
+                    bypass_clip_ids=[
+                        *state.bypass_clip_ids,
+                        *sorted(forced_action_bypass_ids),
+                        *sorted(covered_bypass_ids),
+                    ],
                 )
                 if not safe_range:
                     if range_note is not None:
@@ -6283,16 +6954,17 @@ def _apply_auto_actions(
             before_warnings = _destructive_warning_signature(plan)
             for word_id in word_ids:
                 state.extra_dropped_word_ids.add(word_id)
-                applied_actions.append(
-                    {
-                        "pass": pass_index,
-                        "word_id": word_id,
-                        "reason": str(
-                            action.get("reason", residual.kind)
-                        ),
-                        "kind": residual.kind,
-                    }
-                )
+                entry: dict[str, object] = {
+                    "pass": pass_index,
+                    "word_id": word_id,
+                    "reason": str(
+                        action.get("reason", residual.kind)
+                    ),
+                    "kind": residual.kind,
+                }
+                if covered_bypass_ids:
+                    entry["bypass_clip_ids"] = sorted(covered_bypass_ids)
+                applied_actions.append(entry)
             for start_sample, end_sample, reason in ranges:
                 discard_range = DiscardRange(
                     start_sample=start_sample,

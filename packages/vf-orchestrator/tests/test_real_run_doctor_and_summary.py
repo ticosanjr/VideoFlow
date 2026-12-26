@@ -258,6 +258,16 @@ def _healthy_doctor_env(
     *,
     playwright_ok: bool = True,
 ) -> None:
+    monkeypatch.setattr(studio_runner, "load_workspace_env", lambda: [])
+    for key in (
+        "PEXELS_API_KEY",
+        "PIXABAY_API_KEY",
+        "UNSPLASH_ACCESS_KEY",
+        "COVERR_API_KEY",
+        "FREESOUND_API_KEY",
+        "JAMENDO_CLIENT_ID",
+    ):
+        monkeypatch.delenv(key, raising=False)
     monkeypatch.setattr(
         studio_runner,
         "base_media_health",
@@ -555,6 +565,142 @@ def test_doctor_handles_empty_and_partial_vault_without_crashing(
     assert unavailable["ok"] is False
     assert unavailable["vault"]["available"] is False
     assert unavailable["vault"]["approved_counts"]["sfx"] == 0
+    assert "vault_unavailable" in unavailable["warnings"]
+    assert "vault_unavailable" in unavailable["fix_hints"]
+
+
+def test_doctor_reports_disk_apis_and_vault_inventory_without_leaking_secrets(
+    real_media: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _healthy_doctor_env(monkeypatch)
+    secret = "SUPER_SECRET_KEY_123"
+    monkeypatch.setenv("PIXABAY_API_KEY", secret)
+    monkeypatch.setattr(
+        studio_runner.shutil,
+        "disk_usage",
+        lambda _path: type("Usage", (), {"free": int(42.5 * 1024**3)})(),
+    )
+    fake = SummaryFakeRunner(
+        broll_asset=real_media["video"],
+        music_asset=real_media["music"],
+        sfx_asset=real_media["sfx"],
+        vault_counts={"video": 2, "image": 1, "sfx": 3, "music": 2},
+        vault_templates=[{"slug": "tpl-a"}],
+    )
+    payload = run_doctor(workspace_root=ROOT, runner=fake)
+    assert payload["ok"] is True
+    assert payload["disk_free_gb"] == 42.5
+    assert payload["apis"] == {
+        "pexels": False,
+        "pixabay": True,
+        "unsplash": False,
+        "coverr": False,
+        "freesound": False,
+        "jamendo": False,
+    }
+    assert all(
+        isinstance(value, bool) for value in payload["apis"].values()
+    )
+    assert payload["any_broll_api_configured"] is True
+    assert payload["vault_inventory"] == {
+        "available": True,
+        "approved_counts": {
+            "video": 2,
+            "image": 1,
+            "sfx": 3,
+            "music": 2,
+        },
+    }
+    serialized = json.dumps(payload)
+    assert secret not in serialized
+    assert "SUPER_SECRET" not in serialized
+    assert payload["warnings"] == []
+    assert payload["fix_hints"] == {}
+
+
+def test_doctor_low_disk_reports_warning_and_exact_fix_hint(
+    real_media: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _healthy_doctor_env(monkeypatch)
+    monkeypatch.setattr(
+        studio_runner.shutil,
+        "disk_usage",
+        lambda _path: type("Usage", (), {"free": int(2.5 * 1024**3)})(),
+    )
+    fake = SummaryFakeRunner(
+        broll_asset=real_media["video"],
+        music_asset=real_media["music"],
+        sfx_asset=real_media["sfx"],
+        vault_counts={"video": 1, "image": 1, "sfx": 1, "music": 1},
+        vault_templates=[{"slug": "tpl-a"}],
+    )
+    payload = run_doctor(workspace_root=ROOT, runner=fake)
+    assert payload["disk_free_gb"] == 2.5
+    assert "disk_space_low" in payload["warnings"]
+    assert (
+        payload["fix_hints"]["disk_space_low"]
+        == "Libere espaço ou execute videoflow.bat clean"
+    )
+    assert payload["ok"] is True
+
+
+def test_doctor_vault_inventory_reports_combined_broll_availability_warning(
+    real_media: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _healthy_doctor_env(monkeypatch)
+    monkeypatch.setattr(
+        studio_runner.shutil,
+        "disk_usage",
+        lambda _path: type("Usage", (), {"free": int(40.0 * 1024**3)})(),
+    )
+    fake = SummaryFakeRunner(
+        broll_asset=real_media["video"],
+        music_asset=real_media["music"],
+        sfx_asset=real_media["sfx"],
+    )
+    payload = run_doctor(workspace_root=ROOT, runner=fake)
+    assert payload["vault_inventory"] == {
+        "available": True,
+        "approved_counts": {
+            "video": 0,
+            "image": 0,
+            "sfx": 0,
+            "music": 0,
+        },
+    }
+    assert payload["any_broll_api_configured"] is False
+    warning = "vault_no_broll_assets_and_no_broll_api"
+    assert warning in payload["warnings"]
+    assert payload["fix_hints"][warning]
+    assert "vault-ui" in payload["fix_hints"][warning]
+
+    monkeypatch.setenv("PEXELS_API_KEY", "pexels-secret-value")
+    api_payload = run_doctor(workspace_root=ROOT, runner=fake)
+    assert api_payload["any_broll_api_configured"] is True
+    assert api_payload["apis"]["pexels"] is True
+    assert warning not in api_payload["warnings"]
+    assert "pexels-secret-value" not in json.dumps(api_payload)
+
+    monkeypatch.delenv("PEXELS_API_KEY", raising=False)
+    unavailable_fake = SummaryFakeRunner(
+        broll_asset=real_media["video"],
+        music_asset=real_media["music"],
+        sfx_asset=real_media["sfx"],
+        vault_fail=True,
+    )
+    unavailable = run_doctor(workspace_root=ROOT, runner=unavailable_fake)
+    assert unavailable["vault_inventory"] == {
+        "available": False,
+        "approved_counts": {
+            "video": 0,
+            "image": 0,
+            "sfx": 0,
+            "music": 0,
+        },
+    }
     assert "vault_unavailable" in unavailable["warnings"]
     assert "vault_unavailable" in unavailable["fix_hints"]
 

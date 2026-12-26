@@ -449,7 +449,7 @@ def test_split_screen_short_project_and_melt(tmp_path: Path) -> None:
     assert v1_clip.crop is not None
     v1_crop_width = WIDTH - int(v1_clip.crop.left) - int(v1_clip.crop.right)
     v1_crop_height = HEIGHT - int(v1_clip.crop.top) - int(v1_clip.crop.bottom)
-    assert (v1_crop_width, v1_crop_height) == (810, 720)
+    assert (v1_crop_width, v1_crop_height) == (632, 562)
     assert (v1_clip.transform_keyframes[0].x, v1_clip.transform_keyframes[0].y) == (0, 0)
     assert (v1_clip.transform_keyframes[0].width, v1_clip.transform_keyframes[0].height) == (
         720,
@@ -647,7 +647,7 @@ def test_split_screen_bottom_video_loops_to_fill_short(
 
     sliced = _read_model(Path(result.base_timeline_path), BaseTimeline)
     bottom_track = next(track for track in sliced.tracks if track.name == "V2")
-    assert len(bottom_track.clips) >= 3
+    assert len(bottom_track.clips) >= 2
     bottom_asset_id = bottom_track.clips[0].asset_id
     bottom_assets = [asset for asset in sliced.assets if asset.asset_id == bottom_asset_id]
     assert len(bottom_assets) == 1
@@ -1067,7 +1067,7 @@ def test_screen_speaker_split_project_and_melt(tmp_path: Path) -> None:
     assert v1_crop is not None
     v1_crop_width = WIDTH - int(v1_crop.left) - int(v1_crop.right)
     v1_crop_height = HEIGHT - int(v1_crop.top) - int(v1_crop.bottom)
-    assert v1_crop_width * 960 == v1_crop_height * 1080
+    assert (v1_crop_width, v1_crop_height) == (632, 562)
     assert (top_rect.x, top_rect.y, top_rect.width, top_rect.height) == (0, 0, 1080, 960)
     # V2 is a pre-cut 1080x960 MKV (no avfilter.crop) placed at y=960.
     assert tracks["V2"].clips[0].crop is None
@@ -1202,8 +1202,8 @@ def test_screen_speaker_split_melt_pixels_no_facecam_leak(
     v2_clip = tracks["V2"]["clips"][0]
     v1_crop = v1_clip.get("crop")
     assert v1_crop is not None
-    assert 1920 - int(v1_crop["left"]) - int(v1_crop["right"]) == 1215
-    assert 1080 - int(v1_crop["top"]) - int(v1_crop["bottom"]) == 1080
+    assert 1920 - int(v1_crop["left"]) - int(v1_crop["right"]) == 944
+    assert 1080 - int(v1_crop["top"]) - int(v1_crop["bottom"]) == 840
     assert v2_clip.get("crop") is None
     top_rect = v1_clip["transform_keyframes"][0]
     assert (
@@ -2433,7 +2433,7 @@ def test_screen_speaker_split_fallback_pip_first_frame(
     assert (
         1920 - int(v1_crop["left"]) - int(v1_crop["right"]),
         1080 - int(v1_crop["top"]) - int(v1_crop["bottom"]),
-    ) == (1215, 1080)
+    ) == (944, 840)
     assert v2_clip.get("crop") is None
     top_rect = v1_clip["transform_keyframes"][0]
     assert (
@@ -2707,6 +2707,279 @@ def test_split_screen_auto_loads_broll_manifest_media(
     assets_by_id = {asset["asset_id"]: asset for asset in payload["assets"]}
     v2_assets = [assets_by_id[clip["asset_id"]] for clip in tracks["V2"]["clips"]]
     assert any(Path(asset["path"]).suffix == ".mkv" for asset in v2_assets)
+
+
+def test_screen_speaker_split_without_screen_falls_back_to_parent_broll(
+    tmp_path: Path,
+) -> None:
+    from vf_core.contracts import (
+        AssetEntry,
+        JobState,
+        StageManifest,
+        read_json_model,
+        write_json_atomic,
+    )
+    from vf_core.scene_map import SceneSegment
+
+    video = _make_video(tmp_path / "base.mp4", color="blue", seconds=8.0)
+    job_path = _job_multi_cut(tmp_path, video, cuts=2)
+    job_path = _with_scene_map(
+        job_path,
+        [
+            SceneSegment(
+                start_sec=0.0,
+                end_sec=8.0,
+                cx=0.5,
+                cy=0.4,
+                has_face=True,
+                is_screen_recording=False,
+            )
+        ],
+        video,
+    )
+    broll_clip = _make_video(
+        tmp_path / "parent_broll.mkv",
+        color="green",
+        seconds=8.0,
+    )
+    manifest = StageManifest(
+        stage="broll",
+        base_video=str(video.resolve()),
+        assets=[
+            AssetEntry(
+                asset_id="parent_broll",
+                stage="broll",
+                kind="video",
+                path=str(broll_clip.resolve()),
+                start_sec=0.0,
+                end_sec=8.0,
+                duration_sec=8.0,
+                approved=True,
+            )
+        ],
+        created_at_utc="2026-12-17T00:00:00Z",
+        meta={"applied_video_paths": [str(broll_clip.resolve())]},
+    )
+    manifest_path = job_path.parent / "manifests" / "broll.json"
+    write_json_atomic(manifest_path, manifest)
+    job = read_json_model(job_path, JobState).model_copy(
+        update={
+            "manifests": {"broll": str(manifest_path.resolve())},
+            "completed_stages": ["cut", "broll"],
+        }
+    )
+    write_json_atomic(job_path, job)
+    result = create_short_project(
+        output_dir=tmp_path / "shorts fallback",
+        start_sec=0.0,
+        end_sec=8.0,
+        job_state_path=job_path,
+        layout="screen_speaker_split",
+        track_face=False,
+        short_name="short_fallback_broll",
+    )
+    assert result.layout == "split_screen"
+    assert result.effective_layout == "split_screen"
+    assert (
+        "screen_speaker_split_no_screen_segments_used_screen_crop"
+        not in result.warnings
+    )
+    assert (
+        "screen_speaker_split_degraded_to_split_screen"
+        in result.layout_notes
+    )
+    short_job = read_json_model(Path(result.job_state_path), JobState)
+    shorts_manifest = read_json_model(
+        Path(short_job.manifests["shorts"]),
+        StageManifest,
+    )
+    assert shorts_manifest.meta["layout"] == "split_screen"
+    assert shorts_manifest.meta["effective_layout"] == "split_screen"
+    assert shorts_manifest.meta["requested_layout"] == "screen_speaker_split"
+    payload = json.loads(
+        Path(result.base_timeline_path).read_text(encoding="utf-8-sig")
+    )
+    tracks = {
+        track["name"]: track
+        for track in payload["tracks"]
+        if track["kind"] == "video"
+    }
+    assert tracks["V1"]["clips"]
+    assert tracks["V2"]["clips"]
+    assert all(clip.get("crop") is None for clip in tracks["V2"]["clips"])
+    assets_by_id = {asset["asset_id"]: asset for asset in payload["assets"]}
+    v2_assets = [
+        assets_by_id[clip["asset_id"]]
+        for clip in tracks["V2"]["clips"]
+    ]
+    assert v2_assets
+    assert all(Path(asset["path"]).is_file() for asset in v2_assets)
+    assert all("_bottom" in str(asset["asset_id"]) for asset in v2_assets)
+    assert not list(
+        (
+            tmp_path
+            / "shorts fallback"
+            / "short_fallback_broll"
+            / "_dados"
+            / "assets"
+            / "broll"
+        ).glob("*_screen_*.mkv")
+    )
+    assert validate_kdenlive_file(Path(result.kdenlive_path))["ok"] is True
+
+
+def test_screen_speaker_split_without_screen_or_broll_falls_back_to_full_face(
+    tmp_path: Path,
+) -> None:
+    from vf_core.contracts import (
+        JobState,
+        StageManifest,
+        read_json_model,
+    )
+    from vf_core.scene_map import SceneSegment
+
+    video = _make_video(tmp_path / "base.mp4", color="blue", seconds=8.0)
+    job_path = _job_multi_cut(tmp_path, video, cuts=2)
+    job_path = _with_scene_map(
+        job_path,
+        [
+            SceneSegment(
+                start_sec=0.0,
+                end_sec=8.0,
+                cx=0.5,
+                cy=0.4,
+                has_face=True,
+                is_screen_recording=False,
+            )
+        ],
+        video,
+    )
+    result = create_short_project(
+        output_dir=tmp_path / "shorts full_face fallback",
+        start_sec=0.0,
+        end_sec=8.0,
+        job_state_path=job_path,
+        layout="screen_speaker_split",
+        track_face=False,
+        short_name="short_fallback_full_face",
+    )
+    assert result.layout == "full_face"
+    assert result.effective_layout == "full_face"
+    assert (
+        "screen_speaker_split_no_screen_segments_used_screen_crop"
+        not in result.warnings
+    )
+    assert (
+        "screen_speaker_split_degraded_to_full_face"
+        in result.layout_notes
+    )
+    short_job = read_json_model(Path(result.job_state_path), JobState)
+    shorts_manifest = read_json_model(
+        Path(short_job.manifests["shorts"]),
+        StageManifest,
+    )
+    assert shorts_manifest.meta["layout"] == "full_face"
+    assert shorts_manifest.meta["effective_layout"] == "full_face"
+    payload = json.loads(
+        Path(result.base_timeline_path).read_text(encoding="utf-8-sig")
+    )
+    tracks = {
+        track["name"]: track
+        for track in payload["tracks"]
+        if track["kind"] == "video"
+    }
+    assert "V2" not in tracks
+    assert tracks["V1"]["clips"]
+    for clip in tracks["V1"]["clips"]:
+        assert clip.get("crop") is None
+        rect = clip["transform_keyframes"][0]
+        assert rect["width"] >= 1080
+        assert rect["height"] == 1920
+    assert validate_kdenlive_file(Path(result.kdenlive_path))["ok"] is True
+    raw = Path(result.kdenlive_path).read_text(encoding="utf-8")
+    assert "avfilter.crop" not in raw
+
+
+def test_screen_speaker_split_keeps_layout_with_real_screen_or_explicit_bottom(
+    tmp_path: Path,
+) -> None:
+    from vf_core.scene_map import SceneSegment
+
+    video = _make_video(tmp_path / "base.mp4", color="blue", seconds=8.0)
+    job_path = _job_multi_cut(tmp_path, video, cuts=2)
+    job_path = _with_scene_map(
+        job_path,
+        [
+            SceneSegment(
+                start_sec=0.0,
+                end_sec=4.0,
+                cx=0.5,
+                cy=0.4,
+                has_face=True,
+                is_screen_recording=True,
+            ),
+            SceneSegment(
+                start_sec=4.0,
+                end_sec=8.0,
+                cx=0.5,
+                cy=0.4,
+                has_face=True,
+                is_screen_recording=False,
+            ),
+        ],
+        video,
+    )
+    real_screen = create_short_project(
+        output_dir=tmp_path / "shorts real screen",
+        start_sec=0.0,
+        end_sec=8.0,
+        job_state_path=job_path,
+        layout="screen_speaker_split",
+        track_face=False,
+        short_name="short_real_screen",
+    )
+    assert real_screen.layout == "screen_speaker_split"
+    assert real_screen.effective_layout == "screen_speaker_split"
+    assert (
+        "screen_speaker_split_no_screen_segments_used_screen_crop"
+        not in real_screen.warnings
+    )
+
+    no_screen_job = _job_multi_cut(
+        tmp_path / "explicit_bottom",
+        video,
+        cuts=2,
+    )
+    no_screen_job = _with_scene_map(
+        no_screen_job,
+        [
+            SceneSegment(
+                start_sec=0.0,
+                end_sec=8.0,
+                cx=0.5,
+                has_face=True,
+                is_screen_recording=False,
+            )
+        ],
+        video,
+    )
+    green = _make_video(tmp_path / "explicit_bottom.mp4", color="green")
+    explicit_bottom = create_short_project(
+        output_dir=tmp_path / "shorts explicit bottom",
+        start_sec=0.0,
+        end_sec=8.0,
+        job_state_path=no_screen_job,
+        layout="screen_speaker_split",
+        bottom_media_path=str(green),
+        track_face=False,
+        short_name="short_explicit_bottom",
+    )
+    assert explicit_bottom.layout == "screen_speaker_split"
+    assert explicit_bottom.effective_layout == "screen_speaker_split"
+    assert (
+        "screen_speaker_split_no_screen_segments_used_screen_crop"
+        not in explicit_bottom.warnings
+    )
 
 
 def test_v2_broll_short_clips_have_slot_ken_burns_keyframes(

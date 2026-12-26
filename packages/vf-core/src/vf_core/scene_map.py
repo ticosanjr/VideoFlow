@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import statistics
 from functools import lru_cache
 from pathlib import Path
@@ -16,6 +17,11 @@ from .artifact_cache import (
 )
 from .contracts import JobState, read_json_model, write_json_atomic
 from .envelope import BaseTimeline
+from .face_framing import (
+    _box_iou,
+    _eye_count_in_box,
+    _finite_box_geometry,
+)
 from .ffmpeg import CoreMediaError, decode_video_frame_rgb
 
 
@@ -197,6 +203,30 @@ def _load_face_cascade() -> Any | None:
     return _load_cascade_file("haarcascade_frontalface_default.xml")
 
 
+@lru_cache(maxsize=1)
+def _load_face_cascade_alt() -> Any | None:
+    """Alt Haar face cascade loaded once (None when unavailable)."""
+    return _load_cascade_file("haarcascade_frontalface_alt.xml")
+
+
+@lru_cache(maxsize=1)
+def _load_face_cascade_profile() -> Any | None:
+    """Profile Haar face cascade loaded once (None when unavailable)."""
+    return _load_cascade_file("haarcascade_profileface.xml")
+
+
+@lru_cache(maxsize=2)
+def _load_eye_cascade_file(filename: str) -> Any | None:
+    return _load_cascade_file(filename)
+
+
+def _load_eye_cascades() -> tuple[Any | None, ...]:
+    return (
+        _load_eye_cascade_file("haarcascade_eye_tree_eyeglasses.xml"),
+        _load_eye_cascade_file("haarcascade_eye.xml"),
+    )
+
+
 def _detect_faces(
     gray: Any,
     cascades: tuple[Any | None, ...],
@@ -208,6 +238,109 @@ def _detect_faces(
         if len(faces) > 0:
             return list(faces)
     return []
+
+
+def _detect_scored_boxes(
+    cv2: Any,
+    gray: Any,
+    width: int,
+    height: int,
+) -> list[tuple[float, float, float, float]]:
+    cascades: list[tuple[str, Any]] = []
+    for filename, cascade in (
+        ("haarcascade_frontalface_alt2.xml", _load_face_cascade_alt2()),
+        ("haarcascade_frontalface_default.xml", _load_face_cascade()),
+        ("haarcascade_frontalface_alt.xml", _load_face_cascade_alt()),
+        ("haarcascade_profileface.xml", _load_face_cascade_profile()),
+    ):
+        if cascade is not None:
+            cascades.append((filename, cascade))
+    if not cascades:
+        return []
+    min_side = max(16, int(round(min(width, height) * 0.04)))
+    detections: list[tuple[int, tuple[float, float, float, float]]] = []
+    mirrored_gray: Any = None
+    for cascade_index, (filename, cascade) in enumerate(cascades):
+        sources: list[tuple[Any, bool]] = [(gray, False)]
+        if "profileface" in filename.casefold():
+            if mirrored_gray is None:
+                flip = getattr(cv2, "flip", None)
+                if callable(flip):
+                    try:
+                        mirrored_gray = cv2.flip(gray, 1)
+                    except Exception:  # noqa: BLE001 - no mirrored profile
+                        mirrored_gray = gray
+                else:
+                    mirrored_gray = gray
+            if mirrored_gray is not None:
+                sources.append((mirrored_gray, True))
+        for source_gray, mirrored in sources:
+            try:
+                faces = cascade.detectMultiScale(
+                    source_gray,
+                    scaleFactor=1.1,
+                    minNeighbors=4,
+                    minSize=(min_side, min_side),
+                )
+            except TypeError:
+                try:
+                    faces = cascade.detectMultiScale(source_gray)
+                except Exception:  # noqa: BLE001 - cascade failure ignored
+                    continue
+            except Exception:  # noqa: BLE001 - cascade failure ignored
+                continue
+            if faces is None:
+                continue
+            for face in faces:
+                try:
+                    fx, fy, fw, fh = (
+                        float(value) for value in face[:4]
+                    )
+                except (TypeError, ValueError, IndexError):
+                    continue
+                if fw <= 0.0 or fh <= 0.0:
+                    continue
+                if mirrored:
+                    fx = float(width) - fx - fw
+                if _finite_box_geometry(
+                    fx,
+                    fy,
+                    fw,
+                    fh,
+                    width,
+                    height,
+                ) is None:
+                    continue
+                detections.append((cascade_index, (fx, fy, fw, fh)))
+    if not detections:
+        return []
+    eye_cascades = _load_eye_cascades()
+    scored: list[tuple[float, tuple[float, float, float, float]]] = []
+    for _cascade_index, box in detections:
+        bx, by, bw_px, bh_px = box
+        geometry = _finite_box_geometry(
+            bx,
+            by,
+            bw_px,
+            bh_px,
+            width,
+            height,
+        )
+        if geometry is None:
+            continue
+        _cx, _cy, norm_w, norm_h, _aspect, _area = geometry
+        support = {
+            other_index
+            for other_index, other_box in detections
+            if _box_iou(box, other_box) >= 0.40
+        }
+        consensus = max(0, len(support) - 1) * 2.0
+        eyes = _eye_count_in_box(gray, box, eye_cascades)
+        eye_bonus = 3.5 if eyes >= 2 else 2.5 if eyes >= 1 else 0.0
+        score = min(2.0, norm_w * norm_h * 8.0) + consensus + eye_bonus
+        scored.append((float(score), box))
+    scored.sort(key=lambda item: (-item[0], -(item[1][2] * item[1][3])))
+    return [box for _score, box in scored]
 
 
 def _normalized_face(
@@ -281,14 +414,22 @@ def _detect_face(cv2: Any, frame: Any) -> tuple[float, float, float, float, bool
     gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
     clahe_factory = getattr(cv2, "createCLAHE", None)
     if clahe_factory is not None:
-        clahe = clahe_factory(clipLimit=2.0, tileGridSize=(8, 8))
-        gray = clahe.apply(gray)
-    cascades = (_load_face_cascade_alt2(), _load_face_cascade())
-    faces = _detect_faces(gray, cascades)
-    if faces:
-        x, y, w, h = max(faces, key=lambda box: int(box[2]) * int(box[3]))
-        cx, cy, bw, bh = _normalized_face(float(x), float(y), float(w), float(h), width, height)
+        try:
+            clahe = clahe_factory(clipLimit=2.0, tileGridSize=(8, 8))
+            gray = clahe.apply(gray)
+        except Exception:  # noqa: BLE001 - raw grayscale fallback
+            pass
+    scored = _detect_scored_boxes(cv2, gray, width, height)
+    if scored:
+        x, y, w, h = scored[0]
+        cx, cy, bw, bh = _normalized_face(x, y, w, h, width, height)
         return cx, cy, bw, bh, True
+    cascades = (
+        _load_face_cascade_alt2(),
+        _load_face_cascade(),
+        _load_face_cascade_alt(),
+        _load_face_cascade_profile(),
+    )
     corner = _detect_corner_face(cv2, gray, width, height, cascades)
     if corner is not None:
         x, y, w, h = corner
@@ -395,13 +536,15 @@ def _numpy_saliency_detection(
         bh = float(active_rows[-1] - active_rows[0] + 1) / float(height)
     else:
         bh = 0.30
+    if not (0.10 <= bw <= 0.65 and 0.10 <= bh <= 0.75):
+        return None
     cx = min(0.90, max(0.10, cx_px / float(width)))
     cy = min(1.0, max(0.0, cy_px / float(height)))
     return (
         round(cx, 6),
         round(cy, 6),
-        round(min(0.8, max(0.10, bw)), 6),
-        round(min(0.8, max(0.10, bh)), 6),
+        round(bw, 6),
+        round(bh, 6),
         True,
     )
 
@@ -616,10 +759,29 @@ def build_scene_map(
                 rel_end = boundaries[group_index + 1]
                 face_samples = [item for item in group if item["has_face"]]
                 if face_samples:
-                    cx_g = statistics.median(item["cx"] for item in face_samples)
-                    cy_g = statistics.median(item["cy"] for item in face_samples)
-                    bw_g = statistics.median(item["bw"] for item in face_samples)
-                    bh_g = statistics.median(item["bh"] for item in face_samples)
+                    medoid = min(
+                        face_samples,
+                        key=lambda candidate: sum(
+                            math.hypot(
+                                float(candidate["cx"]) - float(other["cx"]),
+                                float(candidate["cy"]) - float(other["cy"]),
+                            )
+                            for other in face_samples
+                        ),
+                    )
+                    inliers = [
+                        item
+                        for item in face_samples
+                        if math.hypot(
+                            float(item["cx"]) - float(medoid["cx"]),
+                            float(item["cy"]) - float(medoid["cy"]),
+                        )
+                        <= 0.22
+                    ] or face_samples
+                    cx_g = statistics.median(item["cx"] for item in inliers)
+                    cy_g = statistics.median(item["cy"] for item in inliers)
+                    bw_g = statistics.median(item["bw"] for item in inliers)
+                    bh_g = statistics.median(item["bh"] for item in inliers)
                 else:
                     cx_g, cy_g, bw_g, bh_g = 0.5, 0.5, 0.0, 0.0
                 segments.append(

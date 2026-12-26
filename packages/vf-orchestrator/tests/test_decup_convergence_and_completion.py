@@ -414,3 +414,118 @@ def test_spec_cli_and_mcp_expose_decup_failure_policy() -> None:
     )
     assert mcp_spec.decup_fail_policy == "strict_stop"
     assert mcp_spec.decup_max_attempts == 2
+
+
+def test_decup_resume_reconverges_unclean_plan_and_reuses_clean_plan(
+    media_templates: dict[str, Path],
+    tmp_path: Path,
+) -> None:
+    class ResumableBestEffortFakeWorker(BestEffortFakeWorkerRunner):
+        def __init__(self, **kwargs: Any) -> None:
+            super().__init__(**kwargs)
+            self.converged_on_resume = False
+
+        def _handle_decup(
+            self,
+            binary: str,
+            args: list[str],
+        ) -> dict[str, Any]:
+            if self.converged_on_resume:
+                request_path = Path(self._arg(args, "--request-json"))
+                request = json.loads(
+                    request_path.read_text(encoding="utf-8")
+                )
+                if request.get("allow_best_effort_export") is not True:
+                    payload = FakeWorkerRunner._handle_decup(
+                        self,
+                        binary,
+                        args,
+                    )
+                    work_dir = Path(request["work_dir"])
+                    work_dir.mkdir(parents=True, exist_ok=True)
+                    write_json_atomic(
+                        work_dir / "cut_plan.json",
+                        {
+                            "verify_passed": True,
+                            "repetition_gate_passed": True,
+                            "export_blocked": False,
+                            "blocking_reasons": [],
+                            "verify_summary": {
+                                "verify_passed": True,
+                                "export_blocked": False,
+                                "dead_silences_count": 0,
+                                "dead_silences": [],
+                                "heard_repetitions_count": 0,
+                                "heard_repetitions": [],
+                            },
+                        },
+                    )
+                    return payload
+            return super()._handle_decup(binary, args)
+
+    media = _copy_media(media_templates, tmp_path)
+    fake = ResumableBestEffortFakeWorker(
+        broll_asset=media["broll"],
+        music_asset=media["music"],
+        sfx_asset=media["sfx"],
+    )
+    studio = StudioRunner(worker_runner=fake, timeout_sec=30.0)
+    out = tmp_path / "resume_best_effort_out"
+    spec = StudioRunSpec(
+        mode="single",
+        inputs=[str(media["video"])],
+        output_dir=str(out),
+        decup_engine="vf_cut",
+        decup_profile="balanced",
+        stages=["decup"],
+        decup_fail_policy="best_effort_continue",
+        decup_max_attempts=2,
+    )
+    first = studio.run(spec)
+    assert first.ok is True, first.errors
+    assert first.artifacts["decup"]["best_effort_export"] is True
+    assert any(
+        "decup_best_effort_continued" in warning
+        for warning in first.warnings
+    )
+    assert len(fake.needs_review_requests) == 2
+    plan_path = (
+        out
+        / "_dados"
+        / "intermediarios"
+        / "decup_work"
+        / "cut_plan.json"
+    )
+    assert plan_path.is_file()
+    assert json.loads(plan_path.read_text(encoding="utf-8"))[
+        "verify_passed"
+    ] is False
+
+    fake.converged_on_resume = True
+    requests_before = len(fake.decup_requests)
+    second = studio.run(spec, resume=True, quiet=True)
+    assert second.ok is True, second.errors
+    assert len(fake.decup_requests) == requests_before + 1
+    assert "decup" not in second.stages_reused
+    assert "decup" in second.stages_executed
+    assert second.artifacts["decup"]["best_effort_export"] is False
+    assert not any(
+        "decup_best_effort_continued" in warning
+        for warning in second.warnings
+    )
+    assert not any(
+        warning.endswith(":resumed") for warning in second.warnings
+    )
+
+    third = studio.run(spec, resume=True, quiet=True)
+    assert third.ok is True, third.errors
+    assert "decup" in third.stages_reused
+    assert "decup" not in third.stages_executed
+
+    plan_path.write_text("{corrupt", encoding="utf-8")
+    requests_before_corrupt = len(fake.decup_requests)
+    fourth = studio.run(spec, resume=True, quiet=True)
+    assert fourth.ok is True, fourth.errors
+    assert len(fake.decup_requests) == requests_before_corrupt + 1
+    assert "decup" not in fourth.stages_reused
+    assert "decup" in fourth.stages_executed

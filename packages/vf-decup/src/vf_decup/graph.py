@@ -8,6 +8,10 @@ from collections.abc import Sequence
 from difflib import SequenceMatcher
 
 import numpy as np
+from vf_core.decup_guards import (
+    detect_phrase_repetitions,
+    is_cough_or_vocal_noise_clip,
+)
 
 from .acoustic import (
     BIN_SAMPLES_48K,
@@ -253,7 +257,28 @@ ORDINALS = frozenset(
     }
 )
 ENUMERATION_MARKERS = frozenset(
-    {"nao", "nunca", "sem", "outra", "outro", "nenhum", "nem"}
+    {
+        "nao",
+        "nunca",
+        "sem",
+        "outra",
+        "outro",
+        "outras",
+        "outros",
+        "nenhum",
+        "nenhuma",
+        "nem",
+        "qualquer",
+        "cada",
+        "todo",
+        "toda",
+        "todos",
+        "todas",
+        "algum",
+        "alguma",
+        "alguns",
+        "algumas",
+    }
 )
 
 
@@ -584,6 +609,28 @@ def _opening_retake_proven_after(
     return False
 
 
+def _is_enumerated_text_pair(
+    left_tokens: Sequence[str],
+    right_tokens: Sequence[str],
+) -> bool:
+    left_ordinals = {token for token in left_tokens if token in ORDINALS}
+    right_ordinals = {token for token in right_tokens if token in ORDINALS}
+    if left_ordinals and right_ordinals and left_ordinals != right_ordinals:
+        return True
+    left_digits = {token for token in left_tokens if token.isdigit()}
+    right_digits = {token for token in right_tokens if token.isdigit()}
+    if left_digits and right_digits and left_digits != right_digits:
+        return True
+    if {
+        token for token in ORDINALS
+        if token in left_tokens or token in right_tokens
+    } and {
+        token for token in left_tokens + right_tokens if token.isdigit()
+    }:
+        return True
+    return _is_enumeration_pair(left_tokens, right_tokens)
+
+
 def _is_enumeration_pair(
     left_tokens: Sequence[str],
     right_tokens: Sequence[str],
@@ -593,9 +640,24 @@ def _is_enumeration_pair(
         if left_token != right_token:
             break
         prefix_len += 1
-    if prefix_len < 2:
+    if prefix_len == 0 or left_tokens[0] not in ENUMERATION_MARKERS:
         return False
-    if left_tokens[0] not in ENUMERATION_MARKERS:
+    if prefix_len == 1:
+        marker = left_tokens[0]
+        left_rest = [
+            token
+            for token in left_tokens[1:]
+            if token and token != marker and token not in STOPWORDS
+        ]
+        right_rest = [
+            token
+            for token in right_tokens[1:]
+            if token and token != marker and token not in STOPWORDS
+        ]
+        if not left_rest or not right_rest:
+            return False
+        return left_rest[0] != right_rest[0]
+    if prefix_len < 2:
         return False
     left_content = _content_tokens(left_tokens[prefix_len:])
     right_content = _content_tokens(right_tokens[prefix_len:])
@@ -902,6 +964,120 @@ def _mark_stutters(words: list[WordNode]) -> None:
         _add_word_flag(right, "INTERNAL_STUTTER")
 
 
+def sanitize_internal_stutter_flags(
+    words: Sequence[WordNode],
+    clips: Sequence[AtomicClip],
+) -> None:
+    """Enforce strict adjacent-pair ``INTERNAL_STUTTER`` invariants.
+
+    A clip with fewer than two alphabetic tokens is never a stutter, and a
+    repeated word separated by any distinct substantive token (anaphoric or
+    rhetorical enumeration) is never a stutter.  Stale cached flags are
+    removed from both words and clips.
+    """
+    words_by_clip: dict[int, list[tuple[int, WordNode]]] = {}
+    for index, word in enumerate(words):
+        words_by_clip.setdefault(int(word.clip_id), []).append((index, word))
+    allowed_word_ids: set[int] = set()
+    for clip in clips:
+        ordered = sorted(
+            words_by_clip.get(int(clip.clip_id), []),
+            key=lambda item: (
+                int(getattr(item[1], "index_in_clip", item[0])),
+                int(getattr(item[1], "word_id", item[0])),
+            ),
+        )
+        clip_tokens = [
+            token
+            for _index, word in ordered
+            for token in (_tokens(word.text) or [_word_token(word)])
+            if len(token) >= 2 and token.isalpha()
+        ]
+        allow_stutter = (
+            clip.kind == "speech"
+            and "HALLUCINATION" not in clip.flags
+            and len(clip_tokens) >= 2
+        )
+        for (_left_index, left_word), (_right_index, right_word) in zip(
+            ordered,
+            ordered[1:],
+            strict=False,
+        ):
+            if not allow_stutter:
+                break
+            left_token = _word_token(left_word)
+            right_token = _word_token(right_word)
+            if (
+                len(left_token) < 2
+                or not left_token.isalpha()
+                or left_token != right_token
+                or left_token in STUTTER_STOPLIST
+                or left_token in _VOCAL_NOISE_TOKENS
+                or _is_split_decimal_pair(left_word, right_word)
+            ):
+                continue
+            allowed_word_ids.add(int(left_word.word_id))
+            allowed_word_ids.add(int(right_word.word_id))
+        has_allowed_pair = any(
+            int(word.word_id) in allowed_word_ids for _index, word in ordered
+        )
+        explicit_single_content = bool(
+            not has_allowed_pair
+            and clip.kind == "speech"
+            and "INTERNAL_STUTTER" in clip.flags
+            and len(clip_tokens) == 1
+            and clip_tokens[0] not in STOPWORDS
+            and clip_tokens[0] not in _VOCAL_NOISE_TOKENS
+        )
+        clip_flags = [
+            flag for flag in clip.flags if flag != "INTERNAL_STUTTER"
+        ]
+        if has_allowed_pair or explicit_single_content:
+            clip_flags.append("INTERNAL_STUTTER")
+        clip.flags = clip_flags
+    for word in words:
+        flags = [
+            flag for flag in word.flags if flag != "INTERNAL_STUTTER"
+        ]
+        if int(word.word_id) in allowed_word_ids:
+            flags.append("INTERNAL_STUTTER")
+        word.flags = flags
+
+
+def clip_has_active_internal_stutter(
+    clip: AtomicClip,
+    words: Sequence[WordNode],
+) -> bool:
+    """Return whether a clip still has an active adjacent stutter pair."""
+    if clip.kind != "speech":
+        return False
+    ordered = sorted(
+        (
+            word
+            for word in words
+            if int(word.clip_id) == int(clip.clip_id) and not word.dropped
+        ),
+        key=lambda word: (
+            int(getattr(word, "index_in_clip", 0)),
+            int(getattr(word, "word_id", 0)),
+        ),
+    )
+    for left_word, right_word in zip(ordered, ordered[1:], strict=False):
+        left_token = _word_token(left_word)
+        right_token = _word_token(right_word)
+        if (
+            len(left_token) < 2
+            or not left_token.isalpha()
+            or left_token != right_token
+            or left_token in STUTTER_STOPLIST
+            or left_token in _VOCAL_NOISE_TOKENS
+            or _is_split_decimal_pair(left_word, right_word)
+        ):
+            continue
+        return True
+    return False
+
+
 def _mark_retakes(
     words: list[WordNode],
     clips: list[AtomicClip],
@@ -1062,6 +1238,18 @@ def _mark_retakes(
                     right_start + prefix_span + 4,
                 )
             ]
+            left_clip = clip_by_id.get(words[left_start].clip_id)
+            right_clip = clip_by_id.get(words[right_start].clip_id)
+            if (
+                left_clip is not None
+                and right_clip is not None
+                and left_clip.clip_id != right_clip.clip_id
+                and _is_enumerated_text_pair(
+                    _tokens(left_clip.text),
+                    _tokens(right_clip.text),
+                )
+            ):
+                continue
             if _is_enumeration_pair(left_ext, right_ext):
                 continue
             if exact_prefix >= 3:
@@ -1111,7 +1299,7 @@ def _mark_retakes(
                 continue
             if not _ordinals_match(left_tokens, right_tokens):
                 continue
-            if _is_enumeration_pair(left_tokens, right_tokens):
+            if _is_enumerated_text_pair(left_tokens, right_tokens):
                 continue
             ratio = SequenceMatcher(
                 None,
@@ -1160,11 +1348,27 @@ def _mark_retakes(
         text_tokens = _tokens(clip.text)
         if not text_tokens or len(text_tokens) > 5:
             continue
+        next_clip = speech_clips[index + 1]
+        next_tokens = _tokens(next_clip.text)
+        if len(text_tokens) <= 2:
+            gap_samples = max(0, next_clip.start_sample - clip.end_sample)
+            proven_prefix = bool(
+                next_tokens
+                and len(next_tokens) > len(text_tokens)
+                and next_tokens[: len(text_tokens)] == text_tokens
+                and gap_samples <= int(round(3.0 * SAMPLE_RATE))
+                and not _is_enumeration_pair(text_tokens, next_tokens)
+            )
+            if proven_prefix:
+                _add_clip_flag(clip, "ABORTED")
+                _add_clip_flag(clip, "RETAKE_CANDIDATE")
+                for word in words:
+                    if word.clip_id == clip.clip_id:
+                        _add_word_flag(word, "RETAKE_CANDIDATE")
+            continue
         if clip.text.rstrip().endswith(("...", "…")):
             _add_clip_flag(clip, "ABORTED")
             continue
-        next_clip = speech_clips[index + 1]
-        next_tokens = _tokens(next_clip.text)
         if _short_clip_repeat_is_proven(text_tokens, next_tokens):
             clip_words = [
                 word for word in words if word.clip_id == clip.clip_id
@@ -1180,6 +1384,96 @@ def _is_filler_token(token: str) -> bool:
     if folded in FILLER_TOKENS:
         return True
     return len(folded) >= 2 and bool(_FILLER_TOKEN_RE.fullmatch(folded))
+
+
+def _mark_cough_and_vocal_noise(
+    words: list[WordNode],
+    clips: list[AtomicClip],
+    rms_db_10ms: np.ndarray,
+) -> None:
+    for clip in clips:
+        if clip.kind != "speech":
+            continue
+        if not is_cough_or_vocal_noise_clip(clip, rms_db_10ms):
+            continue
+        _add_clip_flag(clip, "FILLER")
+        for word in words:
+            if word.clip_id == clip.clip_id:
+                _add_word_flag(word, "FILLER")
+
+
+def _mark_phrase_retakes(
+    words: list[WordNode],
+    clips: list[AtomicClip],
+) -> None:
+    speech_clips = sorted(
+        (clip for clip in clips if clip.kind == "speech"),
+        key=lambda item: (item.start_sample, item.clip_id),
+    )
+    findings = detect_phrase_repetitions(
+        speech_clips,
+        max_clip_distance=4,
+        max_window_sec=45.0,
+        min_similarity=0.65,
+    )
+    if not findings:
+        return
+    clip_by_id = {clip.clip_id: clip for clip in clips}
+    next_group = 0
+    for clip in clips:
+        if clip.retake_group is not None:
+            next_group = max(next_group, clip.retake_group + 1)
+    words_by_clip: dict[int, list[WordNode]] = {}
+    for word in words:
+        words_by_clip.setdefault(int(word.clip_id), []).append(word)
+    for finding in findings:
+        if finding.get("action_type") != "drop":
+            continue
+        if max(
+            float(finding.get("similarity") or 0.0),
+            float(finding.get("containment") or 0.0),
+        ) < 0.65:
+            continue
+        raw_ids = finding.get("clip_ids") or []
+        involved_ids = [
+            value
+            for value in raw_ids
+            if isinstance(value, int)
+            and not isinstance(value, bool)
+            and value in clip_by_id
+        ]
+        if len(involved_ids) < 2:
+            continue
+        involved = [clip_by_id[clip_id] for clip_id in dict.fromkeys(involved_ids)]
+        existing_groups = {
+            clip.retake_group
+            for clip in involved
+            if clip.retake_group is not None
+        }
+        if existing_groups:
+            group = min(existing_groups)
+            for clip in clips:
+                if clip.retake_group in existing_groups:
+                    clip.retake_group = group
+        else:
+            group = next_group
+            next_group += 1
+        drop_ids = {
+            value
+            for value in (finding.get("drop_clip_ids") or [])
+            if isinstance(value, int) and not isinstance(value, bool)
+        }
+        for clip in involved:
+            clip.retake_group = group
+            _add_clip_flag(clip, "RETAKE_CANDIDATE")
+            for word in words_by_clip.get(clip.clip_id, ()):
+                _add_word_flag(word, "RETAKE_CANDIDATE")
+            if clip.clip_id in drop_ids and (
+                finding.get("reason") == "aborted_retake"
+                or clip.text.strip().endswith(("...", "…"))
+                or "ABORTED" in clip.flags
+            ):
+                _add_clip_flag(clip, "ABORTED")
 
 
 def _mark_fillers_and_aggregate(
@@ -1366,7 +1660,10 @@ def build_word_graph(
     )
     _mark_stutters(words)
     _mark_retakes(words, clips)
+    _mark_phrase_retakes(words, clips)
+    _mark_cough_and_vocal_noise(words, clips, rms)
     _mark_fillers_and_aggregate(words, clips)
+    sanitize_internal_stutter_flags(words, clips)
 
     return WordGraph(
         version=PLAN_VERSION,

@@ -6,9 +6,23 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from vf_core.contracts import AudioEnvelope
 from vf_core.decup_protocol import DecupRequest
+from vf_core.golden_benchmark import (
+    GoldenReferenceSpec,
+    evaluate_decup_against_golden,
+)
 
-from vf_cut import cli, mcp_server, models, planner, planner_build, verify
+from vf_cut import (
+    cli,
+    mcp_server,
+    models,
+    planner,
+    planner_build,
+    planner_gates,
+    planner_reports,
+    verify,
+)
 
 
 def _word_clip(
@@ -969,3 +983,620 @@ def test_protocol_run_cli_accepts_allow_best_effort_export_flag() -> None:
         ]
     )
     assert args.allow_best_effort_export is True
+
+
+def test_best_effort_export_never_publishes_shared_cache_guard(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    info = _fake_media(tmp_path)
+    clips = [
+        _word_clip(1, "primeira fala completa do video", 0.0, 1.5),
+        _word_clip(2, "segunda fala completa aqui", 2.0, 3.5),
+    ]
+    work = tmp_path / "work_cache_guard"
+    _write_work_files(work, info, clips)
+    plan = planner.build_cut_plan(
+        work,
+        clips=clips,
+        align_scope="none",
+        inspect_long_gaps=False,
+    )
+    verified = plan.model_copy(
+        update={
+            "verify_passed": True,
+            "repetition_gate_passed": True,
+            "blocking_reasons": [],
+        }
+    )
+    helper = mcp_server.nle.shared_cache_publication_block_reason
+    assert helper(verified, verify_ok=True) == ""
+    assert (
+        helper(
+            verified.model_copy(update={"repetition_gate_passed": False}),
+            verify_ok=True,
+        )
+        == "shared_cache_skipped_unverified"
+    )
+    assert (
+        helper(
+            verified.model_copy(update={"verify_passed": False}),
+            verify_ok=True,
+        )
+        == "shared_cache_skipped_unverified"
+    )
+    assert (
+        helper(
+            verified.model_copy(
+                update={"blocking_reasons": ["decup_exported_best_effort"]}
+            ),
+            verify_ok=True,
+        )
+        == "shared_cache_skipped_unverified"
+    )
+    assert helper(verified, verify_ok=False) == "shared_cache_skipped_unverified"
+
+    cache_dir = tmp_path / "shared_cache"
+    base_dir = cache_dir / "base_export"
+    base_dir.mkdir(parents=True)
+    sentinel = base_dir / "base_timeline.json"
+    sentinel.write_text('{"verified": true}', encoding="utf-8")
+    best_effort_plan = plan.model_copy(
+        update={
+            "verify_passed": False,
+            "export_blocked": True,
+            "blocking_reasons": ["decup_exported_best_effort"],
+        }
+    )
+    monkeypatch.setattr(mcp_server, "_shared_cache_enabled", lambda: True)
+    monkeypatch.setattr(
+        mcp_server,
+        "resolve_video_cache_dir",
+        lambda _source: cache_dir,
+    )
+    published_records: list[bool] = []
+
+    def fake_record(*_args: object, **_kwargs: object) -> None:
+        published_records.append(True)
+
+    monkeypatch.setattr(mcp_server, "record_base_export", fake_record)
+    monkeypatch.setattr(
+        mcp_server,
+        "compute_video_fingerprint",
+        lambda _source: "fake-fingerprint",
+    )
+    blocked = mcp_server._publish_shared_base(work, best_effort_plan, {})
+    assert blocked["published"] is False
+    assert blocked["shared_cache_published"] is False
+    assert blocked["reason"] == "shared_cache_skipped_unverified"
+    assert blocked["warning"] == "shared_cache_skipped_unverified"
+    assert "shared_cache_skipped_unverified" in blocked["warnings"]
+    assert sentinel.read_text(encoding="utf-8") == '{"verified": true}'
+    assert not (base_dir / "base_meta.json").exists()
+    assert published_records == []
+
+    signature = verify.compute_plan_signature(verified)
+    verified_with_summary = verified.model_copy(
+        update={
+            "verify_summary": models.VerifySummary(
+                plan_signature=signature,
+                verify_report_path=str(work / "verify_report.json"),
+                verify_script_path=str(work / "verify_script.md"),
+            )
+        }
+    )
+    published = mcp_server._publish_shared_base(work, verified_with_summary, {})
+    assert published["published"] is True
+    assert published["shared_cache_published"] is True
+    assert published_records == [True]
+
+
+def test_golden_precision_normalizes_and_preserves_lost_words() -> None:
+    golden = GoldenReferenceSpec(
+        video_name="clip_cases.mp4",
+        expected_words=["bate -papo,", "Ação", "final"],
+        max_words_lost_conservative=0,
+        max_words_lost_aggressive=0,
+    )
+    envelope = AudioEnvelope(
+        schema_version=1,
+        sample_rate=16000,
+        hop_ms=10,
+        noise_floor_db=-55.0,
+        rms_db_10ms=[-20.0] * 50,
+    )
+    clean = evaluate_decup_against_golden(
+        transcript={"text": "BATE papo! acao FINAL"},
+        golden=golden,
+        envelope=envelope,
+        edited_duration_sec=3.0,
+        source_duration_sec=3.0,
+        profile="balanced",
+    )
+    assert clean.lost_words == 0
+    assert clean.passed is True
+
+    missing = evaluate_decup_against_golden(
+        transcript={"text": "BATE papo! FINAL"},
+        golden=golden,
+        envelope=envelope,
+        edited_duration_sec=2.0,
+        source_duration_sec=3.0,
+        profile="balanced",
+    )
+    assert missing.lost_words == 1
+    assert missing.words_lost_samples == ["acao"]
+    assert "lost_words=1" in missing.failure_reasons
+    assert missing.passed is False
+
+
+def test_pending_heard_repetitions_have_actionable_remediation(
+    tmp_path: Path,
+) -> None:
+    verify_rate = verify.VERIFY_SAMPLE_RATE
+
+    def _mapping(duration_sec: float, clip_id: int) -> list[dict[str, object]]:
+        end = int(round(duration_sec * verify_rate))
+        return [
+            {
+                "edit_start_sample": 0,
+                "edit_end_sample": end,
+                "source_start_sample": 0,
+                "source_end_sample": end,
+                "clip_ids": [clip_id],
+            }
+        ]
+
+    def _heard(tokens: list[str]) -> list[dict[str, object]]:
+        return [
+            {
+                "word": token,
+                "start_sec": round(index * 0.5, 3),
+                "end_sec": round(index * 0.5 + 0.35, 3),
+            }
+            for index, token in enumerate(tokens)
+        ]
+
+    cases = [
+        (
+            _word_clip(6, "É, é, é, é...", 0.0, 2.0),
+            ["É,", "é,", "é,", "é..."],
+            "consecutive_word",
+        ),
+        (
+            _word_clip(7, "alfa e e e omega", 0.0, 2.5),
+            ["alfa", "e", "e", "e", "omega"],
+            "consecutive_word",
+        ),
+        (
+            _word_clip(8, "alpha gamma delta alpha gamma delta fim", 0.0, 3.5),
+            ["alpha", "gamma", "delta", "alpha", "gamma", "delta", "fim"],
+            "ngram_repeat",
+        ),
+        (
+            _word_clip(9, "teste teste", 0.0, 1.0),
+            ["teste", "teste"],
+            "consecutive_word",
+        ),
+        (
+            _word_clip(10, "alpha gamma alpha gamma", 0.0, 2.0),
+            ["alpha", "gamma", "alpha", "gamma"],
+            "fuzzy_restart",
+        ),
+    ]
+    for clip, heard_tokens, expected_kind in cases:
+        mapping = _mapping(clip.end_sample / models.SAMPLE_RATE, clip.clip_id)
+        items = verify._heard_repetitions(
+            _heard(heard_tokens),
+            mapping,
+            [clip],
+        )
+        assert items, f"expected repetition for clip {clip.clip_id}"
+        assert any(item.get("kind") == expected_kind for item in items)
+        for item in items:
+            action, reason = planner_gates.build_pending_heard_action(
+                item,
+                [clip],
+            )
+            if action is None:
+                valid_range = verify._discard_range_seconds(
+                    item.get("discard_range_suggestion")
+                )
+                assert valid_range is not None
+                assert valid_range[1] > valid_range[0] >= 0.0
+            else:
+                assert reason == ""
+                assert (
+                    action.get("drop_clip_ids")
+                    or action.get("trim_start_at_word_index") is not None
+                    or action.get("trim_end_before_word_index") is not None
+                    or action.get("excise_ranges")
+                )
+        if clip.clip_id == 6:
+            stutter = items[0]
+            assert stutter["suggested_action"].get("drop_clip_ids") == [6]
+            assert "discard_range_suggestion" not in stutter
+
+    left = _word_clip(11, "teste frase", 0.0, 1.0)
+    right = _word_clip(12, "teste frase completa aqui", 2.0, 3.0)
+    junction_mapping = [
+        {
+            "edit_start_sample": 0,
+            "edit_end_sample": int(1.0 * verify_rate),
+            "source_start_sample": 0,
+            "source_end_sample": int(1.0 * verify_rate),
+            "clip_ids": [11],
+        },
+        {
+            "edit_start_sample": int(1.0 * verify_rate),
+            "edit_end_sample": int(2.0 * verify_rate),
+            "source_start_sample": int(2.0 * verify_rate),
+            "source_end_sample": int(3.0 * verify_rate),
+            "clip_ids": [12],
+        },
+    ]
+    junction_items = verify._junction_text_repetitions(
+        [left, right],
+        junction_mapping,
+    )
+    assert junction_items
+    for item in junction_items:
+        action, reason = planner_gates.build_pending_heard_action(
+            item,
+            [left, right],
+        )
+        assert action is not None, reason
+        assert action.get("drop_clip_ids") or action.get("clip_id") == 11
+
+
+def test_pending_heard_action_maps_source_discard_range_suggestion() -> None:
+    clip = _word_clip(1, "alfa beta gama delta", 0.0, 2.0)
+    item = {
+        "kind": "ngram_repeat",
+        "clip_ids": [1],
+        "suggested_action": {"inspect_edit_sec": 0.5},
+        "discard_range_suggestion": {
+            "start_sec": 0.5,
+            "end_sec": 1.0,
+            "reason": "verify_heard_repetition",
+        },
+    }
+    action, reason = planner_gates.build_pending_heard_action(item, [clip])
+    assert reason == ""
+    assert action is not None
+    assert action.get("clip_id") == 1
+    assert action.get("force") is True
+    assert action.get("excise_ranges")
+
+
+def test_verify_keeps_rhetorical_muito_muito_bom_intact() -> None:
+    clip = _word_clip(5, "muito, muito bom", 0.0, 1.5)
+    mapping = [
+        {
+            "edit_start_sample": 0,
+            "edit_end_sample": int(1.5 * verify.VERIFY_SAMPLE_RATE),
+            "source_start_sample": 0,
+            "source_end_sample": int(1.5 * verify.VERIFY_SAMPLE_RATE),
+            "clip_ids": [5],
+        }
+    ]
+    heard = [
+        {"word": "muito,", "start_sec": 0.1, "end_sec": 0.4},
+        {"word": "muito", "start_sec": 0.6, "end_sec": 0.9},
+        {"word": "bom", "start_sec": 1.1, "end_sec": 1.3},
+    ]
+    items = verify._heard_repetitions(heard, mapping, [clip])
+    assert items == []
+
+
+def _golden_metrics(
+    *,
+    plan: models.CutPlan,
+    clips: list[models.AtomicClip],
+    rms: np.ndarray,
+    expected_words: list[str],
+):
+    transcript = planner_reports.build_edited_transcript(plan, clips)
+    envelope = planner_reports.build_edited_audio_envelope(plan, rms)
+    golden = GoldenReferenceSpec(
+        video_name="clip_cases.mp4",
+        expected_words=expected_words,
+    )
+    return evaluate_decup_against_golden(
+        transcript=transcript,
+        golden=golden,
+        envelope=envelope,
+        edited_duration_sec=plan.edited_duration_sec,
+    )
+
+
+def test_clip68_internal_restart_excision_converges_with_zero_lost_words(
+    tmp_path: Path,
+) -> None:
+    info = _fake_media(tmp_path, total_frames=600)
+    clips = [
+        _word_clip(
+            1,
+            "Ola pessoal bem vindos ao VideoFlow Studio hoje",
+            0.0,
+            2.0,
+        ),
+        models.AtomicClip(
+            clip_id=68,
+            start_sample=models.seconds_to_samples(3.0),
+            end_sample=models.seconds_to_samples(10.0),
+            text=(
+                "A curva que compara o desempenho com o tempo gasto "
+                "Com o tempo gasto, subiu quase que na vertical."
+            ),
+            flags=["INTERNAL_RESTART"],
+            words=[
+                models.Word(
+                    index=index,
+                    text=token,
+                    start_sample=models.seconds_to_samples(3.0 + index * 0.35),
+                    end_sample=models.seconds_to_samples(3.0 + index * 0.35 + 0.2),
+                )
+                for index, token in enumerate(
+                    (
+                        "A curva que compara o desempenho com o tempo gasto "
+                        "Com o tempo gasto, subiu quase que na vertical."
+                    ).split()
+                )
+            ],
+        ),
+        _word_clip(
+            2,
+            "No final vamos comparar os resultados completos",
+            12.0,
+            14.5,
+        ),
+    ]
+    rms = np.full(2000, -20.0, dtype=np.float64)
+    build = planner_build._build_clip_plan(
+        media=info,
+        clips=clips,
+        rms_db_10ms=rms,
+    )
+    assert any(
+        residual.kind == "internal_restart"
+        for residual in build.plan.residual_repetitions
+    )
+    applied = planner_build._auto_apply_safe_actions(
+        build,
+        build_kwargs={
+            "media": info,
+            "clips": clips,
+            "rms_db_10ms": rms,
+        },
+        base_drop=[],
+        base_trims=[],
+    )
+    assert applied.plan.repetition_gate_passed is True
+    assert applied.plan.residual_repetitions == []
+    assert any(
+        trim.clip_id == 68 and trim.excise_ranges
+        for trim in applied.plan.applied_trims
+    )
+    kept_clip = next(clip for clip in applied.clips if clip.clip_id == 68)
+    assert kept_clip.text.count("tempo gasto") == 1
+    metrics = _golden_metrics(
+        plan=applied.plan,
+        clips=list(applied.clips),
+        rms=rms,
+        expected_words=(
+            "Ola pessoal bem vindos ao VideoFlow Studio hoje "
+            "A curva que compara o desempenho com o tempo gasto "
+            "subiu quase que na vertical "
+            "No final vamos comparar os resultados completos"
+        ).split(),
+    )
+    assert metrics.lost_words == 0
+    assert metrics.residual_silences_gt_600ms == 0
+
+
+def test_verify_clip6_pure_stutter_converges_and_zero_lost_words(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    info = _fake_media(tmp_path, total_frames=900)
+    clip6 = _word_clip(6, "É, é, é, é...", 3.0, 4.0)
+    clips = [
+        _word_clip(
+            1,
+            "Ola pessoal bem vindos ao VideoFlow Studio hoje",
+            0.0,
+            2.0,
+        ),
+        clip6,
+        _word_clip(
+            2,
+            "No final vamos comparar os resultados completos",
+            5.0,
+            7.5,
+        ),
+    ]
+    work = tmp_path / "work_stutter"
+    _write_work_files(work, info, clips)
+    _write_verify_wav(work)
+    rms = np.full(2000, -20.0, dtype=np.float64)
+    rms[400:480] = -70.0
+    np.save(work / "rms_10ms.npy", rms)
+    heard = [
+        {"word": word, "start_sec": index * 0.2, "end_sec": index * 0.2 + 0.15}
+        for index, word in enumerate("É, é, é, é...".split())
+    ]
+    mapping = [
+        {
+            "edit_start_sample": 0,
+            "edit_end_sample": 160000,
+            "source_start_sample": 0,
+            "source_end_sample": 160000,
+            "clip_ids": [6],
+        }
+    ]
+    stutter_items = verify._heard_repetitions(heard, mapping, [clip6])
+    assert len(stutter_items) == 1
+    assert stutter_items[0]["suggested_action"].get("drop_clip_ids") == [6]
+    assert "discard_range_suggestion" not in stutter_items[0]
+    calls: list[str] = []
+
+    def fake_verify(
+        plan: models.CutPlan,
+        _clips: object,
+        _audio: np.ndarray,
+        work_dir: Path,
+        **kwargs: object,
+    ) -> models.VerifySummary:
+        del kwargs
+        signature = verify.compute_plan_signature(plan)
+        calls.append(signature)
+        if len(calls) == 1:
+            items = [dict(stutter_items[0], status="pending")]
+            return models.VerifySummary(
+                heard_repetitions_count=len(items),
+                heard_repetitions=items,
+                plan_signature=signature,
+                verify_report_path=str(work_dir / "verify_report.json"),
+                verify_script_path=str(work_dir / "verify_script.md"),
+            )
+        return models.VerifySummary(
+            plan_signature=signature,
+            verify_report_path=str(work_dir / "verify_report.json"),
+            verify_script_path=str(work_dir / "verify_script.md"),
+        )
+
+    monkeypatch.setattr(verify, "run_read_only_verify", fake_verify)
+    plan = planner.build_cut_plan(
+        work,
+        verify_audio=True,
+        auto_apply_safe_actions=True,
+        align_scope="none",
+        inspect_long_gaps=False,
+    )
+    assert len(calls) >= 2
+    assert plan.verify_passed is True
+    assert plan.repetition_gate_passed is True
+    assert plan.residual_repetitions == []
+    assert 6 in plan.dropped_clip_ids
+    assert plan.verify_summary is not None
+    assert plan.verify_summary.heard_repetitions == []
+    metrics = _golden_metrics(
+        plan=plan,
+        clips=clips,
+        rms=rms,
+        expected_words=(
+            "Ola pessoal bem vindos ao VideoFlow Studio hoje "
+            "No final vamos comparar os resultados completos"
+        ).split(),
+    )
+    assert metrics.lost_words == 0
+    assert metrics.residual_silences_gt_600ms == 0
+
+
+def test_verify_boundary_echo_trim_converges_cleanly(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    info = _fake_media(tmp_path, total_frames=3600)
+    clips = [
+        _word_clip(
+            1,
+            "Ola pessoal bem vindos ao VideoFlow Studio hoje",
+            0.0,
+            2.0,
+        ),
+        _word_clip(
+            89,
+            "A curva que compara o desempenho com o tempo gasto",
+            3.0,
+            6.0,
+        ),
+        _word_clip(
+            90,
+            "Com o tempo gasto, subiu quase que na vertical.",
+            100.5,
+            104.0,
+        ),
+        _word_clip(
+            2,
+            "No final vamos comparar os resultados completos",
+            110.0,
+            112.5,
+        ),
+    ]
+    work = tmp_path / "work_boundary_echo"
+    _write_work_files(work, info, clips)
+    _write_verify_wav(work)
+    rms = np.full(12000, -20.0, dtype=np.float64)
+    np.save(work / "rms_10ms.npy", rms)
+    calls: list[str] = []
+
+    def fake_verify(
+        plan: models.CutPlan,
+        _clips: object,
+        _audio: np.ndarray,
+        work_dir: Path,
+        **kwargs: object,
+    ) -> models.VerifySummary:
+        del kwargs
+        signature = verify.compute_plan_signature(plan)
+        calls.append(signature)
+        if len(calls) == 1:
+            item = {
+                "kind": "ngram_repeat",
+                "words": "com o tempo gasto",
+                "clip_ids": [89],
+                "suggested_action": {
+                    "clip_id": 89,
+                    "trim_end_before_word_index": 6,
+                    "expected_end_before_word": "com",
+                    "safe": True,
+                },
+                "status": "pending",
+            }
+            return models.VerifySummary(
+                heard_repetitions_count=1,
+                heard_repetitions=[item],
+                plan_signature=signature,
+                verify_report_path=str(work_dir / "verify_report.json"),
+                verify_script_path=str(work_dir / "verify_script.md"),
+            )
+        return models.VerifySummary(
+            plan_signature=signature,
+            verify_report_path=str(work_dir / "verify_report.json"),
+            verify_script_path=str(work_dir / "verify_script.md"),
+        )
+
+    monkeypatch.setattr(verify, "run_read_only_verify", fake_verify)
+    plan = planner.build_cut_plan(
+        work,
+        verify_audio=True,
+        auto_apply_safe_actions=True,
+        align_scope="none",
+        inspect_long_gaps=False,
+    )
+    assert len(calls) >= 2
+    assert plan.verify_passed is True
+    assert plan.repetition_gate_passed is True
+    assert plan.residual_repetitions == []
+    assert plan.verify_summary is not None
+    assert plan.verify_summary.heard_repetitions == []
+    trim = next(
+        trim for trim in plan.applied_trims if trim.clip_id == 89
+    )
+    assert trim.trim_end_before_word_index == 6
+    assert trim.force is True
+    metrics = _golden_metrics(
+        plan=plan,
+        clips=clips,
+        rms=rms,
+        expected_words=(
+            "Ola pessoal bem vindos ao VideoFlow Studio hoje "
+            "A curva que compara o desempenho com o tempo gasto "
+            "subiu quase que na vertical "
+            "No final vamos comparar os resultados completos"
+        ).split(),
+    )
+    assert metrics.lost_words == 0
+    assert metrics.residual_silences_gt_600ms == 0

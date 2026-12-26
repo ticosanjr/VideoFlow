@@ -702,3 +702,75 @@ def test_reuse_render_browser_lazy_and_closes_on_exception(
                 assert active is not None
                 raise RuntimeError("boom")
     assert launches == {"open": 1, "close": 1}
+
+
+def test_auto_dock_avoids_active_pip_caption_and_face() -> None:
+    from vf_core.scene_map import SceneMap, SceneSegment
+
+    from vf_mograph.models import MotionPlacement
+    from vf_mograph.pipeline import _resolve_face_safe_dock
+
+    placement = MotionPlacement(
+        kind="graphic",
+        asset_id="g01",
+        template="quote_card",
+        start_sec=1.0,
+        end_sec=3.0,
+        params={"quote": "oi", "author": "eu"},
+    )
+    central = SceneMap(
+        segments=[
+            SceneSegment(
+                start_sec=0.0,
+                end_sec=10.0,
+                cx=0.52,
+                cy=0.40,
+                bw=0.20,
+                bh=0.30,
+                has_face=True,
+            )
+        ]
+    )
+    dock = _resolve_face_safe_dock(
+        placement,
+        central,
+        0,
+        pip_corner="top_right",
+        caption_position="bottom",
+        caption_windows=[(1.0, 3.0)],
+    )
+    assert dock == "top_left"
+    assert dock not in {"top_right", "bottom"}
+
+    left_face = SceneMap(
+        segments=[
+            SceneSegment(
+                start_sec=0.0,
+                end_sec=10.0,
+                cx=0.28,
+                cy=0.40,
+                bw=0.20,
+                bh=0.30,
+                has_face=True,
+            )
+        ]
+    )
+    dock_left = _resolve_face_safe_dock(
+        placement,
+        left_face,
+        0,
+        pip_corner="top_right",
+        caption_position="bottom",
+        caption_windows=[(1.0, 3.0)],
+    )
+    assert dock_left == "right"
+
+    explicit_center = placement.model_copy(update={"dock": "center"})
+    assert _resolve_face_safe_dock(
+        explicit_center,
+        left_face,
+        0,
+        pip_corner="top_right",
+        caption_position="bottom",
+        caption_windows=[(1.0, 3.0)],
+    ) == "center"

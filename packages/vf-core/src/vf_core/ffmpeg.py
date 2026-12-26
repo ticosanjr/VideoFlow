@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import shutil
@@ -534,9 +533,16 @@ def probe_webm_has_alpha(path: str | Path) -> bool:
     return result
 
 
-_PROBE_CACHE_LIMIT = 512
-_PROBE_CACHE: OrderedDict[tuple[str, int, int], MediaProbe] = OrderedDict()
-_PROBE_CACHE_LOCK = threading.Lock()
+_PROBE_MEM_CACHE_LIMIT = 1000
+_PROBE_MEM_CACHE: OrderedDict[tuple[str, int, int], MediaProbe] = OrderedDict()
+_PROBE_MEM_CACHE_LOCK = threading.Lock()
+_PROBE_CACHE_LIMIT = _PROBE_MEM_CACHE_LIMIT
+_PROBE_CACHE = _PROBE_MEM_CACHE
+_PROBE_CACHE_LOCK = _PROBE_MEM_CACHE_LOCK
+_PROBE_DISK_INDEX_FILENAME = "probe_cache_index.json"
+_PROBE_DISK_INDEX_VERSION = 2
+_PROBE_DISK_INDEX_LIMIT = 1000
+_PROBE_DISK_INDEX_LOCK = threading.Lock()
 _FRAME_RGB_CACHE_LIMIT = 64
 _FRAME_RGB_CACHE: OrderedDict[tuple[object, ...], np.ndarray] = OrderedDict()
 _FRAME_RGB_CACHE_LOCK = threading.Lock()
@@ -544,8 +550,8 @@ _FRAME_RGB_CACHE_LOCK = threading.Lock()
 
 def clear_probe_cache() -> None:
     """Clear the in-memory stat-keyed media/alpha probe caches."""
-    with _PROBE_CACHE_LOCK:
-        _PROBE_CACHE.clear()
+    with _PROBE_MEM_CACHE_LOCK:
+        _PROBE_MEM_CACHE.clear()
     with _ALPHA_CACHE_LOCK:
         _ALPHA_CACHE.clear()
     with _FRAME_RGB_CACHE_LOCK:
@@ -577,28 +583,25 @@ def _probe_disk_cache_dir() -> Path | None:
         return None
 
 
-def _probe_disk_cache_path(cache_dir: Path, source: Path) -> Path:
-    digest = hashlib.sha1(
-        str(source).encode("utf-8", errors="surrogateescape")
-    ).hexdigest()
-    return cache_dir / f"probe_{digest}.json"
+def _probe_disk_index_path(cache_dir: Path) -> Path:
+    return cache_dir / _PROBE_DISK_INDEX_FILENAME
 
 
-def _read_probe_disk_cache(
-    cache_path: Path,
+def _probe_disk_entry_key(source: Path) -> str:
+    return os.path.normcase(str(source))
+
+
+def _probe_disk_entry_probe(
+    entry: object,
     source: Path,
     stat: os.stat_result,
 ) -> MediaProbe | None:
-    try:
-        payload = json.loads(cache_path.read_text(encoding="utf-8-sig"))
-    except (OSError, ValueError, json.JSONDecodeError):
+    if not isinstance(entry, dict):
         return None
-    if not isinstance(payload, dict):
-        return None
-    stored_path = str(payload.get("resolved_path") or payload.get("path") or "")
+    stored_path = str(entry.get("resolved_path") or entry.get("path") or "")
     try:
-        stored_size = int(payload.get("st_size", -1))
-        stored_mtime = int(payload.get("st_mtime_ns", -1))
+        stored_size = int(entry.get("st_size", -1))
+        stored_mtime = int(entry.get("st_mtime_ns", -1))
     except (TypeError, ValueError):
         return None
     if (
@@ -607,7 +610,7 @@ def _read_probe_disk_cache(
         or stored_mtime != int(stat.st_mtime_ns)
     ):
         return None
-    raw_probe = payload.get("probe")
+    raw_probe = entry.get("probe")
     if not isinstance(raw_probe, dict):
         return None
     try:
@@ -619,47 +622,137 @@ def _read_probe_disk_cache(
     return probe
 
 
+def _read_probe_disk_index(cache_dir: Path) -> OrderedDict[str, dict[str, Any]]:
+    path = _probe_disk_index_path(cache_dir)
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError, json.JSONDecodeError):
+        return OrderedDict()
+    if not isinstance(payload, dict):
+        return OrderedDict()
+    entries: OrderedDict[str, dict[str, Any]] = OrderedDict()
+    raw_entries = payload.get("entries")
+    if isinstance(raw_entries, dict):
+        for key, raw_entry in raw_entries.items():
+            if isinstance(key, str) and isinstance(raw_entry, dict):
+                entries[key] = dict(raw_entry)
+    elif isinstance(payload.get("probe"), dict):
+        legacy_key = str(
+            payload.get("resolved_path") or payload.get("path") or ""
+        )
+        if legacy_key:
+            entries[legacy_key] = {
+                "schema_version": 1,
+                "path": str(payload.get("path") or legacy_key),
+                "resolved_path": legacy_key,
+                "st_size": payload.get("st_size"),
+                "st_mtime_ns": payload.get("st_mtime_ns"),
+                "probe": dict(payload["probe"]),
+            }
+    while len(entries) > _PROBE_DISK_INDEX_LIMIT:
+        entries.popitem(last=False)
+    return entries
+
+
+def _write_probe_disk_index(
+    cache_dir: Path,
+    entries: OrderedDict[str, dict[str, Any]],
+) -> None:
+    while len(entries) > _PROBE_DISK_INDEX_LIMIT:
+        entries.popitem(last=False)
+    latest = (
+        entries[next(reversed(entries))]
+        if entries
+        else {}
+    )
+    payload = {
+        "schema_version": _PROBE_DISK_INDEX_VERSION,
+        "resolved_path": str(latest.get("resolved_path") or ""),
+        "st_size": int(latest.get("st_size") or 0),
+        "st_mtime_ns": int(latest.get("st_mtime_ns") or 0),
+        "entries": dict(entries),
+    }
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    target = _probe_disk_index_path(cache_dir)
+    temporary = target.with_name(f".{target.name}.{uuid4().hex}.tmp")
+    try:
+        temporary.write_text(
+            json.dumps(
+                payload,
+                ensure_ascii=False,
+                sort_keys=True,
+            ),
+            encoding="utf-8",
+        )
+        os.replace(temporary, target)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _touch_probe_disk_entry(cache_dir: Path, key: str) -> None:
+    try:
+        with _PROBE_DISK_INDEX_LOCK:
+            entries = _read_probe_disk_index(cache_dir)
+            if key not in entries:
+                return
+            if next(reversed(entries)) == key:
+                return
+            entry = entries.pop(key)
+            entries[key] = entry
+            _write_probe_disk_index(cache_dir, entries)
+    except OSError:
+        return
+
+
+def _read_probe_disk_cache(
+    cache_dir: Path,
+    source: Path,
+    stat: os.stat_result,
+) -> MediaProbe | None:
+    entries = _read_probe_disk_index(cache_dir)
+    key = _probe_disk_entry_key(source)
+    entry = entries.get(key)
+    if entry is None:
+        return None
+    probe = _probe_disk_entry_probe(entry, source, stat)
+    if probe is not None:
+        _touch_probe_disk_entry(cache_dir, key)
+    return probe
+
+
 def _write_probe_disk_cache(
-    cache_path: Path,
+    cache_dir: Path,
     source: Path,
     stat: os.stat_result,
     probe: MediaProbe,
 ) -> None:
-    temporary: Path | None = None
     try:
-        cache_path.parent.mkdir(parents=True, exist_ok=True)
-        payload = {
-            "schema_version": 1,
-            "path": str(source),
-            "resolved_path": str(source),
-            "st_size": int(stat.st_size),
-            "st_mtime_ns": int(stat.st_mtime_ns),
-            "probe": probe.model_dump(mode="json"),
-        }
-        temporary = cache_path.with_name(
-            f".{cache_path.name}.{uuid4().hex}.tmp"
-        )
-        temporary.write_text(
-            json.dumps(payload, ensure_ascii=False, sort_keys=True),
-            encoding="utf-8",
-        )
-        os.replace(temporary, cache_path)
+        with _PROBE_DISK_INDEX_LOCK:
+            entries = _read_probe_disk_index(cache_dir)
+            key = _probe_disk_entry_key(source)
+            entries.pop(key, None)
+            entries[key] = {
+                "schema_version": _PROBE_DISK_INDEX_VERSION,
+                "path": str(source),
+                "resolved_path": str(source),
+                "st_size": int(stat.st_size),
+                "st_mtime_ns": int(stat.st_mtime_ns),
+                "probe": probe.model_dump(mode="json"),
+            }
+            _write_probe_disk_index(cache_dir, entries)
     except OSError:
         return
-    finally:
-        if temporary is not None:
-            temporary.unlink(missing_ok=True)
 
 
 def _store_probe_memory(
     cache_key: tuple[str, int, int],
     probe: MediaProbe,
 ) -> None:
-    with _PROBE_CACHE_LOCK:
-        _PROBE_CACHE[cache_key] = probe.model_copy(deep=True)
-        _PROBE_CACHE.move_to_end(cache_key)
-        while len(_PROBE_CACHE) > _PROBE_CACHE_LIMIT:
-            _PROBE_CACHE.popitem(last=False)
+    with _PROBE_MEM_CACHE_LOCK:
+        _PROBE_MEM_CACHE[cache_key] = probe.model_copy(deep=True)
+        _PROBE_MEM_CACHE.move_to_end(cache_key)
+        while len(_PROBE_MEM_CACHE) > _PROBE_MEM_CACHE_LIMIT:
+            _PROBE_MEM_CACHE.popitem(last=False)
 
 
 def probe_media(path: str | Path) -> MediaProbe:
@@ -670,22 +763,18 @@ def probe_media(path: str | Path) -> MediaProbe:
         stat_result = None
     cache_key = _probe_cache_key(source, stat_result)
     if cache_key is not None:
-        with _PROBE_CACHE_LOCK:
-            cached = _PROBE_CACHE.get(cache_key)
+        with _PROBE_MEM_CACHE_LOCK:
+            cached = _PROBE_MEM_CACHE.get(cache_key)
             if cached is not None:
-                _PROBE_CACHE.move_to_end(cache_key)
+                _PROBE_MEM_CACHE.move_to_end(cache_key)
         if cached is not None:
             return cached.model_copy(deep=True)
-    disk_cache_path: Path | None = None
+    disk_cache_dir: Path | None = None
     if stat_result is not None:
         disk_cache_dir = _probe_disk_cache_dir()
         if disk_cache_dir is not None:
-            disk_cache_path = _probe_disk_cache_path(
-                disk_cache_dir,
-                source,
-            )
             disk_probe = _read_probe_disk_cache(
-                disk_cache_path,
+                disk_cache_dir,
                 source,
                 stat_result,
             )
@@ -864,7 +953,7 @@ def probe_media(path: str | Path) -> MediaProbe:
     )
     if cache_key is not None:
         _store_probe_memory(cache_key, probe)
-        if disk_cache_path is not None:
+        if disk_cache_dir is not None:
             store_stat = stat_result
             if store_stat is None:
                 try:
@@ -873,7 +962,7 @@ def probe_media(path: str | Path) -> MediaProbe:
                     store_stat = None
             if store_stat is not None:
                 _write_probe_disk_cache(
-                    disk_cache_path,
+                    disk_cache_dir,
                     source,
                     store_stat,
                     probe,

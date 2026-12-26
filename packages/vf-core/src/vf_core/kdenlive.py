@@ -269,8 +269,8 @@ def compute_kdenlive_file_hash(path: Path) -> str:
     stat = resolved.stat()
     cache_key = (
         os.path.normcase(str(resolved)),
-        int(stat.st_mtime_ns),
         int(stat.st_size),
+        int(stat.st_mtime_ns),
     )
     with _KDENLIVE_HASH_LOCK:
         cached = _KDENLIVE_HASH_CACHE.pop(cache_key, None)
@@ -303,8 +303,8 @@ def _asset_cache_key(
     return (
         (
             os.path.normcase(str(resolved)),
-            int(stat.st_mtime_ns),
             int(stat.st_size),
+            int(stat.st_mtime_ns),
         ),
         stat,
     )
@@ -356,6 +356,18 @@ def _load_kdenlive_asset_metadata(
                 next(iter(_KDENLIVE_ASSET_CACHE))
             )
     return metadata
+
+
+def load_kdenlive_asset_metadata(
+    path: Path,
+    *,
+    file_size_hint: int = 0,
+) -> tuple[int, str, MediaProbe | None]:
+    """Public wrapper around the shared stat-keyed asset metadata cache."""
+    return _load_kdenlive_asset_metadata(
+        path,
+        file_size_hint=file_size_hint,
+    )
 
 
 def _prefetch_kdenlive_asset_metadata(
@@ -2061,9 +2073,9 @@ def _build_project_tree(
                 break
             digits += character
         number = int(digits) if digits else 9
-        if "pip" in lowered:
+        if "motion" in lowered or "mograph" in lowered:
             semantic = 3
-        elif "motion" in lowered or "mograph" in lowered:
+        elif "pip" in lowered:
             semantic = 4
         elif "b-roll" in lowered or "broll" in lowered or "b_roll" in lowered:
             semantic = 2

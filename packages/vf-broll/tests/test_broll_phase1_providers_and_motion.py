@@ -359,7 +359,7 @@ def test_keyless_fallback_downloads_openverse_and_wikimedia(
         "configured": True,
         "requires_key": False,
     }
-    image_bytes = _png_bytes(800, 600)
+    image_bytes = _png_bytes(1280, 720)
 
     def handler(request: httpx.Request) -> httpx.Response:
         url = str(request.url)
@@ -374,8 +374,8 @@ def test_keyless_fallback_downloads_openverse_and_wikimedia(
                             "license": "cc0",
                             "url": "https://cdn.test/ov.png",
                             "foreign_landing_url": ("https://openverse.test/ov"),
-                            "width": 800,
-                            "height": 600,
+                            "width": 1280,
+                            "height": 720,
                         }
                     ]
                 },
@@ -428,7 +428,7 @@ def test_keyless_fallback_downloads_openverse_and_wikimedia(
     for candidate in candidates:
         assert Path(candidate.local_path).is_file()
         assert candidate.local_path.endswith(".png")
-        assert (candidate.width, candidate.height) == (800, 600)
+        assert (candidate.width, candidate.height) == (1280, 720)
         assert candidate.query == "cidade"
 
 
@@ -438,7 +438,7 @@ def test_pexels_429_falls_back_to_openverse(
 ) -> None:
     monkeypatch.setenv("PEXELS_API_KEY", "secret")
     monkeypatch.delenv("PIXABAY_API_KEY", raising=False)
-    image_bytes = _png_bytes(800, 600)
+    image_bytes = _png_bytes(1280, 720)
 
     def handler(request: httpx.Request) -> httpx.Response:
         url = str(request.url)
@@ -455,8 +455,8 @@ def test_pexels_429_falls_back_to_openverse(
                             "license": "by",
                             "url": "https://cdn.test/ov2.png",
                             "foreign_landing_url": ("https://openverse.test/ov2"),
-                            "width": 800,
-                            "height": 600,
+                            "width": 1280,
+                            "height": 720,
                         }
                     ]
                 },
@@ -483,7 +483,7 @@ def test_local_media_dir_finds_real_files(tmp_path: Path) -> None:
     media = tmp_path / "media"
     media.mkdir()
     video = _write_mp4(media / "clipe.mp4")
-    _write_png(media / "foto.png", 800, 600)
+    _write_png(media / "foto.png", 1280, 720)
     _write_png(media / "tiny.png", 100, 100)
 
     videos, video_warnings = search_broll(
@@ -521,7 +521,7 @@ def test_local_media_dir_finds_real_files(tmp_path: Path) -> None:
     assert len(images) == 1
     assert images[0].provider == "local"
     assert Path(images[0].local_path).name == "foto.png"
-    assert (images[0].width, images[0].height) == (800, 600)
+    assert (images[0].width, images[0].height) == (1280, 720)
 
 
 def test_local_fallback_when_keyless_network_fails(
@@ -532,7 +532,7 @@ def test_local_fallback_when_keyless_network_fails(
     monkeypatch.delenv("PIXABAY_API_KEY", raising=False)
     media = tmp_path / "media"
     media.mkdir()
-    _write_png(media / "foto.png", 800, 600)
+    _write_png(media / "foto.png", 1280, 720)
 
     def handler(request: httpx.Request) -> httpx.Response:
         raise httpx.ConnectError("offline", request=request)
@@ -555,7 +555,7 @@ def test_image_download_converts_webp_to_rgb_png(
     tmp_path: Path,
 ) -> None:
     buffer = BytesIO()
-    Image.new("RGB", (800, 600), (10, 20, 30)).save(
+    Image.new("RGB", (1280, 720), (10, 20, 30)).save(
         buffer,
         format="WEBP",
     )
@@ -576,7 +576,7 @@ def test_image_download_converts_webp_to_rgb_png(
     with Image.open(path) as image:
         assert image.format == "PNG"
         assert image.mode == "RGB"
-        assert image.size == (800, 600)
+        assert image.size == (1280, 720)
 
 
 def test_download_rejects_corrupt_and_small_images(
@@ -820,7 +820,7 @@ def test_openverse_504_retries_then_succeeds(
 ) -> None:
     monkeypatch.delenv("PEXELS_API_KEY", raising=False)
     monkeypatch.delenv("PIXABAY_API_KEY", raising=False)
-    image_bytes = _png_bytes(800, 600)
+    image_bytes = _png_bytes(1280, 720)
     calls = {"openverse": 0}
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -841,8 +841,8 @@ def test_openverse_504_retries_then_succeeds(
                             "license_version": "4.0",
                             "url": "https://cdn.test/retry.png",
                             "foreign_landing_url": ("https://openverse.test/retry"),
-                            "width": 800,
-                            "height": 600,
+                            "width": 1280,
+                            "height": 720,
                         }
                     ]
                 },
@@ -890,8 +890,8 @@ def test_overfetch_skips_wrong_orientation_results(
                         "license": "cc0",
                         "url": f"https://cdn.test/p{index}.png",
                         "foreign_landing_url": (f"https://openverse.test/p{index}"),
-                        "width": 600,
-                        "height": 800,
+                        "width": 720,
+                        "height": 1280,
                     }
                 )
             for index in range(2):
@@ -902,15 +902,15 @@ def test_overfetch_skips_wrong_orientation_results(
                         "license": "cc0",
                         "url": f"https://cdn.test/l{index}.png",
                         "foreign_landing_url": (f"https://openverse.test/l{index}"),
-                        "width": 800,
-                        "height": 600,
+                        "width": 1280,
+                        "height": 720,
                     }
                 )
             return httpx.Response(200, json={"results": results})
         if url.startswith("https://cdn.test/p"):
-            return httpx.Response(200, content=_png_bytes(600, 800))
+            return httpx.Response(200, content=_png_bytes(720, 1280))
         if url.startswith("https://cdn.test/l"):
-            return httpx.Response(200, content=_png_bytes(800, 600))
+            return httpx.Response(200, content=_png_bytes(1280, 720))
         return httpx.Response(404)
 
     candidates, warnings = search_broll(
@@ -950,8 +950,8 @@ def test_relevance_drops_offtopic_results(
                             "license": "cc0",
                             "url": "https://cdn.test/goggles.png",
                             "foreign_landing_url": ("https://openverse.test/goggles"),
-                            "width": 800,
-                            "height": 600,
+                            "width": 1280,
+                            "height": 720,
                         },
                         {
                             "id": "ov-datacenter",
@@ -959,14 +959,14 @@ def test_relevance_drops_offtopic_results(
                             "license": "cc0",
                             "url": "https://cdn.test/dc.png",
                             "foreign_landing_url": ("https://openverse.test/dc"),
-                            "width": 800,
-                            "height": 600,
+                            "width": 1280,
+                            "height": 720,
                         },
                     ]
                 },
             )
         if url.startswith("https://cdn.test/"):
-            return httpx.Response(200, content=_png_bytes(800, 600))
+            return httpx.Response(200, content=_png_bytes(1280, 720))
         return httpx.Response(404)
 
     candidates, warnings = search_broll(
@@ -1135,7 +1135,7 @@ def test_search_persists_broll_catalog(
 ) -> None:
     monkeypatch.delenv("PEXELS_API_KEY", raising=False)
     monkeypatch.delenv("PIXABAY_API_KEY", raising=False)
-    image_bytes = _png_bytes(800, 600)
+    image_bytes = _png_bytes(1280, 720)
 
     def handler(request: httpx.Request) -> httpx.Response:
         url = str(request.url)
@@ -1151,8 +1151,8 @@ def test_search_persists_broll_catalog(
                             "license": "cc0",
                             "url": "https://cdn.test/cat.png",
                             "foreign_landing_url": ("https://openverse.test/cat"),
-                            "width": 800,
-                            "height": 600,
+                            "width": 1280,
+                            "height": 720,
                         }
                     ]
                 },
@@ -1951,7 +1951,7 @@ def test_anchor_lead_half_second_on_long_sentence() -> None:
 
 
 def _openverse_handler(calls: dict | None = None, title_infix: str = ""):
-    image_bytes = _png_bytes(800, 600)
+    image_bytes = _png_bytes(1280, 720)
 
     def handler(request: httpx.Request) -> httpx.Response:
         url = str(request.url)
@@ -1971,8 +1971,8 @@ def _openverse_handler(calls: dict | None = None, title_infix: str = ""):
                             "license": "cc0",
                             "url": "https://cdn.test/cat.png",
                             "foreign_landing_url": ("https://openverse.test/cat"),
-                            "width": 800,
-                            "height": 600,
+                            "width": 1280,
+                            "height": 720,
                         }
                     ]
                 },
@@ -2046,7 +2046,7 @@ def test_search_batch_429_circuit_breaker_opens(
 def test_search_batch_warnings_deduped_and_capped(tmp_path: Path) -> None:
     from vf_broll.providers import search_broll_batch
 
-    image_bytes = _png_bytes(800, 600)
+    image_bytes = _png_bytes(1280, 720)
 
     def handler(request: httpx.Request) -> httpx.Response:
         url = str(request.url)
@@ -2059,8 +2059,8 @@ def test_search_batch_warnings_deduped_and_capped(tmp_path: Path) -> None:
                     "license": "cc0",
                     "url": "https://cdn.test/ok.png",
                     "foreign_landing_url": "https://openverse.test/ok",
-                    "width": 800,
-                    "height": 600,
+                    "width": 1280,
+                    "height": 720,
                 }
             ]
             for index in range(6):
@@ -2071,8 +2071,8 @@ def test_search_batch_warnings_deduped_and_capped(tmp_path: Path) -> None:
                         "license": "cc0",
                         "url": f"https://cdn.test/noise{index}.png",
                         "foreign_landing_url": ("https://openverse.test/noise"),
-                        "width": 800,
-                        "height": 600,
+                        "width": 1280,
+                        "height": 720,
                     }
                 )
             return httpx.Response(200, json={"results": results})
@@ -2144,7 +2144,7 @@ def test_search_broll_shared_cache_dir_across_outputs(
 def test_search_broll_shared_downloads_cache_single_http(
     tmp_path: Path,
 ) -> None:
-    image_bytes = _png_bytes(800, 600)
+    image_bytes = _png_bytes(1280, 720)
     calls = {"cdn": 0}
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -2160,8 +2160,8 @@ def test_search_broll_shared_downloads_cache_single_http(
                             "license": "cc0",
                             "url": "https://cdn.test/city.png",
                             "foreign_landing_url": ("https://openverse.test/city"),
-                            "width": 800,
-                            "height": 600,
+                            "width": 1280,
+                            "height": 720,
                         }
                     ]
                 },
@@ -2280,7 +2280,7 @@ def _approved_dir(tmp_path: Path, names: list[str]) -> Path:
     directory = tmp_path / "approved_broll"
     directory.mkdir(parents=True, exist_ok=True)
     for name in names:
-        _write_png(directory / name, 800, 600)
+        _write_png(directory / name, 1280, 720)
     return directory
 
 
@@ -2302,14 +2302,14 @@ def test_search_broll_unsafe_content_rejected_before_download(
                             "license": "cc0",
                             "url": "https://cdn.test/u.png",
                             "foreign_landing_url": ("https://openverse.test/u"),
-                            "width": 800,
-                            "height": 600,
+                            "width": 1280,
+                            "height": 720,
                         }
                     ]
                 },
             )
         calls["cdn"] += 1
-        return httpx.Response(200, content=_png_bytes(800, 600))
+        return httpx.Response(200, content=_png_bytes(1280, 720))
 
     candidates, _warnings = search_broll(
         "city",
@@ -2406,7 +2406,7 @@ def test_search_batch_approved_auto_completes_online(
     from vf_broll.providers import search_broll_batch
 
     approved = _approved_dir(tmp_path, ["alpha.png", "beta.png", "gamma.png"])
-    image_bytes = _png_bytes(800, 600)
+    image_bytes = _png_bytes(1280, 720)
 
     def handler(request: httpx.Request) -> httpx.Response:
         url = str(request.url)
@@ -2422,8 +2422,8 @@ def test_search_batch_approved_auto_completes_online(
                             "license": "cc0",
                             "url": f"https://cdn.test/{query}.png",
                             "foreign_landing_url": ("https://openverse.test/x"),
-                            "width": 800,
-                            "height": 600,
+                            "width": 1280,
+                            "height": 720,
                         }
                     ]
                 },
@@ -2482,7 +2482,7 @@ def test_search_batch_cross_query_dedup_and_catalog_queries(
 ) -> None:
     from vf_broll.providers import search_broll_batch
 
-    image_bytes = _png_bytes(800, 600)
+    image_bytes = _png_bytes(1280, 720)
 
     def handler(request: httpx.Request) -> httpx.Response:
         url = str(request.url)
@@ -2497,8 +2497,8 @@ def test_search_batch_cross_query_dedup_and_catalog_queries(
                             "license": "cc0",
                             "url": "https://cdn.test/shared.png",
                             "foreign_landing_url": ("https://openverse.test/shared"),
-                            "width": 800,
-                            "height": 600,
+                            "width": 1280,
+                            "height": 720,
                         },
                         {
                             "id": "ov-second",
@@ -2506,8 +2506,8 @@ def test_search_batch_cross_query_dedup_and_catalog_queries(
                             "license": "cc0",
                             "url": "https://cdn.test/second.png",
                             "foreign_landing_url": ("https://openverse.test/second"),
-                            "width": 800,
-                            "height": 600,
+                            "width": 1280,
+                            "height": 720,
                         },
                     ]
                 },
@@ -2579,7 +2579,7 @@ def test_search_generic_query_expanded_before_http(
     from vf_broll.providers import search_broll
 
     seen_queries: list[str] = []
-    image_bytes = _png_bytes(800, 600)
+    image_bytes = _png_bytes(1280, 720)
 
     def handler(request: httpx.Request) -> httpx.Response:
         url = str(request.url)
@@ -2596,8 +2596,8 @@ def test_search_generic_query_expanded_before_http(
                             "license": "cc0",
                             "url": "https://cdn.test/person.png",
                             "foreign_landing_url": ("https://ov.test/person"),
-                            "width": 800,
-                            "height": 600,
+                            "width": 1280,
+                            "height": 720,
                         }
                     ]
                 },
@@ -2637,8 +2637,8 @@ def test_search_low_relevance_filtered(tmp_path: Path) -> None:
                             "license": "cc0",
                             "url": "https://cdn.test/dance.png",
                             "foreign_landing_url": ("https://ov.test/dance"),
-                            "width": 800,
-                            "height": 600,
+                            "width": 1280,
+                            "height": 720,
                         }
                     ]
                 },
@@ -2745,7 +2745,7 @@ def test_sparse_slots_avoid_v1_camera_fx_windows() -> None:
 
 
 def _pixabay_handler(hits: list[dict], downloads: list[str]):
-    image_bytes = _png_bytes(800, 600)
+    image_bytes = _png_bytes(1280, 720)
 
     def handler(request: httpx.Request) -> httpx.Response:
         url = str(request.url)
@@ -2766,8 +2766,8 @@ def _pixabay_hit(item_id: int, tags: str, **extra: object) -> dict:
         "user": "tester",
         "pageURL": f"https://pixabay.test/{item_id}",
         "fullHDURL": f"https://cdn.test/{item_id}.png",
-        "imageWidth": 800,
-        "imageHeight": 600,
+        "imageWidth": 1280,
+        "imageHeight": 720,
     }
     hit.update(extra)
     return hit
@@ -3896,7 +3896,7 @@ def test_search_negative_mismatch_filter_drops_woodworking_tool(
         _relevance_score,
     )
 
-    image_bytes = _png_bytes(800, 600)
+    image_bytes = _png_bytes(1280, 720)
 
     def handler(request: httpx.Request) -> httpx.Response:
         url = str(request.url)
@@ -3911,8 +3911,8 @@ def test_search_negative_mismatch_filter_drops_woodworking_tool(
                             "license": "cc0",
                             "url": "https://cdn.test/bad.png",
                             "foreign_landing_url": ("https://openverse.test/bad"),
-                            "width": 800,
-                            "height": 600,
+                            "width": 1280,
+                            "height": 720,
                         },
                         {
                             "id": "ov-good",
@@ -3920,8 +3920,8 @@ def test_search_negative_mismatch_filter_drops_woodworking_tool(
                             "license": "cc0",
                             "url": "https://cdn.test/good.png",
                             "foreign_landing_url": ("https://openverse.test/good"),
-                            "width": 800,
-                            "height": 600,
+                            "width": 1280,
+                            "height": 720,
                         },
                     ]
                 },
@@ -3996,7 +3996,7 @@ def test_unsplash_orientation_landscape_skips_portrait_silently(
                         {
                             "id": "portrait1",
                             "alt_description": "Ocean portrait",
-                            "width": 600,
+                            "width": 720,
                             "height": 900,
                             "user": {"name": "Portrait"},
                             "urls": {"raw": "https://cdn.test/portrait.png"},

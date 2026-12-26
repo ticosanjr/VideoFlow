@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import math
 import os
@@ -14,6 +13,7 @@ from typing import Any
 from uuid import uuid4
 
 import numpy as np
+from vf_core.artifact_cache import compute_artifact_key
 from vf_core.audio import measure_loudness, normalize_loudness_2pass
 from vf_core.envelope import BaseTimeline
 from vf_core.ffmpeg import (
@@ -45,7 +45,7 @@ _FAST_LUFS_BLOCK_SEC = 0.4
 _FAST_LUFS_STEP_SEC = 0.1
 
 
-def _audio_cache_root(
+def _prepared_audio_cache_root(
     source: Path,
     *,
     shared_cache_dir: str | Path | None = None,
@@ -56,8 +56,33 @@ def _audio_cache_root(
         else ""
     )
     if explicit:
+        return Path(explicit).expanduser() / "prepared_audio"
+    env_value = (
+        os.environ.get("VF_STUDIO_CACHE_DIR", "").strip()
+        or os.environ.get("VF_STUDIO_VIDEO_CACHE_DIR", "").strip()
+    )
+    if env_value:
+        return Path(env_value).expanduser() / "prepared_audio"
+    return source.resolve().parent / "_vf_cache" / "prepared_audio"
+
+
+def _audio_cache_root(
+    source: Path,
+    *,
+    shared_cache_dir: str | Path | None = None,
+) -> Path:
+    """Legacy alias root kept for backwards-compatible cache discovery."""
+    explicit = (
+        str(shared_cache_dir).strip()
+        if shared_cache_dir is not None
+        else ""
+    )
+    if explicit:
         return Path(explicit).expanduser() / "audio_cache"
-    env_value = os.environ.get("VF_STUDIO_VIDEO_CACHE_DIR", "").strip()
+    env_value = (
+        os.environ.get("VF_STUDIO_VIDEO_CACHE_DIR", "").strip()
+        or os.environ.get("VF_STUDIO_CACHE_DIR", "").strip()
+    )
     if env_value:
         return Path(env_value).expanduser() / "audio_cache"
     return source.resolve().parent / "_vf_cache" / "audio_cache"
@@ -97,8 +122,36 @@ def _dialogue_cache_path(
     key: str,
     shared_cache_dir: str | Path | None = None,
 ) -> Path:
+    root = _prepared_audio_cache_root(
+        source,
+        shared_cache_dir=shared_cache_dir,
+    )
+    return root / f"dialogue_{key[:24]}.wav"
+
+
+def _legacy_dialogue_cache_path(
+    source: Path,
+    *,
+    key: str,
+    shared_cache_dir: str | Path | None = None,
+) -> Path:
     root = _audio_cache_root(source, shared_cache_dir=shared_cache_dir)
     return root / f"dialogue_{key[:24]}.wav"
+
+
+def _link_legacy_dialogue_cache(
+    cache_path: Path,
+    legacy_path: Path | None,
+) -> None:
+    if legacy_path is None or legacy_path == cache_path:
+        return
+    try:
+        if legacy_path.is_file() and legacy_path.stat().st_size > 44:
+            return
+        legacy_path.parent.mkdir(parents=True, exist_ok=True)
+        link_or_copy_file(cache_path, legacy_path)
+    except OSError:
+        return
 
 
 def _microfade_filter(duration_sec: float) -> str:
@@ -994,32 +1047,38 @@ def build_normalized_dialogue_wav(
         dest = dest.with_suffix(".wav")
     dest.parent.mkdir(parents=True, exist_ok=True)
     _cache_path: Path | None = None
+    _compat_cache_path: Path | None = None
     if not is_shared_cache_disabled():
         try:
             _fingerprint = compute_video_fingerprint(source)
             _source_size = int(source.stat().st_size)
-            _timeline_key = hashlib.sha256(
-                json.dumps(
-                    [
+            _timeline_key = compute_artifact_key(
+                _fingerprint,
+                {
+                    "clips": [
                         [
-                            [
-                                clip.timeline_in_frame,
-                                clip.source_in_frame,
-                                clip.duration_frames,
-                            ]
-                            for clip in clips
-                        ],
-                        voice_polish,
-                        float(target_lufs),
-                        float(true_peak_dbtp),
-                        _fingerprint,
-                        _source_size,
-                        _DIALOGUE_MICROFADE_VERSION,
+                            clip.timeline_in_frame,
+                            clip.source_in_frame,
+                            clip.duration_frames,
+                        ]
+                        for clip in clips
                     ],
-                    ensure_ascii=False,
-                ).encode("utf-8")
-            ).hexdigest()
+                    "voice_polish": voice_polish,
+                    "target_lufs": float(target_lufs),
+                    "true_peak_dbtp": float(true_peak_dbtp),
+                    "source_size": _source_size,
+                    "microfade_version": _DIALOGUE_MICROFADE_VERSION,
+                    "fps_num": profile.fps_num,
+                    "fps_den": profile.fps_den,
+                },
+                version="dialogue_normalized_v1",
+            )
             _cache_path = _dialogue_cache_path(
+                source,
+                key=_timeline_key,
+                shared_cache_dir=shared_cache_dir,
+            )
+            _compat_cache_path = _legacy_dialogue_cache_path(
                 source,
                 key=_timeline_key,
                 shared_cache_dir=shared_cache_dir,
@@ -1037,6 +1096,7 @@ def build_normalized_dialogue_wav(
             and abs(_cached_probe.duration_sec - expected_duration) <= 0.15
         ):
             link_or_copy_file(_cache_path, dest)
+            _link_legacy_dialogue_cache(_cache_path, _compat_cache_path)
             _sidecar = _cache_path.with_suffix(".json")
             _measured: float | None = None
             _measured_tp: float | None = None
@@ -1197,6 +1257,7 @@ def build_normalized_dialogue_wav(
                 _measured_final, _tp_final = None, None
         if _cache_path is not None:
             link_or_copy_file(dest, _cache_path)
+            _link_legacy_dialogue_cache(_cache_path, _compat_cache_path)
             write_text_atomic(
                 _cache_path.with_suffix(".json"),
                 json.dumps(

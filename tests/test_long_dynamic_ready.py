@@ -699,3 +699,32 @@ def test_dynamic_mlt_integrity_and_style_audit(tmp_path: Path) -> None:
         and entry.get("recipe_slug") == DYNAMIC_FORMAT_ID
         for entry in showcase_runner._STYLE_LONG_PROJECTS
     )
+
+
+def test_dynamic_blocks_start_with_a_roll_fx_and_avoid_v2_at_zero() -> None:
+    for duration in (8.0, 11.0, 60.0, 600.0):
+        blocks = plan_dynamic_visual_blocks(duration, [], seed=42)
+        _assert_cadence(blocks, duration)
+        assert validate_dynamic_visual_blocks(blocks, duration) == []
+        assert blocks[0].modality == "a_roll_fx"
+        assert blocks[0].camera_fx
+        assert blocks[0].start_sec == pytest.approx(0.0, abs=1e-6)
+    eleven = plan_dynamic_visual_blocks(11.0, [], seed=42)
+    assert len(eleven) == 2
+    assert eleven[1].modality in {"broll_video", "broll_image"}
+
+    recipe = load_recipe_spec(
+        ROOT / "recipes" / "long_dynamic_ready_16x9.md"
+    )
+    catalog, vault_info = _dynamic_vault()
+    plan = showcase_fixtures.build_showcase_edit_plan(
+        edited_duration_sec=600.0,
+        recipe=recipe,
+        vault_enum=catalog,
+        vault_info=vault_info,
+        recipe_slug=recipe.slug,
+        screenshot_path="/tmp/vf_dynamic_site.png",
+    )
+    assert plan.brolls
+    assert min(item.start_sec for item in plan.brolls) > 0.0
+    assert all(item.start_sec > 0.0 for item in plan.brolls)

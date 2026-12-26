@@ -421,6 +421,19 @@ def test_build_comparison_writes_html_with_relative_final_links(
         engine_dir.mkdir(parents=True)
         final = engine_dir / f"showcase_video_{engine}_final.kdenlive"
         final.write_text("<mlt/>", encoding="utf-8")
+        base_timeline = (
+            engine_dir / f"showcase_video_{engine}_base_timeline.json"
+        )
+        base_timeline.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "source_video": "showcase_video.mp4",
+                    "edited_duration_sec": 9.0,
+                }
+            ),
+            encoding="utf-8",
+        )
         transcript_path, envelope_path = _write_transcript_bundle(
             tmp_path / "bundles",
             origin=engine,
@@ -431,6 +444,7 @@ def test_build_comparison_writes_html_with_relative_final_links(
             "status": "completed",
             "execution_mode": "native",
             "decup_execution_mode": "native",
+            "base_timeline_path": str(base_timeline),
             "edited_transcript_path": str(transcript_path),
             "audio_envelope_path": str(envelope_path),
             "kdenlive_path": str(final),
@@ -439,6 +453,7 @@ def test_build_comparison_writes_html_with_relative_final_links(
             "words_kept": len(normalize_words(" ".join(showcase_fixtures.PHRASES))),
             "elapsed_sec": 1.0,
             "kdenlive_valid": True,
+            "validation": {"ok": True},
         }
     golden = showcase_fixtures.build_golden_reference("showcase_video.mp4")
     report, html_path, json_path = showcase_runner._build_comparison(
@@ -1895,11 +1910,11 @@ def test_keep_out_cache_and_central_kdenlive_plus_missing_job_state(
     )
     assert captured[0]["pre_revised_job_state"] == job_state.resolve()
     assert captured[1]["pre_revised_job_state"] == job_state.resolve()
-    assert [item["engine"] for item in captured[2:]] == [
+    assert {item["engine"] for item in captured[2:]} == {
         "long_dark_full_broll",
         "long_broll_narrator_overlay",
         "long_dynamic_ready_16x9",
-    ]
+    }
     kdenlive_dir = report["outputs"]["kdenlive_dir"]
     assert Path(kdenlive_dir).is_dir()
     expected_names = (
@@ -2416,7 +2431,7 @@ def test_create_shorts_passes_multiple_bottom_media_and_legacy_layouts(
     legacy_layouts = {
         "short_01": "full_face",
         "short_02": "split_screen",
-        "short_03": "screen_speaker_split",
+        "short_03": "broll_with_face_pip",
     }
     for short_name, layout in legacy_layouts.items():
         command = by_name[short_name]
@@ -2424,6 +2439,7 @@ def test_create_shorts_passes_multiple_bottom_media_and_legacy_layouts(
         assert command[command.index("--source-mode") + 1] == "from_long_job"
     assert "--bottom-media-paths" not in by_name["short_02"]
     assert "--bottom-media" not in by_name["short_02"]
+    assert "--bottom-media-paths" in by_name["short_03"]
     assert (showcase_out / "short_01" / "short_01.kdenlive").is_file()
     assert (showcase_out / "short_02" / "short_02.kdenlive").is_file()
     assert (showcase_out / "short_03" / "short_03.kdenlive").is_file()
@@ -2491,6 +2507,130 @@ def test_create_shorts_passes_multiple_bottom_media_and_legacy_layouts(
         "short_02",
         "short_03",
     }
+
+
+@pytest.mark.parametrize(
+    ("segments", "expected_layout"),
+    [
+        (
+            [
+                (0.0, 10.0, True, False),
+            ],
+            "broll_with_face_pip",
+        ),
+        (
+            [
+                (0.0, 0.5, False, True),
+                (0.5, 10.0, True, False),
+            ],
+            "broll_with_face_pip",
+        ),
+        (
+            [
+                (0.0, 5.0, False, True),
+                (5.0, 10.0, True, False),
+            ],
+            "screen_speaker_split",
+        ),
+    ],
+)
+def test_create_shorts_short_03_layout_uses_scene_map_screen_ratio(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    segments: list[tuple[float, float, bool, bool]],
+    expected_layout: str,
+) -> None:
+    import vf_core.envelope as envelope_module
+    from vf_core.contracts import write_json_atomic
+    from vf_core.scene_map import SceneMap, SceneSegment
+
+    showcase_out = tmp_path / "showcase_out"
+    showcase_out.mkdir()
+    fallback = tmp_path / "fallback.mp4"
+    fallback.write_bytes(b"fake-fallback")
+    job_path = tmp_path / "cut_job_state.json"
+    job_path.write_text("{}", encoding="utf-8")
+    write_json_atomic(
+        tmp_path / "scene_map.json",
+        SceneMap(
+            source_video=str(fallback.resolve()),
+            segments=[
+                SceneSegment(
+                    start_sec=start,
+                    end_sec=end,
+                    has_face=has_face,
+                    is_screen_recording=screen,
+                )
+                for start, end, has_face, screen in segments
+            ],
+        ),
+    )
+    captured: list[list[str]] = []
+
+    def fake_worker(
+        workspace: Path,
+        package: str,
+        binary: str,
+        args: Sequence[str],
+        *,
+        timeout: float = 0.0,
+        env_extra: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        _ = workspace, package, binary, timeout, env_extra
+        command = [str(item) for item in args]
+        captured.append(command)
+        if binary == "vf-shorts":
+            short_name = command[command.index("--short-name") + 1]
+            short_job = tmp_path / f"{short_name}_job_state.json"
+            short_job.write_text("{}", encoding="utf-8")
+            return {
+                "ok": True,
+                "job_state_path": str(short_job),
+                "warnings": [],
+            }
+        return {"ok": True, "warnings": []}
+
+    def fake_compile(job_state_path: Path, target: Path) -> Path:
+        _ = job_state_path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("<mlt/>", encoding="utf-8")
+        return target
+
+    monkeypatch.setattr(showcase_runner, "_run_worker_json", fake_worker)
+    monkeypatch.setattr(
+        showcase_runner,
+        "_enrich_showcase_short",
+        lambda **_kwargs: ({}, [], []),
+    )
+    monkeypatch.setattr(
+        envelope_module,
+        "compile_envelope_kdenlive",
+        fake_compile,
+    )
+    outputs, errors = showcase_runner._create_shorts(
+        workspace=ROOT,
+        showcase_out=showcase_out,
+        shorts_media={},
+        vf_cut_job_path=job_path,
+        vf_cut_duration=10.0,
+        b_roll_source=fallback,
+    )
+    assert errors == []
+    assert "short_03" in outputs
+    short_03_command = next(
+        command
+        for command in captured
+        if "--short-name" in command
+        and command[command.index("--short-name") + 1] == "short_03"
+    )
+    assert (
+        short_03_command[short_03_command.index("--layout") + 1]
+        == expected_layout
+    )
+    if expected_layout == "broll_with_face_pip":
+        assert "--bottom-media" in short_03_command
+    else:
+        assert "--bottom-media" not in short_03_command
 
 
 def test_create_shorts_passes_bottom_media_fallback_single(
@@ -3330,11 +3470,11 @@ def test_run_showcase_auto_resumes_revised_job_states_without_flags(
     assert len(captured_engines) == 5
     assert captured_engines[0]["pre_revised_job_state"] == cut_job.resolve()
     assert captured_engines[1]["pre_revised_job_state"] == decup_job.resolve()
-    assert [item["engine"] for item in captured_engines[2:]] == [
+    assert {item["engine"] for item in captured_engines[2:]} == {
         "long_dark_full_broll",
         "long_broll_narrator_overlay",
         "long_dynamic_ready_16x9",
-    ]
+    }
     assert cut_job.is_file()
     assert report["manual_decisions"]["vf_cut"]["origin"] == "pre_revised"
     assert report["manual_decisions"]["vf_cut"]["dropped_clips_count"] == 2
@@ -5802,3 +5942,152 @@ def test_prepare_showcase_out_removes_orphan_manual_patches_and_kdenlive(
     assert not kdenlive_dir.exists()
     assert not orphan.exists()
     assert not nested_orphan.exists()
+
+
+def test_build_comparison_separates_quality_degradation_from_structural_failure(
+    tmp_path: Path,
+) -> None:
+    def _engines(out: Path) -> dict[str, dict[str, Any]]:
+        out.mkdir(parents=True, exist_ok=True)
+        engines: dict[str, dict[str, Any]] = {}
+        for engine in ("vf_cut", "vf_decup"):
+            engine_dir = out / engine
+            engine_dir.mkdir(parents=True, exist_ok=True)
+            final = engine_dir / f"showcase_video_{engine}_final.kdenlive"
+            final.write_text("<mlt/>", encoding="utf-8")
+            base_timeline = (
+                engine_dir / f"showcase_video_{engine}_base_timeline.json"
+            )
+            base_timeline.write_text(
+                json.dumps({"edited_duration_sec": 9.0}),
+                encoding="utf-8",
+            )
+            transcript, envelope = _write_transcript_bundle(
+                tmp_path / f"bundles_{engine}",
+                origin=engine,
+            )
+            engines[engine] = {
+                "ok": True,
+                "engine": engine,
+                "status": "completed",
+                "execution_mode": "native",
+                "base_timeline_path": str(base_timeline),
+                "edited_transcript_path": str(transcript),
+                "audio_envelope_path": str(envelope),
+                "kdenlive_path": str(final),
+                "edited_duration_sec": 9.0,
+                "clip_count": len(showcase_fixtures.PHRASES),
+                "words_kept": len(
+                    normalize_words(" ".join(showcase_fixtures.PHRASES))
+                ),
+                "elapsed_sec": 1.0,
+                "kdenlive_valid": True,
+                "validation": {"ok": True},
+            }
+        return engines
+
+    golden = showcase_fixtures.build_golden_reference(
+        "showcase_video.mp4"
+    ).model_copy(update={"expected_words": ["palavra_inexistente"]})
+    out = tmp_path / "quality_out"
+    engines = _engines(out)
+    engines["vf_decup"] = {
+        **engines["vf_decup"],
+        "verify_passed": False,
+        "decup_best_effort_export": True,
+        "decup_best_effort_warning": (
+            "decup_best_effort_continued:vf_decup:stagnated"
+        ),
+    }
+    report, _html_path, json_path = showcase_runner._build_comparison(
+        showcase_out=out,
+        engines=engines,
+        golden_model=golden,
+        golden_mode="explicit_golden",
+        video_name="showcase_video.mp4",
+        source_duration=12.0,
+    )
+    payload = json.loads(json_path.read_text(encoding="utf-8"))
+    assert payload["ok"] is True
+    assert payload["all_gates_passed"] is False
+    assert payload["errors"] == []
+    assert payload["degraded_engines"] == ["vf_decup"]
+    assert report["degraded_engines"] == ["vf_decup"]
+
+    broken_out = tmp_path / "broken_out"
+    broken_engines = _engines(broken_out)
+    broken_engines["vf_cut"] = {
+        **broken_engines["vf_cut"],
+        "base_timeline_path": str(broken_out / "missing_base.json"),
+    }
+    _report, _html, broken_json = showcase_runner._build_comparison(
+        showcase_out=broken_out,
+        engines=broken_engines,
+        golden_model=golden,
+        golden_mode="explicit_golden",
+        video_name="showcase_video.mp4",
+        source_duration=12.0,
+    )
+    broken_payload = json.loads(broken_json.read_text(encoding="utf-8"))
+    assert broken_payload["ok"] is False
+    assert any(
+        item == "vf_cut:base_timeline_missing"
+        for item in broken_payload["errors"]
+    )
+
+    empty_out = tmp_path / "empty_out"
+    empty_engines = _engines(empty_out)
+    for summary in empty_engines.values():
+        summary["edited_duration_sec"] = 0.0
+    _report, _html, empty_json = showcase_runner._build_comparison(
+        showcase_out=empty_out,
+        engines=empty_engines,
+        golden_model=golden,
+        golden_mode="explicit_golden",
+        video_name="showcase_video.mp4",
+        source_duration=12.0,
+    )
+    empty_payload = json.loads(empty_json.read_text(encoding="utf-8"))
+    assert empty_payload["ok"] is False
+    assert any(
+        "edited_duration_sec<=0" in item
+        for item in empty_payload["errors"]
+    )
+
+
+def test_dark_real_broll_policy_and_synthetic_only_bypass(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vf_core.recipe_spec import load_recipe_spec
+
+    for slug in ("long_dark_full_broll", "dark_channel", "short_dark"):
+        recipe = load_recipe_spec(ROOT / "recipes" / f"{slug}.md")
+        assert (
+            showcase_runner._showcase_recipe_requires_real_dark_broll(
+                recipe
+            )
+            is True
+        )
+    regular = load_recipe_spec(ROOT / "recipes" / "teste_completo.md")
+    assert (
+        showcase_runner._showcase_recipe_requires_real_dark_broll(regular)
+        is False
+    )
+
+    captured: dict[str, Any] = {}
+    monkeypatch.setattr(
+        showcase_runner,
+        "_generate_synthetic_only_video",
+        lambda target, **_kwargs: Path(target),
+    )
+
+    def fake_run_showcase(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        captured["args"] = args
+        captured["kwargs"] = kwargs
+        return {"ok": True, "synthetic_only": True}
+
+    monkeypatch.setattr(showcase_runner, "run_showcase", fake_run_showcase)
+    result = showcase_runner.run_synthetic_only_smoke(workspace_root=ROOT)
+    assert result["ok"] is True
+    assert captured["kwargs"]["synthetic_only"] is True
+    assert captured["kwargs"]["allow_synthetic_broll"] is True

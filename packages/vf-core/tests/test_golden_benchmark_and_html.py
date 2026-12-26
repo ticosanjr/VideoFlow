@@ -158,6 +158,172 @@ def test_normalize_words_nfkd_lowercase_and_punctuation() -> None:
         "2026",
     ]
     assert normalize_words(["Árvore", "café"]) == ["arvore", "cafe"]
+    assert normalize_words("Bate -papo hoje") == normalize_words(
+        "bate-papo, hoje!"
+    )
+
+
+def test_golden_reference_ignores_removed_retakes_and_normalizes_tokens() -> None:
+    raw_reference = {
+        "clips": [
+            {
+                "kind": "speech",
+                "text": "Bate -papo, ação final",
+                "words": [
+                    {"word": "Bate"},
+                    {"word": "-papo,"},
+                    {"word": "ação"},
+                    {"word": "final"},
+                ],
+            },
+            {
+                "kind": "speech",
+                "text": "retake descartado",
+                "flags": ["ABORTED"],
+                "words": [{"word": "retake"}, {"word": "descartado"}],
+            },
+            {
+                "kind": "speech",
+                "text": "alucinacao",
+                "flags": ["HALLUCINATION"],
+            },
+            {
+                "kind": "speech",
+                "text": "dropado",
+                "words": [{"word": "dropado", "flags": ["dropped"]}],
+            },
+            {
+                "kind": "speech",
+                "text": "versao antiga",
+                "retake_group": 0,
+                "words": [{"word": "versao"}, {"word": "antiga"}],
+            },
+            {
+                "kind": "speech",
+                "text": "versao nova",
+                "retake_group": 0,
+                "words": [{"word": "versao"}, {"word": "nova"}],
+            },
+        ]
+    }
+    baseline = derive_baseline_golden(
+        reference_transcript=raw_reference,
+        video_name="video.mp4",
+    )
+    assert baseline.expected_words == [
+        "bate",
+        "papo",
+        "acao",
+        "final",
+        "versao",
+        "nova",
+    ]
+    golden = baseline.model_copy(
+        update={
+            "max_words_lost_conservative": 0,
+            "max_words_lost_aggressive": 0,
+        }
+    )
+    clean = evaluate_decup_against_golden(
+        _transcript(
+            ["BATE", "papo!", "Ação", "final", "versão", "nova"],
+            edited_duration=6.0,
+        ),
+        golden=golden,
+        envelope=_envelope([-20.0] * 50),
+        profile="balanced",
+    )
+    assert clean.lost_words == 0
+    assert clean.words_lost_samples == []
+    assert clean.passed is True
+
+    lost_substantive = evaluate_decup_against_golden(
+        _transcript(
+            ["BATE", "papo!", "final", "versao", "nova"],
+            edited_duration=5.0,
+        ),
+        golden=golden,
+        envelope=_envelope([-20.0] * 50),
+        profile="balanced",
+    )
+    assert lost_substantive.lost_words == 1
+    assert lost_substantive.words_lost_samples == ["acao"]
+    assert lost_substantive.passed is False
+
+    retake_golden = GoldenReferenceSpec(
+        video_name="video.mp4",
+        expected_words=["ola", "mundo", "teste"],
+        retake_phrases=["teste"],
+        max_words_lost_conservative=0,
+        max_words_lost_aggressive=0,
+    )
+    retake_metrics = evaluate_decup_against_golden(
+        _transcript(["ola", "mundo"], edited_duration=2.0),
+        golden=retake_golden,
+        envelope=_envelope([-20.0] * 50),
+        profile="balanced",
+    )
+    assert retake_metrics.lost_words == 0
+    assert retake_metrics.words_lost_samples == []
+
+
+def test_golden_residual_silence_threshold_matches_noise_floor_gate() -> None:
+    transcript = _transcript(["ola"], edited_duration=0.61)
+    golden = GoldenReferenceSpec(
+        video_name="video.mp4",
+        expected_words=["ola"],
+        silence_threshold_db=-42.0,
+        max_residual_silence_ms=600,
+        max_words_lost_conservative=0,
+        max_words_lost_aggressive=0,
+    )
+    quiet_floor = evaluate_decup_against_golden(
+        transcript,
+        golden=golden,
+        envelope=_envelope(
+            [-45.0] * 61 + [-20.0] * 10,
+            noise_floor_db=-55.0,
+        ),
+        profile="balanced",
+    )
+    assert quiet_floor.residual_silences_gt_600ms == 1
+    assert quiet_floor.max_residual_silence_ms == 610
+
+    noisy_floor = evaluate_decup_against_golden(
+        transcript,
+        golden=golden,
+        envelope=_envelope(
+            [-36.0] * 61 + [-20.0] * 10,
+            noise_floor_db=-40.0,
+        ),
+        profile="balanced",
+    )
+    assert noisy_floor.residual_silences_gt_600ms == 1
+    assert noisy_floor.max_residual_silence_ms == 610
+
+    stale_stricter_threshold = evaluate_decup_against_golden(
+        transcript,
+        golden=golden.model_copy(update={"silence_threshold_db": -35.0}),
+        envelope=_envelope(
+            [-38.0] * 61 + [-20.0] * 10,
+            noise_floor_db=-55.0,
+        ),
+        profile="balanced",
+    )
+    assert stale_stricter_threshold.residual_silences_gt_600ms == 0
+    assert stale_stricter_threshold.max_residual_silence_ms == 0
+
+    exact_six_hundred = evaluate_decup_against_golden(
+        transcript,
+        golden=golden,
+        envelope=_envelope(
+            [-60.0] * 60 + [-20.0] * 10,
+            noise_floor_db=-55.0,
+        ),
+        profile="balanced",
+    )
+    assert exact_six_hundred.residual_silences_gt_600ms == 0
+    assert exact_six_hundred.max_residual_silence_ms == 600
 
 
 def test_evaluate_word_loss_recall_retakes_and_golden_bounds() -> None:

@@ -336,3 +336,152 @@ def test_clean_workspace_removes_decup_cache_and_completed_progress(
     assert final_ass.is_file()
     assert legado_cache.is_file()
     assert legado_progress.is_file()
+
+
+@pytest.mark.parametrize(
+    ("flag", "value"),
+    [
+        ("--max-age-days", "-1"),
+        ("--max-age-days", "nan"),
+        ("--max-age-days", "inf"),
+        ("--max-cache-gb", "nan"),
+        ("--max-cache-gb", "0"),
+        ("--max-cache-gb", "-1"),
+        ("--max-cache-gb", "inf"),
+    ],
+)
+def test_clean_workspace_rejects_invalid_limits_without_touching_files(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    flag: str,
+    value: str,
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path / "home"))
+    monkeypatch.delenv("VF_STUDIO_MEDIA_POOL_DIR", raising=False)
+    fixture = _make_workspace(tmp_path)
+    rc, payload = _cli(
+        capsys,
+        [
+            "--apply",
+            "--include-showcase",
+            flag,
+            value,
+            "--workspace-root",
+            str(fixture["workspace"]),
+            "--pool-dir",
+            str(fixture["pool"]),
+        ],
+    )
+    assert rc != 0
+    assert payload["ok"] is False
+    assert fixture["cache_entry"].is_dir()
+    assert fixture["tmp_stale"].is_file()
+    assert fixture["showcase_file"].is_file()
+    for path in fixture["protected"].values():
+        assert path.is_file()
+
+
+def test_clean_workspace_retention_flags_prune_prepared_media_and_orphan_tmp(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.delenv("VF_STUDIO_MEDIA_POOL_DIR", raising=False)
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    mb = 1024 * 1024
+    prepared = workspace / "_cache" / "prepared_media"
+    old_prepared = _write_file(prepared / "old.mp4", 2 * mb, age_days=60)
+    fresh_prepared = _write_file(prepared / "fresh.mp4", 64 * 1024)
+    protected_prepared = _write_file(
+        prepared / "final.kdenlive",
+        128,
+        age_days=90,
+    )
+    old_cache = workspace / "_vf_cache" / "old_entry"
+    _write_file(old_cache / "cache_index.json", 2)
+    _write_file(old_cache / "payload.bin", 2 * mb)
+    old = time.time() - 60 * 86400.0
+    os.utime(old_cache, (old, old))
+    fresh_cache = workspace / "_vf_cache" / "fresh_entry"
+    _write_file(fresh_cache / "cache_index.json", 2)
+    _write_file(fresh_cache / "payload.bin", 32 * 1024)
+    orphan_tmp = _write_file(workspace / "job" / "render.tmp", 1024)
+    protected_tmp_env = _write_file(workspace / "job" / ".env", 16)
+    final_kdenlive = _write_file(
+        workspace / "job" / "edit.kdenlive",
+        64,
+        age_days=90,
+    )
+    broll_db = _write_file(
+        workspace / "data" / "broll.db",
+        64,
+        age_days=90,
+    )
+    media = _write_file(
+        workspace / "data" / "media" / "keep.mp4",
+        64,
+        age_days=90,
+    )
+    approved = _write_file(
+        home / ".vf-studio" / "approved" / "broll" / "keep.mp4",
+        64,
+        age_days=90,
+    )
+    dry = clean.clean_workspace(
+        workspace=workspace,
+        pool_root=tmp_path / "pool",
+        max_age_days=30,
+        max_cache_gb=10,
+    )
+    assert str(old_prepared) in dry["areas"]["prepared_media"]["eligible"]
+    assert str(orphan_tmp) in dry["areas"]["data_tmp"]["eligible"]
+    assert old_prepared.is_file()
+    assert orphan_tmp.is_file()
+    applied = clean.clean_workspace(
+        workspace=workspace,
+        pool_root=tmp_path / "pool",
+        apply=True,
+        max_age_days=30,
+        max_cache_gb=10,
+    )
+    assert not old_prepared.exists()
+    assert not old_cache.exists()
+    assert not orphan_tmp.exists()
+    assert fresh_prepared.is_file()
+    assert fresh_cache.is_dir()
+    for kept in (
+        protected_prepared,
+        protected_tmp_env,
+        final_kdenlive,
+        broll_db,
+        media,
+        approved,
+    ):
+        assert kept.is_file(), kept
+    assert applied["areas"]["prepared_media"]["removed_count"] >= 1
+    assert applied["freed_mb"] > 0
+
+    size_workspace = tmp_path / "size_workspace"
+    size_prepared = size_workspace / "_cache" / "prepared_media"
+    oldest = _write_file(size_prepared / "oldest.bin", 4096, age_days=10)
+    newest = _write_file(size_prepared / "newest.bin", 512, age_days=1)
+    size_applied = clean.clean_workspace(
+        workspace=size_workspace,
+        pool_root=tmp_path / "empty_pool",
+        apply=True,
+        max_age_days=365,
+        max_cache_gb=0.000002,
+    )
+    assert not oldest.exists()
+    assert newest.is_file()
+    assert size_applied["areas"]["prepared_media"]["removed"] == ["oldest.bin"]
+    assert clean.is_protected_path(
+        workspace / "job" / "edit.kdenlive",
+        workspace,
+    )

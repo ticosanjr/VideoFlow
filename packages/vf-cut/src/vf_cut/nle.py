@@ -182,6 +182,29 @@ def build_base_timeline(plan: CutPlan) -> BaseTimeline:
     )
 
 
+def shared_cache_publication_block_reason(
+    plan: CutPlan,
+    *,
+    verify_ok: bool | None = None,
+) -> str:
+    """Return ``shared_cache_skipped_unverified`` for unverified exports."""
+    reasons = [
+        str(item)
+        for item in (getattr(plan, "blocking_reasons", ()) or ())
+    ]
+    best_effort = bool(
+        getattr(plan, "best_effort_export", False) is True
+        or any("decup_exported_best_effort" in item for item in reasons)
+    )
+    verified = getattr(plan, "verify_passed", False) is True
+    if verify_ok is not None:
+        verified = verified and bool(verify_ok)
+    gate_ok = getattr(plan, "repetition_gate_passed", False) is True
+    if best_effort or not verified or not gate_ok:
+        return "shared_cache_skipped_unverified"
+    return ""
+
+
 def write_kdenlive(plan: CutPlan, output_path: str | Path) -> Path:
     return compile_kdenlive_project(
         build_kdenlive_spec(plan),

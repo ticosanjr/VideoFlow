@@ -612,17 +612,35 @@ def _load_cut_aligned_words(
         return [], "invalid_cut_cache_json"
     if not isinstance(payload, dict):
         return [], "invalid_cut_cache_json"
-    entries = payload.get("entries")
-    if not isinstance(entries, dict):
+    raw_entries = payload.get("entries")
+    raw_values: list[Any] = []
+    if isinstance(raw_entries, dict):
+        raw_values.extend(raw_entries.values())
+    elif isinstance(raw_entries, list):
+        raw_values.append(raw_entries)
+    elif isinstance(payload.get("words"), list):
+        raw_values.append(payload["words"])
+    else:
         if isinstance(payload.get("version"), str) and not any(
             isinstance(value, list) for value in payload.values()
         ):
             return [], "invalid_cut_cache_json"
-        entries = payload
+        raw_values.extend(payload.values())
+    raw_rate = payload.get("sample_rate")
+    sample_rate = (
+        float(raw_rate)
+        if isinstance(raw_rate, (int, float))
+        and not isinstance(raw_rate, bool)
+        and math.isfinite(float(raw_rate))
+        and float(raw_rate) > 0.0
+        else float(CUT_SAMPLE_RATE)
+    )
     pool: list[tuple[str, float, float]] = []
-    for value in entries.values():
+    for value in raw_values:
         if isinstance(value, dict) and isinstance(value.get("entries"), list):
             value = value["entries"]
+        if isinstance(value, dict) and isinstance(value.get("words"), list):
+            value = value["words"]
         if not isinstance(value, list):
             continue
         for item in value:
@@ -633,14 +651,30 @@ def _load_cut_aligned_words(
                 continue
             start = item.get("start_sample")
             end = item.get("end_sample")
+            if not (
+                isinstance(start, (int, float))
+                and not isinstance(start, bool)
+                and isinstance(end, (int, float))
+                and not isinstance(end, bool)
+            ):
+                start = item.get("acoustic_start_sample")
+                end = item.get("acoustic_end_sample")
+            if not (
+                isinstance(start, (int, float))
+                and not isinstance(start, bool)
+                and isinstance(end, (int, float))
+                and not isinstance(end, bool)
+            ):
+                start = item.get("phonetic_start_sample")
+                end = item.get("phonetic_end_sample")
             if (
                 isinstance(start, (int, float))
                 and not isinstance(start, bool)
                 and isinstance(end, (int, float))
                 and not isinstance(end, bool)
             ):
-                start_sec = float(start) / CUT_SAMPLE_RATE
-                end_sec = float(end) / CUT_SAMPLE_RATE
+                start_sec = float(start) / sample_rate
+                end_sec = float(end) / sample_rate
             else:
                 # Short-relative format written by vf-shorts:
                 # edited_start_sec/edited_end_sec in seconds.
@@ -655,7 +689,12 @@ def _load_cut_aligned_words(
                     continue
                 start_sec = float(es)
                 end_sec = float(ee)
-            if end_sec <= start_sec or start_sec < 0:
+            if (
+                not math.isfinite(start_sec)
+                or not math.isfinite(end_sec)
+                or end_sec <= start_sec
+                or start_sec < 0
+            ):
                 continue
             pool.append((_cut_word_key(text), start_sec, end_sec))
     pool.sort(key=lambda item: (item[1], item[2], item[0]))

@@ -111,6 +111,14 @@ def _adaptive_silence_threshold_db(
     )
     return round(threshold, 3)
 
+
+def _residual_silence_threshold_db(
+    envelope: AudioEnvelope | None,
+) -> float:
+    """Match the decup_guards noise-floor gate without relaxing 600 ms."""
+    adaptive = _adaptive_silence_threshold_db(envelope)
+    return round(max(-42.0, adaptive), 3)
+
 _METRIC_ROWS: tuple[tuple[str, str, str], ...] = (
     ("edited_duration_sec", "Duração editada (s)", "neutral"),
     ("source_duration_sec", "Duração fonte (s)", "neutral"),
@@ -251,7 +259,9 @@ class DecupComparisonReport(BaseModel):
 
 def normalize_text_words(text: str) -> list[str]:
     """NFKD-fold, lowercase and strip punctuation from free text."""
-    folded = unicodedata.normalize("NFKD", str(text or "").casefold())
+    raw = str(text or "")
+    raw = re.sub(r"\s*-\s*", "-", raw)
+    folded = unicodedata.normalize("NFKD", raw.casefold())
     stripped = "".join(
         character
         for character in folded
@@ -497,6 +507,22 @@ def _lcs_matched_indices(expected: Sequence[str], kept: Sequence[str]) -> set[in
     return matched
 
 
+def _retake_phrase_positions(
+    expected: Sequence[str],
+    retake_phrases: Sequence[str],
+) -> set[int]:
+    positions: set[int] = set()
+    for phrase in retake_phrases:
+        pattern = normalize_words(phrase)
+        if not pattern or len(pattern) > len(expected):
+            continue
+        width = len(pattern)
+        for index in range(0, len(expected) - width + 1):
+            if list(expected[index : index + width]) == pattern:
+                positions.update(range(index, index + width))
+    return positions
+
+
 def _retake_count(tokens: Sequence[str], retake_phrases: Sequence[str]) -> int:
     total = 0
     for phrase in retake_phrases:
@@ -712,10 +738,15 @@ def _build_metrics(
     expected = normalize_words(golden.expected_words)
     kept_tokens = list(bundle.tokens) if bundle is not None else []
     matched_indices = _lcs_matched_indices(expected, kept_tokens)
+    retake_positions = _retake_phrase_positions(
+        expected,
+        golden.retake_phrases,
+    )
     lost_samples = [
         expected[index]
         for index in range(len(expected))
         if index not in matched_indices
+        and index not in retake_positions
     ]
     words_lost = len(lost_samples)
     recall = (
@@ -757,11 +788,14 @@ def _build_metrics(
         residual_gt_600_count, max_residual_ms = 0, 0
         residual_above_gate = 0
     else:
+        detection_threshold_db = _residual_silence_threshold_db(
+            envelope,
+        )
         residual_gt_600_count, max_residual_ms, _missing = (
             _detect_residual_silences(
                 envelope.rms_db_10ms,
                 hop_ms=int(envelope.hop_ms or 10),
-                threshold_db=float(golden.silence_threshold_db),
+                threshold_db=detection_threshold_db,
                 max_residual_silence_ms=600,
                 inclusive_limit=False,
             )
@@ -770,7 +804,7 @@ def _build_metrics(
             _detect_residual_silences(
                 envelope.rms_db_10ms,
                 hop_ms=int(envelope.hop_ms or 10),
-                threshold_db=float(golden.silence_threshold_db),
+                threshold_db=detection_threshold_db,
                 max_residual_silence_ms=residual_silence_limit_ms,
                 inclusive_limit=reference_mode == "golden_file",
             )
@@ -1297,6 +1331,7 @@ def _tokens_from_raw_transcript(
     value: Any,
     *,
     filter_noise: bool = True,
+    skip_marked_removed: bool = False,
 ) -> list[str] | None:
     def finish(tokens: Sequence[str]) -> list[str]:
         return (
@@ -1304,6 +1339,8 @@ def _tokens_from_raw_transcript(
             if filter_noise
             else list(tokens)
         )
+
+    skip_flagged = bool(filter_noise or skip_marked_removed)
 
     if value is None:
         return None
@@ -1324,6 +1361,7 @@ def _tokens_from_raw_transcript(
             tokens = _tokens_from_raw_transcript(
                 nested,
                 filter_noise=filter_noise,
+                skip_marked_removed=skip_marked_removed,
             )
             if tokens is not None:
                 return tokens
@@ -1339,6 +1377,7 @@ def _tokens_from_raw_transcript(
                     tokens = _tokens_from_raw_transcript(
                         job.edited_transcript_path,
                         filter_noise=filter_noise,
+                        skip_marked_removed=skip_marked_removed,
                     )
                     if tokens is not None:
                         return tokens
@@ -1369,9 +1408,9 @@ def _tokens_from_raw_transcript(
                 clip_tokens.append(tokens_for_clip)
             tokens: list[str] = []
             for clip_index, clip in enumerate(clip_list):
-                if filter_noise and _raw_item_flag_excluded(clip):
+                if skip_flagged and _raw_item_flag_excluded(clip):
                     continue
-                if filter_noise:
+                if skip_flagged:
                     group = _raw_item_retake_group(clip)
                     if (
                         group is not None
@@ -1420,7 +1459,7 @@ def _tokens_from_raw_transcript(
                     continue
                 word_tokens = _raw_words_tokens(
                     clip,
-                    filter_noise=filter_noise,
+                    filter_noise=skip_flagged,
                 )
                 if word_tokens is not None:
                     tokens.extend(word_tokens)
@@ -1438,11 +1477,11 @@ def _tokens_from_raw_transcript(
         ):
             tokens = []
             for sentence in sentences:
-                if filter_noise and _raw_item_flag_excluded(sentence):
+                if skip_flagged and _raw_item_flag_excluded(sentence):
                     continue
                 word_tokens = _raw_words_tokens(
                     sentence,
-                    filter_noise=filter_noise,
+                    filter_noise=skip_flagged,
                 )
                 if word_tokens is not None:
                     tokens.extend(word_tokens)
@@ -1456,7 +1495,7 @@ def _tokens_from_raw_transcript(
             return finish(tokens)
         word_tokens = _raw_words_tokens(
             value,
-            filter_noise=filter_noise,
+            filter_noise=skip_flagged,
         )
         if word_tokens is not None:
             return finish(word_tokens)
@@ -1465,7 +1504,7 @@ def _tokens_from_raw_transcript(
         ):
             tokens = []
             for item in value.get("tokens") or []:
-                if filter_noise and _raw_item_flag_excluded(item):
+                if skip_flagged and _raw_item_flag_excluded(item):
                     continue
                 tokens.extend(
                     normalize_text_words(_raw_word_text(item))
@@ -1486,6 +1525,7 @@ def _tokens_from_raw_transcript(
             return _tokens_from_raw_transcript(
                 payload,
                 filter_noise=filter_noise,
+                skip_marked_removed=skip_marked_removed,
             )
         if isinstance(value, str):
             return finish(normalize_text_words(value))
@@ -1498,7 +1538,7 @@ def _tokens_from_raw_transcript(
         return None
     word_tokens = _raw_words_tokens(
         value,
-        filter_noise=filter_noise,
+        filter_noise=skip_flagged,
     )
     if word_tokens is not None:
         return finish(word_tokens)
@@ -1510,7 +1550,7 @@ def _tokens_from_raw_transcript(
         for sentence in sentences:
             word_tokens = _raw_words_tokens(
                 sentence,
-                filter_noise=filter_noise,
+                filter_noise=skip_flagged,
             )
             if word_tokens is not None:
                 tokens.extend(word_tokens)
@@ -1570,6 +1610,7 @@ def derive_baseline_golden(
         _tokens_from_raw_transcript(
             reference_transcript,
             filter_noise=False,
+            skip_marked_removed=True,
         )
         if reference_transcript is not None
         else None

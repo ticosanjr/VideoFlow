@@ -59,6 +59,7 @@ def _add_common_search_args(
     parser.add_argument("--local-media-dir", default="")
     parser.add_argument("--providers", default="")
     parser.add_argument("--allow-ai-generated", action="store_true")
+    parser.add_argument("--reject-synthetic-media", action="store_true")
     parser.add_argument("--no-cache", action="store_true")
     parser.add_argument("--shared-cache-dir", default="")
     parser.add_argument(
@@ -227,6 +228,8 @@ def main(argv: list[str] | None = None) -> int:
         help="prepara mídia e grava manifests/broll.json sem compilar .kdenlive",
     )
     apply_parser.add_argument("--shared-cache-dir", default="")
+    apply_parser.add_argument("--vault-data-dir", default="")
+    apply_parser.add_argument("--reject-synthetic-media", action="store_true")
     apply_parser.add_argument(
         "--forbid-any-source-reuse",
         action="store_true",
@@ -323,6 +326,7 @@ def main(argv: list[str] | None = None) -> int:
                 local_media_dir=args.local_media_dir,
                 providers=providers or None,
                 allow_ai_generated=args.allow_ai_generated,
+                reject_synthetic_media=bool(args.reject_synthetic_media),
                 use_cache=not args.no_cache,
                 shared_cache_dir=args.shared_cache_dir,
                 source_mode=args.source_mode,
@@ -384,6 +388,7 @@ def main(argv: list[str] | None = None) -> int:
                 local_media_dir=args.local_media_dir,
                 providers=providers or None,
                 allow_ai_generated=args.allow_ai_generated,
+                reject_synthetic_media=bool(args.reject_synthetic_media),
                 use_cache=not args.no_cache,
                 shared_cache_dir=args.shared_cache_dir,
                 source_mode=args.source_mode,
@@ -432,9 +437,11 @@ def main(argv: list[str] | None = None) -> int:
                 allow_duplicates=bool(args.allow_duplicates),
                 reject_duplicates=bool(args.reject_duplicates),
                 shared_cache_dir=args.shared_cache_dir,
+                vault_data_dir=args.vault_data_dir,
                 forbid_any_source_reuse=bool(args.forbid_any_source_reuse),
                 ingest_external_to_vault=bool(args.ingest_external_to_vault),
                 defer_compile=bool(args.defer_compile),
+                reject_synthetic_media=bool(args.reject_synthetic_media),
             )
         )
     if args.command == "render":

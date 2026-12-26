@@ -33,7 +33,26 @@ MAX_FACE_CY_NORM = 0.85
 _CASCADE_FILES = (
     "haarcascade_frontalface_alt2.xml",
     "haarcascade_frontalface_default.xml",
+    "haarcascade_frontalface_alt.xml",
+    "haarcascade_profileface.xml",
 )
+_EYE_CASCADE_FILES = (
+    "haarcascade_eye_tree_eyeglasses.xml",
+    "haarcascade_eye.xml",
+)
+_MIN_BOX_W_NORM = 0.04
+_MAX_BOX_W_NORM = 0.65
+_MIN_BOX_H_NORM = 0.06
+_MAX_BOX_H_NORM = 0.75
+_MIN_BOX_ASPECT = 0.65
+_MAX_BOX_ASPECT = 1.45
+_MIN_DETECT_CY_NORM = 0.06
+_CONSENSUS_IOU = 0.40
+_CONSENSUS_BONUS = 2.0
+_EYE_ONE_BONUS = 2.5
+_EYE_TWO_BONUS = 3.5
+_MEDOID_OUTLIER_DISTANCE = 0.22
+_MEDOID_PENALTY = 3.0
 
 
 class FaceAnchor(BaseModel):
@@ -143,6 +162,52 @@ def is_plausible_face_anchor(anchor: FaceAnchor | None) -> bool:
     return MIN_FACE_ASPECT <= aspect <= MAX_FACE_ASPECT
 
 
+def _finite_box_geometry(
+    x: float,
+    y: float,
+    w: float,
+    h: float,
+    frame_width: int,
+    frame_height: int,
+) -> tuple[float, float, float, float, float, float] | None:
+    values = (x, y, w, h, float(frame_width), float(frame_height))
+    if not all(math.isfinite(value) for value in values):
+        return None
+    if frame_width <= 0 or frame_height <= 0 or w <= 0.0 or h <= 0.0:
+        return None
+    bw = w / float(frame_width)
+    bh = h / float(frame_height)
+    cx = (x + w / 2.0) / float(frame_width)
+    cy = (y + h / 2.0) / float(frame_height)
+    if bw < _MIN_BOX_W_NORM or bw > _MAX_BOX_W_NORM:
+        return None
+    if bh < _MIN_BOX_H_NORM or bh > _MAX_BOX_H_NORM:
+        return None
+    aspect = w / float(h)
+    if aspect < _MIN_BOX_ASPECT or aspect > _MAX_BOX_ASPECT:
+        return None
+    if cy < _MIN_DETECT_CY_NORM or cy > MAX_FACE_CY_NORM:
+        return None
+    return cx, cy, bw, bh, aspect, float(w * h)
+
+
+def _box_iou(
+    left: tuple[float, float, float, float],
+    right: tuple[float, float, float, float],
+) -> float:
+    lx, ly, lw, lh = left
+    rx, ry, rw, rh = right
+    x1 = max(lx, rx)
+    y1 = max(ly, ry)
+    x2 = min(lx + lw, rx + rw)
+    y2 = min(ly + lh, ry + rh)
+    inter = max(0.0, x2 - x1) * max(0.0, y2 - y1)
+    if inter <= 0.0:
+        return 0.0
+    union = lw * lh + rw * rh - inter
+    return inter / union if union > 0.0 else 0.0
+
+
 def _even_floor(value: float) -> int:
     number = max(2, int(math.floor(max(2.0, float(value)) + 1e-6)))
     return number - (number % 2)
@@ -201,38 +266,111 @@ def compute_cover_crop_box(
         raise ValueError("invalid_source_size")
     if target_width <= 0 or target_height <= 0:
         raise ValueError("invalid_target_size")
+    anchor_values = (
+        float(anchor.cx_norm),
+        float(anchor.cy_norm),
+        float(anchor.box_w_norm),
+        float(anchor.box_h_norm),
+    )
+    if not all(math.isfinite(value) for value in anchor_values):
+        raise ValueError("invalid_face_anchor")
     zoom_value = float(zoom)
     if not math.isfinite(zoom_value) or zoom_value <= 0.0:
-        zoom_value = 1.0
+        raise ValueError("invalid_zoom")
     zoom_value = max(1.0, zoom_value)
     eye_ratio = float(target_eye_y_ratio)
     if not math.isfinite(eye_ratio):
-        eye_ratio = 0.40
+        raise ValueError("invalid_eye_y_ratio")
     eye_ratio = min(1.0, max(0.0, eye_ratio))
     aspect = float(target_width) / float(target_height)
-    limit_w = float(src_width) / zoom_value
-    limit_h = float(src_height) / zoom_value
-    if limit_w / limit_h > aspect:
-        height_float = limit_h
-        width_float = height_float * aspect
-    else:
-        width_float = limit_w
-        height_float = width_float / aspect
     max_w = src_width - (src_width % 2)
     max_h = src_height - (src_height % 2)
-    crop_w, crop_h = _choose_even_crop_dimensions(
-        width_float,
-        height_float,
-        aspect,
-        max_w,
-        max_h,
-    )
-    ideal_x = float(anchor.cx_norm) * float(src_width) - crop_w / 2.0
+
+    def _crop_dimensions(current_zoom: float) -> tuple[int, int]:
+        limit_w = float(src_width) / current_zoom
+        limit_h = float(src_height) / current_zoom
+        if limit_w / limit_h > aspect:
+            height_float = limit_h
+            width_float = height_float * aspect
+        else:
+            width_float = limit_w
+            height_float = width_float / aspect
+        return _choose_even_crop_dimensions(
+            width_float,
+            height_float,
+            aspect,
+            max_w,
+            max_h,
+        )
+
+    anchor_cx = anchor_values[0]
+    anchor_cy = anchor_values[1]
+    anchor_bw = anchor_values[2]
+    anchor_bh = anchor_values[3]
+    if anchor_bh >= 0.60:
+        zoom_value = 1.0
+    crop_w, crop_h = _crop_dimensions(zoom_value)
+    face_w_px = max(1.0, anchor_bw * float(src_width))
+    face_h_px = max(1.0, anchor_bh * float(src_height))
+    required_w = face_w_px
+    required_h = max(face_h_px * 1.35, face_h_px)
+    if crop_w < required_w or crop_h < required_h:
+        base_w, base_h = _crop_dimensions(1.0)
+        if required_w > float(base_w) or required_h > float(base_h):
+            crop_w, crop_h = base_w, base_h
+        else:
+            reduced_zoom = zoom_value
+            for _ in range(12):
+                if reduced_zoom <= 1.0:
+                    crop_w, crop_h = base_w, base_h
+                    break
+                reduced_zoom = max(
+                    1.0,
+                    reduced_zoom
+                    * min(
+                        0.98,
+                        min(
+                            required_w / max(1.0, float(crop_w)),
+                            required_h / max(1.0, float(crop_h)),
+                        )
+                        * 0.98,
+                    ),
+                )
+                crop_w, crop_h = _crop_dimensions(reduced_zoom)
+                if crop_w >= required_w and crop_h >= required_h:
+                    break
+
+    face_left = (anchor_cx - anchor_bw / 2.0) * float(src_width)
+    face_right = (anchor_cx + anchor_bw / 2.0) * float(src_width)
+    ideal_x = anchor_cx * float(src_width) - crop_w / 2.0
+    x_min = max(0.0, face_right - float(crop_w))
+    x_max = min(float(src_width - crop_w), face_left)
+    if x_min <= x_max:
+        ideal_x = min(max(ideal_x, x_min), x_max)
+    else:
+        ideal_x = min(max(ideal_x, 0.0), float(src_width - crop_w))
     x = int(round(ideal_x))
     x = max(0, min(src_width - crop_w, x))
-    ideal_y = float(anchor.cy_norm) * float(src_height) - crop_h * eye_ratio
+    if x > face_left and x > 0:
+        x = max(0, int(math.floor(face_left)))
+    if x + crop_w < face_right and x + crop_w < src_width:
+        x = min(src_width - crop_w, int(math.ceil(face_right - crop_w)))
+
+    head_top = (anchor_cy - 0.70 * anchor_bh) * float(src_height)
+    chin = (anchor_cy + 0.65 * anchor_bh) * float(src_height)
+    ideal_y = anchor_cy * float(src_height) - crop_h * eye_ratio
+    y_min = max(0.0, chin - float(crop_h))
+    y_max = min(float(src_height - crop_h), head_top)
+    if y_min <= y_max:
+        ideal_y = min(max(ideal_y, y_min), y_max)
+    else:
+        ideal_y = min(max(ideal_y, 0.0), float(src_height - crop_h))
     y = int(round(ideal_y))
     y = max(0, min(src_height - crop_h, y))
+    if y > head_top and y > 0:
+        y = max(0, int(math.floor(head_top)))
+    if y + crop_h < chin and y + crop_h < src_height:
+        y = min(src_height - crop_h, int(math.ceil(chin - crop_h)))
     return x, y, crop_w, crop_h
 
 
@@ -245,11 +383,14 @@ def compute_qtblend_cover_rect(
     *,
     scale_mult: float = 1.0,
     target_eye_y_ratio: float = 0.40,
+    slot_x: int = 0,
+    slot_y: int = 0,
 ) -> tuple[int, int, int, int]:
     """Return a covering ``(x, y, w, h)`` rect for ``qtblend`` (distort=0).
 
-    The output always covers 100% of the canvas and centers the face
-    horizontally at ``canvas_w / 2`` unless clamped at the edges.
+    The output always covers 100% of the target slot and centers the
+    face horizontally at ``canvas_w / 2`` (eye line at
+    ``target_eye_y_ratio``) unless clamped at the edges.
     """
     src_width = int(src_w)
     src_height = int(src_h)
@@ -259,13 +400,23 @@ def compute_qtblend_cover_rect(
         raise ValueError("invalid_source_size")
     if canvas_width <= 0 or canvas_height <= 0:
         raise ValueError("invalid_canvas_size")
+    anchor_values = (
+        float(anchor.cx_norm),
+        float(anchor.cy_norm),
+        float(anchor.box_w_norm),
+        float(anchor.box_h_norm),
+    )
+    if not all(math.isfinite(value) for value in anchor_values):
+        raise ValueError("invalid_face_anchor")
     mult = float(scale_mult)
     if not math.isfinite(mult) or mult < 1.0:
-        mult = 1.0
+        raise ValueError("invalid_scale_mult")
     eye_ratio = float(target_eye_y_ratio)
     if not math.isfinite(eye_ratio):
-        eye_ratio = 0.40
+        raise ValueError("invalid_eye_y_ratio")
     eye_ratio = min(1.0, max(0.0, eye_ratio))
+    offset_x = int(slot_x)
+    offset_y = int(slot_y)
     cover_scale = max(
         float(canvas_width) / float(src_width),
         float(canvas_height) / float(src_height),
@@ -273,12 +424,14 @@ def compute_qtblend_cover_rect(
     scale = cover_scale * mult
     width = max(canvas_width, int(round(float(src_width) * scale)))
     height = max(canvas_height, int(round(float(src_height) * scale)))
-    desired_x = int(round(canvas_width / 2.0 - float(anchor.cx_norm) * width))
-    x = max(canvas_width - width, min(0, desired_x))
-    desired_y = int(
-        round(float(canvas_height) * eye_ratio - float(anchor.cy_norm) * height)
+    desired_x = int(
+        round(canvas_width / 2.0 - anchor_values[0] * width)
     )
-    y = max(canvas_height - height, min(0, desired_y))
+    x = offset_x + max(canvas_width - width, min(0, desired_x))
+    desired_y = int(
+        round(float(canvas_height) * eye_ratio - anchor_values[1] * height)
+    )
+    y = offset_y + max(canvas_height - height, min(0, desired_y))
     return x, y, width, height
 
 
@@ -383,7 +536,7 @@ def stabilize_face_anchors(
     return stabilized
 
 
-@lru_cache(maxsize=4)
+@lru_cache(maxsize=16)
 def _load_cascade_cached(filename: str, classifier: Any, haar_dir: str) -> Any | None:
     try:
         cascade = classifier(str(Path(haar_dir) / filename))
@@ -397,17 +550,42 @@ def _load_cascade_cached(filename: str, classifier: Any, haar_dir: str) -> Any |
     return cascade
 
 
-def _load_cascades() -> list[Any]:
+def _haar_context() -> tuple[Any, str] | None:
     if cv2 is None:
-        return []
+        return None
     classifier = getattr(cv2, "CascadeClassifier", None)
     data = getattr(cv2, "data", None)
     haar_dir = getattr(data, "haarcascades", None)
     if not callable(classifier) or not haar_dir:
+        return None
+    return classifier, str(haar_dir)
+
+
+def _load_cascade_specs() -> list[tuple[str, Any]]:
+    context = _haar_context()
+    if context is None:
         return []
-    cascades: list[Any] = []
+    classifier, haar_dir = context
+    specs: list[tuple[str, Any]] = []
     for filename in _CASCADE_FILES:
-        cascade = _load_cascade_cached(filename, classifier, str(haar_dir))
+        cascade = _load_cascade_cached(filename, classifier, haar_dir)
+        if cascade is not None:
+            specs.append((filename, cascade))
+    return specs
+
+
+def _load_cascades() -> list[Any]:
+    return [cascade for _name, cascade in _load_cascade_specs()]
+
+
+def _load_eye_cascades() -> list[Any]:
+    context = _haar_context()
+    if context is None:
+        return []
+    classifier, haar_dir = context
+    cascades: list[Any] = []
+    for filename in _EYE_CASCADE_FILES:
+        cascade = _load_cascade_cached(filename, classifier, haar_dir)
         if cascade is not None:
             cascades.append(cascade)
     return cascades
@@ -439,6 +617,224 @@ def _frame_gray(frame: Any) -> Any:
         return frame
 
 
+def _enhance_gray(gray: Any) -> Any:
+    if cv2 is None:
+        return gray
+    factory = getattr(cv2, "createCLAHE", None)
+    if not callable(factory):
+        return gray
+    try:
+        clahe = factory(clipLimit=2.0, tileGridSize=(8, 8))
+        return clahe.apply(gray)
+    except Exception:  # noqa: BLE001 - fake/grayscale fallback
+        return gray
+
+
+def _eye_count_in_box(
+    gray: Any,
+    box: tuple[float, float, float, float],
+    eye_cascades: Sequence[Any],
+) -> int:
+    if not eye_cascades:
+        return 0
+    x, y, width, height = box
+    try:
+        x_i = max(0, int(round(x)))
+        y_i = max(0, int(round(y)))
+        w_i = max(1, int(round(width)))
+        h_i = max(1, int(round(height)))
+        eye_height = max(1, int(round(h_i * 0.60)))
+        roi = gray[y_i : y_i + eye_height, x_i : x_i + w_i]
+        if roi is None or int(getattr(roi, "size", 0)) <= 0:
+            return 0
+    except Exception:  # noqa: BLE001 - non-array fake gray
+        return 0
+    min_eye = max(6, int(round(min(w_i, h_i * 0.60) * 0.12)))
+    detected_boxes: list[tuple[float, float, float, float]] = []
+    for cascade in eye_cascades:
+        try:
+            faces = cascade.detectMultiScale(
+                roi,
+                scaleFactor=1.1,
+                minNeighbors=3,
+                minSize=(min_eye, min_eye),
+            )
+        except TypeError:
+            try:
+                faces = cascade.detectMultiScale(roi)
+            except Exception:  # noqa: BLE001 - eye cascade failure ignored
+                continue
+        except Exception:  # noqa: BLE001 - eye cascade failure ignored
+            continue
+        if faces is None:
+            continue
+        for face in faces:
+            try:
+                ex, ey, ew, eh = (float(value) for value in face[:4])
+            except (TypeError, ValueError, IndexError):
+                continue
+            if ew <= 0.0 or eh <= 0.0:
+                continue
+            candidate = (ex, ey, ew, eh)
+            if not any(
+                _box_iou(candidate, existing) >= 0.40
+                for existing in detected_boxes
+            ):
+                detected_boxes.append(candidate)
+    return len(detected_boxes)
+
+
+def _detect_scored_candidates(
+    gray: Any,
+    *,
+    cascades: Sequence[tuple[str, Any]] | Sequence[Any],
+    eye_cascades: Sequence[Any],
+    frame_width: int,
+    frame_height: int,
+) -> list[tuple[FaceAnchor, float, tuple[int, int, int, int]]]:
+    specs: list[tuple[str, Any]] = []
+    for index, entry in enumerate(cascades):
+        if isinstance(entry, tuple) and len(entry) == 2:
+            specs.append((str(entry[0]), entry[1]))
+        else:
+            specs.append((f"cascade_{index}", entry))
+    min_side = max(16, int(round(min(frame_width, frame_height) * 0.04)))
+    detections: list[tuple[int, tuple[int, int, int, int]]] = []
+    mirrored_gray: Any = None
+    for cascade_index, (filename, cascade) in enumerate(specs):
+        if cascade is None:
+            continue
+        scale_clauses: list[tuple[Any, bool]] = [(gray, False)]
+        if "profileface" in filename.casefold():
+            if mirrored_gray is None and cv2 is not None:
+                flip = getattr(cv2, "flip", None)
+                if callable(flip):
+                    try:
+                        mirrored_gray = flip(gray, 1)
+                    except Exception:  # noqa: BLE001 - no mirrored profile
+                        mirrored_gray = gray
+                else:
+                    mirrored_gray = gray
+            if mirrored_gray is not None:
+                scale_clauses.append((mirrored_gray, True))
+        for source_gray, mirrored in scale_clauses:
+            try:
+                faces = cascade.detectMultiScale(
+                    source_gray,
+                    scaleFactor=1.1,
+                    minNeighbors=4,
+                    minSize=(min_side, min_side),
+                )
+            except TypeError:
+                try:
+                    faces = cascade.detectMultiScale(source_gray)
+                except Exception:  # noqa: BLE001 - cascade failure ignored
+                    continue
+            except Exception:  # noqa: BLE001 - cascade failure ignored
+                continue
+            if faces is None:
+                continue
+            for face in faces:
+                try:
+                    x, y, w, h = (
+                        int(round(float(value))) for value in face[:4]
+                    )
+                except (TypeError, ValueError, IndexError):
+                    continue
+                if w <= 0 or h <= 0:
+                    continue
+                if mirrored:
+                    x = frame_width - x - w
+                if _finite_box_geometry(
+                    float(x),
+                    float(y),
+                    float(w),
+                    float(h),
+                    frame_width,
+                    frame_height,
+                ) is None:
+                    continue
+                detections.append((cascade_index, (x, y, w, h)))
+    if not detections:
+        return []
+    scored: list[tuple[FaceAnchor, float, tuple[int, int, int, int]]] = []
+    seen_boxes: list[tuple[int, int, int, int]] = []
+    for _cascade_index, box in detections:
+        x, y, w, h = box
+        if any(
+            _box_iou(
+                (
+                    float(x),
+                    float(y),
+                    float(w),
+                    float(h),
+                ),
+                (
+                    float(sx),
+                    float(sy),
+                    float(sw),
+                    float(sh),
+                ),
+            )
+            >= 0.70
+            for sx, sy, sw, sh in seen_boxes
+        ):
+            continue
+        seen_boxes.append(box)
+        geometry = _finite_box_geometry(
+            float(x),
+            float(y),
+            float(w),
+            float(h),
+            frame_width,
+            frame_height,
+        )
+        if geometry is None:
+            continue
+        cx, cy, bw, bh, _aspect, _area_px = geometry
+        anchor = FaceAnchor(
+            cx_norm=min(1.0, max(0.0, cx)),
+            cy_norm=min(1.0, max(0.0, cy)),
+            box_w_norm=min(1.0, max(0.0, bw)),
+            box_h_norm=min(1.0, max(0.0, bh)),
+            confidence=1.0,
+            sample_count=1,
+            used_fallback=False,
+        )
+        support_cascades = {
+            other_index
+            for other_index, other_box in detections
+            if _box_iou(
+                (
+                    float(x),
+                    float(y),
+                    float(w),
+                    float(h),
+                ),
+                (
+                    float(other_box[0]),
+                    float(other_box[1]),
+                    float(other_box[2]),
+                    float(other_box[3]),
+                ),
+            )
+            >= _CONSENSUS_IOU
+        }
+        consensus_bonus = max(0, len(support_cascades) - 1) * _CONSENSUS_BONUS
+        eye_count = _eye_count_in_box(gray, (x, y, w, h), eye_cascades)
+        if eye_count >= 2:
+            eye_bonus = _EYE_TWO_BONUS
+        elif eye_count >= 1:
+            eye_bonus = _EYE_ONE_BONUS
+        else:
+            eye_bonus = 0.0
+        area_bonus = min(2.0, float(bw * bh) * 8.0)
+        score = area_bonus + consensus_bonus + eye_bonus
+        scored.append((anchor, float(score), box))
+    scored.sort(key=lambda item: (-item[1], -item[0].box_w_norm * item[0].box_h_norm))
+    return scored
+
+
 def _detect_faces_in_gray(
     gray: Any,
     cascades: Sequence[Any],
@@ -446,35 +842,14 @@ def _detect_faces_in_gray(
     frame_width: int,
     frame_height: int,
 ) -> list[tuple[int, int, int, int]]:
-    min_side = max(16, int(round(min(frame_width, frame_height) * 0.04)))
-    for cascade in cascades:
-        try:
-            faces = cascade.detectMultiScale(
-                gray,
-                scaleFactor=1.1,
-                minNeighbors=4,
-                minSize=(min_side, min_side),
-            )
-        except TypeError:
-            try:
-                faces = cascade.detectMultiScale(gray)
-            except Exception:  # noqa: BLE001 - cascade failure ignored
-                continue
-        except Exception:  # noqa: BLE001 - cascade failure ignored
-            continue
-        if faces is None:
-            continue
-        boxes: list[tuple[int, int, int, int]] = []
-        for face in faces:
-            try:
-                x, y, w, h = (int(round(float(value))) for value in face[:4])
-            except (TypeError, ValueError, IndexError):
-                continue
-            if w > 0 and h > 0:
-                boxes.append((x, y, w, h))
-        if boxes:
-            return boxes
-    return []
+    scored = _detect_scored_candidates(
+        gray,
+        cascades=cascades,
+        eye_cascades=_load_eye_cascades(),
+        frame_width=frame_width,
+        frame_height=frame_height,
+    )
+    return [box for _anchor, _score, box in scored]
 
 
 def _pick_frame_anchor(
@@ -485,40 +860,110 @@ def _pick_frame_anchor(
     prior: FaceAnchor | None,
     max_drift_x: float,
     max_drift_y: float,
+    medoid_cx: float | None = None,
 ) -> FaceAnchor | None:
-    candidates: list[FaceAnchor] = []
+    candidates: list[tuple[FaceAnchor, float]] = []
     for x, y, width, height in boxes:
+        geometry = _finite_box_geometry(
+            float(x),
+            float(y),
+            float(width),
+            float(height),
+            frame_width,
+            frame_height,
+        )
+        if geometry is None:
+            continue
+        cx, cy, bw, bh, _aspect, _area_px = geometry
         anchor = FaceAnchor(
-            cx_norm=min(1.0, max(0.0, (x + width / 2.0) / frame_width)),
-            cy_norm=min(1.0, max(0.0, (y + height / 2.0) / frame_height)),
-            box_w_norm=min(1.0, max(0.0, width / float(frame_width))),
-            box_h_norm=min(1.0, max(0.0, height / float(frame_height))),
+            cx_norm=min(1.0, max(0.0, cx)),
+            cy_norm=min(1.0, max(0.0, cy)),
+            box_w_norm=min(1.0, max(0.0, bw)),
+            box_h_norm=min(1.0, max(0.0, bh)),
             confidence=1.0,
             sample_count=1,
             used_fallback=False,
         )
-        if is_plausible_face_anchor(anchor):
-            candidates.append(anchor)
+        if not is_plausible_face_anchor(anchor):
+            continue
+        score = anchor.box_w_norm * anchor.box_h_norm
+        if prior is not None:
+            distance = math.hypot(
+                anchor.cx_norm - prior.cx_norm,
+                anchor.cy_norm - prior.cy_norm,
+            )
+            drift_match = (
+                abs(anchor.cx_norm - prior.cx_norm) <= max_drift_x
+                and abs(anchor.cy_norm - prior.cy_norm) <= max_drift_y
+            )
+            score = score / (1.0 + 3.0 * distance)
+            if drift_match:
+                score *= 2.0
+        if (
+            medoid_cx is not None
+            and abs(anchor.cx_norm - medoid_cx) > _MEDOID_OUTLIER_DISTANCE
+        ):
+            score -= _MEDOID_PENALTY
+        candidates.append((anchor, score))
     if not candidates:
         return None
+    return max(candidates, key=lambda item: item[1])[0]
 
-    def score(anchor: FaceAnchor) -> float:
-        area = anchor.box_w_norm * anchor.box_h_norm
-        if prior is None:
-            return area
-        distance = math.hypot(
-            anchor.cx_norm - prior.cx_norm,
-            anchor.cy_norm - prior.cy_norm,
-        )
-        drift_match = (
-            abs(anchor.cx_norm - prior.cx_norm) <= max_drift_x
-            and abs(anchor.cy_norm - prior.cy_norm) <= max_drift_y
-        )
-        proximity = 1.0 / (1.0 + 3.0 * distance)
-        base = area * proximity
-        return base * 2.0 if drift_match else base
 
-    return max(candidates, key=score)
+def _stabilize_detected_anchors(
+    detections: Sequence[FaceAnchor],
+    global_prior: FaceAnchor | None,
+) -> list[FaceAnchor]:
+    """Outlier-stabilize already geometry-validated detection anchors."""
+    if not detections:
+        return []
+    median_cx = _median_value(
+        [item.cx_norm for item in detections],
+        FALLBACK_CX_NORM,
+    )
+    median_cy = _median_value(
+        [item.cy_norm for item in detections],
+        FALLBACK_CY_NORM,
+    )
+    has_prior = is_plausible_face_anchor(global_prior)
+    prior = (
+        global_prior.model_copy(deep=True)
+        if has_prior and global_prior is not None
+        else FaceAnchor(
+            cx_norm=median_cx,
+            cy_norm=median_cy,
+            box_w_norm=_median_value(
+                [item.box_w_norm for item in detections],
+                FALLBACK_BOX_W_NORM,
+            ),
+            box_h_norm=_median_value(
+                [item.box_h_norm for item in detections],
+                FALLBACK_BOX_H_NORM,
+            ),
+            confidence=_median_value(
+                [item.confidence for item in detections],
+                1.0,
+            ),
+            sample_count=sum(
+                max(1, int(item.sample_count)) for item in detections
+            ),
+            used_fallback=False,
+        )
+    )
+    can_reject = has_prior or len(detections) >= 3
+    stabilized: list[FaceAnchor] = []
+    for sample in detections:
+        if (
+            can_reject
+            and (
+                abs(sample.cx_norm - median_cx) > 0.14
+                or abs(sample.cy_norm - median_cy) > 0.14
+            )
+        ):
+            stabilized.append(prior.model_copy(deep=True))
+        else:
+            stabilized.append(sample.model_copy(deep=True))
+    return stabilized
 
 
 def detect_face_anchor(
@@ -553,9 +998,10 @@ def detect_face_anchor(
         is_opened = getattr(capture, "isOpened", None)
         if callable(is_opened) and not is_opened():
             return fallback_face_anchor()
-        cascades = _load_cascades()
-        if not cascades:
+        cascade_specs = _load_cascade_specs()
+        if not cascade_specs:
             return fallback_face_anchor()
+        eye_cascades = _load_eye_cascades()
         fps_value = 30.0
         get_fps = getattr(capture, "get", None)
         if callable(get_fps):
@@ -585,7 +1031,9 @@ def detect_face_anchor(
         if not math.isfinite(end) or end <= start:
             end = start + max(0.1, 1.0 / fps_value)
         span = end - start
-        detections: list[FaceAnchor] = []
+        frame_candidates: list[
+            list[tuple[FaceAnchor, float, tuple[int, int, int, int]]]
+        ] = []
         set_position = getattr(capture, "set", None)
         for index in range(sample_count):
             moment = start + ((index + 0.5) / sample_count) * span
@@ -618,25 +1066,54 @@ def detect_face_anchor(
                 continue
             frames_sampled += 1
             frame_width, frame_height = dimensions
-            boxes = _detect_faces_in_gray(
-                _frame_gray(frame),
-                cascades,
+            gray = _enhance_gray(_frame_gray(frame))
+            scored = _detect_scored_candidates(
+                gray,
+                cascades=cascade_specs,
+                eye_cascades=eye_cascades,
                 frame_width=frame_width,
                 frame_height=frame_height,
             )
-            anchor = _pick_frame_anchor(
-                boxes,
-                frame_width=frame_width,
-                frame_height=frame_height,
-                prior=global_prior,
-                max_drift_x=0.14,
-                max_drift_y=0.14,
-            )
-            if anchor is not None:
-                detections.append(anchor)
-        if not detections:
+            if scored:
+                frame_candidates.append(scored)
+        if not frame_candidates:
             return fallback_face_anchor(frames_sampled)
-        stabilized = stabilize_face_anchors(detections, global_prior)
+        preliminary = [max(items, key=lambda item: item[1])[0] for items in frame_candidates]
+        medoid_cx = _median_value(
+            [item.cx_norm for item in preliminary],
+            FALLBACK_CX_NORM,
+        )
+        detections = []
+        for items in frame_candidates:
+            def _rescore(
+                item: tuple[FaceAnchor, float, tuple[int, int, int, int]],
+            ) -> float:
+                anchor, score, _box = item
+                adjusted = float(score)
+                if (
+                    abs(anchor.cx_norm - medoid_cx)
+                    > _MEDOID_OUTLIER_DISTANCE
+                ):
+                    adjusted -= _MEDOID_PENALTY
+                if global_prior is not None:
+                    distance = math.hypot(
+                        anchor.cx_norm - global_prior.cx_norm,
+                        anchor.cy_norm - global_prior.cy_norm,
+                    )
+                    adjusted -= distance * 0.5
+                    if (
+                        abs(anchor.cx_norm - global_prior.cx_norm) <= 0.14
+                        and abs(anchor.cy_norm - global_prior.cy_norm) <= 0.14
+                    ):
+                        adjusted += 1.0
+                return adjusted
+
+            best_anchor, _best_score, _best_box = max(items, key=_rescore)
+            detections.append(best_anchor)
+        stabilized = _stabilize_detected_anchors(
+            detections,
+            global_prior,
+        )
         cx = _median_value([item.cx_norm for item in stabilized], FALLBACK_CX_NORM)
         cy = _median_value([item.cy_norm for item in stabilized], FALLBACK_CY_NORM)
         box_w = _median_value(

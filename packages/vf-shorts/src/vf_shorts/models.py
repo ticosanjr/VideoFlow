@@ -66,6 +66,7 @@ class ShortCreateResult(BaseModel):
     base_timeline_path: str = ""
     edited_transcript_path: str = ""
     layout: ShortLayout = "full_face"
+    effective_layout: ShortLayout = "full_face"
     source_mode: ShortSourceMode = "from_long_job"
     safe_area: dict[str, Any] = Field(default_factory=dict)
     start_sec: float = Field(default=0.0, ge=0.0)

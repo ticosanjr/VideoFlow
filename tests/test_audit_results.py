@@ -868,12 +868,16 @@ def test_audit_results_excludes_internal_cache_directories(
     target = tmp_path / "cache_out"
     _write_json(target / "_decup_cache" / "slot" / "cut_plan.json", {"verify_passed": False})
     _write_json(target / "_vf_cache" / "state" / "run_summary.json", {"ok": False})
+    _write_json(target / "_cache" / "probe" / "run_summary.json", {"ok": False})
+    _write_json(target / "probe_cache" / "probe_001.json", {"ok": False})
     _write_json(target / "run_summary.json", {"ok": True})
     payload = audit_tool.audit_results(target, write_markdown=False)
     scanned = payload["artifacts_scanned"]
     assert "run_summary.json" in scanned
     assert not any("_decup_cache" in item for item in scanned)
     assert not any("_vf_cache" in item for item in scanned)
+    assert not any("_cache" in item for item in scanned)
+    assert not any("probe_cache" in item for item in scanned)
     assert not any(
         item.get("code") == "verify_passed_false"
         for item in payload["blocking_errors"]
@@ -913,9 +917,33 @@ def test_audit_results_dedupes_identical_kdenlive_and_final_reports_once(
         "kdenlive/long_final.kdenlive" in item["detail"]
         for item in track_warnings
     )
-    assert "long_final_copy.kdenlive" not in json.dumps(
-        first,
-        ensure_ascii=False,
+    track_inconsistencies = [
+        item
+        for item in first["inconsistencies_and_frictions"]
+        if item.get("category") == "track_name_mismatch"
+    ]
+    assert len(track_inconsistencies) == len(track_warnings)
+    twin_refs = [
+        str(ref)
+        for item in track_inconsistencies
+        for ref in item.get("references", [])
+        if "subpasta/long_final_copy.kdenlive" in str(ref)
+    ]
+    assert twin_refs
+    assert all(
+        any(
+            "kdenlive/long_final.kdenlive" in str(ref)
+            for ref in item.get("references", [])
+        )
+        for item in track_inconsistencies
+        if any(
+            "subpasta/long_final_copy.kdenlive" in str(ref)
+            for ref in item.get("references", [])
+        )
+    )
+    assert all(
+        "long_final_copy.kdenlive" not in item["detail"]
+        for item in track_warnings
     )
     final_blocking = [
         item
@@ -937,6 +965,95 @@ def test_audit_results_dedupes_identical_kdenlive_and_final_reports_once(
     ]
     assert len(final_blocking) == 2
     assert any("outro_erro" in item["detail"] for item in final_blocking)
+
+
+def test_audit_results_keeps_divergent_kdenlive_copies_separate(
+    tmp_path: Path,
+) -> None:
+    target = tmp_path / "divergent_out"
+    published = _write_bad_long_kdenlive(
+        target / "kdenlive" / "long_final.kdenlive"
+    )
+    divergent = _write_bad_long_kdenlive(
+        target / "vf_cut" / "video_vf_cut_final.kdenlive"
+    )
+    divergent.write_text(
+        divergent.read_text(encoding="utf-8").replace(
+            "/tmp/a_roll.mp4",
+            "/tmp/outra_roll.mp4",
+        ),
+        encoding="utf-8",
+    )
+    assert published.read_bytes() != divergent.read_bytes()
+    payload = audit_tool.audit_results(target, write_markdown=False)
+    scanned = payload["artifacts_scanned"]
+    assert "kdenlive/long_final.kdenlive" in scanned
+    assert "vf_cut/video_vf_cut_final.kdenlive" in scanned
+    warnings = [
+        item
+        for item in payload["problems_and_warnings"]
+        if item.get("code") == "track_name_mismatch"
+    ]
+    assert any(
+        "kdenlive/long_final.kdenlive" in item["detail"]
+        for item in warnings
+    )
+    assert any(
+        "vf_cut/video_vf_cut_final.kdenlive" in item["detail"]
+        for item in warnings
+    )
+
+
+def test_audit_results_uses_separate_budgets_for_aggregate_stages(
+    tmp_path: Path,
+) -> None:
+    target = tmp_path / "aggregate_timing_out"
+    _write_json(
+        target / "showcase_report.json",
+        {
+            "ok": True,
+            "errors": [],
+            "warnings": [],
+            "timings": {
+                "engine_vf_cut": 119.0,
+                "engine_vf_decup": 121.0,
+                "style_projects": 60.0,
+                "shorts": 61.0,
+                "audio": 31.0,
+            },
+        },
+    )
+    _write_json(
+        target / "run_summary.json",
+        {"ok": True, "timings_sec": {"audio": 45.0}},
+    )
+    payload = audit_tool.audit_results(target, write_markdown=False)
+    bottlenecks = [
+        item
+        for item in payload["problems_and_warnings"]
+        if item.get("code") == "slow_stage_bottleneck"
+    ]
+    details = [str(item.get("detail")) for item in bottlenecks]
+    assert any(
+        "engine_vf_decup" in detail
+        and ">120s" in detail
+        and "121.000s" in detail
+        for detail in details
+    )
+    assert any(
+        "shorts" in detail and ">60s" in detail and "61.000s" in detail
+        for detail in details
+    )
+    assert any(
+        "audio" in detail and ">30s" in detail and "31.000s" in detail
+        for detail in details
+    )
+    assert any(
+        "audio" in detail and ">30s" in detail and "45.000s" in detail
+        for detail in details
+    )
+    assert not any("engine_vf_cut" in detail for detail in details)
+    assert not any("style_projects" in detail for detail in details)
 
 
 def test_audit_results_aggregates_tracking_findings_per_short(
@@ -2586,3 +2703,119 @@ def test_audit_results_distinguishes_best_effort_warning_from_stage_aborted(
         item.get("code") == "stage_aborted"
         for item in aborted["blocking_errors"]
     )
+
+
+def test_audit_results_never_returns_pass_with_blocking_errors(
+    tmp_path: Path,
+) -> None:
+    target = tmp_path / "comparison_failed_with_pass_report"
+    _write_json(
+        target / "showcase_report.json",
+        {
+            "ok": True,
+            "pipeline_ok": True,
+            "all_gates_passed": True,
+            "composite_status": "PASS",
+            "validation": {
+                "vf_cut": {"ok": True},
+                "vf_decup": {"ok": True},
+            },
+            "errors": [],
+            "warnings": [],
+        },
+    )
+    _write_json(
+        target / "decup_comparison.json",
+        {
+            "ok": False,
+            "winner": "vf_cut",
+            "warnings": [],
+        },
+    )
+    payload = audit_tool.audit_results(target, write_markdown=False)
+    assert {
+        item.get("code") for item in payload["blocking_errors"]
+    } >= {"decup_comparison_failed"}
+    assert payload["summary"]["composite_status"] == "FAIL"
+    assert payload["summary"]["composite_status"] != "PASS"
+
+    final_failed = tmp_path / "final_validation_blocking"
+    _write_json(
+        final_failed / "showcase_report.json",
+        {
+            "ok": True,
+            "pipeline_ok": True,
+            "all_gates_passed": True,
+            "composite_status": "PASS",
+            "errors": [],
+            "warnings": [],
+        },
+    )
+    _write_json(
+        final_failed / "final_validation_report.json",
+        {
+            "ok": False,
+            "errors": ["final_validation_failed"],
+            "warnings": [],
+        },
+    )
+    final_payload = audit_tool.audit_results(
+        final_failed,
+        write_markdown=False,
+    )
+    assert any(
+        item.get("code") == "final_validation_failed"
+        for item in final_payload["blocking_errors"]
+    )
+    assert final_payload["summary"]["composite_status"] == "FAIL"
+
+
+def test_audit_results_marks_only_decup_review_blockers_as_needs_review(
+    tmp_path: Path,
+) -> None:
+    review_only = tmp_path / "decup_review_only"
+    _write_json(
+        review_only
+        / "vf_cut"
+        / "_dados"
+        / "intermediarios"
+        / "decup_work"
+        / "cut_plan.json",
+        {
+            "verify_passed": False,
+            "blocking_reasons": ["verify_not_passed"],
+        },
+    )
+    review_payload = audit_tool.audit_results(
+        review_only,
+        write_markdown=False,
+    )
+    assert any(
+        item.get("code") == "verify_passed_false"
+        for item in review_payload["blocking_errors"]
+    )
+    assert review_payload["summary"]["composite_status"] == "NEEDS_REVIEW"
+
+    mixed = tmp_path / "decup_review_plus_comparison_failure"
+    _write_json(
+        mixed
+        / "vf_cut"
+        / "_dados"
+        / "intermediarios"
+        / "decup_work"
+        / "cut_plan.json",
+        {
+            "verify_passed": False,
+            "blocking_reasons": ["verify_not_passed"],
+        },
+    )
+    _write_json(
+        mixed / "decup_comparison.json",
+        {"ok": False, "winner": "vf_cut", "warnings": []},
+    )
+    mixed_payload = audit_tool.audit_results(mixed, write_markdown=False)
+    blocking_codes = {
+        item.get("code") for item in mixed_payload["blocking_errors"]
+    }
+    assert {"verify_passed_false", "decup_comparison_failed"} <= blocking_codes
+    assert mixed_payload["summary"]["composite_status"] == "FAIL"

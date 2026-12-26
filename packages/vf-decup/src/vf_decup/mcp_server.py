@@ -3690,6 +3690,19 @@ def _publish_shared_base(
     source = Path(plan.source_path).expanduser()
     if not source.is_file():
         return {"published": False, "reason": "source_missing"}
+    verify_ok = _verify_passed(plan)
+    block_reason = nle.shared_cache_publication_block_reason(
+        plan,
+        verify_ok=verify_ok,
+    )
+    if block_reason:
+        return {
+            "published": False,
+            "shared_cache_published": False,
+            "reason": block_reason,
+            "warning": block_reason,
+            "warnings": [block_reason],
+        }
     try:
         cache_dir = resolve_video_cache_dir(source)
         base_export = cache_dir / "base_export"
@@ -3750,7 +3763,6 @@ def _publish_shared_base(
             )
             + "\n",
         )
-        verify_ok = _verify_passed(plan)
         record_base_export(
             cache_dir,
             video_fingerprint=compute_video_fingerprint(source),
@@ -3761,6 +3773,7 @@ def _publish_shared_base(
         )
         return {
             "published": True,
+            "shared_cache_published": True,
             "cache_dir": str(cache_dir),
             "base_export": str(base_export),
             "verify_passed": bool(verify_ok),

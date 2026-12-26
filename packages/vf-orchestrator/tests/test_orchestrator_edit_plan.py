@@ -1737,3 +1737,149 @@ def test_plan_translator_filters_camera_fx_by_recipe_allowed_effects() -> None:
     assert [item["slot_id"] for item in mograph["camera_fx"]] == ["fx1"]
     assert [item["effect"] for item in mograph["camera_fx"]] == ["zoom_in"]
     assert mograph["count"] == 3
+
+
+def test_long_dynamic_planned_broll_fills_all_slots_with_distinct_media(
+    plan_media: dict[str, Path],
+    tmp_path: Path,
+) -> None:
+    from PIL import Image as _Image
+
+    media = _copy_media(plan_media, tmp_path)
+    video_paths: list[Path] = []
+    for index in range(3):
+        target = tmp_path / f"dynamic_video_{index}.mp4"
+        target.write_bytes(f"dynamic-video-{index}".encode())
+        video_paths.append(target)
+    image_paths: list[Path] = []
+    for index in range(3):
+        target = tmp_path / f"dynamic_image_{index}.png"
+        _Image.new(
+            "RGB",
+            (1280, 720),
+            (40 + index * 30, 110, 160),
+        ).save(target, format="PNG")
+        image_paths.append(target)
+    video_pool = [
+        {
+            "candidate_id": f"dyn-video-{index + 1}",
+            "kind": "video",
+            "provider": "local",
+            "title": f"Dynamic Video {index + 1}",
+            "creator": "Local",
+            "license": "local_curated",
+            "source_url": "",
+            "local_path": str(path),
+            "relevance_score": 0.9,
+        }
+        for index, path in enumerate(video_paths)
+    ]
+    image_pool = [
+        {
+            "candidate_id": f"dyn-image-{index + 1}",
+            "kind": "image",
+            "provider": "local",
+            "title": f"Dynamic Image {index + 1}",
+            "creator": "Local",
+            "license": "local_curated",
+            "source_url": "",
+            "local_path": str(path),
+            "relevance_score": 0.9,
+        }
+        for index, path in enumerate(image_paths)
+    ]
+
+    class _DynamicPoolRunner(EditPlanWorkerRunner):
+        def _handle_broll(self, args: list[str]) -> dict[str, Any]:
+            if args and args[0] == "search":
+                kind = self._arg(args, "--kind") or "video"
+                pool = image_pool if kind == "image" else video_pool
+                return {
+                    "ok": True,
+                    "query": self._arg(args, "--query"),
+                    "kind": kind,
+                    "orientation": self._arg(args, "--orientation"),
+                    "candidates": [dict(item) for item in pool],
+                    "count": len(pool),
+                    "warnings": [],
+                }
+            return super()._handle_broll(args)
+
+    fake = _DynamicPoolRunner(
+        broll_asset=media["broll"],
+        music_asset=media["music"],
+        sfx_asset=media["sfx"],
+    )
+    studio = StudioRunner(worker_runner=fake, timeout_sec=30.0)
+    recipe_spec = {
+        **RECIPE_SPEC,
+        "slug": "long_dynamic_ready_16x9",
+        "name": "Longo Dinâmico Pronto 16:9",
+        "broll_coverage_target": [0.4, 0.75],
+        "broll_duration_sec": [1.0, 4.0],
+        "pip_mode": "auto",
+    }
+    recipe_path = _write_recipe(tmp_path, spec=recipe_spec)
+    payload = _plan_payload(slug="long_dynamic_ready_16x9")
+    kinds = ["video", "image", "video", "image", "video", "image"]
+    payload["brolls"] = [
+        {
+            "slot_id": f"b{index + 1:03d}",
+            "start_sec": round(0.2 + index * 1.2, 2),
+            "end_sec": round(1.2 + index * 1.2, 2),
+            "source": "vault_id",
+            "kind": kinds[index],
+            "vault_asset_id": 101 if kinds[index] == "video" else 102,
+            "required_tags": ["tech"],
+            "query": f"dynamic visual {kinds[index]} {index + 1}",
+            "motion": "zoom_in",
+            "pip_narrator": False,
+            "reason": "long dynamic distinct media",
+        }
+        for index in range(6)
+    ]
+    payload["sfx"] = []
+    payload["music"] = []
+    payload["edited_duration_sec"] = 8.0
+    plan = EditPlan.model_validate(payload)
+    translated = to_broll_payload(
+        plan,
+        recipe=RecipeSpec.model_validate(recipe_spec),
+    )
+    assert translated["distinct_media_required"] is True
+    assert (
+        sum(
+            1
+            for item in translated["placements"]
+            if item.get("vault_asset_id")
+        )
+        == 2
+    )
+    plan_path = tmp_path / "long_dynamic_plan.json"
+    write_json_atomic(plan_path, payload)
+    out = tmp_path / "long_dynamic_out"
+    spec = StudioRunSpec(
+        mode="single",
+        inputs=[str(media["video"])],
+        output_dir=str(out),
+        channel_profile="default",
+        recipe_slug=str(recipe_path),
+        planner_mode="explicit_plan",
+        edit_plan_path=str(plan_path),
+        stages=["decup", "plan", "broll"],
+        broll_allow_source_reuse=True,
+    )
+    report = studio.run(spec)
+    assert report.ok is True, report.errors
+    assert fake.broll_items_seen
+    placements = fake.broll_items_seen[0]
+    assert len(placements) == 6
+    assert [item.get("kind") for item in placements] == kinds
+    candidate_ids = [str(item.get("candidate_id")) for item in placements]
+    local_paths = [str(item.get("local_path")) for item in placements]
+    assert len(set(candidate_ids)) == 6
+    assert len(set(local_paths)) == 6
+    assert not any(
+        "broll_slot_unfilled" in str(warning)
+        for warning in report.warnings
+    )

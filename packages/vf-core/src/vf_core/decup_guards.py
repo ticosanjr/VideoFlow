@@ -12,6 +12,7 @@ import re
 import unicodedata
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
+from difflib import SequenceMatcher
 from typing import Any
 
 import numpy as np
@@ -21,6 +22,7 @@ DEFAULT_MAX_SILENCE_MS = 550
 DEFAULT_WORD_PAD_MS = 50
 SOURCE_WORD_GUARD_MS = 40
 MIN_SUBCLIP_MS = 250
+FRAME_QUANTIZATION_MARGIN_MS = 200
 DEFAULT_MIN_TOKEN_LEN = 3
 UNIQUE_WORD_COVERAGE_THRESHOLD = 0.80
 UNIQUE_WORD_WINDOW_SEC = 45.0
@@ -145,19 +147,77 @@ _STOPWORDS = frozenset(
 )
 _VOCAL_NOISE_TOKENS = frozenset(
     {
-        "ahem",
-        "aham",
-        "uhum",
+        "ah",
+        "eh",
+        "uh",
+        "hm",
         "hum",
         "hmm",
-        "cof",
-        "tosse",
+        "aham",
+        "uhum",
+        "ahem",
         "ehem",
         "hem",
-        "shh",
-        "eh",
         "ahn",
+        "cof",
+        "cough",
+        "tosse",
+        "pigarro",
+        "atchim",
+        "uff",
+        "pff",
+        "tsk",
+        "shh",
     }
+)
+_FILLER_HESITATION_TOKENS = _VOCAL_NOISE_TOKENS | frozenset(
+    {
+        "ne",
+        "gente",
+        "ta",
+        "entao",
+        "tipo",
+        "sabe",
+        "cara",
+        "ok",
+        "okay",
+        "ha",
+        "uhm",
+        "humm",
+        "ahm",
+        "m",
+        "mmm",
+    }
+)
+_ORDINAL_TOKENS = frozenset(
+    {
+        "primeiro",
+        "primeira",
+        "segundo",
+        "segunda",
+        "terceiro",
+        "terceira",
+        "quarto",
+        "quarta",
+        "quinto",
+        "quinta",
+        "sexto",
+        "sexta",
+        "setimo",
+        "setima",
+        "oitavo",
+        "oitava",
+        "nono",
+        "nona",
+        "decimo",
+        "decima",
+    }
+)
+_PHRASE_EXCLUDED_CONTRASTS = (
+    (("de", "um", "lado"), ("de", "outro")),
+    (("por", "um", "lado"), ("por", "outro")),
+    (("nao", "so"), ("mas", "tambem")),
+    (("nao", "apenas"), ("mas", "tambem")),
 )
 
 
@@ -626,6 +686,10 @@ def _copy_clip_with_bounds(
     ):
         updates["audio_source_in_sample"] = int(new_start)
         updates["audio_source_out_sample"] = int(new_end)
+    if _has_field(clip, "trimmed_left") and new_start > old_start:
+        updates["trimmed_left"] = True
+    if _has_field(clip, "trimmed_right") and new_end < old_end:
+        updates["trimmed_right"] = True
     if _has_field(clip, "source_in_frame") and _has_field(clip, "source_out_frame"):
         old_frame_in = int(_field(clip, "source_in_frame"))
         old_frame_out = int(_field(clip, "source_out_frame"))
@@ -665,18 +729,18 @@ def _copy_clip_with_bounds(
     ):
         updates["last_word_end_sample"] = updates["first_word_start_sample"]
     if new_start > old_start:
-        if _has_field(clip, "fade_in_samples"):
+        if isinstance(clip, Mapping) or _has_field(clip, "fade_in_samples"):
             old_fade = int(_field(clip, "fade_in_samples", 0) or 0)
             limit = max(0, new_end - new_start - 1)
             updates["fade_in_samples"] = min(max(old_fade, min_cut_fade), limit)
-        if _has_field(clip, "force_fade_in"):
+        if isinstance(clip, Mapping) or _has_field(clip, "force_fade_in"):
             updates["force_fade_in"] = True
     if new_end < old_end:
-        if _has_field(clip, "fade_out_samples"):
+        if isinstance(clip, Mapping) or _has_field(clip, "fade_out_samples"):
             old_fade = int(_field(clip, "fade_out_samples", 0) or 0)
             limit = max(0, new_end - new_start - 1)
             updates["fade_out_samples"] = min(max(old_fade, min_cut_fade), limit)
-        if _has_field(clip, "force_fade_out"):
+        if isinstance(clip, Mapping) or _has_field(clip, "force_fade_out"):
             updates["force_fade_out"] = True
     filtered_words = _filter_words(clip, new_start, new_end)
     if filtered_words is not None:
@@ -783,6 +847,74 @@ def _trim_clip_edge(
     )
 
 
+def _boundary_edge_metrics(
+    clip: Any,
+    *,
+    envelope: _Envelope | None,
+    global_word_spans: Sequence[tuple[int, int]],
+    guard_samples: int,
+    pad_samples: int,
+) -> dict[str, int | bool]:
+    """Return bounds, silence and protected trim floors for one clip edge."""
+    bounds = _clip_bounds(clip)
+    if bounds is None:
+        return {}
+    start, end = bounds
+    words = _clip_word_spans(clip, start, end, global_word_spans)
+    if envelope is not None and envelope.has_active_audio:
+        leading, trailing = _envelope_edge_silence(envelope, start, end)
+        active_start = min(end, start + leading)
+        active_end = max(start, end - trailing)
+    else:
+        leading, trailing, active_start, active_end = _fallback_edge_silence(
+            words,
+            start,
+            end,
+        )
+    first_word_start = (
+        min(max(start, word_start) for word_start, _word_end in words)
+        if words
+        else None
+    )
+    last_word_end = (
+        max(min(end, word_end) for _word_start, word_end in words)
+        if words
+        else None
+    )
+    floor_start = min(end - 1, max(start, active_start - guard_samples))
+    if first_word_start is not None:
+        floor_start = min(
+            floor_start,
+            max(start, first_word_start - guard_samples),
+        )
+    preferred_start = min(end - 1, max(start, active_start - pad_samples))
+    if first_word_start is not None:
+        preferred_start = min(
+            preferred_start,
+            max(start, first_word_start - pad_samples),
+        )
+    floor_end = max(start + 1, min(end, active_end))
+    if last_word_end is not None:
+        floor_end = max(floor_end, min(end, last_word_end + guard_samples))
+    preferred_end = min(end, max(start + 1, active_end + pad_samples))
+    if last_word_end is not None:
+        preferred_end = max(
+            preferred_end,
+            min(end, last_word_end + pad_samples),
+        )
+    return {
+        "start": start,
+        "end": end,
+        "leading": leading,
+        "trailing": trailing,
+        "floor_start": floor_start,
+        "preferred_start": preferred_start,
+        "floor_end": floor_end,
+        "preferred_end": preferred_end,
+        "has_words": bool(words),
+    }
+
+
 def _trim_boundary_pair(
     left: Any,
     right: Any,
@@ -794,84 +926,98 @@ def _trim_boundary_pair(
     min_cut_fade: int,
     min_clip_samples: int,
 ) -> tuple[Any, Any]:
-    left_bounds = _clip_bounds(left)
-    right_bounds = _clip_bounds(right)
-    if left_bounds is None or right_bounds is None:
-        return left, right
-    left_start, left_end = left_bounds
-    right_start, right_end = right_bounds
-    left_words = _clip_word_spans(left, left_start, left_end, global_word_spans)
-    right_words = _clip_word_spans(right, right_start, right_end, global_word_spans)
-    left_protected = _protected_intervals(
-        left_words,
-        left_start,
-        left_end,
-        pad_samples,
+    guard_samples = max(
+        1,
+        int(round(SOURCE_WORD_GUARD_MS * SAMPLE_RATE / 1000.0)),
     )
-    right_protected = _protected_intervals(
-        right_words,
-        right_start,
-        right_end,
-        pad_samples,
+    target_limit = max(
+        0,
+        max_silence_samples
+        - min(
+            max_silence_samples,
+            int(round(FRAME_QUANTIZATION_MARGIN_MS * SAMPLE_RATE / 1000.0)),
+        ),
     )
-    if envelope is not None and envelope.has_active_audio:
-        left_leading, left_trailing = _envelope_edge_silence(
-            envelope,
-            left_start,
-            left_end,
+    current_left = left
+    current_right = right
+    for attempt in range(2):
+        left_metrics = _boundary_edge_metrics(
+            current_left,
+            envelope=envelope,
+            global_word_spans=global_word_spans,
+            guard_samples=guard_samples,
+            pad_samples=pad_samples,
         )
-        right_leading, right_trailing = _envelope_edge_silence(
-            envelope,
+        right_metrics = _boundary_edge_metrics(
+            current_right,
+            envelope=envelope,
+            global_word_spans=global_word_spans,
+            guard_samples=guard_samples,
+            pad_samples=pad_samples,
+        )
+        if not left_metrics or not right_metrics:
+            return current_left, current_right
+        left_trailing = int(left_metrics["trailing"])
+        right_leading = int(right_metrics["leading"])
+        combined = left_trailing + right_leading
+        if attempt == 0:
+            if combined <= target_limit:
+                return current_left, current_right
+        elif combined <= target_limit:
+            return current_left, current_right
+        left_start = int(left_metrics["start"])
+        left_end = int(left_metrics["end"])
+        right_start = int(right_metrics["start"])
+        right_end = int(right_metrics["end"])
+        if attempt == 0:
+            desired_left_end = int(left_metrics["preferred_end"])
+            desired_right_start = int(right_metrics["preferred_start"])
+            boundary_min_clip = min_clip_samples
+        else:
+            desired_left_end = max(
+                int(left_metrics["floor_end"]),
+                left_end - max(0, left_trailing - pad_samples),
+            )
+            desired_right_start = min(
+                int(right_metrics["floor_start"]),
+                right_start + max(0, right_leading - pad_samples),
+            )
+            boundary_min_clip = 1
+        desired_left_end = min(left_end, max(left_start + 1, desired_left_end))
+        desired_right_start = max(
             right_start,
-            right_end,
+            min(right_end - 1, desired_right_start),
         )
-        left_lead_end = left_start + left_leading
-        left_trail_start = left_end - left_trailing
-        right_lead_end = right_start + right_leading
-        right_trail_start = right_end - right_trailing
-    else:
-        left_leading, left_trailing, left_lead_end, left_trail_start = (
-            _fallback_edge_silence(left_words, left_start, left_end)
+        trim_left = max(0, left_end - desired_left_end)
+        trim_right = max(0, desired_right_start - right_start)
+        if trim_left <= 0 and trim_right <= 0:
+            if attempt == 1:
+                break
+            continue
+        updated_left = _trim_clip_edge(
+            current_left,
+            trim_start=0,
+            trim_end=trim_left,
+            old_start=left_start,
+            old_end=left_end,
+            min_cut_fade=min_cut_fade,
+            min_clip_samples=boundary_min_clip,
         )
-        right_leading, right_trailing, right_lead_end, right_trail_start = (
-            _fallback_edge_silence(right_words, right_start, right_end)
+        updated_right = _trim_clip_edge(
+            current_right,
+            trim_start=trim_right,
+            trim_end=0,
+            old_start=right_start,
+            old_end=right_end,
+            min_cut_fade=min_cut_fade,
+            min_clip_samples=boundary_min_clip,
         )
-    if left_trailing + right_leading <= max_silence_samples:
-        return left, right
-    left_min_end = max(left_trail_start + pad_samples, left_start + 1)
-    if left_protected:
-        left_min_end = max(left_min_end, left_protected[-1][1])
-    left_min_end = min(left_end, left_min_end)
-    right_max_start = min(right_lead_end - pad_samples, right_end - 1)
-    if right_protected:
-        right_max_start = min(right_max_start, right_protected[0][0])
-    right_max_start = max(right_start, right_max_start)
-    desired_left_end = max(left_min_end, left_end - max(0, left_trailing - pad_samples))
-    desired_right_start = min(
-        right_max_start,
-        right_start + max(0, right_leading - pad_samples),
-    )
-    trim_left = max(0, left_end - desired_left_end)
-    trim_right = max(0, desired_right_start - right_start)
-    updated_left = _trim_clip_edge(
-        left,
-        trim_start=0,
-        trim_end=trim_left,
-        old_start=left_start,
-        old_end=left_end,
-        min_cut_fade=min_cut_fade,
-        min_clip_samples=min_clip_samples,
-    )
-    updated_right = _trim_clip_edge(
-        right,
-        trim_start=trim_right,
-        trim_end=0,
-        old_start=right_start,
-        old_end=right_end,
-        min_cut_fade=min_cut_fade,
-        min_clip_samples=min_clip_samples,
-    )
-    return updated_left, updated_right
+        if updated_left == current_left and updated_right == current_right:
+            if attempt == 1:
+                break
+            continue
+        current_left, current_right = updated_left, updated_right
+    return current_left, current_right
 
 
 def _normalize_cut_segments_if_needed(pieces: Sequence[Any]) -> list[Any]:
@@ -1092,6 +1238,722 @@ def split_internal_silences(
         start, end = bounds
         final_clips.append(clip)
     return _normalize_cut_segments_if_needed(final_clips)
+
+
+# ---------------------------------------------------------------------------
+# Cough/vocal-noise and phrase-repetition guards
+# ---------------------------------------------------------------------------
+
+
+def _clip_text_for_guard(clip: Any) -> str:
+    parts = _clip_text_parts(clip)
+    text = " ".join(str(part).strip() for part in parts if str(part).strip())
+    if text:
+        return text
+    raw = _first_field(clip, ("text", "snippet", "word"))
+    return str(raw).strip() if raw else ""
+
+
+def _raw_tokens(value: Any) -> list[str]:
+    return _WORD_RE.findall(_fold_text(value))
+
+
+def is_cough_or_vocal_noise_clip(
+    clip: Any,
+    rms_db_10ms: Any = None,
+    *,
+    max_duration_sec: float = 2.5,
+) -> bool:
+    """Return True for short cough, throat-clearing or vocal-noise clips."""
+    try:
+        limit = float(max_duration_sec)
+    except (TypeError, ValueError):
+        return False
+    if not math.isfinite(limit) or limit <= 0.0:
+        return False
+    bounds = _clip_bounds(clip)
+    if bounds is None:
+        return False
+    start, end = bounds
+    duration = (end - start) / float(SAMPLE_RATE)
+    if duration > limit + 1e-9:
+        return False
+    kind = str(_field(clip, "kind", "speech") or "speech")
+    flags = _clip_flag_names(clip)
+    if kind == "non_speech_audio" or "NON_SPEECH_AUDIO" in flags:
+        return True
+    text = _clip_text_for_guard(clip)
+    tokens = _raw_tokens(text) if text else []
+    if tokens and all(token in _VOCAL_NOISE_TOKENS for token in tokens):
+        return True
+    if text or tokens:
+        return False
+    vad_raw = _field(clip, "vad_speech_prob")
+    if (
+        isinstance(vad_raw, (int, float))
+        and not isinstance(vad_raw, bool)
+        and math.isfinite(float(vad_raw))
+        and float(vad_raw) < 0.65
+    ):
+        return True
+    values, hop_samples, _noise_floor = _envelope_values(rms_db_10ms)
+    if values.size == 0 or hop_samples <= 0:
+        return False
+    start_bin = max(0, start // hop_samples)
+    end_bin = min(
+        int(values.size),
+        max(start_bin + 1, (end + hop_samples - 1) // hop_samples),
+    )
+    window = values[start_bin:end_bin]
+    finite = window[np.isfinite(window)]
+    if finite.size < 2:
+        return False
+    p95 = float(np.percentile(finite, 95))
+    median = float(np.median(finite))
+    return (p95 - median) >= 10.0
+
+
+def _burst_runs_in_window(
+    active_mask: np.ndarray,
+    hop_samples: int,
+    window_start: int,
+    window_end: int,
+    min_gap_samples: int,
+) -> list[tuple[int, int]]:
+    if active_mask.size == 0 or window_end <= window_start:
+        return []
+    start_bin = max(0, window_start // hop_samples)
+    end_bin = min(
+        int(active_mask.size),
+        max(start_bin + 1, (window_end + hop_samples - 1) // hop_samples),
+    )
+    if start_bin >= end_bin:
+        return []
+    raw_runs: list[tuple[int, int]] = []
+    run_start: int | None = None
+    last_active: int | None = None
+    for bin_index in range(start_bin, end_bin):
+        if bool(active_mask[bin_index]):
+            if run_start is None:
+                run_start = bin_index
+            last_active = bin_index
+        elif run_start is not None:
+            raw_runs.append(
+                (
+                    max(window_start, run_start * hop_samples),
+                    min(window_end, (int(last_active) + 1) * hop_samples),
+                )
+            )
+            run_start = None
+            last_active = None
+    if run_start is not None:
+        raw_runs.append(
+            (
+                max(window_start, run_start * hop_samples),
+                min(window_end, (int(last_active) + 1) * hop_samples),
+            )
+        )
+    merged: list[tuple[int, int]] = []
+    for run_left, run_right in raw_runs:
+        if run_right <= run_left:
+            continue
+        if (
+            merged
+            and run_left - merged[-1][1] < min_gap_samples
+        ):
+            merged[-1] = (merged[-1][0], max(merged[-1][1], run_right))
+            continue
+        merged.append((run_left, run_right))
+    return merged
+
+
+def _quiet_valley_samples(
+    active_mask: np.ndarray,
+    hop_samples: int,
+    start_sample: int,
+    end_sample: int,
+    *,
+    from_end: bool,
+) -> int:
+    if (
+        active_mask.size == 0
+        or hop_samples <= 0
+        or end_sample <= start_sample
+    ):
+        return 0
+    start_bin = max(0, start_sample // hop_samples)
+    end_bin = min(
+        int(active_mask.size),
+        max(start_bin + 1, (end_sample + hop_samples - 1) // hop_samples),
+    )
+    if start_bin >= end_bin:
+        return 0
+    count = 0
+    if from_end:
+        for bin_index in range(end_bin - 1, start_bin - 1, -1):
+            if bool(active_mask[bin_index]):
+                break
+            count += 1
+    else:
+        for bin_index in range(start_bin, end_bin):
+            if bool(active_mask[bin_index]):
+                break
+            count += 1
+    return min(count * hop_samples, end_sample - start_sample)
+
+
+def excise_unaligned_acoustic_bursts(
+    clips: Sequence[Any],
+    audio_envelope: Any,
+    *,
+    word_pad_ms: int = 50,
+    min_gap_ms: int = 220,
+    min_valley_ms: int = 50,
+) -> list[Any]:
+    """Split/trim clips around non-verbal bursts outside aligned words."""
+    values, hop_samples, noise_floor = _envelope_values(audio_envelope)
+    if values.size == 0 or hop_samples <= 0 or not bool(np.any(np.isfinite(values))):
+        return list(clips)
+    floor = (
+        float(noise_floor)
+        if noise_floor is not None
+        else _estimate_noise_floor(values)
+    )
+    active_mask = np.isfinite(values) & (values > floor + 6.0)
+    if not bool(np.any(active_mask)):
+        return list(clips)
+    pad_ms = max(int(word_pad_ms), SOURCE_WORD_GUARD_MS)
+    pad_samples = max(1, int(round(pad_ms * SAMPLE_RATE / 1000.0)))
+    min_gap_samples = max(1, int(round(max(0, int(min_gap_ms)) * SAMPLE_RATE / 1000.0)))
+    min_valley_samples = max(
+        1,
+        int(round(max(0, int(min_valley_ms)) * SAMPLE_RATE / 1000.0)),
+    )
+    guard_samples = max(
+        1,
+        int(round(SOURCE_WORD_GUARD_MS * SAMPLE_RATE / 1000.0)),
+    )
+    min_cut_fade = int(round(15 * SAMPLE_RATE / 1000.0))
+    ordered = [
+        clip
+        for clip in clips
+        if _clip_bounds(clip) is not None
+    ]
+    result: list[Any] = []
+    for clip in ordered:
+        bounds = _clip_bounds(clip)
+        if bounds is None:
+            continue
+        start, end = bounds
+        explicit_words = _field(clip, "words")
+        if not isinstance(explicit_words, Sequence) or isinstance(
+            explicit_words, (str, bytes)
+        ):
+            result.append(clip)
+            continue
+        word_spans = sorted(
+            span
+            for word in explicit_words
+            if (span := _word_bounds(word)) is not None
+            and span[1] > start
+            and span[0] < end
+        )
+        if not word_spans:
+            result.append(clip)
+            continue
+        clipped_words = [
+            (max(start, word_start), min(end, word_end))
+            for word_start, word_end in word_spans
+            if min(end, word_end) > max(start, word_start)
+        ]
+        if not clipped_words:
+            result.append(clip)
+            continue
+        first_word_start = min(word_start for word_start, _ in clipped_words)
+        last_word_end = max(word_end for _, word_end in clipped_words)
+        windows: list[tuple[int, int, int | None, int | None]] = []
+        leading_end = first_word_start - pad_samples
+        if leading_end - start >= min_gap_samples:
+            windows.append((start, leading_end, None, first_word_start))
+        for (prev_start, prev_end), (next_start, next_end) in zip(
+            clipped_words,
+            clipped_words[1:],
+            strict=False,
+        ):
+            del prev_start, next_end
+            gap_start = prev_end + pad_samples
+            gap_end = next_start - pad_samples
+            if gap_end - gap_start >= min_gap_samples:
+                windows.append((gap_start, gap_end, prev_end, next_start))
+        trailing_start = last_word_end + pad_samples
+        if end - trailing_start >= min_gap_samples:
+            windows.append((trailing_start, end, last_word_end, None))
+        protected = _protected_intervals(clipped_words, start, end, guard_samples)
+        cut_ranges: list[tuple[int, int]] = []
+        for (
+            window_start,
+            window_end,
+            previous_word_end,
+            next_word_start,
+        ) in windows:
+            for run_start, run_end in _burst_runs_in_window(
+                active_mask,
+                hop_samples,
+                window_start,
+                window_end,
+                max(min_valley_samples, 1),
+            ):
+                valley_ok = True
+                if previous_word_end is not None:
+                    valley_before = _quiet_valley_samples(
+                        active_mask,
+                        hop_samples,
+                        previous_word_end,
+                        run_start,
+                        from_end=True,
+                    )
+                    if valley_before < min_valley_samples:
+                        valley_ok = False
+                if next_word_start is not None:
+                    valley_after = _quiet_valley_samples(
+                        active_mask,
+                        hop_samples,
+                        run_end,
+                        next_word_start,
+                        from_end=False,
+                    )
+                    if valley_after < min_valley_samples:
+                        valley_ok = False
+                fills_window = bool(
+                    run_start <= window_start + hop_samples
+                    and run_end >= window_end - hop_samples
+                )
+                if not valley_ok and fills_window:
+                    continue
+                for cut_start, cut_end in _subtract_intervals(
+                    run_start,
+                    run_end,
+                    protected,
+                ):
+                    if cut_end > cut_start:
+                        cut_ranges.append((cut_start, cut_end))
+        cut_ranges = _merge_intervals(cut_ranges)
+        if not cut_ranges:
+            result.append(clip)
+            continue
+        pieces = _subtract_intervals(start, end, cut_ranges)
+        piece_clips: list[Any] = []
+        for piece_start, piece_end in pieces:
+            if piece_end <= piece_start:
+                continue
+            overlapping = _overlapping_words(clipped_words, piece_start, piece_end)
+            if not overlapping:
+                continue
+            piece_clip = _copy_clip_with_bounds(
+                clip,
+                piece_start,
+                piece_end,
+                old_start=start,
+                old_end=end,
+                min_cut_fade=min_cut_fade,
+            )
+            if _has_field(piece_clip, "first_word_start_sample"):
+                first_in_piece = min(ws for ws, _we in overlapping)
+                last_in_piece = max(we for _ws, we in overlapping)
+                updates = {
+                    "first_word_start_sample": max(
+                        piece_start,
+                        min(first_in_piece, piece_end),
+                    ),
+                    "last_word_end_sample": max(
+                        piece_start,
+                        min(last_in_piece, piece_end),
+                    ),
+                }
+                if isinstance(piece_clip, Mapping):
+                    updated = dict(piece_clip)
+                    updated.update(updates)
+                    piece_clip = updated
+                else:
+                    model_copy = getattr(piece_clip, "model_copy", None)
+                    if callable(model_copy):
+                        piece_clip = model_copy(update=updates)
+            piece_clips.append(piece_clip)
+        result.extend(piece_clips or [clip])
+    return _normalize_cut_segments_if_needed(result)
+
+
+def _clip_is_short_filler_or_noise(clip: Any) -> bool:
+    bounds = _clip_bounds(clip)
+    if bounds is None:
+        return False
+    kind = str(_field(clip, "kind", "speech") or "speech")
+    flags = _clip_flag_names(clip)
+    if kind == "non_speech_audio" or flags & {
+        "NON_SPEECH_AUDIO",
+        "COUGH_OR_VOCAL_NOISE",
+        "EMPTY_ASR_CHECK",
+    }:
+        return True
+    text = _clip_text_for_guard(clip)
+    tokens = _raw_tokens(text) if text else []
+    if not tokens:
+        return True
+    if len(tokens) > 2:
+        return False
+    return all(token in _FILLER_HESITATION_TOKENS for token in tokens)
+
+
+def _substantive_phrase_tokens(tokens: Sequence[str]) -> list[str]:
+    return [
+        token
+        for token in tokens
+        if len(token) >= 2
+        and token not in _STOPWORDS
+        and token not in _VOCAL_NOISE_TOKENS
+    ]
+
+
+def _phrase_token_match(left: str, right: str) -> bool:
+    if left == right:
+        return True
+    if len(left) >= 4 and len(right) >= 4:
+        if left[:5] == right[:5] and min(len(left), len(right)) >= 5:
+            return True
+        if SequenceMatcher(None, left, right).ratio() >= 0.85:
+            return True
+    return False
+
+
+def _phrase_overlap_counts(
+    left_tokens: Sequence[str],
+    right_tokens: Sequence[str],
+) -> tuple[int, int]:
+    matched_left = sum(
+        1
+        for token in left_tokens
+        if any(_phrase_token_match(token, other) for other in right_tokens)
+    )
+    matched_right = sum(
+        1
+        for token in right_tokens
+        if any(_phrase_token_match(token, other) for other in left_tokens)
+    )
+    return matched_left, matched_right
+
+
+def _phrase_repetition_excluded(
+    left_tokens: Sequence[str],
+    right_tokens: Sequence[str],
+) -> bool:
+    combined = [*left_tokens, *right_tokens]
+    ordinals = {
+        token
+        for token in combined
+        if token in _ORDINAL_TOKENS
+    }
+    digits = {token for token in combined if token.isdigit()}
+    if len(ordinals | digits) >= 2:
+        return True
+    joined = " " + " ".join(combined) + " "
+    for left_pattern, right_pattern in _PHRASE_EXCLUDED_CONTRASTS:
+        left_text = " " + " ".join(left_pattern) + " "
+        right_text = " " + " ".join(right_pattern) + " "
+        if left_text in joined and right_text in joined:
+            return True
+    return False
+
+
+def _word_for_token_index(
+    clip: Any,
+    token_index: int,
+) -> tuple[Any, str] | None:
+    words = _field(clip, "words")
+    if not isinstance(words, Sequence) or isinstance(words, (str, bytes)):
+        return None
+    cursor = 0
+    last: tuple[Any, str] | None = None
+    for position, word in enumerate(words):
+        if isinstance(word, str):
+            text = word
+            raw_index: Any = position
+        else:
+            text = str(
+                _first_field(word, ("text", "word", "norm_text"), default="") or ""
+            )
+            raw_index = _first_field(word, ("index",), default=position)
+        tokens = _raw_tokens(text)
+        last = (raw_index, text)
+        if token_index < cursor + len(tokens):
+            return raw_index, text
+        cursor += len(tokens)
+    return last
+
+
+def _phrase_suffix_prefix_overlap(
+    left_tokens: Sequence[str],
+    right_tokens: Sequence[str],
+) -> tuple[int, int] | None:
+    maximum = min(len(left_tokens), len(right_tokens))
+    for length in range(maximum, 1, -1):
+        left_slice = left_tokens[-length:]
+        right_slice = right_tokens[:length]
+        if not all(
+            _phrase_token_match(left_token, right_token)
+            for left_token, right_token in zip(left_slice, right_slice, strict=False)
+        ):
+            continue
+        substantive = _substantive_phrase_tokens(left_slice)
+        if length < 3 and len(substantive) < 2:
+            continue
+        return len(left_tokens) - length, length
+    return None
+
+
+def detect_phrase_repetitions(
+    kept_clips: Sequence[Any],
+    *,
+    max_clip_distance: int = 4,
+    max_window_sec: float = 45.0,
+    min_similarity: float = 0.65,
+) -> list[dict[str, Any]]:
+    """Detect multi-clip repeated/paraphrased phrases preserving the last take."""
+    if max_clip_distance <= 0:
+        return []
+    ordered = [
+        clip
+        for clip in kept_clips
+        if _clip_bounds(clip) is not None
+    ]
+    ordered.sort(key=lambda clip: _clip_bounds(clip)[0])  # type: ignore[index]
+    entries: list[dict[str, Any]] = []
+    for original_index, clip in enumerate(ordered):
+        bounds = _clip_bounds(clip)
+        if bounds is None:
+            continue
+        start, end = bounds
+        text = _clip_text_for_guard(clip)
+        tokens = _raw_tokens(text) if text else []
+        if not tokens:
+            continue
+        if _clip_is_short_filler_or_noise(clip):
+            continue
+        entries.append(
+            {
+                "clip": clip,
+                "clip_id": _clip_id(clip),
+                "original_index": original_index,
+                "start_sample": start,
+                "end_sample": end,
+                "tokens": tokens,
+                "substantive": _substantive_phrase_tokens(tokens),
+            }
+        )
+    findings: list[dict[str, Any]] = []
+    for left_pos, left_entry in enumerate(entries):
+        left_clip = left_entry["clip"]
+        left_id = left_entry["clip_id"]
+        left_tokens = left_entry["tokens"]
+        left_sub = left_entry["substantive"]
+        for right_pos in range(
+            min(len(entries) - 1, left_pos + max_clip_distance),
+            left_pos,
+            -1,
+        ):
+            right_entry = entries[right_pos]
+            right_start = right_entry["start_sample"]
+            left_end = left_entry["end_sample"]
+            if (right_start - left_end) / float(SAMPLE_RATE) > float(max_window_sec):
+                continue
+            right_id = right_entry["clip_id"]
+            if left_id == right_id:
+                continue
+            right_tokens = right_entry["tokens"]
+            right_sub = right_entry["substantive"]
+            if not right_tokens:
+                continue
+            if _phrase_repetition_excluded(left_tokens, right_tokens):
+                continue
+            prefix_len = 0
+            for left_token, right_token in zip(
+                left_tokens, right_tokens, strict=False
+            ):
+                if not _phrase_token_match(left_token, right_token):
+                    break
+                prefix_len += 1
+            prefix_sub = sum(
+                1
+                for token in left_tokens[:prefix_len]
+                if token in _substantive_phrase_tokens(left_tokens[:prefix_len])
+            )
+            matched_left, matched_right = _phrase_overlap_counts(
+                left_sub, right_sub
+            )
+            phrase_similarity = 0.0
+            if left_sub or right_sub:
+                joined_left = " ".join(left_sub)
+                joined_right = " ".join(right_sub)
+                exact_ratio = (
+                    SequenceMatcher(
+                        None,
+                        joined_left,
+                        joined_right,
+                        autojunk=False,
+                    ).ratio()
+                    if joined_left and joined_right
+                    else 0.0
+                )
+                overlap_ratio = (
+                    2.0 * min(matched_left, matched_right)
+                    / max(1, len(left_sub) + len(right_sub))
+                )
+                min_overlap = (
+                    min(matched_left, matched_right)
+                    / max(1, min(len(left_sub), len(right_sub)))
+                    if left_sub and right_sub
+                    else 0.0
+                )
+                phrase_similarity = max(
+                    exact_ratio,
+                    overlap_ratio,
+                    min_overlap,
+                )
+            containment = (
+                matched_left / len(left_sub) if left_sub else 0.0
+            )
+            prefix_match = prefix_len >= 3 or prefix_sub >= 2
+            similarity_match = (
+                phrase_similarity + 1e-9 >= float(min_similarity)
+                and min(matched_left, matched_right) >= 2
+            )
+            containment_match = (
+                containment + 1e-9 >= 0.75
+                and (
+                    matched_left >= 2
+                    or len(left_sub) == 1
+                    and _clip_is_truncated_or_aborted(left_clip)
+                )
+            )
+            if not (prefix_match or similarity_match or containment_match):
+                continue
+            right_clip = right_entry["clip"]
+            original_left_index = int(left_entry["original_index"])
+            original_right_index = int(right_entry["original_index"])
+            intermediate_ids: list[Any] = []
+            for between in ordered[original_left_index + 1 : original_right_index]:
+                if _clip_is_short_filler_or_noise(
+                    between
+                ) or _clip_is_truncated_or_aborted(between):
+                    between_id = _clip_id(between)
+                    if between_id is not None and between_id not in intermediate_ids:
+                        intermediate_ids.append(between_id)
+            overlap = _phrase_suffix_prefix_overlap(
+                left_tokens,
+                right_tokens,
+            )
+            trim_start_token = overlap[0] if overlap is not None else None
+            trim_position: Any = None
+            trim_expected = ""
+            if (
+                trim_start_token is not None
+                and 0 < trim_start_token < len(left_tokens)
+            ):
+                located_word = _word_for_token_index(
+                    left_clip,
+                    trim_start_token,
+                )
+                if located_word is not None:
+                    trim_position, trim_expected = located_word
+            action_type = "trim_end" if trim_position is not None else "drop"
+            drop_ids: list[Any] = []
+            if action_type == "drop":
+                if left_id is not None:
+                    drop_ids.append(left_id)
+                for intermediate_id in intermediate_ids:
+                    if intermediate_id not in drop_ids:
+                        drop_ids.append(intermediate_id)
+                suggested_action: dict[str, Any] = {
+                    "drop_clip_ids": drop_ids,
+                    "discard_clip_ids": list(drop_ids),
+                    "bypass_unique_word_recall": True,
+                    "bypass_clip_ids": list(drop_ids),
+                    "remediation": True,
+                    "remediation_source": "phrase_repetition",
+                    "confirm_drop": True,
+                    "keep_last_take": True,
+                    "keep_last_take_clip_id": right_id,
+                }
+            else:
+                for intermediate_id in intermediate_ids:
+                    if intermediate_id not in drop_ids:
+                        drop_ids.append(intermediate_id)
+                suggested_action = {
+                    "clip_id": left_id,
+                    "trim_end_before_word_index": trim_position,
+                    "expected_end_before_word": trim_expected,
+                    "force": True,
+                    "bypass_unique_word_recall": True,
+                    "remediation": True,
+                    "remediation_source": "phrase_repetition",
+                    "keep_last_take": True,
+                    "keep_last_take_clip_id": right_id,
+                }
+                if drop_ids:
+                    suggested_action["drop_clip_ids"] = drop_ids
+                    suggested_action["discard_clip_ids"] = list(drop_ids)
+            similarity_value = round(
+                max(phrase_similarity, containment),
+                3,
+            )
+            reason = (
+                "aborted_retake"
+                if containment_match and not similarity_match and not prefix_match
+                else "paraphrase_repetition"
+                if similarity_match and not prefix_match
+                else "phrase_repetition"
+            )
+            clip_ids = [
+                item
+                for item in [left_id, *intermediate_ids, right_id]
+                if item is not None
+            ]
+            finding: dict[str, Any] = {
+                "action_type": action_type,
+                "clip_ids": clip_ids,
+                "left_clip_id": left_id,
+                "right_clip_id": right_id,
+                "keep_clip_id": right_id,
+                "intermediate_clip_ids": list(intermediate_ids),
+                "drop_clip_ids": list(drop_ids),
+                "discard_clip_ids": list(drop_ids),
+                "similarity": similarity_value,
+                "prefix_tokens": prefix_len,
+                "containment": round(containment, 3),
+                "reason": reason,
+                "snippet": (
+                    f"{_clip_text_for_guard(left_clip)} | "
+                    f"{_clip_text_for_guard(right_clip)}"
+                ),
+                "suggested_action": suggested_action,
+                "action": dict(suggested_action),
+            }
+            if action_type == "trim_end":
+                finding.update(
+                    {
+                        "clip_id": left_id,
+                        "trim_end_before_word_index": trim_position,
+                        "expected_end_before_word": trim_expected,
+                        "trim_end": {
+                            "clip_id": left_id,
+                            "trim_end_before_word_index": trim_position,
+                            "expected_end_before_word": trim_expected,
+                            "force": True,
+                        },
+                    }
+                )
+            findings.append(finding)
+            break
+    return findings
 
 
 # ---------------------------------------------------------------------------
@@ -1319,24 +2181,48 @@ def _clip_window(clip: Any) -> tuple[int, int]:
     return 0, 0
 
 
+def _candidate_parent_clip_ids(candidate: Any) -> set[Any]:
+    parent_ids: set[Any] = set()
+    for field_name in (
+        "source_clip_id",
+        "parent_clip_id",
+        "origin_clip_id",
+        "original_clip_id",
+        "internal_restart_clip_id",
+    ):
+        value = _field(candidate, field_name)
+        if value is not None:
+            parent_ids.add(value)
+    return parent_ids
+
+
 def _reference_tokens(
     kept_clips: Sequence[Any],
     *,
     candidate_start: int,
     candidate_end: int,
     candidate_id: Any,
+    candidate_clip: Any,
+    parent_clip_ids: Collection[Any],
     min_token_len: int,
 ) -> set[str]:
     window = int(round(UNIQUE_WORD_WINDOW_SEC * SAMPLE_RATE))
     reference: set[str] = set()
     for clip in kept_clips:
         other_id = _clip_id(clip)
-        if candidate_id is not None and other_id == candidate_id:
+        same_candidate_object = clip is candidate_clip
+        if same_candidate_object:
             continue
+        same_clip_remainder = (
+            candidate_id is not None and other_id == candidate_id
+        ) or (other_id is not None and other_id in parent_clip_ids)
         kind = str(_field(clip, "kind", "speech") or "speech")
-        if kind == "non_speech_audio":
+        if kind == "non_speech_audio" and not same_clip_remainder:
             continue
         other_start, other_end = _clip_window(clip)
+        if same_clip_remainder:
+            reference.update(_clip_tokens(clip, min_token_len=min_token_len))
+            continue
         if other_end < candidate_start - window:
             continue
         if other_start > candidate_end + window:
@@ -1351,6 +2237,7 @@ def guard_unique_word_recall(
     *,
     min_token_len: int = DEFAULT_MIN_TOKEN_LEN,
     bypass_clip_ids: Collection[Any] = (),
+    drop_reasons: Mapping[Any, str] | Collection[Any] | None = None,
 ) -> UniqueWordRecallResult:
     """Revert automatic drops that would lose unique substantive words.
 
@@ -1365,6 +2252,15 @@ def guard_unique_word_recall(
     """
     kept_list = list(kept_clips)
     bypass_ids = list(bypass_clip_ids)
+    if drop_reasons is not None:
+        if isinstance(drop_reasons, Mapping):
+            bypass_ids.extend(
+                key
+                for key, reason in drop_reasons.items()
+                if str(reason or "").strip()
+            )
+        else:
+            bypass_ids.extend(drop_reasons)
     dropped_list: list[Any] = []
     reverted: list[Any] = []
     reverted_ids: list[Any] = []
@@ -1392,6 +2288,8 @@ def guard_unique_word_recall(
             candidate_start=candidate_start,
             candidate_end=candidate_end,
             candidate_id=candidate_id,
+            candidate_clip=clip,
+            parent_clip_ids=_candidate_parent_clip_ids(clip),
             min_token_len=min_token_len,
         )
         coverage, missing = _coverage_against_reference(

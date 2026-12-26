@@ -71,6 +71,7 @@ _FOLDED_CTA_PATTERNS = tuple(
 _CTA_PENALTY = 2.5
 _SCREEN_OPEN_FACE_BONUS = 0.35
 _SCREEN_OPEN_WINDOW_SEC = 2.5
+MIN_SCREEN_RECORDING_RATIO = 0.10
 
 
 _DANGLING_END_TOKENS = frozenset(
@@ -283,6 +284,33 @@ def _scene_ratios(
 ) -> tuple[float, float, float]:
     """Overlap-weighted (face, PiP-corner, screen) ratios."""
     return _SceneIndex(scene_map).scene_ratios(start_sec, end_sec)
+
+
+def window_screen_recording_ratio(
+    scene_map: SceneMap | None,
+    start_sec: float,
+    end_sec: float,
+) -> float:
+    """Return the overlap-weighted screen-recording ratio for a window."""
+    if scene_map is None:
+        return 0.0
+    return float(_scene_ratios(scene_map, start_sec, end_sec)[2])
+
+
+def has_real_screen_recording(
+    scene_map: SceneMap | None,
+    start_sec: float,
+    end_sec: float,
+    *,
+    min_ratio: float = 0.0,
+) -> bool:
+    """Whether the window has real screen-recording evidence."""
+    if scene_map is None:
+        return False
+    ratio = window_screen_recording_ratio(scene_map, start_sec, end_sec)
+    if min_ratio > 0.0:
+        return ratio > min_ratio
+    return ratio > 0.0
 
 
 def _candidate(

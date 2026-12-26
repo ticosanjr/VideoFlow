@@ -73,6 +73,7 @@ _SKIP_PARTS = frozenset(
         "_dados",
         "_vf_cache",
         "_decup_cache",
+        "_cache",
         "prepared_broll",
         "htmlcov",
         "build",

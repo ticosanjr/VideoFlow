@@ -1,4 +1,4 @@
-# Arquitetura — VideoFlow 1.0.19
+# Arquitetura — VideoFlow 1.0.20
 
 Este documento descreve as fronteiras, os contratos compartilhados e o fluxo
 de dados do monorepo. A regra central é: **pacotes irmãos nunca importam
@@ -795,7 +795,7 @@ no comparativo.
 - `Legado/` é referência histórica somente leitura e é excluído de Git,
   Repomix e do ZIP de release.
 - `scripts/pack_repomix.py` sincroniza `output.filePath` dos configs
-  versionados (`1.0.19`), incluindo o consolidado, os três recortes por área
+  versionados (`1.0.20`), incluindo o consolidado, os três recortes por área
   (`src`, `src-core-decup`, `src-media-vault`) e o recorte dedicado de
   Interfaces, APIs e MCPs (`repomix.interfaces-apis-mcps.config.json`), que
   reúne CLIs, FastMCP/registro de MCPs, adapters/HTTP/Web/UI, provedores de
@@ -816,7 +816,7 @@ no comparativo.
   `videoflow.bat`, coleta os arquivos permitidos, normaliza `.bat` em CRLF,
   bloqueia `Legado/`, `.env`, caches, `TesteRapido/`, `releases/`,
   `packages/vf-vault/.../render/templates/` e `pipeline/export.py` (FCPXML),
-  gera o ZIP Windows `videoflow-studio-v1.0.19-windows.zip` e
+  gera o ZIP Windows `videoflow-studio-v1.0.20-windows.zip` e
   `SHA256SUMS.txt`, verifica o pacote com `--verify-zip` e publica o GitHub
   Release `v<versão>` via `gh` (ZIP + Repomixes consolidados e por
   subprojeto + `SHA256SUMS.txt`, marcado como Latest). No fluxo padrão de

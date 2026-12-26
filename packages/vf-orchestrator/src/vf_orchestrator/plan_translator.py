@@ -287,6 +287,34 @@ def _pip_mode_flag(
     return "auto"
 
 
+def is_dark_broll_recipe(
+    recipe: RecipeSpec | None,
+    profile: ChannelProfile | None = None,
+) -> bool:
+    """Return True for Dark/faceless recipes that require real 100% B-roll."""
+    if recipe is not None:
+        if bool(getattr(recipe, "hide_v1", False)):
+            return True
+        if (
+            str(getattr(recipe, "video_kind", "") or "")
+            .strip()
+            .lower()
+            == "dark_faceless"
+        ):
+            return True
+    if profile is not None:
+        if bool(getattr(profile, "hide_v1", False)):
+            return True
+        if (
+            str(getattr(profile, "broll_coverage_mode", "") or "")
+            .strip()
+            .lower()
+            == "full_cover"
+        ):
+            return True
+    return False
+
+
 def recipe_full_broll_coverage(
     recipe: RecipeSpec | None,
     profile: ChannelProfile | None = None,
@@ -314,10 +342,13 @@ def to_broll_payload(
     *,
     recipe: RecipeSpec | None = None,
     profile: ChannelProfile | None = None,
+    allow_synthetic_broll: bool = False,
 ) -> dict[str, Any]:
     """Translate ``plan.brolls`` into B-roll placement payload entries."""
     enabled = _broll_enabled_flag(recipe, profile)
     hide_v1 = _hide_v1_flag(recipe, profile)
+    dark_broll = is_dark_broll_recipe(recipe, profile)
+    reject_synthetic_media = bool(dark_broll and not allow_synthetic_broll)
     pip_mode = _pip_mode_flag(recipe, profile)
     allow_pip = bool(recipe.allow_pip_narrator) if recipe is not None else True
     placements: list[dict[str, Any]] = []
@@ -339,12 +370,44 @@ def to_broll_payload(
                 item["pip_corner"] = corner
                 top_corner_index += 1
             placements.append(item)
+    distinct_media_required = bool(
+        recipe is not None
+        and str(getattr(recipe, "slug", "") or "") == "long_dynamic_ready_16x9"
+    )
+    if distinct_media_required:
+        seen_seed_assets: set[tuple[str, int]] = set()
+        for item in placements:
+            raw_vault_id = item.get("vault_asset_id")
+            if (
+                isinstance(raw_vault_id, int)
+                and not isinstance(raw_vault_id, bool)
+                and raw_vault_id > 0
+            ):
+                seed_key = (str(item.get("kind") or "auto"), raw_vault_id)
+                if seed_key in seen_seed_assets:
+                    item["vault_asset_id"] = None
+                    item["candidate_id"] = ""
+                    item["use_vault_broll"] = False
+                    item["distinct_media_fallback"] = True
+                else:
+                    seen_seed_assets.add(seed_key)
+    slot_kind_counts = {
+        kind: sum(1 for item in placements if item.get("kind") == kind)
+        for kind in ("video", "image", "auto")
+    }
+    enforce_dark_real = bool(dark_broll and not allow_synthetic_broll)
     payload: dict[str, Any] = {
         "aspect_preset": plan.aspect_preset,
-        "source_mode": "vault_only",
+        "source_mode": "vault_first" if enforce_dark_real else "vault_only",
+        "allow_external_fallback": enforce_dark_real,
+        "reject_synthetic_media": reject_synthetic_media,
+        "forbid_v1_broll_source": bool(dark_broll),
+        "dark_broll": bool(dark_broll),
         "placements": placements,
         "items": placements,
         "count": len(placements),
+        "distinct_media_required": distinct_media_required,
+        "slot_kind_counts": slot_kind_counts,
     }
     if recipe is not None or profile is not None:
         full_cover = recipe_full_broll_coverage(recipe, profile)
@@ -651,6 +714,7 @@ def to_captions_payload(
 __all__ = [
     "CARD_KIND_MAP",
     "NATIVE_TEMPLATE_NAMES",
+    "is_dark_broll_recipe",
     "recipe_full_broll_coverage",
     "resolve_mograph_template",
     "to_audio_payload",

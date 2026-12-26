@@ -9,6 +9,7 @@ from difflib import SequenceMatcher
 from typing import Literal
 
 import numpy as np
+from vf_core.decup_guards import detect_phrase_repetitions
 
 from . import asr
 from .acoustic import find_valley_midpoint
@@ -2805,6 +2806,51 @@ def _is_midphrase_preposition(
     return position < len(words) - 2
 
 
+def _trim_tail_echoed_by_next_clip(
+    clip_id: int | None,
+    clip: AtomicClip,
+    resolved: tuple[int, str],
+    clips_by_id: Mapping[int, AtomicClip],
+    *,
+    use_original: bool,
+    original: AtomicClip | None,
+) -> bool:
+    if clip_id is None:
+        return False
+    words = (
+        list(original.words)
+        if use_original and original is not None
+        else list(clip.words)
+    )
+    if use_original:
+        position = next(
+            (
+                index
+                for index, word in enumerate(words)
+                if int(getattr(word, "index", index)) == resolved[0]
+            ),
+            None,
+        )
+    else:
+        position = resolved[0] if 0 <= resolved[0] < len(words) else None
+    if position is None or position >= len(words):
+        return False
+    tail_tokens = _clip_text_tokens(
+        " ".join(word.text for word in words[position:])
+    )
+    if not tail_tokens:
+        return False
+    for other_id, other in clips_by_id.items():
+        if other_id == clip_id or not getattr(other, "words", None):
+            continue
+        if other.start_sample < clip.start_sample:
+            continue
+        other_tokens = _clip_text_tokens(other.text)
+        if other_tokens[: len(tail_tokens)] == tail_tokens:
+            return True
+    return False
+
+
 def _positional_index(
     words: Sequence[Word],
     resolved: tuple[int, str],
@@ -3236,6 +3282,14 @@ def _validate_suggested_action(
                 original if use_original else None,
                 resolved[0],
             )
+            and not _trim_tail_echoed_by_next_clip(
+                clip_id,
+                clip,
+                resolved,
+                clips_by_id,
+                use_original=use_original,
+                original=original,
+            )
         ):
             # Cutting right before a dependent preposition mid-phrase
             # would leave a truncated phrase ("Você teria coragem");
@@ -3577,6 +3631,133 @@ def build_verify_remediation_patch(
     return _impl(plan, verify_report, clips)
 
 
+def _discard_range_suggestion_seconds(
+    item: Mapping[str, object],
+) -> tuple[float, float] | None:
+    raw = item.get("discard_range_suggestion")
+    if isinstance(raw, Mapping):
+        for start_key, end_key in (
+            ("start_sec", "end_sec"),
+            ("source_start_sec", "source_end_sec"),
+        ):
+            raw_start = raw.get(start_key)
+            raw_end = raw.get(end_key)
+            if (
+                isinstance(raw_start, (int, float))
+                and not isinstance(raw_start, bool)
+                and isinstance(raw_end, (int, float))
+                and not isinstance(raw_end, bool)
+                and float(raw_end) > float(raw_start) >= 0.0
+            ):
+                return float(raw_start), float(raw_end)
+        raw_start = raw.get("start_sample")
+        raw_end = raw.get("end_sample")
+        if (
+            isinstance(raw_start, int)
+            and not isinstance(raw_start, bool)
+            and isinstance(raw_end, int)
+            and not isinstance(raw_end, bool)
+            and raw_end > raw_start >= 0
+        ):
+            return raw_start / SAMPLE_RATE, raw_end / SAMPLE_RATE
+        return None
+    if isinstance(raw, (list, tuple)) and len(raw) == 2:
+        raw_start, raw_end = raw
+        if (
+            isinstance(raw_start, (int, float))
+            and not isinstance(raw_start, bool)
+            and isinstance(raw_end, (int, float))
+            and not isinstance(raw_end, bool)
+            and float(raw_end) > float(raw_start) >= 0.0
+        ):
+            return float(raw_start), float(raw_end)
+    return None
+
+
+def _action_from_discard_suggestion(
+    item: Mapping[str, object],
+    clips_by_id: Mapping[int, AtomicClip],
+) -> dict[str, object] | None:
+    seconds = _discard_range_suggestion_seconds(item)
+    if seconds is None:
+        return None
+    start_sample = int(round(seconds[0] * SAMPLE_RATE))
+    end_sample = int(round(seconds[1] * SAMPLE_RATE))
+    overlapping = sorted(
+        (
+            clip
+            for clip in clips_by_id.values()
+            if clip.kind == "speech"
+            and clip.words
+            and any(
+                word.end_sample > start_sample
+                and word.start_sample < end_sample
+                for word in clip.words
+            )
+        ),
+        key=lambda clip: (clip.start_sample, clip.clip_id),
+    )
+    if not overlapping:
+        return None
+    drop_ids: list[int] = []
+    partial_action: dict[str, object] | None = None
+    for clip in overlapping:
+        positions = [
+            position
+            for position, word in enumerate(clip.words)
+            if word.end_sample > start_sample
+            and word.start_sample < end_sample
+        ]
+        if not positions:
+            continue
+        first = min(positions)
+        last = max(positions)
+        if first == 0 and last == len(clip.words) - 1:
+            if clip.clip_id not in drop_ids:
+                drop_ids.append(clip.clip_id)
+            continue
+        if partial_action is not None:
+            continue
+        if first == 0:
+            target = clip.words[last + 1]
+            partial_action = {
+                "clip_id": clip.clip_id,
+                "trim_start_at_word_index": target.index,
+                "expected_start_word": target.text,
+                "force": True,
+            }
+        elif last == len(clip.words) - 1:
+            target = clip.words[first]
+            partial_action = {
+                "clip_id": clip.clip_id,
+                "trim_end_before_word_index": target.index,
+                "expected_end_before_word": target.text,
+                "force": True,
+            }
+        else:
+            first_word = clip.words[first]
+            end_word = clip.words[last + 1]
+            partial_action = {
+                "clip_id": clip.clip_id,
+                "excise_ranges": [
+                    {
+                        "start_word_index": first_word.index,
+                        "end_before_word_index": end_word.index,
+                        "expected_start_word": first_word.text,
+                        "expected_end_before_word": end_word.text,
+                        "force": True,
+                    }
+                ],
+                "force": True,
+            }
+    action: dict[str, object] = {}
+    if drop_ids:
+        action["drop_clip_ids"] = drop_ids
+    if partial_action is not None:
+        action.update(partial_action)
+    return action or None
+
+
 def build_pending_heard_action(
     item: Mapping[str, object],
     clips: Sequence[AtomicClip] | Mapping[int, AtomicClip],
@@ -3584,8 +3765,9 @@ def build_pending_heard_action(
     """Derive one deterministic actionable entry for a heard item.
 
     Handles ``suggested_action`` with ``drop_clip_ids``/``discard_clip_ids``,
-    word-atomic trims/excisions and fills ``expected_*_word`` proofs from the
-    current clips.  Returns ``(None, reason)`` when nothing is applicable.
+    word-atomic trims/excisions and falls back to a source-mapped
+    ``discard_range_suggestion`` when the primary action is absent or invalid.
+    Returns ``(None, reason)`` when nothing is applicable.
     """
     clips_by_id = (
         dict(clips) if isinstance(clips, Mapping) else {clip.clip_id: clip for clip in clips}
@@ -3606,10 +3788,6 @@ def build_pending_heard_action(
         ):
             if key in item and item.get(key) not in (None, [], ()):
                 action[key] = item[key]
-    if not action:
-        return None, "no_action"
-    if action.get("safe") is False:
-        return None, "action_not_safe"
     raw_clip_ids = item.get("clip_ids")
     clip_ids = (
         [
@@ -3621,14 +3799,46 @@ def build_pending_heard_action(
         else []
     )
     default_clip_id = clip_ids[0] if clip_ids else None
-    normalized, reason = _normalize_trimmed_action(
-        action, clips_by_id, default_clip_id=default_clip_id
-    )
+    normalized: dict[str, object] | None = None
+    reason = "no_action"
+    if action and action.get("safe") is not False:
+        normalized, reason = _normalize_trimmed_action(
+            action, clips_by_id, default_clip_id=default_clip_id
+        )
+    if normalized is None and action and action.get("safe") is not False:
+        range_action = _action_from_discard_suggestion(item, clips_by_id)
+        if range_action is not None:
+            range_clip = range_action.get("clip_id")
+            normalized_range, range_reason = _normalize_trimmed_action(
+                range_action,
+                clips_by_id,
+                default_clip_id=(
+                    range_clip
+                    if isinstance(range_clip, int)
+                    and not isinstance(range_clip, bool)
+                    else default_clip_id
+                ),
+            )
+            if normalized_range is not None:
+                normalized = normalized_range
+            elif reason == "no_action":
+                reason = range_reason
     if normalized is None:
+        if action and action.get("safe") is False:
+            return None, "action_not_safe"
         return None, reason
     if normalized.get("drop_clip_ids"):
         normalized.setdefault("bypass_unique_word_recall", True)
         normalized.setdefault("remediation", True)
+    if any(
+        normalized.get(key) not in (None, [], ())
+        for key in (
+            "trim_start_at_word_index",
+            "trim_end_before_word_index",
+            "excise_ranges",
+        )
+    ):
+        normalized.setdefault("force", True)
     return normalized, ""
 
 
@@ -3967,6 +4177,12 @@ def _auto_apply_action_safety(
     scope_clips = [clip for clip in ordered if clip.clip_id in scope_ids]
     for clip in scope_clips:
         if clip.clip_id in dropped:
+            continue
+        if (
+            action_clip_id is not None
+            and not dropped
+            and clip.clip_id != action_clip_id
+        ):
             continue
         tokens = _auto_apply_result_tokens(clip, action)
         if not tokens:
@@ -4338,6 +4554,85 @@ def _clip_gate(
             continue
         seen.add(key)
         unique.append(residual)
+
+    def _enumerated_residual(residual: ResidualRepetition) -> bool:
+        scope = [
+            clips_by_id[clip_id]
+            for clip_id in residual.sentence_ids
+            if clip_id in clips_by_id
+        ]
+        if len(scope) < 2:
+            return False
+        return _is_auto_apply_enumeration([clip.text for clip in scope])
+
+    unique = [residual for residual in unique if not _enumerated_residual(residual)]
+    for finding in detect_phrase_repetitions(
+        kept,
+        max_clip_distance=4,
+        max_window_sec=45.0,
+        min_similarity=0.65,
+    ):
+        left_id = finding.get("left_clip_id")
+        right_id = finding.get("right_clip_id")
+        if not isinstance(left_id, int) or isinstance(left_id, bool):
+            continue
+        if not isinstance(right_id, int) or isinstance(right_id, bool):
+            continue
+        sentence_ids = sorted(
+            {
+                int(value)
+                for value in (finding.get("clip_ids") or [])
+                if isinstance(value, int) and not isinstance(value, bool)
+            }
+            | {left_id, right_id}
+        )
+        suggested_action = finding.get("suggested_action")
+        if not sentence_ids or not isinstance(suggested_action, dict):
+            continue
+        action = _validate_suggested_action(
+            dict(suggested_action),
+            clips_by_id,
+            original_clips_by_id,
+        )
+        if not action:
+            continue
+        raw_drops = action.get("drop_clip_ids") or action.get("discard_clip_ids")
+        drop_ids = {
+            int(value)
+            for value in (raw_drops or [])
+            if isinstance(value, int) and not isinstance(value, bool)
+        }
+        if any(
+            left_id in item.sentence_ids
+            and right_id in item.sentence_ids
+            and bool(
+                {
+                    int(value)
+                    for value in (
+                        (item.suggested_action or {}).get("drop_clip_ids") or []
+                    )
+                    if isinstance(value, int) and not isinstance(value, bool)
+                }
+                & drop_ids
+            )
+            for item in unique
+        ):
+            continue
+        kind = (
+            "similar_sentence"
+            if finding.get("action_type") == "trim_end"
+            or finding.get("reason") != "aborted_retake"
+            else "containment_retake"
+        )
+        unique.append(
+            ResidualRepetition(
+                kind=kind,
+                sentence_ids=sentence_ids,
+                snippet=str(finding.get("snippet") or ""),
+                similarity=float(finding.get("similarity") or 0.0),
+                suggested_action=action,
+            )
+        )
     return unique, warnings
 
 

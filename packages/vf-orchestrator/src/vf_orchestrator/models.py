@@ -162,6 +162,7 @@ class StudioRunSpec(BaseModel):
     graphics: list[dict[str, Any]] = Field(default_factory=list)
     broll_items: list[dict[str, Any]] = Field(default_factory=list)
     broll_allow_source_reuse: bool = False
+    allow_synthetic_broll: bool = False
     b_roll_source: str = ""
     broll_source: str = ""
     audio_music: list[dict[str, Any]] = Field(default_factory=list)

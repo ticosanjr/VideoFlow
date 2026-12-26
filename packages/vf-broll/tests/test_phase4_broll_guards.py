@@ -27,8 +27,11 @@ from vf_core.kdenlive import (
 
 from vf_broll.models import BrollPlacement, BrollSlotSuggestion
 from vf_broll.pipeline import apply_broll_project
-from vf_broll.providers import load_filter_stats, search_broll_batch
-from vf_broll.slot_selector import enforce_broll_spacing
+from vf_broll.providers import load_filter_stats, search_broll, search_broll_batch
+from vf_broll.slot_selector import (
+    enforce_broll_spacing,
+    select_broll_pool_sequence,
+)
 
 WIDTH = 1280
 HEIGHT = 720
@@ -406,7 +409,7 @@ def test_shared_cache_reused_without_reencode_between_projects(
 
 def test_filter_stats_records_rejections_without_warning_spam(tmp_path: Path) -> None:
     image_bytes = (tmp_path / "img.png")
-    Image.new("RGB", (800, 600), (120, 20, 20)).save(image_bytes, format="PNG")
+    Image.new("RGB", (1920, 1080), (120, 20, 20)).save(image_bytes, format="PNG")
     payload_bytes = image_bytes.read_bytes()
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -418,8 +421,8 @@ def test_filter_stats_records_rejections_without_warning_spam(tmp_path: Path) ->
                     "license": "cc0",
                     "url": "https://cdn.test/good.png",
                     "foreign_landing_url": "https://openverse.test/good",
-                    "width": 800,
-                    "height": 600,
+                    "width": 1920,
+                    "height": 1080,
                 }
             ]
             for index in range(50):
@@ -430,8 +433,8 @@ def test_filter_stats_records_rejections_without_warning_spam(tmp_path: Path) ->
                         "license": "cc0",
                         "url": f"https://cdn.test/noise{index}.png",
                         "foreign_landing_url": "https://openverse.test/noise",
-                        "width": 800,
-                        "height": 600,
+                        "width": 1920,
+                        "height": 1080,
                     }
                 )
             return httpx.Response(200, json={"results": results})
@@ -465,3 +468,462 @@ def test_filter_stats_records_rejections_without_warning_spam(tmp_path: Path) ->
         "low_relevance_match"
     ] == 41
 
+
+
+def test_enforce_broll_spacing_closes_600s_deserts_everywhere() -> None:
+    slots = [
+        _slot(5.0, 10.0),
+        _slot(74.25, 79.0),
+        _slot(133.30, 138.0),
+        _slot(500.0, 505.0),
+    ]
+    spaced = enforce_broll_spacing(
+        slots,
+        600.0,
+        max_gap_sec=35.0,
+        min_gap_sec=3.0,
+        coverage_mode="sparse",
+    )
+    assert spaced
+    assert spaced[0].start_sec <= 35.0 + 1e-6
+    gaps = [
+        following.start_sec - previous.end_sec
+        for previous, following in zip(spaced, spaced[1:], strict=False)
+    ]
+    assert all(gap <= 35.0 + 1e-6 for gap in gaps)
+    assert max(gaps) <= 35.0 + 1e-6
+
+
+def test_search_broll_falls_back_to_complementary_video_slices_locally(
+    tmp_path: Path,
+) -> None:
+    pool = tmp_path / "pool"
+    pool.mkdir()
+    _make_source_clip(pool / "long_pool_source.mp4", seconds=10.0)
+
+    class _EmptyVaultRunner:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def __call__(self, command: list[str], **_kwargs: object) -> dict[str, object]:
+            self.calls += 1
+            subcommand = command[command.index("vf-vault") + 1]
+            if subcommand == "query-json":
+                return {"ok": True, "count": 0, "results": []}
+            if subcommand == "catalog-enum":
+                return {
+                    "tags_by_type": {
+                        "video": [],
+                        "image": [],
+                        "sfx": [],
+                        "music": [],
+                    },
+                    "labels": [],
+                    "audio_ids": {"sfx": [], "music": []},
+                    "updated_at_utc": "2026-01-01T00:00:00+00:00",
+                }
+            return {"ok": True}
+
+    http_calls = {"count": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        http_calls["count"] += 1
+        return httpx.Response(500, request=request)
+
+    candidates, warnings = search_broll(
+        "city street night",
+        tmp_path / "search_out",
+        kind="image",
+        orientation="landscape",
+        limit=2,
+        local_media_dir=pool,
+        providers=["openverse"],
+        transport=httpx.MockTransport(handler),
+        source_mode="vault_only",
+        allow_external_fallback=False,
+        vault_runner=_EmptyVaultRunner(),
+        use_cache=False,
+    )
+    assert http_calls["count"] == 0
+    assert len(candidates) == 2
+    assert all(candidate.kind == "video" for candidate in candidates)
+    paths = [str(Path(candidate.local_path).resolve()) for candidate in candidates]
+    assert len(set(paths)) == 2
+    assert all(Path(path).is_file() for path in paths)
+    assert "gap_unfilled" not in warnings
+
+
+def test_apply_broll_closes_sparse_gaps_with_unique_pool(tmp_path: Path) -> None:
+    base = _make_video(tmp_path / "base.mp4", seconds=2.0)
+    source = _make_source_clip(tmp_path / "source18.mp4", seconds=18.0)
+    images = [
+        _make_png(tmp_path / f"photo_{index}.png", (30 + index * 25, 90, 150))
+        for index in range(5)
+    ]
+    job_path = _job_fixture(
+        tmp_path,
+        base,
+        duration_sec=180.0,
+        inputs=[
+            MediaInputSpec(path=str(source.resolve()), role="b_roll_source")
+        ],
+    )
+    placements = [
+        {
+            "asset_id": f"slot_{index}",
+            "local_path": str(images[index]),
+            "kind": "image",
+            "start_sec": start,
+            "end_sec": start + 5.0,
+            "motion": "zoom_in",
+            "fit_mode": "cover",
+        }
+        for index, start in enumerate((5.0, 50.0, 100.0, 125.0, 150.0))
+    ]
+    result = apply_broll_project(
+        output_dir=tmp_path / "sparse_out",
+        job_state_path=job_path,
+        placements=placements,
+        forbid_any_source_reuse=True,
+        generate_review_html=False,
+        defer_compile=True,
+    )
+    manifest = read_json_model(Path(result.manifest_path), StageManifest)
+    entries = sorted(manifest.assets, key=lambda asset: asset.start_sec)
+    assert entries
+    assert entries[0].start_sec <= 35.0 + 1e-6
+    assert 180.0 - entries[-1].end_sec <= 35.0 + 1e-6
+    gaps = [
+        following.start_sec - previous.end_sec
+        for previous, following in zip(entries, entries[1:], strict=False)
+    ]
+    assert gaps
+    assert max(gaps) <= 35.0 + 1e-6
+    resources = [str(Path(entry.path).resolve()) for entry in entries]
+    assert len(set(resources)) == len(resources)
+    assert not any(
+        warning.startswith("broll_duplicate_source_detected")
+        for warning in result.warnings
+    )
+
+
+def test_select_broll_pool_sequence_warns_when_reuse_cap_exceeded() -> None:
+    warnings: list[str] = []
+    descriptors = [
+        {
+            "local_path": "/tmp/only.png",
+            "kind": "image",
+            "candidate_id": "only",
+        }
+    ]
+    sequence = select_broll_pool_sequence(
+        descriptors,
+        10,
+        warnings_out=warnings,
+        seed=1,
+    )
+    assert len(sequence) == 10
+    assert any(
+        warning.startswith("broll_pool_reuse_cap_exceeded")
+        for warning in warnings
+    )
+
+
+def _make_portrait_video(path: Path, *, seconds: float = 2.0) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    run_ffmpeg_safe(
+        [
+            find_ffmpeg(),
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            f"color=c=green:s=720x1280:d={seconds}:r={FPS}",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            str(path),
+        ],
+        timeout=120.0,
+        stage="phase3_portrait_video",
+    )
+    return path
+
+
+def test_online_low_resolution_candidates_rejected_with_filter_stat(
+    tmp_path: Path,
+) -> None:
+    from io import BytesIO
+
+    from PIL import Image
+
+    from vf_broll.providers import load_filter_stats
+
+    def _png(width: int, height: int) -> bytes:
+        buffer = BytesIO()
+        Image.new("RGB", (width, height), (120, 80, 40)).save(
+            buffer,
+            format="PNG",
+        )
+        return buffer.getvalue()
+
+    low_bytes = _png(640, 360)
+    hd_bytes = _png(1920, 1080)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "api.openverse.org" in str(request.url):
+            return httpx.Response(
+                200,
+                json={
+                    "results": [
+                        {
+                            "id": "ov-low",
+                            "title": "cidade carro panorama",
+                            "license": "cc0",
+                            "url": "https://cdn.test/low.png",
+                            "foreign_landing_url": "https://openverse.test/low",
+                            "width": 640,
+                            "height": 360,
+                        },
+                        {
+                            "id": "ov-hd",
+                            "title": "cidade carro panorama",
+                            "license": "cc0",
+                            "url": "https://cdn.test/hd.png",
+                            "foreign_landing_url": "https://openverse.test/hd",
+                            "width": 1920,
+                            "height": 1080,
+                        },
+                    ]
+                },
+            )
+        if str(request.url).endswith("/low.png"):
+            return httpx.Response(200, content=low_bytes)
+        if str(request.url).endswith("/hd.png"):
+            return httpx.Response(200, content=hd_bytes)
+        return httpx.Response(404)
+
+    output = tmp_path / "low_res_out"
+    results, _warnings = search_broll_batch(
+        ["cidade carro panorama"],
+        output,
+        kind="image",
+        orientation="landscape",
+        limit=2,
+        providers=["openverse"],
+        transport=httpx.MockTransport(handler),
+        use_cache=False,
+        source_mode="online_only",
+    )
+    items = results[0]["items"]
+    assert [item.candidate_id for item in items] == ["openverse-ov-hd"]
+    stats = load_filter_stats(output)
+    assert stats["low_resolution_rejected"] == 1
+    assert results[0]["filter_stats"]["low_resolution_rejected"] == 1
+
+
+def test_hd_image_pool_passes_with_zero_low_resolution_rejections(
+    tmp_path: Path,
+) -> None:
+    from vf_broll.providers import load_filter_stats
+
+    media = tmp_path / "hd_pool"
+    media.mkdir()
+    for index in range(4):
+        _make_png(media / f"hd_{index}.png", (40 + index * 30, 100, 180))
+    output = tmp_path / "hd_out"
+    results, _warnings = search_broll(
+        "cidade carro panorama",
+        output,
+        kind="image",
+        orientation="landscape",
+        limit=10,
+        local_media_dir=media,
+        providers=["local"],
+        source_mode="online_only",
+        use_cache=False,
+    )
+    assert len(results) == 4
+    stats = load_filter_stats(output)
+    assert stats["low_resolution_rejected"] == 0
+
+
+def test_apply_broll_varies_motion_and_transition_without_consecutive_repeat(
+    tmp_path: Path,
+) -> None:
+    base = _make_video(tmp_path / "motion_base.mp4", seconds=12.0)
+    job_path = _job_fixture(tmp_path, base, duration_sec=12.0)
+    images = [
+        _make_png(tmp_path / f"motion_{index}.png", (30 + index * 40, 90, 150))
+        for index in range(4)
+    ]
+    placements = [
+        {
+            "asset_id": f"motion_slot_{index}",
+            "local_path": str(image),
+            "kind": "image",
+            "start_sec": 0.5 + index * 2.5,
+            "end_sec": 2.0 + index * 2.5,
+        }
+        for index, image in enumerate(images)
+    ]
+    result = apply_broll_project(
+        output_dir=tmp_path / "motion_out",
+        job_state_path=job_path,
+        placements=placements,
+        defer_compile=True,
+        generate_review_html=False,
+    )
+    manifest = read_json_model(Path(result.manifest_path), StageManifest)
+    music_like = sorted(
+        (asset for asset in manifest.assets if asset.kind == "image"),
+        key=lambda asset: float(asset.start_sec),
+    )
+    assert len(music_like) >= 4
+    motions = [str(asset.meta.get("motion") or "") for asset in music_like]
+    transitions = [str(asset.meta.get("transition") or "") for asset in music_like]
+    assert all(
+        left != right
+        for left, right in zip(motions, motions[1:], strict=False)
+    )
+    assert all(
+        left != right
+        for left, right in zip(transitions, transitions[1:], strict=False)
+    )
+
+
+def test_apply_broll_rejects_portrait_video_cover_in_landscape(
+    tmp_path: Path,
+) -> None:
+    base = _make_video(tmp_path / "base_landscape.mp4", seconds=6.0)
+    portrait = _make_portrait_video(tmp_path / "portrait.mp4")
+    job_path = _job_fixture(tmp_path, base, duration_sec=6.0)
+    with pytest.raises(ValueError, match="portrait_video_cover_rejected"):
+        apply_broll_project(
+            output_dir=tmp_path / "portrait_out",
+            job_state_path=job_path,
+            placements=[
+                BrollPlacement(
+                    asset_id="portrait_cover",
+                    local_path=str(portrait),
+                    kind="video",
+                    start_sec=0.5,
+                    end_sec=2.0,
+                    motion="zoom_in",
+                    fit_mode="cover",
+                )
+            ],
+            defer_compile=True,
+            generate_review_html=False,
+        )
+
+
+def test_apply_broll_records_vault_use_and_warns_when_vault_offline(
+    tmp_path: Path,
+) -> None:
+    class _RecordRunner:
+        def __init__(self, *, fail: bool = False) -> None:
+            self.fail = fail
+            self.calls: list[tuple[str, dict[str, object] | None]] = []
+
+        def __call__(
+            self,
+            command: list[str],
+            **_kwargs: object,
+        ) -> dict[str, object]:
+            subcommand = command[command.index("vf-vault") + 1]
+            request: dict[str, object] | None = None
+            if "--request-json" in command:
+                request_path = Path(command[command.index("--request-json") + 1])
+                request = json.loads(
+                    request_path.read_text(encoding="utf-8")
+                )
+            self.calls.append((subcommand, request))
+            if subcommand == "record-use":
+                if self.fail:
+                    raise TimeoutError("vault offline")
+                ids = request.get("asset_ids", []) if request else []
+                return {"ok": True, "recorded": ids, "missing": []}
+            return {"ok": True}
+
+    base = _make_video(tmp_path / "vault_base.mp4", seconds=6.0)
+    images = [
+        _make_png(tmp_path / f"vault_{index}.png", (80 + index * 20, 120, 180))
+        for index in range(3)
+    ]
+    job_path = _job_fixture(tmp_path, base, duration_sec=6.0)
+    placements = [
+        {
+            "asset_id": "vault_a",
+            "local_path": str(images[0]),
+            "kind": "image",
+            "start_sec": 0.2,
+            "end_sec": 1.2,
+            "provider": "local",
+            "vault_asset_id": 42,
+        },
+        {
+            "asset_id": "vault_b",
+            "local_path": str(images[1]),
+            "kind": "image",
+            "start_sec": 1.5,
+            "end_sec": 2.5,
+            "provider": "vf_vault",
+            "vault_asset_id": 43,
+        },
+        {
+            "asset_id": "vault_unapproved",
+            "local_path": str(images[2]),
+            "kind": "image",
+            "start_sec": 3.0,
+            "end_sec": 4.0,
+            "provider": "vf_vault",
+            "approved": False,
+            "vault_asset_id": 44,
+        },
+    ]
+    runner = _RecordRunner()
+    result = apply_broll_project(
+        output_dir=tmp_path / "vault_out",
+        job_state_path=job_path,
+        placements=placements,
+        vault_data_dir=tmp_path / "vault-data",
+        vault_runner=runner,
+        defer_compile=True,
+        generate_review_html=False,
+    )
+    record_calls = [
+        request
+        for subcommand, request in runner.calls
+        if subcommand == "record-use"
+    ]
+    assert record_calls
+    recorded_ids = {
+        int(item)
+        for request in record_calls
+        for item in (request or {}).get("asset_ids", [])
+    }
+    assert {42, 43} <= recorded_ids
+    assert 44 not in recorded_ids
+    assert not any(
+        warning.startswith("vault_record_use_failed")
+        for warning in result.warnings
+    )
+
+    offline_runner = _RecordRunner(fail=True)
+    offline = apply_broll_project(
+        output_dir=tmp_path / "vault_offline_out",
+        job_state_path=job_path,
+        placements=placements[:1],
+        vault_data_dir=tmp_path / "vault-data",
+        vault_runner=offline_runner,
+        defer_compile=True,
+        generate_review_html=False,
+    )
+    assert any(
+        warning.startswith("vault_record_use_failed")
+        for warning in offline.warnings
+    )

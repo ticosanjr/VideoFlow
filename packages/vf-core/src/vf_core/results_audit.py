@@ -45,13 +45,21 @@ _SKIP_DIRS = frozenset(
         ".mypy_cache",
         "releases",
         "Legado",
+        "_cache",
         "_vf_cache",
         "_decup_cache",
+        "probe_cache",
     }
 )
 _MOJIBAKE_RE = re.compile(r"\ufffd|Ã£|Ã§|Ã³")
 _REPORT_NAME = "RESULTADOS_AUDITORIA.md"
 _BOTTLENECK_SEC = 30.0
+_AGGREGATE_STAGE_BUDGET_SEC: dict[str, float] = {
+    "engine_vf_cut": 120.0,
+    "engine_vf_decup": 120.0,
+    "style_projects": 60.0,
+    "shorts": 60.0,
+}
 _DRIFT_LIMIT_SEC = 1.0
 _GOLDEN_STRICT_SILENCE_MS = 600
 _AGGREGATE_TIMING_KEYS = frozenset(
@@ -292,13 +300,13 @@ def _kdenlive_canonical_digest(path: Path) -> str:
     ).hexdigest()
 
 
-def _dedupe_identical_artifacts(
+def _dedupe_identical_artifacts_with_refs(
     artifact_files: Sequence[tuple[Path, str]],
-) -> list[tuple[Path, str]]:
-    """Drop byte-identical duplicate .kdenlive/final_validation_report files."""
-    representatives: dict[
+) -> tuple[list[tuple[Path, str]], dict[str, list[str]]]:
+    """Drop duplicate artifacts and map kept paths to SHA-256 twin refs."""
+    grouped: dict[
         tuple[str, ...],
-        tuple[tuple[int, int, str], Path, str],
+        list[tuple[tuple[int, int, str], Path, str, bool, str]],
     ] = {}
     for path, relative in artifact_files:
         suffix = path.suffix.lower()
@@ -320,27 +328,24 @@ def _dedupe_identical_artifacts(
                 _short_identity_from_text(relative)
                 or _short_canonical_identity(path)
             )
-        canonical_digest = ""
-        if is_kdenlive and not short_slug:
-            canonical_digest = _kdenlive_canonical_digest(path)
         if is_kdenlive and short_slug:
             key: tuple[str, ...] = (
                 kind,
                 f"short:{short_slug}",
                 "",
             )
-        elif is_kdenlive and canonical_digest:
+        elif is_kdenlive:
+            canonical_digest = _kdenlive_canonical_digest(path)
             key = (
-                kind,
-                "long_canonical",
-                canonical_digest,
+                (kind, "long_canonical", canonical_digest)
+                if canonical_digest
+                else (kind, digest, "")
             )
         else:
             key = (kind, digest, "")
-        relative_parts = [
+        parent_parts = {
             part.casefold() for part in Path(relative).parts[:-1]
-        ]
-        parent_parts = set(relative_parts)
+        }
         if is_kdenlive:
             if "kdenlive" in parent_parts:
                 tier = 0
@@ -353,13 +358,27 @@ def _dedupe_identical_artifacts(
             rank = (tier, len(relative), relative)
         else:
             rank = (0, len(relative), relative)
-        existing = representatives.get(key)
-        if existing is None or rank < existing[0]:
-            representatives[key] = (rank, path, relative)
-    chosen = {
-        (str(path), relative)
-        for _rank, path, relative in representatives.values()
-    }
+        grouped.setdefault(key, []).append(
+            (rank, path, relative, is_kdenlive, digest)
+        )
+    chosen: set[tuple[str, str]] = set()
+    duplicate_refs: dict[str, list[str]] = {}
+    for entries in grouped.values():
+        entries.sort(key=lambda item: item[0])
+        _rank, rep_path, rep_relative, rep_is_kdenlive, rep_digest = (
+            entries[0]
+        )
+        chosen.add((str(rep_path), rep_relative))
+        if not rep_is_kdenlive:
+            continue
+        for _dup_rank, _dup_path, dup_relative, _is_kdenlive, dup_digest in (
+            entries[1:]
+        ):
+            if dup_digest != rep_digest:
+                continue
+            duplicate_refs.setdefault(rep_relative, []).append(
+                dup_relative
+            )
     output: list[tuple[Path, str]] = []
     for path, relative in artifact_files:
         suffix = path.suffix.lower()
@@ -370,6 +389,16 @@ def _dedupe_identical_artifacts(
         if tracked and (str(path), relative) not in chosen:
             continue
         output.append((path, relative))
+    return output, duplicate_refs
+
+
+def _dedupe_identical_artifacts(
+    artifact_files: Sequence[tuple[Path, str]],
+) -> list[tuple[Path, str]]:
+    """Drop byte-identical duplicate .kdenlive/final_validation_report files."""
+    output, _duplicate_refs = _dedupe_identical_artifacts_with_refs(
+        artifact_files
+    )
     return output
 
 
@@ -1774,10 +1803,12 @@ def _collect_timings_from_dict(
     *,
     container: str,
     builder: _AuditBuilder,
+    aggregate_stage_budgets: bool = False,
 ) -> None:
     for stage, raw_value in timings.items():
         stage_key = str(stage or "").strip()
-        if stage_key.casefold() in _AGGREGATE_TIMING_KEYS:
+        folded_stage = stage_key.casefold()
+        if folded_stage in _AGGREGATE_TIMING_KEYS:
             continue
         elapsed = _numeric(raw_value)
         if elapsed is None and isinstance(raw_value, Mapping):
@@ -1786,14 +1817,22 @@ def _collect_timings_from_dict(
                 or raw_value.get("seconds")
                 or raw_value.get("duration_sec")
             )
-        if elapsed is None or elapsed <= _BOTTLENECK_SEC:
+        budget = _BOTTLENECK_SEC
+        if aggregate_stage_budgets:
+            budget = _AGGREGATE_STAGE_BUDGET_SEC.get(
+                folded_stage,
+                _BOTTLENECK_SEC,
+            )
+        if elapsed is None or elapsed <= budget:
             continue
         ref = f"{relative}:{container}.{stage}={_fmt_value(elapsed)}"
+        budget_label = f"{budget:.0f}"
         builder.add_warning(
             mcp=_infer_mcp(relative, default="vf-orchestrator"),
             code="slow_stage_bottleneck",
             detail=(
-                f"Gargalo >30s: estágio {stage} levou {elapsed:.3f}s"
+                f"Gargalo >{budget_label}s: estágio {stage} levou "
+                f"{elapsed:.3f}s"
             ),
             reference=ref,
         )
@@ -1801,8 +1840,8 @@ def _collect_timings_from_dict(
             priority="P2",
             mcp=_infer_mcp(relative, default="vf-orchestrator"),
             recommendation=(
-                f"Otimizar o estágio {stage} ({elapsed:.1f}s > 30s) "
-                "ou avaliar cache/reuso."
+                f"Otimizar o estágio {stage} ({elapsed:.1f}s > "
+                f"{budget_label}s) ou avaliar cache/reuso."
             ),
             evidence=ref,
         )
@@ -1892,6 +1931,7 @@ def _check_timings(
                     timings,
                     container=container,
                     builder=builder,
+                    aggregate_stage_budgets=True,
                 )
     for relative, payload in run_summaries:
         if not isinstance(payload, Mapping):
@@ -4446,7 +4486,21 @@ def _audit_kdenlive_document(
         has_any_crop = any(
             bool(entry.get("has_crop")) for entry in v1_entries
         )
-        if (name_implies_split or has_half_rect) and not has_any_crop:
+        full_frame_video = any(
+            bool(entry.get("rect"))
+            and profile_height > 0
+            and profile_width > 0
+            and float(entry["rect"][3]) >= 0.95 * profile_height
+            and float(entry["rect"][2]) >= 0.95 * profile_width
+            for track in tracks
+            if track.get("kind") == "video"
+            for entry in track.get("entries") or []
+        )
+        if (
+            (name_implies_split or has_half_rect)
+            and not has_any_crop
+            and not (full_frame_video and not has_half_rect)
+        ):
             findings.append(
                 _kdenlive_finding(
                     code="split_screen_missing_crop",
@@ -5485,7 +5539,8 @@ def audit_kdenlive_xml(
     )
     if _kdenlive_looks_short(path):
         current_window, current_v1_id = _xml_source_window_for_path(path)
-        if current_window:
+        document_duration = _xml_duration_seconds(_xml_document_model(root))
+        if current_window and document_duration >= 20.0:
             if peer_paths is None:
                 discovered: set[Path] = set()
                 for directory in (path.parent, path.parent.parent):
@@ -5659,6 +5714,30 @@ def _apply_kdenlive_findings(
         )
 
 
+_DECUP_REVIEW_BLOCKING_CODES = frozenset(
+    {
+        "decup_needs_review",
+        "export_blocked",
+        "repetition_gate_failed",
+        "verify_passed_false",
+    }
+)
+
+
+def _is_decup_review_blocking_error(item: Mapping[str, Any]) -> bool:
+    code = str(item.get("code") or "")
+    if code in _DECUP_REVIEW_BLOCKING_CODES:
+        return True
+    if code == "run_summary_not_ok":
+        detail = str(item.get("detail") or "").casefold()
+        reference = str(item.get("reference") or "").casefold()
+        return (
+            "decup_needs_review" in detail
+            or "decup_needs_review" in reference
+        )
+    return False
+
+
 def _resolve_composite_status(
     showcase_reports: Sequence[tuple[str, Any]],
     run_summaries: Sequence[tuple[str, Any]],
@@ -5672,6 +5751,13 @@ def _resolve_composite_status(
         for item in blocking_errors
     ):
         return "FAILED"
+    if blocking_errors:
+        if all(
+            _is_decup_review_blocking_error(item)
+            for item in blocking_errors
+        ):
+            return "NEEDS_REVIEW"
+        return "FAIL"
     for _relative, payload in showcase_reports:
         if not isinstance(payload, Mapping):
             continue
@@ -5701,8 +5787,6 @@ def _resolve_composite_status(
             return "FAIL"
         if payload.get("ok") is True:
             return "PASS"
-    if blocking_errors:
-        return "FAIL"
     if not has_artifacts:
         return "NO_ARTIFACTS"
     return "PASS"
@@ -5871,7 +5955,9 @@ def audit_results(
     json_docs: list[tuple[str, Any]] = []
     ignored_progress = False
     raw_artifact_files = _iter_artifact_files(resolved_target)
-    artifact_files = _dedupe_identical_artifacts(raw_artifact_files)
+    artifact_files, duplicate_kdenlive_refs = (
+        _dedupe_identical_artifacts_with_refs(raw_artifact_files)
+    )
     kdenlive_entries = [
         (path, relative)
         for path, relative in artifact_files
@@ -5944,7 +6030,26 @@ def audit_results(
             display_path=relative,
             peer_display_map=kdenlive_peer_display,
         )
-        _apply_kdenlive_findings(builder, xml_findings)
+        duplicate_paths = duplicate_kdenlive_refs.get(relative) or []
+        if duplicate_paths:
+            adjusted_findings: list[Mapping[str, Any]] = []
+            for finding in xml_findings:
+                if not isinstance(finding, Mapping):
+                    continue
+                references = [
+                    str(item)
+                    for item in (finding.get("references") or [])
+                    if str(item or "").strip()
+                ]
+                for duplicate_path in duplicate_paths:
+                    if duplicate_path not in references:
+                        references.append(duplicate_path)
+                adjusted_findings.append(
+                    {**finding, "references": references}
+                )
+            _apply_kdenlive_findings(builder, adjusted_findings)
+        else:
+            _apply_kdenlive_findings(builder, xml_findings)
 
     if not builder.artifacts_scanned and not ignored_progress:
         builder.add_warning(

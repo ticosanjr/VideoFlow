@@ -35,6 +35,7 @@ from vf_core.workspace import SearchCache, resolve_shared_cache_dir
 from . import vault_adapter
 from .models import BrollCandidate
 from .slot_selector import (
+    _FALLBACK_QUERIES,
     _GENERIC_BANNED_FOLDED,
     _scene_for_folded,
     sanitize_search_query_en,
@@ -126,7 +127,7 @@ _UNSAFE_CONTENT_TERMS = (
 )
 ARCHIVE_MAX_VIDEO_BYTES = MAX_VIDEO_BYTES
 HTTP_TIMEOUT_SEC = 10.0
-MIN_LONG_SIDE = 640
+MIN_LONG_SIDE = 960
 MIN_VIDEO_LONG_SIDE = 960
 _SPACE_QUERY_TERMS = (
     "space",
@@ -166,21 +167,223 @@ _KEYLESS_RATE_LIMIT_PROVIDERS = frozenset({"openverse", "wikimedia"})
 _MAX_BATCH_WARNINGS = 25
 
 
+_CIRCUIT_FAILURE_THRESHOLD = 1
+
+DARK_BROLL_INSUFFICIENT_ERROR_CODE = "dark_broll_insufficient_real_media"
+DARK_BROLL_INSUFFICIENT_FIX_HINT = (
+    "Aprove B-rolls no vf-vault ou configure as chaves de API "
+    "com videoflow.bat apis."
+)
+
+_SYNTHETIC_SOURCE_TYPES = frozenset(
+    {"synthetic", "generated", "fixture", "placeholder"}
+)
+_SYNTHETIC_PATH_MARKERS = (
+    "synthetic_fixtures",
+    "showcase_fixtures",
+    "generated_broll",
+    "seed_broll_",
+    "vault_clip_",
+    "broll_photo_",
+    "/seed_media/",
+)
+_SYNTHETIC_TAG_VALUES = frozenset(
+    {"synthetic", "generated", "fixture", "placeholder"}
+)
+_SYNTHETIC_TITLE_PREFIXES = (
+    "showcase seed ",
+    "vault showcase ",
+    "testsrc",
+)
+
+
+class DarkBrollInsufficientRealMediaError(ValueError):
+    """Fail-closed error when Dark B-roll has no valid real media."""
+
+    code = DARK_BROLL_INSUFFICIENT_ERROR_CODE
+    error_code = DARK_BROLL_INSUFFICIENT_ERROR_CODE
+    fix_hint = DARK_BROLL_INSUFFICIENT_FIX_HINT
+
+    def __init__(self, detail: str = "") -> None:
+        self.detail = str(detail or "").strip()
+        message = (
+            f"{self.code}: {self.detail}" if self.detail else self.code
+        )
+        super().__init__(message)
+
+
+def _is_synthetic_tag(tag: object) -> bool:
+    normalized = str(tag or "").strip().casefold()
+    if not normalized:
+        return False
+    if normalized in {"tipo:synthetic", "source:synthetic"}:
+        return True
+    suffix = normalized.split(":", 1)[-1].strip()
+    return suffix in _SYNTHETIC_TAG_VALUES
+
+
+def is_synthetic_media_path(path: object) -> bool:
+    """True when a media path explicitly belongs to generated test media."""
+    raw = str(path or "").strip().replace("\\", "/")
+    if not raw:
+        return False
+    lowered = f"/{raw.casefold().lstrip('/')}"
+    return any(marker in lowered for marker in _SYNTHETIC_PATH_MARKERS)
+
+
+def is_synthetic_media_metadata(
+    *,
+    paths: Sequence[object] = (),
+    tags: Sequence[object] = (),
+    source_type: object = "",
+    title: object = "",
+) -> bool:
+    """Classify explicit synthetic/fixture/placeholder media markers."""
+    if (
+        str(source_type or "").strip().casefold()
+        in _SYNTHETIC_SOURCE_TYPES
+    ):
+        return True
+    if any(is_synthetic_media_path(path) for path in paths):
+        return True
+    if any(_is_synthetic_tag(tag) for tag in tags):
+        return True
+    folded_title = str(title or "").strip().casefold()
+    if folded_title.startswith(_SYNTHETIC_TITLE_PREFIXES):
+        return True
+    return "testsrc" in folded_title or "test pattern" in folded_title
+
+
+def _raw_vault_item_is_synthetic(item: Mapping[str, Any]) -> bool:
+    source_type = (
+        item.get("source_type")
+        or item.get("origin")
+        or item.get("media_origin")
+        or ""
+    )
+    if (
+        str(source_type).strip().casefold()
+        in _SYNTHETIC_SOURCE_TYPES
+    ):
+        return True
+    for key in (
+        "is_synthetic",
+        "synthetic",
+        "is_generated",
+        "generated",
+        "is_fixture",
+        "fixture",
+    ):
+        if item.get(key) is True:
+            return True
+    raw_tags = item.get("tags")
+    tags = (
+        list(raw_tags)
+        if isinstance(raw_tags, (list, tuple))
+        else ([raw_tags] if raw_tags else [])
+    )
+    paths = [
+        item.get(key)
+        for key in (
+            "file_path",
+            "local_path",
+            "path",
+            "source_url",
+            "url",
+        )
+        if item.get(key)
+    ]
+    return is_synthetic_media_metadata(
+        paths=paths,
+        tags=tags,
+        source_type=source_type,
+        title=item.get("title") or item.get("name") or "",
+    )
+
+
+def is_synthetic_media_candidate(candidate: BrollCandidate) -> bool:
+    """True when a candidate is synthetic/fixture/placeholder media."""
+    paths = [
+        candidate.local_path,
+        candidate.download_url,
+        candidate.source_url,
+    ]
+    return is_synthetic_media_metadata(
+        paths=paths,
+        tags=candidate.tags,
+        title=candidate.title,
+    )
+
+
 class _RateLimitBreaker:
-    """Per-batch circuit breaker: 1st 429 opens keyless providers."""
+    """Session circuit breaker keyed by provider (legacy) or (provider, kind)."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._counts: dict[str, int] = {}
         self._open: set[str] = set()
         self._warned: set[str] = set()
+        self._kind_failures: dict[tuple[str, str], int] = {}
+        self._open_kinds: set[tuple[str, str]] = set()
+        self._warned_kinds: set[tuple[str, str]] = set()
 
-    def is_open(self, provider: str) -> bool:
+    def is_open(
+        self,
+        provider: str,
+        kind: str | None = None,
+    ) -> bool:
         with self._lock:
-            return provider in self._open
+            if kind is None:
+                return provider in self._open
+            key = (provider, str(kind))
+            return key in self._open_kinds or provider in self._open
 
-    def _register_rate_limit(self, provider: str) -> bool:
+    def begin_attempt(self, provider: str, kind: str) -> bool:
         with self._lock:
+            key = (provider, str(kind))
+            if key in self._open_kinds or provider in self._open:
+                return False
+            if self._kind_failures.get(key, 0) >= _CIRCUIT_FAILURE_THRESHOLD:
+                return False
+            return True
+
+    def end_attempt(
+        self,
+        provider: str,
+        kind: str,
+        *,
+        success: bool,
+    ) -> tuple[bool, bool]:
+        """Finish one provider query; return (opened, first_open_warning)."""
+        with self._lock:
+            key = (provider, str(kind))
+            if success:
+                self._kind_failures[key] = 0
+                return False, False
+            failures = self._kind_failures.get(key, 0) + 1
+            self._kind_failures[key] = failures
+            opened_now = failures >= _CIRCUIT_FAILURE_THRESHOLD
+            if opened_now:
+                self._open_kinds.add(key)
+            warned_now = False
+            if opened_now and key not in self._warned_kinds:
+                self._warned_kinds.add(key)
+                warned_now = True
+            return opened_now, warned_now
+
+    def _register_rate_limit(
+        self,
+        provider: str,
+        kind: str | None = None,
+    ) -> bool:
+        with self._lock:
+            if kind is not None:
+                key = (provider, str(kind))
+                failures = self._kind_failures.get(key, 0) + 1
+                self._kind_failures[key] = failures
+                if failures >= _CIRCUIT_FAILURE_THRESHOLD:
+                    self._open_kinds.add(key)
+                return key in self._open_kinds
             self._counts[provider] = self._counts.get(provider, 0) + 1
             threshold = (
                 1
@@ -191,9 +394,26 @@ class _RateLimitBreaker:
                 self._open.add(provider)
             return provider in self._open
 
-    def record_rate_limit(self, provider: str) -> bool:
-        """Count one 429 failure; True only once when opening warning."""
+    def record_rate_limit(
+        self,
+        provider: str,
+        kind: str | None = None,
+    ) -> bool:
+        """Count one 429 opening; True only once when opening warning."""
         with self._lock:
+            if kind is not None:
+                key = (provider, str(kind))
+                failures = self._kind_failures.get(key, 0) + 1
+                self._kind_failures[key] = failures
+                if failures >= _CIRCUIT_FAILURE_THRESHOLD:
+                    self._open_kinds.add(key)
+                if (
+                    key in self._open_kinds
+                    and key not in self._warned_kinds
+                ):
+                    self._warned_kinds.add(key)
+                    return True
+                return False
             self._counts[provider] = self._counts.get(provider, 0) + 1
             threshold = (
                 1
@@ -229,8 +449,10 @@ _FILTER_CATEGORY_KEYS = (
     "low_relevance_match",
     "negative_mismatch_filtered",
     "image_below_hd_resolution",
+    "low_resolution_rejected",
     "video_too_large_skipped",
     "video_too_long",
+    "synthetic_media_filtered",
 )
 
 
@@ -567,13 +789,23 @@ def _request_with_retry(
     retry_rate_limit: bool = True,
     rate_limit_state: _RateLimitBreaker | None = None,
     provider: str = "",
+    rate_limit_kind: str = "",
 ) -> httpx.Response:
     delays = list(RETRY_DELAYS if retry_delays is None else retry_delays)
+    kind_key = str(rate_limit_kind or "").strip()
+    if (
+        kind_key
+        and rate_limit_state is not None
+        and provider
+    ):
+        # Batch circuit-breaker attempts never stack internal retry sleeps;
+        # a single provider failure is attributed to the session breaker.
+        delays = []
     while True:
         if (
             rate_limit_state is not None
             and provider
-            and rate_limit_state.is_open(provider)
+            and rate_limit_state.is_open(provider, kind_key or None)
         ):
             request = client.build_request(
                 "GET",
@@ -599,6 +831,12 @@ def _request_with_retry(
             if (
                 rate_limit_state is not None
                 and provider
+                and kind_key
+            ):
+                return response
+            if (
+                rate_limit_state is not None
+                and provider
                 and rate_limit_state._register_rate_limit(provider)
             ):
                 return response
@@ -620,6 +858,7 @@ def _get_json(
     retry_rate_limit: bool = True,
     rate_limit_state: _RateLimitBreaker | None = None,
     provider: str = "",
+    rate_limit_kind: str = "",
 ) -> Any:
     response = _request_with_retry(
         client,
@@ -630,6 +869,7 @@ def _get_json(
         retry_rate_limit=retry_rate_limit,
         rate_limit_state=rate_limit_state,
         provider=provider,
+        rate_limit_kind=rate_limit_kind,
     )
     response.raise_for_status()
     return response.json()
@@ -983,6 +1223,7 @@ def _pexels_candidates(
             headers=headers,
             rate_limit_state=rate_limit_state,
             provider="pexels",
+            rate_limit_kind=kind,
         )
         candidates: list[BrollCandidate] = []
         for item in (payload.get("videos") or [])[:limit]:
@@ -1021,6 +1262,7 @@ def _pexels_candidates(
         headers=headers,
         rate_limit_state=rate_limit_state,
         provider="pexels",
+        rate_limit_kind=kind,
     )
     candidates = []
     for item in (payload.get("photos") or [])[:limit]:
@@ -1130,6 +1372,7 @@ def _pixabay_candidates(
             },
             rate_limit_state=rate_limit_state,
             provider="pixabay",
+            rate_limit_kind=kind,
         )
         candidates: list[BrollCandidate] = []
         for item in (payload.get("hits") or [])[:limit]:
@@ -1177,6 +1420,7 @@ def _pixabay_candidates(
         params=params,
         rate_limit_state=rate_limit_state,
         provider="pixabay",
+        rate_limit_kind=kind,
     )
     candidates = []
     for item in (payload.get("hits") or [])[:limit]:
@@ -1213,6 +1457,7 @@ def _openverse_candidates(
     limit: int,
     *,
     page: int = 1,
+    rate_limit_state: _RateLimitBreaker | None = None,
 ) -> list[BrollCandidate]:
     limit = _clamp_external_limit(limit)
     payload = _get_json(
@@ -1225,6 +1470,9 @@ def _openverse_candidates(
             "page": max(1, int(page)),
         },
         retry_rate_limit=False,
+        rate_limit_state=rate_limit_state,
+        provider="openverse",
+        rate_limit_kind="image",
     )
     candidates: list[BrollCandidate] = []
     for item in (payload.get("results") or [])[:limit]:
@@ -1249,6 +1497,7 @@ def _openverse_candidates(
                 download_url=str(url),
                 width=int(item.get("width") or 0),
                 height=int(item.get("height") or 0),
+                duration_sec=float(item.get("duration") or 0.0),
                 query=query,
             )
         )
@@ -1260,6 +1509,8 @@ def _wikimedia_candidates(
     query: str,
     kind: Literal["video", "image"],
     limit: int,
+    *,
+    rate_limit_state: _RateLimitBreaker | None = None,
 ) -> list[BrollCandidate]:
     limit = _clamp_external_limit(limit)
     filetype = "video" if kind == "video" else "bitmap"
@@ -1281,6 +1532,9 @@ def _wikimedia_candidates(
         _WIKIMEDIA_API,
         params=params,
         retry_rate_limit=False,
+        rate_limit_state=rate_limit_state,
+        provider="wikimedia",
+        rate_limit_kind=kind,
     )
     pages = (payload.get("query") or {}).get("pages") or {}
     candidates: list[BrollCandidate] = []
@@ -1364,6 +1618,7 @@ def _archive_video_candidates(
     limit: int,
     *,
     page: int = 1,
+    rate_limit_state: _RateLimitBreaker | None = None,
 ) -> list[BrollCandidate]:
     limit = _clamp_external_limit(limit)
     payload = _get_json(
@@ -1376,6 +1631,9 @@ def _archive_video_candidates(
             "page": str(max(1, int(page))),
             "output": "json",
         },
+        rate_limit_state=rate_limit_state,
+        provider="archive",
+        rate_limit_kind="video",
     )
     docs = ((payload.get("response") or {}).get("docs") or [])[:limit]
     candidates: list[BrollCandidate] = []
@@ -1386,6 +1644,9 @@ def _archive_video_candidates(
         metadata_payload = _get_json(
             client,
             f"https://archive.org/metadata/{quote(identifier, safe='')}",
+            rate_limit_state=rate_limit_state,
+            provider="archive",
+            rate_limit_kind="video",
         )
         metadata = metadata_payload.get("metadata") or {}
         license_label = _archive_license_label(metadata.get("license") or doc.get("license"))
@@ -1440,6 +1701,7 @@ def _nasa_video_candidates(
     limit: int,
     *,
     page: int = 1,
+    rate_limit_state: _RateLimitBreaker | None = None,
 ) -> list[BrollCandidate]:
     limit = _clamp_external_limit(limit)
     payload = _get_json(
@@ -1451,6 +1713,9 @@ def _nasa_video_candidates(
             "page_size": max(1, limit),
             "page": max(1, int(page)),
         },
+        rate_limit_state=rate_limit_state,
+        provider="nasa",
+        rate_limit_kind="video",
     )
     items = ((payload.get("collection") or {}).get("items") or [])[:limit]
     candidates: list[BrollCandidate] = []
@@ -1467,7 +1732,13 @@ def _nasa_video_candidates(
         if collection_url.lower().endswith(".mp4"):
             download_url = collection_url
         elif collection_url:
-            listing = _get_json(client, collection_url)
+            listing = _get_json(
+                client,
+                collection_url,
+                rate_limit_state=rate_limit_state,
+                provider="nasa",
+                rate_limit_kind="video",
+            )
             urls = (
                 [entry for entry in listing if isinstance(entry, str)]
                 if isinstance(listing, list)
@@ -1535,6 +1806,12 @@ def _local_candidates(
     limit: int,
     local_media_dir: Path | str | None,
     warnings_out: list[str] | None = None,
+    *,
+    excluded_ids: set[str] | None = None,
+    used_ids: set[str] | None = None,
+    used_lock: threading.Lock | None = None,
+    filter_stats: dict[str, Any] | None = None,
+    stats_lock: threading.Lock | None = None,
 ) -> list[BrollCandidate]:
     if limit <= 0 or not local_media_dir:
         return []
@@ -1555,11 +1832,18 @@ def _local_candidates(
     for path in [*matching, *remaining]:
         if len(candidates) >= limit:
             break
+        candidate_id = _safe_stem(f"local-{path.stem}")
+        if excluded_ids and candidate_id in excluded_ids:
+            continue
+        if _candidate_key_is_used(used_ids, used_lock, candidate_id):
+            continue
         rotation = 0
         try:
             if kind == "video":
                 probe = probe_media(path)
                 if not probe.has_video or probe.duration_sec <= 0:
+                    continue
+                if float(probe.duration_sec or 0.0) >= _LOCAL_SLICE_MIN_DURATION_SEC:
                     continue
                 width, height = _display_dims(probe)
                 rotation = int(getattr(probe, "rotation", 0) or 0)
@@ -1572,6 +1856,17 @@ def _local_candidates(
         except (CoreMediaError, OSError, UnidentifiedImageError):
             continue
         if max(width, height) < MIN_LONG_SIDE:
+            _record_filter_stat(
+                filter_stats,
+                "low_resolution_rejected",
+                provider="local",
+                query=query,
+                lock=stats_lock,
+            )
+            if kind == "video" and warnings_out is not None:
+                warning = "local: ValueError: asset_below_min_resolution"
+                if warning not in warnings_out:
+                    warnings_out.append(warning)
             continue
         if not _orientation_matches(width, height, orientation):
             if kind == "video" and rotation in (90, 270) and warnings_out is not None:
@@ -1583,7 +1878,7 @@ def _local_candidates(
             continue
         candidates.append(
             BrollCandidate(
-                candidate_id=_safe_stem(f"local-{path.stem}"),
+                candidate_id=candidate_id,
                 kind=kind,
                 provider="local",
                 title=path.stem,
@@ -1611,6 +1906,7 @@ def _source_broll_candidates(
     min_long_side: int,
     excluded_ids: set[str],
     warnings_out: list[str] | None = None,
+    reject_synthetic_media: bool = False,
 ) -> list[BrollCandidate]:
     """Slice ``b_roll_source`` inputs into prioritized local candidates."""
     if kind == "image" or not source_broll_paths:
@@ -1621,6 +1917,11 @@ def _source_broll_candidates(
         if len(candidates) >= limit:
             break
         path = Path(raw).expanduser()
+        if reject_synthetic_media and is_synthetic_media_path(path):
+            warning = f"broll_synthetic_media_blocked:{path.name or raw}"
+            if warnings_out is not None and warning not in warnings_out:
+                warnings_out.append(warning)
+            continue
         if not path.is_file():
             warning = f"broll_source_missing:{path.name or raw}"
             if warnings_out is not None and warning not in warnings_out:
@@ -1652,6 +1953,10 @@ def _source_broll_candidates(
             ):
                 continue
             if candidate.duration_sec > MAX_VIDEO_DURATION_SEC:
+                continue
+            if reject_synthetic_media and is_synthetic_media_candidate(
+                candidate
+            ):
                 continue
             candidates.append(candidate.model_copy(update={"query": query}))
     return candidates
@@ -2043,6 +2348,7 @@ def _unsplash_candidates(
         },
         rate_limit_state=rate_limit_state,
         provider="unsplash",
+        rate_limit_kind="image",
     )
     candidates: list[BrollCandidate] = []
     for item in (payload.get("results") or [])[:limit]:
@@ -2089,6 +2395,7 @@ def _coverr_candidates(
     *,
     allow_ai_generated: bool = False,
     page: int = 1,
+    rate_limit_state: _RateLimitBreaker | None = None,
 ) -> tuple[list[BrollCandidate], int]:
     key = os.environ.get("COVERR_API_KEY", "")
     if not key:
@@ -2103,6 +2410,9 @@ def _coverr_candidates(
             "page": max(1, int(page)),
         },
         headers={"Authorization": f"Bearer {key}"},
+        rate_limit_state=rate_limit_state,
+        provider="coverr",
+        rate_limit_kind="video",
     )
     if isinstance(payload, list):
         items = payload
@@ -2175,6 +2485,8 @@ def _fetch_provider_page(
     local_media_dir: Path | str | None = None,
     warnings_out: list[str] | None = None,
     rate_limit_state: _RateLimitBreaker | None = None,
+    filter_stats: dict[str, Any] | None = None,
+    stats_lock: threading.Lock | None = None,
 ) -> tuple[list[BrollCandidate], int]:
     if provider == "local":
         return (
@@ -2185,6 +2497,8 @@ def _fetch_provider_page(
                 limit,
                 local_media_dir,
                 warnings_out=warnings_out,
+                filter_stats=filter_stats,
+                stats_lock=stats_lock,
             ),
             0,
         )
@@ -2217,12 +2531,24 @@ def _fetch_provider_page(
         )
     if provider == "openverse":
         return (
-            _openverse_candidates(client, query, limit, page=page),
+            _openverse_candidates(
+                client,
+                query,
+                limit,
+                page=page,
+                rate_limit_state=rate_limit_state,
+            ),
             0,
         )
     if provider == "archive":
         return (
-            _archive_video_candidates(client, query, limit, page=page),
+            _archive_video_candidates(
+                client,
+                query,
+                limit,
+                page=page,
+                rate_limit_state=rate_limit_state,
+            ),
             0,
         )
     if provider == "unsplash":
@@ -2244,14 +2570,27 @@ def _fetch_provider_page(
             limit,
             allow_ai_generated=allow_ai_generated,
             page=page,
+            rate_limit_state=rate_limit_state,
         )
     if provider == "nasa":
         return (
-            _nasa_video_candidates(client, query, limit, page=page),
+            _nasa_video_candidates(
+                client,
+                query,
+                limit,
+                page=page,
+                rate_limit_state=rate_limit_state,
+            ),
             0,
         )
     return (
-        _wikimedia_candidates(client, query, kind, limit),
+        _wikimedia_candidates(
+            client,
+            query,
+            kind,
+            limit,
+            rate_limit_state=rate_limit_state,
+        ),
         0,
     )
 
@@ -2380,6 +2719,8 @@ def _approved_candidates(
     approved_dir: str | Path | None,
     search_from: Path,
     warnings_out: list[str] | None = None,
+    filter_stats: dict[str, Any] | None = None,
+    stats_lock: threading.Lock | None = None,
 ) -> list[BrollCandidate]:
     """Ranked approved-folder candidates (provider="approved")."""
     media_filter = kind if kind in {"video", "image"} else "all"
@@ -2414,6 +2755,13 @@ def _approved_candidates(
         except (CoreMediaError, OSError, UnidentifiedImageError):
             continue
         if max(width, height) < MIN_LONG_SIDE:
+            _record_filter_stat(
+                filter_stats,
+                "low_resolution_rejected",
+                provider="approved",
+                query=query,
+                lock=stats_lock,
+            )
             continue
         if not _orientation_matches(width, height, orientation):
             if is_video and rotation in (90, 270) and warnings_out is not None:
@@ -2547,6 +2895,8 @@ def _vault_search_candidates(
     vault_data_dir: str | Path | None = None,
     vault_runner: object | None = None,
     vault_adapter_instance: object | None = None,
+    reject_synthetic_media: bool = False,
+    warnings_out: list[str] | None = None,
 ) -> list[BrollCandidate]:
     media_types: list[str] = ["video", "image"] if kind == "any" else [str(kind)]
     exclude_int_ids: list[int] = []
@@ -2559,13 +2909,18 @@ def _vault_search_candidates(
     combined: list[BrollCandidate] = []
     seen: set[str] = set()
     for media_type in media_types:
+        query_limit = (
+            max(int(limit) * 3, 8)
+            if reject_synthetic_media
+            else int(limit)
+        )
         query_kwargs = {
             "required_tags": required_tags,
             "prefer_tags": prefer_tags,
             "asset_ids": asset_ids,
             "orientation": orientation,
             "min_score": float(min_score),
-            "limit": int(limit),
+            "limit": query_limit,
             "exclude_ids": exclude_int_ids,
             "recent_used_ids": recent_used_ids,
             "cooldown_window": int(cooldown_window),
@@ -2587,6 +2942,19 @@ def _vault_search_candidates(
         for item in items:
             if not isinstance(item, dict):
                 continue
+            if reject_synthetic_media and _raw_vault_item_is_synthetic(item):
+                raw_id = item.get("asset_id") or item.get("id")
+                label = (
+                    f"vault-{raw_id}"
+                    if raw_id not in (None, "")
+                    else Path(
+                        str(item.get("file_path") or item.get("local_path") or "vault")
+                    ).stem
+                )
+                warning = f"broll_synthetic_media_blocked:{label}"
+                if warnings_out is not None and warning not in warnings_out:
+                    warnings_out.append(warning)
+                continue
             candidate = _vault_candidate_from_item(
                 item,
                 query=query,
@@ -2594,6 +2962,16 @@ def _vault_search_candidates(
                 orientation=orientation,
             )
             if candidate is None or candidate.candidate_id in seen:
+                continue
+            if reject_synthetic_media and is_synthetic_media_candidate(
+                candidate
+            ):
+                warning = (
+                    f"broll_synthetic_media_blocked:"
+                    f"{candidate.candidate_id}"
+                )
+                if warnings_out is not None and warning not in warnings_out:
+                    warnings_out.append(warning)
                 continue
             seen.add(candidate.candidate_id)
             combined.append(candidate)
@@ -3082,6 +3460,7 @@ def _search_broll_explicit_vault_ids(
     vault_data_dir: str | Path | None,
     vault_runner: object | None,
     vault_adapter_instance: object | None,
+    reject_synthetic_media: bool = False,
 ) -> tuple[list[BrollCandidate], list[str]]:
     warnings: list[str] = []
     vault_unavailable_code = ""
@@ -3101,6 +3480,8 @@ def _search_broll_explicit_vault_ids(
             vault_data_dir=vault_data_dir,
             vault_runner=vault_runner,
             vault_adapter_instance=vault_adapter_instance,
+            reject_synthetic_media=reject_synthetic_media,
+            warnings_out=warnings,
         )
     except vault_adapter.VaultAdapterError as exc:
         if exc.code in {"invalid_enum_tag", "vault_invalid_request"}:
@@ -3112,6 +3493,10 @@ def _search_broll_explicit_vault_ids(
         for candidate in candidates
         if candidate.local_path
         and Path(candidate.local_path).expanduser().is_file()
+        and not (
+            reject_synthetic_media
+            and is_synthetic_media_candidate(candidate)
+        )
     ]
     found_ids = {
         int(candidate.asset_id)
@@ -3128,6 +3513,10 @@ def _search_broll_explicit_vault_ids(
         if warning not in warnings:
             warnings.append(warning)
     if missing_ids and source_mode == "vault_only":
+        if reject_synthetic_media:
+            raise DarkBrollInsufficientRealMediaError(
+                "vault asset_ids indisponíveis para mídia real"
+            )
         raise ValueError(f"vault_asset_id_not_found:{missing_ids[0]}")
     if vault_unavailable_code:
         warnings.append(
@@ -3139,9 +3528,170 @@ def _search_broll_explicit_vault_ids(
         for candidate in candidates
         if int(candidate.asset_id) in requested_set
     ][: max(1, int(limit))]
+    if (
+        reject_synthetic_media
+        and not results
+        and DARK_BROLL_INSUFFICIENT_ERROR_CODE not in warnings
+    ):
+        warnings.append(DARK_BROLL_INSUFFICIENT_ERROR_CODE)
     if persist_catalog and results:
         _persist_catalog(output, results)
     return results, warnings
+
+
+_LOCAL_SLICE_MIN_DURATION_SEC = 8.0
+
+
+def _fallback_query_variants(query: str) -> list[str]:
+    variants: list[str] = []
+    for index in range(3):
+        candidate = sanitize_search_query_en(query, fallback_index=index)
+        if candidate and candidate.casefold() not in {
+            query.casefold(),
+            *(item.casefold() for item in variants),
+        }:
+            variants.append(candidate)
+    for index in range(len(_FALLBACK_QUERIES)):
+        candidate = _FALLBACK_QUERIES[index]
+        if candidate and candidate.casefold() not in {
+            query.casefold(),
+            *(item.casefold() for item in variants),
+        }:
+            variants.append(candidate)
+        if len(variants) >= 4:
+            break
+    return variants[:4]
+
+
+def _candidate_key_is_used(
+    used_ids: set[str] | None,
+    used_lock: threading.Lock | None,
+    candidate_id: str,
+) -> bool:
+    if not used_ids or not candidate_id:
+        return False
+    prefix = f"{candidate_id}|"
+    if used_lock is not None:
+        with used_lock:
+            return any(
+                key == candidate_id or key.startswith(prefix)
+                for key in used_ids
+            )
+    return any(
+        key == candidate_id or key.startswith(prefix)
+        for key in used_ids
+    )
+
+
+def _local_pool_slice_candidates(
+    query: str,
+    kind: SearchKind,
+    orientation: Orientation,
+    limit: int,
+    local_media_dir: Path | str | None,
+    output: Path,
+    *,
+    excluded_ids: set[str],
+    warnings_out: list[str] | None = None,
+    source_paths: Sequence[Path | str] = (),
+    used_ids: set[str] | None = None,
+    used_lock: threading.Lock | None = None,
+    reject_synthetic_media: bool = False,
+) -> list[BrollCandidate]:
+    if limit <= 0:
+        return []
+    del kind  # video slices can fill either modality as complement fallback
+    slice_sources: list[Path] = []
+    seen_paths: set[str] = set()
+    roots: list[Path] = []
+    if local_media_dir:
+        root = Path(local_media_dir).expanduser()
+        if root.is_dir() and not (
+            reject_synthetic_media and is_synthetic_media_path(root)
+        ):
+            roots.append(root)
+    for root in roots:
+        for path in _local_candidate_paths(root, VIDEO_EXTENSIONS):
+            if reject_synthetic_media and is_synthetic_media_path(path):
+                continue
+            resolved = str(path.resolve())
+            if resolved not in seen_paths:
+                seen_paths.add(resolved)
+                slice_sources.append(path)
+    for raw_path in source_paths:
+        path = Path(raw_path).expanduser()
+        if reject_synthetic_media and is_synthetic_media_path(path):
+            continue
+        if not path.is_file():
+            continue
+        resolved = str(path.resolve())
+        if resolved not in seen_paths:
+            seen_paths.add(resolved)
+            slice_sources.append(path)
+    if not slice_sources:
+        return []
+    slice_root = output / "broll_source_slices"
+    max_clips = max(
+        32,
+        min(128, max(12, int(limit) * 16)),
+    )
+    results: list[BrollCandidate] = []
+    for path in slice_sources:
+        if len(results) >= limit:
+            break
+        try:
+            probe = probe_media(path)
+        except (CoreMediaError, OSError):
+            continue
+        if (
+            not probe.has_video
+            or float(probe.duration_sec or 0.0)
+            < _LOCAL_SLICE_MIN_DURATION_SEC
+        ):
+            continue
+        try:
+            sliced = slice_broll_source(
+                path,
+                slice_root,
+                min_sec=3.0,
+                max_sec=6.0,
+                max_clips=max_clips,
+                query=query,
+            )
+        except (CoreMediaError, OSError, ValueError) as exc:
+            if warnings_out is not None:
+                warning = (
+                    f"broll_local_slice_failed:{path.name}:"
+                    f"{type(exc).__name__}"
+                )
+                if warning not in warnings_out:
+                    warnings_out.append(warning)
+            continue
+        for candidate in sliced:
+            if len(results) >= limit:
+                break
+            if candidate.candidate_id in excluded_ids:
+                continue
+            if _candidate_key_is_used(
+                used_ids,
+                used_lock,
+                candidate.candidate_id,
+            ):
+                continue
+            if max(candidate.width, candidate.height) < MIN_LONG_SIDE:
+                continue
+            if not _orientation_matches(
+                candidate.width,
+                candidate.height,
+                orientation,
+            ):
+                continue
+            if reject_synthetic_media and is_synthetic_media_candidate(
+                candidate
+            ):
+                continue
+            results.append(candidate.model_copy(update={"query": query}))
+    return results
 
 
 def search_broll(
@@ -3158,6 +3708,7 @@ def search_broll(
     transport: httpx.BaseTransport | None = None,
     min_long_side: int = MIN_LONG_SIDE,
     allow_ai_generated: bool = False,
+    reject_synthetic_media: bool = False,
     use_cache: bool = True,
     client: httpx.Client | None = None,
     persist_catalog: bool = True,
@@ -3187,6 +3738,7 @@ def search_broll(
     exclude_candidate_ids: Sequence[str] | None = None,
     _filter_stats: dict[str, Any] | None = None,
     _persist_filter_stats_output: bool = True,
+    _allow_fallback: bool = True,
 ) -> tuple[list[BrollCandidate], list[str]]:
     """Vault-first cascade with automatic external fallback and safe downloads."""
     load_workspace_env()
@@ -3223,6 +3775,410 @@ def search_broll(
     _warned_excluded: set[str] = set()
     results: list[BrollCandidate] = []
     warnings: list[str] = []
+    vault_slice_sources: list[Path] = []
+    vault_slice_discovery_attempted = False
+
+    def _reject_synthetic_candidate(
+        candidate: BrollCandidate,
+        provider_label: str = "",
+    ) -> bool:
+        if not reject_synthetic_media:
+            return False
+        if not is_synthetic_media_candidate(candidate):
+            return False
+        warning = (
+            f"broll_synthetic_media_blocked:"
+            f"{candidate.candidate_id}"
+        )
+        if warning not in warnings:
+            warnings.append(warning)
+        _record_filter_stat(
+            filter_stats,
+            "synthetic_media_filtered",
+            provider=candidate.provider or provider_label or "unknown",
+            query=query,
+            lock=stats_lock,
+        )
+        return True
+
+    cache = (
+        SearchCache(
+            resolve_shared_cache_dir(output, shared_cache_dir),
+            ttl_sec=86400.0,
+        )
+        if use_cache
+        else None
+    )
+    cache_namespace = "broll"
+    normalized_query = " ".join(query.casefold().split())
+    cache_key = (
+        f"{normalized_query}|{kind}|{orientation}|{source_mode}"
+        f"{'|reject_synthetic' if reject_synthetic_media else ''}"
+    )
+
+    def _cache_store_results(items: Sequence[BrollCandidate]) -> None:
+        if cache is None or not items:
+            return
+        cache.set(
+            cache_namespace,
+            cache_key,
+            [candidate.model_dump(mode="json") for candidate in items],
+        )
+
+    def _restore_cache() -> list[BrollCandidate] | None:
+        if cache is None:
+            return None
+        cached_items = cache.get(cache_namespace, cache_key)
+        if cached_items is None:
+            return None
+        restored: list[BrollCandidate] = []
+        downloads_dir = _shared_downloads_dir(output, shared_cache_dir)
+        for raw_item in cached_items:
+            try:
+                candidate = BrollCandidate.model_validate(raw_item)
+            except Exception:  # noqa: BLE001 - stale cache refetches
+                return None
+            local = Path(str(candidate.local_path or "")).expanduser()
+            if not local.is_file():
+                cached_file = _cached_download_file(
+                    downloads_dir,
+                    local.name,
+                )
+                if cached_file is None:
+                    return None
+                destination = output / "broll_pool" / local.name
+                try:
+                    destination.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(cached_file, destination)
+                except OSError:
+                    return None
+                candidate = candidate.model_copy(
+                    update={"local_path": str(destination.resolve())}
+                )
+                local = destination
+            if candidate.candidate_id in excluded_ids:
+                continue
+            if _reject_synthetic_candidate(candidate, "cache"):
+                continue
+            claim_key = (
+                f"{candidate.candidate_id}|"
+                f"{candidate.download_url or candidate.local_path}"
+            )
+            if not _claim_used(_used_ids, _used_lock, claim_key):
+                continue
+            restored.append(candidate)
+        return restored or None
+
+    def _run_fallback_cascade(*, local_only: bool = False) -> None:
+        if not _allow_fallback or limit <= 0 or len(results) >= limit:
+            return
+        attempts: list[tuple[str, SearchKind]] = []
+        for fallback_query in _fallback_query_variants(query)[:2]:
+            attempts.append((fallback_query, kind))
+        allow_complement = kind == "image" or (
+            kind == "video"
+            and source_mode
+            in {"vault_first", "vault_only", "auto", "approved_only"}
+        )
+        if allow_complement:
+            complement: SearchKind = (
+                "image" if kind == "video" else "video"
+            )
+            for fallback_query in (query, *_fallback_query_variants(query)[:2]):
+                attempts.append((fallback_query, complement))
+        seen_attempts: set[tuple[str, str]] = set()
+        for attempt_query, attempt_kind in attempts:
+            if len(results) >= limit:
+                break
+            attempt_key = (attempt_query.casefold(), str(attempt_kind))
+            if attempt_key in seen_attempts:
+                continue
+            seen_attempts.add(attempt_key)
+            exclude = list(
+                dict.fromkeys(
+                    [
+                        *excluded_ids,
+                        *(candidate.candidate_id for candidate in results),
+                    ]
+                )
+            )
+            fallback_items, fallback_warnings = search_broll(
+                attempt_query,
+                output,
+                kind=attempt_kind,
+                orientation=orientation,
+                limit=max(1, limit - len(results)),
+                page=page,
+                local_media_dir=local_media_dir,
+                source_broll_paths=source_broll_paths,
+                providers=providers,
+                transport=transport,
+                min_long_side=min_long_side,
+                allow_ai_generated=allow_ai_generated,
+                reject_synthetic_media=reject_synthetic_media,
+                use_cache=use_cache,
+                client=client,
+                persist_catalog=False,
+                shared_cache_dir=shared_cache_dir,
+                rate_limit_state=rate_limit_state,
+                source_mode=(
+                    "vault_only" if local_only else source_mode
+                ),
+                approved_dir=approved_dir,
+                allow_external_fallback=(
+                    False if local_only else allow_external_fallback
+                ),
+                min_score=min_score,
+                required_tags=required_tags,
+                prefer_tags=prefer_tags,
+                asset_ids=asset_ids,
+                recent_used_ids=recent_used_ids,
+                cooldown_window=cooldown_window,
+                vault_data_dir=vault_data_dir,
+                vault_runner=vault_runner,
+                vault_adapter_instance=vault_adapter_instance,
+                use_vault_broll=use_vault_broll,
+                vault_required_tags=vault_required_tags,
+                vault_prefer_tags=vault_prefer_tags,
+                vault_asset_ids=vault_asset_ids,
+                vault_recent_used_ids=vault_recent_used_ids,
+                _used_ids=_used_ids,
+                _used_lock=_used_lock,
+                context_text=context_text,
+                min_relevance_score=min_relevance_score,
+                exclude_candidate_ids=exclude,
+                _filter_stats=filter_stats,
+                _persist_filter_stats_output=False,
+                _allow_fallback=False,
+            )
+            for warning in fallback_warnings:
+                if warning in {
+                    "gap_unfilled",
+                    "vault_empty_no_fallback",
+                    "broll_vault_fallback_to_external",
+                    DARK_BROLL_INSUFFICIENT_ERROR_CODE,
+                }:
+                    if local_only or fallback_items:
+                        continue
+                if warning not in warnings:
+                    warnings.append(warning)
+            existing_result_ids = {
+                candidate.candidate_id for candidate in results
+            }
+            for candidate in fallback_items:
+                if len(results) >= limit:
+                    break
+                if (
+                    candidate.candidate_id in excluded_ids
+                    or candidate.candidate_id in existing_result_ids
+                ):
+                    continue
+                if _reject_synthetic_candidate(candidate, "fallback"):
+                    continue
+                results.append(candidate)
+                existing_result_ids.add(candidate.candidate_id)
+        if results:
+            warnings[:] = [
+                warning for warning in warnings if warning != "gap_unfilled"
+            ]
+
+    def _used_candidate_ids() -> set[str]:
+        if not _used_ids:
+            return set()
+        if _used_lock is not None:
+            with _used_lock:
+                keys = list(_used_ids)
+        else:
+            keys = list(_used_ids)
+        return {
+            str(key).split("|", 1)[0]
+            for key in keys
+            if str(key).strip()
+        }
+
+    def _discover_vault_slice_sources() -> list[Path]:
+        nonlocal vault_slice_discovery_attempted
+        if source_mode not in {"vault_first", "vault_only"}:
+            return []
+        if vault_slice_discovery_attempted:
+            return list(vault_slice_sources)
+        vault_slice_discovery_attempted = True
+        try:
+            extra = _vault_search_candidates(
+                query,
+                "video",
+                orientation,
+                max(8, int(limit)),
+                min_score=0.0,
+                required_tags=(),
+                prefer_tags=(),
+                asset_ids=None,
+                exclude_candidate_ids=[],
+                recent_used_ids=recent_used_ids,
+                cooldown_window=cooldown_window,
+                vault_data_dir=vault_data_dir,
+                vault_runner=vault_runner,
+                vault_adapter_instance=vault_adapter_instance,
+                reject_synthetic_media=reject_synthetic_media,
+                warnings_out=warnings,
+            )
+        except vault_adapter.VaultAdapterError:
+            extra = []
+        for candidate in extra:
+            if _reject_synthetic_candidate(candidate, "vf_vault"):
+                continue
+            raw_local = str(candidate.local_path or "").strip()
+            if not raw_local:
+                continue
+            source_path = Path(raw_local).expanduser()
+            if reject_synthetic_media and is_synthetic_media_path(
+                source_path
+            ):
+                continue
+            if source_path.is_file() and source_path not in vault_slice_sources:
+                vault_slice_sources.append(source_path)
+        return list(vault_slice_sources)
+
+    def _collect_local_only() -> None:
+        if len(results) >= limit:
+            return
+        existing_ids = {item.candidate_id for item in results}
+        if approved_dir:
+            for _cand in _approved_candidates(
+                query,
+                kind,
+                orientation,
+                approved_dir=approved_dir,
+                search_from=output,
+                warnings_out=warnings,
+                filter_stats=filter_stats,
+                stats_lock=stats_lock,
+            ):
+                if len(results) >= limit:
+                    break
+                if _negative_mismatch_hits(query, _cand.title):
+                    continue
+                if _reject_synthetic_candidate(_cand, "approved"):
+                    continue
+                if (
+                    _cand.candidate_id in excluded_ids
+                    or _cand.candidate_id in existing_ids
+                ):
+                    continue
+                if not _claim_used(
+                    _used_ids,
+                    _used_lock,
+                    f"{_cand.candidate_id}|{_cand.local_path}",
+                ):
+                    continue
+                results.append(_cand)
+                existing_ids.add(_cand.candidate_id)
+        local_kinds = (
+            [kind]
+            if kind in {"video", "image"}
+            else ["video", "image"]
+        )
+        if kind == "video" and "image" not in local_kinds:
+            local_kinds.append("image")
+        elif kind == "image" and "video" not in local_kinds:
+            local_kinds.append("video")
+        slice_sources = [
+            *(
+                Path(raw).expanduser()
+                for raw in (source_broll_paths or ())
+                if not (
+                    reject_synthetic_media
+                    and is_synthetic_media_path(raw)
+                )
+            ),
+            *_discover_vault_slice_sources(),
+        ]
+        for current_kind in local_kinds:
+            if len(results) >= limit:
+                break
+            try:
+                local_candidates = _local_candidates(
+                    query,
+                    current_kind,
+                    orientation,
+                    max(1, limit - len(results)),
+                    local_media_dir,
+                    warnings_out=warnings,
+                    excluded_ids=excluded_ids | existing_ids,
+                    used_ids=_used_ids,
+                    used_lock=_used_lock,
+                    filter_stats=filter_stats,
+                    stats_lock=stats_lock,
+                )
+            except (CoreMediaError, OSError, ValueError):
+                local_candidates = []
+            for candidate in local_candidates:
+                if len(results) >= limit:
+                    break
+                if _reject_synthetic_candidate(candidate, "local"):
+                    continue
+                if (
+                    candidate.candidate_id in existing_ids
+                    or candidate.candidate_id in excluded_ids
+                ):
+                    continue
+                claim_key = (
+                    f"{candidate.candidate_id}|"
+                    f"{candidate.download_url or candidate.local_path}"
+                )
+                if not _claim_used(_used_ids, _used_lock, claim_key):
+                    continue
+                try:
+                    validated = _validated_candidate(
+                        candidate,
+                        output / "broll_pool",
+                        None,  # type: ignore[arg-type]
+                        min_long_side=min_long_side,
+                        orientation=orientation,
+                        downloads_dir=_shared_downloads_dir(
+                            output,
+                            shared_cache_dir,
+                        ),
+                    )
+                except (httpx.HTTPError, OSError, ValueError):
+                    continue
+                results.append(validated)
+                existing_ids.add(validated.candidate_id)
+                _mark_used(
+                    _used_ids,
+                    _used_lock,
+                    f"{validated.candidate_id}|"
+                    f"{validated.download_url or validated.local_path}",
+                )
+            if len(results) >= limit:
+                break
+            slices = _local_pool_slice_candidates(
+                query,
+                current_kind if current_kind in {"video", "image"} else "video",
+                orientation,
+                limit - len(results),
+                local_media_dir,
+                output,
+                excluded_ids=excluded_ids | existing_ids,
+                warnings_out=warnings,
+                source_paths=slice_sources,
+                used_ids=_used_ids,
+                used_lock=_used_lock,
+                reject_synthetic_media=reject_synthetic_media,
+            )
+            for slice_candidate in slices:
+                if len(results) >= limit:
+                    break
+                if _reject_synthetic_candidate(slice_candidate, "local"):
+                    continue
+                claim_key = (
+                    f"{slice_candidate.candidate_id}|"
+                    f"{slice_candidate.download_url or slice_candidate.local_path}"
+                )
+                if not _claim_used(_used_ids, _used_lock, claim_key):
+                    continue
+                results.append(slice_candidate)
+                existing_ids.add(slice_candidate.candidate_id)
 
     def _finalize_stats_output() -> None:
         _ensure_filter_stats(filter_stats)
@@ -3260,7 +4216,21 @@ def search_broll(
             vault_data_dir=vault_data_dir,
             vault_runner=vault_runner,
             vault_adapter_instance=vault_adapter_instance,
+            reject_synthetic_media=reject_synthetic_media,
         )
+    restored_from_cache = _restore_cache()
+    if restored_from_cache:
+        merged = results + [
+            item
+            for item in restored_from_cache
+            if item.candidate_id
+            not in {existing.candidate_id for existing in results}
+        ]
+        merged = merged[:limit]
+        if persist_catalog:
+            _persist_catalog(output, merged, excluded_queries)
+        _finalize_stats_output()
+        return merged, warnings
     if source_broll_paths and kind != "image" and source_mode != "online_only":
         source_candidates = _source_broll_candidates(
             query,
@@ -3272,11 +4242,14 @@ def search_broll(
             min_long_side=min_long_side,
             excluded_ids=excluded_ids,
             warnings_out=warnings,
+            reject_synthetic_media=reject_synthetic_media,
         )
         for candidate in source_candidates:
             if len(results) >= limit:
                 break
             if candidate.candidate_id in excluded_ids:
+                continue
+            if _reject_synthetic_candidate(candidate, "local"):
                 continue
             claim_key = (
                 f"{candidate.candidate_id}|"
@@ -3286,59 +4259,100 @@ def search_broll(
                 continue
             results.append(candidate)
         if len(results) >= limit:
+            _cache_store_results(results[:limit])
             if persist_catalog:
                 _persist_catalog(output, results[:limit], excluded_queries)
             _finalize_stats_output()
             return results[:limit], warnings
     if source_mode in {"vault_first", "vault_only"}:
         vault_unavailable_code = ""
-        try:
-            vault_candidates = _vault_search_candidates(
-                query,
-                kind,
-                orientation,
-                limit,
-                min_score=float(min_score),
-                required_tags=required_tags,
-                prefer_tags=prefer_tags,
-                asset_ids=asset_ids,
-                exclude_candidate_ids=list(excluded_ids),
-                recent_used_ids=recent_used_ids,
-                cooldown_window=cooldown_window,
-                vault_data_dir=vault_data_dir,
-                vault_runner=vault_runner,
-                vault_adapter_instance=vault_adapter_instance,
+        vault_candidates: list[BrollCandidate] = []
+        vault_sufficient = False
+        for _vault_attempt in range(6):
+            used_before = _used_candidate_ids()
+            vault_query_limit = (
+                int(limit)
+                if _vault_attempt == 0
+                else max(int(limit), 8)
             )
-        except vault_adapter.VaultAdapterError as exc:
-            if exc.code in {"invalid_enum_tag", "vault_invalid_request"}:
-                raise ValueError(str(exc)) from exc
-            vault_candidates = []
-            vault_unavailable_code = str(exc.code or "vault_unavailable")
-            warnings.append(
-                "vault_unavailable: "
-                f"{_sanitize_error_text(vault_unavailable_code)}"
-            )
-        best_score = max(
-            (item.relevance_score for item in vault_candidates),
-            default=0.0,
-        )
-        vault_sufficient = bool(vault_candidates) and best_score >= float(min_score)
-        if vault_sufficient:
-            seen_result_ids = {item.candidate_id for item in results}
-            for candidate in vault_candidates:
-                if len(results) >= limit:
-                    break
-                if candidate.candidate_id in seen_result_ids:
-                    continue
-                claim_key = (
-                    f"{candidate.candidate_id}|"
-                    f"{candidate.download_url or candidate.local_path}"
+            try:
+                queried = _vault_search_candidates(
+                    query,
+                    kind,
+                    orientation,
+                    vault_query_limit,
+                    min_score=float(min_score),
+                    required_tags=required_tags,
+                    prefer_tags=prefer_tags,
+                    asset_ids=asset_ids,
+                    exclude_candidate_ids=list(
+                        excluded_ids | used_before
+                    ),
+                    recent_used_ids=recent_used_ids,
+                    cooldown_window=cooldown_window,
+                    vault_data_dir=vault_data_dir,
+                    vault_runner=vault_runner,
+                    vault_adapter_instance=vault_adapter_instance,
+                    reject_synthetic_media=reject_synthetic_media,
+                    warnings_out=warnings,
                 )
-                if not _claim_used(_used_ids, _used_lock, claim_key):
-                    continue
-                results.append(candidate)
-                seen_result_ids.add(candidate.candidate_id)
+            except vault_adapter.VaultAdapterError as exc:
+                if exc.code in {"invalid_enum_tag", "vault_invalid_request"}:
+                    raise ValueError(str(exc)) from exc
+                vault_candidates = []
+                vault_unavailable_code = str(exc.code or "vault_unavailable")
+                warning = (
+                    "vault_unavailable: "
+                    f"{_sanitize_error_text(vault_unavailable_code)}"
+                )
+                if warning not in warnings:
+                    warnings.append(warning)
+                break
+            vault_candidates = [
+                candidate
+                for candidate in queried
+                if not _reject_synthetic_candidate(candidate, "vf_vault")
+            ]
+            best_score = max(
+                (item.relevance_score for item in vault_candidates),
+                default=0.0,
+            )
+            vault_sufficient = bool(vault_candidates) and best_score >= float(
+                min_score
+            )
+            results_before_vault = len(results)
+            if vault_sufficient:
+                seen_result_ids = {item.candidate_id for item in results}
+                for candidate in vault_candidates:
+                    if len(results) >= limit:
+                        break
+                    if candidate.candidate_id in seen_result_ids:
+                        continue
+                    claim_key = (
+                        f"{candidate.candidate_id}|"
+                        f"{candidate.download_url or candidate.local_path}"
+                    )
+                    if not _claim_used(_used_ids, _used_lock, claim_key):
+                        continue
+                    results.append(candidate)
+                    seen_result_ids.add(candidate.candidate_id)
+            if len(results) >= limit:
+                break
+            if not vault_candidates:
+                break
+            used_after = _used_candidate_ids()
+            if (
+                len(results) > results_before_vault
+                and used_after == used_before
+            ):
+                break
+            if used_after == used_before:
+                break
         if source_mode == "vault_only" or not bool(allow_external_fallback):
+            if len(results) < limit:
+                _run_fallback_cascade(local_only=True)
+            if len(results) < limit:
+                _collect_local_only()
             if (
                 source_mode == "vault_only"
                 and not vault_candidates
@@ -3346,14 +4360,57 @@ def search_broll(
             ):
                 if "vault_empty_no_fallback" not in warnings:
                     warnings.append("vault_empty_no_fallback")
-            if not vault_sufficient or len(results) < limit:
+            if (not vault_sufficient or len(results) < limit) and not results:
                 if "gap_unfilled" not in warnings:
                     warnings.append("gap_unfilled")
+            if results:
+                warnings[:] = [
+                    warning
+                    for warning in warnings
+                    if warning not in {"gap_unfilled", "vault_empty_no_fallback"}
+                ]
+            if (
+                reject_synthetic_media
+                and not results
+                and DARK_BROLL_INSUFFICIENT_ERROR_CODE not in warnings
+            ):
+                warnings.append(DARK_BROLL_INSUFFICIENT_ERROR_CODE)
+            _cache_store_results(results[:limit])
             if persist_catalog and results:
                 _persist_catalog(output, results, excluded_queries)
             _finalize_stats_output()
             return results[:limit], warnings
         if vault_sufficient and len(results) >= limit:
+            _cache_store_results(results[:limit])
+            if persist_catalog:
+                _persist_catalog(output, results, excluded_queries)
+            _finalize_stats_output()
+            return results[:limit], warnings
+        # Fill Vault gaps locally (slices/complement) before touching external
+        # providers or emitting a misleading vault_fallback_to_external warning.
+        for _vault_candidate in vault_candidates:
+            if _vault_candidate.kind != "video":
+                continue
+            _local_raw = str(_vault_candidate.local_path or "").strip()
+            if not _local_raw:
+                continue
+            _local_path = Path(_local_raw).expanduser()
+            if (
+                _local_path.is_file()
+                and _local_path not in vault_slice_sources
+            ):
+                vault_slice_sources.append(_local_path)
+        if len(results) < limit:
+            _run_fallback_cascade(local_only=True)
+        if len(results) < limit:
+            _collect_local_only()
+        if len(results) >= limit:
+            warnings[:] = [
+                warning
+                for warning in warnings
+                if warning not in {"gap_unfilled", "vault_empty_no_fallback"}
+            ]
+            _cache_store_results(results[:limit])
             if persist_catalog:
                 _persist_catalog(output, results, excluded_queries)
             _finalize_stats_output()
@@ -3373,6 +4430,8 @@ def search_broll(
             approved_dir=approved_dir,
             search_from=output,
             warnings_out=warnings,
+            filter_stats=filter_stats,
+            stats_lock=stats_lock,
         ):
             if len(results) >= limit:
                 break
@@ -3385,6 +4444,8 @@ def search_broll(
                     lock=stats_lock,
                 )
                 continue
+            if _reject_synthetic_candidate(_cand, "approved"):
+                continue
             if _cand.candidate_id in excluded_ids:
                 continue
             if not _claim_used(
@@ -3395,6 +4456,10 @@ def search_broll(
                 continue
             results.append(_cand)
     if legacy_source_mode == "approved_only":
+        if len(results) < limit:
+            _run_fallback_cascade()
+        if len(results) < limit:
+            _collect_local_only()
         if not results:
             warnings.append("approved_broll_dir_empty")
             _append_zero_valid_filter_warning(
@@ -3402,89 +4467,24 @@ def search_broll(
                 warnings,
                 query=query,
             )
+        if (
+            reject_synthetic_media
+            and not results
+            and DARK_BROLL_INSUFFICIENT_ERROR_CODE not in warnings
+        ):
+            warnings.append(DARK_BROLL_INSUFFICIENT_ERROR_CODE)
+        _cache_store_results(results[:limit])
         if persist_catalog and results:
             _persist_catalog(output, results, excluded_queries)
         _finalize_stats_output()
         return results[:limit], warnings
     if len(results) >= limit:
+        _cache_store_results(results[:limit])
         if persist_catalog:
             _persist_catalog(output, results[:limit], excluded_queries)
         _finalize_stats_output()
         return results[:limit], warnings
-    cache = (
-        SearchCache(
-            resolve_shared_cache_dir(output, shared_cache_dir),
-            ttl_sec=86400.0,
-        )
-        if use_cache
-        else None
-    )
-    cache_namespace = "broll"
     start_page = max(1, int(page or 1))
-    cache_key_parts = [
-        f"media_kind={kind}",
-        orientation,
-        f"page={start_page}",
-        ",".join(providers or []),
-        f"ai={allow_ai_generated}",
-        f"min={min_long_side}",
-        f"limit={limit}",
-        f"excl={','.join(sorted(excluded_ids))}",
-        f"mode={legacy_source_mode}",
-        query,
-    ]
-    if source_broll_paths:
-        cache_key_parts.append(
-            "src="
-            + ",".join(
-                sorted(str(Path(raw).expanduser()) for raw in source_broll_paths)
-            )
-        )
-    cache_key = "|".join(cache_key_parts)
-    if cache is not None:
-        cached_items = cache.get(cache_namespace, cache_key)
-        if cached_items is not None:
-            restored: list[BrollCandidate] = []
-            cache_valid = True
-            for raw_item in cached_items:
-                try:
-                    restored_candidate = BrollCandidate.model_validate(raw_item)
-                except Exception:  # noqa: BLE001 - stale cache refetches
-                    cache_valid = False
-                    break
-                if (
-                    not restored_candidate.local_path
-                    or not Path(restored_candidate.local_path).is_file()
-                ):
-                    cache_valid = False
-                    break
-                if restored_candidate.candidate_id in excluded_ids:
-                    continue
-                _claim_key = (
-                    f"{restored_candidate.candidate_id}|"
-                    f"{restored_candidate.download_url or restored_candidate.local_path}"
-                )
-                if not _claim_used(_used_ids, _used_lock, _claim_key):
-                    continue
-                restored.append(restored_candidate)
-            if cache_valid and restored:
-                if results:
-                    seen_ids = {item.candidate_id for item in results}
-                    for item in restored:
-                        if item.candidate_id in seen_ids:
-                            continue
-                        results.append(item)
-                        seen_ids.add(item.candidate_id)
-                        if len(results) >= limit:
-                            break
-                    merged = results[:limit]
-                    if persist_catalog:
-                        _persist_catalog(output, merged, excluded_queries)
-                    return merged, warnings
-                if persist_catalog:
-                    _persist_catalog(output, restored[:limit], excluded_queries)
-                return restored[:limit], warnings
-
     fallback_signals = {"duplicate_skip": False}
 
     def collect(
@@ -3498,17 +4498,39 @@ def search_broll(
         fallback_index = sum(
             ord(character) for character in effective_query.casefold()
         ) % 5
-        provider_query = provider_query_override or sanitize_search_query_en(
-            effective_query,
-            fallback_index=fallback_index,
-        )
+        if provider_query_override is not None:
+            provider_query = provider_query_override
+        else:
+            provider_query = sanitize_search_query_en(
+                effective_query,
+                fallback_index=fallback_index,
+            )
+            raw_query = effective_query.strip()
+            if (
+                provider_query in _FALLBACK_QUERIES
+                and re.fullmatch(r"[A-Za-z0-9]+", raw_query)
+                and any(character.isdigit() for character in raw_query)
+            ):
+                provider_query = raw_query
         for provider in order:
             if len(results) >= limit:
                 break
             if provider == "local" and not local_media_dir:
                 continue
-            if rate_limit_state is not None and rate_limit_state.is_open(provider):
+            if (
+                rate_limit_state is not None
+                and rate_limit_state.is_open(provider, current_kind)
+            ):
                 continue
+            breaker_attempt = False
+            if rate_limit_state is not None and provider != "local":
+                breaker_attempt = rate_limit_state.begin_attempt(
+                    provider,
+                    current_kind,
+                )
+                if not breaker_attempt:
+                    continue
+            provider_results_before = len(results)
             remaining = limit - len(results)
             fetch_limit = min(50, max(remaining * 6, 12))
             query_for_provider = (
@@ -3528,6 +4550,8 @@ def search_broll(
                     local_media_dir=local_media_dir,
                     warnings_out=warnings,
                     rate_limit_state=rate_limit_state,
+                    filter_stats=filter_stats,
+                    stats_lock=stats_lock,
                 )
                 if limit >= 8 and len(candidates) < min(fetch_limit, limit):
                     second_page, filtered_ai_second = _fetch_provider_page(
@@ -3542,6 +4566,8 @@ def search_broll(
                         local_media_dir=local_media_dir,
                         warnings_out=warnings,
                         rate_limit_state=rate_limit_state,
+                        filter_stats=filter_stats,
+                        stats_lock=stats_lock,
                     )
                     filtered_ai += filtered_ai_second
                     seen_page_ids = {
@@ -3565,9 +4591,24 @@ def search_broll(
                     f"{provider}: {type(exc).__name__}: "
                     f"{_sanitize_error_text(str(exc))}"
                 )
-                if rate_limit_state is not None and _is_rate_limit_error(exc):
-                    if rate_limit_state.record_rate_limit(provider):
-                        warnings.append(f"{provider}_rate_limited_circuit_open")
+                if (
+                    rate_limit_state is not None
+                    and provider != "local"
+                    and breaker_attempt
+                ):
+                    _opened, warned_now = rate_limit_state.end_attempt(
+                        provider,
+                        current_kind,
+                        success=False,
+                    )
+                    if warned_now:
+                        warning = (
+                            f"{provider}_rate_limited_circuit_open"
+                            if _is_rate_limit_error(exc)
+                            else f"{provider}_{current_kind}_circuit_open"
+                        )
+                        if warning not in warnings:
+                            warnings.append(warning)
                 continue
             if provider != "local" and provider_query != effective_query:
                 candidates = [
@@ -3724,6 +4765,14 @@ def search_broll(
                             query=effective_query,
                             lock=stats_lock,
                         )
+                    elif isinstance(exc, ValueError) and "asset_below_min_resolution" in str(exc):
+                        _record_filter_stat(
+                            filter_stats,
+                            "low_resolution_rejected",
+                            provider=_provider,
+                            query=effective_query,
+                            lock=stats_lock,
+                        )
                     else:
                         candidate_warnings.append(
                             f"{_provider}: {type(exc).__name__}: "
@@ -3761,6 +4810,8 @@ def search_broll(
                                 "broll_duplicate_candidate_excluded: "
                                 + candidate.candidate_id
                             )
+                        continue
+                    if _reject_synthetic_candidate(candidate, provider):
                         continue
                     if (
                         not allow_ai_generated
@@ -3850,11 +4901,33 @@ def search_broll(
                             warnings.append(
                                 "unsplash: download_location_ping_failed"
                             )
+            if (
+                rate_limit_state is not None
+                and provider != "local"
+                and breaker_attempt
+            ):
+                provider_succeeded = len(results) > provider_results_before
+                _opened, warned_now = rate_limit_state.end_attempt(
+                    provider,
+                    current_kind,
+                    success=provider_succeeded,
+                )
+                if warned_now:
+                    warning = f"{provider}_{current_kind}_circuit_open"
+                    if warning not in warnings:
+                        warnings.append(warning)
 
     def append_local_pool_fallback(
         client: httpx.Client,
     ) -> None:
-        if not local_media_dir or len(results) >= limit:
+        if (
+            not local_media_dir
+            or len(results) >= limit
+            or (
+                reject_synthetic_media
+                and is_synthetic_media_path(local_media_dir)
+            )
+        ):
             return
         existing_ids = {item.candidate_id for item in results}
         for current_kind in kinds:
@@ -3865,15 +4938,22 @@ def search_broll(
                     query,
                     current_kind,
                     orientation,
-                    limit - len(results),
+                    max(1, limit - len(results)),
                     local_media_dir,
                     warnings_out=warnings,
+                    excluded_ids=excluded_ids | existing_ids,
+                    used_ids=_used_ids,
+                    used_lock=_used_lock,
+                    filter_stats=filter_stats,
+                    stats_lock=stats_lock,
                 )
             except (CoreMediaError, OSError, ValueError):
                 local_candidates = []
             for candidate in local_candidates:
                 if len(results) >= limit:
                     break
+                if _reject_synthetic_candidate(candidate, "local"):
+                    continue
                 if (
                     candidate.candidate_id in existing_ids
                     or candidate.candidate_id in excluded_ids
@@ -3907,6 +4987,43 @@ def search_broll(
                     f"{validated.candidate_id}|"
                     f"{validated.download_url or validated.local_path}",
                 )
+        slice_sources = [
+            *(
+                Path(raw).expanduser()
+                for raw in (source_broll_paths or ())
+                if not (
+                    reject_synthetic_media
+                    and is_synthetic_media_path(raw)
+                )
+            ),
+            *_discover_vault_slice_sources(),
+        ]
+        for slice_candidate in _local_pool_slice_candidates(
+            query,
+            "video" if "video" in kinds else kinds[0],
+            orientation,
+            limit - len(results),
+            local_media_dir,
+            output,
+            excluded_ids=excluded_ids | existing_ids,
+            warnings_out=warnings,
+            source_paths=slice_sources,
+            used_ids=_used_ids,
+            used_lock=_used_lock,
+            reject_synthetic_media=reject_synthetic_media,
+        ):
+            if len(results) >= limit:
+                break
+            if _reject_synthetic_candidate(slice_candidate, "local"):
+                continue
+            claim_key = (
+                f"{slice_candidate.candidate_id}|"
+                f"{slice_candidate.download_url or slice_candidate.local_path}"
+            )
+            if not _claim_used(_used_ids, _used_lock, claim_key):
+                continue
+            results.append(slice_candidate)
+            existing_ids.add(slice_candidate.candidate_id)
 
     def collect_generic_fallbacks(client: httpx.Client) -> None:
         if results:
@@ -3951,19 +5068,31 @@ def search_broll(
                 collect(tokens[0], "video", client)
                 for index in range(before, len(results)):
                     results[index] = results[index].model_copy(update={"query": query})
-        if not results and not fallback_signals["duplicate_skip"]:
-            collect_generic_fallbacks(client)
-        if not results and not fallback_signals["duplicate_skip"]:
-            append_local_pool_fallback(client)
-    if cache is not None and results:
-        cache.set(
-            cache_namespace,
-            cache_key,
-            [candidate.model_dump(mode="json") for candidate in results],
+        has_filtered_candidates = int(filter_stats.get("total", 0)) > 0
+        allow_fallbacks = (
+            not fallback_signals.get("duplicate_skip")
+            and not has_filtered_candidates
         )
+        if not results and allow_fallbacks:
+            collect_generic_fallbacks(client)
+        if not results and allow_fallbacks:
+            append_local_pool_fallback(client)
+        if not results and allow_fallbacks:
+            _run_fallback_cascade()
+    _cache_store_results(results)
     if source_mode == "vault_first" and not results:
         if "gap_unfilled" not in warnings:
             warnings.append("gap_unfilled")
+    if reject_synthetic_media and not results:
+        if DARK_BROLL_INSUFFICIENT_ERROR_CODE not in warnings:
+            warnings.append(DARK_BROLL_INSUFFICIENT_ERROR_CODE)
+    if results:
+        warnings[:] = [
+            warning
+            for warning in warnings
+            if warning
+            not in {"gap_unfilled", DARK_BROLL_INSUFFICIENT_ERROR_CODE}
+        ]
     if not results:
         _append_zero_valid_filter_warning(
             filter_stats,
@@ -4081,6 +5210,7 @@ def search_broll_batch(
     providers: Sequence[str] | None = None,
     transport: httpx.BaseTransport | None = None,
     allow_ai_generated: bool = False,
+    reject_synthetic_media: bool = False,
     use_cache: bool = True,
     client: httpx.Client | None = None,
     shared_cache_dir: str | Path | None = None,
@@ -4115,6 +5245,7 @@ def search_broll_batch(
     persisted exactly once at the end. Output order and count match
     the input list exactly, duplicates included.
     """
+    load_workspace_env()
     if limit < 0:
         raise ValueError("invalid_limit")
     output = Path(output_dir)
@@ -4204,6 +5335,7 @@ def search_broll_batch(
                 source_broll_paths=source_broll_paths,
                 providers=providers,
                 allow_ai_generated=allow_ai_generated,
+                reject_synthetic_media=reject_synthetic_media,
                 use_cache=use_cache,
                 client=shared_client,
                 persist_catalog=False,

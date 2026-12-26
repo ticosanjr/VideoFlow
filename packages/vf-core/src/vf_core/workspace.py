@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import html
 import json
+import math
 import os
 import re
 import shutil
@@ -1548,6 +1549,65 @@ def _sanitized_chapter_sentences(
     return result
 
 
+def _sanitize_chapter_title_value(title: str) -> str:
+    text = " ".join(str(title or "").split())
+    text = re.sub(r"<[^>]*>", " ", text)
+    text = text.replace("<", " ").replace(">", " ")
+    text = text.replace("...", " ").replace("…", " ")
+    text = " ".join(text.split()).strip(_CHAPTER_TRAILING_PUNCTUATION)
+    if len(text) > 64:
+        text = text[:64]
+        boundary = text.rfind(" ")
+        if boundary > 0:
+            text = text[:boundary]
+        text = text.rstrip(_CHAPTER_TRAILING_PUNCTUATION).strip()
+    return text or "Capítulo"
+
+
+def _chapter_stamp_seconds(stamp: str) -> float | None:
+    parts = str(stamp or "").strip().split(":")
+    if len(parts) != 2:
+        return None
+    try:
+        minutes = int(parts[0])
+        seconds = int(parts[1])
+    except ValueError:
+        return None
+    if minutes < 0 or seconds < 0 or seconds >= 60:
+        return None
+    return float(minutes * 60 + seconds)
+
+
+def _finalize_chapters(
+    chapters: Sequence[tuple[str, str]],
+    duration_sec: float,
+) -> list[tuple[str, str]]:
+    """Enforce 00:00, strict ordering, 10s spacing and clean titles."""
+    finalized: list[tuple[str, str]] = [("00:00", "Início")]
+    last_time = 0.0
+    seen_titles = {"início"}
+    for stamp, raw_title in chapters:
+        if stamp == "00:00" and str(raw_title).strip() == "Início":
+            continue
+        seconds = _chapter_stamp_seconds(stamp)
+        if seconds is None or seconds <= 0.0:
+            continue
+        if duration_sec > 0.0 and seconds >= duration_sec - 1e-9:
+            continue
+        if seconds - last_time < 10.0 - 1e-9:
+            continue
+        title = _sanitize_chapter_title_value(raw_title)
+        folded = title.casefold()
+        if not title or folded in {"início", "inicio", "capítulo"}:
+            continue
+        if folded in seen_titles:
+            continue
+        finalized.append((_chapter_stamp(seconds), title))
+        last_time = seconds
+        seen_titles.add(folded)
+    return finalized
+
+
 def extract_chapters_from_job(
     job_state_path: Path | None,
 ) -> list[tuple[str, str]]:
@@ -1602,7 +1662,7 @@ def extract_chapters_from_job(
             continue
         chapters.append((_chapter_stamp(chosen_start), title))
         last_chapter_at = chosen_start
-    return chapters
+    return _finalize_chapters(chapters, duration)
 
 
 def build_youtube_upload_md(
@@ -1613,13 +1673,18 @@ def build_youtube_upload_md(
     """Write ``YOUTUBE_UPLOAD.md`` (chapters + credits + summary)."""
     output = Path(output_dir).expanduser()
     output.mkdir(parents=True, exist_ok=True)
-    chapters = extract_chapters_from_job(job_state_path)
     duration = _edited_transcript_duration(_load_edited_transcript(job_state_path))
+    chapters = _finalize_chapters(
+        extract_chapters_from_job(job_state_path),
+        duration,
+    )
     lines = ["# Upload — YouTube", ""]
     lines.append("## Capítulos")
     lines.append("")
     for stamp, title in chapters:
-        lines.append(f"- {stamp} {title}")
+        lines.append(
+            f"- {stamp} {_sanitize_chapter_title_value(title)}"
+        )
     lines.append("")
     credits_candidates = [
         output / "CREDITS.md",
@@ -1631,6 +1696,7 @@ def build_youtube_upload_md(
     )
     if credits_path.is_file():
         credits = credits_path.read_text(encoding="utf-8-sig", errors="replace").strip()
+        credits = credits.replace("<", "&lt;").replace(">", "&gt;")
         lines.append("## Créditos")
         lines.append("")
         lines.append(credits)
@@ -1702,6 +1768,284 @@ def _dashboard_stage_metrics_section(output: Path) -> str:
         "<table><thead><tr><th>Estágio</th><th>Tempo (s)</th>"
         "<th>Execuções</th></tr></thead>"
         f"<tbody>{''.join(rows)}</tbody></table></section>\n"
+    )
+
+
+def _dashboard_json_payload(path: Path | None) -> dict[str, Any]:
+    if path is None or not path.is_file():
+        return {}
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError, json.JSONDecodeError):
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
+def _dashboard_manifest_payload(
+    output: Path,
+    job_info: Mapping[str, Any],
+    job_state_path: Path | None,
+    stage: str,
+) -> dict[str, Any]:
+    manifests = (
+        job_info.get("manifests")
+        if isinstance(job_info, Mapping)
+        else None
+    )
+    raw = (
+        manifests.get(stage)
+        if isinstance(manifests, Mapping)
+        else None
+    )
+    candidates: list[Path] = []
+    if isinstance(raw, str) and raw.strip():
+        candidate = Path(raw).expanduser()
+        if candidate.is_absolute():
+            candidates.append(candidate)
+        else:
+            if job_state_path is not None:
+                candidates.append(
+                    Path(job_state_path).expanduser().parent / candidate
+                )
+            candidates.append(output / candidate)
+    candidates.extend(
+        [
+            output / "_dados" / "manifests" / f"{stage}.json",
+            output / "manifests" / f"{stage}.json",
+            resolve_project_root(output) / "_dados" / "manifests" / f"{stage}.json",
+        ]
+    )
+    seen: set[str] = set()
+    for candidate in candidates:
+        try:
+            key = str(candidate.resolve())
+        except OSError:
+            key = str(candidate)
+        if key in seen:
+            continue
+        seen.add(key)
+        if candidate.is_file():
+            return _dashboard_json_payload(candidate)
+    return {}
+
+
+def _dashboard_manifest_asset_count(manifest: Mapping[str, Any]) -> int:
+    raw_assets = manifest.get("assets")
+    if not isinstance(raw_assets, list):
+        return 0
+    count = 0
+    for asset in raw_assets:
+        if not isinstance(asset, Mapping):
+            continue
+        if asset.get("approved") is False:
+            continue
+        if str(asset.get("asset_id") or "").endswith("_bg"):
+            continue
+        count += 1
+    return count
+
+
+def _dashboard_qa_section(
+    output: Path,
+    *,
+    target: Path,
+    job_info: Mapping[str, Any],
+    job_state_path: Path | None,
+    qa_sheets: Sequence[Path],
+    shorts_dirs: Sequence[Path],
+) -> str:
+    reports_dir = output / "_dados" / "relatorios"
+    validation = _dashboard_json_payload(
+        next(
+            (
+                path
+                for path in (
+                    reports_dir / "final_validation_report.json",
+                    output / "final_validation_report.json",
+                )
+                if path.is_file()
+            ),
+            None,
+        )
+    )
+    qa_raw = _dashboard_json_payload(
+        next(
+            (
+                path
+                for path in (
+                    reports_dir / "qa_metrics.json",
+                    output / "qa_metrics.json",
+                )
+                if path.is_file()
+            ),
+            None,
+        )
+    )
+    qa_metrics = (
+        qa_raw.get("qa_metrics")
+        if isinstance(qa_raw.get("qa_metrics"), Mapping)
+        else qa_raw
+    )
+    if not qa_metrics and isinstance(validation.get("visual_qa"), Mapping):
+        qa_metrics = validation["visual_qa"]
+    if not qa_metrics and isinstance(validation.get("qa_metrics"), Mapping):
+        qa_metrics = validation["qa_metrics"]
+    if not isinstance(qa_metrics, Mapping):
+        qa_metrics = {}
+
+    validation_ok = (
+        validation.get("ok")
+        if isinstance(validation.get("ok"), bool)
+        else None
+    )
+    qa_ok = (
+        qa_metrics.get("ok")
+        if isinstance(qa_metrics.get("ok"), bool)
+        else None
+    )
+    status_value = "—"
+    if validation_ok is not None or qa_ok is not None:
+        status_value = (
+            "PASS"
+            if validation_ok is not False and qa_ok is not False
+            else "FAIL"
+        )
+    elif validation.get("status") not in (None, ""):
+        status_value = str(validation.get("status"))
+
+    audio_metrics = validation.get("audio_loudness")
+    if not isinstance(audio_metrics, Mapping):
+        audio_metrics = validation.get("audio")
+    lufs_value: Any = (
+        audio_metrics.get("effective_lufs")
+        if isinstance(audio_metrics, Mapping)
+        else None
+    )
+    if lufs_value is None and isinstance(audio_metrics, Mapping):
+        lufs_value = audio_metrics.get("measured_lufs")
+    if lufs_value is None:
+        lufs_value = validation.get("effective_lufs")
+    if lufs_value is None:
+        lufs_value = validation.get("lufs")
+    if lufs_value is None:
+        audio_manifest = _dashboard_manifest_payload(
+            output,
+            job_info,
+            job_state_path,
+            "audio",
+        )
+        audio_meta = audio_manifest.get("meta")
+        if isinstance(audio_meta, Mapping):
+            lufs_value = (
+                audio_meta.get("effective_lufs")
+                if audio_meta.get("effective_lufs") is not None
+                else audio_meta.get("measured_lufs")
+            )
+    lufs_display = "—"
+    if lufs_value is not None and not isinstance(lufs_value, bool):
+        try:
+            lufs_number = float(lufs_value)
+        except (TypeError, ValueError):
+            lufs_number = None
+        if lufs_number is not None and math.isfinite(lufs_number):
+            lufs_display = f"{lufs_number:.1f}"
+
+    spatial_value: Any = validation.get("spatial_collisions_count")
+    if spatial_value is None:
+        raw_collisions = validation.get("spatial_collisions")
+        if isinstance(raw_collisions, list):
+            spatial_value = len(raw_collisions)
+        elif isinstance(raw_collisions, int) and not isinstance(
+            raw_collisions, bool
+        ):
+            spatial_value = raw_collisions
+    spatial_display = "—" if spatial_value is None else str(spatial_value)
+
+    def _metric_text(key: str) -> str:
+        value = qa_metrics.get(key)
+        return "—" if value is None else str(value)
+
+    broll_manifest = _dashboard_manifest_payload(
+        output,
+        job_info,
+        job_state_path,
+        "broll",
+    )
+    motion_manifest = _dashboard_manifest_payload(
+        output,
+        job_info,
+        job_state_path,
+        "motion",
+    )
+    broll_count = _dashboard_manifest_asset_count(broll_manifest)
+    motion_count = _dashboard_manifest_asset_count(motion_manifest)
+    shorts_count = len(shorts_dirs)
+    if shorts_count == 0 and output.is_dir():
+        shorts_count = sum(
+            1
+            for path in output.rglob("SHORTS_UPLOAD.md")
+            if path.is_file()
+        )
+
+    sheet_path = next(
+        (
+            path
+            for path in qa_sheets
+            if path.name == "qa_contact_sheet.png" and path.is_file()
+        ),
+        None,
+    )
+    if sheet_path is None:
+        sheet_path = next(
+            (
+                path
+                for path in (
+                    reports_dir / "qa_contact_sheet.png",
+                    output / "qa_contact_sheet.png",
+                )
+                if path.is_file()
+            ),
+            None,
+        )
+    if sheet_path is not None:
+        sheet_href = html.escape(
+            _relative_link(target.parent, sheet_path),
+            quote=True,
+        )
+        sheet_cell = (
+            f'<a href="{sheet_href}">qa_contact_sheet.png</a>'
+        )
+    else:
+        sheet_cell = "—"
+
+    rows = [
+        ("status", html.escape(str(status_value), quote=True)),
+        ("LUFS", html.escape(lufs_display, quote=True)),
+        (
+            "black_frames_count",
+            html.escape(_metric_text("black_frames_count"), quote=True),
+        ),
+        (
+            "letterbox_bars_count",
+            html.escape(_metric_text("letterbox_bars_count"), quote=True),
+        ),
+        (
+            "spatial_collisions",
+            html.escape(spatial_display, quote=True),
+        ),
+        ("B-rolls", html.escape(str(broll_count), quote=True)),
+        ("MoGraphs", html.escape(str(motion_count), quote=True)),
+        ("Shorts", html.escape(str(shorts_count), quote=True)),
+        ("qa_contact_sheet.png", sheet_cell),
+    ]
+    body = "".join(
+        f"<tr><th>{html.escape(label, quote=True)}</th>"
+        f"<td>{value}</td></tr>"
+        for label, value in rows
+    )
+    return (
+        '<section class="qa-summary"><h2>QA</h2>'
+        f"<table><tbody>{body}</tbody></table></section>\n"
     )
 
 
@@ -1857,6 +2201,14 @@ def build_project_dashboard_html(
         ", ".join(str(item) for item in job_info.get("completed_stages") or []) or "—"
     )
     stage_metrics_section = _dashboard_stage_metrics_section(output)
+    qa_section = _dashboard_qa_section(
+        output,
+        target=target,
+        job_info=job_info,
+        job_state_path=job_state_path,
+        qa_sheets=qa_sheets,
+        shorts_dirs=shorts_dirs,
+    )
     document = f"""<!doctype html>
 <html lang="pt-BR"><head><meta charset="utf-8">
 <title>VF Studio — Dashboard</title>
@@ -1870,6 +2222,7 @@ th, td {{ border: 1px solid #334155; padding: 0.35rem 0.65rem; text-align: left;
 <h1>VF Studio — Dashboard do projeto</h1>
 <p>Fonte: {source_video}<br>Etapas concluídas: {stages}</p>
 {stage_metrics_section}
+{qa_section}
 <section><h2>Projeto final (.kdenlive)</h2><ul>
 {link_list(ordered_kdenlives)}
 </ul></section>
