@@ -99,6 +99,25 @@ def _key_lock(target: Path) -> threading.Lock:
         return lock
 
 
+def _cleanup_stale_staging(target: Path) -> None:
+    """Remove interrupted ``.tmp`` staging siblings for one cache key."""
+    parent = target.parent
+    if not parent.is_dir():
+        return
+    prefix = f".{target.stem}."
+    suffix = f".tmp{target.suffix}"
+    try:
+        candidates = list(parent.glob(f"{prefix}*{suffix}"))
+    except OSError:
+        return
+    for candidate in candidates:
+        try:
+            if candidate.is_file():
+                candidate.unlink(missing_ok=True)
+        except OSError:
+            continue
+
+
 def _is_valid_artifact(path: Path, validator: ArtifactValidator | None = None) -> bool:
     try:
         if not path.is_file() or path.stat().st_size <= 0:
@@ -256,6 +275,7 @@ def get_or_build_artifact(
             )
         _bump_stat("misses")
         target.parent.mkdir(parents=True, exist_ok=True)
+        _cleanup_stale_staging(target)
         staging = target.with_name(
             f".{target.stem}.{uuid4().hex}.tmp{target.suffix}"
         )
@@ -302,6 +322,7 @@ def store_artifact_file(
             return target
         _bump_stat("misses")
         target.parent.mkdir(parents=True, exist_ok=True)
+        _cleanup_stale_staging(target)
         staging = target.with_name(
             f".{target.stem}.{uuid4().hex}.tmp{target.suffix}"
         )

@@ -551,8 +551,9 @@ def _append_asset_element(
     file_size: int | None = None,
     file_hash: str | None = None,
 ) -> ET.Element:
+    asset_length = max(1, int(asset.duration_frames))
     out = frames_to_mlt_timecode(
-        asset.duration_frames - 1,
+        asset_length - 1,
         profile.fps_num,
         profile.fps_den,
     )
@@ -565,7 +566,7 @@ def _append_asset_element(
             mlt_service="qimage",
         )
         _property(element, "mlt_service", "qimage")
-        _property(element, "length", asset.duration_frames)
+        _property(element, "length", asset_length)
         _property(element, "eof", "pause")
         _property(element, "ttl", 1)
         _property(element, "aspect_ratio", 1)
@@ -607,7 +608,7 @@ def _append_asset_element(
         element,
         "kdenlive:duration",
         frames_to_mlt_timecode(
-            asset.duration_frames,
+            asset_length,
             profile.fps_num,
             profile.fps_den,
         ),
@@ -1266,6 +1267,23 @@ def _append_clip_filters(
                 filter_id=filter_ids[0],
             )
     else:
+        if _crop_active(clip):
+            filter_ids[0] += 1
+            _append_crop_filter(
+                entry,
+                clip,
+                profile,
+                filter_id=filter_ids[0],
+                asset=asset,
+            )
+        if clip.corners is not None:
+            filter_ids[0] += 1
+            _append_corners_filter(
+                entry,
+                clip,
+                profile,
+                filter_id=filter_ids[0],
+            )
         if _effective_video_fade_frames(clip, fade_in=True) >= 2:
             filter_ids[0] += 1
             _append_video_fade(
@@ -1284,23 +1302,6 @@ def _append_clip_filters(
                 filter_id=filter_ids[0],
                 fade_in=False,
             )
-        if _crop_active(clip):
-            filter_ids[0] += 1
-            _append_crop_filter(
-                entry,
-                clip,
-                profile,
-                filter_id=filter_ids[0],
-                asset=asset,
-            )
-        if clip.corners is not None:
-            filter_ids[0] += 1
-            _append_corners_filter(
-                entry,
-                clip,
-                profile,
-                filter_id=filter_ids[0],
-            )
         if clip.transform_keyframes:
             filter_ids[0] += 1
             _append_transform_filter(
@@ -1309,6 +1310,30 @@ def _append_clip_filters(
                 profile,
                 filter_id=filter_ids[0],
             )
+
+
+def _bounded_clip_for_asset(
+    clip: KdenliveClipItem,
+    asset: KdenliveAsset | None,
+) -> KdenliveClipItem:
+    """Clamp entry source range inside the producer's frame bounds."""
+    if asset is None:
+        return clip
+    length = max(1, int(asset.duration_frames))
+    bounded_in = min(max(0, int(clip.source_in_frame)), length - 1)
+    max_duration = max(1, length - bounded_in)
+    bounded_duration = min(max(1, int(clip.duration_frames)), max_duration)
+    if (
+        bounded_in == clip.source_in_frame
+        and bounded_duration == clip.duration_frames
+    ):
+        return clip
+    return clip.model_copy(
+        update={
+            "source_in_frame": bounded_in,
+            "duration_frames": bounded_duration,
+        }
+    )
 
 
 def _append_playlist(
@@ -1342,7 +1367,8 @@ def _append_playlist(
                 f"duration={clip.duration_frames} "
                 f"asset_duration={asset.duration_frames}"
             )
-        gap = clip.timeline_in_frame - cursor
+        effective_clip = _bounded_clip_for_asset(clip, asset)
+        gap = effective_clip.timeline_in_frame - cursor
         if gap > 0:
             ET.SubElement(
                 playlist,
@@ -1353,33 +1379,35 @@ def _append_playlist(
                     profile.fps_den,
                 ),
             )
+        source_in = max(0, int(effective_clip.source_in_frame))
+        source_out = source_in + max(1, int(effective_clip.duration_frames)) - 1
         entry = ET.SubElement(
             playlist,
             "entry",
-            producer=producers[clip.asset_id],
+            producer=producers[effective_clip.asset_id],
             **{
                 "in": frames_to_mlt_timecode(
-                    clip.source_in_frame,
+                    source_in,
                     profile.fps_num,
                     profile.fps_den,
                 ),
                 "out": frames_to_mlt_timecode(
-                    clip.source_in_frame + clip.duration_frames - 1,
+                    source_out,
                     profile.fps_num,
                     profile.fps_den,
                 ),
             },
         )
-        _property(entry, "kdenlive:id", kdenlive_ids[clip.asset_id])
+        _property(entry, "kdenlive:id", kdenlive_ids[effective_clip.asset_id])
         _append_clip_filters(
             entry,
-            clip,
+            effective_clip,
             profile,
             kind=kind,
             filter_ids=filter_ids,
             asset=asset,
         )
-        cursor = clip.timeline_in_frame + clip.duration_frames
+        cursor = effective_clip.timeline_in_frame + effective_clip.duration_frames
 
 
 def _sorted_clips(clips: list[KdenliveClipItem]) -> list[KdenliveClipItem]:

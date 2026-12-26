@@ -20,8 +20,8 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlparse
 
-from .contracts import write_json_atomic
-from .ffmpeg import probe_media, probe_webm_has_alpha
+from .contracts import safe_area_for, write_json_atomic
+from .ffmpeg import probe_webm_has_alpha
 from .kdenlive import load_kdenlive_asset_metadata, validate_kdenlive_file
 from .scene_map import load_scene_map
 from .workspace import resolve_project_root, uses_dados_layout, write_text_atomic
@@ -1223,11 +1223,14 @@ def _spatial_zone_for_mograph(
 ) -> str:
     meta = asset.get("meta")
     meta_dict = meta if isinstance(meta, dict) else {}
+    # Prefer the concrete resolved dock/position over coarse screen_zone
+    # bands (e.g. screen_zone="top" + dock="top_right" must not be treated
+    # as the full top strip and collide with a top_left PiP).
     candidates = (
-        asset.get("screen_zone"),
-        meta_dict.get("screen_zone"),
         meta_dict.get("dock"),
         meta_dict.get("position"),
+        asset.get("screen_zone"),
+        meta_dict.get("screen_zone"),
     )
     for raw in candidates:
         zone = str(raw or "").strip().casefold().replace("-", "_")
@@ -2044,7 +2047,14 @@ def _dialogue_a1_duration_seconds(
             if not candidate.is_file():
                 continue
             try:
-                duration = _float_or_none(probe_media(candidate).duration_sec)
+                _size, _file_hash, cached_probe = (
+                    load_kdenlive_asset_metadata(candidate)
+                )
+                duration = (
+                    _float_or_none(cached_probe.duration_sec)
+                    if cached_probe is not None
+                    else None
+                )
             except Exception:  # noqa: BLE001 - unreadable wav is a clean skip
                 duration = None
             if duration is not None and duration > 0:
@@ -2749,6 +2759,371 @@ def _check_timeline_sync(
         "sync_warnings": sync_warnings,
     }
 
+
+def _pre_finalize_time_seconds(raw: Any, fps: float) -> float | None:
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    if re.fullmatch(r"[+-]?\d+(?:\.\d+)?", text):
+        try:
+            number = float(text)
+        except ValueError:
+            return None
+        return number if math.isfinite(number) else None
+    frames = _parse_mlt_timecode_frames(text, fps)
+    if frames is None:
+        return None
+    return frames / fps if fps > 0.0 else None
+
+
+def _pre_finalize_safe_area_comments(root: ET.Element) -> list[str]:
+    comments: list[str] = []
+    seen: set[str] = set()
+    for element in root.iter():
+        for prop in element.findall("property"):
+            if prop.get("name") != "kdenlive:sequenceproperties.guides":
+                continue
+            raw = (prop.text or "").strip()
+            if not raw:
+                continue
+            try:
+                guides = json.loads(raw)
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(guides, list):
+                continue
+            for guide in guides:
+                if not isinstance(guide, dict):
+                    continue
+                comment = str(guide.get("comment") or "").strip()
+                if "safe_area" not in comment or comment in seen:
+                    continue
+                seen.add(comment)
+                comments.append(comment)
+    return comments
+
+
+def _pre_finalize_orientation_errors(
+    root: ET.Element,
+    kdenlive: Path,
+) -> list[str]:
+    profile = root.find("profile")
+    if profile is None:
+        return []
+    try:
+        width = int(profile.get("width") or 0)
+        height = int(profile.get("height") or 0)
+    except (TypeError, ValueError):
+        return []
+    if width <= 0 or height <= 0:
+        return []
+    lowered_hint = f"{kdenlive} {kdenlive.name}".casefold()
+    reasons: list[str] = []
+    if "16x9" in lowered_hint and width < height:
+        reasons.append(
+            f"nome indica 16x9 mas profile é {width}x{height}"
+        )
+    if "9x16" in lowered_hint and width > height:
+        reasons.append(
+            f"nome indica 9x16 mas profile é {width}x{height}"
+        )
+    expected_aspect = (
+        "landscape_16_9"
+        if width > height
+        else "portrait_9_16"
+        if height > width
+        else "square_1_1"
+    )
+    expected_margins: tuple[int, int, int, int] | None = None
+    try:
+        safe_spec = safe_area_for(expected_aspect)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        safe_spec = None
+    if safe_spec is not None:
+        expected_margins = (
+            int(safe_spec.top_px),
+            int(safe_spec.bottom_px),
+            int(safe_spec.left_px),
+            int(safe_spec.right_px),
+        )
+    for comment in _pre_finalize_safe_area_comments(root):
+        match = re.search(
+            r"safe_area\s+(\S+)(?:\s+(\d+)\s*/\s*(\d+)\s*/\s*(\d+)\s*/\s*(\d+))?",
+            comment,
+        )
+        if match is None:
+            continue
+        guide_aspect = match.group(1)
+        if guide_aspect != expected_aspect:
+            reasons.append(
+                f"safe_area {guide_aspect} diverge do profile "
+                f"{width}x{height} ({expected_aspect})"
+            )
+        if match.group(2) is not None and expected_margins is not None:
+            actual_margins = tuple(
+                int(match.group(index)) for index in range(2, 6)
+            )
+            if actual_margins != expected_margins:
+                reasons.append(
+                    f"safe_area {actual_margins} diverge de "
+                    f"{expected_margins} para {expected_aspect}"
+                )
+    if not reasons:
+        return []
+    return ["orientation_mismatch: " + "; ".join(reasons)]
+
+
+def _pre_finalize_entry_exceeds_errors(
+    root: ET.Element,
+    fps: float,
+) -> list[str]:
+    producer_map: dict[str, ET.Element] = {}
+    for tag in ("chain", "producer"):
+        for element in root.iter(tag):
+            element_id = str(element.get("id") or "")
+            if element_id and element_id not in producer_map:
+                producer_map[element_id] = element
+    if not producer_map:
+        return []
+    errors: set[str] = set()
+    for entry in root.iter("entry"):
+        producer_id = str(entry.get("producer") or "")
+        producer = producer_map.get(producer_id)
+        if producer is None:
+            continue
+        entry_out_raw = str(entry.get("out") or "").strip()
+        if not entry_out_raw:
+            continue
+        producer_out_raw = str(producer.get("out") or "").strip()
+        if producer_out_raw:
+            entry_out = _pre_finalize_time_seconds(entry_out_raw, fps)
+            producer_out = _pre_finalize_time_seconds(producer_out_raw, fps)
+            if (
+                entry_out is not None
+                and producer_out is not None
+                and entry_out > producer_out + 1e-6
+            ):
+                errors.add(
+                    "entry_exceeds_producer_out:"
+                    f"producer={producer_id}:"
+                    f"entry_out={entry_out_raw}:"
+                    f"producer_out={producer_out_raw}"
+                )
+            continue
+        length_frames = _producer_length_frames(producer, fps)
+        entry_out_frames = _parse_mlt_timecode_frames(entry_out_raw, fps)
+        if (
+            length_frames is not None
+            and entry_out_frames is not None
+            and entry_out_frames >= length_frames
+        ):
+            errors.add(
+                "entry_exceeds_producer_out:"
+                f"producer={producer_id}:"
+                f"entry_out={entry_out_raw}:"
+                f"length_frames={length_frames}"
+            )
+    return sorted(errors)
+
+
+def _pre_finalize_v4_pip_errors(
+    root: ET.Element,
+) -> tuple[list[str], list[str]]:
+    elements_by_id: dict[str, ET.Element] = {}
+    for tag in ("tractor", "playlist", "chain", "producer"):
+        for element in root.iter(tag):
+            element_id = str(element.get("id") or "")
+            if element_id and element_id not in elements_by_id:
+                elements_by_id[element_id] = element
+    pip_tractors: list[ET.Element] = []
+    for tractor in root.iter("tractor"):
+        name = _property_text(tractor, "kdenlive:track_name").strip().casefold()
+        if not name:
+            continue
+        is_pip_name = (
+            ("pip" in name and ("v4" in name or name.startswith("pip")))
+            or (name.startswith("v4") and "motion" not in name and "mograph" not in name)
+        )
+        if is_pip_name:
+            pip_tractors.append(tractor)
+    fade_errors: set[str] = set()
+    crop_errors: set[str] = set()
+    for tractor in pip_tractors:
+        track_id = str(tractor.get("id") or "v4_pip")
+        playlists: list[ET.Element] = []
+        for track in tractor.findall("track"):
+            target_id = str(track.get("producer") or "")
+            target = elements_by_id.get(target_id)
+            if target is None:
+                continue
+            if target.tag == "playlist":
+                playlists.append(target)
+            elif target.tag == "tractor":
+                for nested_track in target.findall("track"):
+                    nested = elements_by_id.get(str(nested_track.get("producer") or ""))
+                    if nested is not None and nested.tag == "playlist":
+                        playlists.append(nested)
+        entries: list[ET.Element] = []
+        for playlist in playlists:
+            entries.extend(playlist.findall("entry"))
+        if not entries:
+            continue
+        missing_crop_entries = 0
+        for entry in entries:
+            filters = entry.findall("filter")
+            identities: list[tuple[str, str]] = []
+            for filter_element in filters:
+                service = _xml_filter_property(filter_element, "mlt_service").strip().casefold()
+                kdenlive_id = _xml_filter_property(filter_element, "kdenlive_id").strip().casefold()
+                identity = kdenlive_id or service
+                identities.append((identity, service))
+            fade_index: int | None = None
+            fade_id = ""
+            drawbox_index: int | None = None
+            drawbox_id = ""
+            has_crop = False
+            for index, (identity, service) in enumerate(identities):
+                if identity in {"fade_from_black", "fade_to_black"} and fade_index is None:
+                    fade_index = index
+                    fade_id = identity
+                if (
+                    identity == "avfilter.drawbox" or service == "avfilter.drawbox"
+                ) and drawbox_index is None:
+                    drawbox_index = index
+                    drawbox_id = identity or service
+                if identity in {"avfilter.crop", "crop"} or "avfilter.crop" in service:
+                    has_crop = True
+            if (
+                fade_index is not None
+                and drawbox_index is not None
+                and fade_index < drawbox_index
+            ):
+                fade_errors.add(
+                    "pip_fade_before_drawbox:"
+                    f"track={track_id}:filter={fade_id}:before={drawbox_id}"
+                )
+            if not has_crop:
+                missing_crop_entries += 1
+        if missing_crop_entries > 0:
+            crop_errors.add(
+                f"v4_crop_missing:track={track_id}:entries={missing_crop_entries}"
+            )
+    return sorted(fade_errors), sorted(crop_errors)
+
+
+def validate_pre_finalize(
+    kdenlive_path: Path | str,
+    job_state: Path | str | dict[str, Any] | Any | None = None,
+    *,
+    output_dir: Path | str | None = None,
+    parsed_root: ET.Element | None = None,
+) -> dict[str, Any]:
+    """Fast pure XML/JSON structural validation before QA sheet/thumbnails.
+
+    Checks ``orientation_mismatch``, ``entry_exceeds_producer_out``,
+    ``pip_fade_before_drawbox``, ``v4_crop_missing`` and spatial
+    collisions without invoking FFmpeg or melt. Never raises for
+    validation failures; returns ``ok=False`` and ``errors`` instead.
+    """
+    kdenlive = Path(kdenlive_path).expanduser()
+    try:
+        kdenlive = kdenlive.resolve()
+    except OSError:
+        pass
+    errors: list[str] = []
+    warnings: list[str] = []
+    checks: dict[str, list[str]] = {
+        "orientation_mismatch": [],
+        "entry_exceeds_producer_out": [],
+        "pip_fade_before_drawbox": [],
+        "v4_crop_missing": [],
+        "spatial_collisions": [],
+    }
+    job: dict[str, Any] = {}
+    job_path: Path | None = None
+    if hasattr(job_state, "model_dump"):
+        try:
+            dumped = job_state.model_dump(mode="json")
+        except TypeError:
+            dumped = job_state.model_dump()
+        if isinstance(dumped, dict):
+            job = dumped
+    elif isinstance(job_state, dict):
+        job = dict(job_state)
+    elif job_state is not None and str(job_state).strip():
+        candidate = Path(job_state).expanduser()
+        try:
+            candidate = candidate.resolve()
+        except OSError:
+            pass
+        job_path = candidate
+        try:
+            job = _load_json_object(candidate)
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            errors.append(f"job_state_unreadable: {exc}")
+    root = parsed_root
+    if root is None:
+        if not kdenlive.is_file():
+            errors.append(f"kdenlive_missing: {kdenlive}")
+        else:
+            try:
+                root = ET.parse(kdenlive).getroot()
+            except (ET.ParseError, OSError) as exc:
+                errors.append(f"invalid_kdenlive_xml: {exc}")
+                root = None
+    if root is not None:
+        checks["orientation_mismatch"] = _pre_finalize_orientation_errors(
+            root,
+            kdenlive,
+        )
+        fps = _profile_fps(root)
+        checks["entry_exceeds_producer_out"] = _pre_finalize_entry_exceeds_errors(
+            root,
+            fps,
+        )
+        (
+            checks["pip_fade_before_drawbox"],
+            checks["v4_crop_missing"],
+        ) = _pre_finalize_v4_pip_errors(root)
+        bases: list[Path] = []
+        if job_path is not None:
+            bases.extend([resolve_project_root(job_path), job_path.parent])
+        bases.append(kdenlive.parent)
+        if output_dir is not None and str(output_dir).strip():
+            bases.append(Path(output_dir).expanduser().resolve())
+        bases = list(dict.fromkeys(bases))
+        try:
+            collisions = check_spatial_collisions(
+                job if job else job_state,
+                root,
+                bases=bases,
+            )
+        except Exception as exc:  # noqa: BLE001 - structural check stays fail-closed
+            collisions = [f"spatial_collision_check_failed:{type(exc).__name__}"]
+        checks["spatial_collisions"] = list(collisions)
+        if collisions:
+            warnings.extend(collisions)
+    for key in (
+        "orientation_mismatch",
+        "entry_exceeds_producer_out",
+        "pip_fade_before_drawbox",
+        "v4_crop_missing",
+    ):
+        errors.extend(checks[key])
+    errors.extend(checks["spatial_collisions"])
+    return {
+        "ok": not errors,
+        "kdenlive_path": str(kdenlive),
+        "job_state_path": str(job_path) if job_path is not None else "",
+        "errors": errors,
+        "warnings": warnings,
+        "checks": checks,
+        "orientation_mismatch": list(checks["orientation_mismatch"]),
+        "entry_exceeds_producer_out": list(checks["entry_exceeds_producer_out"]),
+        "pip_fade_before_drawbox": list(checks["pip_fade_before_drawbox"]),
+        "v4_crop_missing": list(checks["v4_crop_missing"]),
+        "spatial_collisions": list(checks["spatial_collisions"]),
+    }
 
 def validate_final_project(
     kdenlive_path: Path,

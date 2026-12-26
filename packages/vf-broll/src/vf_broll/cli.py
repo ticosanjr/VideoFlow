@@ -63,6 +63,18 @@ def _add_common_search_args(
     parser.add_argument("--no-cache", action="store_true")
     parser.add_argument("--shared-cache-dir", default="")
     parser.add_argument(
+        "--shared-catalog",
+        "--shared-broll-catalog",
+        dest="shared_catalog",
+        default="",
+        help="catálogo B-roll compartilhado para reutilizar candidatos locais",
+    )
+    parser.add_argument(
+        "--offline",
+        action="store_true",
+        help="zero chamadas HTTP; usa Vault/catálogo/pool local",
+    )
+    parser.add_argument(
         "--source-mode",
         choices=(
             "vault_first",
@@ -228,6 +240,12 @@ def main(argv: list[str] | None = None) -> int:
         help="prepara mídia e grava manifests/broll.json sem compilar .kdenlive",
     )
     apply_parser.add_argument("--shared-cache-dir", default="")
+    apply_parser.add_argument(
+        "--shared-catalog",
+        "--shared-broll-catalog",
+        dest="shared_catalog",
+        default="",
+    )
     apply_parser.add_argument("--vault-data-dir", default="")
     apply_parser.add_argument("--reject-synthetic-media", action="store_true")
     apply_parser.add_argument(
@@ -343,6 +361,8 @@ def main(argv: list[str] | None = None) -> int:
                 cooldown_window=args.cooldown_window,
                 vault_data_dir=args.vault_data_dir,
                 use_vault_broll=args.use_vault_broll,
+                shared_broll_catalog_path=args.shared_catalog,
+                offline=bool(args.offline),
             )
         )
     if args.command == "locate-phrase":
@@ -405,6 +425,8 @@ def main(argv: list[str] | None = None) -> int:
                 cooldown_window=args.cooldown_window,
                 vault_data_dir=args.vault_data_dir,
                 use_vault_broll=args.use_vault_broll,
+                shared_broll_catalog_path=args.shared_catalog,
+                offline=bool(args.offline),
             )
         )
     if args.command == "apply":
@@ -442,6 +464,7 @@ def main(argv: list[str] | None = None) -> int:
                 ingest_external_to_vault=bool(args.ingest_external_to_vault),
                 defer_compile=bool(args.defer_compile),
                 reject_synthetic_media=bool(args.reject_synthetic_media),
+                shared_broll_catalog_path=args.shared_catalog,
             )
         )
     if args.command == "render":

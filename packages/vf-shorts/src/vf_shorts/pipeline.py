@@ -134,7 +134,10 @@ def _shorts_prepared_broll_cache_dir(
         return None
     if shared_cache_dir is not None and str(shared_cache_dir).strip():
         return Path(shared_cache_dir).expanduser() / "prepared_broll"
-    env_cache = os.environ.get("VF_STUDIO_CACHE_DIR", "").strip()
+    env_cache = (
+        os.environ.get("VF_SHARED_CACHE_DIR", "").strip()
+        or os.environ.get("VF_STUDIO_CACHE_DIR", "").strip()
+    )
     if env_cache:
         return Path(env_cache).expanduser() / "prepared_broll"
     env_pool = os.environ.get("VF_STUDIO_MEDIA_POOL_DIR", "").strip()
@@ -1891,14 +1894,23 @@ def _preview_video_encoder_args_cached(
     except Exception:  # noqa: BLE001 - fallback to CPU encoder
         nvenc_probe = None
     if nvenc_probe is not None and nvenc_probe.available:
-        return tuple(nvenc_args(nvenc_probe, quality="preview"))
+        return tuple(
+            nvenc_args(
+                nvenc_probe,
+                quality="preview",
+                preset="p3",
+                cq=20,
+            )
+        )
     return (
         "-c:v",
         "libx264",
         "-preset",
         "ultrafast",
         "-crf",
-        "22",
+        "20",
+        "-threads",
+        "2",
         "-pix_fmt",
         "yuv420p",
     )
@@ -3601,10 +3613,17 @@ def _rotating_bottom_clips(
             [_prepare_path(indexed_paths[0])] if indexed_paths else []
         )
     else:
+        try:
+            _nvenc_active = bool(probe_nvenc().available)
+        except Exception:  # noqa: BLE001 - CPU fallback concurrency
+            _nvenc_active = False
+        _worker_cap = (
+            2 if _nvenc_active else max(1, min(4, os.cpu_count() or 1))
+        )
         prepared_results = run_parallel_ordered(
             indexed_paths,
             _prepare_path,
-            limit=3,
+            limit=max(1, min(_worker_cap, len(indexed_paths))),
         )
     for path, entry, local_warnings in prepared_results:
         prepared[path] = entry

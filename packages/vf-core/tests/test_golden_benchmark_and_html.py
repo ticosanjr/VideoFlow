@@ -267,6 +267,120 @@ def test_golden_reference_ignores_removed_retakes_and_normalizes_tokens() -> Non
     assert retake_metrics.words_lost_samples == []
 
 
+def test_golden_ignores_covered_retake_paraphrase_terms_within_20s() -> None:
+    golden = GoldenReferenceSpec(
+        video_name="video.mp4",
+        expected_words=[
+            "metodologia",
+            "moderna",
+            "resultado",
+            "final",
+        ],
+        max_words_lost_conservative=0,
+        max_words_lost_aggressive=0,
+    )
+    covered = evaluate_decup_against_golden(
+        _transcript(
+            ["metodologias", "modernas", "resultado", "final"],
+            edited_duration=8.0,
+        ),
+        golden=golden,
+        envelope=_envelope([-20.0] * 50),
+        profile="balanced",
+    )
+    assert covered.lost_words == 0
+    assert covered.words_lost_samples == []
+    assert covered.passed is True
+
+    unique_lost = evaluate_decup_against_golden(
+        _transcript(
+            ["metodologias", "final"],
+            edited_duration=4.0,
+        ),
+        golden=GoldenReferenceSpec(
+            video_name="video.mp4",
+            expected_words=[
+                "metodologia",
+                "palavraexclusiva",
+                "final",
+            ],
+            max_words_lost_conservative=0,
+            max_words_lost_aggressive=0,
+        ),
+        envelope=_envelope([-20.0] * 50),
+        profile="balanced",
+    )
+    assert unique_lost.lost_words == 1
+    assert unique_lost.words_lost_samples == ["palavraexclusiva"]
+    assert "lost_words=1" in unique_lost.failure_reasons
+    assert unique_lost.passed is False
+
+
+def test_golden_paraphrase_coverage_respects_20s_window() -> None:
+    def _timed_transcript(times: list[tuple[str, float, float]]) -> EditedTranscript:
+        words = [
+            EditedWord(
+                word=word,
+                edited_start_sec=start,
+                edited_end_sec=end,
+                source_start_sec=start,
+                source_end_sec=end,
+                clip_id="clip_0",
+            )
+            for word, start, end in times
+        ]
+        return EditedTranscript(
+            origin="vf_cut",
+            source_video="video.mp4",
+            fps_num=30,
+            fps_den=1,
+            width=1920,
+            height=1080,
+            edited_duration_sec=max(end for _word, _start, end in times),
+            sentences=[
+                EditedSentence(
+                    id=0,
+                    clip_id="clip_0",
+                    edited_start_sec=0.0,
+                    edited_end_sec=max(
+                        end for _word, _start, end in times
+                    ),
+                    source_start_sec=0.0,
+                    source_end_sec=max(
+                        end for _word, _start, end in times
+                    ),
+                    text=" ".join(word for word, _start, _end in times),
+                    words=words,
+                )
+            ],
+        )
+
+    golden = GoldenReferenceSpec(
+        video_name="video.mp4",
+        expected_words=["analises", "final"],
+        max_words_lost_conservative=0,
+        max_words_lost_aggressive=0,
+    )
+    nearby = evaluate_decup_against_golden(
+        _timed_transcript([("analise", 1.0, 2.0), ("final", 5.0, 6.0)]),
+        golden=golden,
+        envelope=_envelope([-20.0] * 50),
+        profile="balanced",
+    )
+    assert nearby.lost_words == 0
+    assert nearby.passed is True
+
+    distant = evaluate_decup_against_golden(
+        _timed_transcript([("analise", 1.0, 2.0), ("final", 51.0, 52.0)]),
+        golden=golden,
+        envelope=_envelope([-20.0] * 50),
+        profile="balanced",
+    )
+    assert distant.lost_words == 1
+    assert distant.words_lost_samples == ["analises"]
+    assert distant.passed is False
+
+
 def test_golden_residual_silence_threshold_matches_noise_floor_gate() -> None:
     transcript = _transcript(["ola"], edited_duration=0.61)
     golden = GoldenReferenceSpec(

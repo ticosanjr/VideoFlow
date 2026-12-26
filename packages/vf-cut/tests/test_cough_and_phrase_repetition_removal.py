@@ -6,7 +6,14 @@ import numpy as np
 from vf_core.decup_guards import detect_phrase_repetitions
 
 from vf_cut import asr
-from vf_cut.models import SAMPLE_RATE, AtomicClip, CutSegment, MediaInfo, Word
+from vf_cut.models import (
+    SAMPLE_RATE,
+    AtomicClip,
+    CutSegment,
+    MediaInfo,
+    ResidualRepetition,
+    Word,
+)
 from vf_cut.planner_build import (
     _apply_unaligned_acoustic_burst_guard_cut,
     _auto_apply_safe_actions,
@@ -341,3 +348,138 @@ def test_long_non_speech_audio_is_preserved() -> None:
         long_non_speech.start_sample,
         long_non_speech.end_sample,
     ) > int(3.0 * SAMPLE_RATE)
+
+
+def test_pure_stutter_clip6_is_auto_discarded_without_review_flag() -> None:
+    media = _media(duration=8.0)
+    rms = np.full(800, -20.0)
+    first = _clip(
+        1,
+        "ola pessoal bem vindos ao canal hoje",
+        0.2,
+        duration=2.0,
+    )
+    stutter = _clip(6, "E, E, E, E, E, E, E...", 2.6, duration=1.0)
+    last = _clip(
+        2,
+        "no final vamos comparar os resultados completos",
+        4.2,
+        duration=2.0,
+    )
+    build = _apply_auto(media, [first, stutter, last], rms)
+    assert 6 in build.plan.dropped_clip_ids
+    assert not any(
+        flag.kind == "internal_stutter" and 6 in flag.clip_ids
+        for flag in build.plan.review_flags
+    )
+    assert _covered_samples(
+        build.plan.segments,
+        stutter.start_sample,
+        stutter.end_sample,
+    ) == 0
+
+
+def test_low_coverage_unique_content_is_never_auto_discarded() -> None:
+    media = _media(duration=10.0)
+    rms = np.full(1000, -20.0)
+    keep = _clip(
+        70,
+        "resultado diferente do projeto novo agora",
+        0.2,
+        duration=2.0,
+    )
+    for clip_id in (71, 94):
+        unique = _clip(
+            clip_id,
+            "planejamento estrategico sustentavel operacional completo",
+            3.0,
+            duration=2.5,
+        )
+        build = _build_clip_plan(
+            media=media,
+            clips=[keep, unique],
+            rms_db_10ms=rms,
+        )
+        build.plan = build.plan.model_copy(
+            update={
+                "residual_repetitions": [
+                    ResidualRepetition(
+                        kind="boundary_overlap",
+                        sentence_ids=[clip_id, 70],
+                        snippet="stub",
+                        similarity=0.9,
+                        suggested_action={"drop_clip_ids": [clip_id]},
+                    )
+                ]
+            }
+        )
+        applied = _auto_apply_safe_actions(
+            build,
+            build_kwargs={
+                "media": media,
+                "clips": [keep, unique],
+                "rms_db_10ms": rms,
+            },
+            base_drop=[],
+            base_trims=[],
+        )
+        assert clip_id not in applied.plan.dropped_clip_ids
+        assert applied.plan.destructive_drop_warnings == []
+        assert not any(
+            str(item.get("warning", "")).endswith(
+                "destructive_drop_unconfirmed"
+            )
+            for item in applied.plan.auto_applied_actions
+        )
+
+
+def test_final_silence_guard_keeps_zero_residual_over_600ms() -> None:
+    from vf_core.golden_benchmark import _detect_residual_silences
+
+    media = _media(duration=8.0)
+    words = [
+        Word(
+            index=0,
+            text="alfa",
+            start_sample=int(0.40 * SAMPLE_RATE),
+            end_sample=int(0.60 * SAMPLE_RATE),
+        ),
+        Word(
+            index=1,
+            text="beta",
+            start_sample=int(2.40 * SAMPLE_RATE),
+            end_sample=int(2.60 * SAMPLE_RATE),
+        ),
+    ]
+    clip = AtomicClip(
+        clip_id=1,
+        kind="speech",
+        start_sample=0,
+        end_sample=int(4.0 * SAMPLE_RATE),
+        peak_db=-10.0,
+        text="alfa beta",
+        flags=[],
+        words=words,
+        vad_speech_prob=0.9,
+    )
+    rms = np.full(800, -20.0)
+    rms[60:240] = -70.0
+    build = _build_clip_plan(
+        media=media,
+        clips=[clip],
+        rms_db_10ms=rms,
+    )
+    edited: list[float] = []
+    for segment in build.plan.segments:
+        start_bin = int(segment.audio_source_in_sample) // 480
+        end_bin = -(-int(segment.audio_source_out_sample) // 480)
+        edited.extend(-70.0 if value < -42.0 else float(value) for value in rms[start_bin:end_bin])
+    count, max_ms, _missing = _detect_residual_silences(
+        edited,
+        hop_ms=10,
+        threshold_db=-42.0,
+        max_residual_silence_ms=600,
+        inclusive_limit=False,
+    )
+    assert count == 0
+    assert max_ms <= 550

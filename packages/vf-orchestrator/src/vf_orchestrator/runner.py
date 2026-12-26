@@ -14,6 +14,7 @@ import json
 import math
 import os
 import shutil
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -45,7 +46,7 @@ from vf_core.contracts import (
     write_json_atomic,
 )
 from vf_core.decup_protocol import DecupHealth, DecupRequest, DecupResult
-from vf_core.edit_plan import EditPlan, validate_edit_plan
+from vf_core.edit_plan import EditPlan
 from vf_core.env import load_workspace_env, user_env_path
 from vf_core.envelope import (
     BaseTimeline,
@@ -82,7 +83,7 @@ from vf_core.qa_sheet import (
 )
 from vf_core.recipe_spec import RecipeSpec, RecipeSpecError, load_recipe_spec
 from vf_core.scene_map import build_scene_map_cached
-from vf_core.validator import validate_final_project
+from vf_core.validator import validate_final_project, validate_pre_finalize
 from vf_core.vault_client import VaultAdapter, resolve_vault_data_dir
 from vf_core.video_cache import (
     compute_video_fingerprint,
@@ -109,13 +110,17 @@ from .models import (
 from .plan_translator import (
     _KEYS_DOCK,
     _KEYS_SFX_CATEGORY,
+    DEFAULT_MIN_FREE_GB_REAL,
+    DEFAULT_MIN_FREE_GB_SYNTHETIC,
     is_dark_broll_recipe,
+    preflight_studio_run,
     recipe_full_broll_coverage,
     resolve_mograph_template,
     to_audio_payload,
     to_broll_payload,
     to_captions_payload,
     to_mograph_payload,
+    validate_plan_preflight,
 )
 
 WorkerRunner = Callable[..., dict[str, Any]]
@@ -275,6 +280,24 @@ _DECUP_ENGINE_FIX_HINT = (
 )
 _DISK_FREE_MIN_GB = 5.0
 _DISK_SPACE_FIX_HINT = "Libere espaço ou execute videoflow.bat clean"
+STAGE_TIMEOUT_DEFAULTS_SEC: dict[str, float] = {
+    "decup": 600.0,
+    "plan": 180.0,
+    "broll": 180.0,
+    "mograph": 180.0,
+    "audio": 90.0,
+    "captions": 90.0,
+    "shorts": 90.0,
+    "finalize": 90.0,
+}
+STAGE_TIMEOUTS_SEC = STAGE_TIMEOUT_DEFAULTS_SEC
+_STAGE_TIMEOUT_DEFAULT_SEC = STAGE_TIMEOUT_DEFAULTS_SEC
+_BROLL_API_KEY_ENV_VARS: dict[str, str] = {
+    "pexels": "PEXELS_API_KEY",
+    "pixabay": "PIXABAY_API_KEY",
+    "unsplash": "UNSPLASH_ACCESS_KEY",
+    "coverr": "COVERR_API_KEY",
+}
 _BROLL_API_PROVIDERS = ("pexels", "pixabay", "unsplash", "coverr")
 _BROLL_API_NAMES = (
     "pexels",
@@ -906,6 +929,205 @@ def _broll_candidate_kind(
     if default_kind in {"video", "image"}:
         return default_kind
     return "video"
+
+
+def _vault_has_real_broll_assets(
+    vault_data_dir: str | Path | None,
+) -> bool:
+    """True when the Vault has at least one approved non-fixture B-roll."""
+    resolved = resolve_vault_data_dir(vault_data_dir)
+    db_path = Path(resolved) / "broll.db"
+    if not db_path.is_file():
+        return False
+    try:
+        with sqlite3.connect(
+            f"file:{db_path.as_posix()}?mode=ro",
+            uri=True,
+        ) as connection:
+            rows = connection.execute(
+                "SELECT source_type, file_path, title FROM assets "
+                "WHERE status = 'approved' "
+                "AND media_type IN ('video', 'image') "
+                "ORDER BY id ASC LIMIT 64"
+            ).fetchall()
+    except sqlite3.Error:
+        return False
+    for row in rows:
+        payload = {
+            "source_type": str(row[0] or ""),
+            "file_path": str(row[1] or ""),
+            "local_path": str(row[1] or ""),
+            "title": str(row[2] or ""),
+        }
+        if not _is_synthetic_broll_payload(payload):
+            return True
+    return False
+
+
+def _vault_asset_is_active(
+    vault_data_dir: str | Path | None,
+    asset_id: int,
+) -> bool:
+    """True only for an approved, non-synthetic asset in the active Vault."""
+    if int(asset_id) <= 0:
+        return False
+    resolved = resolve_vault_data_dir(vault_data_dir)
+    db_path = Path(resolved) / "broll.db"
+    if not db_path.is_file():
+        return False
+    try:
+        with sqlite3.connect(
+            f"file:{db_path.as_posix()}?mode=ro",
+            uri=True,
+        ) as connection:
+            row = connection.execute(
+                "SELECT status, source_type, file_path, title "
+                "FROM assets WHERE id = ?",
+                (int(asset_id),),
+            ).fetchone()
+    except sqlite3.Error:
+        return False
+    if row is None or str(row[0] or "").strip().casefold() != "approved":
+        return False
+    payload = {
+        "source_type": str(row[1] or ""),
+        "file_path": str(row[2] or ""),
+        "local_path": str(row[2] or ""),
+        "title": str(row[3] or ""),
+    }
+    return not _is_synthetic_broll_payload(payload)
+
+
+def _iter_shared_catalog_entries(payload: Any) -> list[dict[str, Any]]:
+    entries: list[dict[str, Any]] = []
+
+    def _collect(value: Any) -> None:
+        if isinstance(value, Mapping):
+            for key in ("candidates", "items", "results"):
+                if isinstance(value.get(key), (Mapping, list, tuple)):
+                    _collect(value.get(key))
+            if any(
+                key in value
+                for key in ("local_path", "download_url", "file_path")
+            ) and (
+                "candidate_id" in value
+                or "kind" in value
+                or "query" in value
+            ):
+                entries.append(dict(value))
+                return
+            for key, item in value.items():
+                if not isinstance(item, Mapping):
+                    continue
+                if str(key) in {"filter_stats", "queries", "query"}:
+                    continue
+                entry = dict(item)
+                entry.setdefault("candidate_id", str(key))
+                if any(
+                    field in entry
+                    for field in (
+                        "local_path",
+                        "download_url",
+                        "file_path",
+                        "kind",
+                    )
+                ):
+                    entries.append(entry)
+        elif isinstance(value, (list, tuple)):
+            for item in value:
+                if isinstance(item, Mapping):
+                    _collect(item)
+
+    _collect(payload)
+    return entries
+
+
+def _shared_broll_catalog_has_real_media(
+    path: str | Path | None,
+) -> bool:
+    raw = str(path or "").strip()
+    if not raw:
+        return False
+    candidate = Path(raw).expanduser()
+    if not candidate.is_absolute():
+        candidate = (Path.cwd() / candidate).resolve()
+    else:
+        candidate = candidate.resolve()
+    if not candidate.is_file():
+        return False
+    try:
+        payload = json.loads(candidate.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return False
+    for entry in _iter_shared_catalog_entries(payload):
+        local_raw = str(
+            entry.get("local_path")
+            or entry.get("file_path")
+            or entry.get("download_url")
+            or ""
+        ).strip()
+        if not local_raw:
+            continue
+        local = Path(local_raw).expanduser()
+        if not local.is_absolute():
+            local = candidate.parent / local
+        try:
+            if not local.is_file() or local.stat().st_size <= 0:
+                continue
+        except OSError:
+            continue
+        payload_check = {
+            "source_type": str(entry.get("source_type") or ""),
+            "file_path": str(local),
+            "local_path": local_raw,
+            "title": str(entry.get("title") or ""),
+            "tags": list(entry.get("tags") or [])
+            if isinstance(entry.get("tags"), list)
+            else [],
+        }
+        if not _is_synthetic_broll_payload(payload_check):
+            return True
+    return False
+
+
+def _default_broll_pool_has_real_media() -> bool:
+    raw = os.environ.get("VF_BROLL_POOL_DIR", "").strip()
+    if raw:
+        roots = [Path(raw).expanduser()]
+    else:
+        media_pool = os.environ.get("VF_STUDIO_MEDIA_POOL_DIR", "").strip()
+        if media_pool:
+            roots = [
+                Path(media_pool).expanduser() / "broll",
+                Path(media_pool).expanduser(),
+            ]
+        else:
+            roots = [Path.home() / ".vf-studio" / "pool"]
+    extensions = {
+        *_VIDEO_EXTENSIONS,
+        ".jpg",
+        ".jpeg",
+        ".png",
+        ".webp",
+    }
+    for root in roots:
+        try:
+            if not root.is_dir():
+                continue
+            for path in sorted(root.rglob("*")):
+                try:
+                    if (
+                        path.is_file()
+                        and path.suffix.casefold() in extensions
+                        and path.stat().st_size > 0
+                        and not _is_synthetic_broll_path(path)
+                    ):
+                        return True
+                except OSError:
+                    continue
+        except OSError:
+            continue
+    return False
 
 
 class _BrollCandidateSelection:
@@ -1974,6 +2196,7 @@ class StudioRunner:
         worker_runner: WorkerRunner | None = None,
         runner: WorkerRunner | None = None,
         timeout_sec: float = 1800.0,
+        stage_timeouts_sec: Mapping[str, float] | None = None,
     ) -> None:
         self.workspace_root = (
             Path(workspace_root).expanduser().resolve()
@@ -1984,6 +2207,17 @@ class StudioRunner:
             worker_runner or runner or _default_worker_runner
         )
         self.timeout_sec = float(timeout_sec)
+        self.stage_timeouts_sec: dict[str, float] = {}
+        for raw_key, raw_value in (stage_timeouts_sec or {}).items():
+            key = str(raw_key or "").strip().casefold()
+            if not key or isinstance(raw_value, bool):
+                continue
+            try:
+                value = float(raw_value)
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(value) and value > 0.0:
+                self.stage_timeouts_sec[key] = value
         self._run_local = threading.local()
         self._catalog_enum_cache: dict[str, dict[str, Any]] = {}
         self._catalog_enum_cache_lock = threading.Lock()
@@ -2206,6 +2440,235 @@ class StudioRunner:
                 path = self.workspace_root / path
             env["VF_VAULT_DATA_DIR"] = str(path.resolve())
         return env
+
+    @staticmethod
+    def _worker_timing_label(command: Sequence[str]) -> str:
+        known = {
+            "vf-cut",
+            "vf-decup",
+            "vf-decupp",
+            "vf-broll",
+            "vf-mograph",
+            "vf-audio",
+            "vf-captions",
+            "vf-shorts",
+            "vf-vault",
+            "vf-planner",
+        }
+        worker = ""
+        subcommand = ""
+        worker_index = -1
+        parts = [str(item) for item in command]
+        for index, token in enumerate(parts):
+            name = Path(token).name
+            if name.casefold().endswith(".exe"):
+                name = name[:-4]
+            if name.casefold() in known:
+                worker = name.casefold().replace("-", "_")
+                worker_index = index
+                break
+        if worker_index >= 0:
+            for token in parts[worker_index + 1 :]:
+                if not token or token.startswith("-"):
+                    continue
+                subcommand = token.replace("-", "_")
+                break
+        return ".".join(item for item in (worker, subcommand) if item) or "worker"
+
+    def _resolve_stage_timeout_sec(
+        self,
+        spec: StudioRunSpec,
+        stage: str,
+    ) -> float:
+        key = str(stage or "").strip().casefold() or "worker"
+        default_candidates: list[float] = []
+        for mapping in (
+            STAGE_TIMEOUTS_SEC,
+            STAGE_TIMEOUT_DEFAULTS_SEC,
+            _STAGE_TIMEOUT_DEFAULT_SEC,
+        ):
+            if not isinstance(mapping, Mapping):
+                continue
+            raw_default = mapping.get(key)
+            if isinstance(raw_default, (int, float)) and not isinstance(
+                raw_default,
+                bool,
+            ):
+                parsed_default = float(raw_default)
+                if math.isfinite(parsed_default) and parsed_default > 0.0:
+                    default_candidates.append(parsed_default)
+        value = (
+            min(default_candidates)
+            if default_candidates
+            else float(self.timeout_sec)
+        )
+        env_key = f"VF_STAGE_TIMEOUT_{key.upper()}_SEC"
+        raw_env = str(os.environ.get(env_key, "") or "").strip()
+        if raw_env:
+            try:
+                parsed = float(raw_env)
+            except ValueError:
+                parsed = 0.0
+            if math.isfinite(parsed) and parsed > 0.0:
+                value = parsed
+        raw_json = str(
+            os.environ.get("VF_STAGE_TIMEOUTS_SEC", "") or ""
+        ).strip()
+        if raw_json:
+            try:
+                env_payload = json.loads(raw_json)
+            except (json.JSONDecodeError, TypeError, ValueError):
+                env_payload = None
+            if isinstance(env_payload, Mapping) and key in env_payload:
+                raw_value = env_payload.get(key)
+                if not isinstance(raw_value, bool):
+                    try:
+                        parsed = float(raw_value)
+                    except (TypeError, ValueError):
+                        parsed = 0.0
+                    if math.isfinite(parsed) and parsed > 0.0:
+                        value = parsed
+        spec_overrides = getattr(spec, "stage_timeouts_sec", None)
+        if isinstance(spec_overrides, Mapping):
+            for raw_key, raw_value in spec_overrides.items():
+                if str(raw_key or "").strip().casefold() != key:
+                    continue
+                if isinstance(raw_value, bool):
+                    continue
+                try:
+                    parsed = float(raw_value)
+                except (TypeError, ValueError):
+                    continue
+                if math.isfinite(parsed) and parsed > 0.0:
+                    value = parsed
+                break
+        if key in self.stage_timeouts_sec:
+            value = self.stage_timeouts_sec[key]
+        caps = [float(self.timeout_sec)]
+        spec_worker_timeout = getattr(spec, "worker_timeout_sec", None)
+        if (
+            isinstance(spec_worker_timeout, (int, float))
+            and not isinstance(spec_worker_timeout, bool)
+        ):
+            parsed_cap = float(spec_worker_timeout)
+            if math.isfinite(parsed_cap) and parsed_cap > 0.0:
+                caps.append(parsed_cap)
+        value = min([value, *caps])
+        return max(0.001, value)
+
+    @staticmethod
+    def _worker_timeout_failure(
+        stage: str,
+        timeout_sec: float,
+        *,
+        detail: str = "",
+    ) -> StageFailure:
+        stage_key = str(stage or "worker").strip().casefold()
+        timeout_value = round(max(0.001, float(timeout_sec)), 3)
+        message = detail or (
+            f"watchdog worker_timeout no estágio {stage_key} após "
+            f"{timeout_value:.3f}s"
+        )
+        return StageFailure(
+            stage_key,
+            "worker_timeout",
+            message,
+            details={
+                "stage": stage_key,
+                "timeout_sec": timeout_value,
+                "fix_hint": (
+                    f"Investigue o worker do estágio {stage_key} ou ajuste "
+                    "o timeout configurável desse estágio."
+                ),
+            },
+        )
+
+    @contextmanager
+    def _stage_watchdog(
+        self,
+        spec: StudioRunSpec,
+        stage: str,
+        *,
+        timing_sink: dict[str, float] | None = None,
+    ) -> Iterator[float]:
+        stage_key = str(stage or "").strip().casefold() or "worker"
+        timeout_sec = self._resolve_stage_timeout_sec(spec, stage_key)
+        previous_stage = getattr(self._run_local, "watchdog_stage", None)
+        previous_deadline = getattr(
+            self._run_local,
+            "watchdog_deadline",
+            None,
+        )
+        previous_timeout = getattr(
+            self._run_local,
+            "watchdog_timeout_sec",
+            None,
+        )
+        previous_sink = getattr(
+            self._run_local,
+            "watchdog_timing_sink",
+            None,
+        )
+        now = time.monotonic()
+        deadline = now + timeout_sec
+        if isinstance(previous_deadline, (int, float)):
+            deadline = min(deadline, float(previous_deadline))
+        self._run_local.watchdog_stage = stage_key
+        self._run_local.watchdog_timeout_sec = timeout_sec
+        self._run_local.watchdog_deadline = deadline
+        self._run_local.watchdog_timing_sink = timing_sink
+        try:
+            yield timeout_sec
+        finally:
+            self._run_local.watchdog_stage = previous_stage
+            self._run_local.watchdog_deadline = previous_deadline
+            self._run_local.watchdog_timeout_sec = previous_timeout
+            self._run_local.watchdog_timing_sink = previous_sink
+
+    def _invoke_with_watchdog(
+        self,
+        command: Sequence[str],
+        *,
+        timeout_sec: float,
+        env_extra: Mapping[str, str] | None,
+        stage: str,
+    ) -> dict[str, Any]:
+        if self.worker_runner is _default_worker_runner:
+            return _call_runner(
+                self.worker_runner,
+                command,
+                cwd=self.workspace_root,
+                timeout_sec=timeout_sec,
+                env_extra=env_extra,
+            )
+        result_box: dict[str, Any] = {}
+
+        def _run() -> None:
+            try:
+                result_box["payload"] = _call_runner(
+                    self.worker_runner,
+                    command,
+                    cwd=self.workspace_root,
+                    timeout_sec=timeout_sec,
+                    env_extra=env_extra,
+                )
+            except BaseException as exc:  # noqa: BLE001 - re-raised caller side
+                result_box["error"] = exc
+
+        thread = threading.Thread(
+            target=_run,
+            name=f"vf-watchdog-{stage or 'worker'}",
+            daemon=True,
+        )
+        thread.start()
+        thread.join(timeout_sec)
+        if thread.is_alive():
+            raise self._worker_timeout_failure(stage, timeout_sec)
+        if "error" in result_box:
+            raise result_box["error"]
+        if "payload" not in result_box:
+            raise _cli_bridge.WorkerBridgeError("invalid_worker_json")
+        return result_box["payload"]
 
     def _resolve_shared_video_cache_dir(
         self,
@@ -3229,6 +3692,26 @@ class StudioRunner:
             return shared
         return str(resolve_shared_media_pool("broll"))
 
+    def _append_broll_catalog_args(
+        self,
+        spec: StudioRunSpec,
+        command: list[str],
+        *,
+        include_offline: bool = True,
+    ) -> None:
+        raw = str(
+            getattr(spec, "shared_broll_catalog_path", "") or ""
+        ).strip()
+        if raw:
+            path = Path(raw).expanduser()
+            if not path.is_absolute():
+                path = (self.workspace_root / path).resolve()
+            else:
+                path = path.resolve()
+            command.extend(["--shared-catalog", str(path)])
+        if include_offline and bool(getattr(spec, "offline", False)):
+            command.append("--offline")
+
     def _audio_shared_cache_dir(self) -> str:
         shared = self._stage_shared_cache_root()
         if shared:
@@ -3629,7 +4112,22 @@ class StudioRunner:
             report.decup_engine = engine
             report.decup_profile = decup_profile
             report.channel_profile = profile.name
-            self._preflight_explicit_edit_plan(spec)
+            explicit_plan, explicit_recipe = (
+                self._load_explicit_plan_preflight_inputs(spec)
+            )
+            self._preflight_studio_environment(
+                spec,
+                resolved_output=resolved_output,
+                primary_path=primary_path,
+                explicit_plan=explicit_plan,
+                explicit_recipe=explicit_recipe,
+                report=report,
+            )
+            self._preflight_dark_broll_media(
+                spec,
+                profile,
+                normalized_inputs,
+            )
             stem = strip_final_suffix(primary_path.stem or "video")
             existing = self._find_existing_job_path(
                 resolved_output,
@@ -3661,266 +4159,196 @@ class StudioRunner:
                 progress_prefix = f"[{stage_index}/{total_stages}] {stage}..."
                 _emit_progress(quiet, f"{progress_prefix} inicio")
                 try:
-                    if stage in parallel_skip_stages:
-                        parallel_skip_stages.discard(stage)
-                        elapsed_parallel = round(
-                            time.perf_counter() - stage_started,
-                            3,
-                        )
-                        report.timings_sec[stage] = elapsed_parallel
-                        _emit_progress(
-                            quiet,
-                            f"{progress_prefix} ok ({elapsed_parallel:.2f}s)",
-                        )
-                        continue
-                    if stage != "decup" and current_job_path is None:
-                        raise StageFailure(
-                            stage,
-                            "job_state_missing",
-                            "job_state not found; run the decup stage first",
-                        )
-                    reusable = False
-                    if (
-                        current_job_path is not None
-                        and job is not None
-                        and self._stage_is_done(job, stage)
+                    with self._stage_watchdog(
+                        spec,
+                        stage,
+                        timing_sink=report.timings_sec,
                     ):
-                        if resume:
-                            reusable = (
-                                resume_chain_ok
-                                and self._resume_stage_valid(
-                                    spec=spec,
-                                    stage=stage,
-                                    job=job,
-                                    job_path=current_job_path,
-                                    layout=layout,
-                                    output_dir=resolved_output,
-                                    primary=primary_path,
-                                    previous_state=previous_state,
-                                )
+                        if stage in parallel_skip_stages:
+                            parallel_skip_stages.discard(stage)
+                            elapsed_parallel = round(
+                                time.perf_counter() - stage_started,
+                                3,
                             )
-                        else:
-                            reusable = self._resume_artifacts_ready(
-                                spec,
+                            report.timings_sec[stage] = elapsed_parallel
+                            _emit_progress(
+                                quiet,
+                                f"{progress_prefix} ok ({elapsed_parallel:.2f}s)",
+                            )
+                            continue
+                        if stage != "decup" and current_job_path is None:
+                            raise StageFailure(
                                 stage,
-                                layout,
+                                "job_state_missing",
+                                "job_state not found; run the decup stage first",
                             )
-                    decup_saved_plan_unclean = bool(
-                        stage == "decup"
-                        and current_job_path is not None
-                        and not _decup_saved_plan_allows_reuse(
-                            layout,
-                            current_job_path,
-                        )
-                    )
-                    if (
-                        reusable
-                        and stage == "decup"
-                        and decup_saved_plan_unclean
-                    ):
                         reusable = False
-                    if reusable:
-                        report.stages_skipped.append(stage)
-                        report.stages_completed.append(stage)
-                        if stage not in report.stages_reused:
-                            report.stages_reused.append(stage)
-                        self._hydrate_report_from_job(
-                            report,
-                            job,
-                            current_job_path,
-                        )
-                        elapsed_reused = round(
-                            time.perf_counter() - stage_started,
-                            3,
-                        )
-                        report.timings_sec[stage] = elapsed_reused
-                        _emit_progress(quiet, f"{progress_prefix} reused")
-                        continue
-                    if resume:
-                        resume_chain_ok = False
-                    if stage not in report.stages_executed:
-                        report.stages_executed.append(stage)
-                    manifest_key = _MANIFEST_STAGE_KEY.get(stage)
-                    stage_manifest_path = None
-                    if (
-                        manifest_key
-                        and current_job_path is not None
-                        and job is not None
-                    ):
-                        stage_manifest_path = self._manifest_path_for_job(
-                            job,
-                            current_job_path,
-                            resolved_output,
-                            layout,
-                            manifest_key,
-                        )
-                    transaction = (
-                        transactional_stage(
-                            current_job_path,
-                            stage_manifest_path,
-                        )
-                        if current_job_path is not None
-                        else nullcontext()
-                    )
-                    with transaction:
-                        parallel_pair_ran = False
-                        reordered_sequential_ran = False
                         if (
-                            stage == "broll"
-                            and "mograph" not in parallel_skip_stages
-                            and self._parallel_prep_eligible(
-                                spec=spec,
-                                layout=layout,
-                                job=job,
-                                report=report,
-                            )
+                            current_job_path is not None
+                            and job is not None
+                            and self._stage_is_done(job, stage)
                         ):
-                            assert current_job_path is not None and job is not None
-                            job = self._run_parallel_mograph_broll(
-                                spec=spec,
-                                job_path=current_job_path,
-                                job=job,
-                                output_dir=resolved_output,
-                                layout=layout,
-                                inputs=normalized_inputs,
-                                profile=profile,
-                                report=report,
+                            if resume:
+                                reusable = (
+                                    resume_chain_ok
+                                    and self._resume_stage_valid(
+                                        spec=spec,
+                                        stage=stage,
+                                        job=job,
+                                        job_path=current_job_path,
+                                        layout=layout,
+                                        output_dir=resolved_output,
+                                        primary=primary_path,
+                                        previous_state=previous_state,
+                                    )
+                                )
+                            else:
+                                reusable = self._resume_artifacts_ready(
+                                    spec,
+                                    stage,
+                                    layout,
+                                )
+                        decup_saved_plan_unclean = bool(
+                            stage == "decup"
+                            and current_job_path is not None
+                            and not _decup_saved_plan_allows_reuse(
+                                layout,
+                                current_job_path,
                             )
-                            report.stages_completed.append("broll")
-                            report.stages_completed.append("mograph")
-                            if "mograph" not in report.stages_executed:
-                                report.stages_executed.append("mograph")
-                            parallel_skip_stages.add("mograph")
-                            parallel_pair_ran = True
+                        )
+                        if (
+                            reusable
+                            and stage == "decup"
+                            and decup_saved_plan_unclean
+                        ):
+                            reusable = False
+                        if reusable:
+                            report.stages_skipped.append(stage)
+                            report.stages_completed.append(stage)
+                            if stage not in report.stages_reused:
+                                report.stages_reused.append(stage)
                             self._hydrate_report_from_job(
                                 report,
                                 job,
                                 current_job_path,
                             )
-                            self._persist_run_state(
-                                resolved_output,
-                                layout,
-                                spec,
-                                report,
-                                current_job_path,
+                            elapsed_reused = round(
+                                time.perf_counter() - stage_started,
+                                3,
                             )
-                        elif (
-                            stage == "broll"
-                            and "mograph" in spec.ordered_stages()
-                            and "mograph" not in parallel_skip_stages
+                            report.timings_sec[stage] = elapsed_reused
+                            _emit_progress(quiet, f"{progress_prefix} reused")
+                            continue
+                        if resume:
+                            resume_chain_ok = False
+                        if stage not in report.stages_executed:
+                            report.stages_executed.append(stage)
+                        manifest_key = _MANIFEST_STAGE_KEY.get(stage)
+                        stage_manifest_path = None
+                        if (
+                            manifest_key
                             and current_job_path is not None
                             and job is not None
-                            and not self._stage_is_done(job, "broll")
-                            and not self._stage_is_done(job, "mograph")
-                            and self._active_plan(spec, layout, "broll")
-                            is None
                         ):
-                            motion_started = time.perf_counter()
-                            motion_manifest_path = self._manifest_path_for_job(
+                            stage_manifest_path = self._manifest_path_for_job(
                                 job,
                                 current_job_path,
                                 resolved_output,
                                 layout,
-                                "motion",
+                                manifest_key,
                             )
-                            with transactional_stage(
+                        transaction = (
+                            transactional_stage(
                                 current_job_path,
-                                motion_manifest_path,
+                                stage_manifest_path,
+                            )
+                            if current_job_path is not None
+                            else nullcontext()
+                        )
+                        with transaction:
+                            parallel_pair_ran = False
+                            reordered_sequential_ran = False
+                            if (
+                                stage == "broll"
+                                and "mograph" not in parallel_skip_stages
+                                and self._parallel_prep_eligible(
+                                    spec=spec,
+                                    layout=layout,
+                                    job=job,
+                                    report=report,
+                                )
                             ):
-                                self._run_mograph_stage(
+                                assert current_job_path is not None and job is not None
+                                job = self._run_parallel_mograph_broll(
                                     spec=spec,
                                     job_path=current_job_path,
                                     job=job,
                                     output_dir=resolved_output,
                                     layout=layout,
+                                    inputs=normalized_inputs,
                                     profile=profile,
                                     report=report,
                                 )
-                                job = self._mark_stage_done(
+                                report.stages_completed.append("broll")
+                                report.stages_completed.append("mograph")
+                                if "mograph" not in report.stages_executed:
+                                    report.stages_executed.append("mograph")
+                                parallel_skip_stages.add("mograph")
+                                parallel_pair_ran = True
+                                self._hydrate_report_from_job(
+                                    report,
+                                    job,
                                     current_job_path,
-                                    "mograph",
                                 )
-                            if "mograph" not in report.stages_executed:
-                                report.stages_executed.append("mograph")
-                            report.timings_sec["mograph"] = round(
-                                time.perf_counter() - motion_started,
-                                3,
-                            )
-                            self._run_broll_stage(
-                                spec=spec,
-                                job_path=current_job_path,
-                                job=job,
-                                output_dir=resolved_output,
-                                layout=layout,
-                                inputs=normalized_inputs,
-                                profile=profile,
-                                report=report,
-                            )
-                            parallel_skip_stages.add("mograph")
-                            reordered_sequential_ran = True
-                        elif stage == "decup":
-                            if engine == "ab":
-                                current_job_path = self._run_ab_decup_stage(
-                                    spec=spec,
-                                    output_dir=resolved_output,
-                                    layout=layout,
-                                    stem=stem,
-                                    primary=primary_path,
-                                    inputs=normalized_inputs,
-                                    profile=profile,
-                                    decup_profile=decup_profile,
-                                    report=report,
+                                self._persist_run_state(
+                                    resolved_output,
+                                    layout,
+                                    spec,
+                                    report,
+                                    current_job_path,
                                 )
-                            else:
-                                current_job_path = self._run_decup_stage(
-                                    spec=spec,
-                                    output_dir=resolved_output,
-                                    layout=layout,
-                                    stem=stem,
-                                    primary=primary_path,
-                                    inputs=normalized_inputs,
-                                    profile=profile,
-                                    engine=engine,
-                                    decup_profile=decup_profile,
-                                    report=report,
-                                    force_convergence=(
-                                        decup_saved_plan_unclean
-                                    ),
+                            elif (
+                                stage == "broll"
+                                and "mograph" in spec.ordered_stages()
+                                and "mograph" not in parallel_skip_stages
+                                and current_job_path is not None
+                                and job is not None
+                                and not self._stage_is_done(job, "broll")
+                                and not self._stage_is_done(job, "mograph")
+                                and self._active_plan(spec, layout, "broll")
+                                is None
+                            ):
+                                motion_started = time.perf_counter()
+                                motion_manifest_path = self._manifest_path_for_job(
+                                    job,
+                                    current_job_path,
+                                    resolved_output,
+                                    layout,
+                                    "motion",
                                 )
-                            job = read_json_model(current_job_path, JobState)
-                            self._register_job_inputs(
-                                current_job_path,
-                                merge_media_inputs(
-                                    job.inputs,
-                                    normalized_inputs,
-                                ),
-                            )
-                            self._restore_job_guard_state(
-                                current_job_path,
-                                self._preserved_inputs_for_job(
-                                    current_job_path
-                                ),
-                            )
-                            report.job_state_path = str(current_job_path)
-                            report.cache_hit = bool(
-                                report.artifacts.get("decup", {}).get("cache_hit")
-                            )
-                            report.cache_key = str(
-                                report.artifacts.get("decup", {}).get("cache_key", "")
-                            )
-                            report.cache_dir = str(
-                                report.artifacts.get("decup", {}).get("cache_dir", "")
-                            )
-                        else:
-                            assert current_job_path is not None and job is not None
-                            if stage == "plan":
-                                self._run_plan_stage(
-                                    spec=spec,
-                                    job_path=current_job_path,
-                                    layout=layout,
-                                    report=report,
+                                with transactional_stage(
+                                    current_job_path,
+                                    motion_manifest_path,
+                                ):
+                                    self._run_mograph_stage(
+                                        spec=spec,
+                                        job_path=current_job_path,
+                                        job=job,
+                                        output_dir=resolved_output,
+                                        layout=layout,
+                                        profile=profile,
+                                        report=report,
+                                    )
+                                    job = self._mark_stage_done(
+                                        current_job_path,
+                                        "mograph",
+                                    )
+                                if "mograph" not in report.stages_executed:
+                                    report.stages_executed.append("mograph")
+                                report.timings_sec["mograph"] = round(
+                                    time.perf_counter() - motion_started,
+                                    3,
                                 )
-                            elif stage == "broll":
                                 self._run_broll_stage(
                                     spec=spec,
                                     job_path=current_job_path,
@@ -3931,105 +4359,180 @@ class StudioRunner:
                                     profile=profile,
                                     report=report,
                                 )
-                            elif stage == "mograph":
-                                self._run_mograph_stage(
-                                    spec=spec,
-                                    job_path=current_job_path,
-                                    job=job,
-                                    output_dir=resolved_output,
-                                    layout=layout,
-                                    profile=profile,
-                                    report=report,
+                                parallel_skip_stages.add("mograph")
+                                reordered_sequential_ran = True
+                            elif stage == "decup":
+                                if engine == "ab":
+                                    current_job_path = self._run_ab_decup_stage(
+                                        spec=spec,
+                                        output_dir=resolved_output,
+                                        layout=layout,
+                                        stem=stem,
+                                        primary=primary_path,
+                                        inputs=normalized_inputs,
+                                        profile=profile,
+                                        decup_profile=decup_profile,
+                                        report=report,
+                                    )
+                                else:
+                                    current_job_path = self._run_decup_stage(
+                                        spec=spec,
+                                        output_dir=resolved_output,
+                                        layout=layout,
+                                        stem=stem,
+                                        primary=primary_path,
+                                        inputs=normalized_inputs,
+                                        profile=profile,
+                                        engine=engine,
+                                        decup_profile=decup_profile,
+                                        report=report,
+                                        force_convergence=(
+                                            decup_saved_plan_unclean
+                                        ),
+                                    )
+                                job = read_json_model(current_job_path, JobState)
+                                self._register_job_inputs(
+                                    current_job_path,
+                                    merge_media_inputs(
+                                        job.inputs,
+                                        normalized_inputs,
+                                    ),
                                 )
-                            elif stage == "audio":
-                                self._run_audio_stage(
-                                    spec=spec,
-                                    job_path=current_job_path,
-                                    job=job,
-                                    output_dir=resolved_output,
-                                    layout=layout,
-                                    profile=profile,
-                                    report=report,
+                                self._restore_job_guard_state(
+                                    current_job_path,
+                                    self._preserved_inputs_for_job(
+                                        current_job_path
+                                    ),
                                 )
-                            elif stage == "captions":
-                                self._run_captions_stage(
-                                    spec=spec,
-                                    job_path=current_job_path,
-                                    job=job,
-                                    output_dir=resolved_output,
-                                    layout=layout,
-                                    profile=profile,
-                                    report=report,
+                                report.job_state_path = str(current_job_path)
+                                report.cache_hit = bool(
+                                    report.artifacts.get("decup", {}).get("cache_hit")
                                 )
-                            elif stage == "shorts":
-                                self._run_shorts_stage(
-                                    spec=spec,
-                                    job_path=current_job_path,
-                                    job=job,
-                                    output_dir=resolved_output,
-                                    layout=layout,
-                                    inputs=normalized_inputs,
-                                    profile=profile,
-                                    report=report,
+                                report.cache_key = str(
+                                    report.artifacts.get("decup", {}).get("cache_key", "")
                                 )
-                            elif stage == "finalize":
-                                self._run_finalize_stage(
-                                    spec=spec,
-                                    job_path=current_job_path,
-                                    job=job,
-                                    output_dir=resolved_output,
-                                    primary=primary_path,
-                                    profile=profile,
-                                    report=report,
+                                report.cache_dir = str(
+                                    report.artifacts.get("decup", {}).get("cache_dir", "")
                                 )
                             else:
-                                raise StageFailure(
-                                    stage,
-                                    "unknown_stage",
-                                    f"unknown stage: {stage}",
+                                assert current_job_path is not None and job is not None
+                                if stage == "plan":
+                                    self._run_plan_stage(
+                                        spec=spec,
+                                        job_path=current_job_path,
+                                        layout=layout,
+                                        report=report,
+                                    )
+                                elif stage == "broll":
+                                    self._run_broll_stage(
+                                        spec=spec,
+                                        job_path=current_job_path,
+                                        job=job,
+                                        output_dir=resolved_output,
+                                        layout=layout,
+                                        inputs=normalized_inputs,
+                                        profile=profile,
+                                        report=report,
+                                    )
+                                elif stage == "mograph":
+                                    self._run_mograph_stage(
+                                        spec=spec,
+                                        job_path=current_job_path,
+                                        job=job,
+                                        output_dir=resolved_output,
+                                        layout=layout,
+                                        profile=profile,
+                                        report=report,
+                                    )
+                                elif stage == "audio":
+                                    self._run_audio_stage(
+                                        spec=spec,
+                                        job_path=current_job_path,
+                                        job=job,
+                                        output_dir=resolved_output,
+                                        layout=layout,
+                                        profile=profile,
+                                        report=report,
+                                    )
+                                elif stage == "captions":
+                                    self._run_captions_stage(
+                                        spec=spec,
+                                        job_path=current_job_path,
+                                        job=job,
+                                        output_dir=resolved_output,
+                                        layout=layout,
+                                        profile=profile,
+                                        report=report,
+                                    )
+                                elif stage == "shorts":
+                                    self._run_shorts_stage(
+                                        spec=spec,
+                                        job_path=current_job_path,
+                                        job=job,
+                                        output_dir=resolved_output,
+                                        layout=layout,
+                                        inputs=normalized_inputs,
+                                        profile=profile,
+                                        report=report,
+                                    )
+                                elif stage == "finalize":
+                                    self._run_finalize_stage(
+                                        spec=spec,
+                                        job_path=current_job_path,
+                                        job=job,
+                                        output_dir=resolved_output,
+                                        primary=primary_path,
+                                        profile=profile,
+                                        report=report,
+                                    )
+                                else:
+                                    raise StageFailure(
+                                        stage,
+                                        "unknown_stage",
+                                        f"unknown stage: {stage}",
+                                    )
+                            if not parallel_pair_ran:
+                                self._restore_job_guard_state(
+                                    current_job_path,
+                                    self._preserved_inputs_for_job(
+                                        current_job_path
+                                    ),
                                 )
-                        if not parallel_pair_ran:
-                            self._restore_job_guard_state(
-                                current_job_path,
-                                self._preserved_inputs_for_job(
-                                    current_job_path
-                                ),
-                            )
-                            job = self._mark_stage_done(current_job_path, stage)
-                            report.stages_completed.append(stage)
-                            if reordered_sequential_ran:
-                                report.stages_completed.append("mograph")
+                                job = self._mark_stage_done(current_job_path, stage)
+                                report.stages_completed.append(stage)
+                                if reordered_sequential_ran:
+                                    report.stages_completed.append("mograph")
+                                    if (
+                                        "mograph" in job.skipped_stages
+                                        and "mograph" not in report.stages_skipped
+                                    ):
+                                        report.stages_skipped.append("mograph")
                                 if (
-                                    "mograph" in job.skipped_stages
-                                    and "mograph" not in report.stages_skipped
+                                    stage in job.skipped_stages
+                                    and stage not in report.stages_skipped
                                 ):
-                                    report.stages_skipped.append("mograph")
-                            if (
-                                stage in job.skipped_stages
-                                and stage not in report.stages_skipped
-                            ):
-                                report.stages_skipped.append(stage)
-                            self._hydrate_report_from_job(
-                                report,
-                                job,
-                                current_job_path,
-                            )
-                            self._persist_run_state(
-                                resolved_output,
-                                layout,
-                                spec,
-                                report,
-                                current_job_path,
-                            )
-                    elapsed_stage = round(
-                        time.perf_counter() - stage_started,
-                        3,
-                    )
-                    report.timings_sec[stage] = elapsed_stage
-                    _emit_progress(
-                        quiet,
-                        f"{progress_prefix} ok ({elapsed_stage:.2f}s)",
-                    )
+                                    report.stages_skipped.append(stage)
+                                self._hydrate_report_from_job(
+                                    report,
+                                    job,
+                                    current_job_path,
+                                )
+                                self._persist_run_state(
+                                    resolved_output,
+                                    layout,
+                                    spec,
+                                    report,
+                                    current_job_path,
+                                )
+                        elapsed_stage = round(
+                            time.perf_counter() - stage_started,
+                            3,
+                        )
+                        report.timings_sec[stage] = elapsed_stage
+                        _emit_progress(
+                            quiet,
+                            f"{progress_prefix} ok ({elapsed_stage:.2f}s)",
+                        )
                 except Exception as exc:  # noqa: BLE001 - structured per stage
                     elapsed_stage = round(
                         time.perf_counter() - stage_started,
@@ -4442,6 +4945,25 @@ class StudioRunner:
                 "decup",
                 "file_not_found",
                 f"video not found: {primary}",
+            )
+        try:
+            primary_probe = self._probe_cached(primary)
+        except Exception as exc:  # noqa: BLE001 - fail-closed media probe
+            probe_code = str(getattr(exc, "code", "") or "invalid_media")
+            raise StageFailure(
+                "decup",
+                "worker_failed",
+                f"input media probe failed: {exc}",
+                details={"probe_error_code": probe_code},
+            ) from exc
+        probe_duration = float(
+            getattr(primary_probe, "duration_sec", 0.0) or 0.0
+        )
+        if not math.isfinite(probe_duration) or probe_duration <= 0.0:
+            raise StageFailure(
+                "decup",
+                "invalid_media",
+                f"input media duration <= 0: {primary}",
             )
         fingerprint = compute_video_fingerprint(primary)
         combined_fingerprint = self._combined_fingerprint(inputs)
@@ -5112,7 +5634,7 @@ class StudioRunner:
         if stage != "plan" or spec.planner_mode == "off":
             return True
         plan_path, _brief_path = self._plan_state_paths(layout)
-        return plan_path.is_file()
+        return self._resume_file_ready(plan_path)
 
     @staticmethod
     def _load_studio_state(layout: Any) -> dict[str, Any]:
@@ -5162,7 +5684,7 @@ class StudioRunner:
                 (candidate for candidate in candidates if candidate.is_file()),
                 candidates[0],
             )
-        if not manifest_path.is_file():
+        if not self._resume_file_ready(manifest_path):
             return False
         try:
             manifest = read_json_model(manifest_path, StageManifest)
@@ -5181,8 +5703,10 @@ class StudioRunner:
                 return False
             path = Path(text).expanduser()
             if path.is_absolute():
-                return path.is_file()
-            return any((base / path).is_file() for base in bases)
+                return self._resume_file_ready(path)
+            return any(
+                self._resume_file_ready(base / path) for base in bases
+            )
 
         for asset in manifest.assets:
             if not asset.approved:
@@ -5209,7 +5733,7 @@ class StudioRunner:
     ) -> bool:
         if not self._resume_artifacts_ready(spec, stage, layout):
             return False
-        if not primary.is_file():
+        if not self._resume_file_ready(primary):
             return False
         current_fingerprint = compute_video_fingerprint(primary)
         saved_fingerprint = str(job.video_fingerprint or "")
@@ -5436,10 +5960,131 @@ class StudioRunner:
             updated_at_utc="1970-01-01T00:00:00+00:00",
         )
 
-    def _preflight_explicit_edit_plan(self, spec: StudioRunSpec) -> None:
+    @staticmethod
+    def _broll_api_keys_configured() -> list[str]:
+        return [
+            name
+            for name, env_var in _BROLL_API_KEY_ENV_VARS.items()
+            if str(os.environ.get(env_var, "") or "").strip()
+        ]
+
+    def _dark_broll_real_media_sources(
+        self,
+        spec: StudioRunSpec,
+        profile: ChannelProfile,
+        inputs: Sequence[MediaInputSpec],
+    ) -> list[str]:
+        sources: list[str] = []
+        offline = bool(getattr(spec, "offline", False))
+        if _vault_has_real_broll_assets(spec.vault_data_dir):
+            sources.append("vault")
+        if _shared_broll_catalog_has_real_media(
+            getattr(spec, "shared_broll_catalog_path", "")
+        ):
+            sources.append("shared_broll_catalog")
+        if _default_broll_pool_has_real_media():
+            sources.append("pool")
+        local_broll_raw = str(profile.local_broll_dir or "").strip()
+        if local_broll_raw:
+            candidate = Path(local_broll_raw).expanduser()
+            if not candidate.is_absolute():
+                for base in (self.workspace_root, Path.cwd()):
+                    if (base / candidate).is_dir():
+                        candidate = base / candidate
+                        break
+            if candidate.is_dir():
+                for entry in sorted(candidate.iterdir()):
+                    if not entry.is_file():
+                        continue
+                    if entry.suffix.casefold() in {
+                        *_VIDEO_EXTENSIONS,
+                        ".jpg",
+                        ".jpeg",
+                        ".png",
+                        ".webp",
+                    }:
+                        sources.append("approved_dir")
+                        break
+        for item in spec.broll_items:
+            if not isinstance(item, Mapping):
+                continue
+            if _is_synthetic_broll_payload(item):
+                continue
+            raw_path = str(
+                item.get("local_path")
+                or item.get("path")
+                or item.get("file_path")
+                or ""
+            ).strip()
+            if raw_path:
+                candidate = Path(raw_path).expanduser()
+                if not candidate.is_absolute():
+                    candidate = Path.cwd() / candidate
+                if candidate.is_file() and not _is_synthetic_broll_path(
+                    candidate
+                ):
+                    sources.append("broll_items")
+                    break
+            raw_id = item.get("vault_asset_id")
+            if (
+                isinstance(raw_id, (int, float))
+                and not isinstance(raw_id, bool)
+                and _vault_asset_is_active(spec.vault_data_dir, int(raw_id))
+            ):
+                sources.append("broll_items_vault")
+                break
+        for item in inputs:
+            if item.role != "b_roll_source":
+                continue
+            candidate = self._abs_input_path(item.path)
+            if candidate.is_file() and not _is_synthetic_broll_path(candidate):
+                sources.append("b_roll_source")
+                break
+        for raw_source in (spec.b_roll_source, spec.broll_source):
+            raw = str(raw_source or "").strip()
+            if not raw:
+                continue
+            candidate = self._abs_input_path(raw)
+            if candidate.is_file() and not _is_synthetic_broll_path(candidate):
+                sources.append("b_roll_source")
+                break
+        if spec.allow_external_fallback and not offline:
+            keys = self._broll_api_keys_configured()
+            if keys:
+                sources.append("api:" + ",".join(keys))
+        return sources
+
+    def _preflight_dark_broll_media(
+        self,
+        spec: StudioRunSpec,
+        profile: ChannelProfile,
+        inputs: Sequence[MediaInputSpec],
+    ) -> None:
+        if bool(getattr(spec, "allow_synthetic_broll", False)):
+            return
+        if "broll" not in spec.ordered_stages():
+            return
+        try:
+            recipe = self._load_recipe_for_spec(spec, stage="broll")
+        except StageFailure:
+            return
+        if not is_dark_broll_recipe(recipe, profile):
+            return
+        if self._dark_broll_real_media_sources(spec, profile, inputs):
+            return
+        raise _dark_broll_insufficient_failure(
+            "pré-condição de produção Dark sem mídia real disponível "
+            "(Vault aprovado, pasta aprovada, b_roll_source real ou API "
+            "configurada)"
+        )
+
+    def _load_explicit_plan_preflight_inputs(
+        self,
+        spec: StudioRunSpec,
+    ) -> tuple[EditPlan | None, RecipeSpec | None]:
         raw = str(spec.edit_plan_path or "").strip()
         if not raw:
-            return
+            return None, None
         path = Path(raw).expanduser()
         if not path.is_absolute():
             path = Path.cwd() / path
@@ -5453,24 +6098,101 @@ class StudioRunner:
             )
         plan = self._load_edit_plan_file(resolved)
         recipe = self._load_recipe_for_spec(spec, stage="plan")
-        catalog = self._permissive_preflight_catalog(plan)
-        violations = validate_edit_plan(
+        return plan, recipe
+
+    def _preflight_studio_environment(
+        self,
+        spec: StudioRunSpec,
+        *,
+        resolved_output: Path,
+        primary_path: Path,
+        explicit_plan: EditPlan | None,
+        explicit_recipe: RecipeSpec | None,
+        report: StudioRunReport,
+    ) -> None:
+        if spec.min_free_gb is not None:
+            min_free_gb = float(spec.min_free_gb)
+        elif spec.allow_synthetic_broll:
+            min_free_gb = DEFAULT_MIN_FREE_GB_SYNTHETIC
+        else:
+            min_free_gb = DEFAULT_MIN_FREE_GB_REAL
+        ordered_stages = spec.ordered_stages()
+        probe_input = bool(ordered_stages) and "decup" not in ordered_stages
+        edit_plan_path = (
+            str(spec.edit_plan_path or "").strip()
+            if explicit_plan is None
+            else None
+        )
+        result = preflight_studio_run(
+            resolved_output,
+            input_video=primary_path,
+            min_free_gb=min_free_gb,
+            render_melt=bool(spec.render_melt),
+            edit_plan=explicit_plan,
+            edit_plan_path=edit_plan_path,
+            recipe=explicit_recipe,
+            vault_enum_loader=(
+                (lambda: self._fetch_vault_enum(spec))
+                if explicit_plan is not None
+                else None
+            ),
+            probe_input_media=probe_input,
+        )
+        report.artifacts["preflight"] = {
+            "ok": bool(result.get("ok")),
+            "error_code": str(result.get("error_code") or ""),
+            "warnings": list(result.get("warnings") or []),
+            "checks": dict(result.get("checks") or {}),
+        }
+        if result.get("ok") is True:
+            return
+        details_list = result.get("error_details")
+        first = (
+            dict(details_list[0])
+            if isinstance(details_list, list)
+            and details_list
+            and isinstance(details_list[0], Mapping)
+            else {}
+        )
+        stage = str(first.get("stage") or "setup")
+        code = str(
+            first.get("code")
+            or result.get("error_code")
+            or "preflight_failed"
+        )
+        message = str(
+            first.get("message")
+            or next(
+                iter(result.get("errors") or []),
+                code,
+            )
+        )
+        details = dict(first.get("details") or {})
+        fix_hint = str(first.get("fix_hint") or "")
+        if fix_hint:
+            details.setdefault("fix_hint", fix_hint)
+        for key in ("free_gb", "required_gb"):
+            if key in first:
+                details.setdefault(key, first[key])
+        raise StageFailure(stage, code, message, details=details)
+
+    def _preflight_explicit_edit_plan(self, spec: StudioRunSpec) -> None:
+        plan, recipe = self._load_explicit_plan_preflight_inputs(spec)
+        if plan is None:
+            return
+        catalog = self._fetch_vault_enum(spec)
+        violations = validate_plan_preflight(
             plan,
-            recipe,
-            catalog,
-            float(plan.edited_duration_sec),
+            recipe=recipe,
+            vault_enum=catalog,
+            edited_duration_sec=float(plan.edited_duration_sec),
         )
         if violations:
             raise StageFailure(
                 "plan",
                 "invalid_edit_plan",
                 f"EditPlan inválido: {len(violations)} violação(ões)",
-                details={
-                    "violations": [
-                        violation.model_dump(mode="json")
-                        for violation in violations
-                    ]
-                },
+                details={"violations": violations},
             )
 
     @staticmethod
@@ -5480,23 +6202,18 @@ class StudioRunner:
         vault_enum: VaultEnumCatalog,
         edited_duration_sec: float,
     ) -> EditPlan:
-        violations = validate_edit_plan(
+        violations = validate_plan_preflight(
             plan,
-            recipe,
-            vault_enum,
-            edited_duration_sec,
+            recipe=recipe,
+            vault_enum=vault_enum,
+            edited_duration_sec=edited_duration_sec,
         )
         if violations:
             raise StageFailure(
                 "plan",
                 "invalid_edit_plan",
                 f"EditPlan inválido: {len(violations)} violação(ões)",
-                details={
-                    "violations": [
-                        violation.model_dump(mode="json")
-                        for violation in violations
-                    ]
-                },
+                details={"violations": violations},
             )
         return plan
 
@@ -6121,35 +6838,45 @@ class StudioRunner:
 
         def _run_motion() -> float:
             started = time.perf_counter()
-            self._run_planned_mograph_stage(
-                spec=spec,
-                job_path=job_path,
-                job=job,
-                output_dir=output_dir,
-                layout=layout,
-                profile=profile,
-                report=motion_report,
-                plan=plan,
-                recipe=recipe,
-                defer_compile=True,
-            )
+            with self._stage_watchdog(
+                spec,
+                "mograph",
+                timing_sink=motion_report.timings_sec,
+            ):
+                self._run_planned_mograph_stage(
+                    spec=spec,
+                    job_path=job_path,
+                    job=job,
+                    output_dir=output_dir,
+                    layout=layout,
+                    profile=profile,
+                    report=motion_report,
+                    plan=plan,
+                    recipe=recipe,
+                    defer_compile=True,
+                )
             return time.perf_counter() - started
 
         def _run_broll() -> float:
             started = time.perf_counter()
-            self._run_planned_broll_stage(
-                spec=spec,
-                job_path=job_path,
-                job=job,
-                output_dir=output_dir,
-                layout=layout,
-                inputs=inputs,
-                profile=profile,
-                report=broll_report,
-                plan=plan,
-                recipe=recipe,
-                defer_compile=True,
-            )
+            with self._stage_watchdog(
+                spec,
+                "broll",
+                timing_sink=broll_report.timings_sec,
+            ):
+                self._run_planned_broll_stage(
+                    spec=spec,
+                    job_path=job_path,
+                    job=job,
+                    output_dir=output_dir,
+                    layout=layout,
+                    inputs=inputs,
+                    profile=profile,
+                    report=broll_report,
+                    plan=plan,
+                    recipe=recipe,
+                    defer_compile=True,
+                )
             return time.perf_counter() - started
 
         errors: dict[str, BaseException] = {}
@@ -6205,6 +6932,17 @@ class StudioRunner:
             durations.get("mograph", 0.0),
             3,
         )
+        for _stage_timings in (
+            motion_report.timings_sec,
+            broll_report.timings_sec,
+        ):
+            for _timing_key, _timing_value in _stage_timings.items():
+                if _timing_key in {"total"}:
+                    continue
+                report.timings_sec[_timing_key] = round(
+                    float(_timing_value),
+                    3,
+                )
         raw_job = snapshots.get(job_path)
         base_job = (
             JobState.model_validate_json(raw_job.decode("utf-8-sig"))
@@ -6333,9 +7071,12 @@ class StudioRunner:
             orientation = (
                 "portrait" if spec.aspect_preset == "portrait_9_16" else "landscape"
             )
+            allow_external_broll = bool(
+                spec.allow_external_fallback
+            ) and not bool(getattr(spec, "offline", False))
             source_mode = (
                 "vault_first"
-                if spec.allow_external_fallback
+                if allow_external_broll
                 else "vault_only"
             )
             selection = _BrollCandidateSelection()
@@ -6381,7 +7122,10 @@ class StudioRunner:
                     search_cmd.extend(
                         ["--approved-dir", profile.local_broll_dir]
                     )
-                if spec.vault_data_dir:
+                if spec.vault_data_dir and (
+                    not reject_synthetic_media
+                    or _vault_has_real_broll_assets(spec.vault_data_dir)
+                ):
                     search_cmd.extend(
                         ["--vault-data-dir", spec.vault_data_dir]
                     )
@@ -6389,9 +7133,10 @@ class StudioRunner:
                     search_cmd.append("--reject-synthetic-media")
                 search_cmd.append(
                     "--allow-external-fallback"
-                    if spec.allow_external_fallback
+                    if allow_external_broll
                     else "--no-external-fallback"
                 )
+                self._append_broll_catalog_args(spec, search_cmd)
                 try:
                     search_payload = self._invoke(search_cmd)
                 except _cli_bridge.WorkerBridgeError as exc:
@@ -6717,6 +7462,11 @@ class StudioRunner:
                 apply_cmd.append("--reject-synthetic-media")
             if self._broll_ingest_external_requested(spec):
                 apply_cmd.append("--ingest-external-to-vault")
+            self._append_broll_catalog_args(
+                spec,
+                apply_cmd,
+                include_offline=False,
+            )
             apply_payload = self._invoke(apply_cmd)
             self._check_worker_ok("broll", apply_payload)
             report.warnings.extend(_payload_warnings(apply_payload))
@@ -6845,6 +7595,9 @@ class StudioRunner:
             reject_synthetic_media=reject_synthetic_media,
             job=job,
         )
+        full_cover_for_gaps = bool(
+            payload.get("full_cover")
+        ) or recipe_full_broll_coverage(recipe, profile)
         orientation = self._plan_orientation(plan.aspect_preset)
         placements: list[dict[str, Any]] = []
         selection = _BrollCandidateSelection()
@@ -6908,9 +7661,6 @@ class StudioRunner:
                     for item in placements
                 ),
             )
-            full_cover_for_gaps = bool(
-                payload.get("full_cover")
-            ) or recipe_full_broll_coverage(recipe, profile)
             blocked = (
                 []
                 if full_cover_for_gaps
@@ -6953,7 +7703,7 @@ class StudioRunner:
                 template_items=planned_items,
                 make_placement=_make_gap_planned,
             )
-            if reject_synthetic_media:
+            if reject_synthetic_media and not full_cover_for_gaps:
                 unresolved_slots = [
                     slot_label
                     for slot_label, slot_start, slot_end in unfilled_slots
@@ -7037,6 +7787,11 @@ class StudioRunner:
                 apply_cmd.append("--ingest-external-to-vault")
             if defer_compile:
                 apply_cmd.append("--defer-compile")
+            self._append_broll_catalog_args(
+                spec,
+                apply_cmd,
+                include_offline=False,
+            )
             apply_payload = self._invoke(apply_cmd)
             self._check_worker_ok("broll", apply_payload)
             report.warnings.extend(_payload_warnings(apply_payload))
@@ -7421,7 +8176,21 @@ class StudioRunner:
             if str(tag).strip()
         ]
         vault_id = int(item.get("vault_asset_id") or 0)
-        allow_fallback = bool(spec.allow_external_fallback)
+        if (
+            vault_id > 0
+            and spec.vault_data_dir
+            and not _vault_asset_is_active(
+                spec.vault_data_dir,
+                vault_id,
+            )
+        ):
+            vault_id = 0
+            item = dict(item)
+            item["vault_asset_id"] = None
+            item["use_vault_broll"] = False
+        allow_fallback = bool(
+            spec.allow_external_fallback
+        ) and not bool(getattr(spec, "offline", False))
         source_mode = "vault_first" if allow_fallback else "vault_only"
         requested_kind = str(item.get("kind") or "any").strip().lower()
         if requested_kind not in {"video", "image"}:
@@ -7476,7 +8245,10 @@ class StudioRunner:
                 command.extend(["--local-media-dir", pool_dir])
             if profile.local_broll_dir:
                 command.extend(["--approved-dir", profile.local_broll_dir])
-            if spec.vault_data_dir:
+            if spec.vault_data_dir and (
+                not reject_synthetic_media
+                or _vault_has_real_broll_assets(spec.vault_data_dir)
+            ):
                 command.extend(["--vault-data-dir", spec.vault_data_dir])
             if reject_synthetic_media:
                 command.append("--reject-synthetic-media")
@@ -7485,6 +8257,7 @@ class StudioRunner:
                 if allow_fallback
                 else "--no-external-fallback"
             )
+            self._append_broll_catalog_args(spec, command)
             try:
                 payload = self._invoke(command)
             except _cli_bridge.WorkerBridgeError as exc:
@@ -9714,16 +10487,21 @@ class StudioRunner:
             )
             report.channel_profile = profile.name
             shorts_started = time.perf_counter()
-            self._run_shorts_stage(
-                spec=spec,
-                job_path=source_path,
-                job=source_job,
-                output_dir=root,
-                layout=layout,
-                inputs=list(spec.inputs),
-                profile=profile,
-                report=report,
-            )
+            with self._stage_watchdog(
+                spec,
+                "shorts",
+                timing_sink=report.timings_sec,
+            ):
+                self._run_shorts_stage(
+                    spec=spec,
+                    job_path=source_path,
+                    job=source_job,
+                    output_dir=root,
+                    layout=layout,
+                    inputs=list(spec.inputs),
+                    profile=profile,
+                    report=report,
+                )
             report.timings_sec["shorts"] = round(
                 time.perf_counter() - shorts_started,
                 3,
@@ -9787,24 +10565,12 @@ class StudioRunner:
                 }
                 short_layout = ensure_project_layout(short_dir)
                 mograph_started = time.perf_counter()
-                self._run_mograph_stage(
-                    spec=short_spec,
-                    job_path=short_job_path,
-                    job=short_job,
-                    output_dir=short_dir,
-                    layout=short_layout,
-                    profile=profile,
-                    report=report,
-                )
-                report.timings_sec["mograph"] = round(
-                    float(report.timings_sec.get("mograph", 0.0))
-                    + (time.perf_counter() - mograph_started),
-                    3,
-                )
-                short_job = read_json_model(short_job_path, JobState)
-                if "captions" not in (short_job.manifests or {}):
-                    captions_started = time.perf_counter()
-                    self._run_captions_stage(
+                with self._stage_watchdog(
+                    short_spec,
+                    "mograph",
+                    timing_sink=report.timings_sec,
+                ):
+                    self._run_mograph_stage(
                         spec=short_spec,
                         job_path=short_job_path,
                         job=short_job,
@@ -9813,6 +10579,28 @@ class StudioRunner:
                         profile=profile,
                         report=report,
                     )
+                report.timings_sec["mograph"] = round(
+                    float(report.timings_sec.get("mograph", 0.0))
+                    + (time.perf_counter() - mograph_started),
+                    3,
+                )
+                short_job = read_json_model(short_job_path, JobState)
+                if "captions" not in (short_job.manifests or {}):
+                    captions_started = time.perf_counter()
+                    with self._stage_watchdog(
+                        short_spec,
+                        "captions",
+                        timing_sink=report.timings_sec,
+                    ):
+                        self._run_captions_stage(
+                            spec=short_spec,
+                            job_path=short_job_path,
+                            job=short_job,
+                            output_dir=short_dir,
+                            layout=short_layout,
+                            profile=profile,
+                            report=report,
+                        )
                     report.timings_sec["captions"] = round(
                         float(report.timings_sec.get("captions", 0.0))
                         + (time.perf_counter() - captions_started),
@@ -9832,15 +10620,20 @@ class StudioRunner:
                     audio_enabled = True
                 if audio_enabled:
                     audio_started = time.perf_counter()
-                    self._run_audio_stage(
-                        spec=short_spec,
-                        job_path=short_job_path,
-                        job=short_job,
-                        output_dir=short_dir,
-                        layout=short_layout,
-                        profile=profile,
-                        report=report,
-                    )
+                    with self._stage_watchdog(
+                        short_spec,
+                        "audio",
+                        timing_sink=report.timings_sec,
+                    ):
+                        self._run_audio_stage(
+                            spec=short_spec,
+                            job_path=short_job_path,
+                            job=short_job,
+                            output_dir=short_dir,
+                            layout=short_layout,
+                            profile=profile,
+                            report=report,
+                        )
                     report.timings_sec["audio"] = round(
                         float(report.timings_sec.get("audio", 0.0))
                         + (time.perf_counter() - audio_started),
@@ -10027,6 +10820,7 @@ class StudioRunner:
         _ = profile
         stem = strip_final_suffix(primary.stem or "video")
         final_path = canonical_final_kdenlive_path(output_dir, stem)
+        compile_started = time.perf_counter()
         try:
             compile_envelope_kdenlive(job_path, final_path)
         except Exception as exc:  # noqa: BLE001 - fallback only if valid file exists
@@ -10051,6 +10845,11 @@ class StudioRunner:
             report.warnings.append(
                 f"finalize_compile_fallback_existing:{type(exc).__name__}"
             )
+        finally:
+            report.timings_sec["finalize.compile"] = round(
+                time.perf_counter() - compile_started,
+                3,
+            )
         report.final_kdenlive_path = str(final_path.resolve())
         parsed_root: ET.Element | None = None
         kdenlive_report: dict[str, Any] | None = None
@@ -10063,6 +10862,37 @@ class StudioRunner:
         except (ET.ParseError, OSError, ValueError):
             parsed_root = None
             kdenlive_report = None
+        pre_finalize_started = time.perf_counter()
+        pre_finalize = validate_pre_finalize(
+            final_path,
+            job_path,
+            output_dir=output_dir,
+            parsed_root=parsed_root,
+        )
+        report.timings_sec["finalize.pre_finalize"] = round(
+            time.perf_counter() - pre_finalize_started,
+            3,
+        )
+        report.artifacts["pre_finalize"] = {
+            "ok": bool(pre_finalize.get("ok")),
+            "errors": list(pre_finalize.get("errors") or []),
+            "checks": dict(pre_finalize.get("checks") or {}),
+        }
+        if pre_finalize.get("ok") is not True:
+            pre_errors = [
+                str(item)
+                for item in (pre_finalize.get("errors") or [])
+                if str(item).strip()
+            ]
+            raise StageFailure(
+                "finalize",
+                "pre_finalize_failed",
+                "; ".join(pre_errors[:8]) or "pre-finalize validation failed",
+                details={
+                    "errors": pre_errors,
+                    "checks": dict(pre_finalize.get("checks") or {}),
+                },
+            )
 
         def _run_qa_contact_sheet() -> dict[str, Any]:
             qa_kwargs: dict[str, Any] = {
@@ -10177,12 +11007,31 @@ class StudioRunner:
                 job_state_path=job_path,
             )
 
+        def _timed_finalize_task(
+            task_name: str,
+            task_fn: Callable[[], Any],
+        ) -> Callable[[], Any]:
+            def _wrapped() -> Any:
+                task_started = time.perf_counter()
+                try:
+                    return task_fn()
+                finally:
+                    report.timings_sec[f"finalize.{task_name}"] = round(
+                        time.perf_counter() - task_started,
+                        3,
+                    )
+
+            return _wrapped
+
         finalize_tasks: list[tuple[str, Callable[[], Any]]] = [
-            ("qa_sheet", _run_qa_contact_sheet),
-            ("validation", _run_validation),
-            ("thumbnails", _run_thumbnails),
-            ("dashboard", _run_dashboard),
-            ("youtube_upload", _run_youtube_upload),
+            ("qa_sheet", _timed_finalize_task("qa_sheet", _run_qa_contact_sheet)),
+            ("validation", _timed_finalize_task("validation", _run_validation)),
+            ("thumbnails", _timed_finalize_task("thumbnails", _run_thumbnails)),
+            ("dashboard", _timed_finalize_task("dashboard", _run_dashboard)),
+            (
+                "youtube_upload",
+                _timed_finalize_task("youtube_upload", _run_youtube_upload),
+            ),
         ]
         finalize_results_list = run_parallel_ordered(
             finalize_tasks,
@@ -10225,10 +11074,16 @@ class StudioRunner:
         report.artifacts["credits_path"] = str(validation.get("credits_path") or "")
         if not report.output_dir:
             report.output_dir = str(Path(output_dir).resolve())
+        refresh_started = time.perf_counter()
         try:
             refresh_run_summary(report)
         except OSError:
             report.warnings.append("run_summary_write_failed")
+        finally:
+            report.timings_sec["finalize.refresh_summary"] = round(
+                time.perf_counter() - refresh_started,
+                3,
+            )
         if validation.get("ok") is not True:
             errors = validation.get("errors")
             message = (
@@ -10283,6 +11138,7 @@ class StudioRunner:
         report.artifacts["youtube_upload"] = report.youtube_upload_path
         if spec.render_melt:
             output_mp4 = output_dir / f"{stem}_final.mp4"
+            melt_started = time.perf_counter()
             try:
                 rendered = render_kdenlive_mp4(
                     final_path,
@@ -10296,6 +11152,11 @@ class StudioRunner:
                     "melt_render_failed",
                     f"{code}: {exc}",
                 ) from exc
+            finally:
+                report.timings_sec["finalize.melt_render"] = round(
+                    time.perf_counter() - melt_started,
+                    3,
+                )
             report.melt_render = rendered.model_dump(mode="json")
             report.artifacts["melt_mp4"] = rendered.output_path
         updated = read_json_model(job_path, JobState)
@@ -10619,21 +11480,87 @@ class StudioRunner:
             self._restore_job_guard_state(job_path, preserved_inputs)
         payload: dict[str, Any] | None = None
         caught: BaseException | None = None
+        active_stage = str(
+            getattr(self._run_local, "watchdog_stage", "") or ""
+        )
+        stage_deadline = getattr(
+            self._run_local,
+            "watchdog_deadline",
+            None,
+        )
+        stage_timeout = getattr(
+            self._run_local,
+            "watchdog_timeout_sec",
+            None,
+        )
+        effective_timeout = (
+            float(timeout_sec)
+            if timeout_sec is not None
+            else float(self.timeout_sec)
+        )
+        if (
+            active_stage
+            and timeout_sec is None
+            and isinstance(stage_deadline, (int, float))
+        ):
+            remaining = float(stage_deadline) - time.monotonic()
+            configured = float(stage_timeout or self.timeout_sec)
+            if remaining <= 0.001:
+                failure = self._worker_timeout_failure(
+                    active_stage,
+                    configured,
+                )
+                if job_path is not None and preserved_inputs:
+                    try:
+                        self._restore_job_guard_state(
+                            job_path,
+                            preserved_inputs,
+                        )
+                    except Exception:
+                        pass
+                raise failure
+            effective_timeout = min(effective_timeout, remaining)
+        invocation_started = time.perf_counter()
         try:
             env_extra = self._vault_env_extra
             if env_extra is None:
                 env_extra = self._vault_env_for(None)
-            payload = _call_runner(
-                self.worker_runner,
-                command,
-                cwd=self.workspace_root,
-                timeout_sec=(
-                    timeout_sec if timeout_sec is not None else self.timeout_sec
-                ),
-                env_extra=env_extra,
-            )
+            try:
+                payload = self._invoke_with_watchdog(
+                    command,
+                    timeout_sec=effective_timeout,
+                    env_extra=env_extra,
+                    stage=active_stage,
+                )
+            except _cli_bridge.WorkerBridgeError as exc:
+                if str(getattr(exc, "code", "") or "") == "worker_timeout":
+                    raise self._worker_timeout_failure(
+                        active_stage or "worker",
+                        (
+                            float(stage_timeout)
+                            if timeout_sec is None
+                            and isinstance(stage_timeout, (int, float))
+                            else effective_timeout
+                        ),
+                        detail=str(exc),
+                    ) from exc
+                raise
         except BaseException as exc:
             caught = exc
+        finally:
+            sink = getattr(
+                self._run_local,
+                "watchdog_timing_sink",
+                None,
+            )
+            if isinstance(sink, dict) and active_stage:
+                label = self._worker_timing_label(command)
+                key = f"{active_stage}.{label}"
+                sink[key] = round(
+                    float(sink.get(key, 0.0) or 0.0)
+                    + (time.perf_counter() - invocation_started),
+                    3,
+                )
         if job_path is not None and preserved_inputs:
             try:
                 self._restore_job_guard_state(job_path, preserved_inputs)
@@ -10841,13 +11768,22 @@ class StudioRunner:
         return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()
 
     @staticmethod
-    def _resolve_job_file(job_path: Path, raw: str) -> Path | None:
+    def _resume_file_ready(path: Path) -> bool:
+        try:
+            return path.is_file() and path.stat().st_size > 0
+        except OSError:
+            return False
+
+    @classmethod
+    def _resolve_job_file(cls, job_path: Path, raw: str) -> Path | None:
         if not raw:
             return None
         path = Path(raw).expanduser()
         if not path.is_absolute():
             path = job_path.parent / path
-        return path.resolve() if path.exists() else None
+        if not cls._resume_file_ready(path):
+            return None
+        return path.resolve()
 
     @staticmethod
     def _resolve_payload_path(
@@ -11404,10 +12340,19 @@ class StudioRunner:
             error: dict[str, Any] = {
                 "stage": exc.stage,
                 "code": exc.code,
+                "error_code": exc.code,
                 "message": exc.message,
             }
             if exc.details:
                 error["details"] = exc.details
+                for key in (
+                    "timeout_sec",
+                    "stage_timeout_sec",
+                    "free_gb",
+                    "required_gb",
+                ):
+                    if key in exc.details:
+                        error[key] = exc.details[key]
                 fix_hint = str(exc.details.get("fix_hint") or "")
                 if fix_hint:
                     error["fix_hint"] = fix_hint

@@ -183,7 +183,7 @@ def test_qa_sheet_parallel_matches_sequential_order(
     assert Path(parallel["qa_sheet_path"]).read_bytes() == Path(
         sequential["qa_sheet_path"]
     ).read_bytes()
-    worker_cap = min(3, os.cpu_count() or 1)
+    worker_cap = min(4, os.cpu_count() or 1)
     assert default["max_workers"] == worker_cap
 
 

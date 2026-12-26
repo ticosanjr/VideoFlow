@@ -87,6 +87,7 @@ from .renderer import (
     render_html_alpha_webm_batch,
     render_html_alpha_webm_isolated,
 )
+from .renderer import ensure_motion_asset_manifest as _ensure_motion_asset_manifest
 from .subject_matte import (
     SegmentFrameFn,
     detect_face_band_y,
@@ -622,7 +623,7 @@ def _active_pip_corner(
     return ""
 
 
-def _forbidden_dock_zones(
+def _dock_collider_rects(
     placement: MotionPlacement,
     scene_map: SceneMap | None,
     *,
@@ -630,7 +631,7 @@ def _forbidden_dock_zones(
     pip_windows: Sequence[tuple[float, float, str]] = (),
     caption_position: str = "",
     caption_windows: Sequence[tuple[float, float]] = (),
-) -> set[str]:
+) -> list[tuple[float, float, float, float]]:
     start_sec = float(placement.start_sec)
     end_sec = float(placement.end_sec)
     colliders: list[tuple[float, float, float, float]] = []
@@ -686,6 +687,26 @@ def _forbidden_dock_zones(
                     min(1.0, cy + bh / 2.0),
                 )
             )
+    return colliders
+
+
+def _forbidden_dock_zones(
+    placement: MotionPlacement,
+    scene_map: SceneMap | None,
+    *,
+    pip_corner: str = "",
+    pip_windows: Sequence[tuple[float, float, str]] = (),
+    caption_position: str = "",
+    caption_windows: Sequence[tuple[float, float]] = (),
+) -> set[str]:
+    colliders = _dock_collider_rects(
+        placement,
+        scene_map,
+        pip_corner=pip_corner,
+        pip_windows=pip_windows,
+        caption_position=caption_position,
+        caption_windows=caption_windows,
+    )
     forbidden: set[str] = set()
     for zone, rect in _DOCK_ZONE_RECTS.items():
         if any(
@@ -694,6 +715,67 @@ def _forbidden_dock_zones(
         ):
             forbidden.add(zone)
     return forbidden
+
+
+def _is_dynamic_ready_context(*values: Any) -> bool:
+    for value in values:
+        if "long_dynamic_ready_16x9" in str(value or "").casefold():
+            return True
+    return False
+
+
+def _placement_is_site_3d(placement: MotionPlacement) -> bool:
+    raw_template = str(getattr(placement, "template", "") or "").strip().casefold()
+    if raw_template == "site_3d":
+        return True
+    local_path = str(getattr(placement, "local_path", "") or "").casefold()
+    return "site_3d" in Path(local_path).name
+
+
+def _preferred_face_side(
+    placement: MotionPlacement,
+    scene_map: SceneMap | None,
+    index: int,
+) -> str:
+    segment = _scene_segment_at(scene_map, float(placement.start_sec))
+    if segment is not None and bool(getattr(segment, "has_face", False)):
+        cx = float(getattr(segment, "cx", 0.5))
+    else:
+        cx = 0.5
+    if cx < 0.44:
+        return "right"
+    if cx > 0.56:
+        return "left"
+    return "right" if index % 2 == 0 else "left"
+
+
+def _reassigned_centered_dock(
+    forbidden: set[str],
+    *,
+    prefer_bottom: bool = False,
+    preferred: str = "",
+) -> str:
+    candidate_order = ("top_left", "top_right", "left", "right", "bottom")
+    free = [zone for zone in candidate_order if zone not in forbidden]
+    if prefer_bottom:
+        both_sides_blocked = (
+            "left" in forbidden and "right" in forbidden
+        )
+        no_side_free = not any(
+            zone in {"left", "right"} for zone in free
+        )
+        if (
+            (both_sides_blocked or no_side_free)
+            and "bottom" in free
+        ):
+            return "bottom"
+    if preferred and preferred not in forbidden:
+        return preferred
+    if free:
+        return free[0]
+    if prefer_bottom:
+        return "bottom"
+    return candidate_order[0]
 
 
 def _opacity_ramp_keyframes(
@@ -842,14 +924,21 @@ def _webm_cache_hit(
     return probe_webm_has_alpha(dest)
 
 
-def _shared_mograph_cache_dir() -> Path | None:
+def _shared_mograph_cache_dir(
+    shared_cache_dir: str | Path | None = None,
+) -> Path | None:
     """Session/workspace shared MoGraph cache when explicitly configured."""
+    if shared_cache_dir is not None and str(shared_cache_dir).strip():
+        return Path(shared_cache_dir).expanduser() / "prepared_motion"
+    shared_env = os.environ.get("VF_SHARED_CACHE_DIR", "").strip()
+    if shared_env:
+        return Path(shared_env).expanduser() / "prepared_motion"
     explicit = os.environ.get("VF_MOGRAPH_CACHE_DIR", "").strip()
     if explicit:
         return Path(explicit).expanduser()
     studio_cache = os.environ.get("VF_STUDIO_CACHE_DIR", "").strip()
     if studio_cache:
-        return Path(studio_cache).expanduser() / "mograph_cache"
+        return Path(studio_cache).expanduser() / "prepared_motion"
     return None
 
 
@@ -861,7 +950,7 @@ def _shared_mograph_cache_path(
         return None
     return artifact_cache_path(
         cache_dir,
-        f"pipeline_{digest}",
+        digest,
         suffix=".webm",
     )
 
@@ -873,6 +962,20 @@ def _is_valid_alpha_webm(path: Path) -> bool:
         return bool(probe_webm_has_alpha(path))
     except Exception:  # noqa: BLE001 - corrupted cache is a miss
         return False
+
+
+def _is_valid_cached_motion_artifact(path: Path) -> bool:
+    """Validate a prepared_motion cache hit: alpha WebM + valid manifest JSON."""
+    if not _is_valid_alpha_webm(path):
+        return False
+    sidecar = _motion_timing_sidecar(path)
+    try:
+        if not sidecar.is_file() or sidecar.stat().st_size <= 0:
+            return False
+        manifest = read_json_model(sidecar, MotionRenderManifest)
+    except Exception:  # noqa: BLE001 - corrupted cache is a miss
+        return False
+    return manifest.timing is not None
 
 
 def _html_render_jobs(
@@ -975,6 +1078,44 @@ def _motion_timing_sidecar(path: Path) -> Path:
     return path.with_name(f"{path.name}.manifest.json")
 
 
+def _copy_manifest_sidecar(source: Path | None, dest: Path) -> None:
+    if source is None:
+        return
+    src_sidecar = _motion_timing_sidecar(source)
+    dst_sidecar = _motion_timing_sidecar(dest)
+    if not src_sidecar.is_file() or dst_sidecar.is_file():
+        return
+    try:
+        materialize_cached_artifact(
+            src_sidecar,
+            dst_sidecar,
+            copy_fallback=True,
+        )
+    except (OSError, ValueError):
+        return
+
+
+def _graphic_manifest_spec(
+    placement: MotionPlacement,
+    *,
+    duration_sec: float,
+    profile: KdenliveProfile,
+) -> MotionGraphicSpec | None:
+    if placement.kind != "graphic" or placement.template is None:
+        return None
+    try:
+        return MotionGraphicSpec(
+            template=placement.template,
+            params=dict(placement.params or {}),
+            duration_sec=float(duration_sec),
+            width=int(profile.width),
+            height=int(profile.height),
+            fps=max(1, int(round(profile.fps_num / max(1, profile.fps_den)))),
+        )
+    except ValidationError:
+        return None
+
+
 def _graphic_timing_payload(
     *,
     local: Path | None,
@@ -986,8 +1127,12 @@ def _graphic_timing_payload(
     warnings: list[str],
 ) -> dict[str, Any]:
     """Preserve rendered timing from the sidecar; fallback closed."""
-    source = local if local is not None else dest
-    sidecar = _motion_timing_sidecar(source)
+    dest_sidecar = _motion_timing_sidecar(dest)
+    if dest_sidecar.is_file():
+        sidecar = dest_sidecar
+    else:
+        source = local if local is not None else dest
+        sidecar = _motion_timing_sidecar(source)
     if not sidecar.is_file():
         warnings.append(f"motion_manifest_missing:{uid}")
     else:
@@ -1324,27 +1469,89 @@ def _resolve_face_safe_dock(
     pip_windows: Sequence[tuple[float, float, str]] = (),
     caption_position: str = "",
     caption_windows: Sequence[tuple[float, float]] = (),
+    relocate_centered: bool = False,
+    prefer_bottom: bool = False,
 ) -> str:
     """Resolve the on-screen dock that never covers the presenter's face.
 
-    Explicit ``dock``/``params.position`` win; footer templates dock
-    at the bottom; screen recordings dock at non-intrusive edges
-    (bottom for footer templates, top-left otherwise) without a
-    warning; face segments dock on the side opposite the face
-    (alternating sides for a centralized presenter). ``center`` is
-    only ever returned when explicitly requested. When an active PiP
-    corner and/or caption band is supplied, candidate zones are
-    filtered in ``top_left, top_right, left, right, bottom`` order to
-    avoid spatial collisions with PiP, captions and the face box.
+    Explicit non-central docks win; centered cards (``dock="center"`` or
+    ``template="site_3d"``) are reassigned to a free quadrant when they
+    overlap active face/PiP/caption windows (``relocate_centered`` is
+    used by the render pipeline; ``prefer_bottom`` favors the bottom
+    band for ``long_dynamic_ready_16x9`` when both sides are blocked).
+    Footer templates dock at the bottom; screen recordings dock at
+    non-intrusive edges; face segments dock on the side opposite the
+    face (alternating sides for a centralized presenter). Candidate
+    zones avoid spatial collisions with PiP, captions and the face box.
     """
     explicit = str(getattr(placement, "dock", "auto") or "auto")
+    params = getattr(placement, "params", None) or {}
+    is_site_3d = _placement_is_site_3d(placement)
+    position = str(params.get("position") or "").casefold()
+    centered_explicit = explicit == "center" or (
+        explicit == "auto"
+        and position in _POSITION_DOCKS
+        and _POSITION_DOCKS[position] == "center"
+    )
     if explicit != "auto":
+        if centered_explicit and (relocate_centered or is_site_3d):
+            colliders = _dock_collider_rects(
+                placement,
+                scene_map,
+                pip_corner=pip_corner,
+                pip_windows=pip_windows,
+                caption_position=caption_position,
+                caption_windows=caption_windows,
+            )
+            if colliders:
+                forbidden = _forbidden_dock_zones(
+                    placement,
+                    scene_map,
+                    pip_corner=pip_corner,
+                    pip_windows=pip_windows,
+                    caption_position=caption_position,
+                    caption_windows=caption_windows,
+                )
+                return _reassigned_centered_dock(
+                    forbidden,
+                    prefer_bottom=prefer_bottom,
+                    preferred=_preferred_face_side(
+                        placement, scene_map, index
+                    ),
+                )
         return explicit
     if placement.kind != "graphic":
         return "bottom"
-    position = str((placement.params or {}).get("position") or "").casefold()
     if position in _POSITION_DOCKS:
-        return _POSITION_DOCKS[position]
+        position_dock = _POSITION_DOCKS[position]
+        if (
+            position_dock == "center"
+            and (relocate_centered or is_site_3d)
+            and _dock_collider_rects(
+                placement,
+                scene_map,
+                pip_corner=pip_corner,
+                pip_windows=pip_windows,
+                caption_position=caption_position,
+                caption_windows=caption_windows,
+            )
+        ):
+            forbidden = _forbidden_dock_zones(
+                placement,
+                scene_map,
+                pip_corner=pip_corner,
+                pip_windows=pip_windows,
+                caption_position=caption_position,
+                caption_windows=caption_windows,
+            )
+            return _reassigned_centered_dock(
+                forbidden,
+                prefer_bottom=prefer_bottom,
+                preferred=_preferred_face_side(
+                    placement, scene_map, index
+                ),
+            )
+        return position_dock
     forbidden = _forbidden_dock_zones(
         placement,
         scene_map,
@@ -1372,13 +1579,14 @@ def _resolve_face_safe_dock(
             caption_windows,
         )
         or (caption_position and not caption_windows)
+        or is_site_3d
     )
     candidate_order = ("top_left", "top_right", "left", "right", "bottom")
     if dynamic_collision_context:
-        for zone in candidate_order:
-            if zone not in forbidden:
-                return zone
-        return candidate_order[0]
+        return _reassigned_centered_dock(
+            forbidden,
+            prefer_bottom=prefer_bottom,
+        )
     segment = _scene_segment_at(scene_map, float(placement.start_sec))
     horizontal = placement.template in _FOOTER_TEMPLATES
     if segment is not None and segment.is_screen_recording:
@@ -1637,6 +1845,7 @@ def apply_motion_project(
     per_item_timeout_sec: float = 120.0,
     cancel_event: threading.Event | None = None,
     defer_compile: bool = False,
+    shared_cache_dir: str | Path | None = None,
 ) -> MotionApplyResult:
     """Apply motion graphics to a cumulative Kdenlive envelope."""
     configure_clean_cli()
@@ -1677,6 +1886,7 @@ def apply_motion_project(
             matte_timeout_sec=matte_timeout_sec,
             allow_matte_download=allow_matte_download,
             per_item_timeout_sec=per_item_timeout_sec,
+            shared_cache_dir=shared_cache_dir,
         )
         return MotionApplyResult(
             output_dir=str(output.resolve()),
@@ -1941,6 +2151,7 @@ def apply_motion_project(
             )
             pre_rendered = local is not None
             pre_rendered_alpha = False
+            _shared_stored_path: Path | None = None
             duplicate_owner = duplicate_map.get(item_index)
             if duplicate_owner is not None:
                 dest = artifact_path_by_index.get(
@@ -1948,6 +2159,7 @@ def apply_motion_project(
                     assets_dir / f"{uids[duplicate_owner]}.webm",
                 )
                 pre_rendered_alpha = local is not None
+                _copy_manifest_sidecar(local, dest)
                 try:
                     probe = probe_media(dest)
                 except CoreMediaError as exc:
@@ -1967,6 +2179,7 @@ def apply_motion_project(
                     duplicate_map[item_index] = local_owner
                     dest = local_dest
                     artifact_path_by_index[item_index] = local_dest
+                    _copy_manifest_sidecar(local, dest)
                     try:
                         probe = probe_media(dest)
                     except CoreMediaError as exc:
@@ -1980,6 +2193,7 @@ def apply_motion_project(
                             dest,
                             copy_fallback=True,
                         )
+                    _copy_manifest_sidecar(local, dest)
                     local_webm_owner[local_hash] = (item_index, dest)
                     try:
                         probe = probe_media(dest)
@@ -2034,9 +2248,9 @@ def apply_motion_project(
                         )
                         if _shared_path is not None:
                             try:
-                                store_artifact_file(
+                                _shared_stored_path = store_artifact_file(
                                     shared_mograph_cache_dir,  # type: ignore[arg-type]
-                                    f"pipeline_{_digest}",
+                                    _digest,
                                     dest,
                                     suffix=".webm",
                                     validator=_is_valid_alpha_webm,
@@ -2052,6 +2266,20 @@ def apply_motion_project(
                 if (placement.duration_sec or 0) > 0
                 else duration
             )
+            _graphic_spec = _graphic_manifest_spec(
+                placement,
+                duration_sec=timing_duration,
+                profile=profile,
+            )
+            _ensure_motion_asset_manifest(
+                dest,
+                _graphic_spec,
+                template_name=str(placement.template or ""),
+                has_alpha=bool(item_has_alpha),
+                duration_sec=timing_duration,
+                width=int(profile.width),
+                height=int(profile.height),
+            )
             timing_payload = _graphic_timing_payload(
                 local=local,
                 dest=dest,
@@ -2061,6 +2289,33 @@ def apply_motion_project(
                 uid=uid,
                 warnings=warnings,
             )
+            _ensure_motion_asset_manifest(
+                dest,
+                _graphic_spec,
+                timing=timing_payload,
+                template_name=str(placement.template or ""),
+                has_alpha=bool(item_has_alpha),
+                duration_sec=timing_duration,
+                width=int(profile.width),
+                height=int(profile.height),
+            )
+            if (
+                _shared_stored_path is not None
+                and _shared_stored_path.is_file()
+            ):
+                try:
+                    _ensure_motion_asset_manifest(
+                        _shared_stored_path,
+                        _graphic_spec,
+                        timing=timing_payload,
+                        template_name=str(placement.template or ""),
+                        has_alpha=bool(item_has_alpha),
+                        duration_sec=timing_duration,
+                        width=int(profile.width),
+                        height=int(profile.height),
+                    )
+                except (OSError, ValueError):
+                    pass
             entries.append(
                 AssetEntry(
                     asset_id=uid,
@@ -2522,6 +2777,21 @@ def apply_motion_project(
                 else:
                     raise matte_error
             item_has_alpha = probe_webm_has_alpha(sign_dest)
+            _ensure_motion_asset_manifest(
+                sign_dest,
+                template_name="kinetic_title",
+                has_alpha=bool(item_has_alpha),
+                duration_sec=duration,
+                width=int(profile.width),
+                height=int(profile.height),
+            )
+            if presenter_dest.is_file():
+                _ensure_motion_asset_manifest(
+                    presenter_dest,
+                    duration_sec=duration,
+                    width=int(profile.width),
+                    height=int(profile.height),
+                )
             entries.append(
                 AssetEntry(
                     asset_id=uid,
@@ -2638,6 +2908,17 @@ def apply_motion_project(
         caption_windows = _caption_windows(job, job_path, output)
         caption_position = _caption_position(job, job_path, output)
         pip_windows = _pip_windows(job, job_path, output)
+        dynamic_ready_context = _is_dynamic_ready_context(
+            output,
+            job_path,
+            job.job_id,
+            job.project_dir,
+            job.channel_profile,
+            job.source_video,
+            job.base_video,
+            getattr(_scene_map, "source_video", "") if _scene_map else "",
+            *(job.manifests or {}).values(),
+        )
         has_face_context = bool(
             _scene_map is not None
             and any(
@@ -2651,31 +2932,52 @@ def apply_motion_project(
         )
         _dock_by_index: dict[int, str] = {}
         for _idx, (_placement, _local) in enumerate(resolved):
-            if _placement.kind == "graphic" and _local is None:
-                active_pip_corner = _active_pip_corner(
-                    pip_windows,
-                    float(_placement.start_sec),
-                    float(_placement.end_sec),
-                )
-                dock_kwargs: dict[str, Any] = {}
-                if active_pip_corner:
-                    dock_kwargs["pip_corner"] = active_pip_corner
-                if pip_windows and (
-                    active_pip_corner or has_face_context
-                ):
-                    dock_kwargs["pip_windows"] = pip_windows
-                if caption_windows and (
-                    active_pip_corner or has_face_context
-                ):
-                    dock_kwargs["caption_position"] = caption_position
-                    dock_kwargs["caption_windows"] = caption_windows
-                _dock_by_index[_idx] = _resolve_face_safe_dock(
-                    _placement,
-                    _scene_map,
-                    _idx,
-                    warnings,
-                    **dock_kwargs,
-                )
+            if _placement.kind != "graphic":
+                continue
+            active_pip_corner = _active_pip_corner(
+                pip_windows,
+                float(_placement.start_sec),
+                float(_placement.end_sec),
+            )
+            params = getattr(_placement, "params", None) or {}
+            explicit_centered = (
+                str(getattr(_placement, "dock", "auto") or "auto")
+                == "center"
+                or _placement_is_site_3d(_placement)
+                or str(params.get("position") or "").casefold() == "center"
+            )
+            footer_auto = (
+                str(getattr(_placement, "dock", "auto") or "auto")
+                == "auto"
+                and not explicit_centered
+                and getattr(_placement, "template", None)
+                in _FOOTER_TEMPLATES
+                and str(params.get("position") or "").casefold()
+                not in _POSITION_DOCKS
+            )
+            spatial_context = (
+                active_pip_corner
+                or has_face_context
+                or explicit_centered
+                or not footer_auto
+            )
+            dock_kwargs: dict[str, Any] = {}
+            if active_pip_corner:
+                dock_kwargs["pip_corner"] = active_pip_corner
+            if pip_windows and spatial_context:
+                dock_kwargs["pip_windows"] = pip_windows
+            if caption_windows and spatial_context:
+                dock_kwargs["caption_position"] = caption_position
+                dock_kwargs["caption_windows"] = caption_windows
+            _dock_by_index[_idx] = _resolve_face_safe_dock(
+                _placement,
+                _scene_map,
+                _idx,
+                warnings,
+                relocate_centered=True,
+                prefer_bottom=dynamic_ready_context,
+                **dock_kwargs,
+            )
         bottom_safe_by_index: dict[int, int] = {}
         caption_collisions_avoided = 0
         for _idx, (_placement, _local) in enumerate(resolved):
@@ -2701,7 +3003,9 @@ def apply_motion_project(
         local_webm_owner: dict[str, tuple[int, Path]] = {}
         artifact_path_by_index: dict[int, Path] = {}
         disk_digest_owner: dict[str, Path] = {}
-        shared_mograph_cache_dir = _shared_mograph_cache_dir()
+        shared_mograph_cache_dir = _shared_mograph_cache_dir(
+            shared_cache_dir
+        )
         for _sidecar in sorted(assets_dir.glob(".*.hash")):
             _owner_uid = _sidecar.name[1:-len(".hash")]
             _owner_path = assets_dir / f"{_owner_uid}.webm"
@@ -2758,9 +3062,9 @@ def apply_motion_project(
             _shared_path = (
                 lookup_cached_artifact(
                     shared_mograph_cache_dir,
-                    f"pipeline_{_digest}",
+                    _digest,
                     suffix=".webm",
-                    validator=_is_valid_alpha_webm,
+                    validator=_is_valid_cached_motion_artifact,
                 )
                 if shared_mograph_cache_dir is not None
                 else None
@@ -2772,6 +3076,7 @@ def apply_motion_project(
                         _own_dest,
                         copy_fallback=True,
                     )
+                    _copy_manifest_sidecar(_shared_path, _own_dest)
                     write_text_atomic(
                         assets_dir / f".{uids[_idx]}.hash",
                         _digest + "\n",
@@ -3114,6 +3419,21 @@ def apply_motion_project(
     )
     if project_name:
         stage_path = None
+    for entry in entries:
+        entry_path = Path(str(entry.path or "")).expanduser()
+        if entry_path.suffix.casefold() != ".webm":
+            continue
+        entry_meta = entry.meta if isinstance(entry.meta, dict) else {}
+        raw_timing = entry_meta.get("timing")
+        _ensure_motion_asset_manifest(
+            entry_path,
+            timing=raw_timing if isinstance(raw_timing, dict) else None,
+            template_name=str(entry_meta.get("template") or ""),
+            has_alpha=bool(
+                entry.has_alpha
+                or entry_meta.get("has_alpha") is True
+            ),
+        )
     asset_timings = {
         entry.asset_id: dict(entry.meta["timing"])
         for entry in entries
@@ -3245,6 +3565,7 @@ def start_motion_apply_job(
     matte_timeout_sec: float | None = None,
     allow_matte_download: bool = False,
     per_item_timeout_sec: float = 120.0,
+    shared_cache_dir: str | Path | None = None,
 ) -> str:
     """Validate placements synchronously, then run apply on a thread.
 
@@ -3294,6 +3615,7 @@ def start_motion_apply_job(
                     background=False,
                     per_item_timeout_sec=float(per_item_timeout_sec),
                     cancel_event=cancel_event,
+                    shared_cache_dir=shared_cache_dir,
                 )
             except BaseException:  # noqa: BLE001 - persisted to result file
                 pass

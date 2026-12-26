@@ -24,6 +24,8 @@ _TOKEN_RE = re.compile(r"[A-Za-zÀ-ÿ0-9]+")
 _UPPER_ENTITY_RE = re.compile(r"\b[A-Z]{2,}\b")
 DEFAULT_ANCHOR_LEAD_SEC = 0.5
 MAX_ANCHOR_LEAD_SEC = 1.0
+# Automatic source_slicer cap for Dark full-cover videos.
+MAX_SLICES_PER_VIDEO = 4
 
 _STOPWORDS = {
     "a",

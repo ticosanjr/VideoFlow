@@ -58,7 +58,8 @@ def _prepared_audio_cache_root(
     if explicit:
         return Path(explicit).expanduser() / "prepared_audio"
     env_value = (
-        os.environ.get("VF_STUDIO_CACHE_DIR", "").strip()
+        os.environ.get("VF_SHARED_CACHE_DIR", "").strip()
+        or os.environ.get("VF_STUDIO_CACHE_DIR", "").strip()
         or os.environ.get("VF_STUDIO_VIDEO_CACHE_DIR", "").strip()
     )
     if env_value:
@@ -80,7 +81,8 @@ def _audio_cache_root(
     if explicit:
         return Path(explicit).expanduser() / "audio_cache"
     env_value = (
-        os.environ.get("VF_STUDIO_VIDEO_CACHE_DIR", "").strip()
+        os.environ.get("VF_SHARED_CACHE_DIR", "").strip()
+        or os.environ.get("VF_STUDIO_VIDEO_CACHE_DIR", "").strip()
         or os.environ.get("VF_STUDIO_CACHE_DIR", "").strip()
     )
     if env_value:
@@ -100,7 +102,10 @@ def _source_audio_root(
     )
     if explicit:
         return Path(explicit).expanduser() / "source_audio"
-    env_value = os.environ.get("VF_STUDIO_VIDEO_CACHE_DIR", "").strip()
+    env_value = (
+        os.environ.get("VF_SHARED_CACHE_DIR", "").strip()
+        or os.environ.get("VF_STUDIO_VIDEO_CACHE_DIR", "").strip()
+    )
     if env_value:
         return Path(env_value).expanduser() / "source_audio"
     return source.resolve().parent / "_vf_cache" / "source_audio"

@@ -1600,3 +1600,79 @@ def test_verify_boundary_echo_trim_converges_cleanly(
     )
     assert metrics.lost_words == 0
     assert metrics.residual_silences_gt_600ms == 0
+
+
+def test_auto_apply_blocks_low_coverage_groups_71_72_and_94(
+    tmp_path: Path,
+) -> None:
+    info = _fake_media(tmp_path, total_frames=600)
+    keep = _word_clip(
+        70,
+        "resultado diferente do projeto novo agora",
+        0.0,
+        2.0,
+    )
+    unique_71 = _word_clip(
+        71,
+        "planejamento estrategico sustentavel operacional completo",
+        3.0,
+        4.5,
+    )
+    unique_72 = _word_clip(
+        72,
+        "cronograma financeiro integrado validado com precisao",
+        5.0,
+        6.5,
+    )
+    unique_94 = _word_clip(
+        94,
+        "arquitetura resiliente observavel escalavel e segura",
+        7.0,
+        8.5,
+    )
+    clips = [keep, unique_71, unique_72, unique_94]
+    rms = np.full(2000, -20.0, dtype=np.float64)
+    build = planner_build._build_clip_plan(
+        media=info,
+        clips=clips,
+        rms_db_10ms=rms,
+    )
+    build.plan = build.plan.model_copy(
+        update={
+            "residual_repetitions": [
+                models.ResidualRepetition(
+                    kind="similar_sentence",
+                    sentence_ids=[71, 72, 70],
+                    snippet="grupo de baixa cobertura",
+                    similarity=0.9,
+                    suggested_action={"drop_clip_ids": [71, 72]},
+                ),
+                models.ResidualRepetition(
+                    kind="boundary_overlap",
+                    sentence_ids=[94, 70],
+                    snippet="clip unico de baixa cobertura",
+                    similarity=0.9,
+                    suggested_action={"drop_clip_ids": [94]},
+                ),
+            ]
+        }
+    )
+    applied = planner_build._auto_apply_safe_actions(
+        build,
+        build_kwargs={
+            "media": info,
+            "clips": clips,
+            "rms_db_10ms": rms,
+        },
+        base_drop=[],
+        base_trims=[],
+    )
+    for clip_id in (71, 72, 94):
+        assert clip_id not in applied.plan.dropped_clip_ids
+    assert applied.plan.destructive_drop_warnings == []
+    assert not any(
+        str(item.get("warning", "")).endswith(
+            "destructive_drop_unconfirmed"
+        )
+        for item in applied.plan.auto_applied_actions
+    )

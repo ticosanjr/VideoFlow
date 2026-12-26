@@ -530,6 +530,18 @@ def _normalize_warning_detail(value: Any) -> str:
     return cleaned
 
 
+def _is_self_healing_event_text(value: Any) -> bool:
+    normalized = _normalize_warning_detail(value).casefold()
+    compact = normalized.replace(":", "_").replace("-", "_")
+    return "repositioned_screen_recording" in compact
+
+
+def _warning_severity_for_text(value: Any, default: str = "warn") -> str:
+    if str(default) == "info" or _is_self_healing_event_text(value):
+        return "info"
+    return "warn"
+
+
 def _reference_relative_path(reference: str) -> str:
     raw = str(reference or "").strip()
     marker = ":warnings["
@@ -677,7 +689,9 @@ class _AuditBuilder:
         reference: str,
         severity: str = "warn",
     ) -> None:
-        sev = "info" if str(severity) == "info" else "warn"
+        sev = _warning_severity_for_text(detail, default=severity)
+        if str(severity) == "info" or _is_self_healing_event_text(code):
+            sev = "info"
         key = (mcp, sev, code, detail, reference)
         if key in self._warning_seen:
             return
@@ -1844,6 +1858,59 @@ def _collect_timings_from_dict(
                 f"{budget_label}s) ou avaliar cache/reuso."
             ),
             evidence=ref,
+        )
+
+
+def _qa_metrics_is_outside_shorts_projects(
+    target: Path,
+    path: Path,
+) -> bool:
+    try:
+        resolved = path.resolve()
+    except OSError:
+        resolved = path
+    parts = [part.casefold() for part in resolved.parts]
+    for index in range(len(parts) - 1):
+        if parts[index] == "shorts" and parts[index + 1] == "_projects":
+            return False
+    try:
+        target_parts = [part.casefold() for part in target.resolve().parts]
+    except OSError:
+        target_parts = [part.casefold() for part in target.parts]
+    for index in range(len(target_parts) - 1):
+        if target_parts[index] == "shorts" and target_parts[index + 1] == "_projects":
+            return False
+    return True
+
+
+def _check_orphan_qa_metrics(
+    builder: _AuditBuilder,
+    target: Path,
+    artifact_files: Sequence[tuple[Path, str]],
+) -> None:
+    orphans: list[str] = []
+    for path, relative in artifact_files:
+        if path.name.casefold() != "qa_metrics.json":
+            continue
+        if not _qa_metrics_is_outside_shorts_projects(target, path):
+            continue
+        orphans.append(relative)
+    for relative in sorted(set(orphans)):
+        detail = (
+            "qa_metrics.json órfão fora de shorts/_projects/: "
+            f"{relative} (esperado em "
+            "<short_project_dir>/_dados/relatorios/qa_metrics.json)"
+        )
+        builder.add_warning(
+            mcp="vf-shorts",
+            code="orphan_qa_metrics",
+            detail=detail,
+            reference=f"{relative}:orphan_qa_metrics",
+        )
+        builder.add_inconsistency(
+            category="orphan_qa_metrics",
+            detail=detail,
+            references=[f"{relative}:orphan_qa_metrics"],
         )
 
 
@@ -6168,6 +6235,7 @@ def audit_results(
     _check_vault_artifacts(builder, vault_enums)
     _check_decup_comparisons(builder, decup_comparisons)
     _check_timings(builder, run_metrics, showcase_reports, run_summaries)
+    _check_orphan_qa_metrics(builder, resolved_target, artifact_files)
     _consolidate_propagated_warnings(builder)
 
     for item in builder.blocking_errors:
@@ -6181,6 +6249,8 @@ def audit_results(
             evidence=str(item.get("reference") or ""),
         )
     for item in builder.problems_and_warnings:
+        if str(item.get("severity") or "") == "info":
+            continue
         code = str(item.get("code") or "")
         if code in _XML_FINDING_CODES:
             continue

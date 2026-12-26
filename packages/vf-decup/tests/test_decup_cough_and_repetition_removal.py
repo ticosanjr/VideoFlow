@@ -517,3 +517,149 @@ def test_single_substantive_word_and_numbered_enumeration_are_preserved(
         exact_clip.start_sample,
         exact_clip.end_sample,
     ) > 0
+
+
+def test_heard_paraphrase_repeat_requires_substantive_coverage(
+    tmp_path: Path,
+) -> None:
+    media = _media(tmp_path, duration=5.0)
+    plan = models.CutPlan(
+        source_path=media.path,
+        media=media,
+        aggressiveness="tight",
+        spacing=models.resolve_spacing("tight"),
+        cut_mode="hard",
+        total_timeline_samples=models.seconds_to_samples(5.0),
+        edited_duration_sec=5.0,
+        segments=[
+            models.CutSegment(
+                clip_id="clip-0",
+                source_in_frame=0,
+                source_out_frame=150,
+                timeline_in_frame=0,
+                timeline_out_frame=150,
+                audio_source_in_sample=0,
+                audio_source_out_sample=models.seconds_to_samples(5.0),
+                audio_timeline_in_sample=0,
+                audio_timeline_out_sample=models.seconds_to_samples(5.0),
+                fade_in_samples=0,
+                fade_out_samples=0,
+                first_word_start_sample=0,
+                last_word_end_sample=models.seconds_to_samples(5.0),
+            )
+        ],
+    )
+    heard = [
+        {
+            "word": token,
+            "start_sec": index * 0.30,
+            "end_sec": index * 0.30 + 0.25,
+        }
+        for index, token in enumerate(
+            "alfa bravo charlie alfa bravo delta".split()
+        )
+    ]
+    items = verify._heard_repetitions(heard, plan)
+    assert not any(
+        item.get("kind") == "paraphrase_repeat" for item in items
+    )
+
+
+def test_long_silent_gap_is_removed_from_edited_timeline(
+    tmp_path: Path,
+) -> None:
+    media = _media(tmp_path, duration=100.0)
+    rms = np.full(10000, -20.0, dtype=np.float64)
+    rms[30:7950] = -70.0
+    hf = np.full(10000, -80.0, dtype=np.float64)
+    words = [
+        _node(0, "alfa", int(0.2 * models.SAMPLE_RATE)),
+        _node(1, "beta", int(80.0 * models.SAMPLE_RATE)),
+    ]
+    graph = graph_module.build_word_graph(
+        words,
+        [],
+        rms,
+        hf,
+        media_samples=models.seconds_to_samples(media.duration_sec),
+    )
+    graph = graph.model_copy(
+        update={
+            "clips": [
+                *graph.clips,
+                models.AtomicClip(
+                    clip_id=99,
+                    kind="non_speech_audio",
+                    start_sample=int(8.0 * models.SAMPLE_RATE),
+                    end_sample=int(65.0 * models.SAMPLE_RATE),
+                    peak_db=-20.0,
+                    flags=["NON_SPEECH_AUDIO"],
+                ),
+            ]
+        }
+    )
+    work = tmp_path / "long_silent_gap"
+    _write_work(work, media, graph, rms)
+    plan = planner.build_cut_plan(
+        work,
+        verify_audio=False,
+        inspect_long_gaps=False,
+        auto_apply_safe_actions=False,
+        auto_drop_hallucinations=False,
+    )
+    assert (
+        _covered_samples(
+            plan.segments,
+            int(10.0 * models.SAMPLE_RATE),
+            int(60.0 * models.SAMPLE_RATE),
+        )
+        == 0
+    )
+
+
+def test_vf_decup_final_silence_guard_has_zero_residual_over_600ms(
+    tmp_path: Path,
+) -> None:
+    from vf_core.golden_benchmark import _detect_residual_silences
+
+    media = _media(tmp_path, duration=10.0)
+    rms = np.full(1000, -20.0, dtype=np.float64)
+    rms[60:240] = -70.0
+    hf = np.full(1000, -80.0, dtype=np.float64)
+    words = [
+        _node(0, "alfa", int(0.4 * models.SAMPLE_RATE)),
+        _node(1, "beta", int(2.4 * models.SAMPLE_RATE)),
+    ]
+    graph = graph_module.build_word_graph(
+        words,
+        [],
+        rms,
+        hf,
+        media_samples=models.seconds_to_samples(media.duration_sec),
+    )
+    work = tmp_path / "silence_residual"
+    _write_work(work, media, graph, rms)
+    plan = planner.build_cut_plan(
+        work,
+        verify_audio=False,
+        inspect_long_gaps=False,
+        auto_apply_safe_actions=False,
+        auto_drop_hallucinations=False,
+    )
+    edited: list[float] = []
+    for segment in plan.segments:
+        start_bin = int(segment.audio_source_in_sample) // 480
+        end_bin = -(-int(segment.audio_source_out_sample) // 480)
+        edited.extend(
+            -70.0 if value < -42.0 else float(value)
+            for value in rms[start_bin:end_bin]
+        )
+    count, max_ms, _missing = _detect_residual_silences(
+        edited,
+        hop_ms=10,
+        threshold_db=-42.0,
+        max_residual_silence_ms=600,
+        inclusive_limit=False,
+    )
+    assert count == 0
+    assert max_ms <= 550

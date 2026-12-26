@@ -236,7 +236,7 @@ def test_plan_translator_and_recipe_coverage_baseline() -> None:
             recipe=recipe,
             profile=profile,
         )
-    ) == "0bf7fb255b1e562878a37bed9df92865c36ba7421be1073bdf8bf6cf80f65365"
+    ) == "59c9266fcbbb81a2869b3366c991b0a4e5968abc89372071dc30b1639fbdc27d"
     assert _json_hash(
         plan_translator.to_mograph_payload(
             plan,

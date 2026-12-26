@@ -99,6 +99,7 @@ def _main(argv: list[str] | None = None) -> int:
     create_parser.add_argument("--qa-timeout", type=float, default=0.0)
     create_parser.add_argument("--speaker-x", type=float, default=None, dest="speaker_x")
     create_parser.add_argument("--short-name", default="short_01")
+    create_parser.add_argument("--shared-cache-dir", default="")
 
     locate_parser = subparsers.add_parser("locate-phrase")
     locate_parser.add_argument("job_state")
@@ -163,6 +164,7 @@ def _main(argv: list[str] | None = None) -> int:
                 short_name=args.short_name,
                 source_mode=args.source_mode,
                 pip_corner=args.pip_corner,
+                shared_cache_dir=(args.shared_cache_dir or None),
             )
         )
     if args.command == "locate-phrase":

@@ -8,8 +8,15 @@ feeds to ``vf-broll``, ``vf-mograph``, ``vf-audio`` and ``vf-captions``.
 from __future__ import annotations
 
 import math
+import shutil
+from collections.abc import Callable, Mapping
+from pathlib import Path
 from typing import Any
 
+from vf_core import ffmpeg as _ffmpeg_core
+from vf_core import fonts as _fonts_core
+from vf_core import melt as _melt_core
+from vf_core.contracts import VaultEnumCatalog
 from vf_core.edit_plan import (
     BrollIntent,
     CameraFxIntent,
@@ -17,7 +24,9 @@ from vf_core.edit_plan import (
     MoGraphIntent,
     MusicIntent,
     SfxIntent,
+    validate_edit_plan,
 )
+from vf_core.face_framing import has_haar_cascade_support
 from vf_core.mograph_diversity import ensure_distinct_mograph_items
 from vf_core.profiles import ChannelProfile
 from vf_core.recipe_spec import RecipeSpec
@@ -711,14 +720,523 @@ def to_captions_payload(
     return payload
 
 
+
+DEFAULT_MIN_FREE_GB_REAL = 60.0
+DEFAULT_MIN_FREE_GB_SYNTHETIC = 2.0
+_FONTS_FIX_HINT = (
+    "Instale fontes TrueType (DejaVuSans, LiberationSans, Arial ou Segoe UI) "
+    "no sistema antes de gerar legendas/cards."
+)
+_FFMPEG_PREFLIGHT_FIX_HINT = (
+    "Instale FFmpeg/ffprobe e garanta ambos no PATH."
+)
+_MELT_PREFLIGHT_FIX_HINT = (
+    "Instale Kdenlive/melt ou defina VF_MELT_PATH; o .kdenlive validado "
+    "funciona sem melt quando render_melt=False."
+)
+_DISK_PREFLIGHT_FIX_HINT = (
+    "Libere espaco em disco ou reduza --min-free-gb antes de rodar o pipeline."
+)
+
+
+def _preflight_violation(
+    code: str,
+    field_path: str,
+    message: str,
+    fix_hint: str,
+) -> dict[str, Any]:
+    return {
+        "code": code,
+        "field_path": field_path,
+        "message": message,
+        "fix_hint": fix_hint,
+    }
+
+
+def _preflight_catalog_audio_ids(
+    vault_enum: VaultEnumCatalog,
+    media_type: str,
+) -> set[int]:
+    allowed: set[int] = set()
+    for raw in vault_enum.audio_ids.get(media_type, []):
+        if isinstance(raw, bool):
+            continue
+        if isinstance(raw, int):
+            if raw > 0:
+                allowed.add(raw)
+            continue
+        text = str(raw).strip()
+        leading = text.split(":", 1)[0].strip()
+        if leading.isdigit():
+            value = int(leading)
+            if value > 0:
+                allowed.add(value)
+    return allowed
+
+
+def validate_mograph_contract(
+    plan: EditPlan,
+    *,
+    recipe: RecipeSpec | None = None,
+) -> list[dict[str, Any]]:
+    """Validate all MoGraph intents against template/dock contracts.
+
+    When ``recipe`` explicitly allows a template name, the unknown-template
+    verdict is left to the mograph stage (which fails closed with
+    ``unknown_mograph_template``); otherwise the template must resolve.
+    """
+    violations: list[dict[str, Any]] = []
+    allowed_templates = (
+        {str(template) for template in recipe.allowed_mograph_templates}
+        if recipe is not None
+        else set()
+    )
+    for index, mograph in enumerate(plan.mographs):
+        template = str(mograph.template or "").strip()
+        route_kind, canonical = resolve_mograph_template(template)
+        if (
+            (not route_kind or not canonical)
+            and template not in allowed_templates
+        ):
+            violations.append(
+                _preflight_violation(
+                    "mograph_template_unknown",
+                    f"mographs[{index}].template",
+                    f"template MoGraph desconhecido: {template!r}",
+                    "Use um template de card/template nativo ou 'site_3d'.",
+                )
+            )
+        dock_raw = str(mograph.dock or "auto").strip().lower().replace("-", "_")
+        if dock_raw not in _KEYS_DOCK:
+            violations.append(
+                _preflight_violation(
+                    "mograph_dock_invalid",
+                    f"mographs[{index}].dock",
+                    f"dock MoGraph invalido: {mograph.dock!r}",
+                    "Use um dock permitido: " + ", ".join(sorted(_KEYS_DOCK)),
+                )
+            )
+    return violations
+
+
+def validate_plan_preflight(
+    plan: EditPlan,
+    *,
+    recipe: RecipeSpec | None = None,
+    vault_enum: VaultEnumCatalog | None = None,
+    edited_duration_sec: float | None = None,
+) -> list[dict[str, Any]]:
+    """Strict preflight contract for EditPlan (audio ids, MoGraph, recipe).
+
+    Always checks sfx/music ``vault_asset_id`` against
+    ``VaultEnumCatalog.audio_ids`` when a catalog is supplied and validates
+    every MoGraph item against the template/dock schema.
+    """
+    violations: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+
+    def _add(raw: dict[str, Any]) -> None:
+        key = (str(raw.get("code") or ""), str(raw.get("field_path") or ""))
+        if key in seen:
+            return
+        seen.add(key)
+        violations.append(raw)
+
+    if vault_enum is not None:
+        for section, items, media_type in (
+            ("sfx", plan.sfx, "sfx"),
+            ("music", plan.music, "music"),
+        ):
+            allowed = _preflight_catalog_audio_ids(vault_enum, media_type)
+            allowed_text = ", ".join(str(item) for item in sorted(allowed)) or "(nenhum)"
+            for index, item in enumerate(items):
+                if item.vault_asset_id is None:
+                    continue
+                asset_id = int(item.vault_asset_id)
+                if asset_id in allowed:
+                    continue
+                _add(
+                    _preflight_violation(
+                        "asset_not_in_vault_enum",
+                        f"{section}[{index}].vault_asset_id",
+                        (
+                            f"vault_asset_id={asset_id} nao existe no "
+                            f"VaultEnumCatalog.audio_ids[{media_type!r}]"
+                        ),
+                        f"Use apenas IDs do VaultEnumCatalog: {allowed_text}",
+                    )
+                )
+    for violation in validate_mograph_contract(plan, recipe=recipe):
+        _add(violation)
+    if recipe is not None and vault_enum is not None:
+        duration = (
+            float(edited_duration_sec)
+            if edited_duration_sec is not None
+            else float(plan.edited_duration_sec)
+        )
+        for violation in validate_edit_plan(
+            plan,
+            recipe,
+            vault_enum,
+            duration,
+        ):
+            _add(violation.model_dump(mode="json"))
+    return violations
+
+
+def _normalize_min_free_gb(min_free_gb: Any) -> float:
+    if isinstance(min_free_gb, bool):
+        raise ValueError("min_free_gb must be a finite number >= 0")
+    try:
+        value = float(min_free_gb)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("min_free_gb must be a finite number >= 0") from exc
+    if not math.isfinite(value) or value < 0.0:
+        raise ValueError("min_free_gb must be a finite number >= 0")
+    return value
+
+
+def preflight_studio_run(
+    output_dir: Path | str | None = None,
+    *,
+    input_video: Path | str | None = None,
+    min_free_gb: float = DEFAULT_MIN_FREE_GB_REAL,
+    render_melt: bool = False,
+    edit_plan: EditPlan | Mapping[str, Any] | None = None,
+    edit_plan_path: Path | str | None = None,
+    recipe: RecipeSpec | None = None,
+    vault_enum: VaultEnumCatalog | None = None,
+    vault_enum_loader: Callable[[], VaultEnumCatalog] | None = None,
+    probe_input_media: bool = True,
+) -> dict[str, Any]:
+    """Fail-closed environment + EditPlan/MoGraph preflight.
+
+    Checks disk free space, ffmpeg/ffprobe, input media duration, fonts,
+    OpenCV status (OpenCV 5 is accepted), melt availability and the strict
+    EditPlan/MoGraph contract. Never spawns media workers.
+    """
+    required_gb = _normalize_min_free_gb(min_free_gb)
+    target_dir = (
+        Path(output_dir).expanduser()
+        if output_dir is not None and str(output_dir).strip()
+        else Path.cwd()
+    )
+    errors: list[str] = []
+    error_details: list[dict[str, Any]] = []
+    warnings: list[str] = []
+    checks: dict[str, Any] = {}
+    violations: list[dict[str, Any]] = []
+
+    def _record_error(
+        code: str,
+        message: str,
+        *,
+        stage: str = "setup",
+        fix_hint: str = "",
+        **details: Any,
+    ) -> None:
+        errors.append(f"{code}: {message}")
+        entry: dict[str, Any] = {
+            "stage": stage,
+            "code": code,
+            "error_code": code,
+            "message": message,
+            "fix_hint": fix_hint,
+        }
+        if details:
+            entry["details"] = dict(details)
+            for key in ("free_gb", "required_gb"):
+                if key in details:
+                    entry[key] = details[key]
+        error_details.append(entry)
+
+    disk_ok = True
+    free_gb: float | None = None
+    try:
+        target_dir.mkdir(parents=True, exist_ok=True)
+        usage = shutil.disk_usage(target_dir)
+        raw_free = getattr(usage, "free", None)
+        if raw_free is None:
+            raw_free = usage[2]
+        free_gb = round(float(raw_free) / (1024.0**3), 3)
+        if free_gb < required_gb - 1e-9:
+            disk_ok = False
+            _record_error(
+                "insufficient_disk_space",
+                (
+                    f"free_gb={free_gb:.3f} < required_gb={required_gb:.3f} "
+                    f"em {target_dir}"
+                ),
+                fix_hint=_DISK_PREFLIGHT_FIX_HINT,
+                free_gb=free_gb,
+                required_gb=required_gb,
+                path=str(target_dir),
+            )
+    except OSError as exc:
+        disk_ok = False
+        _record_error(
+            "disk_usage_failed",
+            f"{type(exc).__name__}: {exc}",
+            fix_hint=_DISK_PREFLIGHT_FIX_HINT,
+            path=str(target_dir),
+        )
+    checks["disk"] = {
+        "ok": disk_ok,
+        "free_gb": free_gb,
+        "required_gb": required_gb,
+        "path": str(target_dir),
+    }
+
+    ffmpeg_path = ""
+    ffprobe_path = ""
+    try:
+        ffmpeg_path = str(_ffmpeg_core.find_ffmpeg() or "")
+    except Exception:  # noqa: BLE001 - missing binary is a preflight failure
+        ffmpeg_path = ""
+    try:
+        ffprobe_path = str(_ffmpeg_core.find_ffprobe() or "")
+    except Exception:  # noqa: BLE001 - missing binary is a preflight failure
+        ffprobe_path = ""
+    checks["ffmpeg"] = {"ok": bool(ffmpeg_path), "path": ffmpeg_path}
+    checks["ffprobe"] = {"ok": bool(ffprobe_path), "path": ffprobe_path}
+    if not ffmpeg_path:
+        _record_error(
+            "ffmpeg_not_found",
+            "ffmpeg nao encontrado no PATH",
+            fix_hint=_FFMPEG_PREFLIGHT_FIX_HINT,
+        )
+    if not ffprobe_path:
+        _record_error(
+            "ffprobe_not_found",
+            "ffprobe nao encontrado no PATH",
+            fix_hint=_FFMPEG_PREFLIGHT_FIX_HINT,
+        )
+
+    if (
+        disk_ok
+        and probe_input_media
+        and input_video is not None
+        and str(input_video).strip()
+    ):
+        video = Path(input_video).expanduser()
+        if not video.is_absolute():
+            video = Path.cwd() / video
+        media_check: dict[str, Any] = {
+            "ok": False,
+            "path": str(video),
+            "duration_sec": 0.0,
+        }
+        if not video.is_file():
+            _record_error(
+                "media_not_found",
+                f"video de entrada nao encontrado: {video}",
+                stage="decup",
+                fix_hint="Informe um video de entrada existente.",
+                path=str(video),
+            )
+        else:
+            try:
+                probe = _ffmpeg_core.probe_media(video)
+                duration = float(getattr(probe, "duration_sec", 0.0) or 0.0)
+                if not math.isfinite(duration) or duration <= 0.0:
+                    _record_error(
+                        "invalid_media",
+                        f"input duration <= 0 para {video}",
+                        stage="decup",
+                        fix_hint="Reencode ou corrija o video de entrada.",
+                        path=str(video),
+                    )
+                    media_check["duration_sec"] = duration
+                else:
+                    media_check["ok"] = True
+                    media_check["duration_sec"] = round(duration, 3)
+            except Exception as exc:  # noqa: BLE001 - structured media failure
+                code = str(getattr(exc, "code", "") or "invalid_media")
+                _record_error(
+                    code,
+                    f"{type(exc).__name__}: {exc}",
+                    stage="decup",
+                    fix_hint="Verifique se o video de entrada e valido e legivel.",
+                    path=str(video),
+                )
+        checks["media"] = media_check
+
+    fonts_ok = False
+    try:
+        discovered = _fonts_core._discover_font_files()
+        fonts_ok = any(
+            name.casefold() in discovered for name in _fonts_core._DEFAULT_FONT_NAMES
+        )
+    except Exception:  # noqa: BLE001 - font discovery failure is fail-closed
+        fonts_ok = False
+    checks["fonts"] = {"ok": fonts_ok}
+    if not fonts_ok:
+        _record_error(
+            "font_not_found",
+            "nenhuma fonte TrueType utilizavel encontrada no sistema",
+            fix_hint=_FONTS_FIX_HINT,
+        )
+
+    opencv_info: dict[str, Any] = {
+        "ok": False,
+        "available": False,
+        "version": "",
+        "haar_cascade_support": False,
+    }
+    try:
+        import cv2  # type: ignore[import-not-found]  # noqa: PLC0415
+
+        version = str(getattr(cv2, "__version__", "") or "")
+        cascade_ok = bool(has_haar_cascade_support(cv2))
+        opencv_info = {
+            "ok": True,
+            "available": True,
+            "version": version,
+            "haar_cascade_support": cascade_ok,
+        }
+        if not cascade_ok:
+            warnings.append("opencv_cascade_unavailable_fallback")
+    except Exception:  # noqa: BLE001 - optional OpenCV degrades cleanly
+        warnings.append("opencv_missing")
+    checks["opencv"] = opencv_info
+
+    melt_path = ""
+    try:
+        found_melt = _melt_core.find_melt()
+        melt_path = str(found_melt) if found_melt is not None else ""
+    except Exception:  # noqa: BLE001 - melt discovery is fail-closed
+        melt_path = ""
+    checks["melt"] = {
+        "ok": bool(melt_path),
+        "available": bool(melt_path),
+        "path": melt_path,
+        "required": bool(render_melt),
+    }
+    if not melt_path:
+        if render_melt:
+            _record_error(
+                "melt_missing",
+                "render_melt=True exige melt instalado ou VF_MELT_PATH",
+                fix_hint=_MELT_PREFLIGHT_FIX_HINT,
+            )
+        else:
+            warnings.append("melt_missing")
+
+    if edit_plan is None and edit_plan_path is not None and str(edit_plan_path).strip():
+        plan_path = Path(edit_plan_path).expanduser()
+        if not plan_path.is_absolute():
+            plan_path = Path.cwd() / plan_path
+        plan_path = plan_path.resolve()
+        if not plan_path.is_file():
+            _record_error(
+                "file_not_found",
+                f"edit_plan.json nao encontrado: {plan_path}",
+                stage="plan",
+                fix_hint="Informe um caminho existente para --edit-plan.",
+                path=str(plan_path),
+            )
+            checks["edit_plan"] = {"ok": False, "path": str(plan_path)}
+        else:
+            try:
+                import json  # noqa: PLC0415
+
+                edit_plan = json.loads(plan_path.read_text(encoding="utf-8-sig"))
+            except (OSError, ValueError) as exc:
+                _record_error(
+                    "invalid_edit_plan",
+                    f"JSON invalido em {plan_path}: {exc}",
+                    stage="plan",
+                    fix_hint="Corrija a sintaxe JSON do edit_plan.json.",
+                    path=str(plan_path),
+                )
+                checks["edit_plan"] = {"ok": False, "path": str(plan_path)}
+
+    plan_model: EditPlan | None = None
+    if isinstance(edit_plan, EditPlan):
+        plan_model = edit_plan
+    elif isinstance(edit_plan, Mapping):
+        try:
+            plan_model = EditPlan.model_validate(dict(edit_plan))
+        except Exception as exc:  # noqa: BLE001 - schema failure is fail-closed
+            _record_error(
+                "invalid_edit_plan",
+                f"{type(exc).__name__}: {exc}",
+                stage="plan",
+                fix_hint="Corrija o EditPlan conforme o schema.",
+            )
+            checks["edit_plan"] = {"ok": False}
+    if plan_model is not None and not errors:
+        if vault_enum is None and vault_enum_loader is not None:
+            try:
+                vault_enum = vault_enum_loader()
+            except Exception as exc:  # noqa: BLE001 - catalog failure is fail-closed
+                code = str(getattr(exc, "code", "") or "vault_catalog_failed")
+                _record_error(
+                    code,
+                    f"falha ao obter VaultEnumCatalog: {exc}",
+                    stage="plan",
+                    fix_hint="Verifique o Vault e rode `vf-studio catalog-enum`.",
+                )
+        if recipe is not None and vault_enum is None:
+            _record_error(
+                "vault_catalog_missing",
+                "EditPlan exige VaultEnumCatalog para validar audio_ids",
+                stage="plan",
+                fix_hint="Rode catalog-enum do Vault antes do preflight.",
+            )
+        violations = validate_plan_preflight(
+            plan_model,
+            recipe=recipe,
+            vault_enum=vault_enum,
+            edited_duration_sec=float(plan_model.edited_duration_sec),
+        )
+        checks["edit_plan"] = {
+            "ok": not violations,
+            "violations_count": len(violations),
+        }
+        if violations:
+            detail = "; ".join(
+                f"{item['code']}@{item['field_path']}"
+                for item in violations[:8]
+            )
+            _record_error(
+                "invalid_edit_plan",
+                f"EditPlan invalido: {len(violations)} violacao(oes): {detail}",
+                stage="plan",
+                fix_hint="Corrija as violacoes do EditPlan antes de rodar workers.",
+                violations=violations,
+            )
+    elif plan_model is not None and errors:
+        checks["edit_plan"] = {"ok": False, "skipped_after_preflight_error": True}
+
+    result: dict[str, Any] = {
+        "ok": not errors,
+        "error_code": error_details[0]["code"] if error_details else "",
+        "errors": errors,
+        "error_details": error_details,
+        "warnings": warnings,
+        "checks": checks,
+        "violations": violations,
+    }
+    if free_gb is not None:
+        result["free_gb"] = free_gb
+        result["required_gb"] = required_gb
+    return result
+
+
 __all__ = [
     "CARD_KIND_MAP",
+    "DEFAULT_MIN_FREE_GB_REAL",
+    "DEFAULT_MIN_FREE_GB_SYNTHETIC",
     "NATIVE_TEMPLATE_NAMES",
     "is_dark_broll_recipe",
+    "preflight_studio_run",
     "recipe_full_broll_coverage",
     "resolve_mograph_template",
     "to_audio_payload",
     "to_broll_payload",
     "to_captions_payload",
     "to_mograph_payload",
+    "validate_mograph_contract",
+    "validate_plan_preflight",
 ]

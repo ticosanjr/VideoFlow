@@ -1562,3 +1562,81 @@ def test_planner_trims_junction_silence_above_600ms_and_keeps_words(
     assert metrics.lost_words == 0
     assert metrics.residual_silences_gt_600ms == 0
     assert metrics.max_residual_silence_ms <= 550
+
+
+def test_verify_paraphrase_repeat_enforces_coverage_threshold_and_metadata(
+    tmp_path: Path,
+) -> None:
+    plan = _make_plan(tmp_path)
+    low_tokens = (
+        "alfa bravo charlie alfa bravo delta"
+    ).split()
+    low_heard = [
+        {
+            "word": token,
+            "start_sec": 1.0 + index * 0.25,
+            "end_sec": 1.0 + index * 0.25 + 0.20,
+        }
+        for index, token in enumerate(low_tokens)
+    ]
+    assert not any(
+        item.get("kind") == "paraphrase_repeat"
+        for item in verify._heard_repetitions(low_heard, plan)
+    )
+
+    allowed_tokens = (
+        "a curva compara desempenho com tempo gasto "
+        "a curva analisa desempenho com tempo gasto agora"
+    ).split()
+    allowed_heard = [
+        {
+            "word": token,
+            "start_sec": 1.0 + index * 0.25,
+            "end_sec": 1.0 + index * 0.25 + 0.20,
+        }
+        for index, token in enumerate(allowed_tokens)
+    ]
+    items = verify._heard_repetitions(allowed_heard, plan)
+    paraphrase_items = [
+        item for item in items if item.get("kind") == "paraphrase_repeat"
+    ]
+    assert paraphrase_items
+    item = paraphrase_items[0]
+    assert float(item["coverage_ratio"]) >= 0.75
+    assert int(item["uncovered_tokens"]) <= 2
+    assert item["suggested_action"]["action"] == "discard_range"
+
+
+def test_long_silent_gaps_cut_static_pause_but_preserve_active_context(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    plan = _make_plan(tmp_path)
+    gap = models.LongSilentGap(
+        source_start_sec=20.0,
+        source_end_sec=56.1,
+        duration_sec=36.1,
+        edit_sec=20.0,
+        reason="silence",
+        visual_kind="unchecked",
+    )
+    plan_with_gap = plan.model_copy(update={"long_silent_gaps": [gap]})
+    monkeypatch.setattr(
+        planner,
+        "probe_gap_visual_activity",
+        lambda *_args, **_kwargs: (0.0, "static_pause"),
+    )
+    static_plan = planner._probe_unchecked_long_silent_gaps(plan_with_gap)
+    assert static_plan.long_silent_gaps == []
+
+    monkeypatch.setattr(
+        planner,
+        "probe_gap_visual_activity",
+        lambda *_args, **_kwargs: (8.5, "active_visual_broll"),
+    )
+    active_plan = planner._probe_unchecked_long_silent_gaps(plan_with_gap)
+    assert len(active_plan.long_silent_gaps) == 1
+    assert active_plan.long_silent_gaps[0].visual_kind == "active_visual_broll"
+    assert (
+        active_plan.long_silent_gaps[0].visual_motion_score == 8.5
+    )

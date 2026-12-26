@@ -273,6 +273,7 @@ def shorts_create_impl(
     short_name: str = "short_01",
     source_mode: Literal["from_long_job", "standalone_vertical"] = ("from_long_job"),
     pip_corner: str = "bottom_right",
+    shared_cache_dir: str | Path | None = None,
 ) -> dict[str, Any]:
     """Create a 9:16 Short Kdenlive project without generating MP4."""
     effective_bottom_media_path = bottom_media_path
@@ -312,6 +313,7 @@ def shorts_create_impl(
         short_name=short_name,
         source_mode=source_mode,
         pip_corner=pip_corner,
+        shared_cache_dir=shared_cache_dir,
     )
     return {"ok": True, **result.model_dump()}
 
@@ -347,6 +349,7 @@ def shorts_create(
     short_name: str = "short_01",
     source_mode: Literal["from_long_job", "standalone_vertical"] = ("from_long_job"),
     pip_corner: str = "bottom_right",
+    shared_cache_dir: str | Path | None = None,
 ) -> dict[str, Any]:
     """Create a 9:16 Short Kdenlive project without generating MP4."""
     return shorts_create_impl(
@@ -372,6 +375,7 @@ def shorts_create(
         short_name=short_name,
         source_mode=source_mode,
         pip_corner=pip_corner,
+        shared_cache_dir=shared_cache_dir,
     )
 
 

@@ -96,11 +96,23 @@ from .slot_selector import (
     select_broll_pool_sequence,
 )
 
+
+def default_broll_pool_dir() -> Path:
+    """Re-export the persistent shared B-roll pool path helper."""
+    from .providers import default_broll_pool_dir as _default_broll_pool_dir
+
+    return _default_broll_pool_dir()
+
+
 DARK_BROLL_INSUFFICIENT_ERROR_CODE = "dark_broll_insufficient_real_media"
 DARK_BROLL_INSUFFICIENT_FIX_HINT = (
     "Aprove B-rolls no vf-vault ou configure as chaves de API "
     "com videoflow.bat apis."
 )
+_FULL_COVER_SLICE_MIN_SEC = 4.0
+_FULL_COVER_SLICE_MAX_SEC = 8.0
+_FULL_COVER_MAX_SLICES_PER_VIDEO = 4
+_FULL_COVER_SLICE_SOURCE_MIN_SEC = 10.0
 
 
 class DarkBrollInsufficientRealMediaError(ValueError):
@@ -275,6 +287,22 @@ def _sha256_file(path: Path) -> str:
         return ""
 
 
+def _preview_video_cpu_encoder_args() -> tuple[str, ...]:
+    """Fast CPU fallback for prepared B-roll pre-cuts."""
+    return (
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-crf",
+        "20",
+        "-threads",
+        "2",
+        "-pix_fmt",
+        "yuv420p",
+    )
+
+
 @lru_cache(maxsize=4)
 def _preview_video_encoder_args_cached(
     probe_fn: Any,
@@ -284,21 +312,62 @@ def _preview_video_encoder_args_cached(
     except Exception:  # noqa: BLE001 - fallback to CPU encoder
         nvenc_probe = None
     if nvenc_probe is not None and nvenc_probe.available:
-        return tuple(nvenc_args(nvenc_probe, quality="preview"))
-    return (
-        "-c:v",
-        "libx264",
-        "-preset",
-        "ultrafast",
-        "-crf",
-        "22",
-        "-pix_fmt",
-        "yuv420p",
-    )
+        return tuple(
+            nvenc_args(
+                nvenc_probe,
+                quality="preview",
+                preset="p3",
+                cq=20,
+            )
+        )
+    return _preview_video_cpu_encoder_args()
 
 
 def _preview_video_encoder_args() -> list[str]:
     return list(_preview_video_encoder_args_cached(probe_nvenc))
+
+
+def _broll_ffmpeg_worker_cap(*, nvenc_active: bool) -> int:
+    """Concurrency cap for prepared B-roll encodes.
+
+    Honors ``VF_MAX_FFMPEG_WORKERS`` when configured; otherwise caps NVENC at
+    2 concurrent sessions and CPU at ``min(3, cpu_count)``.
+    """
+    raw_cap = str(os.environ.get("VF_MAX_FFMPEG_WORKERS", "")).strip()
+    if raw_cap:
+        try:
+            parsed = int(raw_cap)
+        except ValueError:
+            parsed = 0
+        if parsed > 0:
+            return parsed
+    if nvenc_active:
+        return 2
+    return max(1, min(3, os.cpu_count() or 1))
+
+
+def _run_preview_video_encode(
+    build_args: Callable[[list[str]], list[str]],
+    *,
+    stage: str,
+) -> None:
+    """Run a preview encode, falling back to CPU if NVENC fails at runtime."""
+    encoder_args = _preview_video_encoder_args()
+    try:
+        run_ffmpeg_safe(
+            build_args(encoder_args),
+            timeout=360.0,
+            stage=stage,
+        )
+        return
+    except CoreMediaError:
+        if "h264_nvenc" not in encoder_args:
+            raise
+    run_ffmpeg_safe(
+        build_args(list(_preview_video_cpu_encoder_args())),
+        timeout=360.0,
+        stage=stage,
+    )
 
 
 def _materialize_link_or_copy(source: Path, destination: Path) -> Path:
@@ -334,7 +403,10 @@ def _prepared_broll_cache_dir(
 ) -> Path:
     if shared_cache_dir is not None and str(shared_cache_dir).strip():
         return Path(shared_cache_dir).expanduser() / "prepared_broll"
-    env_cache = os.environ.get("VF_STUDIO_CACHE_DIR", "").strip()
+    env_cache = (
+        os.environ.get("VF_SHARED_CACHE_DIR", "").strip()
+        or os.environ.get("VF_STUDIO_CACHE_DIR", "").strip()
+    )
     if env_cache:
         return Path(env_cache).expanduser() / "prepared_broll"
     return resolve_shared_media_pool("broll") / "prepared_broll"
@@ -582,9 +654,18 @@ def _filter_active_vault_ids(
     data_dir: Path,
 ) -> tuple[list[int], list[int]]:
     requested = list(dict.fromkeys(int(item) for item in asset_ids))
-    db_path = Path(data_dir) / "broll.db"
-    if not requested or not db_path.is_file():
+    if not requested:
+        return [], []
+    data_path = Path(data_dir).expanduser()
+    db_path = data_path / "broll.db"
+    if not db_path.is_file():
+        # Preserve legacy unconfigured calls while failing closed for an
+        # explicit Vault directory that has no database yet.
+        if data_path.exists():
+            return [], requested
         return requested, []
+    from .providers import is_synthetic_media_metadata
+
     try:
         with sqlite3.connect(
             f"file:{db_path.as_posix()}?mode=ro",
@@ -592,12 +673,28 @@ def _filter_active_vault_ids(
         ) as connection:
             placeholders = ",".join("?" for _ in requested)
             rows = connection.execute(
-                f"SELECT id FROM assets WHERE id IN ({placeholders})",
+                "SELECT id, status, source_type, file_path, title "
+                f"FROM assets WHERE id IN ({placeholders})",
                 requested,
             ).fetchall()
     except sqlite3.Error:
-        return requested, []
-    found = {int(row[0]) for row in rows}
+        return [], requested
+    found: set[int] = set()
+    for row in rows:
+        asset_id = int(row[0])
+        status = str(row[1] or "").strip().casefold()
+        source_type = str(row[2] or "")
+        file_path = str(row[3] or "")
+        title = str(row[4] or "")
+        if status != "approved":
+            continue
+        if is_synthetic_media_metadata(
+            paths=[file_path],
+            source_type=source_type,
+            title=title,
+        ):
+            continue
+        found.add(asset_id)
     return (
         [item for item in requested if item in found],
         [item for item in requested if item not in found],
@@ -1211,28 +1308,30 @@ def _prepare_video_clip(
         temporary = target.with_name(
             f"{target.stem}.tmp.{uuid4().hex}{target.suffix}"
         )
-        args: list[str] = [find_ffmpeg(), "-y"]
-        if available_sec < float(duration_sec) + 0.15:
-            args += ["-stream_loop", "-1"]
-        args += [
-            "-ss",
-            f"{max(0.0, float(source_in_sec)):.6f}",
-            "-i",
-            str(source),
-            "-vf",
-            graph,
-            "-an",
-            "-t",
-            f"{prepare_sec:.6f}",
-            *_preview_video_encoder_args(),
-            "-metadata:s:v:0",
-            "rotate=0",
-            str(temporary),
-        ]
+        def _build_args(encoder_args: list[str]) -> list[str]:
+            args: list[str] = [find_ffmpeg(), "-y"]
+            if available_sec < float(duration_sec) + 0.15:
+                args += ["-stream_loop", "-1"]
+            args += [
+                "-ss",
+                f"{max(0.0, float(source_in_sec)):.6f}",
+                "-i",
+                str(source),
+                "-vf",
+                graph,
+                "-an",
+                "-t",
+                f"{prepare_sec:.6f}",
+                *encoder_args,
+                "-metadata:s:v:0",
+                "rotate=0",
+                str(temporary),
+            ]
+            return args
+
         try:
-            run_ffmpeg_safe(
-                args,
-                timeout=360.0,
+            _run_preview_video_encode(
+                _build_args,
                 stage="broll_prepare_video_clip",
             )
             temporary.replace(target)
@@ -1285,30 +1384,32 @@ def _prepare_blur_bg_video(
         temporary = target.with_name(
             f"{target.stem}.tmp.{uuid4().hex}{target.suffix}"
         )
-        args: list[str] = [find_ffmpeg(), "-y"]
-        if float(probe.duration_sec) < source_in_sec + duration_sec:
-            args += ["-stream_loop", "-1"]
-        args += [
-            "-ss",
-            f"{max(0.0, float(source_in_sec)):.6f}",
-            "-t",
-            f"{float(duration_sec):.6f}",
-            "-i",
-            str(source),
-            "-filter_complex",
-            graph,
-            "-map",
-            "[v]",
-            "-an",
-            *_preview_video_encoder_args(),
-            "-metadata:s:v:0",
-            "rotate=0",
-            str(temporary),
-        ]
+        def _build_args(encoder_args: list[str]) -> list[str]:
+            args: list[str] = [find_ffmpeg(), "-y"]
+            if float(probe.duration_sec) < source_in_sec + duration_sec:
+                args += ["-stream_loop", "-1"]
+            args += [
+                "-ss",
+                f"{max(0.0, float(source_in_sec)):.6f}",
+                "-t",
+                f"{float(duration_sec):.6f}",
+                "-i",
+                str(source),
+                "-filter_complex",
+                graph,
+                "-map",
+                "[v]",
+                "-an",
+                *encoder_args,
+                "-metadata:s:v:0",
+                "rotate=0",
+                str(temporary),
+            ]
+            return args
+
         try:
-            run_ffmpeg_safe(
-                args,
-                timeout=360.0,
+            _run_preview_video_encode(
+                _build_args,
                 stage="broll_prepare_blur_bg_video",
             )
             temporary.replace(target)
@@ -2046,24 +2147,86 @@ def _spoken_context_for(
     return ""
 
 
+def _merge_catalog_payload(
+    merged: dict[str, dict[str, Any]],
+    payload: Any,
+) -> None:
+    if isinstance(payload, dict):
+        if isinstance(payload.get("candidates"), (dict, list)):
+            _merge_catalog_payload(merged, payload.get("candidates"))
+        if isinstance(payload.get("results"), list):
+            _merge_catalog_payload(merged, payload.get("results"))
+        if any(
+            key in payload
+            for key in ("local_path", "download_url", "kind")
+        ) and (
+            "candidate_id" in payload or "query" in payload
+        ):
+            candidate_id = str(payload.get("candidate_id") or "").strip()
+            if candidate_id:
+                merged[candidate_id] = dict(payload)
+            return
+        for key, value in payload.items():
+            if isinstance(value, dict):
+                entry = dict(value)
+                candidate_id = str(
+                    entry.get("candidate_id") or key
+                ).strip()
+                if candidate_id and any(
+                    field in entry
+                    for field in ("local_path", "download_url", "kind")
+                ):
+                    entry["candidate_id"] = candidate_id
+                    merged[candidate_id] = entry
+        return
+    if isinstance(payload, list):
+        for item in payload:
+            if not isinstance(item, dict):
+                continue
+            if isinstance(item.get("candidates"), list):
+                _merge_catalog_payload(merged, item)
+                continue
+            candidate_id = str(item.get("candidate_id") or "").strip()
+            if candidate_id and any(
+                field in item
+                for field in ("local_path", "download_url", "kind")
+            ):
+                merged[candidate_id] = dict(item)
+
+
 def _load_broll_catalogs(
     output_dir: Path,
     job_path: Path,
+    shared_catalog_path: str | Path | None = None,
 ) -> dict[str, dict[str, Any]]:
     merged: dict[str, dict[str, Any]] = {}
+    catalog_paths: list[Path] = []
+    raw_shared = (
+        str(shared_catalog_path).strip()
+        if shared_catalog_path is not None
+        else ""
+    )
+    if raw_shared:
+        shared = Path(raw_shared).expanduser()
+        if not shared.is_absolute():
+            for base in (Path(output_dir), job_path.parent, Path.cwd()):
+                candidate = base / shared
+                if candidate.is_file():
+                    shared = candidate
+                    break
+        catalog_paths.append(shared)
     for base in catalog_search_dirs([Path(output_dir), job_path.parent]):
-        catalog_path = base / "broll_catalog.json"
+        catalog_paths.append(base / "broll_catalog.json")
+    for catalog_path in catalog_paths:
         if not catalog_path.is_file():
             continue
         try:
-            payload = json.loads(catalog_path.read_text(encoding="utf-8-sig"))
+            payload = json.loads(
+                catalog_path.read_text(encoding="utf-8-sig")
+            )
         except (OSError, ValueError):
             continue
-        if not isinstance(payload, dict):
-            continue
-        for key, value in payload.items():
-            if isinstance(value, dict):
-                merged[str(key)] = value
+        _merge_catalog_payload(merged, payload)
     return merged
 
 
@@ -2976,7 +3139,13 @@ def _asset_descriptors_from_source_slices(
         slice_root.mkdir(parents=True, exist_ok=True)
     except OSError:
         return []
-    max_clips = max(12, min(128, max(48, int(max_slots) * 2)))
+    max_clips = max(
+        1,
+        min(
+            int(_FULL_COVER_MAX_SLICES_PER_VIDEO),
+            max(1, int(max_slots)),
+        ),
+    )
     descriptors: list[dict[str, Any]] = []
     for source in source_paths:
         if not source.is_file():
@@ -3040,6 +3209,320 @@ def _broll_cooldown_violation(
         if value in values[index + 1 : limit]:
             return True
     return False
+
+
+def _full_cover_slot_boundaries(
+    duration_sec: float,
+    *,
+    min_sec: float = _FULL_COVER_SLICE_MIN_SEC,
+    max_sec: float = _FULL_COVER_SLICE_MAX_SEC,
+) -> list[tuple[float, float]]:
+    total = round(float(duration_sec), 6)
+    if total <= 0.0:
+        return []
+    low = max(0.1, float(min_sec))
+    high = max(low, float(max_sec))
+    if total <= high:
+        return [(0.0, total)]
+    target = min(high, max(low, 6.0))
+    count = max(2, int(round(total / target)))
+    while count > 1 and total / count < low - 1e-9:
+        count -= 1
+    while total / count > high + 1e-9:
+        count += 1
+    base = total / count
+    bounds: list[tuple[float, float]] = []
+    cursor = 0.0
+    for index in range(count):
+        end = (
+            total
+            if index == count - 1
+            else round(min(total, cursor + base), 6)
+        )
+        if end <= cursor:
+            return [(0.0, total)]
+        bounds.append((round(cursor, 6), end))
+        cursor = end
+    return bounds
+
+
+def _expand_full_cover_placements(
+    placements: list[BrollPlacement],
+    *,
+    output: Path,
+    job_path: Path,
+    catalog: Mapping[str, Mapping[str, Any]],
+    source_paths: Sequence[Path],
+    vault_data_dir: str | Path | None,
+    duration_sec: float,
+    reject_synthetic_media: bool,
+    forbidden_source_paths: Sequence[str] = (),
+    warnings_out: list[str] | None = None,
+) -> list[BrollPlacement]:
+    """Fill a Dark full-cover timeline using real videos sliced 4-8 s."""
+    if not placements or float(duration_sec) <= 0.0:
+        return placements
+    if _timeline_coverage_ratio(placements, duration_sec) >= 0.99:
+        return placements
+    from .providers import is_synthetic_media_metadata
+    from .source_slicer import slice_broll_source
+
+    forbidden: set[str] = set()
+    for raw in forbidden_source_paths:
+        try:
+            forbidden.add(str(Path(str(raw)).expanduser().resolve()))
+        except OSError:
+            forbidden.add(str(raw))
+    if reject_synthetic_media:
+        for placement in placements:
+            if is_synthetic_media_metadata(
+                paths=[
+                    placement.local_path,
+                    placement.background_image_path,
+                    placement.source_url,
+                ],
+                tags=placement.tags,
+                title=placement.title,
+            ):
+                raise DarkBrollInsufficientRealMediaError(
+                    "mídia sintética/fixture bloqueada em timeline Dark: "
+                    f"{placement.asset_id or placement.candidate_id}"
+                )
+    raw_descriptors: list[dict[str, Any]] = []
+    raw_descriptors.extend(_asset_descriptors_from_placements(placements, output))
+    raw_descriptors.extend(_asset_descriptors_from_catalog(catalog, output))
+    raw_descriptors.extend(
+        _asset_descriptors_from_vault_db(
+            output,
+            job_path=job_path,
+            catalog=catalog,
+            vault_data_dir=vault_data_dir,
+        )
+    )
+    allowed_descriptors: list[dict[str, Any]] = []
+    seen_paths: set[str] = set()
+    for descriptor in raw_descriptors:
+        raw_local = str(descriptor.get("local_path") or "")
+        local = _resolved_broll_local(raw_local, output)
+        if local is None:
+            continue
+        resolved = str(local.resolve())
+        if resolved in forbidden or resolved in seen_paths:
+            continue
+        if reject_synthetic_media and is_synthetic_media_metadata(
+            paths=[raw_local, resolved],
+            tags=list(descriptor.get("tags") or []),
+            title=str(descriptor.get("title") or ""),
+        ):
+            continue
+        seen_paths.add(resolved)
+        normalized = dict(descriptor)
+        normalized["local_path"] = resolved
+        allowed_descriptors.append(normalized)
+    if not allowed_descriptors:
+        return placements
+    slice_root = output / "broll_source_slices"
+    slice_sources: list[tuple[Path, dict[str, Any]]] = []
+    seen_sources: set[str] = set()
+    for descriptor in allowed_descriptors:
+        if str(descriptor.get("kind") or "") != "video":
+            continue
+        local = Path(str(descriptor["local_path"]))
+        if not local.is_file():
+            continue
+        resolved = str(local.resolve())
+        if resolved in seen_sources:
+            continue
+        try:
+            probe = probe_media(local)
+        except (CoreMediaError, OSError):
+            continue
+        if (
+            not probe.has_video
+            or float(probe.duration_sec or 0.0)
+            < _FULL_COVER_SLICE_SOURCE_MIN_SEC
+        ):
+            continue
+        seen_sources.add(resolved)
+        slice_sources.append((local, descriptor))
+    for raw_source in source_paths:
+        source = Path(raw_source).expanduser()
+        if not source.is_file():
+            continue
+        resolved = str(source.resolve())
+        if resolved in forbidden or resolved in seen_sources:
+            continue
+        if reject_synthetic_media and is_synthetic_media_metadata(
+            paths=[source, resolved],
+        ):
+            continue
+        try:
+            probe = probe_media(source)
+        except (CoreMediaError, OSError):
+            continue
+        if (
+            not probe.has_video
+            or float(probe.duration_sec or 0.0)
+            < _FULL_COVER_SLICE_SOURCE_MIN_SEC
+        ):
+            continue
+        seen_sources.add(resolved)
+        slice_sources.append(
+            (
+                source,
+                {
+                    "local_path": resolved,
+                    "kind": "video",
+                    "provider": "local",
+                    "license": "local_curated",
+                    "creator": "",
+                    "license_version": "",
+                    "source_url": "",
+                    "title": source.stem,
+                    "query": "full_cover",
+                },
+            )
+        )
+    sliced_descriptors: list[dict[str, Any]] = []
+    for source, descriptor in slice_sources:
+        try:
+            sliced = slice_broll_source(
+                source,
+                slice_root,
+                min_sec=_FULL_COVER_SLICE_MIN_SEC,
+                max_sec=_FULL_COVER_SLICE_MAX_SEC,
+                max_clips=_FULL_COVER_MAX_SLICES_PER_VIDEO,
+                query=str(descriptor.get("query") or "full_cover"),
+            )
+        except (CoreMediaError, OSError, ValueError) as exc:
+            if warnings_out is not None:
+                warning = (
+                    f"broll_full_cover_slice_failed:{source.name}:"
+                    f"{type(exc).__name__}"
+                )
+                if warning not in warnings_out:
+                    warnings_out.append(warning)
+            continue
+        for candidate in sliced:
+            sliced_local = _resolved_broll_local(candidate.local_path, output)
+            if sliced_local is None:
+                continue
+            resolved_slice = str(sliced_local.resolve())
+            if resolved_slice in seen_paths:
+                continue
+            seen_paths.add(resolved_slice)
+            sliced_descriptors.append(
+                {
+                    **descriptor,
+                    "local_path": resolved_slice,
+                    "kind": "video",
+                    "candidate_id": candidate.candidate_id,
+                    "title": candidate.title or descriptor.get("title") or source.stem,
+                    "query": candidate.query or descriptor.get("query") or "full_cover",
+                }
+            )
+    if not sliced_descriptors:
+        return placements
+    all_videos = [
+        descriptor
+        for descriptor in allowed_descriptors
+        if str(descriptor.get("kind") or "") == "video"
+    ]
+    all_images = [
+        descriptor
+        for descriptor in allowed_descriptors
+        if str(descriptor.get("kind") or "") == "image"
+    ]
+    all_videos.extend(sliced_descriptors)
+    if not all_videos:
+        return placements
+    boundaries = _full_cover_slot_boundaries(duration_sec)
+    if not boundaries:
+        return placements
+    template = placements[0]
+    expanded: list[BrollPlacement] = []
+    video_cursor = 0
+    image_cursor = 0
+    previous_path = ""
+    for index, (start_sec, end_sec) in enumerate(boundaries):
+        use_image = bool(all_images) and (
+            (not all_videos) or index % 2 == 1
+        )
+        pool = all_images if use_image else all_videos
+        if not pool:
+            pool = all_videos or all_images
+            use_image = pool is all_images
+        descriptor: dict[str, Any] | None = None
+        if use_image:
+            for offset in range(len(pool)):
+                candidate = pool[(image_cursor + offset) % len(pool)]
+                if str(candidate.get("local_path") or "") != previous_path:
+                    descriptor = candidate
+                    image_cursor = image_cursor + offset + 1
+                    break
+        else:
+            for offset in range(len(pool)):
+                candidate = pool[(video_cursor + offset) % len(pool)]
+                if str(candidate.get("local_path") or "") != previous_path:
+                    descriptor = candidate
+                    video_cursor = video_cursor + offset + 1
+                    break
+        if descriptor is None:
+            descriptor = pool[0]
+        local_path = str(descriptor.get("local_path") or "")
+        if not local_path:
+            continue
+        previous_path = local_path
+        kind = "image" if use_image else "video"
+        base_id = str(template.asset_id or template.candidate_id or "broll_full")
+        expanded.append(
+            template.model_copy(
+                update={
+                    "asset_id": f"{base_id}_{index + 1:03d}"[:64],
+                    "candidate_id": str(
+                        descriptor.get("candidate_id") or ""
+                    ),
+                    "local_path": local_path,
+                    "kind": kind,
+                    "start_sec": round(start_sec, 6),
+                    "end_sec": round(end_sec, 6),
+                    "source_in_sec": 0.0,
+                    "provider": str(descriptor.get("provider") or "local"),
+                    "creator": str(descriptor.get("creator") or ""),
+                    "license": str(
+                        descriptor.get("license") or "local_curated"
+                    ),
+                    "license_version": str(
+                        descriptor.get("license_version") or ""
+                    ),
+                    "source_url": str(descriptor.get("source_url") or ""),
+                    "title": str(descriptor.get("title") or ""),
+                    "query": str(
+                        descriptor.get("query") or "full_cover"
+                    ),
+                    "vault_asset_id": int(
+                        descriptor.get("vault_asset_id") or 0
+                    ),
+                    "use_vault_broll": bool(
+                        descriptor.get("use_vault_broll", False)
+                    ),
+                    "peak_frame_ms": int(
+                        descriptor.get("peak_frame_ms") or 0
+                    ),
+                    "has_alpha": bool(descriptor.get("has_alpha", False)),
+                    "tags": list(descriptor.get("tags") or []),
+                    "approved": True,
+                }
+            )
+        )
+    if not expanded:
+        return placements
+    if _timeline_coverage_ratio(expanded, duration_sec) <= _timeline_coverage_ratio(
+        placements,
+        duration_sec,
+    ):
+        return placements
+    return expanded
 
 
 def _rebalance_full_cover_placements(
@@ -3326,6 +3809,7 @@ def apply_broll_project(
     shared_cache_dir: str | Path | None = None,
     forbid_any_source_reuse: bool = False,
     reject_synthetic_media: bool = False,
+    shared_broll_catalog_path: str | Path | None = None,
 ) -> BrollApplyResult:
     """Compile B-roll placements into a cumulative Kdenlive project."""
     _apply_started = time.perf_counter()
@@ -3438,6 +3922,11 @@ def apply_broll_project(
         if transcript is not None
         else float(base.edited_duration_sec or 0.0)
     )
+    catalog = _load_broll_catalogs(
+        output,
+        job_path,
+        shared_broll_catalog_path,
+    )
     if (
         reject_synthetic_media
         and is_full_cover
@@ -3447,6 +3936,23 @@ def apply_broll_project(
             parsed,
             project_duration,
         )
+        if raw_coverage_ratio < 0.99:
+            parsed = _expand_full_cover_placements(
+                parsed,
+                output=output,
+                job_path=job_path,
+                catalog=catalog,
+                source_paths=source_broll_paths_from_job_state(job),
+                vault_data_dir=vault_data_dir,
+                duration_sec=project_duration,
+                reject_synthetic_media=reject_synthetic_media,
+                forbidden_source_paths=sorted(hidden_v1_paths),
+                warnings_out=_overlap_warnings,
+            )
+            raw_coverage_ratio = _timeline_coverage_ratio(
+                parsed,
+                project_duration,
+            )
         if raw_coverage_ratio < 0.99:
             raise DarkBrollInsufficientRealMediaError(
                 "cobertura real insuficiente antes do fechamento: "
@@ -3518,7 +4024,6 @@ def apply_broll_project(
             )
             resolved_pip.append(placement)
         parsed = resolved_pip
-    catalog = _load_broll_catalogs(output, job_path)
     if reject_synthetic_media:
         from .providers import is_synthetic_media_metadata
 
@@ -3825,10 +4330,15 @@ def apply_broll_project(
                 _run_one(task_index, placement, local, asset_id),
             )
 
+        try:
+            _nvenc_active = bool(probe_nvenc().available)
+        except Exception:  # noqa: BLE001 - CPU fallback concurrency
+            _nvenc_active = False
+        _worker_cap = _broll_ffmpeg_worker_cap(nvenc_active=_nvenc_active)
         for task_index, result in run_parallel_ordered(
             indexed_tasks,
             _run_indexed,
-            limit=3,
+            limit=max(1, min(_worker_cap, len(indexed_tasks))),
         ):
             prepared[task_index] = result
     progress.done("broll_apply_done")
@@ -4026,7 +4536,11 @@ def apply_broll_project(
             vault_media_types.setdefault(vault_id, media_type)
             if vault_id not in vault_asset_ids:
                 vault_asset_ids.append(vault_id)
-    if record_vault_use and vault_asset_ids:
+    if (
+        record_vault_use
+        and vault_asset_ids
+        and vault_adapter.vault_available()
+    ):
         resolved_vault_data_dir = _resolve_broll_vault_data_dir(
             vault_data_dir,
             job_path=job_path,

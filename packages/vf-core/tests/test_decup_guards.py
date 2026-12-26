@@ -11,6 +11,7 @@ from vf_core.decup_guards import (
     excise_unaligned_acoustic_bursts,
     guard_unique_word_recall,
     is_cough_or_vocal_noise_clip,
+    is_pure_stutter_clip,
     split_internal_silences,
 )
 from vf_core.golden_benchmark import (
@@ -834,3 +835,106 @@ def test_guard_unique_word_recall_accepts_drop_reasons_bypass() -> None:
     assert result.dropped_clips == [repeated]
     assert result.reverted_clips == []
     assert result.review_flags == []
+
+
+def test_detect_phrase_repetitions_blocks_destructive_drop_of_unique_content() -> None:
+    left = _clip(
+        71,
+        0.0,
+        2.4,
+        text="planejamento estrategico sustentavel operacional completo",
+    )
+    right = _clip(
+        72,
+        3.0,
+        4.0,
+        text="planejamento rapido",
+    )
+    assert detect_phrase_repetitions([left, right]) == []
+
+    partial = _clip(
+        73,
+        5.0,
+        6.5,
+        text="alfa bravo charlie delta echo",
+    )
+    replacement = _clip(
+        74,
+        7.0,
+        8.0,
+        text="alfa bravo delta",
+    )
+    findings = detect_phrase_repetitions([partial, replacement])
+    assert all(item["action_type"] != "drop" for item in findings)
+
+
+def test_detect_phrase_repetitions_trims_only_aborted_suffix_preserving_prefix() -> None:
+    left = _clip(
+        1,
+        0.0,
+        3.0,
+        [
+            _word(token, index * 0.25, index * 0.25 + 0.2)
+            for index, token in enumerate(
+                "Então, pare e junta tudo isso. Um modelo que enxergue...".split()
+            )
+        ],
+        text="Então, pare e junta tudo isso. Um modelo que enxergue...",
+    )
+    right = _clip(
+        2,
+        4.0,
+        6.0,
+        [
+            _word(token, 4.0 + index * 0.25, 4.0 + index * 0.25 + 0.2)
+            for index, token in enumerate(
+                "O modelo que enxerga a tela completa".split()
+            )
+        ],
+        text="O modelo que enxerga a tela completa",
+    )
+    findings = detect_phrase_repetitions([left, right])
+    assert len(findings) == 1
+    finding = findings[0]
+    assert finding["action_type"] == "trim_end"
+    assert finding["drop_clip_ids"] == []
+    action = finding["suggested_action"]
+    assert action["expected_end_before_word"] == "Um"
+    assert action["trim_end_before_word_index"] == 6
+    kept_text = " ".join(
+        word["text"] for word in left["words"][: action["trim_end_before_word_index"]]
+    )
+    assert kept_text == "Então, pare e junta tudo isso."
+
+
+def test_pure_stutter_clip_requires_three_short_repetitions() -> None:
+    repeated = _clip(6, 0.0, 1.0, text="E, E, E, E, E, E...")
+    accented = _clip(7, 1.0, 2.0, text="É, é, é, é...")
+    single_answer = _clip(8, 2.0, 3.0, text="É.")
+    real_stutter = _clip(9, 3.0, 4.0, text="teste, teste, teste.")
+    assert is_pure_stutter_clip(repeated) is True
+    assert is_pure_stutter_clip(accented) is True
+    assert is_pure_stutter_clip(single_answer) is False
+    assert is_pure_stutter_clip(real_stutter) is False
+
+
+def test_split_internal_silences_emits_fade_and_zero_residual_over_600ms() -> None:
+    first_word = _word("alfa", 0.40, 0.62)
+    second_word = _word("beta", 1.92, 2.12)
+    clip = _clip(
+        0,
+        0.20,
+        2.50,
+        [first_word, second_word],
+        text="alfa beta",
+    )
+    envelope = _envelope(3.0, [(0.62, 1.92)])
+
+    pieces = split_internal_silences([clip], envelope, [first_word, second_word])
+    assert len(pieces) == 2
+    min_fade = int(0.015 * SAMPLE_RATE)
+    assert pieces[0]["fade_out_samples"] >= min_fade
+    assert pieces[1]["fade_in_samples"] >= min_fade
+    count, max_ms = _edited_residual_ms(pieces, envelope)
+    assert count == 0
+    assert max_ms <= 550

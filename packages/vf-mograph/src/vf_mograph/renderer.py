@@ -19,8 +19,15 @@ from typing import Any
 from uuid import uuid4
 
 from PIL import Image
+from pydantic import ValidationError
 from vf_core.browser import find_windows_browser
-from vf_core.contracts import AspectPreset, safe_area_for
+from vf_core.contracts import (
+    AspectPreset,
+    AssetTimingMeta,
+    read_json_model,
+    safe_area_for,
+    write_json_atomic,
+)
 from vf_core.ffmpeg import (
     CoreMediaError,
     MediaProbe,
@@ -32,7 +39,11 @@ from vf_core.ffmpeg import (
 from vf_core.kdenlive import KdenliveCornersSpec
 from vf_core.progress import TaskProgress, compute_task_timeout
 
-from .models import MotionRenderError
+from .models import (
+    MotionGraphicSpec,
+    MotionRenderError,
+    MotionRenderManifest,
+)
 
 
 def aspect_preset_for_dimensions(width: int, height: int) -> AspectPreset:
@@ -42,6 +53,126 @@ def aspect_preset_for_dimensions(width: int, height: int) -> AspectPreset:
     if int(width) == int(height):
         return "square_1_1"
     return "landscape_16_9"
+
+
+def _sha256_path(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _valid_manifest_sidecar(path: Path) -> bool:
+    try:
+        manifest = read_json_model(path, MotionRenderManifest)
+    except (OSError, ValueError, ValidationError):
+        return False
+    return manifest.timing is not None
+
+
+def ensure_motion_asset_manifest(
+    webm_path: Path | str,
+    spec: MotionGraphicSpec | None = None,
+    *,
+    timing: AssetTimingMeta | dict[str, Any] | None = None,
+    template_name: str = "",
+    has_alpha: bool | None = None,
+    duration_sec: float | None = None,
+    width: int | None = None,
+    height: int | None = None,
+    aspect_preset: AspectPreset | None = None,
+) -> Path:
+    """Ensure a valid atomic ``<webm>.manifest.json`` exists for one asset."""
+    webm = Path(webm_path).expanduser()
+    if not webm.is_file():
+        raise FileNotFoundError(f"motion asset not found: {webm}")
+    sidecar = Path(f"{webm}.manifest.json")
+    if sidecar.is_file() and _valid_manifest_sidecar(sidecar):
+        return sidecar
+    timing_model: AssetTimingMeta | None = None
+    if isinstance(timing, AssetTimingMeta):
+        timing_model = timing
+    elif isinstance(timing, dict):
+        try:
+            timing_model = AssetTimingMeta.model_validate(timing)
+        except ValidationError:
+            timing_model = None
+    resolved_aspect = aspect_preset
+    content_hash = ""
+    if timing_model is not None:
+        resolved_aspect = resolved_aspect or timing_model.aspect
+        content_hash = timing_model.content_hash
+    if spec is not None:
+        resolved_aspect = resolved_aspect or spec.aspect_preset
+    duration_value = duration_sec
+    width_value = width
+    height_value = height
+    if duration_value is None or width_value is None or height_value is None:
+        if spec is not None and duration_value is None:
+            duration_value = float(spec.duration_sec)
+        if spec is not None and (width_value is None or height_value is None):
+            width_value = int(spec.width) if width_value is None else width_value
+            height_value = int(spec.height) if height_value is None else height_value
+    if duration_value is None or width_value is None or height_value is None:
+        probe = probe_media(webm)
+        if duration_value is None:
+            duration_value = float(probe.duration_sec or 0.0)
+        if width_value is None:
+            width_value = int(probe.width or 0)
+        if height_value is None:
+            height_value = int(probe.height or 0)
+    resolved_aspect = resolved_aspect or aspect_preset_for_dimensions(
+        int(width_value or 0),
+        int(height_value or 0),
+    )
+    if timing_model is not None:
+        resolved_timing = timing_model.model_copy(
+            update={
+                "aspect": resolved_aspect,
+                "content_hash": timing_model.content_hash or content_hash,
+                "has_alpha": bool(
+                    timing_model.has_alpha
+                    if has_alpha is None
+                    else has_alpha
+                ),
+            }
+        )
+    else:
+        if has_alpha is None:
+            has_alpha = bool(probe_webm_has_alpha(webm))
+        if not content_hash:
+            content_hash = _sha256_path(webm)
+        peak_frame_ms = 0
+        if spec is not None:
+            peak_frame_ms = int(spec.peak_frame_ms)
+        if peak_frame_ms <= 0:
+            peak_frame_ms = int(
+                round(float(duration_value or 0.0) * 0.16 * 1000.0)
+            )
+        resolved_timing = AssetTimingMeta(
+            duration_ms=int(round(float(duration_value or 0.0) * 1000.0)),
+            peak_frame_ms=max(0, peak_frame_ms),
+            aspect=resolved_aspect,
+            has_alpha=bool(has_alpha),
+            content_hash=content_hash,
+        )
+    template = template_name or (
+        str(spec.template) if spec is not None and spec.template else ""
+    )
+    manifest = MotionRenderManifest(
+        path=str(webm.resolve()),
+        template=template,
+        aspect_preset=resolved_aspect,
+        safe_area=safe_area_for(resolved_aspect),
+        alpha_format="webm",
+        has_alpha=bool(resolved_timing.has_alpha),
+        cache_hit=False,
+        cache_key="",
+        timing=resolved_timing,
+    )
+    write_json_atomic(sidecar, manifest)
+    return sidecar
 
 
 def safe_area_css(
@@ -631,7 +762,16 @@ def _render_html_alpha_webm_sync(
                 f"{temporary}",
             )
         temporary.replace(dest)
-        return probe_media(dest)
+        rendered_probe = probe_media(dest)
+        ensure_motion_asset_manifest(
+            dest,
+            duration_sec=float(duration_sec),
+            width=int(width),
+            height=int(height),
+            aspect_preset=aspect_preset,
+            has_alpha=True,
+        )
+        return rendered_probe
     finally:
         if page is not None:
             try:
@@ -736,6 +876,22 @@ def _batch_sync(
                     )
                     if canonical_path.resolve() != job.output_webm.resolve():
                         shutil.copyfile(canonical_path, job.output_webm)
+                    canonical_sidecar = Path(
+                        f"{canonical_path}.manifest.json"
+                    )
+                    output_sidecar = Path(
+                        f"{job.output_webm}.manifest.json"
+                    )
+                    if canonical_sidecar.is_file():
+                        shutil.copyfile(canonical_sidecar, output_sidecar)
+                    ensure_motion_asset_manifest(
+                        job.output_webm,
+                        duration_sec=float(job.duration_sec),
+                        width=int(job.width),
+                        height=int(job.height),
+                        aspect_preset=job.aspect_preset,
+                        has_alpha=True,
+                    )
                     probes[key] = probe
                     _emit_batch_progress(
                         progress_callback,
@@ -1167,7 +1323,16 @@ def render_html_alpha_webm_isolated(
             "motion_render_worker_failed: output missing",
             code="motion_render_failed",
         )
-    return probe_media(dest)
+    rendered_probe = probe_media(dest)
+    ensure_motion_asset_manifest(
+        dest,
+        duration_sec=float(duration_sec),
+        width=int(width),
+        height=int(height),
+        aspect_preset=aspect_preset,
+        has_alpha=True,
+    )
+    return rendered_probe
 
 
 if __name__ == "__main__":

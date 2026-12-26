@@ -22,6 +22,7 @@ from vf_core.decup_guards import (
     excise_unaligned_acoustic_bursts,
     guard_unique_word_recall,
     is_cough_or_vocal_noise_clip,
+    is_pure_stutter_clip,
     split_internal_silences,
 )
 from vf_core.video_cache import compute_video_fingerprint
@@ -2467,8 +2468,26 @@ def _coalesce_short_internal_gaps(
     non_speech_ranges: Sequence[tuple[int, int]] = (),
 ) -> list[CutSegment]:
     """Merge consecutive segments separated by a short internal pause."""
+    fps_num = media.fps_num if media is not None else 30
+    fps_den = media.fps_den if media is not None else 1
+    media_samples = (
+        max(1, int(media.duration_samples))
+        if media is not None
+        else None
+    )
+
+    def _finalize(items: Sequence[CutSegment]) -> list[CutSegment]:
+        if not items:
+            return []
+        return _normalize_split_segments(
+            list(items),
+            fps_num=fps_num,
+            fps_den=fps_den,
+            media_samples=media_samples,
+        )
+
     if len(segments) < 2:
-        return list(segments)
+        return _finalize(segments)
     ordered = sorted(
         segments,
         key=lambda item: (item.timeline_in_frame, item.source_in_frame),
@@ -2480,14 +2499,14 @@ def _coalesce_short_internal_gaps(
     )
     bridge_samples = int(round(bridge_sec * SAMPLE_RATE))
     if bridge_samples <= 0:
-        return list(ordered)
+        return _finalize(ordered)
     values = np.asarray(rms_db_10ms, dtype=np.float64).ravel()
     if values.size == 0:
-        return list(ordered)
+        return _finalize(ordered)
     noise_floor_db = estimate_noise_floor_db(values)
     silent_mask = _silent_bin_mask(values, None, noise_floor_db)
     if silent_mask is None:
-        return list(ordered)
+        return _finalize(ordered)
     max_silent_run_samples = int(
         round(COALESCE_SILENT_RUN_MAX_SEC * SAMPLE_RATE)
     )
@@ -2575,94 +2594,8 @@ def _coalesce_short_internal_gaps(
         )
         merged_any = True
     if not merged_any:
-        return list(ordered)
-    fps_num = media.fps_num if media is not None else 30
-    fps_den = media.fps_den if media is not None else 1
-    media_samples = (
-        max(1, int(media.duration_samples))
-        if media is not None
-        else None
-    )
-    normalized: list[CutSegment] = []
-    cursor_frame = 0
-    previous_audio_out: int | None = None
-    for segment in merged:
-        duration_frames = segment.source_out_frame - segment.source_in_frame
-        if duration_frames <= 0:
-            duration_frames = max(
-                1,
-                segment.timeline_out_frame - segment.timeline_in_frame,
-            )
-        timeline_in = cursor_frame
-        timeline_out = timeline_in + duration_frames
-        cursor_frame = timeline_out
-        video_shift = frame_to_sample(
-            timeline_in,
-            fps_num,
-            fps_den,
-        ) - frame_to_sample(
-            segment.source_in_frame,
-            fps_num,
-            fps_den,
-        )
-        audio_timeline_in = (
-            0 if previous_audio_out is None else previous_audio_out
-        )
-        audio_source_in = audio_timeline_in - video_shift
-        if audio_source_in < 0:
-            audio_source_in = 0
-        duration_audio = max(
-            1,
-            segment.audio_source_out_sample - segment.audio_source_in_sample,
-        )
-        audio_source_out = audio_source_in + duration_audio
-        audio_timeline_out = audio_timeline_in + duration_audio
-        fade_in = min(segment.fade_in_samples, max(0, duration_audio - 1))
-        fade_out = min(
-            segment.fade_out_samples,
-            max(0, duration_audio - fade_in),
-        )
-        normalized.append(
-            segment.model_copy(
-                update={
-                    "timeline_in_frame": timeline_in,
-                    "timeline_out_frame": timeline_out,
-                    "audio_source_in_sample": audio_source_in,
-                    "audio_source_out_sample": audio_source_out,
-                    "audio_timeline_in_sample": audio_timeline_in,
-                    "audio_timeline_out_sample": audio_timeline_out,
-                    "fade_in_samples": fade_in,
-                    "fade_out_samples": fade_out,
-                }
-            )
-        )
-        previous_audio_out = audio_timeline_out
-    if media is not None and normalized:
-        last = normalized[-1]
-        total_timeline_samples = frame_to_sample(
-            last.timeline_out_frame,
-            fps_num,
-            fps_den,
-        )
-        delta = total_timeline_samples - last.audio_timeline_out_sample
-        adjusted_out = last.audio_source_out_sample + delta
-        if (
-            adjusted_out > last.audio_source_in_sample
-            and adjusted_out >= last.last_word_end_sample
-            and (media_samples is None or adjusted_out <= media_samples)
-        ):
-            duration_audio = adjusted_out - last.audio_source_in_sample
-            normalized[-1] = last.model_copy(
-                update={
-                    "audio_source_out_sample": adjusted_out,
-                    "audio_timeline_out_sample": total_timeline_samples,
-                    "fade_out_samples": min(
-                        last.fade_out_samples,
-                        max(0, duration_audio - last.fade_in_samples),
-                    ),
-                }
-            )
-    return normalized
+        return _finalize(ordered)
+    return _finalize(merged)
 
 
 def _internal_long_silent_runs(
@@ -3008,11 +2941,23 @@ def _normalize_split_segments(
     fps_num: int | None = None,
     fps_den: int | None = None,
     media_samples: int | None = None,
+    preserve_audio_source: bool = False,
 ) -> list[CutSegment]:
+    """Normalize timeline frames and keep audio within one frame of video.
+
+    Hard-cut plans align audio boundaries to the exact frame timeline so
+    cumulative lip-sync drift can never exceed the one-frame tolerance.
+    ``preserve_audio_source`` keeps intentional J/L-cut source handles.
+    """
+    if fps_num is None or fps_den is None:
+        inferred = _infer_frame_rate_from_segments(segments)
+        if inferred is not None:
+            fps_num, fps_den = inferred
+    keep_sync = fps_num is not None and fps_den is not None
+    align_frames = keep_sync and not preserve_audio_source
     normalized: list[CutSegment] = []
     cursor_frame = 0
     previous_audio_out: int | None = None
-    keep_sync = fps_num is not None and fps_den is not None
     for segment in segments:
         duration_frames = max(
             1, segment.source_out_frame - segment.source_in_frame
@@ -3020,47 +2965,118 @@ def _normalize_split_segments(
         timeline_in = cursor_frame
         timeline_out = timeline_in + duration_frames
         cursor_frame = timeline_out
-        audio_timeline_in = (
-            0 if previous_audio_out is None else previous_audio_out
-        )
-        duration_audio = max(
-            1,
-            segment.audio_source_out_sample - segment.audio_source_in_sample,
-        )
         updates: dict[str, int] = {
             "timeline_in_frame": timeline_in,
             "timeline_out_frame": timeline_out,
-            "audio_timeline_in_sample": audio_timeline_in,
         }
-        if keep_sync:
+        if align_frames:
             assert fps_num is not None and fps_den is not None
-            video_shift = frame_to_sample(
+            one_frame_samples = max(
+                1,
+                int(
+                    math.ceil(
+                        SAMPLE_RATE * fps_den / fps_num - 1e-9
+                    )
+                ),
+            )
+            target_timeline_in = frame_to_sample(
                 timeline_in, fps_num, fps_den
-            ) - frame_to_sample(
+            )
+            target_timeline_out = frame_to_sample(
+                timeline_out, fps_num, fps_den
+            )
+            audio_timeline_in = (
+                0 if previous_audio_out is None else previous_audio_out
+            )
+            video_shift = target_timeline_in - frame_to_sample(
                 segment.source_in_frame, fps_num, fps_den
             )
             audio_source_in = audio_timeline_in - video_shift
             if audio_source_in < 0:
                 audio_source_in = 0
                 audio_timeline_in = audio_source_in + video_shift
-                updates["audio_timeline_in_sample"] = audio_timeline_in
+            duration_audio = max(
+                1,
+                segment.audio_source_out_sample
+                - segment.audio_source_in_sample,
+            )
             audio_source_out = audio_source_in + duration_audio
-            if (
-                media_samples is not None
-                and audio_source_out > int(media_samples)
-            ):
-                audio_source_out = int(media_samples)
-                duration_audio = max(1, audio_source_out - audio_source_in)
-            if audio_source_out <= audio_source_in:
-                audio_source_out = audio_source_in + 1
-                duration_audio = 1
-            updates["audio_source_in_sample"] = audio_source_in
-            updates["audio_source_out_sample"] = audio_source_out
+            if media_samples is not None:
+                cap = max(1, int(media_samples))
+                audio_source_in = min(audio_source_in, max(0, cap - 1))
+                if audio_source_out > cap:
+                    audio_source_out = cap
+                duration_audio = max(
+                    1, audio_source_out - audio_source_in
+                )
+            audio_timeline_out = audio_timeline_in + duration_audio
+            drift_out = audio_timeline_out - target_timeline_out
+            if abs(drift_out) > one_frame_samples:
+                # Correct excess cumulative drift while preserving
+                # intentional <=1-frame audio guard handles.
+                duration_audio = max(
+                    1, target_timeline_out - audio_timeline_in
+                )
+                audio_source_out = audio_source_in + duration_audio
+                if media_samples is not None:
+                    cap = max(1, int(media_samples))
+                    if audio_source_out > cap:
+                        audio_source_out = cap
+                        duration_audio = max(
+                            1, audio_source_out - audio_source_in
+                        )
+                audio_timeline_out = audio_timeline_in + duration_audio
+            updates.update(
+                {
+                    "audio_source_in_sample": audio_source_in,
+                    "audio_source_out_sample": audio_source_out,
+                    "audio_timeline_in_sample": audio_timeline_in,
+                    "audio_timeline_out_sample": audio_timeline_out,
+                }
+            )
+            previous_audio_out = audio_timeline_out
         else:
-            audio_source_in = segment.audio_source_in_sample
-            audio_source_out = segment.audio_source_out_sample
-        audio_timeline_out = audio_timeline_in + duration_audio
-        updates["audio_timeline_out_sample"] = audio_timeline_out
+            audio_timeline_in = (
+                0 if previous_audio_out is None else previous_audio_out
+            )
+            duration_audio = max(
+                1,
+                segment.audio_source_out_sample
+                - segment.audio_source_in_sample,
+            )
+            updates["audio_timeline_in_sample"] = audio_timeline_in
+            if keep_sync:
+                assert fps_num is not None and fps_den is not None
+                video_shift = frame_to_sample(
+                    timeline_in, fps_num, fps_den
+                ) - frame_to_sample(
+                    segment.source_in_frame, fps_num, fps_den
+                )
+                audio_source_in = audio_timeline_in - video_shift
+                if audio_source_in < 0:
+                    audio_source_in = 0
+                    audio_timeline_in = audio_source_in + video_shift
+                    updates["audio_timeline_in_sample"] = audio_timeline_in
+                audio_source_out = audio_source_in + duration_audio
+                if (
+                    media_samples is not None
+                    and audio_source_out > int(media_samples)
+                ):
+                    audio_source_out = int(media_samples)
+                    duration_audio = max(
+                        1, audio_source_out - audio_source_in
+                    )
+                if audio_source_out <= audio_source_in:
+                    audio_source_out = audio_source_in + 1
+                    duration_audio = 1
+                updates["audio_source_in_sample"] = audio_source_in
+                updates["audio_source_out_sample"] = audio_source_out
+            else:
+                audio_source_in = segment.audio_source_in_sample
+                audio_source_out = segment.audio_source_out_sample
+            audio_timeline_out = audio_timeline_in + duration_audio
+            updates["audio_timeline_out_sample"] = audio_timeline_out
+            previous_audio_out = audio_timeline_out
         fade_in = min(segment.fade_in_samples, max(0, duration_audio - 1))
         fade_out = min(
             segment.fade_out_samples,
@@ -3079,8 +3095,35 @@ def _normalize_split_segments(
         updates["first_word_start_sample"] = first_word
         updates["last_word_end_sample"] = last_word
         normalized.append(segment.model_copy(update=updates))
-        previous_audio_out = audio_timeline_out
     return normalized
+
+
+def _infer_frame_rate_from_segments(
+    segments: Sequence[CutSegment],
+) -> tuple[int, int] | None:
+    """Infer a frame rate when every segment starts frame-aligned."""
+    if not segments:
+        return None
+    for candidate in (
+        (30, 1),
+        (60, 1),
+        (24, 1),
+        (25, 1),
+        (50, 1),
+        (30000, 1001),
+    ):
+        fps_num, fps_den = candidate
+        if all(
+            segment.audio_source_in_sample
+            == frame_to_sample(segment.source_in_frame, fps_num, fps_den)
+            and segment.audio_timeline_in_sample
+            == frame_to_sample(
+                segment.timeline_in_frame, fps_num, fps_den
+            )
+            for segment in segments
+        ):
+            return candidate
+    return None
 
 
 def _segment_edge_silence_samples(
@@ -4937,6 +4980,7 @@ def _build_once(
             word.drop_reason = "hallucination"
             auto_hallucination_clips.add(word.clip_id)
 
+    pure_stutter_additional: set[int] = set()
     for word in word_nodes:
         if word.dropped or word.clip_id in state.keep_clip_ids:
             continue
@@ -4944,9 +4988,18 @@ def _build_once(
         if clip is not None and (
             "FILLER" in clip.flags
             or is_cough_or_vocal_noise_clip(clip, rms)
+            or is_pure_stutter_clip(clip)
         ):
+            pure_stutter_additional.add(clip.clip_id)
             word.dropped = True
             word.drop_reason = "filler"
+    if pure_stutter_additional and all(
+        word.dropped for word in word_nodes
+    ):
+        for word in word_nodes:
+            if word.clip_id in pure_stutter_additional:
+                word.dropped = False
+                word.drop_reason = None
     auto_retake_clips = 0
     retake_guard_notes: list[dict[str, object]] = []
     if auto_drop_retakes:

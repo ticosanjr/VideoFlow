@@ -17,10 +17,13 @@ from typing import Any
 import numpy as np
 from PIL import Image
 from vf_core.face_framing import (
+    OPENCV_CASCADE_UNAVAILABLE_FALLBACK,
     FaceAnchor,
     compute_cover_crop_box,
     compute_qtblend_cover_rect,
     face_anchor_from_box,
+    has_haar_cascade_support,
+    warn_opencv_cascade_unavailable,
 )
 from vf_core.ffmpeg import (
     CoreMediaError,
@@ -126,9 +129,17 @@ _CASCADE_FILES = {
 
 
 @lru_cache(maxsize=8)
-def _load_cascade_cached(filename: str, classifier: Any) -> Any:
+def _load_cascade_cached(filename: str, classifier: Any) -> Any | None:
+    if cv2 is None or not has_haar_cascade_support(cv2):
+        if cv2 is not None:
+            warn_opencv_cascade_unavailable("shorts_face_tracker")
+        return None
+    data = getattr(cv2, "data", None)
+    haar_dir = getattr(data, "haarcascades", "") if data is not None else ""
+    if not str(haar_dir or "").strip():
+        return None
     try:
-        cascade = classifier(os.path.join(cv2.data.haarcascades, filename))
+        cascade = classifier(os.path.join(str(haar_dir), filename))
     except Exception:  # noqa: BLE001 - missing XML caches as None
         return None
     try:
@@ -143,6 +154,9 @@ def _load_cascade(filename: str) -> Any | None:
     """Cached Haar cascade (one instance per file/classifier)."""
     if cv2 is None:
         return None
+    if not has_haar_cascade_support(cv2):
+        warn_opencv_cascade_unavailable("shorts_face_tracker")
+        return None
     return _load_cascade_cached(filename, cv2.CascadeClassifier)
 
 
@@ -155,6 +169,9 @@ def _load_detectors() -> tuple[dict[str, Any], str] | None:
         ffmpeg = find_ffmpeg()
     except CoreMediaError:
         return None
+    if cv2 is not None and not has_haar_cascade_support(cv2):
+        warn_opencv_cascade_unavailable("shorts_face_tracker")
+        return {stage: None for stage in _CASCADE_FILES}, ffmpeg
     detectors = {stage: _load_cascade(filename) for stage, filename in _CASCADE_FILES.items()}
     return detectors, ffmpeg
 
@@ -510,7 +527,9 @@ def _detect_corner_facecam(
     top_right, bottom_right, top_left, bottom_left and returns the
     face center plus normalized ``(bw, bh)``, or ``None``.
     """
-    if cv2 is None:
+    if cv2 is None or not has_haar_cascade_support(cv2):
+        return None
+    if not any(detectors.get(stage) is not None for stage in ("alt2", "default")):
         return None
     height, width = gray.shape[:2]
     if width <= 0 or height <= 0:
@@ -524,7 +543,13 @@ def _detect_corner_facecam(
         (0, height - quad_h),
     ]
     if clahe is None:
-        clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+        factory = getattr(cv2, "createCLAHE", None)
+        if not callable(factory):
+            return None
+        try:
+            clahe = factory(clipLimit=2.0, tileGridSize=(8, 8))
+        except Exception:  # noqa: BLE001 - missing CLAHE degrades safely
+            return None
     for origin_x, origin_y in corners:
         crop = gray[
             origin_y : origin_y + quad_h,
@@ -786,13 +811,13 @@ def _read_frames_cv2_attempt(
             if deadline is not None and time.monotonic() > deadline:
                 break
             target_sec = base_sec + index / float(sample_fps)
-            if seek_mode == "frames":
+            if seek_mode == "msec":
+                capture.set(cv2.CAP_PROP_POS_MSEC, target_sec * 1000.0)
+            else:
                 capture.set(
                     cv2.CAP_PROP_POS_FRAMES,
                     float(round(target_sec * fps)),
                 )
-            else:
-                capture.set(cv2.CAP_PROP_POS_MSEC, target_sec * 1000.0)
             ok, frame = capture.read()
             if not ok or frame is None:
                 if not frames:
@@ -826,9 +851,9 @@ def _read_frames_cv2(
 ) -> list[tuple[int, Any]]:
     """Sample frames in RAM via ``cv2.VideoCapture`` with dual seek.
 
-    Tries ``CAP_PROP_POS_FRAMES`` using the real FPS first and retries
-    with ``CAP_PROP_POS_MSEC``; returns ``[]`` when both fail so the
-    caller falls back to the FFmpeg extractor.
+    Tries timestamp fast-seek ``CAP_PROP_POS_MSEC`` first, retrying with
+    ``CAP_PROP_POS_FRAMES``; returns ``[]`` when both fail so the caller
+    falls back to the FFmpeg extractor.
     """
     frames: list[tuple[int, Any]] = []
     if cv2 is None or sample_fps <= 0:
@@ -837,7 +862,7 @@ def _read_frames_cv2(
     if duration_sec <= 0:
         return frames
     expected = max(1, int(round(duration_sec * float(sample_fps))))
-    for seek_mode in ("frames", "msec"):
+    for seek_mode in ("msec", "frames"):
         frames = _read_frames_cv2_attempt(
             source,
             source_start_sec,
@@ -1156,6 +1181,8 @@ def _detect_frame_point(
     clahe: Any = None,
 ) -> FaceTrackPoint | None:
     time_sec = edited_start_sec + index / sample_fps
+    if cv2 is not None and not has_haar_cascade_support(cv2):
+        warn_opencv_cascade_unavailable("shorts_face_tracker")
     if decode_only:
         if not native_portrait and variance >= SALIENCY_VARIANCE_THRESHOLD:
             static_centroid = _static_saliency_centroid(gray)
@@ -1591,9 +1618,14 @@ def _track_points_in_range(
             else TaskProgress(Path(raw), "face_tracking", expected_frames)
         )
         progress.update(0, "face_tracking_start")
-        clahe = (
-            cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8)) if cv2 is not None else None
-        )
+        clahe = None
+        if cv2 is not None:
+            factory = getattr(cv2, "createCLAHE", None)
+            if callable(factory):
+                try:
+                    clahe = factory(clipLimit=2.0, tileGridSize=(8, 8))
+                except Exception:  # noqa: BLE001 - raw grayscale fallback
+                    clahe = None
         frames, decode_backend, decode_errors, fallback_used = _decode_segment_frames(
             source, ffmpeg, source_start_sec=source_start_sec, source_end_sec=source_end_sec,
             sample_fps=sample_fps, expected_frames=expected_frames, deadline=deadline, probe=probe,
@@ -1601,6 +1633,8 @@ def _track_points_in_range(
         stats["fallback_used"] = fallback_used
         stats["decode_backend"] = decode_backend
         stats["decode_error"] = "; ".join(decode_errors)
+        if cv2 is not None and not has_haar_cascade_support(cv2):
+            stats["warning"] = OPENCV_CASCADE_UNAVAILABLE_FALLBACK
         if not frames:
             raise CoreMediaError("media_decode_failed", code="media_decode_failed")
         previous_gray: Any = None
@@ -1870,7 +1904,7 @@ def _build_segment_tracking_entry(
         if seg_points
         else None
     )
-    return {
+    entry = {
         "segment_index": seg_index,
         "start_sec": round(float(edited_start), 6),
         "end_sec": round(float(edited_start + seg_duration), 6),
@@ -1890,6 +1924,9 @@ def _build_segment_tracking_entry(
         "decode_backend": str(seg_stats.get("decode_backend") or ""),
         "decode_error": str(seg_stats.get("decode_error") or ""),
     }
+    if seg_stats.get("warning"):
+        entry["warning"] = str(seg_stats["warning"])
+    return entry
 
 
 def _apply_global_face_median_to_fallbacks(

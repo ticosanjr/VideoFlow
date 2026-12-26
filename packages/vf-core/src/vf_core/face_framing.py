@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import math
 import statistics
+import warnings
 from collections.abc import Sequence
 from functools import lru_cache
 from pathlib import Path
@@ -29,6 +30,40 @@ MIN_FACE_AREA_NORM = 0.008
 MIN_FACE_ASPECT = 0.55
 MAX_FACE_ASPECT = 1.80
 MAX_FACE_CY_NORM = 0.85
+
+OPENCV_CASCADE_UNAVAILABLE_FALLBACK = "opencv_cascade_unavailable_fallback"
+
+
+def has_haar_cascade_support(cv2_module: Any) -> bool:
+    """Return True when OpenCV exposes CascadeClassifier + cv2.data.haarcascades.
+
+    OpenCV 5 builds can import ``cv2`` without the legacy Haar cascade
+    API or the ``cv2.data`` helper module; callers must degrade cleanly
+    instead of raising ``AttributeError``/``media_error``.
+    """
+    if cv2_module is None:
+        return False
+    try:
+        classifier = getattr(cv2_module, "CascadeClassifier", None)
+        if not callable(classifier):
+            return False
+        data = getattr(cv2_module, "data", None)
+        haar_dir = (
+            getattr(data, "haarcascades", "") if data is not None else ""
+        )
+        return bool(str(haar_dir or "").strip())
+    except Exception:  # noqa: BLE001 - broken cv2 modules degrade safely
+        return False
+
+
+def warn_opencv_cascade_unavailable(context: str) -> None:
+    """Emit the structured fallback warning used by all face consumers."""
+    warnings.warn(
+        f"{OPENCV_CASCADE_UNAVAILABLE_FALLBACK}:{context}",
+        RuntimeWarning,
+        stacklevel=2,
+    )
+
 
 _CASCADE_FILES = (
     "haarcascade_frontalface_alt2.xml",
@@ -551,9 +586,9 @@ def _load_cascade_cached(filename: str, classifier: Any, haar_dir: str) -> Any |
 
 
 def _haar_context() -> tuple[Any, str] | None:
-    if cv2 is None:
+    if cv2 is None or not has_haar_cascade_support(cv2):
         return None
-    classifier = getattr(cv2, "CascadeClassifier", None)
+    classifier = cv2.CascadeClassifier
     data = getattr(cv2, "data", None)
     haar_dir = getattr(data, "haarcascades", None)
     if not callable(classifier) or not haar_dir:
@@ -989,6 +1024,9 @@ def detect_face_anchor(
         sample_count = max(5, sample_count)
     if cv2 is None:
         return fallback_face_anchor()
+    if not has_haar_cascade_support(cv2):
+        warn_opencv_cascade_unavailable("face_framing")
+        return fallback_face_anchor()
     capture: Any = None
     frames_sampled = 0
     try:
@@ -1150,6 +1188,7 @@ __all__ = [
     "FALLBACK_BOX_H_NORM",
     "FALLBACK_BOX_W_NORM",
     "FALLBACK_CX_NORM",
+    "OPENCV_CASCADE_UNAVAILABLE_FALLBACK",
     "FALLBACK_CY_NORM",
     "MAX_FACE_ASPECT",
     "MAX_FACE_CY_NORM",
@@ -1160,7 +1199,9 @@ __all__ = [
     "compute_qtblend_cover_rect",
     "detect_face_anchor",
     "face_anchor_from_box",
+    "has_haar_cascade_support",
     "fallback_face_anchor",
     "is_plausible_face_anchor",
     "stabilize_face_anchors",
+    "warn_opencv_cascade_unavailable",
 ]

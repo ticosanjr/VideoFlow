@@ -20,6 +20,9 @@ import numpy as np
 SAMPLE_RATE = 48000
 DEFAULT_MAX_SILENCE_MS = 550
 DEFAULT_WORD_PAD_MS = 50
+PHRASE_REPETITION_MIN_COVERAGE = 0.72
+PHRASE_REPETITION_MAX_UNCOVERED = 2
+PURE_STUTTER_MIN_REPETITIONS = 3
 SOURCE_WORD_GUARD_MS = 40
 MIN_SUBCLIP_MS = 250
 FRAME_QUANTIZATION_MARGIN_MS = 200
@@ -1710,6 +1713,76 @@ def _phrase_suffix_prefix_overlap(
     return None
 
 
+def _phrase_suffix_trim_action(
+    clip: Any,
+    left_tokens: Sequence[str],
+    right_substantive: Sequence[str],
+) -> tuple[Any, str] | None:
+    """Find the earliest repeated suffix safe to trim from ``clip``."""
+    if not left_tokens or not right_substantive:
+        return None
+    reference = set(right_substantive)
+    for start_index in range(1, len(left_tokens)):
+        suffix_substantive = _substantive_phrase_tokens(
+            left_tokens[start_index:]
+        )
+        if len(suffix_substantive) < 2:
+            continue
+        matched = sum(
+            1
+            for token in suffix_substantive
+            if _token_is_covered(token, reference)
+        )
+        coverage = matched / len(suffix_substantive)
+        uncovered = len(
+            {
+                token
+                for token in suffix_substantive
+                if not _token_is_covered(token, reference)
+            }
+        )
+        if (
+            uncovered > PHRASE_REPETITION_MAX_UNCOVERED
+            or coverage + 1e-9 < PHRASE_REPETITION_MIN_COVERAGE
+        ):
+            continue
+        starts_new_phrase = _token_is_covered(
+            left_tokens[start_index],
+            reference,
+        )
+        previous_located = _word_for_token_index(clip, start_index - 1)
+        previous_text = (
+            str(previous_located[1]).strip()
+            if previous_located is not None
+            else ""
+        )
+        if not starts_new_phrase and not previous_text.endswith(
+            (".", "!", "?", "…", ",", ";", ":")
+        ):
+            continue
+        located = _word_for_token_index(clip, start_index)
+        if located is not None:
+            return located
+    return None
+
+
+def is_pure_stutter_clip(clip: Any) -> bool:
+    """True for clips made only of >=3 repeated short hesitation/function words."""
+    tokens = _raw_tokens(_clip_text_for_guard(clip))
+    if len(tokens) < PURE_STUTTER_MIN_REPETITIONS:
+        return False
+    if len(set(tokens)) != 1:
+        return False
+    token = tokens[0]
+    if len(token) > 2:
+        return False
+    return bool(
+        token in _FILLER_HESITATION_TOKENS
+        or token in _STOPWORDS
+        or len(token) == 1
+    )
+
+
 def detect_phrase_repetitions(
     kept_clips: Sequence[Any],
     *,
@@ -1834,8 +1907,38 @@ def detect_phrase_repetitions(
                     and _clip_is_truncated_or_aborted(left_clip)
                 )
             )
+            suffix_trim_precomputed: tuple[Any, str] | None = None
             if not (prefix_match or similarity_match or containment_match):
-                continue
+                if _clip_is_truncated_or_aborted(left_clip):
+                    suffix_trim_precomputed = _phrase_suffix_trim_action(
+                        left_clip,
+                        left_tokens,
+                        right_sub,
+                    )
+                if suffix_trim_precomputed is None:
+                    continue
+            right_reference = set(right_sub)
+            uncovered_tokens = list(
+                dict.fromkeys(
+                    token
+                    for token in left_sub
+                    if not _token_is_covered(token, right_reference)
+                )
+            )
+            matched_left_count = sum(
+                1
+                for token in left_sub
+                if _token_is_covered(token, right_reference)
+            )
+            left_coverage = (
+                matched_left_count / len(left_sub)
+                if left_sub
+                else 1.0
+            )
+            drop_guard_failed = bool(
+                len(uncovered_tokens) > PHRASE_REPETITION_MAX_UNCOVERED
+                or left_coverage + 1e-9 < PHRASE_REPETITION_MIN_COVERAGE
+            )
             right_clip = right_entry["clip"]
             original_left_index = int(left_entry["original_index"])
             original_right_index = int(right_entry["original_index"])
@@ -1854,8 +1957,11 @@ def detect_phrase_repetitions(
             trim_start_token = overlap[0] if overlap is not None else None
             trim_position: Any = None
             trim_expected = ""
+            if suffix_trim_precomputed is not None:
+                trim_position, trim_expected = suffix_trim_precomputed
             if (
-                trim_start_token is not None
+                trim_position is None
+                and trim_start_token is not None
                 and 0 < trim_start_token < len(left_tokens)
             ):
                 located_word = _word_for_token_index(
@@ -1865,6 +1971,16 @@ def detect_phrase_repetitions(
                 if located_word is not None:
                     trim_position, trim_expected = located_word
             action_type = "trim_end" if trim_position is not None else "drop"
+            if action_type == "drop" and drop_guard_failed:
+                fallback_trim = _phrase_suffix_trim_action(
+                    left_clip,
+                    left_tokens,
+                    right_sub,
+                )
+                if fallback_trim is None:
+                    continue
+                trim_position, trim_expected = fallback_trim
+                action_type = "trim_end"
             drop_ids: list[Any] = []
             if action_type == "drop":
                 if left_id is not None:
@@ -1907,7 +2023,14 @@ def detect_phrase_repetitions(
             )
             reason = (
                 "aborted_retake"
-                if containment_match and not similarity_match and not prefix_match
+                if (
+                    suffix_trim_precomputed is not None
+                    or (
+                        containment_match
+                        and not similarity_match
+                        and not prefix_match
+                    )
+                )
                 else "paraphrase_repetition"
                 if similarity_match and not prefix_match
                 else "phrase_repetition"
@@ -1929,6 +2052,8 @@ def detect_phrase_repetitions(
                 "similarity": similarity_value,
                 "prefix_tokens": prefix_len,
                 "containment": round(containment, 3),
+                "coverage_ratio": round(left_coverage, 3),
+                "uncovered_tokens": uncovered_tokens[:20],
                 "reason": reason,
                 "snippet": (
                     f"{_clip_text_for_guard(left_clip)} | "

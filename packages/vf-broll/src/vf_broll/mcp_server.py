@@ -474,6 +474,8 @@ def broll_search_impl(
     cooldown_window: int = 3,
     vault_data_dir: str = "",
     use_vault_broll: bool = False,
+    shared_broll_catalog_path: str = "",
+    offline: bool = False,
 ) -> dict[str, Any]:
     """Search Vault-first (or online) and download valid media."""
     _validate_search_bounds(
@@ -510,6 +512,8 @@ def broll_search_impl(
         cooldown_window=cooldown_window,
         vault_data_dir=vault_data_dir or None,
         use_vault_broll=use_vault_broll,
+        shared_broll_catalog_path=shared_broll_catalog_path or None,
+        offline=offline,
     )
     return {
         "ok": True,
@@ -560,6 +564,8 @@ def broll_search(
     cooldown_window: int = 3,
     vault_data_dir: str = "",
     use_vault_broll: bool = False,
+    shared_broll_catalog_path: str = "",
+    offline: bool = False,
 ) -> dict[str, Any]:
     """Search Vault-first (or online) and download valid media."""
     return broll_search_impl(
@@ -588,6 +594,8 @@ def broll_search(
         cooldown_window=cooldown_window,
         vault_data_dir=vault_data_dir,
         use_vault_broll=use_vault_broll,
+        shared_broll_catalog_path=shared_broll_catalog_path,
+        offline=offline,
     )
 
 
@@ -628,6 +636,8 @@ def broll_search_batch_impl(
     cooldown_window: int = 3,
     vault_data_dir: str = "",
     use_vault_broll: bool = False,
+    shared_broll_catalog_path: str = "",
+    offline: bool = False,
 ) -> dict[str, Any]:
     """Search several queries in batch sharing one HTTP client.
 
@@ -670,6 +680,8 @@ def broll_search_batch_impl(
         cooldown_window=cooldown_window,
         vault_data_dir=vault_data_dir or None,
         use_vault_broll=use_vault_broll,
+        shared_broll_catalog_path=shared_broll_catalog_path or None,
+        offline=offline,
     )
     _warnings_log = Path(output_dir) / "cache" / "broll_warnings.json"
     return {
@@ -750,6 +762,8 @@ def broll_search_batch(
     cooldown_window: int = 3,
     vault_data_dir: str = "",
     use_vault_broll: bool = False,
+    shared_broll_catalog_path: str = "",
+    offline: bool = False,
 ) -> dict[str, Any]:
     """Search several queries in batch sharing one HTTP client."""
     return broll_search_batch_impl(
@@ -778,6 +792,8 @@ def broll_search_batch(
         cooldown_window=cooldown_window,
         vault_data_dir=vault_data_dir,
         use_vault_broll=use_vault_broll,
+        shared_broll_catalog_path=shared_broll_catalog_path,
+        offline=offline,
     )
 
 
@@ -804,6 +820,7 @@ def broll_apply_impl(
     defer_compile: bool = False,
     vault_data_dir: str = "",
     reject_synthetic_media: bool = False,
+    shared_broll_catalog_path: str = "",
 ) -> dict[str, Any]:
     """Apply approved B-roll placements to a cumulative Kdenlive project."""
     if default_fit_mode not in {"auto", "cover", "blur_bg", "custom_bg"}:
@@ -830,6 +847,7 @@ def broll_apply_impl(
         defer_compile=defer_compile,
         vault_data_dir=vault_data_dir or None,
         reject_synthetic_media=reject_synthetic_media,
+        shared_broll_catalog_path=shared_broll_catalog_path or None,
     )
     return {"ok": True, **result.model_dump()}
 
@@ -857,6 +875,7 @@ def broll_apply(
     defer_compile: bool = False,
     vault_data_dir: str = "",
     reject_synthetic_media: bool = False,
+    shared_broll_catalog_path: str = "",
 ) -> dict[str, Any]:
     """Apply approved B-roll placements to a cumulative Kdenlive project."""
     return broll_apply_impl(
@@ -881,6 +900,7 @@ def broll_apply(
         defer_compile=defer_compile,
         vault_data_dir=vault_data_dir,
         reject_synthetic_media=reject_synthetic_media,
+        shared_broll_catalog_path=shared_broll_catalog_path,
     )
 
 

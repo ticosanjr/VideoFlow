@@ -254,6 +254,21 @@ def _add_common_options(parser: argparse.ArgumentParser) -> None:
         help="envia best-effort B-roll externo aprovado para o inbox do Vault",
     )
     parser.add_argument(
+        "--offline",
+        action="store_true",
+        default=False,
+        help=(
+            "modo offline: zero chamadas HTTP; B-roll usa Vault, "
+            "catálogo compartilhado e pool local"
+        ),
+    )
+    parser.add_argument(
+        "--shared-broll-catalog",
+        dest="shared_broll_catalog_path",
+        default="",
+        help="catálogo B-roll compartilhado (JSON) reutilizado antes de HTTP",
+    )
+    parser.add_argument(
         "--audio-allow-external-fallback",
         dest="audio_allow_external_fallback",
         action="store_true",
@@ -390,6 +405,10 @@ def _spec_from_args(args: argparse.Namespace, *, mode: str | None = None) -> Stu
         ),
         "use_cache": bool(getattr(args, "use_cache", True)),
         "vault_data_dir": getattr(args, "vault_data_dir", ""),
+        "offline": bool(getattr(args, "offline", False)),
+        "shared_broll_catalog_path": str(
+            getattr(args, "shared_broll_catalog_path", "") or ""
+        ),
         "max_broll_slots": int(getattr(args, "max_broll_slots", 0)),
         "max_motion_fx": int(getattr(args, "max_motion_fx", 0)),
         "max_sfx": int(getattr(args, "max_sfx", 4)),
@@ -407,12 +426,16 @@ def _spec_from_args(args: argparse.Namespace, *, mode: str | None = None) -> Stu
     allow_external = getattr(args, "allow_external_fallback", None)
     if allow_external is not None:
         payload["allow_external_fallback"] = bool(allow_external)
+    if payload["offline"]:
+        payload["allow_external_fallback"] = False
     audio_allow_external = getattr(
         args,
         "audio_allow_external_fallback",
         None,
     )
-    if audio_allow_external is not None:
+    if payload["offline"]:
+        payload["audio_allow_external_fallback"] = False
+    elif audio_allow_external is not None:
         payload["audio_allow_external_fallback"] = bool(
             audio_allow_external
         )

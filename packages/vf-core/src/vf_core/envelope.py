@@ -1258,6 +1258,110 @@ def _heal_camera_fx_flash_gaps(
     return result
 
 
+_CAMERA_FX_FLANKED_MAX_SEC = 2.0
+
+
+def _close_transform_segment_neutral(
+    clip: KdenliveClipItem,
+    profile: KdenliveProfile,
+) -> KdenliveClipItem:
+    """Force the last keyframe of a camera_fx segment to neutral 1.0x."""
+    if not clip.transform_keyframes:
+        return clip
+    keyframes = list(clip.transform_keyframes)
+    last = keyframes[-1]
+    keyframes[-1] = _neutral_fx_keyframe(
+        int(last.frame_offset),
+        [],
+        profile,
+    )
+    return clip.model_copy(update={"transform_keyframes": keyframes})
+
+
+def _strip_flanked_camera_fx_gaps(
+    clips: Sequence[KdenliveClipItem],
+    profile: KdenliveProfile,
+    *,
+    max_flanked_sec: float = _CAMERA_FX_FLANKED_MAX_SEC,
+) -> list[KdenliveClipItem]:
+    """Drop the shorter camera_fx block around an unfilled micro clip.
+
+    A clip without qtblend shorter than ``max_flanked_sec`` flanked by
+    transformed clips produces ``camera_fx_flash_gap`` and
+    ``camera_fx_micro_gap`` findings. Removing the shorter contiguous
+    effect block keeps the micro clip intact and closes the remaining
+    block smoothly in neutral.
+    """
+    fps = profile.fps_num / max(1, profile.fps_den)
+    threshold_frames = float(max_flanked_sec) * fps
+    result = list(clips)
+    for _pass in range(len(result) + 4):
+        changed = False
+        for index in range(1, len(result) - 1):
+            current = result[index]
+            if current.transform_keyframes:
+                continue
+            previous = result[index - 1]
+            following = result[index + 1]
+            if not (
+                previous.transform_keyframes
+                and following.transform_keyframes
+            ):
+                continue
+            current_frames = max(1, int(current.duration_frames))
+            previous_end = int(previous.timeline_in_frame) + int(
+                previous.duration_frames
+            )
+            span_frames = max(
+                0,
+                int(following.timeline_in_frame) - previous_end,
+            )
+            if (
+                current_frames >= threshold_frames - 1e-9
+                and span_frames >= threshold_frames - 1e-9
+            ):
+                continue
+            left_start = index - 1
+            while (
+                left_start > 0
+                and result[left_start - 1].transform_keyframes
+            ):
+                left_start -= 1
+            right_end = index + 1
+            while (
+                right_end + 1 < len(result)
+                and result[right_end + 1].transform_keyframes
+            ):
+                right_end += 1
+            left_frames = sum(
+                max(1, int(item.duration_frames))
+                for item in result[left_start:index]
+            )
+            right_frames = sum(
+                max(1, int(item.duration_frames))
+                for item in result[index + 1 : right_end + 1]
+            )
+            if left_frames <= right_frames:
+                remove_start, remove_end = left_start, index - 1
+                keep_last = right_end
+            else:
+                remove_start, remove_end = index + 1, right_end
+                keep_last = index - 1
+            for offset in range(remove_start, remove_end + 1):
+                result[offset] = result[offset].model_copy(
+                    update={"transform_keyframes": []}
+                )
+            result[keep_last] = _close_transform_segment_neutral(
+                result[keep_last],
+                profile,
+            )
+            changed = True
+            break
+        if not changed:
+            break
+    return result
+
+
 def _is_identity_transform_keyframe(
     keyframe: KdenliveTransformKeyframe,
     profile: KdenliveProfile,
@@ -1741,9 +1845,20 @@ def _apply_v1_camera_fx(
             update={"transform_keyframes": keyframes}
         )
     healed = _heal_camera_fx_flash_gaps(new_clips, profile)
-    return _strip_camera_fx_micro_clips(
+    stripped = _strip_camera_fx_micro_clips(
         _strip_identity_transform_keyframes(
             v1_track.model_copy(update={"clips": healed}),
+            profile,
+        ),
+        profile,
+    )
+    resolved = _strip_flanked_camera_fx_gaps(
+        stripped.clips,
+        profile,
+    )
+    return _strip_camera_fx_micro_clips(
+        _strip_identity_transform_keyframes(
+            stripped.model_copy(update={"clips": resolved}),
             profile,
         ),
         profile,
@@ -2429,9 +2544,6 @@ def _apply_pip_scene_crop(
     profile: KdenliveProfile,
 ) -> AssetEntry:
     meta = dict(entry.meta or {})
-    raw_crop = meta.get("crop")
-    if not isinstance(raw_crop, dict):
-        return entry
     src_w = max(2, _meta_int(meta, "width", 0) or profile.width)
     src_h = max(2, _meta_int(meta, "height", 0) or profile.height)
     face_anchor, face_segments = _pip_face_segment_anchor(entry, scene_map)

@@ -6091,3 +6091,52 @@ def test_dark_real_broll_policy_and_synthetic_only_bypass(
     assert result["ok"] is True
     assert captured["kwargs"]["synthetic_only"] is True
     assert captured["kwargs"]["allow_synthetic_broll"] is True
+
+
+def test_default_allow_golden_alert_is_strict_and_structural_failures_are_never_masked(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    target = tmp_path / "StrictGolden"
+    target.mkdir()
+    _install_showcase_success_mocks(
+        monkeypatch,
+        captured_engines=[],
+        golden_fail=True,
+    )
+    strict_report = showcase_runner.run_showcase(
+        target,
+        synthetic=True,
+        workspace_root=ROOT,
+    )
+    assert strict_report["pipeline_ok"] is True
+    assert strict_report["all_gates_passed"] is False
+    assert strict_report["ok"] is False
+    assert strict_report["ok_with_golden_alert"] is False
+    assert strict_report["allow_golden_alert"] is False
+    assert strict_report["composite_status"] == "PASS_COM_ALERTA_GOLDEN"
+
+    captured: list[dict[str, Any]] = []
+
+    def fake_structural_failure(*_args: Any, **kwargs: Any) -> dict[str, Any]:
+        captured.append(dict(kwargs))
+        return {
+            "ok": False,
+            "ok_with_golden_alert": False,
+            "pipeline_ok": False,
+            "all_gates_passed": False,
+            "composite_status": "FAIL",
+            "allow_golden_alert": bool(kwargs.get("allow_golden_alert")),
+            "stage_aborted": "decup",
+        }
+
+    monkeypatch.setattr(
+        showcase_runner, "run_showcase", fake_structural_failure
+    )
+    assert (
+        showcase_runner.main(
+            ["--dir", str(target), "--allow-golden-alert"]
+        )
+        == 1
+    )
+    assert captured[-1]["allow_golden_alert"] is True

@@ -1582,13 +1582,25 @@ def _sfx_alternatives_by_category(
     return by_category
 
 
+def _audio_shared_cache_root(
+    output: Path,
+    shared_cache_dir: str | Path | None,
+) -> Path:
+    if shared_cache_dir is not None and str(shared_cache_dir).strip():
+        return Path(shared_cache_dir).expanduser()
+    shared_env = os.environ.get("VF_SHARED_CACHE_DIR", "").strip()
+    if shared_env:
+        return Path(shared_env).expanduser()
+    return resolve_shared_cache_dir(output, shared_cache_dir)
+
+
 def _sfx_variant_cache_dir(
     output: Path,
     shared_cache_dir: str | Path | None,
 ) -> Path:
     if is_shared_cache_disabled():
         return Path(output) / "cache" / "sfx_variants"
-    root = resolve_shared_cache_dir(output, shared_cache_dir)
+    root = _audio_shared_cache_root(output, shared_cache_dir)
     return root / "prepared_audio" / "sfx_variants"
 
 
@@ -2360,7 +2372,7 @@ def apply_audio_project(
     if not is_shared_cache_disabled():
         try:
             _music_tiled_cache_dir = (
-                resolve_shared_cache_dir(output, shared_cache_dir)
+                _audio_shared_cache_root(output, shared_cache_dir)
                 / "music_tiled"
             )
         except OSError:

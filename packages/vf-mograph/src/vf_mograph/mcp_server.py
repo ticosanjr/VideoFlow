@@ -629,6 +629,7 @@ def motion_apply_impl(
     background: bool = False,
     per_item_timeout_sec: float = 120.0,
     matte_timeout_sec: float | None = None,
+    shared_cache_dir: str | Path | None = None,
 ) -> dict[str, Any]:
     """Apply motion items to a cumulative Kdenlive project."""
     result = apply_motion_project(
@@ -650,6 +651,7 @@ def motion_apply_impl(
         background=background,
         per_item_timeout_sec=float(per_item_timeout_sec),
         matte_timeout_sec=matte_timeout_sec,
+        shared_cache_dir=shared_cache_dir,
     )
     return {"ok": True, **result.model_dump()}
 

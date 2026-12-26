@@ -21,6 +21,7 @@ from vf_core.decup_guards import (
     excise_unaligned_acoustic_bursts,
     guard_unique_word_recall,
     is_cough_or_vocal_noise_clip,
+    is_pure_stutter_clip,
     split_internal_silences,
 )
 
@@ -1374,6 +1375,7 @@ def _auto_apply_safe_actions(
     work: Path | None = None,
     dry_run: bool = False,
     bypass_clip_ids: Sequence[int] = (),
+    defer_pure_stutter: bool = False,
 ) -> Any:
     """Apply deterministic suggested actions with rollback (<=4 passes).
 
@@ -1493,6 +1495,46 @@ def _auto_apply_safe_actions(
                 error_out.append("take_order_inversion")
             return None
         return trial
+
+    if not defer_pure_stutter:
+        stutter_ids = [
+            int(clip.clip_id)
+            for clip in all_clips
+            if clip.kind == "speech"
+            and clip.clip_id not in baseline_dropped
+            and clip.clip_id not in cur_confirm_drop
+            and is_pure_stutter_clip(clip)
+        ]
+        if stutter_ids:
+            speech_ids = {
+                clip.clip_id
+                for clip in all_clips
+                if clip.kind == "speech"
+            }
+            kept_after = speech_ids - baseline_dropped - set(stutter_ids)
+            if kept_after:
+                stutter_drop = list(
+                    dict.fromkeys([*cur_drop, *stutter_ids])
+                )
+                stutter_trial = _trial(
+                    stutter_drop,
+                    cur_trims,
+                    enforce_content_guard=True,
+                )
+                if stutter_trial is not None:
+                    build = stutter_trial
+                    cur_drop = stutter_drop
+                    baseline_warnings = _destructive_warning_keys(build.plan)
+                    applied.append(
+                        {
+                            "action": {
+                                "action": "discard_pure_stutter",
+                                "drop_clip_ids": stutter_ids,
+                                "reason": "pure_stutter",
+                            },
+                            "pass": 0,
+                        }
+                    )
 
     def _record_skipped(
         action: Mapping[str, object],
@@ -1765,10 +1807,16 @@ def _auto_apply_safe_actions(
     for residual in build.plan.residual_repetitions:
         action = residual.suggested_action
         if action:
+            opening_issue = _opening_action_issue(
+                action,
+                all_clips,
+                str(residual.kind or ""),
+            )
             raw_issue = (
                 None
                 if action.get("safe") is False
-                else _auto_apply_action_safety(
+                else opening_issue
+                or _auto_apply_action_safety(
                     dict(action),
                     final_active_clips,
                     residual_kind=residual.kind,
@@ -1776,12 +1824,6 @@ def _auto_apply_safe_actions(
                     similarity=residual.similarity,
                 )
             )
-            if raw_issue is None:
-                raw_issue = _opening_action_issue(
-                    action,
-                    all_clips,
-                    str(residual.kind or ""),
-                )
             issue = action.get("safe") is False or raw_issue is not None
             if issue and action.get("safe") is not False:
                 updated_action = {**action, "safe": False}
@@ -1841,6 +1883,7 @@ def _auto_apply_and_realign(
     dry_run: bool,
     aligner_error: str | None,
     skipped_tokenless: list[int],
+    defer_pure_stutter: bool = True,
 ) -> Any:
     """Auto-apply safe actions, then CTC-align newly trimmed clips."""
     build = _auto_apply_safe_actions(
@@ -1850,6 +1893,7 @@ def _auto_apply_and_realign(
         base_trims=base_trims,
         work=work,
         dry_run=dry_run,
+        defer_pure_stutter=defer_pure_stutter,
     )
     build.plan = build.plan.model_copy(
         update={
@@ -3327,6 +3371,7 @@ def _converge_verify_actions(
             base_drop=list(base_drop),
             base_trims=list(base_trims),
             work=work,
+            defer_pure_stutter=True,
         )
         trial.plan = trial.plan.model_copy(
             update={

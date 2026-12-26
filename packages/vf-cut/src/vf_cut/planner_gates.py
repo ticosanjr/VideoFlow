@@ -36,6 +36,8 @@ from .planner_trims import (
 )
 
 DROP_COVERAGE_WINDOW_SEC = 90.0
+AUTO_DROP_MIN_UNIQUE_CONTENT = 4
+AUTO_DROP_MIN_COVERAGE = 0.70
 
 _PARALLEL_RHETORICAL_MARKERS = frozenset(
     {
@@ -4132,6 +4134,41 @@ def _is_auto_apply_enumeration(
     return False
 
 
+def _drop_content_coverage(
+    dropped_tokens: Sequence[str],
+    kept_tokens: Sequence[str],
+) -> tuple[int, float]:
+    content = _clip_content_tokens(dropped_tokens)
+    if not content:
+        return 0, 1.0
+    unique_content = list(dict.fromkeys(content))
+    matched = sum(
+        1
+        for token in content
+        if any(_tokens_match(token, other) for other in kept_tokens)
+    )
+    return len(unique_content), matched / len(content)
+
+
+def _drop_preserves_unique_content(
+    dropped_tokens: Sequence[str],
+    kept_clips_tokens: Sequence[Sequence[str]],
+) -> bool:
+    unique_count, _ = _drop_content_coverage(dropped_tokens, [])
+    if unique_count < AUTO_DROP_MIN_UNIQUE_CONTENT:
+        return True
+    reference = [
+        token
+        for clip_tokens in kept_clips_tokens
+        for token in clip_tokens
+    ]
+    _count, coverage = _drop_content_coverage(
+        dropped_tokens,
+        reference,
+    )
+    return coverage + 1e-9 >= AUTO_DROP_MIN_COVERAGE
+
+
 def _auto_apply_action_safety(
     action: dict[str, object] | None,
     clips: Sequence[AtomicClip],
@@ -4195,6 +4232,41 @@ def _auto_apply_action_safety(
             return f"dangling_boundary_token:{clip.clip_id}"
         if _ungrammatical_seam_reason(tokens) is not None:
             return "ungrammatical_seam"
+    dropped_clips = [clip for clip in ordered if clip.clip_id in dropped]
+    kept_tokens = [
+        _clip_text_tokens(clip.text)
+        for clip in ordered
+        if clip.clip_id not in dropped
+    ]
+    if dropped_clips:
+        consecutive: list[AtomicClip] = []
+        groups: list[list[AtomicClip]] = []
+        for clip in ordered:
+            if clip.clip_id in dropped:
+                consecutive.append(clip)
+                continue
+            if consecutive:
+                groups.append(consecutive)
+                consecutive = []
+        if consecutive:
+            groups.append(consecutive)
+        for group in groups:
+            group_tokens = [
+                token
+                for clip in group
+                for token in _clip_text_tokens(clip.text)
+            ]
+            if not _drop_preserves_unique_content(
+                group_tokens,
+                kept_tokens,
+            ):
+                return "unique_content_low_coverage"
+        for clip in dropped_clips:
+            if not _drop_preserves_unique_content(
+                _clip_text_tokens(clip.text),
+                kept_tokens,
+            ):
+                return "unique_content_low_coverage"
     if _is_auto_apply_enumeration([clip.text for clip in scope_clips]):
         effective_similarity = float(similarity)
         if len(scope_clips) >= 2:
@@ -4349,26 +4421,50 @@ def _similar_sentence_action(
         return None
     left_coverage = _unordered_content_coverage(left_tokens, right_tokens)
     right_coverage = _unordered_content_coverage(right_tokens, left_tokens)
-    if left_coverage >= 0.85 and len(right_content) >= len(left_content) - 1:
+    left_safe = _drop_preserves_unique_content(
+        left_tokens,
+        [right_tokens],
+    )
+    right_safe = _drop_preserves_unique_content(
+        right_tokens,
+        [left_tokens],
+    )
+    if (
+        left_safe
+        and left_coverage >= 0.85
+        and len(right_content) >= len(left_content) - 1
+    ):
         return {"drop_clip_ids": [left.clip_id]}
     tail_start = _repeated_tail_start(left_tokens, right_tokens)
     if tail_start is not None and tail_start > 0:
         trim_action = _trim_end_action_for_token(left, tail_start)
         if trim_action is not None:
             return trim_action
-    if right_coverage >= 0.85 or _earlier_complete_take_covers(left, right):
+    if right_safe and (
+        right_coverage >= 0.85
+        or _earlier_complete_take_covers(left, right)
+    ):
         return {"drop_clip_ids": [right.clip_id]}
     run_length, left_start, right_start, content = _longest_common_run(left_tokens, right_tokens)
     if run_length >= 3 and content >= 1 and left_start > 0:
         trim_action = _trim_end_action_for_token(left, left_start)
         if trim_action is not None:
             return trim_action
-    if left_coverage >= 0.70 and len(right_content) >= len(left_content):
+    if (
+        left_safe
+        and left_coverage >= 0.70
+        and len(right_content) >= len(left_content)
+    ):
         return {"drop_clip_ids": [left.clip_id]}
-    if right_coverage >= 0.70 and len(left_content) > len(right_content):
+    if (
+        right_safe
+        and right_coverage >= 0.70
+        and len(left_content) > len(right_content)
+    ):
         return {"drop_clip_ids": [right.clip_id]}
     if (
-        left_start == 0
+        right_safe
+        and left_start == 0
         and right_start == 0
         and len(left_tokens) > len(right_tokens)
         and right_coverage >= 0.60

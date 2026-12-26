@@ -24,6 +24,7 @@ ClipFlag = Literal[
     "NON_SPEECH_AUDIO",
     "EMPTY_ASR_CHECK",
     "INTERNAL_RESTART",
+    "COUGH_OR_VOCAL_NOISE",
 ]
 ReviewFlagKind = Literal[
     "internal_stutter",

@@ -329,6 +329,7 @@ def main(argv: list[str] | None = None) -> int:
         dest="generate_review_html",
     )
     apply_parser.add_argument("--project-name", default="")
+    apply_parser.add_argument("--shared-cache-dir", default="")
     apply_parser.add_argument(
         "--allow-matte-download",
         action="store_true",
@@ -468,6 +469,7 @@ def main(argv: list[str] | None = None) -> int:
     p_apply_stage.add_argument("--background", action="store_true")
     p_apply_stage.add_argument("--per-item-timeout", type=float, default=None)
     p_apply_stage.add_argument("--matte-timeout", type=float, default=None)
+    p_apply_stage.add_argument("--shared-cache-dir", default="")
     p_apply_stage.add_argument(
         "--defer-compile",
         action="store_true",
@@ -669,6 +671,11 @@ def main(argv: list[str] | None = None) -> int:
                     per_item_timeout_sec=float(args.per_item_timeout),
                     matte_timeout_sec=args.matte_timeout_sec,
                     defer_compile=True,
+                    shared_cache_dir=(
+                        args.shared_cache_dir
+                        if str(args.shared_cache_dir).strip()
+                        else None
+                    ),
                 )
                 return _print(
                     {"ok": True, **result.model_dump(mode="json")}
@@ -701,6 +708,11 @@ def main(argv: list[str] | None = None) -> int:
                 background=args.background,
                 per_item_timeout_sec=args.per_item_timeout,
                 matte_timeout_sec=args.matte_timeout_sec,
+                shared_cache_dir=(
+                    args.shared_cache_dir
+                    if str(args.shared_cache_dir).strip()
+                    else None
+                ),
             )
         )
     if args.command == "apply-review":
@@ -844,6 +856,11 @@ def main(argv: list[str] | None = None) -> int:
                 "matte_timeout_sec": args.matte_timeout
                 if args.matte_timeout is not None
                 else req.get("matte_timeout_sec"),
+                "shared_cache_dir": (
+                    args.shared_cache_dir
+                    or req.get("shared_cache_dir")
+                    or None
+                ),
             }
             defer_compile = bool(
                 args.defer_compile or req.get("defer_compile", False)
@@ -883,6 +900,7 @@ def main(argv: list[str] | None = None) -> int:
                     ),
                     matte_timeout_sec=kwargs["matte_timeout_sec"],
                     defer_compile=True,
+                    shared_cache_dir=kwargs["shared_cache_dir"],
                 )
                 return _print(
                     {"ok": True, **result.model_dump(mode="json")}

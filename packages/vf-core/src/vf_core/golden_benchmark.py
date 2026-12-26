@@ -10,6 +10,7 @@ import re
 import unicodedata
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from dataclasses import field as dataclass_field
 from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any, Literal
@@ -289,6 +290,7 @@ class _TranscriptBundle:
     sentences: list[dict[str, float]]
     edited_duration_sec: float
     source_video: str
+    timed_tokens: list[float | None] = dataclass_field(default_factory=list)
 
 
 def _as_float(value: Any, default: float = 0.0) -> float:
@@ -314,23 +316,36 @@ def _as_int(value: Any, default: int = 0) -> int:
 
 def _transcript_from_model(transcript: EditedTranscript) -> _TranscriptBundle:
     tokens: list[str] = []
+    timed_tokens: list[float | None] = []
     raw_word_count = 0
     sentences: list[dict[str, float]] = []
     for sentence in transcript.sentences:
         word_items = [word for word in sentence.words if str(word.word).strip()]
+        sent_start = float(sentence.edited_start_sec)
+        sent_end = float(sentence.edited_end_sec)
         if word_items:
             for word in word_items:
                 normalized = normalize_text_words(word.word)
                 tokens.extend(normalized)
+                start = float(word.edited_start_sec)
+                end = float(word.edited_end_sec)
+                midpoint = (start + end) / 2.0
+                timed_tokens.extend([midpoint] * len(normalized))
             raw_word_count += len(word_items)
         else:
             normalized = normalize_text_words(sentence.text)
             tokens.extend(normalized)
             raw_word_count += len(normalized)
+            count = len(normalized)
+            for index in range(count):
+                fraction = (index + 0.5) / float(count)
+                timed_tokens.append(
+                    sent_start + (sent_end - sent_start) * fraction
+                )
         sentences.append(
             {
-                "edited_start_sec": float(sentence.edited_start_sec),
-                "edited_end_sec": float(sentence.edited_end_sec),
+                "edited_start_sec": sent_start,
+                "edited_end_sec": sent_end,
                 "source_start_sec": float(sentence.source_start_sec),
                 "source_end_sec": float(sentence.source_end_sec),
             }
@@ -346,6 +361,7 @@ def _transcript_from_model(transcript: EditedTranscript) -> _TranscriptBundle:
         sentences=sentences,
         edited_duration_sec=edited_duration,
         source_video=str(transcript.source_video or ""),
+        timed_tokens=timed_tokens,
     )
 
 
@@ -534,6 +550,179 @@ def _retake_count(tokens: Sequence[str], retake_phrases: Sequence[str]) -> int:
             if list(tokens[index : index + width]) == pattern:
                 total += 1
     return total
+
+
+_GOLDEN_PARAPHRASE_WINDOW_SEC = 20.0
+
+
+def _lcs_matched_pairs(
+    expected: Sequence[str],
+    kept: Sequence[str],
+) -> dict[int, int]:
+    pairs: dict[int, int] = {}
+    matcher = SequenceMatcher(None, expected, kept, autojunk=False)
+    for block in matcher.get_matching_blocks():
+        for offset in range(block.size):
+            pairs[block.a + offset] = block.b + offset
+    return pairs
+
+
+def _token_form_matches(left: str, right: str) -> bool:
+    """Match normalized forms or a shared lemma/prefix >= 5 characters."""
+    if not left or not right:
+        return False
+    if left == right:
+        return True
+    if len(left) < 5 or len(right) < 5:
+        return False
+    if left.startswith(right) or right.startswith(left):
+        return True
+    if any(character.isdigit() for character in left + right):
+        return False
+    shared = 0
+    for left_char, right_char in zip(left, right, strict=False):
+        if left_char != right_char:
+            break
+        shared += 1
+    if shared < 5:
+        return False
+    return (
+        len(left) - shared <= 3
+        and len(right) - shared <= 3
+    )
+
+
+def _bundle_token_times(
+    bundle: _TranscriptBundle | None,
+    kept_tokens: Sequence[str],
+) -> list[float | None]:
+    if bundle is None:
+        return [None] * len(kept_tokens)
+    if len(bundle.timed_tokens) == len(kept_tokens):
+        return list(bundle.timed_tokens)
+    if not kept_tokens:
+        return []
+    duration = float(bundle.edited_duration_sec or 0.0)
+    if duration <= 0.0 and bundle.sentences:
+        duration = max(
+            float(sentence.get("edited_end_sec") or 0.0)
+            for sentence in bundle.sentences
+        )
+    if duration <= 0.0:
+        return [None] * len(kept_tokens)
+    count = len(kept_tokens)
+    return [
+        duration * (index + 0.5) / float(count)
+        for index in range(count)
+    ]
+
+
+def _expected_token_times(
+    expected: Sequence[str],
+    matched_pairs: Mapping[int, int],
+    kept_times: Sequence[float | None],
+    edited_duration_sec: float,
+) -> list[float | None]:
+    anchors = [
+        (expected_index, kept_times[kept_index])
+        for expected_index, kept_index in matched_pairs.items()
+        if 0 <= kept_index < len(kept_times)
+        and kept_times[kept_index] is not None
+    ]
+    anchors.sort(key=lambda item: item[0])
+    result: list[float | None] = []
+    for index in range(len(expected)):
+        matched_kept = matched_pairs.get(index)
+        if (
+            matched_kept is not None
+            and 0 <= matched_kept < len(kept_times)
+            and kept_times[matched_kept] is not None
+        ):
+            result.append(kept_times[matched_kept])
+            continue
+        previous = [
+            (anchor_index, anchor_time)
+            for anchor_index, anchor_time in anchors
+            if anchor_index < index and anchor_time is not None
+        ]
+        following = [
+            (anchor_index, anchor_time)
+            for anchor_index, anchor_time in anchors
+            if anchor_index > index and anchor_time is not None
+        ]
+        if previous and following:
+            left_index, left_time = previous[-1]
+            right_index, right_time = following[0]
+            assert left_time is not None and right_time is not None
+            span = max(1, right_index - left_index)
+            fraction = (index - left_index) / float(span)
+            result.append(left_time + (right_time - left_time) * fraction)
+        elif previous:
+            left_index, left_time = previous[-1]
+            # Keep the closest anchored instant; the ±20 s window still
+            # governs whether a kept form is considered covered.
+            result.append(left_time)
+        elif following:
+            _right_index, right_time = following[0]
+            result.append(right_time)
+        elif edited_duration_sec > 0.0 and expected:
+            result.append(
+                edited_duration_sec
+                * (index + 0.5)
+                / float(len(expected))
+            )
+        else:
+            result.append(None)
+    return result
+
+
+def _covered_unmatched_indices(
+    expected: Sequence[str],
+    kept_tokens: Sequence[str],
+    bundle: _TranscriptBundle | None,
+    matched_pairs: Mapping[int, int],
+    *,
+    edited_duration_sec: float,
+) -> set[int]:
+    """Unmatched expected terms covered by a retake/paraphrase nearby.
+
+    A missing expected token whose normalized form (or a lemma/prefix of
+    >=5 chars) appears in the edited timeline within ±20 s counts as
+    covered. Truly deleted unique speech has no kept form and stays
+    counted in ``lost_words`` (fail-closed).
+    """
+    if not expected or not kept_tokens:
+        return set()
+    kept_times = _bundle_token_times(bundle, kept_tokens)
+    expected_times = _expected_token_times(
+        expected,
+        matched_pairs,
+        kept_times,
+        edited_duration_sec,
+    )
+    covered: set[int] = set()
+    for index, token in enumerate(expected):
+        if index in matched_pairs:
+            continue
+        expected_time = expected_times[index]
+        for kept_index, kept_token in enumerate(kept_tokens):
+            if not _token_form_matches(token, kept_token):
+                continue
+            kept_time = (
+                kept_times[kept_index]
+                if kept_index < len(kept_times)
+                else None
+            )
+            if expected_time is None or kept_time is None:
+                covered.add(index)
+                break
+            if (
+                abs(float(kept_time) - float(expected_time))
+                <= _GOLDEN_PARAPHRASE_WINDOW_SEC + 1e-9
+            ):
+                covered.add(index)
+                break
+    return covered
 
 
 def _detect_residual_silences(
@@ -737,16 +926,32 @@ def _build_metrics(
     warnings: list[str] = []
     expected = normalize_words(golden.expected_words)
     kept_tokens = list(bundle.tokens) if bundle is not None else []
-    matched_indices = _lcs_matched_indices(expected, kept_tokens)
+    matched_pairs = _lcs_matched_pairs(expected, kept_tokens)
+    matched_indices = set(matched_pairs)
     retake_positions = _retake_phrase_positions(
         expected,
         golden.retake_phrases,
+    )
+    edited = (
+        float(edited_duration_sec)
+        if edited_duration_sec is not None
+        else float(bundle.edited_duration_sec if bundle else 0.0)
+    )
+    if edited < 0.0:
+        edited = 0.0
+    paraphrase_covered = _covered_unmatched_indices(
+        expected,
+        kept_tokens,
+        bundle,
+        matched_pairs,
+        edited_duration_sec=edited,
     )
     lost_samples = [
         expected[index]
         for index in range(len(expected))
         if index not in matched_indices
         and index not in retake_positions
+        and index not in paraphrase_covered
     ]
     words_lost = len(lost_samples)
     recall = (
@@ -757,13 +962,6 @@ def _build_metrics(
     if bundle is None:
         warnings.append("transcript_missing")
     retakes = _retake_count(kept_tokens, golden.retake_phrases)
-    edited = (
-        float(edited_duration_sec)
-        if edited_duration_sec is not None
-        else float(bundle.edited_duration_sec if bundle else 0.0)
-    )
-    if edited < 0.0:
-        edited = 0.0
     source = (
         float(source_duration_sec)
         if source_duration_sec is not None and float(source_duration_sec) > 0.0

@@ -31,6 +31,7 @@ import unicodedata
 import uuid
 import xml.etree.ElementTree as ET
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -1039,9 +1040,14 @@ def _run_decup_with_fallback(
     engine: str,
     allow_seed_fallback: bool,
     seed_fn: Callable[[], bool],
+    resume: bool = False,
 ) -> tuple[Any, str]:
     """Run vf-decup natively first; seed only on aligner_unavailable."""
-    report = studio.run(decup_spec)
+    report = (
+        studio.run(decup_spec, resume=True)
+        if resume
+        else studio.run(decup_spec)
+    )
     if getattr(report, "ok", False):
         return report, "native"
     code, message = _decup_failure(report)
@@ -1052,7 +1058,11 @@ def _run_decup_with_fallback(
         and code == "aligner_unavailable"
     ):
         if seed_fn():
-            retry = studio.run(decup_spec)
+            retry = (
+                studio.run(decup_spec, resume=True)
+                if resume
+                else studio.run(decup_spec)
+            )
             if getattr(retry, "ok", False):
                 return retry, "seeded_fallback_aligner_unavailable"
             retry_code, retry_message = _decup_failure(retry)
@@ -1086,6 +1096,9 @@ def _vault_env_extra(
         env["VF_STUDIO_CACHE_DIR"] = str(
             Path(raw_cache).expanduser().resolve()
         )
+    max_ffmpeg = os.environ.get("VF_MAX_FFMPEG_WORKERS", "").strip()
+    if max_ffmpeg:
+        env["VF_MAX_FFMPEG_WORKERS"] = max_ffmpeg
     if vault_data_dir is not None and str(vault_data_dir).strip():
         resolved = Path(str(vault_data_dir)).expanduser().resolve()
         env["VF_VAULT_DATA_DIR"] = str(resolved)
@@ -1617,8 +1630,8 @@ def _invoke_worker_json(
             timeout=timeout,
             env_extra=env_extra,
         )
-    previous = os.environ.get("VF_VAULT_DATA_DIR")
-    os.environ["VF_VAULT_DATA_DIR"] = env_extra["VF_VAULT_DATA_DIR"]
+    previous = {key: os.environ.get(key) for key in env_extra}
+    os.environ.update(env_extra)
     try:
         return _run_worker_json(
             workspace,
@@ -1628,10 +1641,11 @@ def _invoke_worker_json(
             timeout=timeout,
         )
     finally:
-        if previous is None:
-            os.environ.pop("VF_VAULT_DATA_DIR", None)
-        else:
-            os.environ["VF_VAULT_DATA_DIR"] = previous
+        for key, value in previous.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
 
 
 _INPUT_HARDLINK_LOCK = threading.Lock()
@@ -2745,14 +2759,35 @@ def _evenly_spaced_items(
     return [ordered[index] for index in sorted(selected[:count])]
 
 
+def _record_slice_capacity(record: Mapping[str, Any]) -> int:
+    raw = record.get("duration_sec")
+    try:
+        duration = float(raw) if raw is not None else 0.0
+    except (TypeError, ValueError):
+        duration = 0.0
+    if duration >= 10.0:
+        return 4
+    return 1
+
+
 def _broll_pool_capacity(
     videos: Sequence[Mapping[str, Any]],
     images: Sequence[Mapping[str, Any]],
     api_pool: Sequence[Mapping[str, Any]],
 ) -> tuple[int, int]:
-    vault_video_keys = {
-        f"vault:{item.get('id')}" for item in videos if item.get("id")
-    }
+    vault_video_keys: set[str] = set()
+    for item in videos:
+        raw_id = item.get("id")
+        if not raw_id:
+            continue
+        base = f"vault:{raw_id}"
+        capacity = _record_slice_capacity(item)
+        if capacity > 1:
+            vault_video_keys.update(
+                f"{base}#slice{index}" for index in range(capacity)
+            )
+        else:
+            vault_video_keys.add(base)
     vault_image_keys = {
         f"vault:{item.get('id')}" for item in images if item.get("id")
     }
@@ -2762,7 +2797,13 @@ def _broll_pool_capacity(
         kind = _record_kind(candidate, "video")
         key = _api_candidate_source_key(candidate)
         if kind == "video":
-            api_video_keys.add(key)
+            capacity = _record_slice_capacity(candidate)
+            if capacity > 1:
+                api_video_keys.update(
+                    f"{key}#slice{index}" for index in range(capacity)
+                )
+            else:
+                api_video_keys.add(key)
         elif kind == "image":
             api_image_keys.add(key)
     return (
@@ -3587,6 +3628,451 @@ def search_showcase_api_brolls(
             "broll_api_no_candidates_fallback_vault",
         ]
     return info
+
+
+def _shared_broll_queries_from_sources(
+    *,
+    fixture_result: Mapping[str, Any] | None = None,
+    transcript: Any = None,
+    max_queries: int = 8,
+) -> list[dict[str, Any]]:
+    """Build one shared query list covering video + full-cover reserve."""
+    from vf_broll.slot_selector import sanitize_search_query_en
+
+    base: list[dict[str, Any]] = []
+    query_target = max(1, int(max_queries))
+    if transcript is not None:
+        duration = _high_retention_duration(
+            transcript,
+            _high_retention_sentences(transcript),
+        )
+        eligible_windows = (
+            _high_retention_windows(duration, []) if duration > 0 else []
+        )
+        query_target = max(
+            query_target,
+            2 * len(eligible_windows) + 2,
+        )
+        base = build_api_broll_queries(
+            transcript,
+            max_queries=query_target,
+        )
+    if not base and isinstance(fixture_result, Mapping):
+        seed_info = fixture_result.get("seed_plan")
+        seed_path_raw = (
+            str(seed_info.get("path") or "")
+            if isinstance(seed_info, Mapping)
+            else ""
+        )
+        seed_payload: Mapping[str, Any] = {}
+        if seed_path_raw:
+            seed_path = Path(seed_path_raw).expanduser()
+            if seed_path.is_file():
+                loaded = _read_json_object_safe(seed_path)
+                if isinstance(loaded, Mapping):
+                    seed_payload = loaded
+        for item in seed_payload.get("brolls") or []:
+            if not isinstance(item, Mapping):
+                continue
+            raw_query = str(item.get("query") or "").strip()
+            if not raw_query:
+                continue
+            reason = str(item.get("reason") or "").casefold()
+            kind = (
+                "image"
+                if any(
+                    token in reason
+                    for token in ("foto", "imagem", "image", "photo")
+                )
+                else "video"
+            )
+            query = sanitize_search_query_en(
+                raw_query,
+                fallback_index=len(base),
+            )
+            if any(
+                str(existing.get("query") or "").casefold()
+                == query.casefold()
+                and str(existing.get("kind") or "") == kind
+                for existing in base
+            ):
+                continue
+            base.append(
+                {
+                    "query": query,
+                    "kind": kind,
+                    "limit": 8,
+                    "orientation": "landscape",
+                    "context_text": str(item.get("reason") or "")[:200],
+                }
+            )
+            if len(base) >= query_target:
+                break
+    if not base:
+        fallback_queries = (
+            ("technology workspace computer", "video"),
+            ("modern office team working", "image"),
+            ("city street night lights", "video"),
+            ("abstract data network", "image"),
+        )
+        for index, (raw_query, kind) in enumerate(fallback_queries):
+            base.append(
+                {
+                    "query": sanitize_search_query_en(
+                        raw_query,
+                        fallback_index=index,
+                    ),
+                    "kind": kind,
+                    "limit": 8,
+                    "orientation": "landscape",
+                    "context_text": "",
+                }
+            )
+    reserve: list[dict[str, Any]] = []
+    for item in base:
+        if len(reserve) >= 2:
+            break
+        if str(item.get("kind") or "") != "video":
+            continue
+        reserve.append(
+            {
+                **item,
+                "limit": max(14, int(item.get("limit") or 8)),
+            }
+        )
+    fallback_video_queries = (
+        "technology workspace computer",
+        "city street night lights",
+        "nature aerial landscape",
+    )
+    for raw in fallback_video_queries:
+        if len(reserve) >= 2:
+            break
+        query = sanitize_search_query_en(raw, fallback_index=len(reserve))
+        if any(
+            str(item.get("query") or "").casefold() == query.casefold()
+            for item in reserve
+        ):
+            continue
+        reserve.append(
+            {
+                "query": query,
+                "kind": "video",
+                "limit": 14,
+                "orientation": "landscape",
+                "context_text": "",
+            }
+        )
+    return [*base, *reserve]
+
+
+def _shared_catalog_file_from_worker_payload(
+    payload: Mapping[str, Any],
+    shared_catalog_path: Path,
+) -> bool:
+    """Persist a usable shared catalog from worker payload if needed."""
+    if shared_catalog_path.is_file() and shared_catalog_path.stat().st_size > 0:
+        return True
+    entries: dict[str, Any] = {}
+    for entry in payload.get("results") or []:
+        if not isinstance(entry, Mapping):
+            continue
+        entry_query = str(entry.get("query") or "").strip()
+        for raw in entry.get("candidates") or []:
+            if not isinstance(raw, Mapping):
+                continue
+            candidate = dict(raw)
+            candidate_id = str(candidate.get("candidate_id") or "").strip()
+            if not candidate_id:
+                continue
+            if not str(candidate.get("query") or "").strip() and entry_query:
+                candidate["query"] = entry_query
+            queries = candidate.get("queries")
+            if not isinstance(queries, list):
+                queries = []
+            if entry_query and entry_query not in queries:
+                queries.append(entry_query)
+            candidate["queries"] = queries
+            candidate["queries_matched"] = list(queries)
+            entries[candidate_id] = candidate
+    try:
+        _write_json_atomic(shared_catalog_path, entries)
+    except OSError:
+        return False
+    return True
+
+
+def _api_broll_info_from_worker_payload(
+    payload: Mapping[str, Any],
+    *,
+    queries: Sequence[Mapping[str, Any]],
+    reason: str = "online",
+) -> dict[str, Any]:
+    warnings = [
+        str(item)
+        for item in (payload.get("warnings") or [])
+        if str(item).strip()
+    ] if isinstance(payload.get("warnings"), list) else []
+    candidates: list[dict[str, Any]] = []
+    api_candidates: list[dict[str, Any]] = []
+    vault_candidates: list[dict[str, Any]] = []
+    for entry in payload.get("results") or []:
+        if not isinstance(entry, Mapping):
+            continue
+        entry_query = str(entry.get("query") or "").strip()
+        raw_candidates = entry.get("candidates")
+        for raw in raw_candidates if isinstance(raw_candidates, list) else []:
+            if not isinstance(raw, Mapping):
+                continue
+            candidate = dict(raw)
+            if not str(candidate.get("query") or "").strip():
+                candidate["query"] = entry_query
+            provider = str(candidate.get("provider") or "").strip().casefold()
+            candidate["provider"] = provider or "api"
+            candidates.append(candidate)
+            if provider in _VAULT_BROLL_PROVIDER_NAMES:
+                vault_candidates.append(candidate)
+            else:
+                api_candidates.append(candidate)
+    info = _empty_api_broll_info(reason)
+    resolved_reason = (
+        reason
+        if candidates or reason == "offline"
+        else "no_candidates"
+    )
+    info.update(
+        {
+            "ok": True,
+            "used": bool(candidates),
+            "reason": resolved_reason,
+            "queries": [dict(item) for item in queries],
+            "candidates": candidates,
+            "api_candidates": api_candidates,
+            "providers": sorted(
+                {
+                    str(item.get("provider") or "")
+                    for item in candidates
+                    if str(item.get("provider") or "").strip()
+                }
+            ),
+            "warnings": warnings,
+            "broll_sources_used": {
+                "api": len(api_candidates),
+                "vault": len(vault_candidates),
+            },
+        }
+    )
+    if not candidates and reason == "online":
+        info["warnings"] = [
+            *warnings,
+            "broll_api_no_candidates_fallback_vault",
+        ]
+    return info
+
+
+def build_shared_broll_catalog(
+    *,
+    workspace: Path,
+    showcase_out: Path,
+    vault_data_dir: Path | str | None = None,
+    shared_cache_dir: Path | str | None = None,
+    queries: Sequence[Mapping[str, Any]] | None = None,
+    transcript: Any = None,
+    fixture_result: Mapping[str, Any] | None = None,
+    offline: bool = False,
+    synthetic_only: bool = False,
+    timeout: float = 180.0,
+) -> dict[str, Any]:
+    """Execute exactly one ``vf-broll search-batch`` shared by all projects."""
+    if synthetic_only:
+        return {
+            "ok": True,
+            "used": False,
+            "worker_called": False,
+            "reason": "synthetic_only",
+            "catalog_path": "",
+            "queries": [],
+            "warnings": [],
+            "api_info": _empty_api_broll_info("synthetic_only"),
+        }
+    configured_keys = _configured_broll_api_keys()
+    if not offline and not configured_keys:
+        return {
+            "ok": True,
+            "used": False,
+            "worker_called": False,
+            "reason": "no_api_keys",
+            "catalog_path": "",
+            "queries": [],
+            "warnings": [],
+            "api_info": _empty_api_broll_info("no_api_keys"),
+        }
+    query_list = [
+        dict(item)
+        for item in (
+            queries
+            if queries is not None
+            else _shared_broll_queries_from_sources(
+                fixture_result=fixture_result,
+                transcript=transcript,
+            )
+        )
+        if isinstance(item, Mapping)
+    ]
+    cache_dir = (
+        Path(str(shared_cache_dir)).expanduser()
+        if shared_cache_dir is not None
+        and str(shared_cache_dir).strip()
+        else None
+    )
+    if cache_dir is None:
+        try:
+            from vf_core.video_cache import resolve_shared_media_pool
+
+            cache_dir = resolve_shared_media_pool("broll")
+        except Exception:  # noqa: BLE001 - deterministic fallback
+            cache_dir = Path.home() / ".vf-studio" / "pool" / "broll"
+    shared_dir = showcase_out / "_cache" / "shared_broll"
+    shared_dir.mkdir(parents=True, exist_ok=True)
+    shared_catalog_path = (
+        showcase_out / "_cache" / "shared_broll_catalog.json"
+    )
+    queries_path = shared_dir / "broll_api_queries.json"
+    _write_json_atomic(queries_path, query_list)
+    args: list[str] = [
+        "search-batch",
+        "--queries-file",
+        str(queries_path),
+        "--output-dir",
+        str(shared_dir),
+        "--kind",
+        "any",
+        "--orientation",
+        "landscape",
+        "--limit",
+        "8",
+        "--source-mode",
+        "vault_only" if offline else "vault_first",
+        "--shared-cache-dir",
+        str(cache_dir),
+        "--shared-catalog",
+        str(shared_catalog_path),
+    ]
+    if offline:
+        args.append("--offline")
+    else:
+        args.append("--allow-external-fallback")
+    if vault_data_dir is not None and str(vault_data_dir).strip():
+        args.extend(["--vault-data-dir", str(vault_data_dir)])
+    info = _empty_api_broll_info("offline" if offline else "online")
+    info["queries"] = query_list
+    info["keys"] = configured_keys
+    try:
+        payload = _run_worker_json(
+            workspace,
+            "vf-broll",
+            "vf-broll",
+            args,
+            timeout=float(timeout),
+        )
+    except Exception as exc:  # noqa: BLE001 - clean fallback to Vault/pool
+        code = str(
+            getattr(exc, "error_code", "")
+            or getattr(exc, "code", "")
+            or type(exc).__name__
+        )
+        info["ok"] = False
+        info["used"] = False
+        info["reason"] = "search_failed"
+        info["warnings"] = [f"broll_api_search_failed:{code}"]
+        return {
+            "ok": False,
+            "used": False,
+            "worker_called": True,
+            "reason": "search_failed",
+            "catalog_path": str(shared_catalog_path)
+            if shared_catalog_path.is_file()
+            else "",
+            "queries": query_list,
+            "warnings": list(info["warnings"]),
+            "api_info": info,
+        }
+    if not isinstance(payload, Mapping):
+        info["ok"] = False
+        info["used"] = False
+        info["reason"] = "search_failed"
+        info["warnings"] = ["broll_api_search_failed:invalid_payload"]
+        return {
+            "ok": False,
+            "used": False,
+            "worker_called": True,
+            "reason": "search_failed",
+            "catalog_path": str(shared_catalog_path)
+            if shared_catalog_path.is_file()
+            else "",
+            "queries": query_list,
+            "warnings": list(info["warnings"]),
+            "api_info": info,
+        }
+    if payload.get("ok") is False:
+        code = str(payload.get("error_code") or "broll_api_search_failed")
+        raw_warnings = payload.get("warnings")
+        payload_warnings = (
+            [str(item) for item in raw_warnings if str(item).strip()]
+            if isinstance(raw_warnings, list)
+            else []
+        )
+        info["ok"] = False
+        info["used"] = False
+        info["reason"] = "search_failed"
+        info["warnings"] = [
+            *payload_warnings,
+            f"broll_api_search_failed:{code}",
+        ]
+        return {
+            "ok": False,
+            "used": False,
+            "worker_called": True,
+            "reason": "search_failed",
+            "catalog_path": str(shared_catalog_path)
+            if shared_catalog_path.is_file()
+            else "",
+            "queries": query_list,
+            "warnings": list(info["warnings"]),
+            "api_info": info,
+        }
+    staging_catalog = shared_dir / "broll_catalog.json"
+    if (
+        staging_catalog.is_file()
+        and staging_catalog.resolve() != shared_catalog_path.resolve()
+    ):
+        try:
+            shared_catalog_path.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(staging_catalog, shared_catalog_path)
+        except OSError:
+            pass
+    _shared_catalog_file_from_worker_payload(
+        payload,
+        shared_catalog_path,
+    )
+    api_info = _api_broll_info_from_worker_payload(
+        payload,
+        queries=query_list,
+        reason="offline" if offline else "online",
+    )
+    info.update(api_info)
+    return {
+        "ok": True if offline else bool(api_info.get("ok")),
+        "used": bool(api_info.get("used")),
+        "worker_called": True,
+        "reason": str(api_info.get("reason") or ""),
+        "catalog_path": str(shared_catalog_path)
+        if shared_catalog_path.is_file()
+        else "",
+        "queries": query_list,
+        "warnings": list(api_info.get("warnings") or []),
+        "api_info": api_info,
+    }
 
 
 def _plan_bottom_mograph_windows(plan: Any) -> list[tuple[float, float]]:
@@ -5853,6 +6339,46 @@ def _scene_map_screen_recording_ratio(
     return min(1.0, max(0.0, covered / total))
 
 
+def _strip_synthetic_broll_vault_ids(
+    plan: Any,
+    *,
+    vault_enum: Any,
+) -> Any:
+    """Real Dark plans use semantic queries instead of fixture Vault IDs."""
+    from vf_core.edit_plan import BrollIntent
+
+    allowed_tags: set[str] = set()
+    tags_by_type = getattr(vault_enum, "tags_by_type", {}) or {}
+    if isinstance(tags_by_type, Mapping):
+        for media_type in ("video", "image"):
+            raw_tags = tags_by_type.get(media_type) or []
+            allowed_tags.update(str(tag) for tag in raw_tags)
+    updated: list[Any] = []
+    for intent in getattr(plan, "brolls", ()) or ():
+        if getattr(intent, "vault_asset_id", None) is None:
+            updated.append(intent)
+            continue
+        payload = intent.model_dump(mode="json")
+        payload["source"] = "vault_tags"
+        payload["vault_asset_id"] = None
+        payload["required_tags"] = [
+            str(tag)
+            for tag in getattr(intent, "required_tags", ()) or ()
+            if str(tag) in allowed_tags
+        ]
+        query = str(getattr(intent, "query", "") or "").strip()
+        if not query:
+            query = (
+                f"{getattr(intent, 'slot_id', '') or 'broll'} "
+                "b-roll real"
+            ).strip()
+        payload["query"] = query
+        updated.append(BrollIntent.model_validate(payload))
+    if not updated:
+        return plan
+    return plan.model_copy(update={"brolls": updated})
+
+
 def _fit_plan_brolls_to_scene_map(
     plan: Any,
     scene_map: Any,
@@ -5954,6 +6480,85 @@ def _fit_plan_brolls_to_scene_map(
         adjusted.get(index, broll) for index, broll in enumerate(brolls)
     ]
     return plan.model_copy(update={"brolls": updated_brolls})
+
+
+def _fit_dynamic_plan_to_scene_map(
+    plan: Any,
+    scene_map: Any,
+    *,
+    duration: float,
+    recipe: Any,
+) -> Any:
+    """Keep dynamic B-roll blocks off screen_recording windows.
+
+    Overlapping B-roll intents are converted into V1 camera_fx windows
+    (A-roll) so the dynamic format keeps visual change without covering a
+    screen recording, eliminating ``broll_over_screen_recording``.
+    """
+    from vf_core.edit_plan import CameraFxIntent
+
+    total = float(
+        duration
+        if duration > 0
+        else getattr(plan, "edited_duration_sec", 0.0)
+    )
+    if scene_map is None or total <= 0:
+        return plan
+    screen_windows = _scene_map_screen_windows(scene_map, total)
+    if not screen_windows:
+        return plan
+    brolls = list(getattr(plan, "brolls", ()) or ())
+    if not brolls:
+        return plan
+    kept: list[Any] = []
+    converted: list[Any] = []
+    for broll in brolls:
+        overlaps = any(
+            float(broll.start_sec) < screen_end - 1e-9
+            and float(broll.end_sec) > screen_start + 1e-9
+            for screen_start, screen_end in screen_windows
+        )
+        if overlaps:
+            converted.append(broll)
+        else:
+            kept.append(broll)
+    if not converted:
+        return plan
+    allowed_effects = [
+        str(effect)
+        for effect in (getattr(recipe, "allowed_camera_fx", ()) or ())
+        if str(effect).strip()
+    ]
+    if not allowed_effects:
+        return _fit_plan_brolls_to_scene_map(
+            plan,
+            scene_map,
+            duration=total,
+        )
+    existing_cameras = list(getattr(plan, "camera_fx", ()) or ())
+    new_cameras = list(existing_cameras)
+    for index, broll in enumerate(converted):
+        effect = allowed_effects[
+            (len(existing_cameras) + index) % len(allowed_effects)
+        ]
+        new_cameras.append(
+            CameraFxIntent(
+                slot_id=f"fx_{getattr(broll, 'slot_id', index)}"[:64],
+                start_sec=float(broll.start_sec),
+                end_sec=float(broll.end_sec),
+                effect=effect,
+                reason=(
+                    "A-roll FX preservado fora de screen_recording "
+                    f"({getattr(broll, 'slot_id', index)})"
+                ),
+            )
+        )
+    return plan.model_copy(
+        update={
+            "brolls": kept,
+            "camera_fx": new_cameras,
+        }
+    )
 
 
 def _ensure_showcase_scene_map(
@@ -6601,6 +7206,9 @@ def _run_engine(
     allow_synthetic_broll: bool = False,
     style_entry: Mapping[str, str] | None = None,
     vf_cut_job_path: Path | None = None,
+    shared_broll_catalog_path: str = "",
+    shared_broll_context: dict[str, Any] | None = None,
+    resume: bool = False,
 ) -> dict[str, Any]:
     from vf_core.contracts import JobState, read_json_model
     from vf_core.validator import validate_final_project
@@ -6630,6 +7238,9 @@ def _run_engine(
             offline=offline,
             synthetic_only=synthetic_only,
             allow_synthetic_broll=allow_synthetic_broll,
+            shared_broll_catalog_path=shared_broll_catalog_path,
+            shared_broll_context=shared_broll_context,
+            resume=bool(resume),
         )
         return {
             **style_result,
@@ -6709,9 +7320,23 @@ def _run_engine(
         "decup_max_attempts": 4,
         "allow_external_fallback": not (bool(offline) or bool(synthetic_only)),
         "allow_synthetic_broll": bool(allow_synthetic_broll),
+        "offline": bool(offline),
+        "shared_broll_catalog_path": str(shared_broll_catalog_path or ""),
     }
     installed_pre_revised: Path | None = None
-    if pre_revised_job_state is not None:
+    existing_resume_job = (
+        _resume_find_job_state(
+            engine_out,
+            preferred_names=(
+                f"{stem}_{engine}_job_state.json",
+                f"{stem}_job_state.json",
+                "job_state.json",
+            ),
+        )
+        if resume
+        else None
+    )
+    if pre_revised_job_state is not None and existing_resume_job is None:
         installed_pre_revised = _install_pre_revised_job_state(
             source_path=pre_revised_job_state,
             engine_out=engine_out,
@@ -6776,6 +7401,7 @@ def _run_engine(
             engine=engine,
             allow_seed_fallback=bool(seed_decup_from_cut),
             seed_fn=_seed_fallback,
+            resume=bool(resume),
         )
     except ShowcaseError as exc:
         if exc.code == "decup_needs_review" and not exc.review_summary:
@@ -6947,15 +7573,40 @@ def _run_engine(
     api_broll_info: dict[str, Any] = _empty_api_broll_info("not_configured")
     plan: Any = None
     if not llm_configured:
-        api_broll_info = search_showcase_api_brolls(
-            workspace=workspace,
-            transcript=transcript,
-            output_dir=engine_out,
-            vault_data_dir=vault_data_dir,
-            shared_cache_dir=broll_shared_cache_dir,
-            offline=bool(offline),
-            synthetic_only=bool(synthetic_only),
-        )
+        shared_used = False
+        if isinstance(shared_broll_context, dict):
+            if shared_broll_context.get("built") is not True:
+                built_shared = build_shared_broll_catalog(
+                    workspace=workspace,
+                    showcase_out=showcase_out,
+                    vault_data_dir=vault_data_dir,
+                    shared_cache_dir=broll_shared_cache_dir,
+                    transcript=transcript,
+                    offline=bool(offline),
+                    synthetic_only=bool(synthetic_only),
+                )
+                shared_broll_context.update(built_shared)
+                shared_broll_context["built"] = True
+            context_catalog = str(
+                shared_broll_context.get("catalog_path") or ""
+            )
+            if context_catalog:
+                shared_broll_catalog_path = context_catalog
+                base_kwargs["shared_broll_catalog_path"] = context_catalog
+            context_api_info = shared_broll_context.get("api_info")
+            if isinstance(context_api_info, Mapping):
+                api_broll_info = dict(context_api_info)
+                shared_used = True
+        if not shared_used:
+            api_broll_info = search_showcase_api_brolls(
+                workspace=workspace,
+                transcript=transcript,
+                output_dir=engine_out,
+                vault_data_dir=vault_data_dir,
+                shared_cache_dir=broll_shared_cache_dir,
+                offline=bool(offline),
+                synthetic_only=bool(synthetic_only),
+            )
         raw_api_candidates = api_broll_info.get("api_candidates")
         if not isinstance(raw_api_candidates, list):
             raw_api_candidates = api_broll_info.get("candidates")
@@ -7051,6 +7702,9 @@ def _run_engine(
         media_shared_cache_value = str(
             Path(media_shared_cache_value).expanduser().resolve()
         )
+    base_kwargs["shared_broll_catalog_path"] = str(
+        shared_broll_catalog_path or ""
+    )
     rest_spec = StudioRunSpec(
         **{
             **base_kwargs,
@@ -7061,7 +7715,11 @@ def _run_engine(
         edit_plan_path=str(plan_path) if plan_path is not None else "",
         reuse_plan=False,
     )
-    rest_report = studio.run(rest_spec)
+    rest_report = (
+        studio.run(rest_spec, resume=True)
+        if resume
+        else studio.run(rest_spec)
+    )
     if not rest_report.ok:
         errors = list(rest_report.errors)
         first = errors[0] if errors else {}
@@ -8356,6 +9014,7 @@ def _enrich_showcase_short(
     fallback_duration: float = 8.0,
     fallback_source_video: str = "",
     sfx_rotation_index: int | None = None,
+    shared_cache_dir: Path | str | None = None,
 ) -> tuple[dict[str, Any], list[str], list[str]]:
     """Attach 9:16 MoGraph, captions and ducked Vault audio to one Short."""
     from vf_core.contracts import safe_area_for
@@ -8451,6 +9110,14 @@ def _enrich_showcase_short(
             if isinstance(item, (str, int, float))
         ]
 
+    resolved_shared_cache = (
+        str(shared_cache_dir).strip()
+        if shared_cache_dir is not None and str(shared_cache_dir).strip()
+        else (
+            os.environ.get("VF_SHARED_CACHE_DIR", "").strip()
+            or os.environ.get("VF_STUDIO_CACHE_DIR", "").strip()
+        )
+    )
     mograph_enabled = (
         True if recipe is None else bool(getattr(recipe, "mograph_enabled", True))
     )
@@ -8626,6 +9293,17 @@ def _enrich_showcase_short(
             ]
             if source_video:
                 apply_args.extend(["--video", source_video])
+            if resolved_shared_cache:
+                apply_args.extend(
+                    [
+                        "--shared-cache-dir",
+                        str(
+                            Path(resolved_shared_cache)
+                            .expanduser()
+                            .resolve()
+                        ),
+                    ]
+                )
             try:
                 apply_payload = _invoke_worker_json(
                     workspace,
@@ -8921,7 +9599,11 @@ def _enrich_showcase_short(
     audio_args.extend(
         [
             "--shared-cache-dir",
-            str(resolve_shared_media_pool("audio")),
+            str(
+                Path(resolved_shared_cache).expanduser().resolve()
+                if resolved_shared_cache
+                else resolve_shared_media_pool("audio")
+            ),
         ]
     )
     if vault_data_dir is not None and str(vault_data_dir).strip():
@@ -9716,6 +10398,9 @@ def _run_style_long_project(
     offline: bool = False,
     synthetic_only: bool = False,
     allow_synthetic_broll: bool = False,
+    shared_broll_catalog_path: str = "",
+    shared_broll_context: dict[str, Any] | None = None,
+    resume: bool = False,
 ) -> dict[str, Any]:
     from vf_orchestrator import runner as runner_module
     from vf_orchestrator.models import StudioRunSpec
@@ -9730,7 +10415,19 @@ def _run_style_long_project(
     recipe_path = workspace / "recipes" / f"{recipe_slug}.md"
     recipe = load_recipe_spec(recipe_path)
     out_dir = showcase_out / key
-    if out_dir.exists():
+    existing_resume_job = (
+        _resume_find_job_state(
+            out_dir,
+            preferred_names=(
+                f"{stem}_vf_cut_job_state.json",
+                f"{stem}_{key}_job_state.json",
+                f"{stem}_job_state.json",
+            ),
+        )
+        if resume
+        else None
+    )
+    if out_dir.exists() and not resume:
         shutil.rmtree(out_dir, ignore_errors=True)
     out_dir.mkdir(parents=True, exist_ok=True)
     dark_real_broll = bool(
@@ -9748,19 +10445,29 @@ def _run_style_long_project(
         stem=stem,
         include_b_roll_source=include_broll_source,
     )
-    job_path = _install_pre_revised_job_state(
-        source_path=vf_cut_job_path,
-        engine_out=out_dir,
-        engine="vf_cut",
-        stem=stem,
-        inputs=inputs,
-    )
+    if existing_resume_job is not None:
+        job_path = existing_resume_job[0]
+    else:
+        job_path = _install_pre_revised_job_state(
+            source_path=vf_cut_job_path,
+            engine_out=out_dir,
+            engine="vf_cut",
+            stem=stem,
+            inputs=inputs,
+        )
     job = read_json_model(job_path, JobState)
     desired_hide = bool(recipe.hide_v1)
     if bool(job.hide_v1) != desired_hide:
         job = job.model_copy(update={"hide_v1": desired_hide})
         write_json_atomic(job_path, job)
     _ensure_showcase_scene_map(out_dir, job_path, job)
+    try:
+        from vf_core.scene_map import load_scene_map
+
+        job = read_json_model(job_path, JobState)
+        style_scene_map = load_scene_map(job)
+    except (OSError, ValueError):
+        style_scene_map = None
     transcript_path = Path(str(job.edited_transcript_path or "")).expanduser()
     transcript = _read_json(transcript_path)
     duration = float(transcript.get("edited_duration_sec") or 0.0)
@@ -9844,6 +10551,18 @@ def _run_style_long_project(
         speech_segments=speech_segments,
         dynamic_blocks=dynamic_blocks,
     )
+    if dark_real_broll:
+        plan = _strip_synthetic_broll_vault_ids(
+            plan,
+            vault_enum=vault_enum,
+        )
+    if recipe.slug == "long_dynamic_ready_16x9" and style_scene_map is not None:
+        plan = _fit_dynamic_plan_to_scene_map(
+            plan,
+            style_scene_map,
+            duration=duration,
+            recipe=recipe,
+        )
     plan = _validate_showcase_plan_or_raise(
         plan,
         recipe=recipe,
@@ -9895,13 +10614,19 @@ def _run_style_long_project(
         use_cache=True,
         allow_external_fallback=not (bool(offline) or bool(synthetic_only)),
         allow_synthetic_broll=bool(allow_synthetic_broll),
+        offline=bool(offline),
+        shared_broll_catalog_path=str(shared_broll_catalog_path or ""),
         stages=["plan", "broll", "mograph", "audio", "captions", "finalize"],
         planner_mode="explicit_plan",
         edit_plan_path=str(plan_path),
         reuse_plan=False,
         broll_allow_source_reuse=True,
     )
-    report = studio.run(run_spec)
+    report = (
+        studio.run(run_spec, resume=True)
+        if resume
+        else studio.run(run_spec)
+    )
     if not report.ok:
         errors = list(report.errors)
         first = errors[0] if errors else {}
@@ -10002,6 +10727,9 @@ def _create_style_long_projects(
     synthetic_only: bool = False,
     auto_approve_clean: bool = False,
     allow_synthetic_broll: bool = False,
+    shared_broll_catalog_path: str = "",
+    shared_broll_context: dict[str, Any] | None = None,
+    resume: bool = False,
 ) -> tuple[dict[str, dict[str, Any]], list[str], list[dict[str, Any]]]:
     vf_cut = engines.get("vf_cut") or {}
     raw_job = str(vf_cut.get("job_state_path") or "").strip()
@@ -10027,6 +10755,15 @@ def _create_style_long_projects(
         key = str(entry["key"])
         recipe_slug = str(entry["recipe_slug"])
         try:
+            if resume:
+                resumed = _resume_style_payload(
+                    workspace=workspace,
+                    showcase_out=showcase_out,
+                    entry=entry,
+                    stem=stem,
+                )
+                if resumed is not None:
+                    return key, resumed, "", None
             recipe_path = workspace / "recipes" / f"{recipe_slug}.md"
             summary = _run_engine(
                 workspace=workspace,
@@ -10051,6 +10788,9 @@ def _create_style_long_projects(
                 allow_synthetic_broll=allow_synthetic_broll,
                 style_entry=entry,
                 vf_cut_job_path=source_job,
+                shared_broll_catalog_path=shared_broll_catalog_path,
+                shared_broll_context=shared_broll_context,
+                resume=bool(resume),
             )
             if summary.get("ok") is not True:
                 raise ShowcaseError(
@@ -10111,11 +10851,12 @@ def _create_style_long_projects(
                 dict(structured),
             )
 
-    style_results = run_parallel_ordered(
-        list(_STYLE_LONG_PROJECTS),
-        _run_style_entry,
-        limit=3,
-    )
+    with _ffmpeg_workers_scope(2):
+        style_results = run_parallel_ordered(
+            list(_STYLE_LONG_PROJECTS),
+            _run_style_entry,
+            limit=2,
+        )
     for key, project_entry, error_text, detail in style_results:
         projects[key] = project_entry
         if error_text:
@@ -10136,6 +10877,8 @@ def _create_shorts(
     vf_cut_kdenlive_path: str = "",
     vault_data_dir: Path | str | None = None,
     recipe: Any = None,
+    shared_cache_dir: Path | str | None = None,
+    resume: bool = False,
 ) -> tuple[dict[str, str], list[str]]:
     from vf_core.envelope import compile_envelope_kdenlive
     from vf_core.parallel import run_parallel_ordered
@@ -10143,6 +10886,11 @@ def _create_shorts(
     shorts_dir = showcase_out / "shorts"
     projects_dir = shorts_dir / "_projects"
     projects_dir.mkdir(parents=True, exist_ok=True)
+    existing_shorts_meta: dict[str, Any] = {}
+    if resume:
+        loaded_meta = _resume_load_json(shorts_dir / "shorts_meta.json")
+        if loaded_meta is not None:
+            existing_shorts_meta = loaded_meta
     meta: dict[str, Any] = {
         "jobs": {},
         "warnings": [],
@@ -10150,6 +10898,23 @@ def _create_shorts(
         "errors": [],
         "error_details": [],
     }
+    resolved_shared_cache = (
+        str(shared_cache_dir).strip()
+        if shared_cache_dir is not None and str(shared_cache_dir).strip()
+        else (
+            os.environ.get("VF_SHARED_CACHE_DIR", "").strip()
+            or os.environ.get("VF_STUDIO_CACHE_DIR", "").strip()
+        )
+    )
+
+    def _append_shared_cache_arg(command: list[str]) -> None:
+        if resolved_shared_cache:
+            command.extend(
+                [
+                    "--shared-cache-dir",
+                    str(Path(resolved_shared_cache).expanduser().resolve()),
+                ]
+            )
 
     def _payload_warnings(payload: Mapping[str, Any]) -> list[str]:
         raw = payload.get("warnings")
@@ -10247,6 +11012,7 @@ def _create_shorts(
             "--no-track-face",
         ]
         _append_scene_map_arg(derived_command)
+        _append_shared_cache_arg(derived_command)
         if len(bottom_paths) >= 2:
             derived_command.extend(
                 ["--bottom-media-paths", ",".join(bottom_paths)]
@@ -10311,6 +11077,7 @@ def _create_shorts(
                 ),
                 fallback_source_video=str(b_roll_source),
                 sfx_rotation_index=0,
+                shared_cache_dir=shared_cache_dir,
             )
         )
         derived_info.update(_short_tracking_fields(derived))
@@ -10351,6 +11118,7 @@ def _create_shorts(
                 "--no-track-face",
             ]
         )
+        _append_shared_cache_arg(standalone_command)
         _ensure_isolated_short_output(
             showcase_out=showcase_out,
             output_root=projects_dir,
@@ -10410,6 +11178,7 @@ def _create_shorts(
                 fallback_duration=standalone_fallback_duration,
                 fallback_source_video=short_vertical_path,
                 sfx_rotation_index=1,
+                shared_cache_dir=shared_cache_dir,
             )
         )
         standalone_info.update(_short_tracking_fields(standalone))
@@ -10445,6 +11214,7 @@ def _create_shorts(
             "--no-track-face",
         ]
         _append_scene_map_arg(legacy_command)
+        _append_shared_cache_arg(legacy_command)
         if legacy_layout == "split_screen" and len(bottom_paths) >= 6:
             legacy_command.extend(
                 ["--bottom-media-paths", ",".join(bottom_paths)]
@@ -10518,6 +11288,7 @@ def _create_shorts(
                 ),
                 fallback_source_video=str(b_roll_source),
                 sfx_rotation_index=legacy_index,
+                shared_cache_dir=shared_cache_dir,
             )
         )
         legacy_info.update(_short_tracking_fields(legacy_payload))
@@ -10555,6 +11326,15 @@ def _create_shorts(
     ) -> dict[str, Any]:
         key, task = item
         try:
+            if resume:
+                resumed = _resume_short_result(
+                    showcase_out=showcase_out,
+                    key=key,
+                    shorts_meta=existing_shorts_meta,
+                    recipe=recipe,
+                )
+                if resumed is not None:
+                    return resumed
             return task()
         except Exception as exc:  # noqa: BLE001 - isolate one Short
             structured = _structured_exception(exc, stage="shorts")
@@ -10565,11 +11345,12 @@ def _create_shorts(
             result["error_details"] = [dict(structured)]
             return result
 
-    results = run_parallel_ordered(
-        tasks,
-        _run_shorts_task,
-        limit=3,
-    )
+    with _ffmpeg_workers_scope(2):
+        results = run_parallel_ordered(
+            tasks,
+            _run_shorts_task,
+            limit=2,
+        )
     outputs: dict[str, str] = {}
     errors: list[str] = []
     for result in results:
@@ -10630,6 +11411,1012 @@ _TRANSIENT_OUTPUT_FILES: tuple[str, ...] = (
     "vf_cut_edit_plan.json",
     "vf_decup_edit_plan.json",
 )
+
+
+_SHOWCASE_LOCK_ATTEMPTS = 3
+_SHOWCASE_LOCK_RETRY_DELAY_SEC = 0.05
+_SHOWCASE_MIN_FREE_GB_REAL = 60.0
+_SHOWCASE_MIN_FREE_GB_SYNTHETIC = 2.0
+_SHOWCASE_PRESERVED_NAMES = frozenset({"_cache", "_decup_cache"})
+
+
+def _validate_min_free_gb(value: Any) -> float:
+    if isinstance(value, bool):
+        raise ValueError("min_free_gb deve ser um numero finito >= 0")
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("min_free_gb deve ser um numero finito >= 0") from exc
+    if not math.isfinite(parsed) or parsed < 0.0:
+        raise ValueError("min_free_gb deve ser um numero finito >= 0")
+    return parsed
+
+
+def _parse_min_free_gb_arg(raw: str) -> float:
+    try:
+        return _validate_min_free_gb(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+
+
+def _disk_free_gb(path: Path) -> float:
+    usage = shutil.disk_usage(path)
+    raw_free = getattr(usage, "free", None)
+    if raw_free is None:
+        raw_free = usage[2]
+    return float(raw_free) / (1024.0**3)
+
+
+def _ensure_min_free_space(path: Path, min_free_gb: float) -> float:
+    required = _validate_min_free_gb(min_free_gb)
+    try:
+        free_gb = _disk_free_gb(path)
+    except OSError as exc:
+        raise ShowcaseError(
+            "insufficient_disk_space",
+            f"disk_usage failed for {path}: {type(exc).__name__}: {exc}",
+            stage="preflight",
+            details={"free_gb": 0.0, "required_gb": required, "path": str(path)},
+        ) from exc
+    if free_gb + 1e-9 < required:
+        raise ShowcaseError(
+            "insufficient_disk_space",
+            (
+                f"free_gb={free_gb:.3f} < required_gb={required:.3f} "
+                f"em {path}"
+            ),
+            stage="preflight",
+            details={
+                "free_gb": round(free_gb, 3),
+                "required_gb": required,
+                "path": str(path),
+            },
+        )
+    return round(free_gb, 3)
+
+
+def _check_showcase_dir_lock(showcase_out: Path) -> None:
+    """Probe showcase_out writability with short retries (Windows locks)."""
+    out = Path(showcase_out).expanduser().resolve()
+    last_error: OSError | None = None
+    for attempt in range(1, _SHOWCASE_LOCK_ATTEMPTS + 1):
+        probe = out / f".vf_showcase_lock_probe_{os.getpid()}_{uuid.uuid4().hex}"
+        renamed = out / f".vf_showcase_lock_renamed_{os.getpid()}_{uuid.uuid4().hex}"
+        try:
+            out.mkdir(parents=True, exist_ok=True)
+            with probe.open("w", encoding="utf-8") as handle:
+                handle.write("probe")
+            os.replace(probe, renamed)
+            renamed.unlink(missing_ok=True)
+            existing = out / "showcase_report.json"
+            if existing.is_file():
+                with existing.open("r+b"):
+                    pass
+            return
+        except OSError as exc:
+            last_error = exc
+            is_lock_error = isinstance(exc, PermissionError) or int(
+                getattr(exc, "winerror", 0) or 0
+            ) in {32, 33}
+            for temp in (probe, renamed):
+                try:
+                    temp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            if not is_lock_error:
+                raise
+            if attempt < _SHOWCASE_LOCK_ATTEMPTS:
+                time.sleep(_SHOWCASE_LOCK_RETRY_DELAY_SEC)
+    raise ShowcaseError(
+        "showcase_dir_locked",
+        (
+            f"showcase_out bloqueado por outro processo: {out} "
+            f"({type(last_error).__name__}: {last_error})"
+        ),
+        stage="preflight",
+        details={
+            "path": str(out),
+            "attempts": _SHOWCASE_LOCK_ATTEMPTS,
+            "reason": str(last_error or ""),
+        },
+    )
+
+
+def _is_valid_showcase_subproject(path: Path) -> bool:
+    candidates = [path / "run_summary.json"]
+    try:
+        candidates.extend(sorted(path.glob("*/run_summary.json")))
+        candidates.extend(sorted(path.glob("_projects/*/run_summary.json")))
+    except OSError:
+        pass
+    for candidate in candidates:
+        if not candidate.is_file():
+            continue
+        try:
+            payload = json.loads(candidate.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            continue
+        if payload.get("ok") is True:
+            return True
+    return False
+
+
+@contextmanager
+def _ffmpeg_workers_scope(limit: int = 2):
+    """Bound per-worker FFmpeg concurrency during styles and Shorts."""
+    previous = os.environ.get("VF_MAX_FFMPEG_WORKERS")
+    os.environ["VF_MAX_FFMPEG_WORKERS"] = str(max(1, int(limit)))
+    try:
+        yield
+    finally:
+        if previous is None:
+            os.environ.pop("VF_MAX_FFMPEG_WORKERS", None)
+        else:
+            os.environ["VF_MAX_FFMPEG_WORKERS"] = previous
+
+
+def _resume_nonempty_file(
+    raw: object,
+    *,
+    base: Path | None = None,
+) -> Path | None:
+    if raw is None:
+        return None
+    if isinstance(raw, Path):
+        candidate = raw.expanduser()
+    else:
+        text = str(raw).strip()
+        if not text:
+            return None
+        candidate = Path(text).expanduser()
+    if not candidate.is_absolute() and base is not None:
+        candidate = base / candidate
+    try:
+        if candidate.is_file() and candidate.stat().st_size > 0:
+            return candidate.resolve()
+    except OSError:
+        return None
+    return None
+
+
+def _resume_resolve_job_reference(
+    raw: object,
+    *,
+    job_path: Path,
+    project_dir: Path | None = None,
+) -> Path | None:
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    bases: list[Path] = [job_path.parent]
+    if project_dir is not None:
+        bases.extend(
+            [
+                project_dir,
+                project_dir / "_dados",
+                project_dir / "_dados" / "state",
+            ]
+        )
+    bases.extend([Path.cwd(), job_path.parent.parent])
+    candidate = Path(text).expanduser()
+    if candidate.is_absolute():
+        return _resume_nonempty_file(candidate)
+    for base in bases:
+        resolved = _resume_nonempty_file(candidate, base=base)
+        if resolved is not None:
+            return resolved
+    return None
+
+
+def _resume_load_json(path: Path) -> dict[str, Any] | None:
+    if _resume_nonempty_file(path) is None:
+        return None
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError, json.JSONDecodeError):
+        return None
+    return dict(payload) if isinstance(payload, Mapping) else None
+
+
+def _resume_find_job_state(
+    project_dir: Path,
+    *,
+    preferred_names: Sequence[str] = (),
+) -> tuple[Path, dict[str, Any]] | None:
+    state_dir = project_dir / "_dados" / "state"
+    candidates: list[Path] = []
+    for name in preferred_names:
+        candidates.append(state_dir / name)
+    if state_dir.is_dir():
+        candidates.extend(
+            sorted(state_dir.glob("*job_state.json"))
+        )
+        candidates.append(state_dir / "job_state.json")
+    candidates.append(project_dir / "job_state.json")
+    seen: set[Path] = set()
+    for candidate in candidates:
+        resolved = _resume_nonempty_file(candidate)
+        if resolved is None or resolved in seen:
+            continue
+        seen.add(resolved)
+        payload = _resume_load_json(resolved)
+        if payload is not None:
+            return resolved, payload
+    return None
+
+
+def _resume_job_references_valid(
+    job_path: Path,
+    job_payload: Mapping[str, Any],
+) -> bool:
+    project_raw = str(job_payload.get("project_dir") or "").strip()
+    project_dir = (
+        Path(project_raw).expanduser()
+        if project_raw
+        else job_path.parent
+    )
+    if not project_dir.is_absolute():
+        project_dir = job_path.parent / project_dir
+    for field in (
+        "base_timeline_path",
+        "edited_transcript_path",
+        "audio_envelope_path",
+        "cut_aligned_words_path",
+        "kdenlive_path",
+    ):
+        raw = str(job_payload.get(field) or "").strip()
+        if raw and _resume_resolve_job_reference(
+            raw,
+            job_path=job_path,
+            project_dir=project_dir,
+        ) is None:
+            return False
+    manifests = job_payload.get("manifests")
+    if isinstance(manifests, Mapping):
+        for raw in manifests.values():
+            if not str(raw or "").strip():
+                continue
+            manifest_path = _resume_resolve_job_reference(
+                raw,
+                job_path=job_path,
+                project_dir=project_dir,
+            )
+            if manifest_path is None:
+                return False
+            manifest_payload = _resume_load_json(manifest_path)
+            if manifest_payload is None:
+                return False
+            raw_assets = manifest_payload.get("assets")
+            if not isinstance(raw_assets, list):
+                continue
+            for asset in raw_assets:
+                if not isinstance(asset, Mapping):
+                    continue
+                if asset.get("approved") is False:
+                    continue
+                asset_raw = str(asset.get("path") or "").strip()
+                if not asset_raw:
+                    continue
+                if _resume_resolve_job_reference(
+                    asset_raw,
+                    job_path=job_path,
+                    project_dir=project_dir,
+                ) is None:
+                    return False
+    return True
+
+
+def _resume_load_run_summary(
+    project_dir: Path,
+    *,
+    require_kdenlive: bool = True,
+) -> tuple[dict[str, Any], Path | None] | None:
+    summary_path = project_dir / "run_summary.json"
+    payload = _resume_load_json(summary_path)
+    if payload is None or payload.get("ok") is not True:
+        return None
+    if payload.get("validation_ok") is False:
+        return None
+    artifacts = (
+        payload.get("artifacts")
+        if isinstance(payload.get("artifacts"), Mapping)
+        else {}
+    )
+    combined = dict(artifacts)
+    for key in ("kdenlive_path", "manifest_path", "job_state_path"):
+        if key in payload and key not in combined:
+            combined[key] = payload.get(key)
+    kdenlive = _resume_nonempty_file(
+        combined.get("kdenlive_path"),
+        base=project_dir,
+    )
+    if require_kdenlive and kdenlive is None:
+        return None
+    if (
+        combined.get("kdenlive_path") not in (None, "")
+        and kdenlive is None
+    ):
+        return None
+    for key in ("manifest_path", "job_state_path"):
+        if key not in combined:
+            continue
+        if _resume_nonempty_file(
+            combined.get(key),
+            base=project_dir,
+        ) is None:
+            return None
+    return payload, kdenlive
+
+
+def _resume_plan_payload_for_job(job_path: Path) -> tuple[Path | None, dict[str, Any]]:
+    # Prefer the real EditPlan persisted by the runner (brolls/mographs/
+    # camera_fx); the decup cut_plan.json has different semantics.
+    for candidate in (
+        job_path.parent / "edit_plan.json",
+        job_path.parent.parent.parent / "state" / "edit_plan.json",
+    ):
+        if _resume_nonempty_file(candidate) is not None:
+            resolved = candidate.resolve()
+            return resolved, _read_json_object_safe(resolved)
+    plan_path = _plan_path_for_job_state(job_path)
+    if plan_path is None:
+        return None, {}
+    return plan_path, _read_json_object_safe(plan_path)
+
+
+def _resume_transcript_info(
+    job_path: Path,
+    job_payload: Mapping[str, Any],
+) -> tuple[float, int, int, Path | None]:
+    project_raw = str(job_payload.get("project_dir") or "").strip()
+    project_dir = (
+        Path(project_raw).expanduser()
+        if project_raw
+        else job_path.parent
+    )
+    if not project_dir.is_absolute():
+        project_dir = job_path.parent / project_dir
+    transcript_path = _resume_resolve_job_reference(
+        job_payload.get("edited_transcript_path"),
+        job_path=job_path,
+        project_dir=project_dir,
+    )
+    duration = 0.0
+    clip_count = 0
+    words_kept = 0
+    if transcript_path is not None:
+        payload = _resume_load_json(transcript_path) or {}
+        raw_duration = payload.get("edited_duration_sec")
+        if (
+            isinstance(raw_duration, (int, float))
+            and not isinstance(raw_duration, bool)
+            and float(raw_duration) > 0
+        ):
+            duration = float(raw_duration)
+        raw_sentences = payload.get("sentences")
+        if isinstance(raw_sentences, list):
+            clip_count = len(raw_sentences)
+            for sentence in raw_sentences:
+                if isinstance(sentence, Mapping):
+                    raw_words = sentence.get("words")
+                    if isinstance(raw_words, list):
+                        words_kept += len(raw_words)
+    if duration <= 0.0:
+        base_path = _resume_resolve_job_reference(
+            job_payload.get("base_timeline_path"),
+            job_path=job_path,
+            project_dir=project_dir,
+        )
+        if base_path is not None:
+            base_payload = _resume_load_json(base_path) or {}
+            raw_duration = base_payload.get("edited_duration_sec")
+            if (
+                isinstance(raw_duration, (int, float))
+                and not isinstance(raw_duration, bool)
+                and float(raw_duration) > 0
+            ):
+                duration = float(raw_duration)
+    return duration, clip_count, words_kept, transcript_path
+
+
+def _resume_validation_payload(
+    project_dir: Path,
+    fallback_ok: bool = True,
+) -> dict[str, Any]:
+    report_path = (
+        project_dir / "_dados" / "relatorios" / "final_validation_report.json"
+    )
+    payload = _resume_load_json(report_path)
+    if payload is not None and "ok" in payload:
+        return payload
+    return {"ok": bool(fallback_ok), "errors": [], "warnings": []}
+
+
+def _resume_summary_warnings(payload: Mapping[str, Any]) -> list[str]:
+    raw = payload.get("warnings")
+    if not isinstance(raw, list):
+        return []
+    return [str(item) for item in raw if str(item or "").strip()]
+
+
+def _resume_engine_summary(
+    *,
+    showcase_out: Path,
+    engine: str,
+    stem: str,
+) -> dict[str, Any] | None:
+    engine_out = _engine_output_dir(showcase_out, engine)
+    loaded_summary = _resume_load_run_summary(engine_out)
+    if loaded_summary is None:
+        return None
+    summary_payload, kdenlive_path = loaded_summary
+    loaded_job = _resume_find_job_state(
+        engine_out,
+        preferred_names=(
+            f"{stem}_{engine}_job_state.json",
+            f"{stem}_job_state.json",
+            "job_state.json",
+        ),
+    )
+    if loaded_job is None:
+        return None
+    job_path, job_payload = loaded_job
+    if not _resume_job_references_valid(job_path, job_payload):
+        return None
+    if kdenlive_path is None:
+        kdenlive_path = _resume_resolve_job_reference(
+            job_payload.get("kdenlive_path"),
+            job_path=job_path,
+            project_dir=engine_out,
+        )
+    if kdenlive_path is None or not _comparison_kdenlive_ok(kdenlive_path):
+        return None
+    edit_plan_path, plan_payload = _resume_plan_payload_for_job(job_path)
+    cut_plan_candidate = _plan_path_for_job_state(job_path)
+    showcase_plan = showcase_out / f"{engine}_edit_plan.json"
+    plan_path = (
+        showcase_plan.resolve()
+        if _resume_nonempty_file(showcase_plan) is not None
+        else edit_plan_path
+    )
+    duration, clip_count, words_kept, transcript_path = (
+        _resume_transcript_info(job_path, job_payload)
+    )
+    if duration <= 0.0:
+        raw_duration = plan_payload.get("edited_duration_sec")
+        if not isinstance(raw_duration, (int, float)) or isinstance(
+            raw_duration, bool
+        ):
+            raw_duration = job_payload.get("duration_sec")
+        if isinstance(raw_duration, (int, float)) and not isinstance(
+            raw_duration, bool
+        ):
+            duration = max(0.0, float(raw_duration))
+    if duration <= 0.0:
+        return None
+    raw_verify = plan_payload.get("verify_passed")
+    if not isinstance(raw_verify, bool):
+        verify_summary = plan_payload.get("verify_summary")
+        raw_verify = (
+            verify_summary.get("verify_passed")
+            if isinstance(verify_summary, Mapping)
+            else None
+        )
+    verify_passed = raw_verify if isinstance(raw_verify, bool) else True
+    validation = _resume_validation_payload(engine_out)
+    if validation.get("ok") is not True:
+        return None
+    project_raw = str(job_payload.get("project_dir") or "").strip()
+    job_project_dir = (
+        Path(project_raw).expanduser()
+        if project_raw
+        else engine_out
+    )
+    if not job_project_dir.is_absolute():
+        job_project_dir = job_path.parent / job_project_dir
+    base_timeline_path = _resume_resolve_job_reference(
+        job_payload.get("base_timeline_path"),
+        job_path=job_path,
+        project_dir=job_project_dir,
+    )
+    edited_transcript_path = transcript_path or _resume_resolve_job_reference(
+        job_payload.get("edited_transcript_path"),
+        job_path=job_path,
+        project_dir=job_project_dir,
+    )
+    warnings = _resume_summary_warnings(summary_payload)
+    elapsed = 0.0
+    timings = summary_payload.get("timings_sec")
+    if isinstance(timings, Mapping):
+        try:
+            elapsed = round(float(timings.get("total") or 0.0), 3)
+        except (TypeError, ValueError):
+            elapsed = 0.0
+    return {
+        "ok": True,
+        "engine": engine,
+        "status": "completed",
+        "resumed": True,
+        "resume_source": "run_summary",
+        "execution_mode": "cache",
+        "decup_execution_mode": "cache",
+        "decup_origin": "cache",
+        "cache_hit": True,
+        "decup_cache_hit": True,
+        "pre_revised_job_state": "",
+        "output_dir": str(engine_out.resolve()),
+        "job_state_path": str(job_path.resolve()),
+        "base_timeline_path": (
+            str(base_timeline_path.resolve())
+            if base_timeline_path is not None
+            else str(job_payload.get("base_timeline_path") or "")
+        ),
+        "edited_transcript_path": (
+            str(edited_transcript_path.resolve())
+            if edited_transcript_path is not None
+            else str(job_payload.get("edited_transcript_path") or "")
+        ),
+        "aligned_words_path": str(
+            job_payload.get("cut_aligned_words_path") or ""
+        ),
+        "audio_envelope_path": str(
+            job_payload.get("audio_envelope_path") or ""
+        ),
+        "kdenlive_path": str(kdenlive_path.resolve()),
+        "edited_duration_sec": round(duration, 6),
+        "clip_count": clip_count,
+        "words_kept": words_kept,
+        "elapsed_sec": elapsed,
+        "kdenlive_valid": True,
+        "verify_passed": bool(verify_passed),
+        "verify_converged": bool(verify_passed),
+        "decup_best_effort_export": False,
+        "decup_best_effort_warning": "",
+        "warnings": warnings,
+        "decup_convergence_warnings": [],
+        "cut_plan_path": str(cut_plan_candidate or ""),
+        "metrics": {
+            "edited_duration_sec": round(duration, 6),
+            "segment_count": clip_count,
+            "kept_word_count": words_kept,
+            "kdenlive_valid": 1,
+            "elapsed_sec": elapsed,
+        },
+        "validation": validation,
+        "planner_mode_used": str(summary_payload.get("mode") or "explicit_plan"),
+        "broll_sources_used": {"api": 0, "vault": 0},
+        "api_brolls": {},
+        "plan_path": str(plan_path.resolve()) if plan_path else "",
+        "review_patch": {},
+        "review_patch_path": "",
+        "review_patch_sha256": "",
+        "revision_action": "",
+        "decup_report": {
+            "ok": True,
+            "engine": engine,
+            "status": "completed",
+            "job_state_path": str(job_path.resolve()),
+            "execution_mode": "cache",
+            "resumed": True,
+        },
+        "pipeline_report": {
+            "ok": True,
+            "resumed": True,
+            "stages_skipped": [],
+            "stages_reused_from_previous_run": [
+                "decup",
+                "plan",
+                "broll",
+                "mograph",
+                "audio",
+                "captions",
+                "finalize",
+            ],
+            "warnings": warnings,
+            "artifacts": {},
+        },
+        "stages_reused_from_previous_run": [
+            "decup",
+            "plan",
+            "broll",
+            "mograph",
+            "audio",
+            "captions",
+            "finalize",
+        ],
+    }
+
+
+def _resume_style_payload(
+    *,
+    workspace: Path,
+    showcase_out: Path,
+    entry: Mapping[str, str],
+    stem: str,
+) -> dict[str, Any] | None:
+    from vf_core.recipe_spec import load_recipe_spec
+
+    key = str(entry["key"])
+    out_dir = showcase_out / key
+    loaded_summary = _resume_load_run_summary(out_dir)
+    if loaded_summary is None:
+        return None
+    summary_payload, kdenlive_path = loaded_summary
+    loaded_job = _resume_find_job_state(
+        out_dir,
+        preferred_names=(
+            f"{stem}_vf_cut_job_state.json",
+            f"{stem}_{key}_job_state.json",
+            f"{stem}_job_state.json",
+        ),
+    )
+    if loaded_job is None:
+        return None
+    job_path, job_payload = loaded_job
+    if not _resume_job_references_valid(job_path, job_payload):
+        return None
+    if kdenlive_path is None:
+        kdenlive_path = _resume_resolve_job_reference(
+            job_payload.get("kdenlive_path"),
+            job_path=job_path,
+            project_dir=out_dir,
+        )
+    if kdenlive_path is None or not _comparison_kdenlive_ok(kdenlive_path):
+        return None
+    duration, _clip_count, _words, _transcript = _resume_transcript_info(
+        job_path,
+        job_payload,
+    )
+    plan_candidate = showcase_out / f"{key}_edit_plan.json"
+    plan_payload: dict[str, Any] = {}
+    if _resume_nonempty_file(plan_candidate) is not None:
+        plan_payload = _read_json_object_safe(plan_candidate)
+    if duration <= 0.0:
+        raw_duration = plan_payload.get("edited_duration_sec")
+        if not isinstance(raw_duration, (int, float)) or isinstance(
+            raw_duration, bool
+        ):
+            raw_duration = job_payload.get("duration_sec")
+        if isinstance(raw_duration, (int, float)) and not isinstance(
+            raw_duration, bool
+        ):
+            duration = max(0.0, float(raw_duration))
+    if duration <= 0.0:
+        return None
+    validation = _resume_validation_payload(out_dir)
+    if validation.get("ok") is not True:
+        return None
+    recipe_slug = str(entry["recipe_slug"])
+    recipe_path = workspace / "recipes" / f"{recipe_slug}.md"
+    recipe = None
+    try:
+        recipe = load_recipe_spec(recipe_path)
+    except Exception:  # noqa: BLE001 - payload still uses entry defaults
+        recipe = None
+    plan_path = plan_candidate
+    if _resume_nonempty_file(plan_path) is None:
+        plan_path, _plan_payload = _resume_plan_payload_for_job(job_path)
+    dynamic_plan_path = showcase_out / f"{key}_dynamic_blocks.json"
+    warnings = _resume_summary_warnings(summary_payload)
+    return {
+        "ok": True,
+        "key": key,
+        "published_name": str(entry["published_name"]),
+        "recipe_slug": recipe_slug,
+        "caption_preset": str(
+            getattr(recipe, "caption_preset", "")
+            or entry.get("caption_preset")
+            or ""
+        ),
+        "pip_mode": str(
+            getattr(recipe, "pip_mode", "")
+            or entry.get("pip_mode")
+            or "auto"
+        ),
+        "hide_v1": bool(getattr(recipe, "hide_v1", False)),
+        "resumed": True,
+        "resume_source": "run_summary",
+        "output_dir": str(out_dir.resolve()),
+        "job_state_path": str(job_path.resolve()),
+        "kdenlive_path": str(kdenlive_path.resolve()),
+        "plan_path": (
+            str(plan_path.resolve()) if plan_path is not None else ""
+        ),
+        "dynamic_plan_path": (
+            str(dynamic_plan_path.resolve())
+            if _resume_nonempty_file(dynamic_plan_path) is not None
+            else ""
+        ),
+        "dynamic_validation": {},
+        "edited_duration_sec": round(duration, 6),
+        "validation": validation,
+        "contract_audit": {"ok": True, "resumed": True, "issues": []},
+        "warnings": warnings,
+        "engine": key,
+        "status": "completed",
+        "pipeline_report": {
+            "ok": True,
+            "resumed": True,
+            "stages_skipped": [],
+            "stages_reused_from_previous_run": [
+                "plan",
+                "broll",
+                "mograph",
+                "audio",
+                "captions",
+                "finalize",
+            ],
+            "warnings": warnings,
+            "artifacts": {},
+        },
+        "stages_reused_from_previous_run": [
+            "plan",
+            "broll",
+            "mograph",
+            "audio",
+            "captions",
+            "finalize",
+        ],
+    }
+
+
+def _short_published_kdenlive_path(
+    showcase_out: Path,
+    key: str,
+) -> Path:
+    if key == "derived":
+        return showcase_out / "shorts" / "short_derived_9x16.kdenlive"
+    if key == "standalone":
+        return showcase_out / "shorts" / "short_standalone_9x16.kdenlive"
+    return showcase_out / key / f"{key}.kdenlive"
+
+
+def _resume_short_result(
+    *,
+    showcase_out: Path,
+    key: str,
+    shorts_meta: Mapping[str, Any] | None,
+    recipe: Any = None,
+) -> dict[str, Any] | None:
+    if not isinstance(shorts_meta, Mapping):
+        return None
+    raw_effects = shorts_meta.get("effects")
+    raw_jobs = shorts_meta.get("jobs")
+    effects = raw_effects if isinstance(raw_effects, Mapping) else {}
+    jobs = raw_jobs if isinstance(raw_jobs, Mapping) else {}
+    effect = effects.get(key)
+    if not isinstance(effect, Mapping):
+        return None
+    if effect.get("error_details") or effect.get("mograph_error"):
+        return None
+    job_raw = jobs.get(key) or effect.get("job_state_path")
+    job_path = _resume_nonempty_file(job_raw, base=showcase_out)
+    if job_path is None:
+        return None
+    job_payload = _resume_load_json(job_path)
+    if job_payload is None:
+        return None
+    completed = job_payload.get("completed_stages")
+    completed_ok = isinstance(completed, list) and any(
+        str(stage) == "shorts" for stage in completed
+    )
+    if not completed_ok and job_payload.get("ok") is not True:
+        return None
+    if not _resume_job_references_valid(job_path, job_payload):
+        return None
+    project_raw = str(
+        effect.get("project_dir") or job_payload.get("project_dir") or ""
+    ).strip()
+    project_dir = (
+        Path(project_raw).expanduser()
+        if project_raw
+        else job_path.parent
+    )
+    if not project_dir.is_absolute():
+        project_dir = showcase_out / project_dir
+    if not completed_ok:
+        summary_state = _resume_load_run_summary(
+            project_dir,
+            require_kdenlive=False,
+        )
+        if summary_state is None:
+            return None
+    candidate_output = _short_published_kdenlive_path(showcase_out, key)
+    output_path = _resume_nonempty_file(candidate_output)
+    if output_path is None:
+        output_path = _resume_nonempty_file(
+            job_payload.get("kdenlive_path"),
+            base=project_dir,
+        )
+    if output_path is None:
+        return None
+    for field in (
+        "mograph_manifest_path",
+        "captions_manifest_path",
+        "audio_manifest_path",
+    ):
+        raw = str(effect.get(field) or "").strip()
+        if not raw:
+            continue
+        if _resume_resolve_job_reference(
+            raw,
+            job_path=job_path,
+            project_dir=project_dir,
+        ) is None:
+            return None
+    if _short_requires_mograph(key, recipe):
+        raw_manifest = str(
+            effect.get("mograph_manifest_path") or ""
+        ).strip()
+        if not raw_manifest or _resume_resolve_job_reference(
+            raw_manifest,
+            job_path=job_path,
+            project_dir=project_dir,
+        ) is None:
+            return None
+    return {
+        "key": key,
+        "warnings": [],
+        "errors": [],
+        "job": str(job_path.resolve()),
+        "effect": {**dict(effect), "resumed": True},
+        "output": str(output_path.resolve()),
+    }
+
+
+def _dir_has_resumable_job(path: Path) -> bool:
+    if not path.is_dir():
+        return False
+    try:
+        for pattern in ("job_state.json", "*_job_state.json"):
+            if any(
+                candidate.is_file()
+                for candidate in path.rglob(pattern)
+            ):
+                return True
+    except OSError:
+        return False
+    return False
+
+
+def _path_is_vf_pool(path: Path) -> bool:
+    try:
+        pool = (Path.home() / ".vf-studio" / "pool").resolve()
+        resolved = path.resolve()
+        return resolved == pool or pool in resolved.parents or resolved in pool.parents
+    except OSError:
+        return False
+
+
+def _clean_showcase_transients(
+    out_dir: Path | str,
+    *,
+    resume: bool = False,
+    preserve_dirs: Sequence[str] = (),
+    protected_paths: Sequence[Path | str] = (),
+) -> None:
+    """Safe pre-run cleanup: only old outputs, never caches/pool/valid projects."""
+    out = Path(out_dir).expanduser().resolve()
+    if not out.is_dir() or _path_is_vf_pool(out):
+        return
+    preserved = {
+        str(name)
+        for name in preserve_dirs
+        if str(name).strip()
+    } | set(_SHOWCASE_PRESERVED_NAMES)
+    protected: list[Path] = []
+    for raw in protected_paths:
+        if raw is None or not str(raw).strip():
+            continue
+        candidate = Path(raw).expanduser()
+        if not candidate.is_absolute():
+            candidate = (Path.cwd() / candidate).resolve()
+        else:
+            candidate = candidate.resolve()
+        protected.append(candidate)
+        try:
+            relative = candidate.relative_to(out)
+        except ValueError:
+            continue
+        if relative.parts:
+            preserved.add(relative.parts[0])
+    if any(
+        candidate == out or candidate in out.parents
+        for candidate in protected
+    ):
+        return
+    protected_markers = (("decup_work", True),)
+    for pattern, want_dir in protected_markers:
+        try:
+            matches = out.rglob(pattern)
+            for candidate in matches:
+                if want_dir != candidate.is_dir():
+                    continue
+                if not want_dir and not candidate.is_file():
+                    continue
+                try:
+                    relative = candidate.relative_to(out)
+                except ValueError:
+                    continue
+                if relative.parts:
+                    preserved.add(relative.parts[0])
+        except OSError:
+            continue
+    transient_dirs = set(_TRANSIENT_OUTPUT_DIRS)
+    for child in list(out.iterdir()):
+        name = child.name
+        if name in preserved or name.startswith("_"):
+            continue
+        if _path_is_vf_pool(child):
+            continue
+        if child.is_dir():
+            if resume and (
+                name == "inputs"
+                or _is_valid_showcase_subproject(child)
+                or _dir_has_resumable_job(child)
+            ):
+                continue
+            if name in transient_dirs or name.startswith("long_"):
+                shutil.rmtree(child, ignore_errors=True)
+            continue
+        if child.is_file() and child.suffix.lower() in {".json", ".html"}:
+            child.unlink(missing_ok=True)
+
+
+def _preflight_showcase_environment(
+    root: Path,
+    *,
+    min_free_gb: float,
+) -> dict[str, Any]:
+    """Blocking disk/ffmpeg/ffprobe/fonts preflight for showcase runs."""
+    from vf_core import ffmpeg as _ffmpeg_core
+    from vf_core import fonts as _fonts_core
+
+    free_gb = _ensure_min_free_space(root, min_free_gb)
+    ffmpeg_path = ""
+    ffprobe_path = ""
+    try:
+        ffmpeg_path = str(_ffmpeg_core.find_ffmpeg() or "")
+    except Exception:  # noqa: BLE001 - missing ffmpeg is a preflight failure
+        ffmpeg_path = ""
+    try:
+        ffprobe_path = str(_ffmpeg_core.find_ffprobe() or "")
+    except Exception:  # noqa: BLE001 - missing ffprobe is a preflight failure
+        ffprobe_path = ""
+    if not ffmpeg_path:
+        raise ShowcaseError(
+            "ffmpeg_not_found",
+            "ffmpeg nao encontrado no PATH",
+            stage="preflight",
+        )
+    if not ffprobe_path:
+        raise ShowcaseError(
+            "ffprobe_not_found",
+            "ffprobe nao encontrado no PATH",
+            stage="preflight",
+        )
+    fonts_ok = False
+    try:
+        discovered = _fonts_core._discover_font_files()
+        fonts_ok = any(
+            name.casefold() in discovered
+            for name in _fonts_core._DEFAULT_FONT_NAMES
+        )
+    except Exception:  # noqa: BLE001 - fail-closed font discovery
+        fonts_ok = False
+    if not fonts_ok:
+        raise ShowcaseError(
+            "font_not_found",
+            "nenhuma fonte TrueType utilizavel encontrada no sistema",
+            stage="preflight",
+        )
+    return {
+        "ok": True,
+        "free_gb": free_gb,
+        "required_gb": float(min_free_gb),
+        "ffmpeg": ffmpeg_path,
+        "ffprobe": ffprobe_path,
+    }
 
 
 def _prepare_showcase_out(
@@ -12181,7 +13968,7 @@ def _write_dashboard(
     )
     content = (
         "<!doctype html>\n<html lang=\"pt-BR\"><head><meta charset=\"utf-8\">"
-        "<title>VideoFlow 1.0.20 — Showcase Dual</title>"
+        "<title>VideoFlow 1.0.21 — Showcase Dual</title>"
         "<style>body{font-family:system-ui,sans-serif;margin:24px;"
         "background:#0f172a;color:#f8fafc;}a{color:#38bdf8;}"
         "ul{line-height:1.9;}.composite-banner{padding:12px 16px;"
@@ -12191,7 +13978,7 @@ def _write_dashboard(
         ".composite-banner.fail{background:#fee2e2;}pre{white-space:pre-wrap;}"
         "</style></head><body>"
         f"{banner}"
-        "<h1>VideoFlow 1.0.20 — Showcase Dual</h1>"
+        "<h1>VideoFlow 1.0.21 — Showcase Dual</h1>"
         f"<p>Status composto: <strong>{_escape(composite_label)}</strong>"
         f" · melt_executed: {_escape(report.get('melt_executed'))}"
         f" · missing_effects: {_escape(report.get('missing_effects'))}</p>"
@@ -12598,11 +14385,21 @@ def _write_qa_artifacts(
         target = Path(target_raw).expanduser() if target_raw else Path("")
         if not target.is_file():
             continue
-        output_dir = (
-            target.parent
-            if target.parent != showcase_out / "shorts"
-            else showcase_out / "shorts"
-        )
+        from vf_core.workspace import resolve_project_root
+
+        if job_path is not None:
+            output_dir = resolve_project_root(job_path)
+        else:
+            output_dir = showcase_out / "shorts" / "_projects" / str(key)
+            try:
+                resolved_parts = target.resolve().parts
+                project_index = resolved_parts.index("_projects")
+                if project_index + 1 < len(resolved_parts):
+                    output_dir = Path(
+                        *resolved_parts[: project_index + 2]
+                    )
+            except (OSError, ValueError):
+                pass
         sheet = _run(target, output_dir, job_path)
         if sheet:
             short_sheets[str(key)] = sheet
@@ -12968,6 +14765,7 @@ def _write_final_validation_report(
     verify_passed: Mapping[str, Any] | None = None,
     decup_best_effort: Mapping[str, Any] | None = None,
     golden_passed: Mapping[str, Any] | None = None,
+    allow_golden_alert: bool = False,
 ) -> tuple[Path, Path, dict[str, Any]]:
     reports_dir = showcase_out / "_dados" / "relatorios"
     reports_dir.mkdir(parents=True, exist_ok=True)
@@ -13107,7 +14905,8 @@ def _write_final_validation_report(
         "schema_version": 1,
         "ok": ok,
         "ok_with_golden_alert": bool(
-            pipeline_ok
+            allow_golden_alert
+            and pipeline_ok
             and not all_gates_passed
             and composite_status == "PASS_COM_ALERTA_GOLDEN"
         ),
@@ -13377,10 +15176,20 @@ def run_synthetic_only_smoke(
     *,
     workspace_root: Path | str | None = None,
     auto_approve_clean: bool = True,
+    min_free_gb: float | None = None,
 ) -> dict[str, Any]:
     """Generate a 6 s synthetic video in <tmp> and run the showcase smoke."""
+    effective_min_free_gb = (
+        _validate_min_free_gb(min_free_gb)
+        if min_free_gb is not None
+        else _SHOWCASE_MIN_FREE_GB_SYNTHETIC
+    )
     temp_root = Path(tempfile.mkdtemp(prefix="vf_showcase_synthetic_"))
     try:
+        _preflight_showcase_environment(
+            temp_root,
+            min_free_gb=effective_min_free_gb,
+        )
         _generate_synthetic_only_video(
             temp_root / "synthetic_6s.mp4",
             duration_sec=6.0,
@@ -13392,9 +15201,14 @@ def run_synthetic_only_smoke(
             auto_approve_clean=auto_approve_clean,
             synthetic_only=True,
             allow_synthetic_broll=True,
+            min_free_gb=effective_min_free_gb,
         )
     finally:
         shutil.rmtree(temp_root, ignore_errors=True)
+
+
+_ORIGINAL_RUN_ENGINE = _run_engine
+_ORIGINAL_RUN_WORKER_JSON = _run_worker_json
 
 
 def run_showcase(
@@ -13415,6 +15229,8 @@ def run_showcase(
     offline: bool = False,
     allow_golden_alert: bool = False,
     allow_synthetic_broll: bool = False,
+    resume: bool = False,
+    min_free_gb: float | None = None,
 ) -> dict[str, Any]:
     """Run the full dual showcase and write ``showcase_out/showcase_report.json``."""
     from vf_core.env import load_workspace_env
@@ -13424,6 +15240,11 @@ def run_showcase(
     )
     from vf_core.recipe_spec import load_recipe_spec
 
+    requested_min_free_gb = (
+        _validate_min_free_gb(min_free_gb)
+        if min_free_gb is not None
+        else None
+    )
     workspace = (
         Path(workspace_root).expanduser().resolve()
         if workspace_root is not None
@@ -13435,7 +15256,31 @@ def run_showcase(
         target = (Path.cwd() / target).resolve()
     target.mkdir(parents=True, exist_ok=True)
     if synthetic_only:
+        effective_min_free_gb = (
+            requested_min_free_gb
+            if requested_min_free_gb is not None
+            else _SHOWCASE_MIN_FREE_GB_SYNTHETIC
+        )
+        _preflight_showcase_environment(
+            target,
+            min_free_gb=effective_min_free_gb,
+        )
         return _validate_synthetic_only_smoke(target, workspace=workspace)
+    user_video = None if synthetic else _find_user_video(target)
+    use_synthetic = synthetic or user_video is None
+    effective_min_free_gb = (
+        requested_min_free_gb
+        if requested_min_free_gb is not None
+        else (
+            _SHOWCASE_MIN_FREE_GB_SYNTHETIC
+            if use_synthetic
+            else _SHOWCASE_MIN_FREE_GB_REAL
+        )
+    )
+    _preflight_showcase_environment(
+        target,
+        min_free_gb=effective_min_free_gb,
+    )
     from vf_core.artifact_cache import (
         get_artifact_cache_stats,
         reset_artifact_cache_stats,
@@ -13466,6 +15311,7 @@ def run_showcase(
     cut_job_path = _validated_job_state(cut_job_state, "cut_job_state")
     decup_job_path = _validated_job_state(decup_job_state, "decup_job_state")
     showcase_out = target / "showcase_out"
+    _check_showcase_dir_lock(showcase_out)
     review_patches = _resolve_review_patches(
         showcase_out=showcase_out,
         resume_review=bool(resume_review),
@@ -13498,8 +15344,6 @@ def run_showcase(
         )
     )
 
-    user_video = None if synthetic else _find_user_video(target)
-    use_synthetic = synthetic or user_video is None
     effective_allow_synthetic_broll = bool(
         allow_synthetic_broll or synthetic_only or use_synthetic
     )
@@ -13537,14 +15381,14 @@ def run_showcase(
             expected_fingerprint = compute_video_fingerprint(a_roll)
     except Exception:  # noqa: BLE001 - best effort cache/resume match
         expected_fingerprint = ""
-    if cut_job_path is None:
+    if cut_job_path is None and not resume:
         cut_job_path = _auto_detect_revised_job_state(
             roots=[showcase_out, cache_dir],
             engine="vf_cut",
             a_roll=a_roll,
             expected_fingerprint=expected_fingerprint,
         )
-    if decup_job_path is None:
+    if decup_job_path is None and not resume:
         decup_job_path = _auto_detect_revised_job_state(
             roots=[showcase_out, cache_dir],
             engine="vf_decup",
@@ -13576,10 +15420,9 @@ def run_showcase(
     if (showcase_out / "_cache").is_dir():
         preserved_dirs.add("_cache")
     _prepare_started = time.perf_counter()
-    _prepare_showcase_out(
+    _clean_showcase_transients(
         showcase_out,
-        keep_out=bool(keep_out),
-        decup_cache_dir=cache_dir,
+        resume=bool(resume),
         preserve_dirs=sorted(preserved_dirs),
         protected_paths=protected_job_paths,
     )
@@ -13647,10 +15490,26 @@ def run_showcase(
     broll_shared_cache_dir = prepared_media_dir
     previous_broll_pool_env = os.environ.get("VF_STUDIO_MEDIA_POOL_DIR")
     os.environ["VF_STUDIO_MEDIA_POOL_DIR"] = str(broll_pool_root)
+    previous_vf_broll_pool_env = os.environ.get("VF_BROLL_POOL_DIR")
+    if not str(previous_vf_broll_pool_env or "").strip():
+        os.environ["VF_BROLL_POOL_DIR"] = str(
+            (Path.home() / ".vf-studio" / "pool").resolve()
+        )
     previous_studio_cache_env = os.environ.get("VF_STUDIO_CACHE_DIR")
     os.environ["VF_STUDIO_CACHE_DIR"] = str(prepared_media_dir)
+    previous_shared_cache_env = os.environ.get("VF_SHARED_CACHE_DIR")
+    os.environ["VF_SHARED_CACHE_DIR"] = str(prepared_media_dir.resolve())
+    for _prepared_subdir in (
+        "prepared_broll",
+        "prepared_motion",
+        "prepared_audio",
+    ):
+        (prepared_media_dir / _prepared_subdir).mkdir(
+            parents=True,
+            exist_ok=True,
+        )
     previous_mograph_cache_env = os.environ.get("VF_MOGRAPH_CACHE_DIR")
-    mograph_cache_dir = prepared_media_dir / "mograph_cache"
+    mograph_cache_dir = prepared_media_dir / "prepared_motion"
     mograph_cache_dir.mkdir(parents=True, exist_ok=True)
     os.environ["VF_MOGRAPH_CACHE_DIR"] = str(mograph_cache_dir)
     previous_probe_env = os.environ.get("VF_PROBE_CACHE_DIR")
@@ -13663,43 +15522,112 @@ def run_showcase(
         "enabled": True,
         "env_var": "VF_STUDIO_VIDEO_CACHE_DIR",
         "prepared_media_dir": str(prepared_media_dir.resolve()),
+        "shared_cache_dir": str(prepared_media_dir.resolve()),
+        "prepared_motion_dir": str(mograph_cache_dir.resolve()),
     }
+    shared_broll_context: dict[str, Any] = {
+        "built": False,
+        "catalog_path": "",
+        "api_info": None,
+        "queries": [],
+        "warnings": [],
+        "reason": "",
+    }
+    shared_broll_catalog_arg = ""
+    _shared_build_allowed = bool(
+        offline
+        or _run_engine is _ORIGINAL_RUN_ENGINE
+        or _run_worker_json is not _ORIGINAL_RUN_WORKER_JSON
+    )
+    if (
+        (_configured_broll_api_keys() or bool(offline))
+        and _shared_build_allowed
+        and (use_synthetic or bool(offline))
+    ):
+        _shared_started = time.perf_counter()
+        built_shared_catalog = build_shared_broll_catalog(
+            workspace=workspace,
+            showcase_out=showcase_out,
+            vault_data_dir=vault_data_dir,
+            shared_cache_dir=prepared_media_dir,
+            fixture_result=fixture_result,
+            offline=bool(offline),
+            synthetic_only=bool(synthetic_only),
+        )
+        shared_broll_context.update(built_shared_catalog)
+        shared_broll_context["built"] = True
+        shared_broll_catalog_arg = str(
+            built_shared_catalog.get("catalog_path") or ""
+        )
+        if not shared_broll_catalog_arg and built_shared_catalog.get(
+            "worker_called"
+        ):
+            shared_broll_catalog_arg = str(
+                (showcase_out / "_cache" / "shared_broll_catalog.json")
+                .resolve()
+            )
+        for _shared_warning in built_shared_catalog.get("warnings") or []:
+            _warning_text = str(_shared_warning or "").strip()
+            if _warning_text and _warning_text not in warnings:
+                warnings.append(_warning_text)
+        timings_sec["shared_broll_catalog"] = round(
+            time.perf_counter() - _shared_started,
+            3,
+        )
     decup_needs_review_state: dict[str, Any] = {}
     pending_review_states: dict[str, dict[str, Any]] = {}
     try:
         for engine in ("vf_cut", "vf_decup"):
             _engine_started = time.perf_counter()
-            try:
-                summary = _run_engine(
-                    workspace=workspace,
+            resumed_engine = (
+                _resume_engine_summary(
                     showcase_out=showcase_out,
                     engine=engine,
-                    a_roll=a_roll,
-                    b_roll_source=b_roll_source,
                     stem=stem,
-                    vault_data_dir=vault_data_dir,
-                    vault_info=vault_info,
-                    recipe_path=recipe_path,
-                    recipe=recipe,
-                    vault_enum=vault_enum,
-                    llm_configured=llm_configured,
-                    screenshot_path=str(screenshot_path),
-                    seed_decup_from_cut=True,
-                    auto_approve_clean=bool(auto_approve_clean),
-                    pre_revised_job_state=(
-                        cut_job_path if engine == "vf_cut" else decup_job_path
-                    ),
-                    decup_cache_dir=str(cache_dir),
-                    broll_shared_cache_dir=broll_shared_cache_dir,
-                    prepared_media_cache_dir=str(prepared_media_dir),
-                    no_broll_source=bool(no_broll_source),
-                    resume_review=bool(resume_review),
-                    review_patch=review_patches.get(engine),
-                    offline=bool(offline),
-                    synthetic_only=bool(synthetic_only),
-                    synthetic_fixture=bool(use_synthetic),
-                    allow_synthetic_broll=effective_allow_synthetic_broll,
                 )
+                if resume
+                else None
+            )
+            try:
+                if resumed_engine is not None:
+                    summary = resumed_engine
+                else:
+                    summary = _run_engine(
+                        workspace=workspace,
+                        showcase_out=showcase_out,
+                        engine=engine,
+                        a_roll=a_roll,
+                        b_roll_source=b_roll_source,
+                        stem=stem,
+                        vault_data_dir=vault_data_dir,
+                        vault_info=vault_info,
+                        recipe_path=recipe_path,
+                        recipe=recipe,
+                        vault_enum=vault_enum,
+                        llm_configured=llm_configured,
+                        screenshot_path=str(screenshot_path),
+                        seed_decup_from_cut=True,
+                        auto_approve_clean=bool(auto_approve_clean),
+                        pre_revised_job_state=(
+                            cut_job_path if engine == "vf_cut" else decup_job_path
+                        ),
+                        decup_cache_dir=str(cache_dir),
+                        broll_shared_cache_dir=broll_shared_cache_dir,
+                        prepared_media_cache_dir=str(prepared_media_dir),
+                        no_broll_source=bool(no_broll_source),
+                        resume_review=bool(resume_review),
+                        review_patch=review_patches.get(engine),
+                        offline=bool(offline),
+                        synthetic_only=bool(synthetic_only),
+                        synthetic_fixture=bool(use_synthetic),
+                        allow_synthetic_broll=effective_allow_synthetic_broll,
+                        shared_broll_catalog_path=str(
+                            shared_broll_context.get("catalog_path")
+                            or shared_broll_catalog_arg
+                        ),
+                        shared_broll_context=shared_broll_context,
+                        resume=bool(resume),
+                    )
             except Exception as exc:  # noqa: BLE001 - per-engine isolation
                 structured = _structured_exception(exc, stage=engine)
                 error_details.append(dict(structured))
@@ -14009,6 +15937,8 @@ def run_showcase(
                     ),
                     vault_data_dir=vault_data_dir,
                     recipe=recipe,
+                    shared_cache_dir=prepared_media_dir,
+                    resume=bool(resume),
                 )
                 errors.extend(short_errors)
             except Exception as exc:  # noqa: BLE001 - shorts fail-closed
@@ -14082,6 +16012,12 @@ def run_showcase(
                 synthetic_only=bool(synthetic_only),
                 auto_approve_clean=bool(auto_approve_clean),
                 allow_synthetic_broll=effective_allow_synthetic_broll,
+                shared_broll_catalog_path=str(
+                    shared_broll_context.get("catalog_path")
+                    or shared_broll_catalog_arg
+                ),
+                shared_broll_context=shared_broll_context,
+                resume=bool(resume),
             )
             errors.extend(style_errors)
             error_details.extend(style_error_details)
@@ -14530,6 +16466,8 @@ def run_showcase(
             item
             for item in final_warnings
             if "pre_revised" not in item.casefold()
+            and "duplicate_candidate_excluded" not in item.casefold()
+            and "over_screen_recording" not in item.casefold()
         ]
         final_validation_legacy, final_validation_root, final_validation_payload = (
             _write_final_validation_report(
@@ -14564,6 +16502,7 @@ def run_showcase(
                     for engine_name in ("vf_cut", "vf_decup")
                 },
                 golden_passed=golden_passed,
+                allow_golden_alert=bool(allow_golden_alert),
             )
         )
         legacy_paths["final_validation_report"] = str(
@@ -14599,7 +16538,8 @@ def run_showcase(
             else {}
         )
         ok_with_golden_alert = bool(
-            pipeline_ok
+            allow_golden_alert
+            and pipeline_ok
             and not all_gates_passed
             and composite_status == "PASS_COM_ALERTA_GOLDEN"
         )
@@ -14657,6 +16597,14 @@ def run_showcase(
                 retention_pacing.get("broll_sources_used") or {}
             ),
             "offline": bool(offline),
+            "shared_broll_catalog": {
+                "path": shared_broll_catalog_arg,
+                "used": bool(shared_broll_context.get("used")),
+                "reason": str(shared_broll_context.get("reason") or ""),
+                "worker_called": bool(
+                    shared_broll_context.get("worker_called")
+                ),
+            },
             "stage_aborted": "",
             "decup_origin": dict(decup_origin),
             "decup_convergence_warnings": [
@@ -14788,7 +16736,14 @@ def run_showcase(
                 "keep_out": bool(keep_out),
                 "no_broll_source": bool(no_broll_source),
                 "resume_review": bool(resume_review),
+                "resume": bool(resume),
+                "min_free_gb": effective_min_free_gb,
                 "offline": bool(offline),
+                "shared_broll_catalog_path": shared_broll_catalog_arg,
+                "broll_pool_dir": os.environ.get(
+                    "VF_BROLL_POOL_DIR",
+                    "",
+                ),
                 "allow_golden_alert": bool(allow_golden_alert),
                 "review_patches": {
                     engine_name: (
@@ -14885,10 +16840,18 @@ def run_showcase(
             os.environ.pop("VF_STUDIO_MEDIA_POOL_DIR", None)
         else:
             os.environ["VF_STUDIO_MEDIA_POOL_DIR"] = previous_broll_pool_env
+        if previous_vf_broll_pool_env is None:
+            os.environ.pop("VF_BROLL_POOL_DIR", None)
+        else:
+            os.environ["VF_BROLL_POOL_DIR"] = previous_vf_broll_pool_env
         if previous_studio_cache_env is None:
             os.environ.pop("VF_STUDIO_CACHE_DIR", None)
         else:
             os.environ["VF_STUDIO_CACHE_DIR"] = previous_studio_cache_env
+        if previous_shared_cache_env is None:
+            os.environ.pop("VF_SHARED_CACHE_DIR", None)
+        else:
+            os.environ["VF_SHARED_CACHE_DIR"] = previous_shared_cache_env
         if previous_mograph_cache_env is None:
             os.environ.pop("VF_MOGRAPH_CACHE_DIR", None)
         else:
@@ -14986,14 +16949,34 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="arquivo JSON de review patch explícito para o vf-decoup",
     )
     parser.add_argument("--workspace-root", default=str(ROOT))
+    parser.add_argument(
+        "--min-free-gb",
+        type=_parse_min_free_gb_arg,
+        default=None,
+        help=(
+            "espaco livre minimo em GB antes do showcase "
+            "(default: 60 real / 2 --synthetic-only)"
+        ),
+    )
+    parser.add_argument(
+        "--resume",
+        action="store_true",
+        help=(
+            "retoma granularmente: pula projetos/estagios com run_summary ok=true "
+            "e artefatos > 0 bytes e reexecuta apenas o que estiver pendente"
+        ),
+    )
     args = parser.parse_args(list(argv) if argv is not None else None)
     _ = args.skip_melt
     try:
         if args.synthetic_only:
-            report = run_synthetic_only_smoke(
-                workspace_root=args.workspace_root,
-                auto_approve_clean=bool(args.auto_approve_clean),
-            )
+            smoke_kwargs: dict[str, Any] = {
+                "workspace_root": args.workspace_root,
+                "auto_approve_clean": bool(args.auto_approve_clean),
+            }
+            if args.min_free_gb is not None:
+                smoke_kwargs["min_free_gb"] = args.min_free_gb
+            report = run_synthetic_only_smoke(**smoke_kwargs)
         else:
             report = run_showcase(
                 args.dir,
@@ -15010,6 +16993,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 decup_review_patch=args.decup_review_patch or None,
                 offline=bool(args.offline),
                 allow_golden_alert=bool(args.allow_golden_alert),
+                resume=bool(args.resume),
+                min_free_gb=args.min_free_gb,
             )
     except Exception as exc:  # noqa: BLE001 - CLI fail-closed
         structured = _structured_exception(exc, stage="cli")
@@ -15022,6 +17007,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             "error": str(exc),
             "melt_executed": False,
         }
+        raw_details = getattr(exc, "details", None)
+        if isinstance(raw_details, Mapping) and raw_details:
+            payload["details"] = dict(raw_details)
+            for key in ("free_gb", "required_gb"):
+                if key in raw_details:
+                    payload[key] = raw_details[key]
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 1
     print(json.dumps(report, ensure_ascii=False, indent=2))

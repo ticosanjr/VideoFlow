@@ -216,6 +216,33 @@ class _FallbackMkvCache:
             return self._ok
 
 
+def _fast_frame_ffmpeg_command(
+    source: Path,
+    timestamp_sec: float,
+    dest_png: Path,
+    *,
+    max_timestamp_sec: float | None = None,
+) -> list[str]:
+    """Build a fast-seek single-frame FFmpeg command (``-ss`` before ``-i``)."""
+    timestamp = max(0.0, float(timestamp_sec))
+    if max_timestamp_sec is not None:
+        timestamp = min(timestamp, max(0.0, float(max_timestamp_sec)))
+    return [
+        find_ffmpeg(),
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-ss",
+        f"{timestamp:.3f}",
+        "-i",
+        str(source),
+        "-frames:v",
+        "1",
+        str(dest_png),
+    ]
+
+
 def _extract_frame_from_mkv(
     mkv_path: Path,
     dest_png: Path,
@@ -224,23 +251,18 @@ def _extract_frame_from_mkv(
     fps: float,
     timeout_sec: float,
     cancel_event: threading.Event | None = None,
+    max_timestamp_sec: float | None = None,
 ) -> bool:
     if cancel_event is not None and cancel_event.is_set():
         return False
     timestamp = frame / fps if fps > 0 else 0.0
-    ffmpeg = find_ffmpeg()
     run_ffmpeg_safe(
-        [
-            ffmpeg,
-            "-y",
-            "-ss",
-            f"{timestamp:.6f}",
-            "-i",
-            str(mkv_path),
-            "-frames:v",
-            "1",
-            str(dest_png),
-        ],
+        _fast_frame_ffmpeg_command(
+            mkv_path,
+            timestamp,
+            dest_png,
+            max_timestamp_sec=max_timestamp_sec,
+        ),
         timeout=float(timeout_sec),
         stage="vf_core_qa_fallback_frame",
     )
@@ -257,6 +279,7 @@ def _fallback_frame_via_mkv(
     fps: float,
     cancel_event: threading.Event | None = None,
     fallback_cache: _FallbackMkvCache | None = None,
+    max_timestamp_sec: float | None = None,
 ) -> bool:
     if cancel_event is not None and cancel_event.is_set():
         return False
@@ -270,6 +293,7 @@ def _fallback_frame_via_mkv(
             fps=fps,
             timeout_sec=timeout_sec,
             cancel_event=cancel_event,
+            max_timestamp_sec=max_timestamp_sec,
         )
     with tempfile.TemporaryDirectory(prefix="vf_core_qa_mkv_") as raw:
         mkv_path = Path(raw) / "project.mkv"
@@ -288,6 +312,7 @@ def _fallback_frame_via_mkv(
             fps=fps,
             timeout_sec=timeout_sec,
             cancel_event=cancel_event,
+            max_timestamp_sec=max_timestamp_sec,
         )
 
 
@@ -627,13 +652,20 @@ def generate_qa_contact_sheet(
             "message": str(exc),
         }
     fps = fps_num / fps_den if fps_den else 30.0
+    total_sec = total_frames / fps if fps > 0 and total_frames > 0 else 0.0
+    max_safe_ts = max(0.0, total_sec - 0.1) if total_sec > 0.0 else None
     _profile_el = _root.find("profile")
     _canvas_w = int(_profile_el.get("width") or 0) if _profile_el is not None else 0
     _canvas_h = int(_profile_el.get("height") or 0) if _profile_el is not None else 0
     _is_portrait = _canvas_h > _canvas_w > 0
     labelled: list[tuple[int, str]]
     if timestamps_sec is not None:
-        frame_indices = [int(round(float(ts) * fps)) for ts in timestamps_sec]
+        frame_indices = []
+        for ts in timestamps_sec:
+            requested_ts = max(0.0, float(ts))
+            if max_safe_ts is not None:
+                requested_ts = min(requested_ts, max_safe_ts)
+            frame_indices.append(int(round(requested_ts * fps)))
         if total_frames > 0:
             frame_indices = [max(0, min(frame, total_frames - 1)) for frame in frame_indices]
         labelled = [(frame, f"frame {frame}") for frame in frame_indices]
@@ -702,6 +734,15 @@ def generate_qa_contact_sheet(
                 existing.add(frame)
                 labelled.append((frame, f"t={ts:.1f}s"))
             labelled.sort(key=lambda item: item[0])
+    if total_frames > 0 and max_safe_ts is not None:
+        max_safe_frame = max(
+            0,
+            min(total_frames - 1, int(round(max_safe_ts * fps))),
+        )
+        labelled = [
+            (max(0, min(int(frame), max_safe_frame)), label)
+            for frame, label in labelled
+        ]
     frame_indices = [frame for frame, _label in labelled]
     if not frame_indices:
         return {
@@ -709,7 +750,6 @@ def generate_qa_contact_sheet(
             "error_code": "qa_sheet_no_frames",
             "message": "no frames available for QA sheet",
         }
-    total_sec = total_frames / fps if fps > 0 else 0.0
     budget_sec, per_frame_timeout = _qa_time_budget(
         len(frame_indices),
         total_sec,
@@ -755,6 +795,7 @@ def generate_qa_contact_sheet(
                     fps=fps,
                     cancel_event=cancel_event,
                     fallback_cache=fallback_cache,
+                    max_timestamp_sec=max_safe_ts,
                 )
         except CoreMediaError as exc:
             cancel_event.set()
@@ -783,7 +824,7 @@ def generate_qa_contact_sheet(
                 timeout_sec=per_frame_timeout,
                 cancel_event=cancel_event,
             )
-            worker_cap = max(1, min(3, os.cpu_count() or 1))
+            worker_cap = max(1, min(4, os.cpu_count() or 1))
             if max_workers is None:
                 workers = max(1, min(worker_cap, len(labelled)))
             else:
@@ -1422,21 +1463,16 @@ def _grab_frame_png(
     dest_png: Path,
     *,
     timeout_sec: float = 60.0,
+    max_timestamp_sec: float | None = None,
 ) -> bool:
-    ffmpeg = find_ffmpeg()
     try:
         run_ffmpeg_safe(
-            [
-                ffmpeg,
-                "-y",
-                "-ss",
-                f"{max(0.0, float(at_sec)):.6f}",
-                "-i",
-                str(source),
-                "-frames:v",
-                "1",
-                str(dest_png),
-            ],
+            _fast_frame_ffmpeg_command(
+                source,
+                max(0.0, float(at_sec)),
+                dest_png,
+                max_timestamp_sec=max_timestamp_sec,
+            ),
             timeout=float(timeout_sec),
             stage="vf_core_thumbnail_frame",
         )
@@ -1530,6 +1566,8 @@ def extract_thumbnail_candidates(
         stamps.append(round(float(at), 3))
     if not stamps:
         stamps = [round(duration * (i + 0.5) / sample_total, 3) for i in range(sample_total)]
+    max_safe_ts = max(0.0, duration - 0.1)
+    stamps = [min(stamp, round(max_safe_ts, 3)) for stamp in stamps]
     thumbs_dir = (
         output / "_dados" / "relatorios" / "thumbnails"
         if uses_dados_layout(output, _load_job_payload(job_state_path))
@@ -1554,6 +1592,7 @@ def extract_thumbnail_candidates(
                     source,
                     stamps[index],
                     raw_dir / f"cand{index:03d}.png",
+                    max_timestamp_sec=max_safe_ts,
                 )
         elif pending_indices:
             with ThreadPoolExecutor(
@@ -1565,6 +1604,7 @@ def extract_thumbnail_candidates(
                         source,
                         stamps[index],
                         raw_dir / f"cand{index:03d}.png",
+                        max_timestamp_sec=max_safe_ts,
                     ): index
                     for index in pending_indices
                 }
@@ -1675,7 +1715,17 @@ def _extract_thumbnails_from_project(
             "sheet_path": "",
         }
     fps = fps_num / fps_den if fps_den else 30.0
+    duration_sec = total_frames / fps if fps > 0 and total_frames > 0 else 0.0
+    max_safe_ts = (
+        max(0.0, duration_sec - 0.1) if duration_sec > 0.0 else None
+    )
     frames = _sample_frame_indices(total_frames, max(1, count * 4))
+    if total_frames > 0 and max_safe_ts is not None:
+        max_safe_frame = max(
+            0,
+            min(total_frames - 1, int(round(max_safe_ts * fps))),
+        )
+        frames = [max(0, min(frame, max_safe_frame)) for frame in frames]
     if job_state_path is not None and frames:
         try:
             from .timeline_occupancy import load_timeline_occupancy
@@ -1721,6 +1771,7 @@ def _extract_thumbnails_from_project(
                     probe_png,
                     timeout_sec=60.0,
                     fps=fps,
+                    max_timestamp_sec=max_safe_ts,
                 )
             if not ok:
                 continue

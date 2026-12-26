@@ -21,6 +21,8 @@ from .face_framing import (
     _box_iou,
     _eye_count_in_box,
     _finite_box_geometry,
+    has_haar_cascade_support,
+    warn_opencv_cascade_unavailable,
 )
 from .ffmpeg import CoreMediaError, decode_video_frame_rgb
 
@@ -177,16 +179,24 @@ def _import_cv2() -> Any:
 
 def _load_cascade_file(filename: str) -> Any | None:
     cv2 = _import_cv2()
-    classifier = getattr(cv2, "CascadeClassifier", None)
+    if not has_haar_cascade_support(cv2):
+        return None
+    classifier = cv2.CascadeClassifier
     data = getattr(cv2, "data", None)
     haar_dir = getattr(data, "haarcascades", None)
-    if classifier is None or not haar_dir:
+    if not callable(classifier) or not haar_dir:
         return None
     cascade_path = Path(haar_dir) / filename
     if not cascade_path.is_file():
         return None
-    cascade = classifier(str(cascade_path))
-    if cascade.empty():
+    try:
+        cascade = classifier(str(cascade_path))
+    except Exception:  # noqa: BLE001 - invalid/missing classifier degrades
+        return None
+    try:
+        if cascade.empty():
+            return None
+    except Exception:  # noqa: BLE001 - fakes without empty()
         return None
     return cascade
 
@@ -407,6 +417,9 @@ def _detect_corner_face(
 
 
 def _detect_face(cv2: Any, frame: Any) -> tuple[float, float, float, float, bool]:
+    if not has_haar_cascade_support(cv2):
+        warn_opencv_cascade_unavailable("scene_map_face")
+        return 0.5, 0.5, 0.0, 0.0, False
     frame = _downscale_frame(cv2, frame)
     height, width = frame.shape[:2]
     if width <= 0 or height <= 0:
@@ -564,6 +577,8 @@ def build_scene_map(
         cv2: Any | None = _import_cv2()
     except CoreMediaError:
         cv2 = None
+    if cv2 is not None and not has_haar_cascade_support(cv2):
+        warn_opencv_cascade_unavailable("scene_map")
     profile = base_timeline.profile
     fps = profile.fps_num / max(1, profile.fps_den)
     video_track = next(

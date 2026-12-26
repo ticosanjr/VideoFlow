@@ -150,6 +150,8 @@ class StudioRunSpec(BaseModel):
     vault_data_dir: str = ""
     allow_external_fallback: bool = True
     audio_allow_external_fallback: bool = False
+    offline: bool = False
+    shared_broll_catalog_path: str = ""
 
     # Stage tuning (all optional; sensible channel-profile defaults apply).
     max_broll_slots: int = Field(default=0, ge=0)
@@ -186,8 +188,10 @@ class StudioRunSpec(BaseModel):
 
     # Validation/runtime knobs.
     strict_validation: bool = True
+    min_free_gb: float | None = Field(default=None, ge=0.0)
     qa_timeout_sec: float = Field(default=0.0, ge=0.0)
     worker_timeout_sec: float = Field(default=1800.0, gt=0.0)
+    stage_timeouts_sec: dict[str, float] = Field(default_factory=dict)
 
     @field_validator("mode", mode="before")
     @classmethod
@@ -343,6 +347,29 @@ class StudioRunSpec(BaseModel):
             if cleaned in {"", "auto"}:
                 return "bottom_right"
         return value
+
+    @field_validator("stage_timeouts_sec", mode="before")
+    @classmethod
+    def _validate_stage_timeouts(cls, value: object) -> object:
+        if value is None:
+            return {}
+        if not isinstance(value, dict):
+            raise ValueError("invalid_stage_timeouts")
+        cleaned: dict[str, float] = {}
+        for raw_key, raw_value in value.items():
+            key = str(raw_key or "").strip().lower()
+            if not key:
+                continue
+            if isinstance(raw_value, bool):
+                raise ValueError("invalid_stage_timeout")
+            try:
+                parsed = float(raw_value)
+            except (TypeError, ValueError) as exc:
+                raise ValueError("invalid_stage_timeout") from exc
+            if not math.isfinite(parsed) or parsed <= 0.0:
+                raise ValueError("invalid_stage_timeout")
+            cleaned[key] = parsed
+        return cleaned
 
     @field_validator("narrator_pip_face_box", mode="before")
     @classmethod

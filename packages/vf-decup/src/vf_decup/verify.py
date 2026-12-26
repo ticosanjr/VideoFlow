@@ -1589,6 +1589,23 @@ def _paraphrase_content_tokens(tokens: Sequence[str]) -> list[str]:
     ]
 
 
+def _paraphrase_left_coverage(
+    left_content: Sequence[str],
+    right_content: Sequence[str],
+) -> tuple[float, int]:
+    if not left_content:
+        return 1.0, 0
+    matched = sum(
+        1
+        for token in left_content
+        if any(
+            _paraphrase_token_match(token, other)
+            for other in right_content
+        )
+    )
+    return matched / len(left_content), len(left_content) - matched
+
+
 def _paraphrase_excluded(
     left_tokens: Sequence[str],
     right_tokens: Sequence[str],
@@ -1673,7 +1690,7 @@ def _append_paraphrase_heard_repetitions(
             continue
         if not flat_tokens[left_start_index]:
             continue
-        best: tuple[float, int, int, int, int] | None = None
+        best: tuple[float, int, int, int, int, float, int] | None = None
         max_left_len = min(10, total - left_start_index)
         for left_len in range(3, max_left_len + 1):
             left_slice = flat_tokens[
@@ -1707,6 +1724,12 @@ def _append_paraphrase_heard_repetitions(
                         continue
                     if _paraphrase_excluded(left_slice, right_slice):
                         continue
+                    left_coverage, uncovered = _paraphrase_left_coverage(
+                        left_content,
+                        right_content,
+                    )
+                    if left_coverage + 1e-9 < 0.75 or uncovered > 2:
+                        continue
                     score = _paraphrase_score(
                         left_slice,
                         right_slice,
@@ -1721,13 +1744,23 @@ def _append_paraphrase_heard_repetitions(
                         right_start_index,
                         right_len,
                         left_start_index,
+                        float(left_coverage),
+                        int(uncovered),
                     )
                     if best is None or candidate[0] > best[0]:
                         best = candidate
                         break
         if best is None:
             continue
-        score, left_len, right_start_index, right_len, _ = best
+        (
+            score,
+            left_len,
+            right_start_index,
+            right_len,
+            _,
+            best_coverage,
+            best_uncovered,
+        ) = best
         left_end_index = left_start_index + left_len - 1
         right_end_index = right_start_index + right_len - 1
         left_phrase = " ".join(
@@ -1766,6 +1799,8 @@ def _append_paraphrase_heard_repetitions(
             **source_fields,
         }
         item["similarity"] = round(float(score), 3)
+        item["coverage_ratio"] = round(float(best_coverage), 4)
+        item["uncovered_tokens"] = int(best_uncovered)
         item["left_words"] = left_phrase
         item["right_words"] = right_phrase
         item["snippet"] = f"{left_phrase} | {right_phrase}"

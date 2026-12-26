@@ -1063,7 +1063,10 @@ def _prepared_audio_cache_paths(
             Path(shared_cache_dir).expanduser() / "prepared_audio"
         )
     else:
-        env_cache = os.environ.get("VF_STUDIO_CACHE_DIR", "").strip()
+        env_cache = (
+            os.environ.get("VF_SHARED_CACHE_DIR", "").strip()
+            or os.environ.get("VF_STUDIO_CACHE_DIR", "").strip()
+        )
         if env_cache:
             cache_dir = Path(env_cache).expanduser() / "prepared_audio"
         else:
@@ -1355,11 +1358,26 @@ def _shared_downloads_dir(
     shared_cache_dir: str | Path | None,
 ) -> Path | None:
     """Shared downloads dir when a shared cache is active."""
-    if shared_cache_dir is None and not os.environ.get("VF_STUDIO_CACHE_DIR", "").strip():
+    if shared_cache_dir is None and not (
+        os.environ.get("VF_SHARED_CACHE_DIR", "").strip()
+        or os.environ.get("VF_STUDIO_CACHE_DIR", "").strip()
+    ):
         if is_shared_cache_disabled():
             return None
         return resolve_shared_media_pool("audio")
-    return resolve_shared_cache_dir(output_dir, shared_cache_dir) / "downloads"
+    if shared_cache_dir is not None and str(shared_cache_dir).strip():
+        root = Path(shared_cache_dir).expanduser()
+    else:
+        shared_env = (
+            os.environ.get("VF_SHARED_CACHE_DIR", "").strip()
+            or os.environ.get("VF_STUDIO_CACHE_DIR", "").strip()
+        )
+        root = (
+            Path(shared_env).expanduser()
+            if shared_env
+            else resolve_shared_cache_dir(output_dir, shared_cache_dir)
+        )
+    return root / "downloads"
 
 
 def _cached_download(
@@ -2401,8 +2419,20 @@ def _audio_search_cache(
 ) -> SearchCache | None:
     if not use_cache:
         return None
+    if shared_cache_dir is not None and str(shared_cache_dir).strip():
+        cache_root = Path(shared_cache_dir).expanduser()
+    else:
+        shared_env = (
+            os.environ.get("VF_SHARED_CACHE_DIR", "").strip()
+            or os.environ.get("VF_STUDIO_CACHE_DIR", "").strip()
+        )
+        cache_root = (
+            Path(shared_env).expanduser()
+            if shared_env
+            else resolve_shared_cache_dir(output, shared_cache_dir)
+        )
     return SearchCache(
-        resolve_shared_cache_dir(output, shared_cache_dir),
+        cache_root,
         ttl_sec=86400.0,
     )
 
